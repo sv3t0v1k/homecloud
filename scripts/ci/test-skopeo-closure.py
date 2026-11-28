@@ -294,7 +294,7 @@ class SkopeoClosureTests(unittest.TestCase):
 
     def test_hashed_hosted_mirror_and_exact_auxiliary_symlink_pass(self):
         mirror = self.root / 'etc/apt/apt-mirrors.txt'
-        mirror.write_text('http://azure.archive.ubuntu.com/ubuntu\n')
+        mirror.write_text('http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n')
         source = self.root / 'etc/apt/sources.list.d/ubuntu.sources'
         source.write_text('deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] '
                           'mirror+file:/etc/apt/apt-mirrors.txt noble main\n')
@@ -340,7 +340,9 @@ class SkopeoClosureTests(unittest.TestCase):
         source = 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] '
         source += 'mirror+file:/etc/apt/apt-mirrors.txt noble main\n'
         mirror = self.root / 'etc/apt/apt-mirrors.txt'
-        for content in ('', 'file:///tmp/untrusted\n', 'https://example.invalid/ubuntu\nfile:///tmp/untrusted\n'):
+        for content in ('', 'file:///tmp/untrusted\n', 'https://example.invalid/ubuntu/\n',
+                        'https://example.invalid/ubuntu/\tpriority:0\n',
+                        'https://example.invalid/ubuntu/\tpriority:1\nfile:///tmp/untrusted\n'):
             with self.subTest(content=content):
                 mirror.write_text(content)
                 with self.assertRaisesRegex(ValueError, 'invalid apt mirror list'):
@@ -375,9 +377,29 @@ class SkopeoClosureTests(unittest.TestCase):
             with self.subTest(setting=setting), self.assertRaisesRegex(ValueError, 'state, index, or package cache paths are redirected'):
                 closure.apt_global_trust_paths(setting)
 
+    def test_apt_cache_file_hash_and_symlink_are_fail_closed(self):
+        cache = self.root / 'var/cache/apt/pkgcache.bin'
+        cache.write_bytes(b'apt package cache')
+        record = dict(path='var/cache/apt/pkgcache.bin', sha256=closure.sha256(cache))
+        self.evidence['apt_metadata']['files'].append(record)
+        self.assertEqual(self.check()['gate'], 'PASS')
+        self.evidence['apt_metadata']['files'].remove(record)
+        with self.assertRaisesRegex(ValueError, 'cache files changed'):
+            self.check()
+        self.evidence['apt_metadata']['files'].append(record)
+        cache.write_bytes(b'changed apt package cache')
+        with self.assertRaisesRegex(ValueError, 'evidence changed'):
+            self.check()
+        cache.unlink()
+        cache.symlink_to(self.root / 'etc/apt/sources.list.d/ubuntu.sources')
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            self.check()
+
     def test_trailing_slash_on_canonical_apt_roots_is_allowed(self):
         closure.apt_global_trust_paths('Dir::State "var/lib/apt/";\nDir::Cache "var/cache/apt/";\n'
-                                       'Dir::State::lists "/var/lib/apt/lists/";\n')
+                                       'Dir::State::lists "/var/lib/apt/lists/";\n'
+                                       'Dir::Cache::pkgcache "pkgcache.bin";\n'
+                                       'Dir::Cache::srcpkgcache "srcpkgcache.bin";\n')
 
     def test_symlinked_apt_source_evidence_blocks(self):
         source_dir = self.root / 'etc/apt/sources.list.d'

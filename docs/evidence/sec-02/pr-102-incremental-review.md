@@ -63,6 +63,8 @@ raw scan и не становится предметом этого строго
 APT `mirror+file:/etc/apt/apt-mirrors.txt` на hosted Ubuntu допустим только
 при хешировании самого mirror list, точной auxiliary symlink и сверке origin
 пакета с включённым source; остальные ссылки в APT evidence блокируют.
+Канонические `pkgcache.bin` и `srcpkgcache.bin`, если присутствуют, также
+хешируются и повторно сверяются; ссылки в APT cache блокируют gate.
 
 ## M-01: отложенный остаточный риск
 

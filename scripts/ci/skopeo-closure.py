@@ -12,6 +12,7 @@ import sys
 
 FORMAT = 'homecloud-skopeo-apt-closure-v2'
 TOOLS = ('skopeo', 'age')
+APT_CACHE_FILES = ('pkgcache.bin', 'srcpkgcache.bin')
 
 
 def evidence_format(tool):
@@ -40,8 +41,8 @@ def apt_global_trust_paths(apt_config, root=Path('/')):
         'dir::state::lists': ('lists', 'lists/', '/var/lib/apt/lists', '/var/lib/apt/lists/'),
         'dir::cache': ('var/cache/apt', '/var/cache/apt'),
         'dir::cache::archives': ('archives', 'archives/', '/var/cache/apt/archives', '/var/cache/apt/archives/'),
-        'dir::cache::pkgcache': ('',),
-        'dir::cache::srcpkgcache': ('',),
+        'dir::cache::pkgcache': ('', 'pkgcache.bin'),
+        'dir::cache::srcpkgcache': ('', 'srcpkgcache.bin'),
         'dir::state::status': ('/var/lib/dpkg/status', 'status'),
     }
     def normalized(value):
@@ -116,6 +117,22 @@ def allowed_mirror_aux_symlink(path, directory):
     return (target.is_file() and not target.is_symlink()
             and os.path.normpath(str(direct)) == os.path.normpath(str(target))
             and path.resolve(strict=True) == target.resolve(strict=True))
+
+
+def apt_cache_files(root):
+    cache = root / 'var/cache/apt'
+    if cache.is_symlink():
+        raise ValueError('APT package cache directory is a symlink')
+    records = []
+    for name in APT_CACHE_FILES:
+        path = cache / name
+        if path.is_symlink():
+            raise ValueError('APT package cache file is a symlink: ' + str(path))
+        if path.exists():
+            if not path.is_file():
+                raise ValueError('APT package cache path is not a regular file: ' + str(path))
+            records.append(dict(path=str(path.relative_to(root)), sha256=sha256(path)))
+    return records
 
 
 def sha256(path):
@@ -245,7 +262,7 @@ def dependency_closure(packages, root, compare=version_satisfies, native_arch='a
 def apt_files(root):
     if os.environ.get('APT_CONFIG'):
         raise ValueError('External APT_CONFIG override is forbidden')
-    reject_symlinks_below((root / 'etc/apt', root / 'var/lib/apt/lists', root / 'usr/share/keyrings'))
+    reject_symlinks_below((root / 'etc/apt', root / 'var/lib/apt/lists', root / 'usr/share/keyrings', root / 'var/cache/apt'))
     paths = []
     for directory in (Path('/etc/apt'), Path('/var/lib/apt/lists')):
         if not directory.exists():
@@ -263,6 +280,7 @@ def apt_files(root):
             paths.append(dict(path=str(path.relative_to(root)), sha256=sha256(path)))
     if not any('InRelease' in item['path'] for item in paths) or not any('Packages' in item['path'] for item in paths):
         raise ValueError('Missing apt Release or package index evidence')
+    paths.extend(apt_cache_files(root))
     sources, keyrings = [], []
     for directory in (root / 'etc/apt', root / 'usr/share/keyrings'):
         if not directory.exists():
@@ -402,7 +420,7 @@ def configured_apt_repositories(source_texts, root=Path('/')):
                         raise ValueError('Missing or invalid apt mirror list')
                     entries = [line.strip() for line in mirrors.read_text().splitlines()
                                if line.strip() and not line.lstrip().startswith('#')]
-                    if not entries or not all(re.fullmatch(r'https?://[^/\s]+/\S+', entry)
+                    if not entries or not all(re.fullmatch(r'https?://[^/\s]+/[^\s]+\tpriority:[1-9][0-9]*', entry)
                                               for entry in entries):
                         raise ValueError('Missing or invalid apt mirror list: ' + repr(entries[:10]))
                 elif not re.match(r'^https?://[^/]+/.+', uri):
@@ -662,7 +680,9 @@ def validate_evidence(evidence, rootfs_report, source_commit, run_id, attempt, i
     for item in files + metadata['sources'] + metadata['keyrings']:
         relative = Path(item.get('path', ''))
         if (relative.is_absolute() or '..' in relative.parts
-                or not (relative.parts[:2] == ('etc', 'apt') or relative.parts[:4] == ('var', 'lib', 'apt', 'lists') or relative.parts[:3] == ('usr', 'share', 'keyrings'))
+                or not (relative.parts[:2] == ('etc', 'apt') or relative.parts[:4] == ('var', 'lib', 'apt', 'lists')
+                        or relative.parts[:3] == ('usr', 'share', 'keyrings')
+                        or relative.parts in (('var', 'cache', 'apt', 'pkgcache.bin'), ('var', 'cache', 'apt', 'srcpkgcache.bin')))
                 or not re.fullmatch(r'[a-f0-9]{64}', item.get('sha256', ''))):
             raise ValueError('Invalid apt source/index evidence path or hash')
         path = Path(filesystem_root) / relative
@@ -674,10 +694,15 @@ def validate_evidence(evidence, rootfs_report, source_commit, run_id, attempt, i
             raise ValueError('Unexpected apt evidence symlink')
         if not path.is_file() or sha256(path) != item.get('sha256'):
             raise ValueError('Apt source/index evidence changed')
+    recorded_cache = [item for item in files if tuple(Path(item['path']).parts) in
+                      (('var', 'cache', 'apt', 'pkgcache.bin'), ('var', 'cache', 'apt', 'srcpkgcache.bin'))]
+    if sorted(recorded_cache, key=lambda item: item['path']) != sorted(apt_cache_files(Path(filesystem_root)), key=lambda item: item['path']):
+        raise ValueError('APT package cache files changed after capture')
     source_texts = []
     if os.environ.get('APT_CONFIG'):
         raise ValueError('External APT_CONFIG override is forbidden')
-    reject_symlinks_below((Path(filesystem_root) / 'etc/apt', Path(filesystem_root) / 'var/lib/apt/lists', Path(filesystem_root) / 'usr/share/keyrings'))
+    reject_symlinks_below((Path(filesystem_root) / 'etc/apt', Path(filesystem_root) / 'var/lib/apt/lists',
+                           Path(filesystem_root) / 'usr/share/keyrings', Path(filesystem_root) / 'var/cache/apt'))
     validate_global_trust_files(apt_global_trust_paths(metadata['apt_config'], Path(filesystem_root)))
     if re.search(r'(?im)^\s*(?:Acquire::AllowInsecureRepositories|Acquire::AllowDowngradeToInsecureRepositories|APT::Get::AllowUnauthenticated)\s+"?(?:true|yes|on|1)"?\s*;', metadata['apt_config']):
         raise ValueError('APT insecure repository configuration is enabled')
