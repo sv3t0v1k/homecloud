@@ -98,6 +98,24 @@ class SkopeoClosureTests(unittest.TestCase):
         self.assertEqual(result['gate'], 'PASS')
         self.assertEqual(result['packages'], 2)
 
+    def test_versioned_provider_survives_capture_json_round_trip(self):
+        self.installed = self.installed.replace('libc6:amd64\t2.39\tamd64\tinstalled\t\t\t\tno',
+                                                'libc6:amd64\t2.39\tamd64\tinstalled\t\t\tvirtual-libc (= 2.39)\tno')
+        self.evidence['installed_packages'] = self.installed
+        self.evidence['installed_inventory_sha256'] = hashlib.sha256(self.installed.encode()).hexdigest()
+        self.evidence['packages'][0]['package'] = closure.inventory(self.installed)[('libc6', 'amd64')]
+        self.evidence = json.loads(json.dumps(self.evidence))
+        self.assertEqual(self.check()['gate'], 'PASS')
+
+    def test_versioned_provider_mismatch_rejected(self):
+        self.installed = self.installed.replace('libc6:amd64\t2.39\tamd64\tinstalled\t\t\t\tno',
+                                                'libc6:amd64\t2.39\tamd64\tinstalled\t\t\tvirtual-libc (= 2.39)\tno')
+        self.evidence['installed_packages'] = self.installed
+        self.evidence['installed_inventory_sha256'] = hashlib.sha256(self.installed.encode()).hexdigest()
+        self.evidence['packages'][0]['package']['provides'] = [['virtual-libc', '2.38']]
+        with self.assertRaisesRegex(ValueError, 'Closure package does not match installed package inventory'):
+            self.check()
+
     def test_age_uses_the_same_strict_closure_and_rejects_cross_tool_evidence(self):
         self.binary.rename(self.root / 'usr/bin/age')
         self.binary = self.root / 'usr/bin/age'

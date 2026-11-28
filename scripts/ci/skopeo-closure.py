@@ -166,7 +166,8 @@ def inventory(text):
             name, qualifier, operator, provided_version = match.groups()
             if qualifier or (operator and operator != '='):
                 raise ValueError('Unsupported Debian Provides expression: ' + item)
-            parsed_provides.append((name, provided_version))
+            # Keep the capture representation identical after JSON round trips.
+            parsed_provides.append([name, provided_version])
         key = (base, arch)
         if key in result:
             raise ValueError('Duplicate installed package identity')
