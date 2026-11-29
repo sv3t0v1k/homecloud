@@ -276,7 +276,8 @@ jobs:
   native-recovery-scenarios:
     needs: native-recovery
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Budget for the apt scan, OCI load and the complete restore on the same runner.
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: read
