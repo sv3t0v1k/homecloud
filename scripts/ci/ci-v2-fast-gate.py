@@ -5,6 +5,7 @@ import json
 import sys
 
 REQUIRED = {
+    'sec02-provenance',
     'recovery-scope',
     'merge-reuse',
     'pr-fast-backend',

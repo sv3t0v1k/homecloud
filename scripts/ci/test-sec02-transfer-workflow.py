@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Fail-closed contracts for reusing the four signed build archives."""
 from pathlib import Path
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
+import tempfile
+import textwrap
 import unittest
 
 
@@ -52,6 +59,43 @@ class TransferWorkflowTests(unittest.TestCase):
                          ("build_archive_sha256", "unsigned_archive")):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 validate(original.replace(old, new, 1))
+
+    def roundtrip(self, *, corrupt=False, platform="amd64"):
+        text = WORKFLOW.read_text()
+        start = 'python3 - "$RUNNER_TEMP/sec02-built/$ROLE.build.json" "$RUNNER_TEMP/roundtrip.oci.tar" <<\'PY\'\n'
+        checker = textwrap.dedent(text.split(start, 1)[1].split('\n          PY', 1)[0])
+        def digest(data):
+            return 'sha256:' + hashlib.sha256(data).hexdigest()
+        config = json.dumps({'os': 'linux', 'architecture': platform}).encode()
+        layer = b'layer'
+        manifest = json.dumps({'config': {'digest': digest(config)},
+                               'layers': [{'digest': digest(layer)}]}).encode()
+        index = json.dumps({'manifests': [{'digest': digest(manifest)}]}).encode()
+        blobs = {'index.json': index, 'oci-layout': b'{"imageLayoutVersion":"1.0.0"}',
+                 'blobs/sha256/' + digest(manifest)[7:]: manifest,
+                 'blobs/sha256/' + digest(config)[7:]: config,
+                 'blobs/sha256/' + digest(layer)[7:]: b'changed' if corrupt else layer}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'roundtrip.tar'
+            with tarfile.open(archive, 'w') as stream:
+                for name, data in blobs.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    stream.addfile(member, io.BytesIO(data))
+            build = root / 'build.json'
+            build.write_text(json.dumps({'manifest_digest': digest(manifest)}))
+            return subprocess.run(['python3', '-c', checker, str(build), str(archive)],
+                                  capture_output=True, text=True, check=False)
+
+    def test_skopeo_roundtrip_without_index_platform_is_accepted(self):
+        result = self.roundtrip()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_corrupt_blob_or_platform_is_rejected_before_signature(self):
+        for options in ({'corrupt': True}, {'platform': 'arm64'}):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.roundtrip(**options).returncode, 0)
 
 
 if __name__ == "__main__":

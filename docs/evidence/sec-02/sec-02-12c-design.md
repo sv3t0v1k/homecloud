@@ -31,6 +31,22 @@ write` проверяет эту подпись, переносит ровно �
 сохранением manifest digest, проверяет registry bytes и подписывает этот
 новый OCI digest. Это разделяет исполнение сборки и credential публикации.
 
+Первый publisher из build workflow не смог записать прежние пакеты GHCR:
+`write_package` отклонён для пакетов без связи с репозиторием. Signed build
+archives из run `46236710608` сохранены по artifact ID и ZIP SHA256. Поэтому
+`sec02-oci-transfer.yml` повторно использует только эти четыре архива,
+проверяет build-time подписи и переносит их в новые пакеты
+`homecloud-sec02c-*`, связанные с этим репозиторием. Transfer attestation
+удостоверяет связь проверенного tar с registry digest, но не выдаётся за
+первичное build-time provenance. Старые digest не подписываются задним числом.
+
+Все четыре задачи [переноса 46240164256, attempt 1](https://github.com/sv3t0v1k/homecloud/actions/runs/46240164256)
+прошли на `9c85f9d9c112143931d6d0cce061fd7006a45c68`. Перед подписью они
+прочитали manifest, config и все слои через авторизованный доступ к GHCR.
+Штатный `sec02-provenance.py` отдельно подтвердил четыре опубликованные
+подписи. Точные OCI digest и SHA256 исходных архивов зафиксированы в
+`scripts/ci/sec02-provenance.lock.json`.
+
 Публичный GitHub repository использует Sigstore Public Good. Identity
 подписавшего workflow, его точный SHA, source commit/ref, hosted runner,
 роль, recipe hashes и subject digest фиксируются в lock. Принятие подписи
@@ -52,6 +68,12 @@ runner. Затем сверяет подписанный subject и predicate с
 `setup-buildx`; Gitleaks/Compose — до `docker pull` и извлечения бинарников.
 Прямые recovery/phase3 запуски PostgreSQL и TEST/RELEASE publisher получают
 такую же проверку до использования или публикации.
+
+На host повторный старт уже закреплённого digest не выполняет live-проверку
+Sigstore. Доверие к нему опирается на предварительную проверку в CI перед
+публикацией, квалифицированный источник release/TEST и неизменяемый digest.
+Ручной запуск с правами root/Docker admin находится за пределами этой модели;
+это ограничение нельзя описывать как проверку подписи при каждом старте.
 
 ## Acceptance и ограничения
 

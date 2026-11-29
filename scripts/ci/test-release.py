@@ -233,6 +233,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(len(r.SOURCE_PATHS), len(set(r.SOURCE_PATHS)))
         self.assertTrue(expected.issubset(r.SOURCE_PATHS))
         self.assertIn('docs/security/image-security-policy.md', r.SOURCE_PATHS)
+        for name in ('scripts/ci/sec02-provenance.py', 'scripts/ci/sec02-provenance.lock.json',
+                     '.github/workflows/sec02-oci-provenance.yml', '.github/workflows/sec02-oci-transfer.yml'):
+            self.assertIn(name, r.SOURCE_PATHS)
 
         checkout = Path(__file__).resolve().parents[2]
 

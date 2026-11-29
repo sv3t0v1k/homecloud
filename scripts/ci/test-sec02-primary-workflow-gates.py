@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Contract checks for SEC-02 OCI verification before CI execution paths."""
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2] / ".github/workflows"
+JOB = re.compile(r"^  ([a-z][a-z0-9-]+):\n", re.MULTILINE)
+
+
+def jobs(workflow):
+    matches = list(JOB.finditer(workflow))
+    return {match.group(1): workflow[match.end():matches[index + 1].start()
+            if index + 1 < len(matches) else len(workflow)]
+            for index, match in enumerate(matches)}
+
+
+def require_before(block, check, use):
+    if check not in block or use not in block or block.index(check) >= block.index(use):
+        raise ValueError("SEC-02 verifier missing or executes after OCI use")
+
+
+def require_token_for_command(block, command):
+    position = block.find(command)
+    if position < 0:
+        raise ValueError("SEC-02 verifier command missing")
+    step = block[block.rfind("      - name:", 0, position):position]
+    if "GH_TOKEN: ${{ github.token }}" not in step:
+        raise ValueError("SEC-02 verifier lacks attestation token")
+
+
+def verify_install_step(block, tool):
+    marker = f'sh scripts/ci/install-oci-scanner.sh {tool} '
+    if marker not in block:
+        raise ValueError("SEC-02 OCI installer missing")
+    before = block[:block.index(marker)]
+    step = before[before.rfind("      - name:"):]
+    if "GH_TOKEN: ${{ github.token }}" not in step:
+        raise ValueError("SEC-02 OCI installer lacks attestation token")
+
+
+def validate(workflow, fast):
+    parts = jobs(workflow)
+    prerequisite = parts["sec02-provenance"]
+    if "packages: read" not in prerequisite or "attestations: read" not in prerequisite:
+        raise ValueError("SEC-02 prerequisite lacks verification permissions")
+    if "GH_TOKEN: ${{ github.token }}" not in prerequisite:
+        raise ValueError("SEC-02 prerequisite lacks attestation token")
+    for role in ("postgres", "buildkit", "gitleaks", "compose"):
+        if f"sec02-provenance.py --role {role}" not in prerequisite:
+            raise ValueError("SEC-02 prerequisite missing " + role)
+    backend = parts["backend"]
+    required_needs = ("needs: [merge-reuse, sec02-provenance]" if fast
+                      else "needs: sec02-provenance")
+    if required_needs not in backend.split("    services:", 1)[0]:
+        raise ValueError("PostgreSQL service starts before signed provenance gate")
+    postgres = re.search(r"image: (ghcr\.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:[0-9a-f]{64})", backend)
+    if not postgres or f"--role postgres --reference {postgres.group(1)}" not in prerequisite:
+        raise ValueError("PostgreSQL service digest is not bound to signed provenance")
+    verify_install_step(parts["configuration"], "compose")
+    verify_install_step(parts["secrets"], "gitleaks")
+    if fast:
+        publisher = parts["test-image"]
+        require_before(publisher, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
+        require_token_for_command(publisher, "sec02-provenance.py --role buildkit")
+        buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", publisher)
+        if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in publisher:
+            raise ValueError("TEST BuildKit digest is not bound to signed provenance")
+        terminal = parts["fast-integration-gate"]
+    else:
+        image_build = parts["image-build"]
+        require_before(image_build, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
+        require_token_for_command(image_build, "sec02-provenance.py --role buildkit")
+        buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", image_build)
+        if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in image_build:
+            raise ValueError("qualification BuildKit digest is not bound to signed provenance")
+        require_before(image_build, "sec02-provenance.py --role postgres", 'bash scripts/ci/test-copy-recovery-e2e.sh')
+        require_token_for_command(image_build, "sec02-provenance.py --role postgres")
+        if "pg_image=$(sed -n 's/^PG_IMAGE=" not in image_build:
+            raise ValueError("copy recovery PostgreSQL reference is not read from the executed script")
+        if image_build.count("sec02-provenance.py --role postgres --reference") < 2:
+            raise ValueError("PostgreSQL pull path lacks a second direct verification")
+        support = parts["support-images"]
+        require_before(support, 'sec02-provenance.py --role "${{ matrix.role }}"', 'skopeo copy --preserve-digests')
+        require_token_for_command(support, 'sec02-provenance.py --role "${{ matrix.role }}"')
+        if "if: matrix.role != 'ingress'" not in support:
+            raise ValueError("support-image verifier role routing missing")
+        terminal = parts["gate"]
+    if "needs: [sec02-provenance," not in terminal:
+        raise ValueError("terminal CI gate omits signed provenance result")
+
+
+class WorkflowGateTests(unittest.TestCase):
+    def setUp(self):
+        self.fast = (ROOT / "ci-v2-fast.yml").read_text()
+        self.full = (ROOT / "ci.yml").read_text()
+
+    def test_all_real_execution_paths_have_ordered_gates(self):
+        validate(self.fast, True)
+        validate(self.full, False)
+
+    def test_service_dependency_removal_fails(self):
+        damaged = self.fast.replace("needs: [merge-reuse, sec02-provenance]", "needs: merge-reuse", 1)
+        with self.assertRaisesRegex(ValueError, "PostgreSQL service"):
+            validate(damaged, True)
+
+    def test_unverified_test_builder_fails(self):
+        damaged = self.fast.replace("run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference", "run: python3 -B scripts/ci/sec02-provenance.py --role unknown --reference", 1)
+        with self.assertRaisesRegex(ValueError, "verifier"):
+            validate(damaged, True)
+
+    def test_test_publisher_without_verification_token_fails(self):
+        damaged = self.fast.replace("GH_TOKEN: ${{ github.token }}\n        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit",
+                                    "MISSING_TOKEN: true\n        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit", 1)
+        with self.assertRaisesRegex(ValueError, "attestation token"):
+            validate(damaged, True)
+
+    def test_support_export_without_verification_fails(self):
+        damaged = self.full.replace('sec02-provenance.py --role "${{ matrix.role }}"', 'sec02-provenance.py --role unchecked', 1)
+        with self.assertRaisesRegex(ValueError, "verifier"):
+            validate(damaged, False)
+
+    def test_copy_recovery_postgres_before_verification_fails(self):
+        damaged = self.full.replace('python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$pg_image"\n', '', 1)
+        with self.assertRaisesRegex(ValueError, "verifier"):
+            validate(damaged, False)
+
+    def test_installer_without_token_fails(self):
+        damaged = self.fast.replace("GH_TOKEN: ${{ github.token }}\n        run: |\n          mkdir -p \"$RUNNER_TEMP/homecloud-compose-bin\"",
+                                    "run: |\n          mkdir -p \"$RUNNER_TEMP/homecloud-compose-bin\"", 1)
+        with self.assertRaisesRegex(ValueError, "installer lacks"):
+            validate(damaged, True)
+
+
+if __name__ == "__main__":
+    unittest.main()

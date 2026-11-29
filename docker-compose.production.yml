@@ -9,7 +9,7 @@
 name: ${COMPOSE_PROJECT_NAME:?Укажите отдельный production Compose project}
 services:
   db:
-    image: ghcr.io/sv3t0v1k/homecloud-sec02-postgres@sha256:fbf91774bc5574e34be7404e234da57791fcd6ff9dbc7bd96625eaf2fdddf0ab
+    image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e
     platform: linux/amd64
     entrypoint: [sh, /run/homecloud/startup-gate.sh, db]
     command: [postgres]

@@ -14,6 +14,10 @@ jobs:
   native-recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     steps:
       - name: Verify trusted PR source before checkout
         shell: bash
@@ -75,10 +79,14 @@ jobs:
           test -z "$(git ls-files --others --exclude-standard -- backend frontend)"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "repository=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Проверить подпись BuildKit до запуска builder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02-buildkit@sha256:cd50bcd8315282a6e05a6b1758426fca5fccaf4a136be129e96977f11b57504e
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - name: Verify exact backend context before build
         id: context
         shell: bash
@@ -210,9 +218,14 @@ jobs:
           .then(output=>sharp(output).metadata())
           .then(meta=>{assert.equal(meta.width,10);assert.equal(meta.height,5);console.log("PASS: linux/amd64 musl native addon and image decoder");})
           .catch(error=>{console.error(error.message);process.exitCode=1;});'
+      - name: Проверить подпись PostgreSQL до copy recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
       - name: Real copy recovery and maintenance admission on the production image
         env:
           IMAGE: ${{ steps.image.outputs.image_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           docker run --rm --pull=never --platform linux/amd64 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$IMAGE" -e "$(cat scripts/ci/native-boundary-preflight.cjs)" -- --strict
           bash scripts/ci/test-maintenance-supervisor.sh "$IMAGE" linux/amd64
@@ -264,6 +277,10 @@ jobs:
     needs: native-recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     strategy:
       fail-fast: false
       matrix:
@@ -365,6 +382,10 @@ jobs:
 
           print("PASS: runtime image bound to verified OCI config ID", image_id)
           PY
+      - name: Проверить подпись PostgreSQL до сценария
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
       - name: Run one fresh isolated Backup Restore scenario
         id: scenario
         shell: bash
@@ -372,6 +393,7 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
           HOMECLOUD_E2E_BACKEND_IMAGE: ${{ steps.image.outputs.image_id }}
           HOMECLOUD_E2E_BACKEND_IMAGE_ID: ${{ steps.image.outputs.image_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           options=()
@@ -389,6 +411,7 @@ jobs:
           esac
           pg_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')
           stub_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/images.lock.json"))["node"])')
+          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$pg_image"
           docker pull --platform linux/amd64 "$pg_image"
           docker tag "$pg_image" postgres:16-alpine
           docker pull --platform linux/amd64 "$stub_image"

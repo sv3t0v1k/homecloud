@@ -56,6 +56,8 @@ jobs:
       qualification_profile: release
     permissions:
       contents: read
+      packages: read
+      attestations: read
   images:
     needs: [validate, ci]
     runs-on: ubuntu-24.04
@@ -63,6 +65,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: read
     env:
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ needs.validate.outputs.commit }}
@@ -102,6 +105,27 @@ jobs:
           REPOSITORY: ${{ steps.names.outputs.repository }}
         run: |
           python3 scripts/ci/release.py verify-qualified --qualification qualified/production-qualification.json --commit "$COMMIT" --tag "$TAG" --repository "$REPOSITORY" --backend-archive qualified/backend.oci.tar --frontend-archive qualified/frontend.oci.tar --backend-proof qualified/offline-backend.json --frontend-proof qualified/offline-frontend.json --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Проверить происхождение support-образов до публикации
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for role in postgres buildkit gitleaks compose; do
+            if [[ "$role" = postgres || "$role" = buildkit ]]; then
+              image=$(python3 - "$role" <<'PY'
+          import json, sys
+          print(json.load(open('scripts/ci/production-images.lock.json'))[sys.argv[1]])
+          PY
+              )
+            else
+              image=$(python3 - "$role" <<'PY'
+          import json, sys
+          print(json.load(open('scripts/ci/sec02-provenance.lock.json'))['images'][sys.argv[1]]['reference'])
+          PY
+              )
+            fi
+            python3 -B scripts/ci/sec02-provenance.py --role "$role" --reference "$image"
+          done
       - name: Prepare publication tools and qualify actual publication environment
         run: |
           mkdir -p release-environment

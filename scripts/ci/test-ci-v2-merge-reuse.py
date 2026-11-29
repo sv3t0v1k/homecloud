@@ -270,13 +270,15 @@ class MergeReuseTests(unittest.TestCase):
             )
             self.assertIsNotNone(match, job)
             block = match.group(1)
-            self.assertIn('needs: merge-reuse', block, job)
+            expected_needs = ('needs: [merge-reuse, sec02-provenance]' if job == 'backend'
+                              else 'needs: merge-reuse')
+            self.assertIn(expected_needs, block, job)
             self.assertIn(
                 "if: github.event_name == 'pull_request' || needs.merge-reuse.outputs.mode == 'full'",
                 block, job,
             )
         self.assertIn('mode: ${{ steps.classify-reuse.outputs.mode }}', workflow)
-        self.assertIn('needs: [recovery-scope, merge-reuse, pr-fast-backend, backend, frontend, configuration, secrets, recovery-qualification]', workflow)
+        self.assertIn('needs: [sec02-provenance, recovery-scope, merge-reuse, pr-fast-backend, backend, frontend, configuration, secrets, recovery-qualification]', workflow)
         self.assertIn('Повторно доказать reuse перед публикацией', workflow)
         publication = workflow.split('  test-image:\n', 1)[1]
         self.assertNotIn('merge-reuse.outputs.mode', publication)

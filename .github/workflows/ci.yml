@@ -14,10 +14,32 @@ on:
         required: true
 permissions:
   contents: read
+  packages: read
+  attestations: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  sec02-provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify signed build-time provenance before OCI service startup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e
+          python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
+          python3 -B scripts/ci/sec02-provenance.py --role gitleaks
+          python3 -B scripts/ci/sec02-provenance.py --role compose
   pr-fast-backend:
     runs-on: ubuntu-24.04
     timeout-minutes: 110
@@ -65,6 +87,12 @@ jobs:
       - run: sh native/build.sh
         working-directory: backend
       - run: node --test scripts/ci/test-recovery-workflow.cjs
+      - run: python3 -B scripts/ci/test-sec02-provenance.py
+      - run: python3 -B scripts/ci/test-sec02-build-evidence.py
+      - run: python3 -B scripts/ci/test-sec02-transfer-workflow.py
+      - run: python3 -B scripts/ci/test-sec02-direct-consumers.py
+      - run: python3 -B scripts/ci/test-sec02-primary-workflow-gates.py
+      - run: python3 -B scripts/ci/test-sec02-other-workflow-gates.py
       - name: Route all unit suites, including critical smoke
         run: python3 scripts/ci/test-routing.py list unit > backend-unit-suites.txt
       - name: Compile production code for real crash workers
@@ -111,11 +139,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   backend:
+    needs: sec02-provenance
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     services:
       postgres:
-        image: ghcr.io/sv3t0v1k/homecloud-sec02-postgres@sha256:fbf91774bc5574e34be7404e234da57791fcd6ff9dbc7bd96625eaf2fdddf0ab
+        image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e
         env:
           POSTGRES_DB: homecloud_ci
           POSTGRES_USER: homecloud_ci
@@ -298,6 +327,8 @@ jobs:
         run: python3 scripts/ci/install-npm.py
       - name: Pin normalized Compose API; preserve explicit false bind flags
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/homecloud-compose-bin"
           sh scripts/ci/install-oci-scanner.sh compose "$RUNNER_TEMP/homecloud-compose-bin/docker-compose"
@@ -386,10 +417,14 @@ jobs:
           test -z "$(git ls-files --others --exclude-standard -- backend frontend)"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "repository=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Verify signed BuildKit provenance before image build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02-buildkit@sha256:cd50bcd8315282a6e05a6b1758426fca5fccaf4a136be129e96977f11b57504e
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - name: Build offline OCI provenance candidate
         id: offline
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
@@ -489,13 +524,19 @@ jobs:
         if: matrix.component == 'backend'
         env:
           IMAGE: homecloud-ci-backend:${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          pg_image=$(sed -n 's/^PG_IMAGE="\([^"]*\)"$/\1/p' scripts/ci/test-copy-recovery-e2e.sh)
+          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$pg_image"
           docker run --rm --pull=never --platform linux/amd64 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$IMAGE" -e "$(cat scripts/ci/native-boundary-preflight.cjs)" -- --strict
           bash scripts/ci/test-maintenance-supervisor.sh "$IMAGE" linux/amd64
           bash scripts/ci/test-copy-recovery-e2e.sh "$IMAGE" linux/amd64
       - name: Real Backup Restore in an isolated nested Docker daemon
         if: matrix.component == 'backend'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')"
           pg_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')
           stub_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/images.lock.json"))["node"])')
           docker pull --platform linux/amd64 "$pg_image"
@@ -750,6 +791,8 @@ jobs:
         run: python3 scripts/ci/check-excluded-history.py
       - name: Pinned gitleaks; full reachable history, forbidden audit excluded before reading
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sh scripts/ci/install-oci-scanner.sh gitleaks "$RUNNER_TEMP/gitleaks"
@@ -800,6 +843,13 @@ jobs:
           node-version: '24.21.0'
       - name: Upgrade global npm from the verified archive before workload
         run: python3 scripts/ci/install-npm.py
+      - name: Verify signed support image provenance before export
+        if: matrix.role != 'ingress'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IMAGE=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["${{ matrix.role }}"])')
+          python3 -B scripts/ci/sec02-provenance.py --role "${{ matrix.role }}" --reference "$IMAGE"
       - name: Export exact pinned amd64 artifact without registry writes
         run: |
           bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-support-${{ matrix.role }}"
@@ -919,7 +969,7 @@ jobs:
           retention-days: 14
   gate:
     if: always()
-    needs: [pr-fast-backend, backend, frontend, configuration, image-build, provenance-pair, base-image-scan, security, secrets, support-images, policy-coverage]
+    needs: [sec02-provenance, pr-fast-backend, backend, frontend, configuration, image-build, provenance-pair, base-image-scan, security, secrets, support-images, policy-coverage]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     env:

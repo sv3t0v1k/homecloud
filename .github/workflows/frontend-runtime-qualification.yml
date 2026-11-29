@@ -15,6 +15,10 @@ jobs:
   qualify:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     steps:
       - name: Initialize retained evidence
         run: |
@@ -50,10 +54,15 @@ jobs:
           python3 -c 'import json,os; d=json.load(open("scripts/ci/images.lock.json")); f=open(os.environ["GITHUB_OUTPUT"],"a"); [f.write(k+"="+d[k]+"\n") for k in ("node","nginx")]'
           git rev-parse HEAD > evidence/source-sha.txt
 
+      - name: Проверить подпись BuildKit до запуска builder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
+
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02-buildkit@sha256:cd50bcd8315282a6e05a6b1758426fca5fccaf4a136be129e96977f11b57504e
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
 
       - name: Build linux/amd64 OCI without publishing
         id: build

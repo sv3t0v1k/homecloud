@@ -68,7 +68,7 @@ test('every full-route PR reaches read-only exact-HEAD native recovery', () => {
     if: "github.event_name == 'pull_request' && needs.recovery-scope.outputs.mode == 'full'",
     uses: './.github/workflows/recovery-native.yml',
     with: { source_sha: '${{ github.event.pull_request.head.sha }}' },
-    permissions: { contents: 'read' },
+    permissions: { contents: 'read', packages: 'read', attestations: 'read' },
   });
 
   const recovery = read('recovery-native.yml');

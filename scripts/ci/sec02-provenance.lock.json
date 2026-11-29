@@ -1,0 +1,68 @@
+{
+  "build_source_commit": "f7fb1e214963de04b33e7ba008b7f48b36824a4e",
+  "build_workflow": "sv3t0v1k/homecloud/.github/workflows/sec02-oci-provenance.yml",
+  "build_workflow_sha": "f7fb1e214963de04b33e7ba008b7f48b36824a4e",
+  "images": {
+    "buildkit": {
+      "build_archive_sha256": "962142e193c454d39b0cc33aae45259ef1cb4ee07d181da95d1d9a6068a6e4ec",
+      "build_run_attempt": "1",
+      "build_run_id": "46236710608",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb"
+    },
+    "compose": {
+      "build_archive_sha256": "d513b6a2835f40e481cbfed0911c75480b700c33b9d2f587c5b9567b17d4405c",
+      "build_run_attempt": "1",
+      "build_run_id": "46236710608",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:399a05c256f66ab2ede72efa54b2d57a24ba6a6e9977bcd72ebfc637cc37430a"
+    },
+    "gitleaks": {
+      "build_archive_sha256": "7e30835a305dccd3be50bf9c4c3e997b670d8922b04c65931d28f6c6bb2aba54",
+      "build_run_attempt": "1",
+      "build_run_id": "46236710608",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:64e8e5efeca24fa1d0549897dbf9665517e6377eddfe6b7dc58f3de97c898b53"
+    },
+    "postgres": {
+      "build_archive_sha256": "1d63956b89491e6c072c6058a7f2f603e3ee95860f962a995608bdc53fe2f6b5",
+      "build_run_attempt": "1",
+      "build_run_id": "46236710608",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e"
+    }
+  },
+  "recipe_sha256": {
+    "ops/postgres/sec02/Dockerfile": "ef423bed849cbe2bd5365a9a086ecb20dabeb5262afccb263749ed4573a14bff",
+    "ops/postgres/sec02/build-gosu.sh": "06ac9e027cabc470e74670aae7f24cb7a577a1f1730cec8486f6f8c899c668bd",
+    "ops/postgres/sec02/prepare-context.sh": "6fdc215280cb42cee165a7542c138ac0a6c1315816028c74f9b588500246c535",
+    "scripts/ci/buildkit/Dockerfile": "52b15fd6bd55ad96b7e24d63c8a8d269a4dd02bfb123884f12fa36333e4ca282",
+    "scripts/ci/buildkit/build-runc.sh": "c309a69da9a79dbc352da6a00f7d724f88ca25df2487b964bc17613eaff9a8be",
+    "scripts/ci/buildkit/build.sh": "246bf27a580de06aa556c741ef812a2482cab6e83250bfaa7046270c3cd3601e",
+    "scripts/ci/buildkit/buildkit/go.mod": "1637ce44a6a3b2e9be851286a14af31d2b52cf6306940acb447d0e7df30e3b84",
+    "scripts/ci/buildkit/buildkit/go.sum": "531e8f04269585a18f646509918e4767de9775817c93ccd866617a7fc45808ee",
+    "scripts/ci/buildkit/cni/go.mod": "b0c4514e74c27f6a0a86f98a9dacf4857b5392084688ad3aa75a0b3bc76a18e2",
+    "scripts/ci/buildkit/cni/go.sum": "9fb797985a1c6a41aff52d93183e2b5ef02244a41f162451d338105f860065ea",
+    "scripts/ci/buildkit/runc/Dockerfile": "9e33ca536ec322e5153f4499ed3f4db271c971f2d36443d67479d7de654b9e87",
+    "scripts/ci/buildkit/runc/builder-packages.txt": "4ef11e63f15fc8999f102f8cf06f72de8638b57173bdc3778045c23404a035f0",
+    "scripts/ci/buildkit/runc/go.mod": "cb5c87e186930c8c560d7de402ea7d1ce4a74e00fd2d6ce2b71d4eb473b9e3d2",
+    "scripts/ci/buildkit/runc/go.sum": "1340303edda87843a0636e0a261fe6d7525d40f9bd703dd80392b4676fa84c1e",
+    "scripts/ci/buildkit/runc/source.lock.json": "0e1cd8a95b4255507626214163b4b210589b4807b0dfaf654c1d9238c6b82d03",
+    "scripts/ci/buildkit/source.lock.json": "9c1f06974554dc9ff2b1d96ab6d1f142b3e7d152a7b02138f223e1c7305bdc9a",
+    "scripts/ci/compose/Dockerfile": "ba7e1681afdc2280bf70b6cc536de2f5b26ff2c8ea4a1731fea7b90841c5865a",
+    "scripts/ci/compose/build.sh": "9ea653a59287f9ba3bbf191a30e32cd2ab10a515cea648f8f0cf56d8de18cfe2",
+    "scripts/ci/compose/go.mod": "fb3590b0952da18fa3bae04d4446448324779fd28b45127cb28ce53f599bac97",
+    "scripts/ci/compose/go.sum": "c457253346bb6c9237632eac855e9c04172e877a1d66f553d83d97e91ad55ce1",
+    "scripts/ci/compose/source.lock.json": "964c4e89806f2974399c41f96f6510c3e29505fa6532fd73cebb28822fe53e23",
+    "scripts/ci/gitleaks/Dockerfile": "5512df65370c332874fd48bd1af200c1c6f0cdd2eb2dd607a32aafd930ad6b60",
+    "scripts/ci/gitleaks/build.sh": "c57335c285fc7edcf3302ae5570e7f964d10baf0b6c9c4e9d39e0f88659bb8ea",
+    "scripts/ci/gitleaks/go.mod": "0d21d8af0e74395d5b88a1fd5ca4f421818c45b3f7a2b38100566eeca61ad675",
+    "scripts/ci/gitleaks/go.sum": "2d491d6ab38b4c7eeae4dc0033811dc459b1b1e8a27bc2131a3c5fa55949b8c9",
+    "scripts/ci/gitleaks/source.lock.json": "6cf2a8c50170667d23680cd0dc2b688aaf432395585c67d2266551c375b9a434"
+  },
+  "repository": "sv3t0v1k/homecloud",
+  "repository_id": "1361208027",
+  "schema": 2,
+  "signer_workflow": "sv3t0v1k/homecloud/.github/workflows/sec02-oci-transfer.yml",
+  "signer_workflow_sha": "9c85f9d9c112143931d6d0cce061fd7006a45c68",
+  "source_ref": "refs/heads/безопасность-окружения-и-политика",
+  "transfer_run_attempt": "1",
+  "transfer_run_id": "46240164256",
+  "transfer_source_commit": "9c85f9d9c112143931d6d0cce061fd7006a45c68"
+}

@@ -35,6 +35,18 @@ if [ -n "$EXPECTED_BACKEND_ID" ]; then
 fi
 case "$PLATFORM" in linux/arm64|linux/amd64) ;; *) exit 1 ;; esac
 
+COMPOSE_IMAGE=$(python3 - <<'PY'
+from pathlib import Path
+import re
+source = Path('scripts/ci/restore-e2e-runner.Dockerfile').read_text()
+images = re.findall(r'^FROM --platform=linux/amd64 (ghcr\.io/sv3t0v1k/homecloud-sec02c-compose@sha256:[0-9a-f]{64}) AS sec02-compose-amd64$', source, re.M)
+if len(images) != 1:
+    raise SystemExit('Expected one pinned Compose image in restore runner')
+print(images[0])
+PY
+)
+python3 -B scripts/ci/sec02-provenance.py --role compose --reference "$COMPOSE_IMAGE"
+
 # No host socket/data/source bind mounts are passed into the test container.
 docker info >/dev/null
 engine_platform="$(docker info --format '{{.OSType}}/{{.Architecture}}')"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real disposable PostgreSQL/files backup drill; never uses HomeCloud images."""
+"""Real disposable PostgreSQL/files backup drill with a pinned SEC-02 image."""
 import gzip
 import hashlib
 import importlib.util
@@ -14,7 +14,7 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = 'ghcr.io/sv3t0v1k/homecloud-sec02-postgres@sha256:fbf91774bc5574e34be7404e234da57791fcd6ff9dbc7bd96625eaf2fdddf0ab'
+IMAGE = 'ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e'
 BACKUP_ID = '20261103_000000_1234abcd'
 DB_USER = 'hc_dr'
 DB_NAME = 'hc_dr'
@@ -62,6 +62,8 @@ def sha(raw):
 def main():
     if sys.platform != 'linux':
         raise RuntimeError('Linux-only disposable host drill')
+    subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/ci/sec02-provenance.py'), '--role', 'postgres', '--reference', IMAGE],
+                   check=True, cwd=ROOT)
     spec = importlib.util.spec_from_file_location('phase3_installer', ROOT / 'deploy/linux/test-channel.py')
     installer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(installer)

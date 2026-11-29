@@ -202,6 +202,7 @@ class Qualification:
         pg_reference = "postgres:16-alpine"
         if self.arch == "amd64":
             pg_reference = json.loads((ROOT / "scripts/ci/production-images.lock.json").read_text())["postgres"]
+            self.command(["python3", "-B", "scripts/ci/sec02-provenance.py", "--role", "postgres", "--reference", pg_reference])
             self.command(["docker", "pull", "--platform", self.platform, pg_reference])
         self.pg_image = self.image(pg_reference)
         self.prepare_tooling()
@@ -209,6 +210,12 @@ class Qualification:
     def prepare_tooling(self):
         self.report["tooling_platform"] = TOOLING_PLATFORM
         with (ROOT / "scripts/ci/restore-e2e-runner.Dockerfile").open("rb") as dockerfile:
+            source = dockerfile.read().decode("utf-8")
+            images = re.findall(r"ghcr\.io/sv3t0v1k/homecloud-sec02c-compose@sha256:[0-9a-f]{64}", source)
+            if len(images) != 1:
+                raise ValueError("Expected one pinned Compose image in restore runner")
+            self.command(["python3", "-B", "scripts/ci/sec02-provenance.py", "--role", "compose", "--reference", images[0]])
+            dockerfile.seek(0)
             self.command(["docker", "build", "--platform", TOOLING_PLATFORM,
                           "-t", "homecloud-restore-e2e-runner:local", "-"], stdin=dockerfile)
         context = module("qualification_context", ROOT / "scripts/ci/restore-e2e-context.py")

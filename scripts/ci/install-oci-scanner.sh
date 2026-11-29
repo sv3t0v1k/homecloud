@@ -12,12 +12,12 @@ case "$tool" in
     expected_sha256=''
     ;;
   gitleaks)
-    image='ghcr.io/sv3t0v1k/homecloud-sec02-gitleaks@sha256:e86133002f108ce5e58225e0bda5613b42fb58ad7e0f136161a8fa67e3ab6257'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:64e8e5efeca24fa1d0549897dbf9665517e6377eddfe6b7dc58f3de97c898b53'
     binary='/usr/bin/gitleaks'
     expected_sha256='b37d4b1499ebfa3281183e357c21dd8e1f678d9760ff1508a6cab9e1585668ea'
     ;;
   compose)
-    image='ghcr.io/sv3t0v1k/homecloud-sec02-compose@sha256:90572c9597798a70d6d96ccdcebd68a90ed58050730d4f27d63379fb53a3ed28'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:399a05c256f66ab2ede72efa54b2d57a24ba6a6e9977bcd72ebfc637cc37430a'
     binary='/docker-compose'
     expected_sha256='a9e710eba0ded73a609b47c9c9383711686778acf8aed71407850c14a627287d'
     ;;
@@ -29,6 +29,12 @@ esac
 
 [ -n "$target" ] && [ ! -e "$target" ] && [ ! -L "$target" ]
 mkdir -p "$(dirname "$target")"
+
+case "$tool" in
+  gitleaks|compose)
+    python3 -B "$(dirname "$0")/sec02-provenance.py" --role "$tool" --reference "$image"
+    ;;
+esac
 
 # Docker validates immutable manifest and layer digests.
 docker pull --platform linux/amd64 "$image"
