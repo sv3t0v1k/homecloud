@@ -301,6 +301,16 @@ class ReleaseTests(unittest.TestCase):
     def test_valid_candidate(self):
         r.shape(self.manifest())
 
+    def test_release_rejects_missing_security_tool_source_hash(self):
+        for name in ('scripts/ci/qualify-apt-tool.sh', 'scripts/ci/install-oci-scanner.sh'):
+            with self.subTest(missing=name):
+                candidate = self.manifest()
+                self.assertIn(name, candidate['source_files'])
+                del candidate['source_files'][name]
+                candidate['manifest_sha256'] = r.identity(candidate)
+                with self.assertRaisesRegex(ValueError, 'incomplete source contract'):
+                    r.shape(candidate)
+
     def test_broken_identity(self):
         value = self.manifest()
         value['tag'] = 'v0.9.1-beta.2'
