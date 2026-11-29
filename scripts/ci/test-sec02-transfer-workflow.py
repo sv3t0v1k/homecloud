@@ -19,6 +19,7 @@ def validate(text):
                   "--signer-digest \"$BUILD_SHA\"", "--source-digest \"$BUILD_SHA\"",
                   "--deny-self-hosted-runners", "--preserve-digests", "build_archive_sha256",
                   "build_manifest_digest", "build_run_id", "recipe_sha256", "homecloud-sec02c-$ROLE",
+                  "Authenticated registry blob digest mismatch", "config.get('architecture') != 'amd64'",
                   "predicate-type: https://github.com/sv3t0v1k/homecloud/attestations/sec02-oci-transfer/v1"):
         if value not in text:
             raise ValueError("missing signed archive/transfer binding: " + value)

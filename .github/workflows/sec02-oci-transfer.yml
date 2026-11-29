@@ -154,13 +154,36 @@ jobs:
           test "sha256:$(sha256sum "$RUNNER_TEMP/registry-manifest.json" | cut -d' ' -f1)" = "$digest"
           skopeo copy --preserve-digests --override-os linux --override-arch amd64 \
             "docker://$image@$digest" "oci-archive:$RUNNER_TEMP/roundtrip.oci.tar"
-          python3 -B scripts/ci/sec02-build-evidence.py --role "$ROLE" --source "$BUILD_SHA" \
-            --archive "$RUNNER_TEMP/roundtrip.oci.tar" --output "$RUNNER_TEMP/roundtrip.json"
-          python3 - "$RUNNER_TEMP/sec02-built/$ROLE.build.json" "$RUNNER_TEMP/roundtrip.json" <<'PY'
-          import json, sys
-          build, fetched = [json.load(open(path)) for path in sys.argv[1:]]
-          if fetched['manifest_digest'] != build['manifest_digest'] or fetched['platform'] != build['platform']:
-              raise SystemExit('Authenticated registry blob roundtrip mismatch')
+          python3 - "$RUNNER_TEMP/sec02-built/$ROLE.build.json" "$RUNNER_TEMP/roundtrip.oci.tar" <<'PY'
+          import hashlib, json, pathlib, sys, tarfile
+          build = json.load(open(sys.argv[1]))
+          with tarfile.open(sys.argv[2], 'r') as archive:
+              names = archive.getnames()
+              if len(names) != len(set(names)) or any(name.startswith('/') or '..' in pathlib.PurePosixPath(name).parts for name in names):
+                  raise SystemExit('Unsafe authenticated registry archive')
+              def blob(digest):
+                  if not isinstance(digest, str) or not digest.startswith('sha256:') or len(digest) != 71:
+                      raise SystemExit('Invalid authenticated registry blob digest')
+                  member = archive.getmember('blobs/sha256/' + digest[7:])
+                  if not member.isfile():
+                      raise SystemExit('Non-file authenticated registry blob')
+                  with archive.extractfile(member) as stream:
+                      data = stream.read()
+                  if hashlib.sha256(data).hexdigest() != digest[7:]:
+                      raise SystemExit('Authenticated registry blob digest mismatch')
+                  return data
+              index = json.load(archive.extractfile('index.json'))
+              manifests = index.get('manifests')
+              if not isinstance(manifests, list) or len(manifests) != 1 or manifests[0].get('digest') != build['manifest_digest']:
+                  raise SystemExit('Authenticated registry manifest mismatch')
+              manifest = json.loads(blob(build['manifest_digest']))
+              config = json.loads(blob(manifest['config']['digest']))
+              if config.get('os') != 'linux' or config.get('architecture') != 'amd64':
+                  raise SystemExit('Authenticated registry platform mismatch')
+              if not manifest.get('layers'):
+                  raise SystemExit('Empty authenticated registry image')
+              for layer in manifest['layers']:
+                  blob(layer['digest'])
           PY
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
