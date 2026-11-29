@@ -120,6 +120,8 @@ os.execv(sys.executable, [sys.executable, *args])
         self.assertIn("--strict", runs[0])
         self.assertNotIn("--privileged", runs[1])
         self.assertIn("--privileged", runs[2])
+        self.assertEqual(runs[1][runs[1].index('--entrypoint') + 2], runs[2][-1])
+        self.assertRegex(runs[2][-1], r'^sha256:[a-f0-9]{64}$')
         self.assertIn("--cgroupns=private", runs[2])
         self.assertIn("HOMECLOUD_E2E_ENCRYPTED=1", runs[2])
         for call in runs[1:]:

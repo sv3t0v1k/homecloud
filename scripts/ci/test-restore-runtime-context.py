@@ -79,6 +79,7 @@ class ContextTests(unittest.TestCase):
                 if member.isdir():
                     self.assertEqual(member.mode, 0o755)
             self.assertIn("scripts/ci/restore-runtime-preflight.py", members)
+            self.assertIn("scripts/ci/skopeo-closure.py", members)
         # Packaging must not chmod/chown the actual Mac working tree.
         self.assertEqual(stat.S_IMODE(self.helper.stat().st_mode), 0o666)
 
@@ -145,8 +146,35 @@ class ContextTests(unittest.TestCase):
         self.assertLess(entrypoint.index("python3 -B scripts/ci/restore-runtime-preflight.py"),
                         entrypoint.index("dockerd \\\n"))
         launcher = (ROOT / "scripts/ci/run-restore-e2e-local.sh").read_text()
-        self.assertLess(launcher.index("--entrypoint python3 homecloud-restore-e2e-runtime:local"),
+        self.assertLess(launcher.index('--entrypoint python3 "$RUNTIME_IMAGE_ID"'),
                         launcher.index("docker save "))
+
+    def test_recovery_age_checks_both_executables_and_installed_dependencies(self):
+        closure = load('skopeo-closure')
+        packages = 'age\t1\tamd64\tinstalled\t\tlibc6\t\tno\nlibc6\t2\tamd64\tinstalled\t\t\t\tsame\n'
+
+        def query(argv):
+            if argv[0] == 'dpkg':
+                return SimpleNamespace(stdout='amd64\n')
+            if argv[1] == '-W':
+                return SimpleNamespace(stdout=packages)
+            return SimpleNamespace(stdout='age: ' + argv[-1] + '\n')
+
+        with patch.object(closure, 'run', side_effect=query), \
+             patch.object(closure, 'elf_owners', return_value=[]), \
+             patch.object(closure, 'sha256', return_value='a' * 64), \
+             patch.object(preflight, 'elf_architecture', return_value='amd64'), \
+             patch.object(Path, 'resolve', autospec=True, side_effect=lambda path, **_: path), \
+             patch.object(preflight.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name):
+            report = preflight.inspect_age_closure('linux/amd64', closure)
+            self.assertEqual(set(report['executables']), {'age', 'age-keygen'})
+            self.assertEqual([row['name'] for row in report['packages']], ['age', 'libc6'])
+            packages = packages.splitlines()[0]
+            with self.assertRaisesRegex(ValueError, 'Unresolved installed dependency'):
+                preflight.inspect_age_closure('linux/amd64', closure)
+            with patch.object(preflight.shutil, 'which', side_effect=['/usr/bin/age', '/tmp/age-keygen']):
+                with self.assertRaisesRegex(ValueError, 'Unexpected recovery age executable: age-keygen'):
+                    preflight.inspect_age_closure('linux/amd64', closure)
 
     def fake_elf(self, name, machine=183):
         binary = self.root / name

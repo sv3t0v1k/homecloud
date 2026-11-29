@@ -107,11 +107,14 @@ docker run --rm --pull=never --platform "$PLATFORM" --network none --cap-drop AL
 # A Docker build context is a test artifact, never another Git checkout.
 python3 -B scripts/ci/restore-e2e-context.py | docker build --pull=false --network none \
   --platform "$TOOL_PLATFORM" -t homecloud-restore-e2e-runtime:local -
+RUNTIME_IMAGE_ID="$(docker image inspect homecloud-restore-e2e-runtime:local --format '{{.Id}}')"
+valid_image_id "$RUNTIME_IMAGE_ID" || exit 1
+echo "Recovery runtime image ID: $RUNTIME_IMAGE_ID"
 
 # Check the actual image, unprivileged and without mounts, before nested dockerd.
-docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --pull=never --network none --cap-drop ALL --security-opt no-new-privileges \
   -e "HOMECLOUD_E2E_PLATFORM=$PLATFORM" \
-  --platform "$TOOL_PLATFORM" --entrypoint python3 homecloud-restore-e2e-runtime:local \
+  --platform "$TOOL_PLATFORM" --entrypoint python3 "$RUNTIME_IMAGE_ID" \
   -B /opt/homecloud/scripts/ci/restore-runtime-preflight.py
 
 # Docker's classic archive preserves tags only for named exports.
@@ -120,7 +123,7 @@ test "$(docker image inspect homecloud-restore-e2e-backend:local --format '{{.Id
 test "$(docker image inspect "$STUB_IMAGE" --format '{{.Id}}')" = "$STUB_IMAGE_ID"
 
 docker save homecloud-restore-e2e-backend:local postgres:16-alpine "$STUB_IMAGE" \
-  | docker run --rm -i --privileged --cgroupns=private --network none \
+  | docker run --rm --pull=never -i --privileged --cgroupns=private --network none \
       --platform "$TOOL_PLATFORM" \
       -e "HOMECLOUD_E2E_STUB_IMAGE=$STUB_IMAGE" \
       -e "HOMECLOUD_E2E_STUB_IMAGE_ID=$STUB_IMAGE_ID" \
@@ -131,4 +134,4 @@ docker save homecloud-restore-e2e-backend:local postgres:16-alpine "$STUB_IMAGE"
       -e "HOMECLOUD_E2E_PLATFORM=$PLATFORM" \
       --mount type=volume,dst=/var/lib/docker,volume-nocopy \
       --mount type=volume,dst=/tmp,volume-nocopy \
-      homecloud-restore-e2e-runtime:local
+      "$RUNTIME_IMAGE_ID"
