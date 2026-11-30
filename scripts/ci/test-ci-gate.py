@@ -61,5 +61,45 @@ class GateTests(unittest.TestCase):
             gate.validate(self.results(), 'diagnostic')
 
 
+
+    def test_v3_requires_exact_job_set(self):
+        results = {
+            name: {'result': 'success'}
+            for name in gate.REQUIRED_V3
+        }
+        gate.validate(results, 'release-v3')
+
+        self.assertNotIn('base-image-scan', results)
+
+        for name in results:
+            with self.subTest(missing=name):
+                damaged = dict(results)
+                damaged.pop(name)
+
+                with self.assertRaises(ValueError):
+                    gate.validate(damaged, 'release-v3')
+
+        for name in ('base-image-scan', 'unexpected'):
+            with self.subTest(extra=name):
+                damaged = dict(results)
+                damaged[name] = {'result': 'success'}
+
+                with self.assertRaises(ValueError):
+                    gate.validate(damaged, 'release-v3')
+
+    def test_v3_never_accepts_failed_or_skipped_required_job(self):
+        for name in gate.REQUIRED_V3:
+            for status in ('failure', 'cancelled', 'skipped', None):
+                with self.subTest(job=name, status=status):
+                    results = {
+                        key: {'result': 'success'}
+                        for key in gate.REQUIRED_V3
+                    }
+                    results[name]['result'] = status
+
+                    with self.assertRaises(ValueError):
+                        gate.validate(results, 'release-v3')
+
+
 if __name__ == '__main__':
     unittest.main()

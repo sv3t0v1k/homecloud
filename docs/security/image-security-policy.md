@@ -1,5 +1,37 @@
 # Image Security Policy — D5.1.5
 
+## CI-SIMPLIFY — сокращённая квалификация RELEASE v3
+
+Владелец согласовал переход от qualification v2 к v3.
+Переход вступает в действие после интеграции и приёмки.
+
+Обязательные объекты v3: backend, frontend, PostgreSQL,
+ingress и BuildKit. Все пять проходят exact-artifact
+qualification, включая свежий scan, digest binding,
+проверку источника и блокировку HIGH/CRITICAL.
+
+Четыре cached dependency/builder stages, семнадцать
+CI environment records и четыре raw base diagnostics
+больше не являются обязательным coverage каждого релиза.
+
+Проверки npm audit, Gitleaks, SEC-02 signed OCI provenance,
+runtime smoke, точного release commit и тега сохраняются.
+
+Строгая квалификация apt-инструментов и доверенного
+контура публикации также сохраняется. Публикация использует
+те же квалифицированные OCI-архивы без пересборки.
+
+PASS/COVERED формата v3 означает покрытие пяти
+обязательных артефактов, а не прежнее покрытие v2.
+Индивидуальные CVE exceptions не вводятся.
+Production readiness не заявляется.
+
+Следующие исторические разделы сохраняют описание v2.
+Их требования о 17 environments, cached stages
+и raw base diagnostics не применяются к v3 после
+завершения согласованного перехода.
+
+
 Дата: 2026-10-19. **BLOCKED; Production NO_GO.** Владелец одобрил отдельную границу риска для GitHub-hosted runner. Ни одного индивидуального CVE disposition/исключения не принято.
 
 Локальный CI Reset v1 от 2026-10-25 добавляет отдельный `pr-fast-backend` job.

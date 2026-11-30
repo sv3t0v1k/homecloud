@@ -8,19 +8,106 @@ const root = path.resolve(__dirname, '../..');
 const read = name => yaml.load(fs.readFileSync(path.join(root, '.github/workflows', name), 'utf8'));
 const workflow = read('ci.yml');
 
-test('all actual environment qualification jobs bootstrap the pinned global npm', () => {
-  for (const [name, job] of Object.entries(workflow.jobs)) {
-    const steps = job.steps || [];
-    const scan = steps.findIndex(step => (step.run || '').includes('sh scripts/ci/scan-environment.sh'));
-    if (scan < 0) continue;
-    const bootstrap = steps.findIndex(step => step.run === 'python3 scripts/ci/install-npm.py');
-    assert.ok(bootstrap >= 0 && bootstrap < scan, name);
-    if (!job.container) {
-      const runtime = steps.findIndex(step => step.uses === 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020');
-      assert.ok(runtime >= 0 && runtime < bootstrap, name);
-      assert.equal(steps[runtime].with['node-version'], '24.21.0', name);
-    }
+test('RELEASE v3 retains pinned npm in actual dependency jobs', () => {
+  for (const name of ['pr-fast-backend', 'backend', 'frontend', 'security']) {
+    const steps = workflow.jobs[name].steps;
+    const runtime = steps.findIndex(step =>
+      (step.uses || '').startsWith('actions/setup-node@')
+    );
+    const bootstrap = steps.findIndex(step =>
+      step.run === 'python3 scripts/ci/install-npm.py'
+    );
+    const install = steps.findIndex(step =>
+      (step.run || '').startsWith('npm ci ')
+    );
+
+    assert.ok(runtime >= 0 && runtime < bootstrap, name);
+    assert.ok(bootstrap >= 0 && bootstrap < install, name);
+    assert.equal(steps[runtime].with['node-version'], '24.21.0');
   }
+});
+
+test('RELEASE v3 has exact artifact coverage without legacy environment scans', () => {
+  const jobs = workflow.jobs;
+
+  assert.deepEqual(Object.keys(jobs).sort(), [
+    'backend',
+    'configuration',
+    'frontend',
+    'gate',
+    'image-build',
+    'policy-coverage',
+    'pr-fast-backend',
+    'provenance-pair',
+    'sec02-provenance',
+    'secrets',
+    'security',
+    'support-images',
+  ].sort());
+
+  for (const [name, job] of Object.entries(jobs)) {
+    assert.equal(job['continue-on-error'], undefined, name);
+
+    const runs = (job.steps || [])
+      .map(step => step.run || '').join('\n');
+
+    assert.doesNotMatch(runs, /scan-environment\.sh/, name);
+    assert.doesNotMatch(runs, /qualify-stages\.sh/, name);
+  }
+
+  assert.deepEqual(
+    jobs.gate.needs.slice().sort(),
+    Object.keys(jobs).filter(name => name !== 'gate').sort()
+  );
+
+  const collector = jobs['policy-coverage'];
+  const qualify = collector.steps.find(step =>
+    (step.run || '').includes('scripts/ci/policy-coverage.py')
+  );
+
+  assert.ok(qualify);
+  assert.match(qualify.run, /--profile release --contract v3/);
+  assert.equal(qualify['continue-on-error'], undefined);
+
+  const names = collector.steps
+    .filter(step => (step.uses || '').startsWith('actions/download-artifact@'))
+    .map(step => step.with.name);
+
+  for (const name of [
+    'image-scan-backend',
+    'image-scan-frontend',
+    'production-binding-backend',
+    'production-binding-frontend',
+    'support-image-postgres',
+    'support-image-ingress',
+    'support-image-buildkit',
+    'offline-provenance-backend',
+    'offline-provenance-frontend',
+  ]) {
+    assert.ok(
+      names.includes(name + '-${{ github.run_attempt }}'),
+      name
+    );
+  }
+
+  assert.equal(names.length, 9);
+  assert.match(
+    jobs.gate.steps.find(step => step.name === 'Require every gate').run,
+    /--profile release-v3/
+  );
+
+  const publisher = read('release.yml');
+
+  assert.deepEqual(
+    publisher.jobs.images.needs,
+    ['validate', 'ci']
+  );
+
+  assert.ok(
+    publisher.jobs.images.steps.some(step =>
+      (step.run || '').includes('homecloud-production-qualification-v3')
+    )
+  );
 });
 
 test('reusable secrets gate validates excluded history before a full reachable history scan', () => {

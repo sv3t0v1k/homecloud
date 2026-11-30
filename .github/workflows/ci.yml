@@ -30,8 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Verify exact qualification source
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+          QUALIFICATION_PROFILE: ${{ inputs.qualification_profile }}
+        run: |
+          test "$QUALIFICATION_PROFILE" = release
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
       - name: Verify signed build-time provenance before OCI service startup
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,12 +54,10 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
-      - name: Record hosted backend OS before workload
-        run: python3 scripts/ci/environment-evidence.py baseline
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.21.0'
@@ -126,18 +132,6 @@ jobs:
           path: backend/.ci-reports/backend-unit-tests.json
           if-no-files-found: error
           retention-days: 14
-      - name: Mandatory actual fast backend environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "pr-fast-backend" "backend" "environment-pr-fast-backend"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-pr-fast-backend-${{ github.run_attempt }}
-          path: environment-pr-fast-backend
-          if-no-files-found: error
-          retention-days: 14
   backend:
     needs: sec02-provenance
     runs-on: ubuntu-24.04
@@ -157,12 +151,10 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
-      - name: Record hosted backend OS before workload
-        run: python3 scripts/ci/environment-evidence.py baseline
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.21.0'
@@ -214,15 +206,6 @@ jobs:
       - run: python3 scripts/ci/test-trivy-archive.py
       - run: python3 scripts/ci/test-test-routing.py
       - run: python3 scripts/ci/test-audit-domains.py
-      - name: Retain actual CI toolchain inventory after apt changes
-        run: dpkg-query -W -f='${binary:Package}\t${Version}\n' > ci-toolchain-packages.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: ci-toolchain-packages-${{ github.run_attempt }}
-          path: ci-toolchain-packages.txt
-          if-no-files-found: error
-          retention-days: 14
       - name: Bind disposable PostgreSQL service
         shell: bash
         env:
@@ -252,25 +235,13 @@ jobs:
           path: backend/.ci-reports/backend-integration-tests.json
           if-no-files-found: error
           retention-days: 14
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "backend" "backend" "environment-backend"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-backend-${{ github.run_attempt }}
-          path: environment-backend
-          if-no-files-found: error
-          retention-days: 14
   frontend:
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
@@ -298,25 +269,13 @@ jobs:
           path: frontend-tests.json
           if-no-files-found: error
           retention-days: 14
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "frontend" "frontend" "environment-frontend"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-frontend-${{ github.run_attempt }}
-          path: environment-frontend
-          if-no-files-found: error
-          retention-days: 14
   configuration:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
@@ -376,19 +335,6 @@ jobs:
           python3 scripts/tests/test-restore-preflight.py
           python3 scripts/tests/test-restore-cleanup.py
           python3 scripts/tests/test-restore-health.py
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          python3 -c "import os,json; temp=os.environ['RUNNER_TEMP']; print(json.dumps([dict(id='compose', path=temp+'/homecloud-compose-bin/docker-compose', version_args=['version','--short'])]))" > "$RUNNER_TEMP/environment-tools.json"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "configuration" "none" "environment-configuration" "$RUNNER_TEMP/environment-tools.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-configuration-${{ github.run_attempt }}
-          path: environment-configuration
-          if-no-files-found: error
-          retention-days: 14
   image-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -399,7 +345,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
@@ -572,35 +518,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
-      - name: Qualify actual cached dependency and builder stages
-        if: always() && steps.offline.outcome == 'success'
-        run: |
-          sh scripts/ci/qualify-stages.sh "$RUNNER_TEMP/homecloud-trivy/trivy" "${{ matrix.component }}" "$(git rev-parse HEAD)" "stages-${{ matrix.component }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: stage-scans-${{ matrix.component }}-${{ github.run_attempt }}
-          path: stages-${{ matrix.component }}
-          if-no-files-found: error
-          retention-days: 14
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        env:
-          IMAGE_SCANNER_INSTALL_RESULT: ${{ steps.scanner.outcome }}
-        run: |
-          if [ "$IMAGE_SCANNER_INSTALL_RESULT" != "success" ]; then
-            sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/homecloud-trivy"
-          fi
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy" "$RUNNER_TEMP/homecloud-trivy"
-          python3 -c "import os,json; temp=os.environ['RUNNER_TEMP']; print(json.dumps([dict(id='image-trivy', path=temp+'/homecloud-trivy/trivy')]))" > "$RUNNER_TEMP/environment-tools.json"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "image-build-${{ matrix.component }}" "none" "environment-image-build-${{ matrix.component }}" "$RUNNER_TEMP/environment-tools.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-image-build-${{ matrix.component }}-${{ github.run_attempt }}
-          path: environment-image-build-${{ matrix.component }}
-          if-no-files-found: error
-          retention-days: 14
   provenance-pair:
     if: always()
     needs: [image-build]
@@ -609,15 +526,10 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Upgrade global npm from the verified archive before workload
-        run: python3 scripts/ci/install-npm.py
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: offline-provenance-backend-${{ github.run_attempt }}
@@ -636,70 +548,6 @@ jobs:
           path: provenance-dry-run.json
           if-no-files-found: error
           retention-days: 14
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "provenance-pair" "none" "environment-provenance-pair"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-provenance-pair-${{ github.run_attempt }}
-          path: environment-provenance-pair
-          if-no-files-found: error
-          retention-days: 14
-  base-image-scan:
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' || inputs.qualification_profile == 'release' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 110
-    strategy:
-      fail-fast: false
-      matrix:
-        base: [node, nginx, postgres, node-ci]
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Remove unused hosted .NET SDK before workload; retain evidence
-        run: python3 scripts/ci/minimize-runner.py
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Upgrade global npm from the verified archive before workload
-        run: python3 scripts/ci/install-npm.py
-      - name: Install checksum-pinned scanner
-        run: sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/homecloud-trivy"
-      - name: Scan pinned linux/amd64 base, including unfixed vulnerabilities
-        env:
-          BASE: ${{ matrix.base }}
-        run: |
-          if [ "$BASE" = node-ci ]; then
-            IMAGE=node:24.21.0-bookworm-slim@sha256:51b1100cc2a83d370c6a60952e3f2989c8a43159d0e38586e090f3b3326efefd
-          else
-            IMAGE=$(python3 -c 'import json,os; print(json.load(open("scripts/ci/images.lock.json"))[os.environ["BASE"]])')
-          fi
-          sh scripts/ci/scan-image.sh "$RUNNER_TEMP/homecloud-trivy/trivy" remote "$IMAGE" "image-base-$BASE.json" diagnostic
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: image-scan-base-${{ matrix.base }}-${{ github.run_attempt }}
-          path: image-base-${{ matrix.base }}*.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy" "$RUNNER_TEMP/homecloud-trivy"
-          python3 -c "import os,json; temp=os.environ['RUNNER_TEMP']; print(json.dumps([dict(id='image-trivy', path=temp+'/homecloud-trivy/trivy')]))" > "$RUNNER_TEMP/environment-tools.json"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "base-${{ matrix.base }}" "none" "environment-base-${{ matrix.base }}" "$RUNNER_TEMP/environment-tools.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-base-${{ matrix.base }}-${{ github.run_attempt }}
-          path: environment-base-${{ matrix.base }}
-          if-no-files-found: error
-          retention-days: 14
   security:
     runs-on: ubuntu-24.04
     timeout-minutes: 110
@@ -710,7 +558,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
@@ -744,25 +592,13 @@ jobs:
             audit-domains-${{ matrix.component }}.json
           if-no-files-found: error
           retention-days: 14
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "security-${{ matrix.component }}" "${{ matrix.component }}" "environment-security-${{ matrix.component }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-security-${{ matrix.component }}-${{ github.run_attempt }}
-          path: environment-security-${{ matrix.component }}
-          if-no-files-found: error
-          retention-days: 14
   secrets:
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
@@ -796,19 +632,6 @@ jobs:
           path: ${{ runner.temp }}/gitleaks-evidence
           if-no-files-found: error
           retention-days: 90
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy"
-          python3 -c "import os,json; temp=os.environ['RUNNER_TEMP']; print(json.dumps([dict(id='gitleaks', path=temp+'/gitleaks', version_args=['version'])]))" > "$RUNNER_TEMP/environment-tools.json"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "secrets" "none" "environment-secrets" "$RUNNER_TEMP/environment-tools.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-secrets-${{ github.run_attempt }}
-          path: environment-secrets
-          if-no-files-found: error
-          retention-days: 14
   support-images:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -819,7 +642,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
@@ -893,37 +716,50 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
-      - name: Mandatory actual CI environment qualification
-        if: always()
-        run: |
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/environment-trivy" "$RUNNER_TEMP/homecloud-trivy"
-          python3 -c "import os,json; temp=os.environ['RUNNER_TEMP']; print(json.dumps([dict(id='image-trivy', path=temp+'/homecloud-trivy/trivy')]))" > "$RUNNER_TEMP/environment-tools.json"
-          sh scripts/ci/scan-environment.sh "$RUNNER_TEMP/environment-trivy/trivy" "support-${{ matrix.role }}" "none" "environment-support-${{ matrix.role }}" "$RUNNER_TEMP/environment-tools.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: environment-support-${{ matrix.role }}-${{ github.run_attempt }}
-          path: environment-support-${{ matrix.role }}
-          if-no-files-found: error
-          retention-days: 14
   policy-coverage:
     if: always()
-    needs: [pr-fast-backend, backend, frontend, configuration, image-build, provenance-pair, base-image-scan, security, secrets, support-images]
+    needs: [pr-fast-backend, backend, frontend, configuration, image-build, provenance-pair, security, secrets, support-images]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      QUALIFICATION_PROFILE: ${{ inputs.qualification_profile == 'release' && 'release' || github.event_name == 'pull_request' && 'pull-request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || 'invalid' }}
+      QUALIFICATION_PROFILE: ${{ inputs.qualification_profile }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: '{image-scan-*,production-binding-*,support-image-*,stage-scans-*,environment-*}'
-          path: coverage-input
-      - name: Require complete exact-artifact and actual-environment coverage
-        run: python3 scripts/ci/policy-coverage.py --directory coverage-input --source "$(git rev-parse HEAD)" --profile "$QUALIFICATION_PROFILE" --output production-qualification.json
+          name: image-scan-backend-${{ github.run_attempt }}
+          path: coverage-input/image-scan-backend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image-scan-frontend-${{ github.run_attempt }}
+          path: coverage-input/image-scan-frontend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: production-binding-backend-${{ github.run_attempt }}
+          path: coverage-input/production-binding-backend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: production-binding-frontend-${{ github.run_attempt }}
+          path: coverage-input/production-binding-frontend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: support-image-postgres-${{ github.run_attempt }}
+          path: coverage-input/support-image-postgres
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: support-image-ingress-${{ github.run_attempt }}
+          path: coverage-input/support-image-ingress
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: support-image-buildkit-${{ github.run_attempt }}
+          path: coverage-input/support-image-buildkit
+      - name: Require exact RELEASE v3 artifact coverage
+        run: |
+          test "$QUALIFICATION_PROFILE" = release
+          python3 scripts/ci/policy-coverage.py --directory coverage-input --source "$(git rev-parse HEAD)" --profile release --contract v3 --output production-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -954,18 +790,19 @@ jobs:
           retention-days: 14
   gate:
     if: always()
-    needs: [sec02-provenance, pr-fast-backend, backend, frontend, configuration, image-build, provenance-pair, base-image-scan, security, secrets, support-images, policy-coverage]
+    needs: [sec02-provenance, pr-fast-backend, backend, frontend, configuration, image-build, provenance-pair, security, secrets, support-images, policy-coverage]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     env:
-      QUALIFICATION_PROFILE: ${{ inputs.qualification_profile == 'release' && 'release' || github.event_name == 'pull_request' && 'pull-request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || 'invalid' }}
+      QUALIFICATION_PROFILE: ${{ inputs.qualification_profile }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Require every gate
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          python3 scripts/ci/ci-gate.py --profile "$QUALIFICATION_PROFILE" --results "$RESULTS"
+          test "$QUALIFICATION_PROFILE" = release
+          python3 scripts/ci/ci-gate.py --profile release-v3 --results "$RESULTS"

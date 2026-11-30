@@ -7,12 +7,16 @@ import sys
 REQUIRED = {'sec02-provenance', 'pr-fast-backend', 'backend', 'frontend', 'configuration', 'image-build', 'provenance-pair',
             'base-image-scan', 'security', 'secrets', 'support-images', 'policy-coverage'}
 PROFILES = {'pull-request', 'main', 'release'}
+REQUIRED_V3 = REQUIRED - {'base-image-scan'}
 
 
 def validate(results, profile):
-    if profile not in PROFILES:
+    if profile not in PROFILES and profile != 'release-v3':
         raise ValueError('Unknown CI qualification profile')
-    if not isinstance(results, dict) or set(results) != REQUIRED:
+
+    required = REQUIRED_V3 if profile == 'release-v3' else REQUIRED
+
+    if not isinstance(results, dict) or set(results) != required:
         raise ValueError('Required CI job result set is incomplete or unexpected')
     for name, job in results.items():
         if not isinstance(job, dict):

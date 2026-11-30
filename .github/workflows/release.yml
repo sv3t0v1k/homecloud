@@ -100,6 +100,9 @@ jobs:
           path: qualified
       - id: names
         run: echo "repository=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Require RELEASE qualification v3
+        run: |
+          python3 -c 'import json; q=json.load(open("qualified/production-qualification.json")); assert q["format"]=="homecloud-production-qualification-v3", "Unexpected qualification contract"'
       - name: Verify same-run qualified archives before registry access
         env:
           REPOSITORY: ${{ steps.names.outputs.repository }}
@@ -253,6 +256,8 @@ jobs:
           ## Квалификация
           Исходный commit: $COMMIT.
           Предусмотренные релизным workflow тесты, Compose, dependency и secret gates успешно выполнены.
+          Квалификация v3 охватывает четыре production runtime образа и BuildKit.
+          Полное покрытие временных CI environments и cached build stages не заявляется.
           Полная матрица Backup/Restore E2E не входит в обязательную публикацию.
           Эти испытания выполняются отдельно при профильной приёмке.
           Linux/amd64 backend/frontend опубликованы в GHCR и проверены по digest и OCI revision.
