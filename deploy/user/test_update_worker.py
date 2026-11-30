@@ -761,6 +761,150 @@ class DurableAdmissionTests(WorkerCase):
 
 
 
+class RecoveryDeps(FakeDeps):
+    def __init__(self, case):
+        super().__init__()
+
+        self.case = case
+
+        self.roles = ('db', 'backend', 'frontend', 'ingress')
+
+        self.ids = {
+            role: str(index) * 64
+            for index, role in enumerate(self.roles, 1)
+        }
+
+        self.images = {
+            'db': 'ghcr.io/acme/postgres@sha256:' + 'c' * 64,
+            'backend': case.values['RELEASE_BACKEND_IMAGE'],
+            'frontend': case.values['RELEASE_FRONTEND_IMAGE'],
+            'ingress': 'docker.io/library/nginx@sha256:' + 'd' * 64,
+        }
+
+        self.local_ids = {
+            role: 'sha256:' + self.ids[role]
+            for role in self.roles
+        }
+
+        self.overrides = {}
+        self.verified_roles = set()
+
+    def response(self, args, output):
+        self.readonly_calls.append(args)
+        return subprocess.CompletedProcess(
+            args, 0, stdout=output.encode()
+        )
+
+    def run(self, args, **kwargs):
+        args = list(args)
+
+        if 'pkeyutl' in args:
+            return super().run(args, **kwargs)
+
+        if 'compose' in args:
+            index = max(
+                i for i, value in enumerate(args)
+                if value == '-f'
+            ) + 2
+
+            sub = args[index:]
+
+            if sub == ['config', '--format', 'json']:
+                result = {
+                    'name': self.overrides.get(
+                        'project',
+                        self.case.values['COMPOSE_PROJECT_NAME'],
+                    ),
+                    'services': {
+                        role: {
+                            'image': self.images[role],
+                            'platform': 'linux/amd64',
+                        }
+                        for role in self.roles
+                    },
+                }
+
+                return self.response(
+                    args, json.dumps(result)
+                )
+
+            if sub[:3] == ['ps', '--all', '-q']:
+                role = sub[3]
+
+                return self.response(
+                    args,
+                    self.overrides.get(
+                        ('ps', role), self.ids[role]
+                    ),
+                )
+
+            if sub[:2] == ['config', '--hash']:
+                role = sub[2]
+
+                return self.response(
+                    args, role + ' ' + self.ids[role]
+                )
+
+        if 'container' in args and 'inspect' in args:
+            role = next(
+                role for role in self.roles
+                if self.ids[role] == args[-1]
+            )
+
+            labels = {
+                'com.docker.compose.project':
+                    self.case.values['COMPOSE_PROJECT_NAME'],
+                'com.docker.compose.service': role,
+                'com.docker.compose.oneoff': 'False',
+                'com.docker.compose.project.working_dir':
+                    str(self.case.project),
+                'com.docker.compose.project.config_files':
+                    ','.join(
+                        str(self.case.project / name)
+                        for name in worker.RELEASE_COMPOSE_FILES
+                    ),
+                'com.docker.compose.config-hash':
+                    self.ids[role],
+            }
+
+            labels.update(
+                self.overrides.get(('labels', role), {})
+            )
+
+            fields = [
+                self.ids[role],
+                json.dumps(labels),
+                self.overrides.get(
+                    ('reference', role), self.images[role]
+                ),
+                self.local_ids[role],
+                self.overrides.get(
+                    ('state', role),
+                    'running healthy false false',
+                ),
+            ]
+
+            return self.response(args, '\n'.join(fields))
+
+        if 'image' in args and 'inspect' in args:
+            role = next(
+                role for role in self.roles
+                if self.images[role] == args[-1]
+            )
+
+            self.verified_roles.add(role)
+
+            return self.response(
+                args,
+                self.overrides.get(
+                    ('local', role),
+                    self.local_ids[role] + ' linux/amd64',
+                ),
+            )
+
+        return super().run(args, **kwargs)
+
+
 class RecoveryIdentityTests(WorkerCase):
     def prepare_identity(self):
         self.write_installed_lock(tag='v1.1.0')
@@ -794,7 +938,7 @@ class RecoveryIdentityTests(WorkerCase):
         self.env_path.chmod(0o600)
 
     def assert_refused(self, reason):
-        deps = FakeDeps()
+        deps = RecoveryDeps(self)
         before = self.env_path.read_bytes()
 
         with self.assertRaisesRegex(
@@ -818,7 +962,7 @@ class RecoveryIdentityTests(WorkerCase):
             worker.ROOT_GID,
         )
 
-        deps = FakeDeps()
+        deps = RecoveryDeps(self)
 
         result = worker.recovery_admission(deps)
 
@@ -922,7 +1066,7 @@ class RecoveryIdentityTests(WorkerCase):
     def test_database_migration_mismatch_refused(self):
         self.prepare_identity()
 
-        deps = FakeDeps()
+        deps = RecoveryDeps(self)
         deps.actual_migrations.append('UnexpectedMigration')
 
         with self.assertRaisesRegex(
@@ -966,6 +1110,132 @@ class RecoveryIdentityTests(WorkerCase):
             'unsafe recovery runtime environment'
         )
 
+    def test_all_four_services_verified(self):
+        self.prepare_identity()
+
+        deps = RecoveryDeps(self)
+
+        worker.recovery_admission(deps)
+
+        self.assertEqual(
+            deps.verified_roles,
+            {'db', 'backend', 'frontend', 'ingress'},
+        )
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def assert_service_refused(self, overrides, reason):
+        deps = RecoveryDeps(self)
+        deps.overrides.update(overrides)
+
+        before = self.env_path.read_bytes()
+
+        with self.assertRaisesRegex(worker.Refusal, reason):
+            worker.recovery_admission(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+        # No migration SQL may run against a foreign deployment.
+        self.assertFalse(any(
+            call and call[0] == 'exec'
+            for call in deps.readonly_calls
+        ))
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_rendered_compose_project_mismatch(self):
+        self.prepare_identity()
+
+        self.assert_service_refused(
+            {'project': 'foreign-project'},
+            'recovery Compose project mismatch',
+        )
+
+    def test_foreign_container_labels_refused(self):
+        self.prepare_identity()
+
+        cases = {
+            'com.docker.compose.project': 'foreign-project',
+            'com.docker.compose.service': 'foreign-service',
+            'com.docker.compose.oneoff': 'True',
+            'com.docker.compose.project.working_dir': '/foreign',
+            'com.docker.compose.project.config_files': '/foreign.yml',
+        }
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            for key, value in cases.items():
+                with self.subTest(role=role, key=key):
+                    self.assert_service_refused(
+                        {('labels', role): {key: value}},
+                        'recovery Compose label mismatch',
+                    )
+
+    def test_foreign_config_hash_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            with self.subTest(role=role):
+                self.assert_service_refused(
+                    {('labels', role): {
+                        'com.docker.compose.config-hash': 'f' * 64,
+                    }},
+                    'recovery Compose hash mismatch',
+                )
+
+    def test_missing_duplicate_or_shared_container_refused(self):
+        self.prepare_identity()
+
+        for output in (
+            '',
+            '1' * 64 + '\n' + '2' * 64,
+            '1' * 64,
+        ):
+            with self.subTest(output=output):
+                self.assert_service_refused(
+                    {('ps', 'backend'): output},
+                    'expected exactly one recovery container',
+                )
+
+    def test_foreign_db_or_ingress_reference_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'ingress'):
+            with self.subTest(role=role):
+                self.assert_service_refused(
+                    {('reference', role): 'foreign:latest'},
+                    'recovery container image reference mismatch',
+                )
+
+    def test_wrong_local_image_or_architecture_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            for output in (
+                'sha256:' + 'f' * 64 + ' linux/amd64',
+                'sha256:' + RecoveryDeps(self).ids[role] + ' linux/arm64',
+            ):
+                with self.subTest(role=role, output=output):
+                    self.assert_service_refused(
+                        {('local', role): output},
+                        'recovery local image identity mismatch',
+                    )
+
+    def test_unhealthy_or_paused_service_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            for state in (
+                'running unhealthy false false',
+                'running healthy false true',
+                'restarting unhealthy true false',
+            ):
+                with self.subTest(role=role, state=state):
+                    self.assert_service_refused(
+                        {('state', role): state},
+                        'recovery container is not healthy',
+                    )
 
 
 class InstallTests(WorkerCase):

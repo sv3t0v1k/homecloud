@@ -1686,6 +1686,182 @@ def verify_recovery_runtime(config, public_der):
     return project
 
 
+def verify_recovery_services(config, deps, installed, project):
+    """Bind recovery admission to the actual four-service deployment."""
+    assert_runtime_identity(config, installed)
+
+    roles = ('db', 'backend', 'frontend', 'ingress')
+
+    rendered = json.loads(check_output(
+        config, deps, compose_command(
+            config, 'config', '--format', 'json'
+        )
+    ))
+
+    require(
+        type(rendered) is dict
+        and rendered.get('name') == project,
+        'recovery Compose project mismatch',
+    )
+
+    services = rendered.get('services')
+
+    require(
+        type(services) is dict
+        and all(role in services for role in roles),
+        'incomplete recovery service contract',
+    )
+
+    app_refs = dict(zip(
+        ('backend', 'frontend'),
+        lock_image_refs(installed),
+    ))
+
+    base = compose_command(config)
+    docker = base[:base.index('compose')]
+
+    expected_files = ','.join(
+        str(Path(config['compose_project_dir']) / name)
+        for name in RELEASE_COMPOSE_FILES
+    )
+
+    identities = set()
+
+    for role in roles:
+        service = services[role]
+
+        require(
+            type(service) is dict
+            and service.get('platform') == 'linux/amd64',
+            'unqualified recovery service platform: ' + role,
+        )
+
+        reference = service.get('image')
+
+        require(
+            type(reference) is str
+            and re.fullmatch(
+                r'[A-Za-z0-9./:_-]+@sha256:[a-f0-9]{64}',
+                reference,
+            ),
+            'unpinned recovery image: ' + role,
+        )
+
+        if role in app_refs:
+            require(
+                reference == app_refs[role],
+                'recovery application image mismatch: ' + role,
+            )
+
+        container = check_output(
+            config, deps, compose_command(
+                config, 'ps', '--all', '-q', role
+            )
+        )
+
+        require(
+            re.fullmatch(r'[a-f0-9]{64}', container)
+            and container not in identities,
+            'expected exactly one recovery container: ' + role,
+        )
+
+        identities.add(container)
+
+        fields = check_output(
+            config, deps,
+            docker + [
+                'container', 'inspect', '--format',
+                '{{.Id}}\n'
+                '{{json .Config.Labels}}\n'
+                '{{.Config.Image}}\n'
+                '{{.Image}}\n'
+                '{{.State.Status}} '
+                '{{.State.Health.Status}} '
+                '{{.State.Restarting}} '
+                '{{.State.Paused}}',
+                container,
+            ],
+        ).splitlines()
+
+        require(
+            len(fields) == 5
+            and fields[0] == container,
+            'recovery container identity mismatch: ' + role,
+        )
+
+        labels = json.loads(fields[1])
+
+        require(
+            type(labels) is dict,
+            'invalid recovery container labels: ' + role,
+        )
+
+        expected_labels = {
+            'com.docker.compose.project': project,
+            'com.docker.compose.service': role,
+            'com.docker.compose.oneoff': 'False',
+            'com.docker.compose.project.working_dir':
+                config['compose_project_dir'],
+            'com.docker.compose.project.config_files':
+                expected_files,
+        }
+
+        for key, expected in expected_labels.items():
+            require(
+                labels.get(key) == expected,
+                'recovery Compose label mismatch: '
+                + role + ': ' + key,
+            )
+
+        config_hash = check_output(
+            config, deps, compose_command(
+                config, 'config', '--hash', role
+            )
+        ).split()
+
+        require(
+            len(config_hash) == 2
+            and config_hash[0] == role
+            and re.fullmatch(
+                r'[a-f0-9]{64}', config_hash[1]
+            )
+            and labels.get('com.docker.compose.config-hash')
+                == config_hash[1],
+            'recovery Compose hash mismatch: ' + role,
+        )
+
+        require(
+            fields[2] == reference,
+            'recovery container image reference mismatch: ' + role,
+        )
+
+        require(
+            re.fullmatch(
+                r'sha256:[a-f0-9]{64}', fields[3]
+            ),
+            'invalid recovery container image ID: ' + role,
+        )
+
+        require(
+            fields[4] == 'running healthy false false',
+            'recovery container is not healthy: ' + role,
+        )
+
+        local = check_output(
+            config, deps,
+            docker + [
+                'image', 'inspect', '--format',
+                '{{.Id}} {{.Os}}/{{.Architecture}}',
+                reference,
+            ],
+        )
+
+        require(
+            local == fields[3] + ' linux/amd64',
+            'recovery local image identity mismatch: ' + role,
+        )
+
+
 def recovery_admission(deps):
     """Read-only preflight, not authorization for a later operation."""
     require(os.geteuid() == 0, 'requires root')
@@ -1748,8 +1924,8 @@ def recovery_admission(deps):
             deployment, installed
         )
 
-        verify_running_images(
-            config, deps, installed
+        verify_recovery_services(
+            config, deps, installed, project
         )
 
         verify_database_migrations(
