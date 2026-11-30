@@ -578,3 +578,41 @@ Push, merge и pull_request не запускают TEST publication.
 
 Фактическая hosted-квалификация остаётся обязательной
 частью интеграционной приёмки.
+
+## CI-SIMPLIFY-06.2 — удаление неиспользуемого CI
+
+Удалены прежний fast integration gate, механизм merge
+reuse, маршрутизация обязательного native recovery
+и три соответствующих метатеста.
+
+Из CI-only allowlists installer и host verifier удалены
+два устаревших разрешения merge reuse.
+
+Allowlist не расширен. Запрет произвольного изменения
+deploy, scripts и доверенных Git blobs сохраняется.
+
+Удаление файлов не считается допустимым штатным
+обновлением legacy TEST-сервера. Для этого батча
+обязателен согласованный trusted transition.
+
+Сохраняются действующие ci-gate, policy-coverage,
+test-routing, scan-environment, environment-evidence,
+stage-cache-proof, qualify-stages и minimize-runner.
+
+Они используются оставшимися workflows, локальной
+квалификацией, подписанным SOURCE_PATHS либо проверками
+доверенного deployment.
+
+Исторические D5.1 и PostgreSQL recovery preflight
+сохранены до отдельной оценки их необходимости.
+
+Функциональные тесты backend/frontend, backup/restore
+и native recovery не удалены.
+
+Перед интеграционной приёмкой необходимо подтвердить
+доступность отдельного native AMD64 Recovery E2E
+без автоматического PR workflow.
+
+Локальные сообщения приёмки актуализированы:
+платформенные тесты выполняются отдельно согласно
+scope и требованиям значимой версии.
