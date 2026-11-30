@@ -18,7 +18,7 @@ export function ShareDialog({ target, onClose }: {
   onClose(): void
 }) {
   const [shares, setShares] = useState<OwnerShare[]>([])
-  const [loading, setLoading] = useState(true)
+  const [listStatus, setListStatus] = useState<'loading' | 'ready' | { error: string }>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -28,25 +28,33 @@ export function ShareDialog({ target, onClose }: {
   const [maxDownloads, setMaxDownloads] = useState('')
   const [qrShareId, setQrShareId] = useState<number | null>(null)
   const mutationLock = useRef(false)
+  const listRequest = useRef<AbortController | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
   const dialogRef = useDialogFocus(onClose, closeButtonRef)
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    const all = await listShares(signal)
-    setShares(all.filter((share) => share.fileId === target.fileId))
+  const refresh = useCallback(async () => {
+    listRequest.current?.abort()
+    const controller = new AbortController()
+    listRequest.current = controller
+    setListStatus('loading')
+    try {
+      const all = await listShares(controller.signal)
+      if (controller.signal.aborted) return
+      setShares(all.filter((share) => share.fileId === target.fileId))
+      setListStatus('ready')
+    } catch (cause) {
+      if (controller.signal.aborted) return
+      const detail = cause instanceof ApiError && cause.kind === 'authentication' ? ` ${shareErrorMessage(cause)}` : ''
+      setListStatus({ error: `Не удалось загрузить список ссылок.${detail}` })
+    }
   }, [target.fileId])
 
   useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true)
-    refresh(controller.signal)
-      .catch((cause: unknown) => {
-        if (!controller.signal.aborted) setError(shareErrorMessage(cause))
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false)
-      })
-    return () => controller.abort()
+    void refresh()
+    return () => {
+      listRequest.current?.abort()
+      listRequest.current = null
+    }
   }, [refresh])
 
   useEffect(() => {
@@ -71,7 +79,7 @@ export function ShareDialog({ target, onClose }: {
     setError(null)
     setNotice(null)
     try {
-      await createShare({
+      const created = await createShare({
         fileId: target.fileId,
         isFolder: target.isFolder,
         ...(target.isFolder ? { allowUpload } : {}),
@@ -79,10 +87,11 @@ export function ShareDialog({ target, onClose }: {
         ...(password ? { password } : {}),
         ...(limit === undefined ? {} : { maxDownloads: limit }),
       })
+      setShares((current) => [created, ...current.filter((share) => share.id !== created.id)])
       setPassword('')
-      await refresh()
       setAllowUpload(false)
       setNotice('Ссылка создана.')
+      if (listRequest.current) void refresh()
     } catch (cause) {
       setPassword('')
       setError(shareErrorMessage(cause))
@@ -114,8 +123,9 @@ export function ShareDialog({ target, onClose }: {
     setNotice(null)
     try {
       await revokeShare(share.id)
-      await refresh()
+      setShares((current) => current.map((item) => item.id === share.id ? { ...item, isActive: false } : item))
       setNotice('Доступ по ссылке закрыт.')
+      if (listRequest.current) void refresh()
     } catch (cause) {
       setError(shareErrorMessage(cause))
     } finally {
@@ -209,9 +219,15 @@ export function ShareDialog({ target, onClose }: {
           {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
           {notice ? <p className="alert alert--success" role="status">{notice}</p> : null}
           <section aria-labelledby="current-shares" className="share-links">
-            <div className="section-heading"><h4 id="current-shares">Ссылки на этот объект</h4><span className="muted mono">{shares.length}</span></div>
-            {loading ? <p className="loading-state" role="status">Загружаем ссылки…</p> : null}
-            {!loading && shares.length === 0 ? <p className="empty-state">Для этого объекта пока нет ссылок.</p> : null}
+            <div className="section-heading"><h4 id="current-shares">Ссылки на этот объект</h4>{listStatus === 'ready' ? <span className="muted mono">{shares.length}</span> : null}</div>
+            {listStatus === 'loading' ? <p className="loading-state" role="status">Загружаем ссылки…</p> : null}
+            {typeof listStatus === 'object' ? (
+              <div className="alert alert--danger">
+                <p role="alert">{listStatus.error}</p>
+                <button className="button button--ghost" onClick={() => void refresh()} type="button">Повторить загрузку ссылок</button>
+              </div>
+            ) : null}
+            {listStatus === 'ready' && shares.length === 0 ? <p className="empty-state">Для этого объекта пока нет ссылок.</p> : null}
             <ul className="share-list">
               {shares.map((share) => {
                 const url = publicShareUrl(share.token)

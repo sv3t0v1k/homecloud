@@ -182,6 +182,43 @@ describe('ShareDialog', () => {
     expect(deleteCalls).toBe(1)
   })
 
+  it('keeps the created link and revocation visible when list refresh fails', async () => {
+    const dto = share(10, 'confirmed-token', 12)
+    let reads = 0
+    let writes = 0
+    apiClient.defaults.adapter = async (config) => {
+      if (config.method === 'get') {
+        reads += 1
+        if (reads === 1) return ok(config, [])
+        if (reads === 4) return ok(config, [{ ...dto, isActive: false }])
+        throw failure(config, 500, 'list request failed')
+      }
+      writes += 1
+      return ok(config, config.method === 'post' ? dto : { message: 'revoked' })
+    }
+    render(<ShareDialog onClose={() => undefined} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)
+    const user = userEvent.setup()
+    await screen.findByText('Для этого объекта пока нет ссылок.')
+    await user.click(screen.getByRole('button', { name: 'Создать ссылку' }))
+    expect(await screen.findByText('Ссылка создана.')).toBeInTheDocument()
+    expect(screen.getByDisplayValue(/confirmed-token$/)).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Не удалось загрузить список ссылок')
+    await user.click(screen.getByRole('button', { name: 'Закрыть доступ' }))
+    expect(await screen.findByText('Доступ по ссылке закрыт.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Закрыть доступ' })).toBeDisabled()
+    await user.click(await screen.findByRole('button', { name: 'Повторить загрузку ссылок' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(screen.getByRole('button', { name: 'Закрыть доступ' })).toBeDisabled()
+    expect(writes).toBe(2)
+  })
+
+  it('separates a failed initial list load from an empty list', async () => {
+    apiClient.defaults.adapter = async (config) => { throw failure(config, 500, 'list request failed') }
+    render(<ShareDialog onClose={() => undefined} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Не удалось загрузить список ссылок')
+    expect(screen.queryByText('Для этого объекта пока нет ссылок.')).not.toBeInTheDocument()
+  })
+
   it('reports clipboard failure while leaving the URL visible', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, [share(9, 'still-visible', 12)])
     render(<ShareDialog onClose={() => undefined} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)

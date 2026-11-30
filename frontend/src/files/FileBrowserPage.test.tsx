@@ -1111,6 +1111,111 @@ describe('FileBrowserPage', () => {
     expect(screen.getByRole('button', { name: 'Архив' })).toBeInTheDocument()
   })
 
+  it('keeps hidden selection while limiting ZIP, drag and default trash to visible rows', async () => {
+    const mutations: unknown[] = []
+    const files = [file(11, 'report-a.txt', 1), file(12, 'report-b.txt', 1), file(13, 'private.txt', 1)]
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.url === '/files') return ok(config, files)
+      if (config.url === '/files/download-archives/prepare') {
+        mutations.push(JSON.parse(String(config.data)))
+        return ok(config, { downloadPath: '/native-download-archives/0123456789abcdef0123456789abcdef' })
+      }
+      if (config.method === 'delete') { mutations.push(config.url); return ok(config, {}) }
+      throw new Error(`Unexpected request: ${config.url}`)
+    }
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    renderPage('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('checkbox', { name: 'Выбрать private.txt' }))
+    await user.type(screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' }), 'report')
+    await user.click(screen.getByRole('button', { name: 'Выбрать всё' }))
+    expect(screen.getByText('Видимых: 2 · Скрытых: 1')).toBeInTheDocument()
+    const row = screen.getByRole('button', { name: 'report-a.txt' }).closest('tr')!
+    const transfer = dataTransfer()
+    fireEvent.dragStart(row, { dataTransfer: transfer })
+    expect(JSON.parse(transfer.getData(ITEMS_MIME)).keys).toEqual(['file:11', 'file:12'])
+    fireEvent.dragEnd(row, { dataTransfer: transfer })
+    await user.click(screen.getByRole('button', { name: 'Скачать ZIP' }))
+    await screen.findByText(/ZIP передан браузеру/)
+    await user.click(screen.getByRole('button', { name: 'В корзину' }))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText('report-a.txt')).toBeInTheDocument()
+    expect(within(dialog).queryByText('private.txt')).not.toBeInTheDocument()
+    const include = within(dialog).getByRole('checkbox', { name: /Включить скрытые/ })
+    await user.click(include)
+    expect(within(dialog).getByText('private.txt')).toBeInTheDocument()
+    await user.click(include)
+    await user.click(within(dialog).getByRole('button', { name: 'Переместить выбранное' }))
+    await screen.findByText('Перемещено в корзину: 2')
+    expect(mutations).toEqual([{ items: [{ kind: 'file', id: 11 }, { kind: 'file', id: 12 }] }, '/files/11', '/files/12'])
+    await user.click(screen.getByRole('button', { name: 'Очистить фильтр' }))
+    expect(screen.getByRole('checkbox', { name: 'Выбрать private.txt' })).toBeChecked()
+  })
+
+  it('offers undo for the succeeded trash items and retries only the remaining items', async () => {
+    const files = [file(11, 'a.txt', 1), file(12, 'b.txt', 1), file(13, 'c.txt', 1)]
+    const trashed = new Set<number>()
+    const calls: string[] = []
+    let denied = true
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.url === '/files') return ok(config, files.filter((item) => !trashed.has(item.id)))
+      calls.push(config.url!)
+      const id = Number(config.url?.split('/')[2])
+      if (config.method === 'delete') {
+        if (id === 12 && denied) throw responseFailure(config, 500, 'private error')
+        trashed.add(id)
+      } else if (config.url?.endsWith('/restore')) trashed.delete(id)
+      return ok(config, {})
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'a.txt' }))
+    await user.click(screen.getByRole('button', { name: 'Выбрать всё' }))
+    await user.click(screen.getByRole('button', { name: 'В корзину' }))
+    await user.click(screen.getByRole('button', { name: 'Переместить выбранное' }))
+    expect(await screen.findByText(/Перемещено в корзину: 1.*Не удалось: 1.*Без попытки: 1/)).toBeInTheDocument()
+    expect(calls).toEqual(['/files/11', '/files/12'])
+    await user.click(screen.getByRole('button', { name: 'Отменить' }))
+    await screen.findByRole('button', { name: 'a.txt' })
+    expect(calls).toEqual(['/files/11', '/files/12', '/files/11/restore'])
+    expect(screen.getByRole('checkbox', { name: 'Выбрать b.txt' })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Выбрать c.txt' })).toBeChecked()
+    denied = false
+    await user.click(screen.getByRole('button', { name: 'В корзину' }))
+    await user.click(screen.getByRole('button', { name: 'Переместить выбранное' }))
+    await screen.findByText('Перемещено в корзину: 2')
+    expect(calls.slice(3)).toEqual(['/files/12', '/files/13'])
+  })
+
+  it('requires explicit confirmation before trashing a selection fully hidden by a filter', async () => {
+    const deleted: string[] = []
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.method === 'get') return ok(config, deleted.length ? [] : [file(11, 'private.txt', 1)])
+      deleted.push(config.url!)
+      return ok(config, {})
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'private.txt' }))
+    await user.type(screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' }), 'hidden')
+    const dock = screen.getByRole('region', { name: 'Выделенные объекты' })
+    expect(within(dock).getByText('Видимых: 0 · Скрытых: 1')).toBeInTheDocument()
+    within(dock).getByRole('button', { name: 'В корзину' }).focus()
+    await user.keyboard('{Delete}')
+    const dialog = screen.getByRole('dialog')
+    const confirm = within(dialog).getByRole('button', { name: 'Переместить выбранное' })
+    expect(confirm).toBeDisabled()
+    expect(deleted).toEqual([])
+    await user.click(within(dialog).getByRole('checkbox', { name: /Включить скрытые/ }))
+    expect(within(dialog).getByText('private.txt')).toBeInTheDocument()
+    await user.click(confirm)
+    await screen.findByText('Перемещено в корзину: 1')
+    expect(deleted).toEqual(['/files/11'])
+  })
+
   it('shows a dedicated state when the filter matches nothing', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'report.txt', '10')])
     renderPage('/files')
@@ -1180,8 +1285,11 @@ describe('FileBrowserPage', () => {
       : [file(11, 'a.txt', 1), file(12, 'b.txt', 1)])
     renderPage('/files')
     const user = userEvent.setup()
-    await screen.findByRole('button', { name: 'a.txt' })
+    const row = await screen.findByRole('button', { name: 'a.txt' })
+    await user.keyboard('{Control>}a{/Control}')
+    expect(screen.queryByText(/Выбрано:/)).not.toBeInTheDocument()
 
+    row.focus()
     await user.keyboard('{Control>}a{/Control}')
     expect(screen.getByText('Выбрано: 3')).toBeInTheDocument()
 
@@ -1193,7 +1301,10 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
     renderPage('/files')
     const user = userEvent.setup()
-    await user.click(await screen.findByRole('button', { name: 'a.txt' }))
+    const rowButton = await screen.findByRole('button', { name: 'a.txt' })
+    const metadata = within(rowButton.closest('tr')!).getByText('Текстовый документ')
+    await user.click(metadata)
+    expect(rowButton).toHaveFocus()
     expect(screen.getByText('Выбрано: 1')).toBeInTheDocument()
 
     await user.keyboard('{Delete}')
@@ -1214,7 +1325,8 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
     renderPage('/files')
     const user = userEvent.setup()
-    await screen.findByRole('button', { name: 'a.txt' })
+    const row = await screen.findByRole('button', { name: 'a.txt' })
+    row.focus()
 
     await user.keyboard('?')
     const dialog = screen.getByRole('dialog')
@@ -1335,6 +1447,38 @@ describe('FileBrowserPage', () => {
 
     await screen.findByText('Перемещено: 2')
     expect(moves.sort()).toEqual(['/files/11/move', '/files/12/move'])
+  })
+
+  it('retries a partially failed drag without moving an already moved item again', async () => {
+    const moves: string[] = []
+    let denied = true
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders') return ok(config, [folder(7, 'Архив', null)])
+      if (config.url === '/files') return ok(config, [file(11, 'a.txt', 1), file(12, 'b.txt', 1), file(13, 'c.txt', 1)])
+      moves.push(config.url!)
+      if (config.url === '/files/12/move' && denied) throw responseFailure(config, 500, 'private error')
+      return ok(config, {})
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('checkbox', { name: 'Выбрать a.txt' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Выбрать b.txt' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Выбрать c.txt' }))
+    const target = screen.getByRole('button', { name: 'Архив' }).closest('tr')!
+    const firstTransfer = dataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'a.txt' }).closest('tr')!, { dataTransfer: firstTransfer })
+    fireEvent.drop(target, { dataTransfer: firstTransfer })
+    expect(await screen.findByText(/Перемещено: 1.*Не удалось: 1.*Без попытки: 1/)).toBeInTheDocument()
+    expect(moves).toEqual(['/files/11/move', '/files/12/move'])
+
+    denied = false
+    fireEvent.drop(target, { dataTransfer: firstTransfer })
+    const retry = dataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'b.txt' }).closest('tr')!, { dataTransfer: retry })
+    expect(JSON.parse(retry.getData(ITEMS_MIME)).keys).toEqual(['file:12', 'file:13'])
+    fireEvent.drop(target, { dataTransfer: retry })
+    expect(await screen.findByText('Перемещено: 2')).toBeInTheDocument()
+    expect(moves.slice(2)).toEqual(['/files/12/move', '/files/13/move'])
   })
 
   it('moves an item to the root through the breadcrumbs', async () => {

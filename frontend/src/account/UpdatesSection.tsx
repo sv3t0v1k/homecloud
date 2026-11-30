@@ -103,12 +103,17 @@ function InstallConfirmation({
 export function UpdatesSection({
   visible = true,
   onAccessChange,
+  showAccessError = false,
 }: {
   visible?: boolean
   onAccessChange?: (admin: boolean) => void
+  showAccessError?: boolean
 } = {}) {
   const [admin, setAdmin] = useState(false)
+  const [accessError, setAccessError] = useState(false)
+  const [accessRetry, setAccessRetry] = useState(0)
   const [result, setResult] = useState<UpdateCheck | null>(null)
+  const [checkFailed, setCheckFailed] = useState(false)
   const [job, setJob] = useState<InstallStatus | null>(null)
   const [statusError, setStatusError] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -123,23 +128,31 @@ export function UpdatesSection({
         if (!controller.signal.aborted) {
           const allowed = value.admin === true
           setAdmin(allowed)
+          setAccessError(false)
           onAccessChange?.(allowed)
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setAdmin(false)
+          setAccessError(true)
           onAccessChange?.(false)
         }
       })
     return () => controller.abort()
-  }, [onAccessChange])
+  }, [accessRetry, onAccessChange])
   useEffect(() => {
     if (!admin) return
     const controller = new AbortController()
+    setCheckFailed(false)
     void apiRequest<UpdateCheck>({ method: 'GET', url: '/updates', signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setResult(value) })
-      .catch(() => { if (!controller.signal.aborted) setResult({ channel: 'test', installed: null, available: null, status: 'check_unavailable' }) })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setResult(null)
+          setCheckFailed(true)
+        }
+      })
     return () => controller.abort()
   }, [admin, refresh])
   useEffect(() => {
@@ -181,8 +194,9 @@ export function UpdatesSection({
     }
   }, [job])
 
+  const channel = result?.channel === 'test' || result?.channel === 'release' ? result.channel : null
   const available = result?.status === 'available' ? result.available : null
-  const canSubmit = available && /^[a-f0-9]{64}$/.test(available.manifestSha256) && job?.status === 'NO_JOB' && !statusError && !submitting
+  const canSubmit = channel && available && /^[a-f0-9]{64}$/.test(available.manifestSha256) && job?.status === 'NO_JOB' && !statusError && !submitting
   const submit = async (manifestSha256: string) => {
     if (
       !admin ||
@@ -207,27 +221,38 @@ export function UpdatesSection({
       setSubmitError('Приём заявки не подтверждён. Проверьте статус перед повторной попыткой; предыдущая установка может требовать проверки оператором.')
     } finally { setSubmitting(false) }
   }
+  if (showAccessError && accessError) {
+    return <div className="alert alert--danger">
+      <p role="alert">Не удалось проверить право на обновление.</p>
+      <button className="button button--ghost" onClick={() => {
+        setAccessError(false)
+        setAccessRetry((value) => value + 1)
+      }} type="button">Повторить проверку права</button>
+    </div>
+  }
   if (!admin || !visible) return null
   return <section aria-label="Обновления" className="account-section">
     <h3>Обновления</h3>
-    <p>Канал: {result?.channel === 'release' ? 'release' : 'test'}.</p>
-    <p>Установленная версия: {result?.installed ? `${result.installed.version} (${result.installed.gitSha.slice(0, 7)})` : 'не определена'}.</p>
+    {result ? <>
+      {channel ? <p>Канал: {channel}.</p> : null}
+      <p>Установленная версия: {result.installed ? `${result.installed.version} (${result.installed.gitSha.slice(0, 7)})` : 'не определена'}.</p>
+    </> : null}
     {result?.status === 'available' && result.available ? <>
       <p role="status">Доступна проверенная сборка {result.available.version}.</p>
       {result.available.changes ? <p>{result.available.changes}</p> : null}
     </> : result?.status === 'current' ? <p role="status">Новой проверенной сборки нет.</p>
       : result?.status === 'installed_unknown' ? <p role="status">Нет подтверждённых данных об установленной сборке. Сравнение недоступно.</p>
-      : result ? <p role="status">Проверка сейчас недоступна. Наличие обновления неизвестно.</p>
+      : result || checkFailed ? <p role="status">Проверка сейчас недоступна. Наличие обновления неизвестно.</p>
       : <p role="status">Проверяем доступные сборки…</p>}
     <button className="button button--ghost" onClick={() => { setResult(null); setRefresh((value) => value + 1) }} type="button">Проверить снова</button>
     <p role="status">{job ? statusText(job) : 'Получаем статус установки…'}</p>
     {statusError ? <p role="alert">Связь с сервером статуса прервана. Проверка повторится автоматически; не запускайте установку повторно.</p> : null}
     {submitError ? <p role="alert">{submitError}</p> : null}
-    {canSubmit && available && result ? (
+    {canSubmit && available && channel ? (
       <InstallConfirmation
         key={available.manifestSha256}
         version={available.version}
-        channel={result.channel}
+        channel={channel}
         manifestSha256={available.manifestSha256}
         onConfirm={submit}
       />

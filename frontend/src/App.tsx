@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext } from 'react-router-dom'
 
 import { safeOperationError } from './files/operationErrors'
@@ -132,11 +132,18 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
   const [searchOpen, setSearchOpen] = useState(false)
   const searchLauncher = useRef<HTMLButtonElement>(null)
   const searchPanel = useRef<HTMLDivElement>(null)
+  const searchReturnFocus = useRef<HTMLElement | null>(null)
 
-  function closeSearch(restoreFocus = true) {
+  const closeSearch = useCallback(() => {
     setSearchOpen(false)
-    if (restoreFocus) searchLauncher.current?.focus()
-  }
+    const previous = searchReturnFocus.current
+    searchReturnFocus.current = null
+    if (previous?.isConnected && !previous.matches(':disabled') && !previous.closest('[inert], [hidden]')) {
+      previous.focus({ preventScroll: true })
+      if (document.activeElement === previous) return
+    }
+    searchLauncher.current?.focus()
+  }, [])
 
   function openSearch() {
     // Preserve compatibility with existing saved search URLs.
@@ -144,10 +151,12 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
       document.getElementById('global-search-query')?.focus()
       return
     }
+    searchReturnFocus.current = searchLauncher.current
     setSearchOpen(true)
   }
 
   useEffect(() => {
+    searchReturnFocus.current = null
     setSearchOpen(false)
   }, [location.key])
 
@@ -165,14 +174,18 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
 
       if (location.pathname === '/files/search') {
         document.getElementById('global-search-query')?.focus()
-      } else {
+      } else if (!searchOpen) {
+        const active = document.activeElement
+        searchReturnFocus.current = target instanceof HTMLElement && active instanceof HTMLElement && active === target
+          ? active
+          : searchLauncher.current
         setSearchOpen(true)
       }
     }
 
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
-  }, [location.pathname])
+  }, [location.pathname, searchOpen])
 
   useEffect(() => {
     if (!searchOpen) return
@@ -183,6 +196,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
 
       if (!searchPanel.current?.contains(event.target) &&
           !searchLauncher.current?.contains(event.target)) {
+        searchReturnFocus.current = null
         setSearchOpen(false)
       }
     }
@@ -192,8 +206,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
           document.querySelector('[aria-modal="true"]')) return
 
       event.preventDefault()
-      setSearchOpen(false)
-      searchLauncher.current?.focus()
+      closeSearch()
     }
 
     document.addEventListener('pointerdown', outside)
@@ -203,7 +216,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
       document.removeEventListener('pointerdown', outside)
       window.removeEventListener('keydown', escape)
     }
-  }, [searchOpen])
+  }, [closeSearch, searchOpen])
 
   async function handleLogout() {
     if (loggingOut) return
@@ -279,7 +292,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         id="homecloud-spotlight"
         ref={searchPanel}
       >
-        <GlobalSearchPage onClose={() => closeSearch()} />
+        <GlobalSearchPage onClose={closeSearch} />
       </div>
     ) : null}
     </>

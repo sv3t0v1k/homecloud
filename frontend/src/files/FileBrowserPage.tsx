@@ -11,7 +11,8 @@ import { ApiError } from '../api/errors'
 import { apiRequest } from '../api/client'
 import type { FileItem, FolderContents, FolderItem } from '../types/files'
 import { copyFile, createFolder, getFolder, getFolderContents, moveFile, moveFolder, moveToTrash, renameFile, renameFolder, restoreTrashItem } from './api'
-import { downloadOriginalFile, downloadSelectionArchive, type ArchiveSelection } from './download'
+import { downloadOriginalFile, downloadSelectionArchive } from './download'
+import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from './fileBatch'
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
 import { localFileReadError, UploadQueue, type UploadQueueItem } from './uploadQueue'
@@ -74,7 +75,7 @@ type PageState =
   | { status: 'not-found' }
   | { status: 'forbidden' }
 
-type RemovedItem = { kind: 'file' | 'folder'; id: number }
+type SelectionItem = FileTarget & { name: string }
 
 export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
   const { folderId: folderIdParam } = useParams()
@@ -86,6 +87,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
   const [reloadKey, setReloadKey] = useState(0)
   const [page, setPage] = useState<PageState>({ status: 'loading' })
   const requestGeneration = useRef(0)
+  const dropLock = useRef(false)
   const folderId = parseFolderId(folderIdParam)
   const providedQueue = useContext(UploadQueueContext)
   const sharedMotionHistory = useContext(DirectoryMotionContext)
@@ -152,16 +154,18 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
     })
   }
 
-  function refresh(remove?: RemovedItem) {
-    if (remove) {
+  function refresh(removed: FileTarget[] = []) {
+    if (removed.length) {
+      const removedKeys = new Set(removed.map(fileTargetKey))
       setPage((current) => current.status !== 'ready' || current.folderId !== folderId ? current : {
         ...current,
         contents: {
-          files: remove.kind === 'file' ? current.contents.files.filter((item) => item.id !== remove.id) : current.contents.files,
-          folders: remove.kind === 'folder' ? current.contents.folders.filter((item) => item.id !== remove.id) : current.contents.folders,
+          files: current.contents.files.filter((item) => !removedKeys.has(`file:${item.id}`)),
+          folders: current.contents.folders.filter((item) => !removedKeys.has(`folder:${item.id}`)),
         },
       })
     }
+    requestGeneration.current += 1
     setReloadKey((key) => key + 1)
   }
 
@@ -172,6 +176,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
       onDragOver={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = readyPage ? 'copy' : 'none' }}
       onDragLeave={(event) => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) }}
       onDrop={(event) => {
+        if (!Array.from(event.dataTransfer.types).includes('Files')) return
         event.preventDefault(); dragDepth.current = 0; setDragging(false)
         if (!readyPage) { setDropError('Дождитесь загрузки папки и повторите перетаскивание.'); return }
         if (collectionLock.current) { setDropError('Дождитесь добавления предыдущей папки.'); return }
@@ -240,7 +245,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
       ) : null}
       {dropError ? <p className="inline-alert" role="alert">{dropError}</p> : null}
       {collecting ? <p role="status">Добавляем папки и файлы…</p> : null}
-      <Breadcrumbs crumbs={crumbs} onChanged={refresh} />
+      <Breadcrumbs crumbs={crumbs} onChanged={refresh} dropLock={dropLock} />
       {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Найденный объект выделен в папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
       <div className="files-page-header">
       <div className="page-heading"><h2 id="files-heading">{title}</h2></div>
@@ -274,7 +279,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
         <DirectoryAccessState message="У вас нет доступа к этой папке." />
       ) : null}
       {readyPage ? (
-        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentFolderId={readyPage.folderId} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey}
+        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentFolderId={readyPage.folderId} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey} locationKey={location.key} dropLock={dropLock}
           motionHistory={motionHistory}
           motionPath={`/${readyPage.crumbs.map(crumb => crumb.id).join('/')}`}
         /></>
@@ -330,10 +335,14 @@ async function loadAncestors(folderId: number, signal: AbortSignal): Promise<Cru
   return reversed.reverse()
 }
 
-function Breadcrumbs({ crumbs, onChanged }: { crumbs: Crumb[]; onChanged(): void }) {
+function Breadcrumbs({ crumbs, onChanged, dropLock }: {
+  crumbs: Crumb[]
+  onChanged(removed: FileTarget[]): void
+  dropLock: { current: boolean }
+}) {
   // Middle crumbs collapse into an ellipsis on narrow screens.
   const collapsible = crumbs.length > 2
-  const itemsDrop = useItemsDrop(onChanged)
+  const itemsDrop = useItemsDrop(onChanged, dropLock)
   const rootKey = 'folder:root'
   return (
     <nav aria-label="Путь к папке" className={`breadcrumbs${collapsible ? ' breadcrumbs--collapsible' : ''}`}>
@@ -386,13 +395,15 @@ function SortableTh({ column, label, sort, onSort }: { column: SortKey; label: s
 
 function DirectoryTable({
   contents, currentFolderId, onChanged, onOpenFolder,
-  locatedKey, motionHistory, motionPath,
+  locatedKey, locationKey, motionHistory, motionPath, dropLock,
 }: {
   contents: FolderContents
   currentFolderId: number | null
-  onChanged(remove?: RemovedItem): void
+  onChanged(removed?: FileTarget[]): void
   onOpenFolder(folder: FolderItem): void
   locatedKey?: string
+  locationKey: string
+  dropLock: { current: boolean }
   motionHistory: DirectoryMotionHistory
   motionPath: string
 }) {
@@ -573,22 +584,23 @@ function DirectoryTable({
     }
   }
   const [selection, setSelection] = useState<Set<string>>(new Set())
-  const [bulkOpen, setBulkOpen] = useState(false)
+  const [bulk, setBulk] = useState<{ visible: SelectionItem[]; hidden: SelectionItem[]; includeHidden: boolean } | null>(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
-  const [bulkError, setBulkError] = useState<string | null>(null)
   const [archivePending, setArchivePending] = useState(false)
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const archivePendingRef = useRef(false)
   const toast = useToast()
+  const appliedLocation = useRef<string>()
   useEffect(() => {
-    if (!locatedKey) return
+    if (!locatedKey || appliedLocation.current === locationKey) return
     const exists = [...contents.files.map(item => `file:${item.id}`), ...contents.folders.map(item => `folder:${item.id}`)].includes(locatedKey)
     if (!exists) return
+    appliedLocation.current = locationKey
     setSelection(new Set([locatedKey]))
     const row = document.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
     row?.scrollIntoView?.({ block: 'center' })
     row?.querySelector<HTMLButtonElement>('.file-name')?.focus({ preventScroll: true })
-  }, [locatedKey, contents])
+  }, [locatedKey, locationKey, contents])
   useEffect(() => {
     const valid = new Set([...contents.folders.map((item) => `folder:${item.id}`), ...contents.files.map((item) => `file:${item.id}`)])
     setSelection((previous) => new Set([...previous].filter((key) => valid.has(key))))
@@ -661,7 +673,34 @@ function DirectoryTable({
   )
   const filtering = filter.trim().length > 0
   const visibleKeys = [...folders.map((item) => `folder:${item.id}`), ...files.map((item) => `file:${item.id}`)]
-  function select(key: string, event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, toggle = false) {
+  const visibleKeySet = new Set(visibleKeys)
+  const visibleSelection: SelectionItem[] = []
+  const hiddenSelection: SelectionItem[] = []
+  for (const item of [
+    ...contents.folders.map(({ id, name }) => ({ kind: 'folder' as const, id, name })),
+    ...contents.files.map(({ id, name }) => ({ kind: 'file' as const, id, name })),
+  ]) {
+    const key = fileTargetKey(item)
+    if (selection.has(key)) {
+      const targets = visibleKeySet.has(key) ? visibleSelection : hiddenSelection
+      targets.push(item)
+    }
+  }
+
+  const canOpenBulk = visibleSelection.length + hiddenSelection.length > 0 && !pending && !archivePending
+  const bulkTargets = bulk?.includeHidden ? [...bulk.visible, ...bulk.hidden] : bulk?.visible ?? []
+
+  function selectAllVisible() {
+    anchor.current = visibleKeys[0]
+    setSelection((current) => new Set([...current, ...visibleKeys]))
+  }
+
+  function openBulk() {
+    if (canOpenBulk) setBulk({ visible: visibleSelection, hidden: hiddenSelection, includeHidden: false })
+  }
+
+  function select(key: string, event: React.MouseEvent, toggle = false) {
+    if (!toggle) event.currentTarget.querySelector<HTMLElement>('.file-name')?.focus({ preventScroll: true })
     setSelection((previous) => {
       if (event.shiftKey && anchor.current && visibleKeys.includes(anchor.current)) {
         const indices = [visibleKeys.indexOf(anchor.current), visibleKeys.indexOf(key)].sort((a, b) => a - b)
@@ -724,55 +763,45 @@ function DirectoryTable({
       toast.notify({ kind: 'error', key: 'file-download', message: downloadErrorMessage(cause) })
     }
   }
-  // Горячие клавиши уровня страницы. Состояние читаем через ref, чтобы не
-  // перевешивать document-слушатель на каждый рендер.
-  const shortcutState = useRef({ selection, visibleKeys, folders, files, pending })
-  shortcutState.current = { selection, visibleKeys, folders, files, pending }
-  useEffect(() => {
-    function onShortcut(event: KeyboardEvent) {
-      if (event.defaultPrevented) return
-      const target = event.target as HTMLElement | null
-      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-      if (document.querySelector('[aria-modal="true"], [role="menu"]')) return
-      const state = shortcutState.current
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+  function onShortcut(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || !(event.target instanceof HTMLElement)) return
+    if (!event.target.closest('.directory-list, .liquid-selection-dock')) return
+    if (event.target.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]')) return
+    if (document.querySelector('[aria-modal="true"], [role="menu"], #homecloud-spotlight')) return
+
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a') {
+      event.preventDefault()
+      selectAllVisible()
+      return
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.key === 'Escape' && selection.size) {
+      event.preventDefault()
+      anchor.current = undefined
+      setSelection(new Set())
+      return
+    }
+    if (event.key === '?') {
+      event.preventDefault()
+      setShortcutsOpen(true)
+      return
+    }
+    if (event.key === 'Delete' && canOpenBulk) {
+      event.preventDefault()
+      openBulk()
+      return
+    }
+    if (event.key === 'F2' && !pending && !archivePending && visibleSelection.length === 1) {
+      const [target] = visibleSelection
+      const item = target.kind === 'folder'
+        ? folders.find((folder) => folder.id === target.id)
+        : files.find((file) => file.id === target.id)
+      if (item) {
         event.preventDefault()
-        anchor.current = state.visibleKeys[0]
-        setSelection(new Set(state.visibleKeys))
-        return
-      }
-      if (event.ctrlKey || event.metaKey || event.altKey) return
-      if (event.key === 'Escape' && state.selection.size) {
-        anchor.current = undefined
-        setSelection(new Set())
-        return
-      }
-      if (event.key === '?' ) {
-        event.preventDefault()
-        setShortcutsOpen(true)
-        return
-      }
-      if (!state.selection.size || state.pending) return
-      if (event.key === 'Delete') {
-        event.preventDefault()
-        setBulkError(null)
-        setBulkOpen(true)
-        return
-      }
-      if (event.key === 'F2' && state.selection.size === 1) {
-        event.preventDefault()
-        const [key] = state.selection
-        const [kind, id] = key.split(':')
-        const numericId = Number(id)
-        const item = kind === 'folder'
-          ? state.folders.find((folder) => folder.id === numericId)
-          : state.files.find((file) => file.id === numericId)
-        if (item) openAction({ kind: kind as 'file' | 'folder', item, action: 'rename' })
+        openAction({ kind: target.kind, item, action: 'rename' })
       }
     }
-    document.addEventListener('keydown', onShortcut)
-    return () => document.removeEventListener('keydown', onShortcut)
-  }, [])
+  }
   function onTableKeyDown(event: React.KeyboardEvent<HTMLTableElement>) {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
     // Стрелки/Home/End внутри открытого меню действий принадлежат меню.
@@ -790,15 +819,12 @@ function DirectoryTable({
     names[nextIndex]?.focus()
   }
   async function downloadArchive() {
-    if (archivePendingRef.current || selection.size < 2) return
+    if (archivePendingRef.current || pendingRef.current || visibleSelection.length < 2) return
     archivePendingRef.current = true
     setArchivePending(true)
     setArchiveError(null)
     toast.dismissKey('archive-download')
-    const items: ArchiveSelection[] = [...selection].map((key) => {
-      const [kind, id] = key.split(':')
-      return { kind: kind as ArchiveSelection['kind'], id: Number(id) }
-    })
+    const items = visibleSelection.map(({ kind, id }) => ({ kind, id }))
     try {
       await downloadSelectionArchive(items)
       if (mounted.current) toast.notify({ kind: 'success', key: 'archive-download', message: 'ZIP передан браузеру. Состояние смотрите в его загрузках.' })
@@ -809,40 +835,45 @@ function DirectoryTable({
       if (mounted.current) setArchivePending(false)
     }
   }
-  async function restoreFromTrash(targets: Array<{ kind: 'file' | 'folder'; id: number }>) {
-    try {
-      for (const target of targets) {
-        await restoreTrashItem(target.kind, target.id)
-        if (!mounted.current) return
-      }
-      onChanged()
-    } catch {
-      if (mounted.current) toast.notify({ kind: 'error', message: 'Не удалось отменить перемещение в корзину. Проверьте корзину.' })
+  async function restoreFromTrash(targets: FileTarget[]) {
+    const outcome = await runFileBatch(targets, ({ kind, id }) => restoreTrashItem(kind, id))
+    if (outcome.succeeded.length) onChanged()
+    if (outcome.failed && mounted.current) {
+      const remaining = [outcome.failed.item, ...outcome.notAttempted]
+      toast.notify({
+        kind: 'error',
+        message: `${fileBatchMessage('Восстановлено', outcome)} ${safeOperationError(outcome.failed.cause, 'Не удалось отменить перемещение в корзину.')}`,
+        actionLabel: 'Повторить восстановление',
+        onAction: () => void restoreFromTrash(remaining),
+      })
     }
   }
   async function trashSelection() {
-    if (pendingRef.current) return
-    pendingRef.current = true; setPending(true); setBulkError(null)
-    const targets = [...selection]
-    const trashed: Array<{ kind: 'file' | 'folder'; id: number }> = []
+    if (pendingRef.current || archivePendingRef.current || !bulkTargets.length) return
+    pendingRef.current = true
+    setPending(true)
     try {
-      for (const key of targets) {
-        const [kind, id] = key.split(':')
-        await moveToTrash(kind as 'file' | 'folder', Number(id))
-        if (!mounted.current) return
-        trashed.push({ kind: kind as 'file' | 'folder', id: Number(id) })
-        setSelection((previous) => { const next = new Set(previous); next.delete(key); return next })
-        onChanged({ kind: kind as 'file' | 'folder', id: Number(id) })
+      const outcome = await runFileBatch(bulkTargets, ({ kind, id }) => moveToTrash(kind, id))
+      if (outcome.succeeded.length) {
+        const succeeded = new Set(outcome.succeeded.map(fileTargetKey))
+        setSelection((previous) => new Set([...previous].filter((key) => !succeeded.has(key))))
       }
-      setBulkOpen(false)
+      onChanged(outcome.succeeded)
+      if (!mounted.current) return
+      setBulk(null)
+      const message = fileBatchMessage('Перемещено в корзину', outcome)
       toast.notify({
-        message: `Перемещено в корзину: ${trashed.length}`,
-        actionLabel: 'Отменить',
-        key: 'bulk-trash',
-        onAction: () => void restoreFromTrash(trashed),
+        kind: outcome.failed ? 'error' : 'success',
+        message: outcome.failed ? `${message} ${safeOperationError(outcome.failed.cause, 'Не удалось переместить объекты в корзину.')}` : message,
+        ...(outcome.succeeded.length ? {
+          actionLabel: 'Отменить',
+          onAction: () => void restoreFromTrash(outcome.succeeded),
+        } : {}),
       })
-    } catch (cause) { if (mounted.current) setBulkError(safeOperationError(cause, 'Не удалось переместить все объекты в корзину. Уже обработанные объекты сохранены.')) }
-    finally { pendingRef.current = false; if (mounted.current) setPending(false) }
+    } finally {
+      pendingRef.current = false
+      if (mounted.current) setPending(false)
+    }
   }
   const pendingRef = useRef(false)
   const mounted = useRef(true)
@@ -864,7 +895,7 @@ function DirectoryTable({
       if (operation === 'trash') await moveToTrash(kind, item.id)
       if (!mounted.current) return
       setAction(null)
-      onChanged(operation === 'trash' ? { kind, id: item.id } : undefined)
+      onChanged(operation === 'trash' ? [{ kind, id: item.id }] : undefined)
       if (operation === 'trash') {
         toast.notify({
           message: kind === 'folder' ? 'Папка перемещена в корзину' : 'Файл перемещён в корзину',
@@ -883,9 +914,13 @@ function DirectoryTable({
 
   const empty = folders.length === 0 && files.length === 0
   const trulyEmpty = contents.folders.length === 0 && contents.files.length === 0
-  const itemsDrop = useItemsDrop(() => onChanged())
+  const itemsDrop = useItemsDrop(onChanged, dropLock)
   function rowDragStart(event: React.DragEvent, key: string) {
-    const keys = selection.has(key) ? [...selection] : [key]
+    if (pendingRef.current || archivePendingRef.current || dropLock.current) {
+      event.preventDefault()
+      return
+    }
+    const keys = selection.has(key) ? visibleSelection.map(fileTargetKey) : [key]
     if (!selection.has(key)) {
       anchor.current = key
       setSelection(new Set([key]))
@@ -897,7 +932,7 @@ function DirectoryTable({
     clearActiveDrag()
   }
   return (
-    <div ref={directoryRef}>
+    <div onKeyDown={onShortcut} ref={directoryRef}>
       <div className="directory-controls">
         <div className="directory-toolbar"><p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p><div className="directory-tools"><label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label><div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div><button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button></div></div>
       </div>
@@ -925,6 +960,10 @@ function DirectoryTable({
           >
             Выбрано
           </span>
+
+          {filtering ? (
+            <small className="muted">Видимых: {visibleSelection.length} · Скрытых: {hiddenSelection.length}</small>
+          ) : null}
         </div>
 
         <span
@@ -935,7 +974,8 @@ function DirectoryTable({
         <button
           aria-label="Выбрать всё"
           className="icon-button selection-dock-action"
-          onClick={() => setSelection(new Set(visibleKeys))}
+          disabled={!visibleKeys.length || pending}
+          onClick={selectAllVisible}
           type="button"
         >
           <Icon name="check" />
@@ -947,7 +987,7 @@ function DirectoryTable({
           </span>
         </button>
 
-        {selection.size >= 2 ? (
+        {visibleSelection.length >= 2 ? (
           <button
             aria-label={archivePending
               ? 'Подготавливаем ZIP…'
@@ -972,11 +1012,10 @@ function DirectoryTable({
         <button
           aria-label="В корзину"
           className="icon-button selection-dock-action selection-dock-trash"
-          disabled={pending || archivePending}
+          disabled={!canOpenBulk}
           onClick={(event) => {
             event.currentTarget.focus()
-            setBulkError(null)
-            setBulkOpen(true)
+            openBulk()
           }}
           type="button"
         >
@@ -1012,7 +1051,26 @@ function DirectoryTable({
           </span>
         </button>
       </div>{archiveError ? <p className="inline-alert" role="alert">{archiveError}</p> : null}</> : null}
-      {bulkOpen ? <SmallDialog title="Переместить выбранное в корзину?" onClose={() => { if (!pending) setBulkOpen(false) }}><p>Объектов: {selection.size}. Их можно будет восстановить.</p>{bulkError ? <p role="alert">{bulkError}</p> : null}<div className="dialog-actions"><button className="button button--ghost" disabled={pending} onClick={() => setBulkOpen(false)} type="button">Отмена</button><button className="button button--danger" disabled={pending} onClick={() => void trashSelection()} type="button">{pending ? 'Выполняется…' : 'Переместить выбранное'}</button></div></SmallDialog> : null}
+      {bulk ? (
+        <SmallDialog title="Переместить выбранное в корзину?" onClose={() => { if (!pending) setBulk(null) }}>
+          {bulk.hidden.length ? (
+            <label className="field">
+              <span><input
+                checked={bulk.includeHidden}
+                disabled={pending}
+                onChange={(event) => setBulk({ ...bulk, includeHidden: event.target.checked })}
+                type="checkbox"
+              /> Включить скрытые фильтром объекты ({bulk.hidden.length})</span>
+            </label>
+          ) : null}
+          <p>Объектов: {bulkTargets.length}. Их можно будет восстановить.</p>
+          {bulkTargets.length ? <ul>{bulkTargets.map((item) => <li key={fileTargetKey(item)}>{item.name}</li>)}</ul> : null}
+          <div className="dialog-actions">
+            <button className="button button--ghost" disabled={pending} onClick={() => setBulk(null)} type="button">Отмена</button>
+            <button className="button button--danger" disabled={pending || !bulkTargets.length} onClick={() => void trashSelection()} type="button">{pending ? 'Выполняется…' : 'Переместить выбранное'}</button>
+          </div>
+        </SmallDialog>
+      ) : null}
       {shortcutsOpen ? <SmallDialog title="Горячие клавиши" onClose={() => setShortcutsOpen(false)}><ul className="shortcuts-list">{DIRECTORY_SHORTCUTS.map((hint) => <li key={hint.keys}><kbd>{hint.keys}</kbd><span>{hint.description}</span></li>)}</ul></SmallDialog> : null}
       {trulyEmpty ? <div className="empty-state"><Icon name="folder" /><h3>В этой папке пока пусто</h3><p>Перетащите файлы сюда или воспользуйтесь кнопкой «Добавить».</p></div> : empty ? (
         <div className="empty-state" role="status"><Icon name="search" /><h3>По фильтру ничего не найдено</h3><p>В этой папке нет имён, содержащих «{filter.trim()}».</p><button className="text-link" onClick={() => setFilter('')} type="button">Сбросить фильтр</button></div>
@@ -1054,7 +1112,7 @@ function DirectoryTable({
           </tbody>
         </table>
       )}
-      {!action && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
+      {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
       {previewFile ? <PreviewModal file={previewFile} siblings={files} onClose={() => setPreviewFile(null)} /> : null}

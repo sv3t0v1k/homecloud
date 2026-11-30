@@ -940,6 +940,32 @@ describe('global search in the shared authenticated workspace', () => {
     expect(screen.getByTestId('route')).toHaveTextContent(/^\/files\/folders\/7$/)
   })
 
+  it('isolates folder shortcuts from Spotlight results and restores the focused file on Escape', async () => {
+    searchResult.files = [file()]
+    const original = apiClient.defaults.adapter as (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+    apiClient.defaults.adapter = async (config) => config.url === '/files'
+      ? ok(config, [file(), { ...file(), id: 12, name: 'other.txt' }])
+      : original(config)
+    renderWorkspace('/files/folders/7')
+    const user = userEvent.setup()
+    const row = await screen.findByRole('button', { name: file().name })
+    await user.click(row)
+    await user.keyboard('{Meta>}k{/Meta}')
+    const spotlight = await screen.findByRole('region', { name: 'Поиск во всём облаке' })
+    await user.type(within(spotlight).getByRole('searchbox'), 'report')
+    const result = await within(spotlight).findByRole('button', { name: file().name })
+    result.focus()
+    for (const shortcut of ['{Delete}', '{F2}', '{Meta>}a{/Meta}']) {
+      await user.keyboard(shortcut)
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    }
+    expect(screen.getByText('Выбрано: 1')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(spotlight).not.toBeInTheDocument()
+    expect(screen.getByText('Выбрано: 1')).toBeInTheDocument()
+    expect(row).toHaveFocus()
+  })
+
   it('searches automatically after typing and opens a result with the keyboard', async () => {
     searchResult.folders = [folder()]
     renderWorkspace('/files')
