@@ -27,6 +27,7 @@ REQUIRED = (
     "scripts/recovery-pending.sql",
     "scripts/ci/test-restore-e2e-local.sh",
     "scripts/ci/restore-runtime-preflight.py",
+    "scripts/ci/skopeo-closure.py",
     "scripts/ci/restore-e2e-cgroup.py",
     "scripts/ci/test-historical-schema-e2e.py",
     "scripts/ci/historical-schema-producer.cjs",
@@ -72,12 +73,35 @@ def inspect_toolchain(expected):
         raise ValueError("E2E executable architecture differs from native platform")
     version = subprocess.run(["docker", "compose", "version", "--short"],
                              check=True, capture_output=True, text=True, timeout=10).stdout.strip()
-    if version != "5.6.0":
-        raise ValueError("E2E Compose version differs from pinned 5.6.0")
+    if version != "5.8.1":
+        raise ValueError("E2E Compose version differs from pinned 5.8.1")
     print(json.dumps({"expected_platform": expected, "node": node,
                       "compose_version": version, "executables": records}, sort_keys=True), flush=True)
     print("PASS: native E2E daemon/runtime/Compose executable architecture", flush=True)
     return records
+
+
+def inspect_age_closure(expected, closure):
+    native_arch = closure.run(['dpkg', '--print-architecture']).stdout.strip()
+    if expected != 'linux/' + native_arch:
+        raise ValueError('Unexpected Debian architecture for recovery age')
+    packages = closure.inventory(closure.run(['dpkg-query', '-W', '-f=' + closure.DPKG_FORMAT]).stdout)
+    executables = {}
+    roots = {'age'}
+    for name in ('age', 'age-keygen'):
+        binary = Path('/usr/bin') / name
+        if shutil.which(name) != str(binary) or binary.resolve(strict=True) != binary:
+            raise ValueError('Unexpected recovery age executable: ' + name)
+        owner = closure.run(['dpkg-query', '-S', str(binary)]).stdout.strip()
+        if owner != 'age: ' + str(binary) or elf_architecture(binary) != native_arch:
+            raise ValueError('Unexpected recovery age package owner or architecture: ' + name)
+        libraries = closure.elf_owners(binary)
+        roots.update(owner.split(':', 1)[0] for library in libraries for owner in library['owners'])
+        executables[name] = {'path': str(binary), 'sha256': closure.sha256(binary), 'libraries': libraries}
+    keys = closure.dependency_closure(packages, sorted(roots), native_arch=native_arch)
+    if ('age', native_arch) not in keys:
+        raise ValueError('Native age package missing from recovery closure')
+    return {'platform': expected, 'executables': executables, 'packages': [packages[key] for key in sorted(keys)]}
 
 
 def inspect_layout(root):
@@ -115,8 +139,13 @@ def inspect_layout(root):
 
 def main():
     inspect_layout(ROOT)
-    if os.environ.get("HOMECLOUD_E2E_PLATFORM"):
-        inspect_toolchain(os.environ["HOMECLOUD_E2E_PLATFORM"])
+    expected = os.environ.get("HOMECLOUD_E2E_PLATFORM")
+    if expected:
+        inspect_toolchain(expected)
+        apt_spec = importlib.util.spec_from_file_location('recovery_apt_closure', ROOT / 'scripts/ci/skopeo-closure.py')
+        closure = importlib.util.module_from_spec(apt_spec)
+        apt_spec.loader.exec_module(closure)
+        print('RECOVERY_AGE_CLOSURE ' + json.dumps(inspect_age_closure(expected, closure), sort_keys=True), flush=True)
     # Exercise the actual production ancestry guard without creating an
     # inhibitor, operation lock, daemon, mount or application container.
     sys.path.insert(0, str(ROOT / "scripts"))

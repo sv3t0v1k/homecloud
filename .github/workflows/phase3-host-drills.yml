@@ -6,6 +6,7 @@ permissions:
   contents: read
   actions: read
   packages: read
+  attestations: read
 jobs:
   phase3-host-drills:
     if: github.event.pull_request.head.repo.full_name == github.repository
@@ -143,5 +144,11 @@ jobs:
           grep -Fx 'STOP: host installer bridge refused; operator review required' "$RUNNER_TEMP/worker-stop.txt"
           test ! -e /var/lib/homecloud-update/status/current.json
           test ! -e /home/hs/homecloud-test/.runtime/test-channel/pending.json
+      - name: Проверить подпись PostgreSQL до backup drill
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
       - name: Проверить реальный синтетический backup и восстановление
-        run: sudo /usr/bin/python3 /home/hs/homecloud-test/scripts/ci/phase3-backup-drill.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sudo --preserve-env=GH_TOKEN /usr/bin/python3 /home/hs/homecloud-test/scripts/ci/phase3-backup-drill.py

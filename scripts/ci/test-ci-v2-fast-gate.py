@@ -50,6 +50,21 @@ class FastGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.validate(r)
 
+    def test_signed_oci_provenance_is_mandatory_on_every_route(self):
+        self.assertIn('sec02-provenance', gate.REQUIRED)
+        for mode, event in (('full', 'pull_request'), ('ui', 'pull_request'),
+                            ('push', 'push'), ('push-reuse', 'push')):
+            for state in ('skipped', 'failure', 'cancelled', None):
+                with self.subTest(mode=mode, state=state):
+                    results = self.results(mode)
+                    results['sec02-provenance']['result'] = state
+                    with self.assertRaises(ValueError):
+                        gate.validate(results, event)
+            results = self.results(mode)
+            results.pop('sec02-provenance')
+            with self.subTest(mode=mode, state='missing'), self.assertRaises(ValueError):
+                gate.validate(results, event)
+
     def test_full_route_requires_every_job(self):
         for name in gate.REQUIRED:
             for state in ('skipped', 'failure', 'cancelled', None):

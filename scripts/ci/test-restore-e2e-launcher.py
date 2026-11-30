@@ -52,6 +52,22 @@ class LauncherTests(unittest.TestCase):
             docker = path / "docker"
             docker.write_text("#!" + sys.executable + "\n" + FAKE)
             docker.chmod(0o755)
+            python = path / "python3"
+            python.write_text("#!" + sys.executable + "\n" + r'''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ['-B', 'scripts/ci/sec02-provenance.py']:
+    lock = json.loads(Path('scripts/ci/sec02-provenance.lock.json').read_text())
+    expected = ['--role', 'compose', '--reference', lock['images']['compose']['reference']]
+    if args[2:] != expected:
+        sys.exit('unexpected Compose provenance arguments')
+    if os.environ.get('HC_TEST_PROVENANCE_REFUSED'):
+        sys.exit('synthetic provenance refusal')
+    sys.exit(0)
+os.execv(sys.executable, [sys.executable, *args])
+''')
+            python.chmod(0o755)
             log = path / "calls.jsonl"
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("HOMECLOUD_E2E_", "HC_TEST_"))}
@@ -60,6 +76,12 @@ class LauncherTests(unittest.TestCase):
                                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=20)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, calls
+
+    def test_provenance_refusal_precedes_every_docker_call(self):
+        result, calls = self.invoke(HC_TEST_PROVENANCE_REFUSED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("synthetic provenance refusal", result.stderr)
+        self.assertEqual(calls, [])
 
     def test_emulated_daemon_is_refused_before_builds(self):
         result, calls = self.invoke(HC_TEST_ENGINE="linux/x86_64")
@@ -98,6 +120,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--strict", runs[0])
         self.assertNotIn("--privileged", runs[1])
         self.assertIn("--privileged", runs[2])
+        self.assertEqual(runs[1][runs[1].index('--entrypoint') + 2], runs[2][-1])
+        self.assertRegex(runs[2][-1], r'^sha256:[a-f0-9]{64}$')
         self.assertIn("--cgroupns=private", runs[2])
         self.assertIn("HOMECLOUD_E2E_ENCRYPTED=1", runs[2])
         for call in runs[1:]:

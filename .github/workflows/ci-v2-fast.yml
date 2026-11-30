@@ -7,10 +7,32 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  packages: read
+  attestations: read
 concurrency:
   group: ci-v2-fast-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  sec02-provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify signed build-time provenance before OCI service startup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e
+          python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
+          python3 -B scripts/ci/sec02-provenance.py --role gitleaks
+          python3 -B scripts/ci/sec02-provenance.py --role compose
   merge-reuse:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -90,6 +112,12 @@ jobs:
       - run: node --test scripts/ci/test-recovery-native-workflow.cjs
       - run: python3 -B scripts/ci/test-recovery-context.py
       - run: python3 scripts/ci/test-ci-v2-fast-gate.py
+      - run: python3 -B scripts/ci/test-sec02-provenance.py
+      - run: python3 -B scripts/ci/test-sec02-build-evidence.py
+      - run: python3 -B scripts/ci/test-sec02-transfer-workflow.py
+      - run: python3 -B scripts/ci/test-sec02-direct-consumers.py
+      - run: python3 -B scripts/ci/test-sec02-primary-workflow-gates.py
+      - run: python3 -B scripts/ci/test-sec02-other-workflow-gates.py
       - run: python3 scripts/ci/test-ci-v2-merge-reuse.py
       - run: python3 -B scripts/ci/test-ci-v3-recovery-scope.py
       - run: python3 scripts/ci/test-ci-v2-candidate.py
@@ -148,14 +176,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   backend:
-    needs: merge-reuse
+    needs: [merge-reuse, sec02-provenance]
     if: github.event_name == 'pull_request' || needs.merge-reuse.outputs.mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     container: node:24.21.0-bookworm-slim@sha256:51b1100cc2a83d370c6a60952e3f2989c8a43159d0e38586e090f3b3326efefd
     services:
       postgres:
-        image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+        image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e
         env:
           POSTGRES_DB: homecloud_ci
           POSTGRES_USER: homecloud_ci
@@ -250,17 +278,11 @@ jobs:
           persist-credentials: false
       - name: Pin normalized Compose API; preserve explicit false bind flags
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/homecloud-compose-bin"
-          compose_image="docker.io/docker/compose-bin@sha256:1937db832e42161ab9b2bd35f3cfa24be06f8179dc4e2fc9e978e1380ee8b6be"
-          docker pull --platform linux/amd64 "$compose_image"
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$compose_image")" = linux/amd64
-          compose_container="$(docker create --platform linux/amd64 --entrypoint /docker-compose "$compose_image" version --short)"
-          trap 'docker rm "$compose_container" >/dev/null 2>&1 || :' EXIT
-          docker cp "$compose_container:/docker-compose" "$RUNNER_TEMP/homecloud-compose-bin/docker-compose"
-          test -s "$RUNNER_TEMP/homecloud-compose-bin/docker-compose"
-          chmod +x "$RUNNER_TEMP/homecloud-compose-bin/docker-compose"
-          test "$("$RUNNER_TEMP/homecloud-compose-bin/docker-compose" version --short)" = 5.6.0
+          sh scripts/ci/install-oci-scanner.sh compose "$RUNNER_TEMP/homecloud-compose-bin/docker-compose"
           cat > "$RUNNER_TEMP/homecloud-compose-bin/docker" <<'SHIM'
           #!/bin/sh
           set -eu
@@ -270,15 +292,22 @@ jobs:
           SHIM
           chmod +x "$RUNNER_TEMP/homecloud-compose-bin/docker"
           echo "$RUNNER_TEMP/homecloud-compose-bin" >> "$GITHUB_PATH"
-          test "$("$RUNNER_TEMP/homecloud-compose-bin/docker" compose version --short)" = 5.6.0
+          test "$("$RUNNER_TEMP/homecloud-compose-bin/docker" compose version --short)" = 5.8.1
       - run: docker compose version && python3 scripts/ci/compose-check.py
       - run: python3 scripts/ci/test-update-preflight.py
       - run: python3 deploy/linux/test_startup_gate.py
       - run: python3 scripts/ci/test-entrypoint.py
       - name: Install real age before recovery and scheduled contracts
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends age
+        run: bash scripts/ci/qualify-apt-tool.sh age "$RUNNER_TEMP/apt-age-configuration"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: apt-age-configuration-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/apt-age-configuration/*.json
+            ${{ runner.temp }}/apt-age-configuration/*.log
+          if-no-files-found: error
+          retention-days: 14
       - name: Recovery contracts and real Linux crash filesystem checks
         run: |
           bash scripts/ci/test-recovery-contracts.sh
@@ -289,7 +318,7 @@ jobs:
       - name: User installer and signed update regression
         shell: bash
         env:
-          HOMECLOUD_EXPECT_COMPOSE: '5.6.0'
+          HOMECLOUD_EXPECT_COMPOSE: '5.8.1'
         run: bash scripts/ci/test-user-installer.sh
       - name: Isolated recovery contract tests with fake Docker
         run: |
@@ -314,6 +343,8 @@ jobs:
         run: python3 scripts/ci/check-excluded-history.py
       - name: Pinned gitleaks; full reachable history, forbidden audit excluded before reading
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sh scripts/ci/install-oci-scanner.sh gitleaks "$RUNNER_TEMP/gitleaks"
@@ -432,10 +463,12 @@ jobs:
       source_sha: ${{ github.event.pull_request.head.sha }}
     permissions:
       contents: read
+      packages: read
+      attestations: read
   fast-integration-gate:
     name: ci-v2-fast-terminal
     if: always()
-    needs: [recovery-scope, merge-reuse, pr-fast-backend, backend, frontend, configuration, secrets, recovery-qualification]
+    needs: [sec02-provenance, recovery-scope, merge-reuse, pr-fast-backend, backend, frontend, configuration, secrets, recovery-qualification]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -488,6 +521,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: read
     strategy:
       fail-fast: false
       matrix:
@@ -512,10 +546,14 @@ jobs:
       - id: bases
         run: |
           python3 -c 'import json,os; d=json.load(open("scripts/ci/images.lock.json")); f=open(os.environ["GITHUB_OUTPUT"],"a"); [f.write(k+"="+v+"\n") for k,v in d.items()]'
+      - name: Recheck signed BuildKit provenance before TEST publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=moby/buildkit@sha256:98cc6a3fc46220d00f8224ae483f3274fc874e9be8d7dd1e2e2c5481209228b5
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
           registry: ghcr.io

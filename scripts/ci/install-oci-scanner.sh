@@ -9,10 +9,17 @@ case "$tool" in
   trivy)
     image='ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb'
     binary='/usr/local/bin/trivy'
+    expected_sha256=''
     ;;
   gitleaks)
-    image='ghcr.io/gitleaks/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:64e8e5efeca24fa1d0549897dbf9665517e6377eddfe6b7dc58f3de97c898b53'
     binary='/usr/bin/gitleaks'
+    expected_sha256='b37d4b1499ebfa3281183e357c21dd8e1f678d9760ff1508a6cab9e1585668ea'
+    ;;
+  compose)
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:399a05c256f66ab2ede72efa54b2d57a24ba6a6e9977bcd72ebfc637cc37430a'
+    binary='/docker-compose'
+    expected_sha256='a9e710eba0ded73a609b47c9c9383711686778acf8aed71407850c14a627287d'
     ;;
   *)
     echo 'Unsupported scanner' >&2
@@ -22,6 +29,12 @@ esac
 
 [ -n "$target" ] && [ ! -e "$target" ] && [ ! -L "$target" ]
 mkdir -p "$(dirname "$target")"
+
+case "$tool" in
+  gitleaks|compose)
+    python3 -B "$(dirname "$0")/sec02-provenance.py" --role "$tool" --reference "$image"
+    ;;
+esac
 
 # Docker validates immutable manifest and layer digests.
 docker pull --platform linux/amd64 "$image"
@@ -40,7 +53,23 @@ trap 'exit 1' 1 2 3 15
 container=$(docker create --platform linux/amd64 --entrypoint /bin/true "$image")
 [ -n "$container" ]
 docker cp "$container:$binary" "$target"
-test -f "$target" && test -x "$target"
+test -f "$target" && test ! -L "$target" && test -x "$target"
+
+# Проверяем квалифицированный бинарник до его исполнения.
+if [ -n "$expected_sha256" ]; then
+  python3 - "$target" "$expected_sha256" <<'PYHASH'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as stream:
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+
+if digest.hexdigest() != sys.argv[2]:
+    raise SystemExit("OCI tool binary SHA256 mismatch")
+PYHASH
+fi
 
 # Reject an unexpected version before executing any security scan.
 case "$tool" in
@@ -54,6 +83,10 @@ case "$tool" in
       8.30.1|v8.30.1) ;;
       *) echo 'Unexpected Gitleaks version' >&2; exit 1 ;;
     esac
+    ;;
+  compose)
+    version=$("$target" version --short)
+    test "$version" = '5.8.1'
     ;;
 esac
 

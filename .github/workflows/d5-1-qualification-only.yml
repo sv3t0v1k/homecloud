@@ -51,3 +51,5 @@ jobs:
       qualification_profile: release
     permissions:
       contents: read
+      packages: read
+      attestations: read

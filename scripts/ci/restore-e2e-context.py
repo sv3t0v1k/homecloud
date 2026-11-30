@@ -24,6 +24,7 @@ def write_context(output, root, extra_paths=(), dockerfile=DOCKERFILE):
         Path("backend/package.json"),
         Path("scripts/ci/test-restore-e2e-local.sh"),
         Path("scripts/ci/restore-runtime-preflight.py"),
+        Path("scripts/ci/skopeo-closure.py"),
         Path("scripts/ci/restore-e2e-cgroup.py"),
         Path("scripts/ci/test-historical-schema-e2e.py"),
         Path("scripts/ci/historical-schema-producer.cjs"),
