@@ -45,5 +45,112 @@ class CandidateTests(unittest.TestCase):
             candidate.validate_push(event, live, self.head, 'main')
 
 
+
+    def test_manual_dispatch_exact_protected_head(self):
+        event = {
+            'ref': 'test',
+            'inputs': {'commit': self.head},
+        }
+        live = {
+            'protected': True,
+            'commit': {'sha': self.head},
+        }
+
+        for ref in ('test', 'refs/heads/test'):
+            event['ref'] = ref
+            self.assertEqual(
+                candidate.validate_dispatch(
+                    event, live, self.head, 'test', self.head
+                ),
+                {'head_sha': self.head, 'branch': 'test'}
+            )
+
+    def test_manual_dispatch_rejects_source_mismatch(self):
+        event = {
+            'ref': 'test',
+            'inputs': {'commit': self.head},
+        }
+        live = {
+            'protected': True,
+            'commit': {'sha': self.head},
+        }
+
+        for values in (
+            ({**event, 'ref': 'main'}, live, self.head, 'test', self.head),
+            (event, {**live, 'protected': False}, self.head, 'test', self.head),
+            (event, {**live, 'commit': {'sha': self.base}}, self.head, 'test', self.head),
+            (event, live, self.base, 'test', self.head),
+            (event, live, self.head, 'main', self.head),
+            (event, live, self.head, 'test', self.base),
+            ({**event, 'inputs': {'commit': self.base}}, live, self.head, 'test', self.head),
+        ):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                candidate.validate_dispatch(*values)
+
+    def publication(self, run_id=123, **changes):
+        item = dict(
+            id=run_id,
+            event='workflow_dispatch',
+            head_branch='test',
+            head_sha=self.head,
+            path='.github/workflows/ci-v2-fast.yml',
+            status='in_progress',
+            conclusion=None,
+        )
+        item.update(changes)
+        return item
+
+    def inventory(self, *items):
+        return {
+            'workflow_runs': list(items),
+            'total_count': len(items),
+        }
+
+    def check_publications(self, *items):
+        return candidate.validate_publication_inventory(
+            self.inventory(*items), self.head, '123'
+        )
+
+    def test_manual_publication_unique_run(self):
+        self.assertEqual(
+            self.check_publications(self.publication())['run_id'],
+            '123'
+        )
+
+    def test_failed_previous_run_does_not_block_retry(self):
+        self.check_publications(
+            self.publication(),
+            self.publication(
+                124, status='completed', conclusion='failure'
+            )
+        )
+
+    def test_duplicate_successful_publication_refused(self):
+        for event in ('push', 'workflow_dispatch'):
+            with self.subTest(event=event), self.assertRaisesRegex(
+                ValueError, 'already published'
+            ):
+                self.check_publications(
+                    self.publication(),
+                    self.publication(
+                        124, event=event,
+                        status='completed', conclusion='success'
+                    )
+                )
+
+    def test_incomplete_inventory_refused(self):
+        inventory = self.inventory(self.publication())
+        inventory['total_count'] = 2
+
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            candidate.validate_publication_inventory(
+                inventory, self.head, '123'
+            )
+
+    def test_missing_current_run_refused(self):
+        with self.assertRaisesRegex(ValueError, 'current manual'):
+            self.check_publications(self.publication(124))
+
+
 if __name__ == '__main__':
     unittest.main()

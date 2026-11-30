@@ -256,7 +256,15 @@ test('TEST publication contains only the required publication jobs', () => {
   const fast = read('ci-v2-fast.yml');
 
   assert.deepEqual(fast.on, {
-    push: { branches: ['test'] },
+    workflow_dispatch: {
+      inputs: {
+        commit: {
+          description: 'Полный SHA защищённой ветки TEST',
+          required: true,
+          type: 'string',
+        },
+      },
+    },
   });
 
   assert.deepEqual(Object.keys(fast.jobs), [
@@ -270,7 +278,7 @@ test('TEST publication contains only the required publication jobs', () => {
   assert.equal(image.needs, undefined);
   assert.equal(
     image.if,
-    "${{ github.event_name == 'push' && github.ref == 'refs/heads/test' }}"
+    "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' }}"
   );
 
   assert.deepEqual(
@@ -592,7 +600,7 @@ test('TEST manifest requires successful image publication', () => {
 
   assert.equal(
     jobs['test-pair'].if,
-    "${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}"
+    "${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}"
   );
 
   assert.equal(jobs['test-pair']['continue-on-error'], undefined);
@@ -620,14 +628,14 @@ test('TEST pair exposes the identity of the actual uploaded manifest', () => {
   assert.equal(upload.with['if-no-files-found'], 'error');
 });
 
-test('TEST publication terminal is push-only and checks the entire chain', () => {
+test('TEST publication terminal is manual-only and checks the entire chain', () => {
   const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
 
   assert.equal(gate.name, 'test-publication-terminal');
 
   assert.equal(
     gate.if,
-    "${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/test' }}"
+    "${{ always() }}"
   );
 
   assert.deepEqual(
@@ -705,4 +713,56 @@ test('TEST publication terminal executes successfully only with complete evidenc
     assert.equal(result.status, 1);
     assert.match(result.stderr, /BLOCKED: missing or invalid TEST manifest artifact ID/);
   }
+});
+
+test('manual TEST publication validates protected HEAD before OCI writes', () => {
+  const fast = read('ci-v2-fast.yml');
+
+  assert.deepEqual(Object.keys(fast.on), ['workflow_dispatch']);
+  assert.equal(fast.on.workflow_dispatch.inputs.commit.required, true);
+  assert.equal(fast.on.workflow_dispatch.inputs.commit.type, 'string');
+  assert.equal(fast.concurrency['cancel-in-progress'], false);
+
+  for (const name of ['test-image', 'test-pair']) {
+    const job = fast.jobs[name];
+
+    assert.match(job.if, /workflow_dispatch/);
+    assert.match(job.if, /refs\/heads\/test/);
+    assert.equal(job.permissions.actions, 'read');
+
+    const index = job.steps.findIndex(step =>
+      (step.run || '').includes('scripts/ci/ci-v2-candidate.py')
+    );
+
+    assert.ok(index >= 0, name);
+
+    const verification = job.steps[index];
+
+    assert.match(verification.run, /branches\/test/);
+    assert.match(verification.run, /head_sha=\$GITHUB_SHA/);
+    assert.match(verification.run, /--dispatch-sha "\$GITHUB_SHA"/);
+    assert.match(verification.run, /--run-id "\$GITHUB_RUN_ID"/);
+    assert.match(verification.run, /--runs /);
+    assert.equal(verification['continue-on-error'], undefined);
+    assert.equal(verification.if, undefined);
+
+    if (name === 'test-image') {
+      const build = job.steps.findIndex(step =>
+        (step.uses || '').startsWith('docker/build-push-action@')
+      );
+      const login = job.steps.findIndex(step =>
+        (step.uses || '').startsWith('docker/login-action@')
+      );
+
+      assert.ok(index < login && login < build);
+    } else {
+      assert.match(verification.run, /test-channel\.py create/);
+    }
+  }
+
+  assert.equal(fast.jobs['test-publication-gate'].if, '${{ always() }}');
+  assert.deepEqual(
+    fast.jobs['test-publication-gate'].needs,
+    ['test-image', 'test-pair']
+  );
 });

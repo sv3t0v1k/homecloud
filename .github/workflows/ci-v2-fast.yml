@@ -1,7 +1,11 @@
 name: HomeCloud TEST publication
 on:
-  push:
-    branches: [test]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Полный SHA защищённой ветки TEST
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -9,11 +13,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   test-image:
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/test' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     permissions:
       contents: read
+      actions: read
       packages: write
       attestations: read
     strategy:
@@ -30,7 +35,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/branches/test" > "$RUNNER_TEMP/current-test.json"
-          python3 scripts/ci/ci-v2-candidate.py --event "$GITHUB_EVENT_PATH" --live "$RUNNER_TEMP/current-test.json" --checkout "$(git rev-parse HEAD)" --branch test
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-v2-fast.yml/runs?branch=test&head_sha=$GITHUB_SHA&per_page=100" > "$RUNNER_TEMP/test-publications.json"
+          python3 scripts/ci/ci-v2-candidate.py --event "$GITHUB_EVENT_PATH" --live "$RUNNER_TEMP/current-test.json" --checkout "$(git rev-parse HEAD)" --branch test --dispatch-sha "$GITHUB_SHA" --runs "$RUNNER_TEMP/test-publications.json" --run-id "$GITHUB_RUN_ID"
           test "$(python3 -c 'import json,os; print(str(json.load(open(os.environ["RUNNER_TEMP"]+"/current-test.json"))["protected"]).lower())')" = true
       - id: source
         run: |
@@ -87,12 +93,13 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   test-pair:
-    if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}
     needs: test-image
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       packages: read
     outputs:
       manifest_sha256: ${{ steps.manifest.outputs.sha256 }}
@@ -114,7 +121,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/branches/test" > "$RUNNER_TEMP/current-test.json"
-          python3 scripts/ci/ci-v2-candidate.py --event "$GITHUB_EVENT_PATH" --live "$RUNNER_TEMP/current-test.json" --checkout "$(git rev-parse HEAD)" --branch test
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-v2-fast.yml/runs?branch=test&head_sha=$GITHUB_SHA&per_page=100" > "$RUNNER_TEMP/test-publications.json"
+          python3 scripts/ci/ci-v2-candidate.py --event "$GITHUB_EVENT_PATH" --live "$RUNNER_TEMP/current-test.json" --checkout "$(git rev-parse HEAD)" --branch test --dispatch-sha "$GITHUB_SHA" --runs "$RUNNER_TEMP/test-publications.json" --run-id "$GITHUB_RUN_ID"
           test "$(python3 -c 'import json,os; print(str(json.load(open(os.environ["RUNNER_TEMP"]+"/current-test.json"))["protected"]).lower())')" = true
           python3 scripts/ci/test-channel.py create --manifest test-channel.json --commit "$GITHUB_SHA" --repository "${GITHUB_REPOSITORY,,}" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --backend "$(cat backend.digest)" --frontend "$(cat frontend.digest)"
           python3 scripts/ci/test-channel.py check --manifest test-channel.json
@@ -129,7 +137,7 @@ jobs:
 
   test-publication-gate:
     name: test-publication-terminal
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/test' }}
+    if: ${{ always() }}
     needs: [test-image, test-pair]
     runs-on: ubuntu-24.04
     timeout-minutes: 2

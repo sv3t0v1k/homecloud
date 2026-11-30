@@ -167,11 +167,19 @@ test('retained age qualification remains fail-closed', () => {
   ).isFile());
 });
 
-test('TEST publication is push-only and retained recovery contract is read-only', () => {
+test('TEST publication is manual-only and retained recovery contract is read-only', () => {
   const parent = read('ci-v2-fast.yml');
 
   assert.deepEqual(parent.on, {
-    push: { branches: ['test'] },
+    workflow_dispatch: {
+      inputs: {
+        commit: {
+          description: 'Полный SHA защищённой ветки TEST',
+          required: true,
+          type: 'string',
+        },
+      },
+    },
   });
 
   for (const filename of [

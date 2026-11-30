@@ -542,3 +542,39 @@ docs/updates/trusted-transition-procedure.md.
 Триггер ci-v2-fast.yml пока сохраняется без изменений.
 Переключение на workflow_dispatch выполняется отдельно
 после квалификации нового контракта потребителей.
+
+## CI-SIMPLIFY-04.2B — ручная публикация TEST
+
+Workflow ci-v2-fast.yml запускается исключительно
+по workflow_dispatch с обязательным полным SHA.
+
+Штатная команда после интеграции:
+
+    git fetch origin test
+    SHA=$(git rev-parse origin/test)
+    gh workflow run ci-v2-fast.yml --ref test -f commit="$SHA"
+
+Требуются защищённая ветка test, совпадение входного SHA,
+GitHub event SHA, checkout и актуального HEAD ветки.
+
+Повторная проверка выполняется перед публикацией
+манифеста. Независимый повторный успешный run того же
+SHA запрещён до начала OCI-сборки.
+
+Для повторной попытки допустим rerun существующего run.
+Следует перезапускать все jobs, чтобы evidence
+относилось к одной попытке.
+
+Неоднозначный или неполный run inventory отклоняется.
+Формат TEST manifest, OCI digest и provenance сохраняются.
+
+Push, merge и pull_request не запускают TEST publication.
+
+Перед активацией требуется согласовать branch protection,
+обеспечить workflow_dispatch на default branch
+и выполнить доверенный переход legacy TEST anchors.
+
+Публикация образов не запускает установку на сервере.
+
+Фактическая hosted-квалификация остаётся обязательной
+частью интеграционной приёмки.
