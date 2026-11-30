@@ -9,36 +9,38 @@ const read = name => yaml.load(fs.readFileSync(path.join(root, '.github/workflow
 const workflow = read('ci.yml');
 
 test('RELEASE v3 retains pinned npm in actual dependency jobs', () => {
-  for (const name of ['pr-fast-backend', 'backend', 'frontend', 'security']) {
-    const steps = workflow.jobs[name].steps;
-    const runtime = steps.findIndex(step =>
-      (step.uses || '').startsWith('actions/setup-node@')
-    );
-    const bootstrap = steps.findIndex(step =>
-      step.run === 'python3 scripts/ci/install-npm.py'
-    );
-    const install = steps.findIndex(step =>
-      (step.run || '').startsWith('npm ci ')
-    );
+  const job = workflow.jobs.security;
+  assert.deepEqual(job.strategy.matrix.component, ['backend', 'frontend']);
 
-    assert.ok(runtime >= 0 && runtime < bootstrap, name);
-    assert.ok(bootstrap >= 0 && bootstrap < install, name);
-    assert.equal(steps[runtime].with['node-version'], '24.21.0');
-  }
+  const steps = job.steps;
+  const runtime = steps.findIndex(step =>
+    (step.uses || '').startsWith('actions/setup-node@')
+  );
+  const bootstrap = steps.findIndex(step =>
+    step.run === 'python3 scripts/ci/install-npm.py'
+  );
+  const install = steps.findIndex(step =>
+    (step.run || '').startsWith('npm ci ')
+  );
+  const audit = steps.findIndex(step =>
+    (step.run || '').includes('npm audit --omit=dev')
+  );
+
+  assert.ok(runtime >= 0 && runtime < bootstrap);
+  assert.ok(bootstrap >= 0 && bootstrap < install);
+  assert.ok(install < audit);
+  assert.equal(steps[runtime].with['node-version'], '24.21.0');
+  assert.match(steps[install].run, /--ignore-scripts/);
 });
 
-test('RELEASE v3 has exact artifact coverage without legacy environment scans', () => {
+test('RELEASE v3 has eight jobs and exact artifact coverage', () => {
   const jobs = workflow.jobs;
 
   assert.deepEqual(Object.keys(jobs).sort(), [
-    'backend',
     'configuration',
-    'frontend',
     'gate',
     'image-build',
     'policy-coverage',
-    'pr-fast-backend',
-    'provenance-pair',
     'sec02-provenance',
     'secrets',
     'security',
@@ -47,12 +49,17 @@ test('RELEASE v3 has exact artifact coverage without legacy environment scans', 
 
   for (const [name, job] of Object.entries(jobs)) {
     assert.equal(job['continue-on-error'], undefined, name);
-
     const runs = (job.steps || [])
       .map(step => step.run || '').join('\n');
 
     assert.doesNotMatch(runs, /scan-environment\.sh/, name);
     assert.doesNotMatch(runs, /qualify-stages\.sh/, name);
+  }
+
+  for (const name of [
+    'configuration', 'image-build', 'secrets', 'support-images',
+  ]) {
+    assert.equal(jobs[name].needs, 'sec02-provenance', name);
   }
 
   assert.deepEqual(
@@ -61,10 +68,17 @@ test('RELEASE v3 has exact artifact coverage without legacy environment scans', 
   );
 
   const collector = jobs['policy-coverage'];
+
+  for (const name of [
+    'image-build', 'support-images', 'configuration',
+    'security', 'secrets',
+  ]) {
+    assert.ok(collector.needs.includes(name), name);
+  }
+
   const qualify = collector.steps.find(step =>
     (step.run || '').includes('scripts/ci/policy-coverage.py')
   );
-
   assert.ok(qualify);
   assert.match(qualify.run, /--profile release --contract v3/);
   assert.equal(qualify['continue-on-error'], undefined);
@@ -84,13 +98,22 @@ test('RELEASE v3 has exact artifact coverage without legacy environment scans', 
     'offline-provenance-backend',
     'offline-provenance-frontend',
   ]) {
-    assert.ok(
-      names.includes(name + '-${{ github.run_attempt }}'),
-      name
-    );
+    assert.ok(names.includes(name + '-${{ github.run_attempt }}'), name);
   }
 
   assert.equal(names.length, 9);
+
+  const pair = collector.steps.find(step =>
+    (step.run || '').includes('scripts/ci/provenance-pair.py')
+  );
+
+  assert.ok(pair);
+  assert.match(pair.run, /--backend offline-backend\/offline-backend.json/);
+  assert.match(pair.run, /--frontend offline-frontend\/offline-frontend.json/);
+  assert.match(pair.run, /--run-id "\$GITHUB_RUN_ID"/);
+  assert.match(pair.run, /--attempt "\$GITHUB_RUN_ATTEMPT"/);
+  assert.equal(pair['continue-on-error'], undefined);
+
   assert.match(
     jobs.gate.steps.find(step => step.name === 'Require every gate').run,
     /--profile release-v3/
@@ -98,16 +121,11 @@ test('RELEASE v3 has exact artifact coverage without legacy environment scans', 
 
   const publisher = read('release.yml');
 
-  assert.deepEqual(
-    publisher.jobs.images.needs,
-    ['validate', 'ci']
-  );
+  assert.deepEqual(publisher.jobs.images.needs, ['validate', 'ci']);
 
-  assert.ok(
-    publisher.jobs.images.steps.some(step =>
-      (step.run || '').includes('homecloud-production-qualification-v3')
-    )
-  );
+  assert.ok(publisher.jobs.images.steps.some(step =>
+    (step.run || '').includes('homecloud-production-qualification-v3')
+  ));
 });
 
 test('reusable secrets gate validates excluded history before a full reachable history scan', () => {
@@ -122,20 +140,31 @@ test('reusable secrets gate validates excluded history before a full reachable h
   assert.ok(regression >= 0 && regression < scanner);
 });
 
-test('real age is installed before RELEASE recovery contracts', () => {
-  const helper = fs.readFileSync(path.join(root, 'scripts/ci/qualify-apt-tool.sh'), 'utf8');
+test('retained age qualification remains fail-closed', () => {
+  const helper = fs.readFileSync(
+    path.join(root, 'scripts/ci/qualify-apt-tool.sh'), 'utf8'
+  );
   const baseline = helper.indexOf('skopeo-closure.py baseline');
   const install = helper.indexOf('apt-get install --no-install-recommends -y "$tool"');
   const capture = helper.indexOf('skopeo-closure.py capture');
   const evaluate = helper.indexOf('skopeo-closure.py evaluate');
+
   assert.ok(baseline >= 0 && baseline < install && install < capture && capture < evaluate);
-  for (const filename of ['ci.yml']) {
-    const steps = read(filename).jobs.configuration.steps;
-    const setup = steps.findIndex(step => step.name === 'Install real age before recovery and scheduled contracts');
-    const contracts = steps.findIndex(step => (step.run || '').includes('bash scripts/ci/test-recovery-contracts.sh'));
-    assert.ok(setup >= 0 && setup < contracts, filename);
-    assert.match(steps[setup].run, /qualify-apt-tool\.sh age/);
-  }
+
+  const runs = workflow.jobs.configuration.steps
+    .map(step => step.run || '').join('\n');
+
+  assert.doesNotMatch(runs, /test-recovery-contracts\.sh/);
+  assert.doesNotMatch(runs, /test-backup-production\.sh/);
+  assert.match(runs, /scripts\/ci\/test-user-installer\.sh/);
+
+  assert.ok(fs.statSync(
+    path.join(root, 'scripts/ci/test-recovery-contracts.sh')
+  ).isFile());
+
+  assert.ok(fs.statSync(
+    path.join(root, 'scripts/tests/test-backup-production.sh')
+  ).isFile());
 });
 
 test('TEST publication is push-only and retained recovery contract is read-only', () => {
@@ -242,28 +271,47 @@ test('native runtime tests use the retained candidate and mandatory aggregate ga
   }
   for (const gate of ['gate', 'policy-coverage']) {
     assert.ok(workflow.jobs[gate].needs.includes('image-build'));
-    assert.ok(workflow.jobs[gate].needs.includes('provenance-pair'));
   }
   assert.ok(workflow.jobs.gate.needs.includes('policy-coverage'));
 });
 
 
 test('RELEASE qualification retains its workflow regression', () => {
-  const runs = workflow.jobs['pr-fast-backend'].steps
-    .map(step => step.run || '').join('\n');
+  const steps = workflow.jobs.security.steps;
+  const regression = steps.find(step =>
+    (step.run || '').includes('node --test scripts/ci/test-recovery-workflow.cjs')
+  );
 
-  assert.match(runs, /node --test scripts\/ci\/test-recovery-workflow\.cjs/);
+  assert.ok(regression);
+  assert.equal(regression.if, "matrix.component == 'backend'");
+  assert.equal(regression['continue-on-error'], undefined);
+
+  assert.match(
+    regression.run,
+    /scripts\/ci\/test-recovery-native-workflow\.cjs/
+  );
+  assert.match(regression.run, /test-ci-gate\.py/);
+  assert.match(regression.run, /test-sec02-primary-workflow-gates\.py/);
 });
 
-test('clean CI builds real production modules before spawning unit and PG crash workers', () => {
-  for (const filename of ['ci.yml']) {
-    const jobs = read(filename).jobs;
-    for (const name of ['pr-fast-backend', 'backend']) {
-      const steps = jobs[name].steps;
-      const compile = steps.findIndex(step => step.run === 'npm run build' && step['working-directory'] === 'backend');
-      const tests = steps.findIndex(step => (step.run || '').includes('npm test -- --runInBand'));
-      assert.ok(compile >= 0 && compile < tests, `${filename}/${name}: real compiled crash-worker dependency missing`);
-      assert.equal(steps[compile]['continue-on-error'], undefined);
-    }
+test('functional qualification remains available outside mandatory RELEASE', () => {
+  for (const filename of [
+    'scripts/ci/test-routing.py',
+    'scripts/ci/run-backend-unprivileged.sh',
+    'scripts/ci/run-pr45-qualification-local.py',
+    'scripts/ci/test-recovery-contracts.sh',
+    'scripts/ci/run-restore-e2e-local.sh',
+    'scripts/ci/run-restore-fault-e2e-local.sh',
+    'backend/package.json',
+    'frontend/package.json',
+  ]) {
+    assert.ok(fs.statSync(path.join(root, filename)).isFile(), filename);
   }
+
+  const runs = Object.values(workflow.jobs)
+    .flatMap(job => (job.steps || []).map(step => step.run || ''))
+    .join('\n');
+
+  assert.doesNotMatch(runs, /npm test -- --runInBand/);
+  assert.doesNotMatch(runs, /run-restore-fault-e2e-local\.sh/);
 });

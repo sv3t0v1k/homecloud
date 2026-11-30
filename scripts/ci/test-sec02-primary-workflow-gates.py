@@ -60,13 +60,13 @@ def validate(workflow, fast):
     for role in ("postgres", "buildkit", "gitleaks", "compose"):
         if f"sec02-provenance.py --role {role}" not in prerequisite:
             raise ValueError("SEC-02 prerequisite missing " + role)
-    backend = parts["backend"]
-    required_needs = "needs: sec02-provenance"
-    if required_needs not in backend.split("    services:", 1)[0]:
-        raise ValueError("PostgreSQL service starts before signed provenance gate")
-    postgres = re.search(r"image: (ghcr\.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:[0-9a-f]{64})", backend)
-    if not postgres or f"--role postgres --reference {postgres.group(1)}" not in prerequisite:
-        raise ValueError("PostgreSQL service digest is not bound to signed provenance")
+    for name in (
+        "configuration", "image-build", "secrets", "support-images",
+    ):
+        if "needs: sec02-provenance" not in parts[name]:
+            raise ValueError(
+                "OCI consumer lacks signed provenance dependency: " + name
+            )
     verify_install_step(parts["configuration"], "compose")
     verify_install_step(parts["secrets"], "gitleaks")
     image_build = parts["image-build"]
@@ -98,11 +98,21 @@ class WorkflowGateTests(unittest.TestCase):
         validate(self.fast, True)
         validate(self.full, False)
 
-    def test_service_dependency_removal_fails(self):
-        damaged = self.full.replace("needs: sec02-provenance", "needs: []", 1)
-        self.assertNotEqual(damaged, self.full)
-        with self.assertRaisesRegex(ValueError, "PostgreSQL service"):
-            validate(damaged, False)
+    def test_consumer_dependency_removal_fails(self):
+        for name in (
+            "configuration", "image-build", "secrets", "support-images",
+        ):
+            marker = f"  {name}:\n    needs: sec02-provenance\n"
+            self.assertEqual(self.full.count(marker), 1)
+
+            damaged = self.full.replace(
+                marker, f"  {name}:\n", 1
+            )
+
+            with self.subTest(job=name), self.assertRaisesRegex(
+                ValueError, "OCI consumer lacks signed provenance"
+            ):
+                validate(damaged, False)
 
     def test_unverified_test_builder_fails(self):
         damaged = self.fast.replace("run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference", "run: python3 -B scripts/ci/sec02-provenance.py --role unknown --reference", 1)

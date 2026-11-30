@@ -7,7 +7,15 @@ import sys
 REQUIRED = {'sec02-provenance', 'pr-fast-backend', 'backend', 'frontend', 'configuration', 'image-build', 'provenance-pair',
             'base-image-scan', 'security', 'secrets', 'support-images', 'policy-coverage'}
 PROFILES = {'pull-request', 'main', 'release'}
-REQUIRED_V3 = REQUIRED - {'base-image-scan'}
+REQUIRED_V3 = {
+    'sec02-provenance',
+    'configuration',
+    'image-build',
+    'security',
+    'secrets',
+    'support-images',
+    'policy-coverage',
+}
 
 
 def validate(results, profile):

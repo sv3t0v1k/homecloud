@@ -283,3 +283,36 @@ Backup/Restore: соответствующие recovery tests.
 До выполнения критериев статус COMPLETE не присваивать.
 Production GO не является автоматическим следствием
 успешного завершения CI-SIMPLIFY.
+
+### Сокращённый обязательный RELEASE pipeline
+
+Вместо полного прогона функциональной регрессии
+публикация использует восемь обязательных jobs:
+
+- sec02-provenance;
+- configuration;
+- image-build;
+- security;
+- secrets;
+- support-images;
+- policy-coverage;
+- gate.
+
+Полные backend unit/integration, frontend unit и Recovery
+E2E исключаются из безусловного RELEASE workflow.
+
+Существующие тесты не удаляются. Для отдельной приёмки
+сохраняются штатные команды npm test, test-routing.py,
+run-pr45-qualification-local.py, test-recovery-contracts.sh,
+run-restore-e2e-local.sh и run-restore-fault-e2e-local.sh.
+
+Native Linux/AMD64 испытания выполняются в подходящем
+изолированном окружении. Локальный ARM64 результат
+не считается доказательством AMD64-квалификации.
+
+Исторический D5.1 qualification-only workflow вызывает
+тот же сокращённый RELEASE collector; он больше не является
+полной функциональной квалификацией.
+
+Обязательные проверки точного OCI-кандидата, подписанного
+происхождения, npm audit, Gitleaks и Ed25519 сохраняются.

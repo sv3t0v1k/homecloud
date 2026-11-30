@@ -255,7 +255,8 @@ jobs:
 
           ## Квалификация
           Исходный commit: $COMMIT.
-          Предусмотренные релизным workflow тесты, Compose, dependency и secret gates успешно выполнены.
+          Предусмотренные релизным workflow проверки Compose, installer contract, runtime smoke, dependency и secret gates успешно выполнены.
+          Полные backend unit/integration и frontend unit suites выполняются отдельно при разработке и приёмке.
           Квалификация v3 охватывает четыре production runtime образа и BuildKit.
           Полное покрытие временных CI environments и cached build stages не заявляется.
           Полная матрица Backup/Restore E2E не входит в обязательную публикацию.
