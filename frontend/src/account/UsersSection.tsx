@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 
 import { ApiError } from '../api/errors'
 import { formatBytes } from '../ui/formatBytes'
@@ -28,12 +28,13 @@ type Editor =
   | { kind: 'delete'; user: AdminUser; confirmation: string }
 
 type UsersSectionProps = {
+  onMutationBusyChange?: (busy: boolean) => void
   currentUserId?: number
   onCurrentUserSessionRevoked?: () => void
   onCurrentUserUpdated?: (user: AdminUser) => void
 }
 
-export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCurrentUserUpdated }: UsersSectionProps) {
+export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUserSessionRevoked, onCurrentUserUpdated }: UsersSectionProps) {
   const [draftSearch, setDraftSearch] = useState('')
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
@@ -46,6 +47,33 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
   const [notice, setNotice] = useState<string | null>(null)
   const [warning, setWarning] = useState<string | null>(null)
   const mutationLock = useRef(false)
+  const editorPanel = useRef<HTMLDivElement>(null)
+  const createButton = useRef<HTMLButtonElement>(null)
+  const returnFocusId = useRef<string | null>(null)
+  const waitingForRefreshedOpener = useRef(false)
+  const editorKey = editor ? editorTriggerId(editor) : null
+
+  useLayoutEffect(() => {
+    if (!editorKey) return
+    const field = editorPanel.current?.querySelector<HTMLElement>('input, button[type="button"]')
+    field?.focus()
+  }, [editorKey])
+
+  useLayoutEffect(() => {
+    if (editorKey || !returnFocusId.current) return
+    const active = document.activeElement
+    if (status === 'loading') {
+      if (!waitingForRefreshedOpener.current) createButton.current?.focus()
+      waitingForRefreshedOpener.current = true
+      return
+    }
+    const opener = document.getElementById(returnFocusId.current)
+    returnFocusId.current = null
+    if (!waitingForRefreshedOpener.current || active === document.body || active === createButton.current) {
+      (opener ?? createButton.current)?.focus()
+    }
+    waitingForRefreshedOpener.current = false
+  }, [editorKey, status])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -78,6 +106,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
     setError(null)
     setNotice(null)
     setWarning(null)
+    returnFocusId.current = editorTriggerId(next)
     setEditor(next)
   }
 
@@ -112,6 +141,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
 
     const currentEditor = editor
     mutationLock.current = true
+    onMutationBusyChange?.(true)
     setBusy(true)
 
     try {
@@ -126,6 +156,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
         setEditor(null)
         setNotice(`Пользователь ${created.email} создан.`)
         setPage(1)
+        setStatus('loading')
         setRefresh((value) => value + 1)
       } else if (currentEditor.kind === 'edit') {
         const target = currentEditor.user
@@ -141,6 +172,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
           if (updated.role !== target.role || updated.email !== target.email) onCurrentUserSessionRevoked?.()
           else onCurrentUserUpdated?.(updated)
         }
+        setStatus('loading')
         setRefresh((value) => value + 1)
       } else if (currentEditor.kind === 'password') {
         await changeAdminUserPassword(currentEditor.user.id, currentEditor.password)
@@ -155,6 +187,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
           ? 'Пользователь реактивирован. Ранее отозванные ссылки и сеансы не восстановлены.'
           : 'Пользователь заблокирован. Его сеансы, публичные ссылки и разрешения на скачивание отозваны.')
         if (target.id === currentUserId && updated.isActive !== target.isActive) onCurrentUserSessionRevoked?.()
+        setStatus('loading')
         setRefresh((value) => value + 1)
       } else {
         const target = currentEditor.user
@@ -165,6 +198,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
         } else {
           setNotice(`Пользователь ${target.email} и связанные данные удалены.`)
         }
+        setStatus('loading')
         if (result?.items.length === 1 && page > 1) setPage((value) => value - 1)
         else setRefresh((value) => value + 1)
       }
@@ -172,6 +206,7 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
       setError(adminMutationError(cause))
     } finally {
       mutationLock.current = false
+      onMutationBusyChange?.(false)
       setBusy(false)
     }
   }
@@ -181,22 +216,21 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
   return <section aria-labelledby="admin-users-title" className="account-section admin-users-section">
     <div className="admin-users-heading">
       <h3 id="admin-users-title">Пользователи</h3>
-      <button className="button button--primary" disabled={busy} onClick={() => openEditor({ kind: 'create', name: '', email: '', password: '', confirmation: '', role: 'USER', quota: DEFAULT_QUOTA })} type="button">Создать пользователя</button>
+      <button id="admin-create" ref={createButton} className="button button--primary" disabled={busy} onClick={() => openEditor({ kind: 'create', name: '', email: '', password: '', confirmation: '', role: 'USER', quota: DEFAULT_QUOTA })} type="button">Создать пользователя</button>
     </div>
     <form className="admin-users-search" onSubmit={submitSearch} role="search">
       <label className="field">Поиск пользователей
         <input autoComplete="off" className="input" maxLength={100} onChange={(event) => setDraftSearch(event.target.value)} placeholder="Имя или email" type="search" value={draftSearch} />
       </label>
-      <button className="button button--primary" disabled={status === 'loading' || busy} type="submit">Найти</button>
+      <button className="button button--ghost" disabled={status === 'loading' || busy} type="submit">Найти</button>
     </form>
 
     {notice ? <p className="admin-users-message" role="status">{notice}</p> : null}
     {warning ? <p className="alert alert--danger" role="alert">{warning}</p> : null}
 
-    {editor ? <div aria-labelledby="admin-user-editor-title" className="admin-user-editor">
+    {editor ? <div ref={editorPanel} aria-labelledby="admin-user-editor-title" className="admin-user-editor">
       <div className="admin-user-editor-heading">
         <h4 id="admin-user-editor-title">{editorTitle(editor)}</h4>
-        <button className="button button--ghost" disabled={busy} onClick={closeEditor} type="button">Отмена</button>
       </div>
       <form onSubmit={(event) => void submitMutation(event)}>
         {editor.kind === 'create' || editor.kind === 'edit' ? <>
@@ -268,22 +302,28 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
     {status === 'ready' && result ? <>
       {result.items.length === 0 ? <p className="admin-users-message" role="status">{search ? `По запросу «${search}» пользователи не найдены.` : 'Пользователи не найдены.'}</p> : <div className="admin-users-table-wrap">
         <table className="admin-users-table">
-          <thead><tr><th scope="col">Имя</th><th scope="col">Email</th><th scope="col">Роль</th><th scope="col">Статус</th><th scope="col">Занято</th><th scope="col">Квота</th><th scope="col">Файлы</th><th scope="col">Папки</th><th scope="col">Создан</th><th scope="col">Действия</th></tr></thead>
+          <thead><tr><th scope="col">Имя</th><th scope="col">Роль</th><th scope="col">Статус</th><th className="admin-desktop-field" scope="col">Хранилище</th><th scope="col">Сведения</th><th scope="col">Действия</th></tr></thead>
           <tbody>{result.items.map((user) => <tr key={user.id}>
-            <td>{user.name}</td>
-            <td>{user.email}</td>
-            <td>{user.role === 'ADMIN' ? 'Администратор' : 'Пользователь'}</td>
-            <td>{user.isActive ? 'Активен' : 'Заблокирован'}</td>
-            <td>{formatBytes(user.storageUsed)}</td>
-            <td>{formatBytes(user.storageQuota)}</td>
-            <td>{user.fileCount.toLocaleString('ru-RU')}</td>
-            <td>{user.folderCount.toLocaleString('ru-RU')}</td>
-            <td><time dateTime={user.createdAt}>{formatDate(user.createdAt)}</time></td>
+            <th scope="row" className="admin-user-name"><span>{user.name}</span><small className="admin-desktop-field">{user.email}</small></th>
+            <td className="admin-user-role">{user.role === 'ADMIN' ? 'Администратор' : 'Пользователь'}</td>
+            <td className="admin-user-status">{user.isActive ? 'Активен' : 'Заблокирован'}</td>
+            <td className="admin-desktop-field">{formatBytes(user.storageUsed)} из {formatBytes(user.storageQuota)}</td>
+            <td className="admin-user-details"><details>
+              <summary aria-label={`Сведения о пользователе ${user.name}`}>Подробнее</summary>
+              <dl>
+                <dt className="admin-compact-field">Email</dt><dd className="admin-compact-field">{user.email}</dd>
+                <dt className="admin-compact-field">Занято</dt><dd className="admin-compact-field">{formatBytes(user.storageUsed)}</dd>
+                <dt className="admin-compact-field">Квота</dt><dd className="admin-compact-field">{formatBytes(user.storageQuota)}</dd>
+                <dt>Файлы</dt><dd>{user.fileCount.toLocaleString('ru-RU')}</dd>
+                <dt>Папки</dt><dd>{user.folderCount.toLocaleString('ru-RU')}</dd>
+                <dt>Создан</dt><dd><time dateTime={user.createdAt}>{formatDate(user.createdAt)}</time></dd>
+              </dl>
+            </details></td>
             <td><div className="admin-user-actions">
-              <button className="icon-button" disabled={busy} onClick={() => openEditor({ kind: 'edit', user, name: user.name, email: user.email, role: user.role, quota: user.storageQuota })} type="button" aria-label={`Редактировать ${user.name}`}><Icon name="edit" /></button>
-              <button className="icon-button" disabled={busy} onClick={() => openEditor({ kind: 'password', user, password: '', confirmation: '' })} type="button" aria-label={`Сменить пароль ${user.name}`}><Icon name="key" /></button>
-              <button className="icon-button" disabled={busy} onClick={() => openEditor({ kind: 'status', user })} type="button" aria-label={user.isActive ? `Заблокировать ${user.name}` : `Реактивировать ${user.name}`}><Icon name={user.isActive ? 'lock' : 'user'} /></button>
-              <button className="icon-button" disabled={busy || user.id === currentUserId} onClick={() => openEditor({ kind: 'delete', user, confirmation: '' })} title={user.id === currentUserId ? 'Нельзя удалить собственный аккаунт' : undefined} type="button" aria-label={`Удалить ${user.name}`}><Icon name="trash" /></button>
+              <button className="icon-button" disabled={busy} id={`admin-edit-${user.id}`} onClick={() => openEditor({ kind: 'edit', user, name: user.name, email: user.email, role: user.role, quota: user.storageQuota })} type="button" aria-label={`Редактировать ${user.name}`}><Icon name="edit" /><span>Редактировать</span></button>
+              <button className="icon-button" disabled={busy} id={`admin-password-${user.id}`} onClick={() => openEditor({ kind: 'password', user, password: '', confirmation: '' })} type="button" aria-label={`Сменить пароль ${user.name}`}><Icon name="key" /><span>Сменить пароль</span></button>
+              <button className="icon-button" disabled={busy} id={`admin-status-${user.id}`} onClick={() => openEditor({ kind: 'status', user })} type="button" aria-label={user.isActive ? `Заблокировать ${user.name}` : `Реактивировать ${user.name}`}><Icon name={user.isActive ? 'lock' : 'user'} /><span>{user.isActive ? 'Заблокировать' : 'Реактивировать'}</span></button>
+              <button className="icon-button" disabled={busy || user.id === currentUserId} id={`admin-delete-${user.id}`} onClick={() => openEditor({ kind: 'delete', user, confirmation: '' })} title={user.id === currentUserId ? 'Нельзя удалить собственный аккаунт' : undefined} type="button" aria-label={`Удалить ${user.name}`}><Icon name="trash" /><span>Удалить</span></button>
             </div></td>
           </tr>)}</tbody>
         </table>
@@ -297,6 +337,10 @@ export function UsersSection({ currentUserId, onCurrentUserSessionRevoked, onCur
       </footer> : null}
     </> : null}
   </section>
+}
+
+function editorTriggerId(editor: Editor) {
+  return editor.kind === 'create' ? 'admin-create' : `admin-${editor.kind}-${editor.user.id}`
 }
 
 function editorTitle(editor: Editor): string {

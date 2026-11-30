@@ -1,6 +1,7 @@
 import { formatBytes } from '../ui/formatBytes'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
+import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { ActionMenu } from '../ui/ActionMenu'
@@ -245,8 +246,8 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
       ) : null}
       {dropError ? <p className="inline-alert" role="alert">{dropError}</p> : null}
       {collecting ? <p role="status">Добавляем папки и файлы…</p> : null}
-      <Breadcrumbs crumbs={crumbs} onChanged={refresh} dropLock={dropLock} />
-      {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Найденный объект выделен в папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
+      <Breadcrumbs key={folderId ?? 'root'} crumbs={crumbs} onChanged={refresh} dropLock={dropLock} />
+      {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Объект найден в этой папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
       <div className="files-page-header">
       <div className="page-heading"><h2 id="files-heading">{title}</h2></div>
       {folderIdParam === undefined || folderId !== null ? (
@@ -340,18 +341,18 @@ function Breadcrumbs({ crumbs, onChanged, dropLock }: {
   onChanged(removed: FileTarget[]): void
   dropLock: { current: boolean }
 }) {
-  // Middle crumbs collapse into an ellipsis on narrow screens.
+  const [expanded, setExpanded] = useState(false)
   const collapsible = crumbs.length > 2
   const itemsDrop = useItemsDrop(onChanged, dropLock)
   const rootKey = 'folder:root'
   return (
-    <nav aria-label="Путь к папке" className={`breadcrumbs${collapsible ? ' breadcrumbs--collapsible' : ''}`}>
-      <ol className="breadcrumb-list">
+    <nav aria-label="Путь к папке" data-expanded={expanded} data-root={!crumbs.length} className={`breadcrumbs${collapsible ? ' breadcrumbs--collapsible' : ''}`}>
+      <ol id="directory-path" className="breadcrumb-list">
         <li
           className={itemsDrop.dropKey === rootKey ? 'is-drop-target' : undefined}
           {...(crumbs.length > 0 ? itemsDrop.targetHandlers(rootKey, null) : {})}
         >{crumbs.length === 0 ? <span aria-current="page">Мои файлы</span> : <Link className="text-link" to="/files">Мои файлы</Link>}</li>
-        {collapsible ? <li aria-hidden="true" className="breadcrumb-ellipsis">…</li> : null}
+        {collapsible ? <li className="breadcrumb-ellipsis"><button type="button" className="icon-button" aria-label={expanded ? 'Свернуть путь' : 'Показать весь путь'} aria-expanded={expanded} aria-controls="directory-path" onClick={() => setExpanded(!expanded)}><Icon name="more" /></button></li> : null}
         {crumbs.map((crumb, index) => {
           const current = index === crumbs.length - 1
           const middle = collapsible && index < crumbs.length - 1
@@ -590,23 +591,29 @@ function DirectoryTable({
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const archivePendingRef = useRef(false)
   const toast = useToast()
+  const [highlight, setHighlight] = useState<{ key: string; navigation: string } | null>(null)
   const appliedLocation = useRef<string>()
   useEffect(() => {
     if (!locatedKey || appliedLocation.current === locationKey) return
     const exists = [...contents.files.map(item => `file:${item.id}`), ...contents.folders.map(item => `folder:${item.id}`)].includes(locatedKey)
     if (!exists) return
     appliedLocation.current = locationKey
-    setSelection(new Set([locatedKey]))
-    const row = document.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
+    setHighlight({ key: locatedKey, navigation: locationKey })
+    const row = directoryRef.current?.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
     row?.scrollIntoView?.({ block: 'center' })
     row?.querySelector<HTMLButtonElement>('.file-name')?.focus({ preventScroll: true })
   }, [locatedKey, locationKey, contents])
+  useEffect(() => {
+    if (!highlight) return
+    const timer = window.setTimeout(() => setHighlight(null), 4000)
+    return () => window.clearTimeout(timer)
+  }, [highlight])
+  const highlightedKey = highlight?.navigation === locationKey ? highlight.key : undefined
   useEffect(() => {
     const valid = new Set([...contents.folders.map((item) => `folder:${item.id}`), ...contents.files.map((item) => `file:${item.id}`)])
     setSelection((previous) => new Set([...previous].filter((key) => valid.has(key))))
   }, [contents])
   const anchor = useRef<string>()
-  const selectionDockRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!selection.size) return
@@ -620,7 +627,7 @@ function DirectoryTable({
       ) return
 
       const target = event.target
-      const page = selectionDockRef.current?.closest('.files-page')
+      const page = directoryRef.current?.closest('.files-page')
 
       if (!page) return
 
@@ -700,6 +707,7 @@ function DirectoryTable({
   }
 
   function select(key: string, event: React.MouseEvent, toggle = false) {
+    setHighlight(null)
     if (!toggle) event.currentTarget.querySelector<HTMLElement>('.file-name')?.focus({ preventScroll: true })
     setSelection((previous) => {
       if (event.shiftKey && anchor.current && visibleKeys.includes(anchor.current)) {
@@ -934,11 +942,26 @@ function DirectoryTable({
   return (
     <div onKeyDown={onShortcut} ref={directoryRef}>
       <div className="directory-controls">
-        <div className="directory-toolbar"><p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p><div className="directory-tools"><label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label><div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div><button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button></div></div>
+        <div className="directory-toolbar">
+          <p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p>
+          <div className="directory-tools">
+            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
+            <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
+              <select aria-label="Критерий сортировки" value={sort.key} onChange={event => changeSort(event.target.value as SortKey)}>
+                <option value="name">Название</option><option value="type">Тип</option><option value="size">Размер</option><option value="updatedAt">Изменено</option>
+              </select>
+              <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
+                <Icon name={sort.direction === 'asc' ? 'sort-asc' : 'sort-desc'} />
+              </button>
+            </div>
+            <div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div>
+            <button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button>
+          </div>
+        </div>
       </div>
-      {selection.size ? <><div
+      {selection.size ? <><WorkspaceDockItem><div
         className="selection-toolbar liquid-selection-dock"
-        ref={selectionDockRef}
+        data-has-archive={visibleSelection.length >= 2}
         role="region"
         aria-label="Выделенные объекты"
       >
@@ -1050,7 +1073,7 @@ function DirectoryTable({
             Снять выделение
           </span>
         </button>
-      </div>{archiveError ? <p className="inline-alert" role="alert">{archiveError}</p> : null}</> : null}
+      </div></WorkspaceDockItem>{archiveError ? <p className="inline-alert" role="alert">{archiveError}</p> : null}</> : null}
       {bulk ? (
         <SmallDialog title="Переместить выбранное в корзину?" onClose={() => { if (!pending) setBulk(null) }}>
           {bulk.hidden.length ? (
@@ -1091,10 +1114,10 @@ function DirectoryTable({
             <th scope="col"><span className="sr-only">Действия</span></th>
           </tr></thead>
           <tbody>
-            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${locatedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
-              <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${folder.name}`} type="checkbox" checked={selection.has(`folder:${folder.id}`)} onChange={() => {}} onClick={(event) => select(`folder:${folder.id}`, event, true)} /></label><span className="file-icon file-icon-folder"><Icon name="folder" /></span><button className="file-name" onDoubleClick={() => onOpenFolder(folder)} onKeyDown={(event) => { if (event.key === "Enter") onOpenFolder(folder) }} type="button">{folder.name}</button></td>
-              <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta"><span className="mobile-label">Размер: </span>—</td><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
-              <td className="file-actions"><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
+            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${highlightedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
+              <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${folder.name}`} type="checkbox" checked={selection.has(`folder:${folder.id}`)} onChange={() => {}} onClick={(event) => select(`folder:${folder.id}`, event, true)} /></label><span className="file-icon file-icon-folder"><Icon name="folder" /></span><ObjectName name={folder.name} onOpen={() => onOpenFolder(folder)} /></td>
+              <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
+              <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
                 { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, name: folder.name, isFolder: true }) },
                 { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
@@ -1102,7 +1125,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1130,7 +1153,24 @@ function DirectoryTable({
   )
 }
 
-function FileRow({ disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {
+function ObjectName({ name, onOpen }: { name: string; onOpen(): void }) {
+  return <button className="file-name" type="button" title={name}
+    onClick={(event) => {
+      // Native keyboard and assistive-technology activation produces a click with detail 0.
+      if (event.detail === 0) {
+        event.stopPropagation()
+        onOpen()
+      }
+    }}
+    onDoubleClick={(event) => { event.currentTarget.focus(); onOpen() }}
+  ><span>{name}</span></button>
+}
+
+function OpenObjectButton({ icon, label, onOpen }: { icon: 'chevron' | 'preview'; label: string; onOpen(): void }) {
+  return <button className="icon-button open-object" type="button" aria-label={label} title={label} onClick={event => { event.currentTarget.focus(); onOpen() }}><Icon name={icon} /></button>
+}
+
+function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'handed-off'>('idle')
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const downloadPending = useRef(false)
@@ -1145,12 +1185,12 @@ function FileRow({ disabled, file, onAction, onDownloadStarted, onDownloadHanded
     finally { downloadPending.current = false }
   }
   const fileType = file.mimeType?.startsWith('image/') ? 'image' : file.mimeType?.startsWith('text/') ? 'text' : 'file'
-  return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
-    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{['image/jpeg', 'image/png', 'image/webp'].includes(file.mimeType ?? '') ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} /> : <span className={`file-icon file-icon-${fileType}`}><Icon name={fileType} /></span>}<button className="file-name" onDoubleClick={(event) => { event.currentTarget.focus(); onPreview() }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); onPreview() } }} title={file.name} type="button">{file.name}</button></td>
+  return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}${highlighted ? ' is-located' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
+    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{['image/jpeg', 'image/png', 'image/webp'].includes(file.mimeType ?? '') ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} /> : <span className={`file-icon file-icon-${fileType}`}><Icon name={fileType} /></span>}<ObjectName name={file.name} onOpen={onPreview} /></td>
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
-    <td className="file-actions"><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
+    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
       { label: 'Просмотр', icon: 'file', onSelect: onPreview },
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },
@@ -1329,7 +1369,7 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
     return () => queue.dispose()
   }, [queue])
   return <DirectoryMotionContext.Provider value={motionHistory}>
-    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<UploadManager queue={queue} /></UploadQueueContext.Provider>
+    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem></UploadQueueContext.Provider>
     </DirectoryMotionContext.Provider>
 }
 

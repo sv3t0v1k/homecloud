@@ -1,6 +1,7 @@
 import type { SVGProps } from 'react'
 import {
   Search,
+  Eye,
   ArrowLeft,
   Lock,
   Key,
@@ -42,6 +43,7 @@ import {
 
 type IconName =
   | 'search'
+  | 'preview'
   | 'arrow-left'
   | 'lock'
   | 'key'
@@ -82,6 +84,7 @@ type IconName =
 
 const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = {
   search: Search,
+  preview: Eye,
   'arrow-left': ArrowLeft,
   lock: Lock,
   key: Key,

@@ -59,6 +59,19 @@ describe('FileBrowserPage', () => {
     expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
   })
 
+  it.each(['{Enter}', ' '])('opens the focused folder with %s and leaves the selection empty', async (key) => {
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders/7') return ok(config, folder(7, 'Documents', null))
+      return ok(config, config.url === '/files/folders' && !config.params?.parentId ? [folder(7, 'Documents', null)] : [])
+    }
+    renderPage('/files')
+    const button = await screen.findByRole('button', { name: 'Documents' })
+    button.focus()
+    await userEvent.keyboard(key)
+    expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Выделенные объекты' })).not.toBeInTheDocument()
+  })
+
   it('keeps modifier selection and the folder context menu available', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders'
       ? [folder(7, 'A', null), folder(8, 'B', null), folder(9, 'C', null)] : [])
@@ -339,7 +352,7 @@ describe('FileBrowserPage', () => {
     expect(screen.queryByText(/Принято сервером:/)).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Закрыть' }))
     expect(screen.queryByLabelText('Загрузки')).not.toBeInTheDocument()
-    expect(await screen.findByText('new.png', { selector: 'button' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'new.png' })).toBeInTheDocument()
     expect(sessionPayloads).toEqual([{ filename: 'new.png', totalSize: 4, chunkSize: 10 * 1024 * 1024, parentId: 9 }])
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), selected)
     await waitFor(() => expect(sessionPayloads).toHaveLength(2))
@@ -769,7 +782,7 @@ describe('FileBrowserPage', () => {
     await waitFor(() => expect(mutations).toHaveLength(3))
     await chooseAction(user, 'report.txt', 'В корзину')
     await user.click(screen.getByRole('button', { name: 'Переместить в корзину' }))
-    await waitFor(() => expect(screen.queryByText('report.txt', { selector: 'button' })).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'report.txt' })).not.toBeInTheDocument())
     expect(mutations).toEqual(expect.arrayContaining([
       { url: '/files/11', method: 'patch', data: { name: 'renamed.txt' } },
       { url: '/files/11/move', method: 'post', data: { targetParentId: 7 } },
@@ -1085,7 +1098,14 @@ describe('FileBrowserPage', () => {
     expect(rows()).toEqual(['big.txt', 'mid.txt', 'small.txt'])
     expect(screen.getByRole('button', { name: 'Сортировать: Размер' }).closest('th')).toHaveAttribute('aria-sort', 'descending')
 
-    expect(JSON.parse(sessionStorage.getItem('homecloud.directorySort') ?? '{}')).toEqual({ key: 'size', direction: 'desc' })
+    await user.click(screen.getByRole('button', { name: 'Плитка' }))
+    const criterion = screen.getByRole('combobox', { name: 'Критерий сортировки' })
+    expect(criterion).toHaveValue('size')
+    await user.click(screen.getByRole('button', { name: /По убыванию/ }))
+    expect(rows()).toEqual(['small.txt', 'mid.txt', 'big.txt'])
+    await user.selectOptions(criterion, 'name')
+    expect(rows()).toEqual(['big.txt', 'mid.txt', 'small.txt'])
+    expect(JSON.parse(sessionStorage.getItem('homecloud.directorySort') ?? '{}')).toEqual({ key: 'name', direction: 'asc' })
   })
 
   it('filters rows by name and restores them on clear', async () => {

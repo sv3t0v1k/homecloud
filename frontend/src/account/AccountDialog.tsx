@@ -49,6 +49,10 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
     })
     return () => controller.abort()
   }, [refresh])
+  function setMutationBusy(value: boolean) {
+    lock.current = value
+    setBusy(value)
+  }
   async function save(event: FormEvent, password: boolean) {
     event.preventDefault()
     if (lock.current) return
@@ -56,8 +60,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
     setNotice(null)
     if (password && newPassword !== confirmation) { setError('Новые пароли не совпадают.'); return }
     if (!password && !name.trim()) { setError('Введите имя.'); return }
-    lock.current = true
-    setBusy(true)
+    setMutationBusy(true)
     try {
       if (password) {
         await changePassword(oldPassword, newPassword)
@@ -70,7 +73,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
       }
     } catch (cause) {
       setError(cause instanceof ApiError && password && cause.message.toLowerCase().includes('current password is incorrect') ? 'Текущий пароль неверен.' : cause instanceof ApiError && cause.status === 400 ? 'Проверьте введённые значения.' : safeOperationError(cause, password ? 'Не удалось изменить пароль. Проверьте текущий пароль и повторите попытку.' : 'Не удалось сохранить профиль.'))
-    } finally { lock.current = false; setBusy(false) }
+    } finally { setMutationBusy(false) }
   }
   function selectSection(next: SettingsSection) {
     if (lock.current || next === activeSection) return
@@ -167,6 +170,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
           showAccessError={isAdmin}
         />
         {activeSection === 'users' && isAdmin ? <UsersSection
+          onMutationBusyChange={setMutationBusy}
           currentUserId={session.user?.id}
           onCurrentUserSessionRevoked={session.endSession}
           onCurrentUserUpdated={(updated) => {

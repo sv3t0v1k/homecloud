@@ -3,7 +3,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AccountDialog } from './AccountDialog'
-import { changePassword, getAdminUsers, getStorageInfo, updateProfile } from './api'
+import { changeAdminUserStatus, changePassword, getAdminUsers, getStorageInfo, updateProfile } from './api'
 const session = vi.hoisted(() => ({ user: { id: 7, name: 'Алексей', email: 'alex@example.invalid', role: 'USER' as 'ADMIN' | 'USER', avatar: null as string | null }, endSession: vi.fn(), updateUser: vi.fn() }))
 const updatesAccess = vi.hoisted(() => ({ admin: false }))
 vi.mock('../auth/SessionContext', () => ({ useSession: () => session }))
@@ -37,6 +37,27 @@ describe('AccountDialog', () => {
     expect(await screen.findByRole('heading', { name: 'Пользователи' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Обновления' })).not.toBeInTheDocument()
     expect(getAdminUsers).toHaveBeenCalledOnce()
+  })
+  it('keeps the users tab open until a pending administrative change finishes', async () => {
+    session.user.role = 'ADMIN'
+    const account = { ...session.user, id: 8, role: 'USER' as const, name: 'Мария', email: 'maria@example.invalid', isActive: true, storageUsed: '0', storageQuota: '1000', fileCount: 0, folderCount: 0, createdAt: '2026-01-02T00:00:00Z' }
+    vi.mocked(getAdminUsers).mockResolvedValue({ items: [account], page: 1, pageSize: 25, total: 1 })
+    let finish!: () => void
+    vi.mocked(changeAdminUserStatus).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ ...account, isActive: false })
+    }))
+    const onClose = vi.fn()
+    const user = userEvent.setup()
+    render(<AccountDialog onClose={onClose} />)
+    await user.click(screen.getByRole('button', { name: 'Пользователи' }))
+    await user.click(await screen.findByRole('button', { name: 'Заблокировать Мария' }))
+    await user.click(screen.getByRole('button', { name: 'Заблокировать пользователя' }))
+    expect(screen.getByRole('button', { name: 'Профиль' })).toBeDisabled()
+    await user.keyboard('{Escape}')
+    expect(onClose).not.toHaveBeenCalled()
+    finish()
+    expect(await screen.findByText(/Пользователь заблокирован/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Профиль' })).toBeEnabled()
   })
   it('hides users and preserves updates navigation for updates-only access', async () => {
     updatesAccess.admin = true

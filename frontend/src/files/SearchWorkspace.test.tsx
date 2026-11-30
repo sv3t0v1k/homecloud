@@ -1035,10 +1035,11 @@ describe('global search in the shared authenticated workspace', () => {
     expect(screen.getByTestId('route')).toHaveTextContent('/files/folders/7')
     if (present) {
       const selected = await screen.findByRole('checkbox', { name: 'Выбрать report.txt' })
-      await waitFor(() => expect(selected).toBeChecked())
-      expect(selected.closest('tr')).toHaveClass('is-selected')
+      expect(selected).not.toBeChecked()
+      expect(selected.closest('tr')).toHaveClass('is-located')
+      expect(screen.queryByRole('region', { name: 'Выделенные объекты' })).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'report.txt' })).toHaveFocus()
-      expect(screen.getByText('Найденный объект выделен в папке.')).toBeInTheDocument()
+      expect(screen.getByText('Объект найден в этой папке.')).toBeInTheDocument()
     } else {
       expect(screen.queryByRole('checkbox', { name: 'Выбрать report.txt' })).not.toBeInTheDocument()
       expect(screen.getByText('Расположение изменилось или объект больше недоступен. Повторите поиск.')).toBeInTheDocument()
