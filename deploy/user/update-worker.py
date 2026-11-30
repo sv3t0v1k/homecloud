@@ -151,7 +151,11 @@ def publish_status(identity, status, phase, deps):
 
 
 def read_json_root(path, mode, gid, limit=65536, links=(1,)):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW
+        | os.O_CLOEXEC | os.O_NONBLOCK,
+    )
     try:
         info = os.fstat(descriptor)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and
@@ -304,6 +308,41 @@ def release_operation_locks(descriptors):
         os.close(local)
     finally:
         os.close(shared)
+
+
+def assert_no_foreign_operation():
+    """Reject unfinished maintenance while holding both locks."""
+    root = CONFIG_PATH.parent / 'maintenance'
+
+    verify_deployment_parents(root)
+    verify_deployment_directory(root)
+
+    require(
+        root.resolve(strict=True) == root,
+        'noncanonical RELEASE maintenance directory',
+    )
+
+    info = root.lstat()
+
+    require(
+        info.st_uid == ROOT_UID
+        and info.st_gid == ROOT_GID
+        and stat.S_IMODE(info.st_mode) == 0o711,
+        'unsafe RELEASE maintenance directory',
+    )
+
+    blocked = {
+        'maintenance.inhibit',
+        'restore.pending.json',
+        'postgres-transition.pending.json',
+    }
+
+    for name in os.listdir(root):
+        require(
+            name not in blocked
+            and not name.startswith('restore-migration.'),
+            'unfinished maintenance requires operator review',
+        )
 
 
 def github_headers(config, accept):
@@ -965,8 +1004,12 @@ def journal_path():
 
 
 def journal_exists():
-    path = journal_path()
-    return path.exists() or path.is_symlink()
+    try:
+        journal_path().lstat()
+    except FileNotFoundError:
+        return False
+
+    return True
 
 
 def create_journal(identity, previous_payload):
@@ -1115,6 +1158,8 @@ def install(deps):
     config = load_config()
     lock_fds = acquire_operation_locks()
     try:
+        assert_no_foreign_operation()
+
         if recover_transaction(config, deps):
             return
 
@@ -1322,6 +1367,13 @@ def bootstrap(deps):
     config = load_config()
     lock_fds = acquire_operation_locks()
     try:
+        assert_no_foreign_operation()
+
+        require(
+            not journal_exists(),
+            'unfinished updater transaction prevents bootstrap',
+        )
+
         installed_path = BASE_DIR / 'status' / 'installed-lock.json'
         require(not installed_path.exists() and not installed_path.is_symlink(),
                 'installed lock already exists')
@@ -1393,6 +1445,8 @@ def archive(deps):
     archive_dir = status_dir / 'archive'
     lock_fds = acquire_operation_locks()
     try:
+        assert_no_foreign_operation()
+
         if journal_exists():
             recover_transaction(load_config(), deps)
             return

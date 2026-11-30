@@ -583,6 +583,181 @@ class OperationLockTests(WorkerCase):
         os.close(shared)
 
 
+
+class DurableAdmissionTests(WorkerCase):
+    def prepare_pending_update(self):
+        self.write_env()
+        self.write_installed_lock()
+        self.write_request('a' * 64)
+
+        _, previous = make_lock(tag='v1.1.0')
+
+        worker.create_journal('a' * 64, previous)
+
+    def state_bytes(self):
+        paths = (
+            self.env_path,
+            self.base / 'inbox' / 'request.json',
+            self.base / 'status' / 'installed-lock.json',
+            self.base / 'status' / 'transaction.json',
+            self.base / 'status' / 'current.json',
+            self.base / 'status' / 'archiving.json',
+        )
+
+        return {
+            str(path): (
+                path.read_bytes() if path.exists() else None
+            )
+            for path in paths
+        }
+
+    def assert_foreign_operation_blocks_all_modes(self):
+        before = self.state_bytes()
+
+        for mode in (
+            worker.install,
+            worker.bootstrap,
+            worker.archive,
+        ):
+            with self.subTest(mode=mode.__name__):
+                deps = FakeDeps()
+
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'unfinished maintenance',
+                ):
+                    mode(deps)
+
+                self.assertEqual(deps.compose_calls, [])
+                self.assertEqual(self.state_bytes(), before)
+
+        # Rejection must not retain either kernel lock.
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_foreign_receipts_block_all_worker_modes(self):
+        self.prepare_pending_update()
+
+        names = (
+            'maintenance.inhibit',
+            'restore.pending.json',
+            'restore-migration.' + 'a' * 32,
+            'postgres-transition.pending.json',
+        )
+
+        for name in names:
+            with self.subTest(receipt=name):
+                marker = self.maintenance / name
+                marker.write_bytes(b'preserve')
+                marker.chmod(0o600)
+
+                try:
+                    self.assert_foreign_operation_blocks_all_modes()
+                    self.assertEqual(
+                        marker.read_bytes(), b'preserve'
+                    )
+                finally:
+                    marker.unlink()
+
+    def test_invalid_foreign_receipts_fail_closed(self):
+        self.prepare_pending_update()
+
+        marker = self.maintenance / 'restore.pending.json'
+
+        marker.symlink_to(self.maintenance / 'absent')
+
+        try:
+            self.assert_foreign_operation_blocks_all_modes()
+            self.assertTrue(marker.is_symlink())
+        finally:
+            marker.unlink()
+
+        marker.mkdir()
+
+        try:
+            self.assert_foreign_operation_blocks_all_modes()
+            self.assertTrue(marker.is_dir())
+        finally:
+            marker.rmdir()
+
+        os.mkfifo(marker, 0o600)
+
+        try:
+            self.assert_foreign_operation_blocks_all_modes()
+        finally:
+            marker.unlink()
+
+    def test_pending_update_prevents_bootstrap(self):
+        self.write_env()
+
+        _, previous = make_lock(tag='v1.1.0')
+        worker.create_journal('a' * 64, previous)
+
+        before = self.state_bytes()
+        deps = FakeDeps()
+
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'unfinished updater transaction',
+        ):
+            worker.bootstrap(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(self.state_bytes(), before)
+
+    def test_fifo_update_journal_refused_without_blocking(self):
+        self.write_env()
+
+        journal = worker.journal_path()
+        os.mkfifo(journal, 0o600)
+
+        self.assertTrue(worker.journal_exists())
+
+        for mode in (
+            worker.install,
+            worker.archive,
+        ):
+            with self.subTest(mode=mode.__name__):
+                deps = FakeDeps()
+
+                with self.assertRaises(
+                    (worker.Refusal, OSError)
+                ):
+                    mode(deps)
+
+                self.assertEqual(deps.compose_calls, [])
+                self.assertTrue(worker.journal_exists())
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_dangling_update_journal_is_not_absent(self):
+        self.write_env()
+
+        journal = worker.journal_path()
+        journal.symlink_to(
+            self.base / 'status' / 'missing'
+        )
+
+        self.assertTrue(worker.journal_exists())
+
+        for mode in (
+            worker.install,
+            worker.bootstrap,
+            worker.archive,
+        ):
+            with self.subTest(mode=mode.__name__):
+                deps = FakeDeps()
+
+                with self.assertRaises(
+                    (worker.Refusal, OSError)
+                ):
+                    mode(deps)
+
+                self.assertEqual(deps.compose_calls, [])
+                self.assertTrue(journal.is_symlink())
+
+
 class InstallTests(WorkerCase):
     def test_tampered_local_deployment_blocks_update(self):
         self.write_env()
