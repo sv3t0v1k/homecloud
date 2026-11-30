@@ -1519,6 +1519,27 @@ def restart_existing_services(snapshot, before=None):
 
 
 @contextmanager
+def release_backup_operation_lock(environment=None):
+    """Acquire a legacy lock or borrow a verified user recovery lock."""
+    if environment is not None:
+        verify_user_recovery_identity(environment)
+
+        shared, _ = verify_user_recovery_locks(
+            environment
+        )
+
+        yield shared
+        return
+
+    fd = acquire_release_operation_lock()
+
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def release_backup_window():
     """Capture one immutable backup; never clear another operation's marker."""
     backup_local_daemon()
@@ -1531,9 +1552,7 @@ def release_backup_window():
 
     qualified_state_path(RELEASE_PROJECT_ROOT)
 
-    operation_fd = acquire_release_operation_lock()
-
-    try:
+    with release_backup_operation_lock() as operation_fd:
         assert_no_release_foreign_transaction()
 
         snapshot = resolve_storage()
@@ -1602,9 +1621,6 @@ def release_backup_window():
 
         # Start existing containers only, with explicit readiness.
         restart_existing_services(snapshot, before)
-
-    finally:
-        os.close(operation_fd)
 
 
 def main():

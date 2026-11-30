@@ -777,5 +777,66 @@ class UserRecoveryIdentityTests(unittest.TestCase):
             reader.assert_not_called()
 
 
+
+    def test_backup_borrows_verified_operation_lock(self):
+        with patch.object(
+            storage, "acquire_release_operation_lock"
+        ) as acquire:
+            with storage.release_backup_operation_lock(
+                self.env
+            ) as fd:
+                self.assertEqual(
+                    fd, self.fixture.descriptors[0]
+                )
+
+                self.fixture.assert_both_held()
+
+            acquire.assert_not_called()
+
+        self.fixture.assert_both_held()
+
+        for fd in self.fixture.descriptors:
+            os.fstat(fd)
+
+    def test_backup_borrowed_lock_survives_body_failure(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "synthetic backup failure"
+        ):
+            with storage.release_backup_operation_lock(
+                self.env
+            ):
+                raise RuntimeError(
+                    "synthetic backup failure"
+                )
+
+        self.fixture.assert_both_held()
+
+        for fd in self.fixture.descriptors:
+            os.fstat(fd)
+
+    def test_backup_refuses_unqualified_handoff(self):
+        environment = dict(self.env)
+
+        environment["HOMECLOUD_RECOVERY_RUNTIME_SHA256"] = (
+            "0" * 64
+        )
+
+        with patch.object(
+            storage, "acquire_release_operation_lock"
+        ) as acquire:
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                "runtime fingerprint mismatch",
+            ):
+                with storage.release_backup_operation_lock(
+                    environment
+                ):
+                    self.fail("Unqualified backup entered")
+
+            acquire.assert_not_called()
+
+        self.fixture.assert_both_held()
+
+
 if __name__ == "__main__":
     unittest.main()

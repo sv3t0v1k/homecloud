@@ -2074,6 +2074,33 @@ def recovery_child_environment(
 
 
 @contextmanager
+def recovery_handoff_descriptors(descriptors):
+    """Duplicate caller-owned OFDs above reserved shell descriptors."""
+    inherited = []
+
+    try:
+        for fd in descriptors:
+            inherited.append(
+                fcntl.fcntl(
+                    fd, fcntl.F_DUPFD_CLOEXEC, 10
+                )
+            )
+
+        require(
+            len(inherited) == 2
+            and len(set(inherited)) == 2
+            and all(fd >= 10 for fd in inherited),
+            'invalid recovery handoff descriptors',
+        )
+
+        yield tuple(inherited)
+
+    finally:
+        for fd in reversed(inherited):
+            os.close(fd)
+
+
+@contextmanager
 def recovery_operation_window(deps):
     """Keep both operation locks for the entire admitted window."""
     require(os.geteuid() == 0, 'requires root')
@@ -2163,11 +2190,14 @@ def recovery_operation_window(deps):
             'recovery runtime changed during admission',
         )
 
-        child_environment = recovery_child_environment(
-            config, identity, runtime_sha256, descriptors
-        )
+        with recovery_handoff_descriptors(
+            descriptors
+        ) as inherited:
+            child_environment = recovery_child_environment(
+                config, identity, runtime_sha256, inherited
+            )
 
-        yield identity, descriptors, child_environment
+            yield identity, inherited, child_environment
 
     finally:
         release_operation_locks(descriptors)

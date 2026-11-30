@@ -1850,6 +1850,111 @@ print(json.dumps(env, sort_keys=True))
         )
 
 
+
+    def test_handoff_reserves_shell_descriptors(self):
+        self.prepare_identity()
+
+        probe = """
+import fcntl
+import os
+
+for key in (
+    'HOMECLOUD_RECOVERY_OPERATION_FD',
+    'HOMECLOUD_RECOVERY_INSTALL_FD',
+):
+    fd = int(os.environ[key])
+    assert fd >= 10
+    os.fstat(fd)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+print('RESERVED_DESCRIPTOR_PASS')
+"""
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            _, descriptors, environment = admitted
+
+            self.assertEqual(len(descriptors), 2)
+
+            self.assertTrue(
+                all(fd >= 10 for fd in descriptors)
+            )
+
+            result = subprocess.run(
+                [
+                    '/bin/bash', '-c',
+                    'exec 8</dev/null; exec 9</dev/null; '
+                    'exec "$1" -I -B -S -c "$2"',
+                    'recovery-test', sys.executable, probe,
+                ],
+                env=environment,
+                pass_fds=descriptors,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            self.assertEqual(
+                result.returncode, 0, result.stderr
+            )
+
+            self.assertEqual(
+                result.stdout.strip(),
+                'RESERVED_DESCRIPTOR_PASS',
+            )
+
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+        locks = worker.acquire_operation_locks()
+        worker.release_operation_locks(locks)
+
+    def test_partial_handoff_failure_releases_descriptors(self):
+        self.prepare_identity()
+
+        real_fcntl = worker.fcntl.fcntl
+        duplicates = []
+
+        def fail_second(fd, operation, *arguments):
+            if operation != worker.fcntl.F_DUPFD_CLOEXEC:
+                return real_fcntl(
+                    fd, operation, *arguments
+                )
+
+            if duplicates:
+                raise OSError('synthetic duplication failure')
+
+            duplicated = real_fcntl(
+                fd, operation, *arguments
+            )
+
+            duplicates.append(duplicated)
+            return duplicated
+
+        with mock.patch.object(
+            worker.fcntl,
+            'fcntl',
+            side_effect=fail_second,
+        ):
+            with self.assertRaisesRegex(
+                OSError, 'synthetic duplication failure'
+            ):
+                with worker.recovery_operation_window(
+                    RecoveryDeps(self)
+                ):
+                    self.fail('Unexpected admitted window')
+
+        self.assertEqual(len(duplicates), 1)
+
+        with self.assertRaises(OSError):
+            os.fstat(duplicates[0])
+
+        locks = worker.acquire_operation_locks()
+        worker.release_operation_locks(locks)
+
+
 class InstallTests(WorkerCase):
     def test_tampered_local_deployment_blocks_update(self):
         self.write_env()
