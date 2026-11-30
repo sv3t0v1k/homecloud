@@ -252,26 +252,37 @@ test('recovery does not run the entire release pipeline', () => {
   assert.doesNotMatch(upload.with.path, /\.oci\.tar/);
 });
 
-test('fast CI executes the new routing regression', () => {
+test('TEST publication contains only the required publication jobs', () => {
   const fast = read('ci-v2-fast.yml');
 
-  const commands = fast.jobs['pr-fast-backend'].steps
-    .map(step => step.run || '').join('\n');
+  assert.deepEqual(fast.on, {
+    push: { branches: ['test'] },
+  });
 
-  assert.match(commands, /node --test scripts\/ci\/test-recovery-native-workflow\.cjs/);
+  assert.deepEqual(Object.keys(fast.jobs), [
+    'test-image',
+    'test-pair',
+    'test-publication-gate',
+  ]);
 
-  const gate = fast.jobs['fast-integration-gate'];
+  const image = fast.jobs['test-image'];
 
-  assert.equal(gate.name, 'ci-v2-fast-terminal');
-  assert.equal(gate.if, 'always()');
+  assert.equal(image.needs, undefined);
+  assert.equal(
+    image.if,
+    "${{ github.event_name == 'push' && github.ref == 'refs/heads/test' }}"
+  );
 
-  for (const name of [
-    'pr-fast-backend', 'backend',
-    'frontend', 'configuration', 'secrets',
-    'recovery-qualification',
-  ]) {
-    assert.ok(gate.needs.includes(name), name);
-  }
+  assert.deepEqual(
+    image.strategy.matrix.component,
+    ['backend', 'frontend']
+  );
+
+  assert.equal(image['continue-on-error'], undefined);
+  assert.equal(
+    fast.jobs['test-pair']['continue-on-error'],
+    undefined
+  );
 });
 
 
@@ -445,11 +456,7 @@ test('native recovery verifies exact backend context immediately before build', 
 
   assert.equal(upload.with['if-no-files-found'], 'error');
 
-  const commands = read('ci-v2-fast.yml')
-    .jobs['pr-fast-backend'].steps
-    .map(step => step.run || '').join('\n');
 
-  assert.match(commands, /python3 -B scripts\/ci\/test-recovery-context\.py/);
 });
 
 
@@ -578,60 +585,8 @@ test('runtime OCI binding rejects substituted images', () => {
 });
 
 
-test('Fast CI invokes Native Recovery directly and only for pull requests', () => {
-  const fast = read('ci-v2-fast.yml');
-  const call = fast.jobs['recovery-qualification'];
-  const gate = fast.jobs['fast-integration-gate'];
-
-  assert.deepEqual(call, {
-    needs: 'recovery-scope',
-    if: "github.event_name == 'pull_request' && needs.recovery-scope.outputs.mode == 'full'",
-    uses: './.github/workflows/recovery-native.yml',
-    with: {
-      source_sha: '${{ github.event.pull_request.head.sha }}',
-    },
-    permissions: { contents: 'read', packages: 'read', attestations: 'read' },
-  });
-
-  assert.deepEqual(new Set(gate.needs), new Set([
-    'sec02-provenance',
-    'recovery-scope',
-    'merge-reuse',
-    'pr-fast-backend',
-    'backend',
-    'frontend',
-    'configuration',
-    'secrets',
-    'recovery-qualification',
-  ]));
-
-  assert.equal(gate.name, 'ci-v2-fast-terminal');
-  assert.equal(gate.if, 'always()');
-  assert.equal(gate['continue-on-error'], undefined);
-
-  const job = workflow.jobs['native-recovery'];
-
-  assert.equal(job.uses, undefined);
-  assert.equal(job['continue-on-error'], undefined);
-});
-
-
-test('TEST publication survives an intentionally skipped PR-only recovery job', () => {
+test('TEST manifest requires successful image publication', () => {
   const jobs = read('ci-v2-fast.yml').jobs;
-
-  assert.equal(
-    jobs['recovery-qualification'].if,
-    "github.event_name == 'pull_request' && needs.recovery-scope.outputs.mode == 'full'"
-  );
-
-  assert.equal(jobs['fast-integration-gate'].if, 'always()');
-
-  assert.equal(jobs['test-image'].needs, 'fast-integration-gate');
-
-  assert.equal(
-    jobs['test-image'].if,
-    "${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/test' && needs.fast-integration-gate.result == 'success' }}"
-  );
 
   assert.equal(jobs['test-pair'].needs, 'test-image');
 
@@ -640,12 +595,6 @@ test('TEST publication survives an intentionally skipped PR-only recovery job', 
     "${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}"
   );
 
-  assert.deepEqual(
-    jobs['test-image'].strategy.matrix.component,
-    ['backend', 'frontend']
-  );
-
-  assert.equal(jobs['test-image']['continue-on-error'], undefined);
   assert.equal(jobs['test-pair']['continue-on-error'], undefined);
 });
 
@@ -683,7 +632,7 @@ test('TEST publication terminal is push-only and checks the entire chain', () =>
 
   assert.deepEqual(
     gate.needs,
-    ['fast-integration-gate', 'test-image', 'test-pair']
+    ['test-image', 'test-pair']
   );
 
   assert.deepEqual(gate.permissions, {});
@@ -694,7 +643,6 @@ test('TEST publication terminal is push-only and checks the entire chain', () =>
   assert.equal(step.shell, 'bash');
 
   assert.deepEqual(step.env, {
-    GATE_RESULT: '${{ needs.fast-integration-gate.result }}',
     IMAGE_RESULT: '${{ needs.test-image.result }}',
     PAIR_RESULT: '${{ needs.test-pair.result }}',
     MANIFEST_SHA256: '${{ needs.test-pair.outputs.manifest_sha256 }}',
@@ -708,7 +656,6 @@ test('TEST publication terminal executes successfully only with complete evidenc
   const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
 
   const valid = {
-    GATE_RESULT: 'success',
     IMAGE_RESULT: 'success',
     PAIR_RESULT: 'success',
     MANIFEST_SHA256: 'a'.repeat(64),
@@ -736,7 +683,7 @@ test('TEST publication terminal executes successfully only with complete evidenc
   assert.equal(success.status, 0);
   assert.match(success.stdout, /PASS: complete TEST publication/);
 
-  for (const key of ['GATE_RESULT', 'IMAGE_RESULT', 'PAIR_RESULT']) {
+  for (const key of ['IMAGE_RESULT', 'PAIR_RESULT']) {
     for (const state of ['failure', 'skipped', 'cancelled', '']) {
       const result = execute({ [key]: state });
 
@@ -758,25 +705,4 @@ test('TEST publication terminal executes successfully only with complete evidenc
     assert.equal(result.status, 1);
     assert.match(result.stderr, /BLOCKED: missing or invalid TEST manifest artifact ID/);
   }
-});
-
-
-test('Native Recovery routing uses the exact base policy, never candidate policy', () => {
-  const fast = read('ci-v2-fast.yml');
-  const route = fast.jobs['recovery-scope'];
-  const gate = fast.jobs['fast-integration-gate'];
-
-  assert.deepEqual(route.permissions, { contents: 'read' });
-  assert.equal(route.steps[0].with['fetch-depth'], 0);
-  assert.equal(route.steps[0].with['persist-credentials'], false);
-
-  const step = route.steps.find(item => item.id === 'classify');
-
-  assert.equal(step.env.GIT_NO_REPLACE_OBJECTS, '1');
-  assert.ok(step.run.includes("base + ':scripts/ci/ci-v3-recovery-scope.py'"));
-  assert.ok(step.run.includes("mode = 'full'"));
-  assert.ok(step.run.includes("pr['base']['ref'] == 'test'"));
-  assert.ok(step.run.includes('input=policy.stdout'));
-  assert.ok(step.run.includes("actual != head"));
-  assert.ok(gate.needs.includes('recovery-scope'));
 });

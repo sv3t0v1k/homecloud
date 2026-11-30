@@ -261,27 +261,13 @@ class MergeReuseTests(unittest.TestCase):
                     self.assertEqual(status, 1)
                     self.assertEqual(evidence['mode'], 'full')
 
-    def test_workflow_reuse_is_limited_to_repeated_push_jobs(self):
+    def test_publication_has_no_merge_reuse_dependency(self):
         workflow = (ROOT / '.github/workflows/ci-v2-fast.yml').read_text()
-        for job in ('pr-fast-backend', 'backend', 'frontend', 'configuration', 'secrets'):
-            match = re.search(
-                rf'^  {job}:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)',
-                workflow, re.MULTILINE | re.DOTALL,
-            )
-            self.assertIsNotNone(match, job)
-            block = match.group(1)
-            expected_needs = ('needs: [merge-reuse, sec02-provenance]' if job == 'backend'
-                              else 'needs: merge-reuse')
-            self.assertIn(expected_needs, block, job)
-            self.assertIn(
-                "if: github.event_name == 'pull_request' || needs.merge-reuse.outputs.mode == 'full'",
-                block, job,
-            )
-        self.assertIn('mode: ${{ steps.classify-reuse.outputs.mode }}', workflow)
-        self.assertIn('needs: [sec02-provenance, recovery-scope, merge-reuse, pr-fast-backend, backend, frontend, configuration, secrets, recovery-qualification]', workflow)
-        self.assertIn('Повторно доказать reuse перед публикацией', workflow)
-        publication = workflow.split('  test-image:\n', 1)[1]
-        self.assertNotIn('merge-reuse.outputs.mode', publication)
+        self.assertNotIn('merge-reuse', workflow)
+        self.assertNotIn('fast-integration-gate', workflow)
+        self.assertNotIn('recovery-scope', workflow)
+        self.assertIn('  test-image:', workflow)
+        self.assertIn('  test-pair:', workflow)
 
 
 if __name__ == '__main__':

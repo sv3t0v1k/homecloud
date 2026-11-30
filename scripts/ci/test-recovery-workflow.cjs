@@ -35,14 +35,14 @@ test('reusable secrets gate validates excluded history before a full reachable h
   assert.ok(regression >= 0 && regression < scanner);
 });
 
-test('real age is installed before scheduled recovery contracts in both CI routes', () => {
+test('real age is installed before RELEASE recovery contracts', () => {
   const helper = fs.readFileSync(path.join(root, 'scripts/ci/qualify-apt-tool.sh'), 'utf8');
   const baseline = helper.indexOf('skopeo-closure.py baseline');
   const install = helper.indexOf('apt-get install --no-install-recommends -y "$tool"');
   const capture = helper.indexOf('skopeo-closure.py capture');
   const evaluate = helper.indexOf('skopeo-closure.py evaluate');
   assert.ok(baseline >= 0 && baseline < install && install < capture && capture < evaluate);
-  for (const filename of ['ci-v2-fast.yml', 'ci.yml']) {
+  for (const filename of ['ci.yml']) {
     const steps = read(filename).jobs.configuration.steps;
     const setup = steps.findIndex(step => step.name === 'Install real age before recovery and scheduled contracts');
     const contracts = steps.findIndex(step => (step.run || '').includes('bash scripts/ci/test-recovery-contracts.sh'));
@@ -74,15 +74,9 @@ test('TEST publication is push-only and retained recovery contract is read-only'
     assert.ok(source.includes('${{ github.sha }}'), filename);
   }
 
-  const invocation = parent.jobs['recovery-qualification'];
-
-  assert.deepEqual(invocation, {
-    needs: 'recovery-scope',
-    if: "github.event_name == 'pull_request' && needs.recovery-scope.outputs.mode == 'full'",
-    uses: './.github/workflows/recovery-native.yml',
-    with: { source_sha: '${{ github.event.pull_request.head.sha }}' },
-    permissions: { contents: 'read', packages: 'read', attestations: 'read' },
-  });
+  assert.deepEqual(Object.keys(parent.jobs), [
+    'test-image', 'test-pair', 'test-publication-gate',
+  ]);
 
   const recovery = read('recovery-native.yml');
 
@@ -156,26 +150,16 @@ test('native runtime tests use the retained candidate and mandatory aggregate ga
   assert.ok(workflow.jobs.gate.needs.includes('policy-coverage'));
 });
 
-test('existing required terminal status cannot pass before recovery qualification', () => {
-  const gate = read('ci-v2-fast.yml').jobs['fast-integration-gate'];
-  assert.equal(gate.name, 'ci-v2-fast-terminal');
-  assert.equal(gate.if, 'always()');
-  assert.ok(gate.needs.includes('recovery-qualification'));
-  assert.equal(gate['continue-on-error'], undefined);
-  const step = gate.steps.find(item => (item.run || '').includes('scripts/ci/ci-v2-fast-gate.py'));
-  assert.equal(step.env.EVENT_NAME, '${{ github.event_name }}');
-  assert.match(step.run, /--event-name "\$EVENT_NAME"/);
-});
 
-test('both PR fast tests and full qualification execute this routing regression', () => {
-  for (const name of ['ci-v2-fast.yml', 'ci.yml']) {
-    const runs = read(name).jobs['pr-fast-backend'].steps.map(step => step.run || '').join('\n');
-    assert.match(runs, /node --test scripts\/ci\/test-recovery-workflow\.cjs/);
-  }
+test('RELEASE qualification retains its workflow regression', () => {
+  const runs = workflow.jobs['pr-fast-backend'].steps
+    .map(step => step.run || '').join('\n');
+
+  assert.match(runs, /node --test scripts\/ci\/test-recovery-workflow\.cjs/);
 });
 
 test('clean CI builds real production modules before spawning unit and PG crash workers', () => {
-  for (const filename of ['ci-v2-fast.yml', 'ci.yml']) {
+  for (const filename of ['ci.yml']) {
     const jobs = read(filename).jobs;
     for (const name of ['pr-fast-backend', 'backend']) {
       const steps = jobs[name].steps;
