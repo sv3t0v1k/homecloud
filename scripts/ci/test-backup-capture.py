@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Capture admission: real operation OFDs/markers; Docker inventory is mocked."""
 import fcntl
+import hashlib
+import ast
 import importlib.util
 import json
 import io
@@ -481,6 +483,298 @@ print("RECOVERY_RECEIVER_OFD_PASS")
         )
 
         self.assert_both_held()
+
+
+
+class UserRecoveryIdentityTests(unittest.TestCase):
+    def setUp(self):
+        fixture = UserRecoveryLockTests()
+        fixture.setUp()
+
+        self.addCleanup(fixture.doCleanups)
+
+        self.fixture = fixture
+        self.env = dict(fixture.env)
+
+        self.root = fixture.parent / "deployment"
+        self.root.mkdir()
+
+        self.runtime = (
+            fixture.state.parent / "runtime.env"
+        )
+
+        self.installed = (
+            fixture.status / "installed-lock.json"
+        )
+
+        self.env.update({
+            "HOMECLOUD_RECOVERY_ROOT": str(self.root),
+            "HOMECLOUD_RECOVERY_RUNTIME_ENV":
+                str(self.runtime),
+            "HOMECLOUD_RECOVERY_PROJECT":
+                "homecloud-user",
+        })
+
+        for name, value in (
+            ("USER_RECOVERY_ROOT", self.root),
+            ("USER_RECOVERY_STATUS_GID",
+             fixture.state.stat().st_gid),
+        ):
+            context = patch.object(storage, name, value)
+            context.start()
+            self.addCleanup(context.stop)
+
+        self.values = {
+            key: "fixture"
+            for key in storage.USER_RECOVERY_RUNTIME_KEYS
+        }
+
+        self.values.update({
+            "UPDATE_CHANNEL": "release",
+            "COMPOSE_PROJECT_NAME": "homecloud-user",
+            "DB_PASSWORD": "synthetic-db-secret",
+            "JWT_SECRET": "synthetic-jwt-secret",
+        })
+
+        self.lock = {
+            "format": "homecloud-ci-candidate-v1",
+            "images": {},
+        }
+
+        for role, digit in (
+            ("backend", "a"), ("frontend", "b")
+        ):
+            image = {
+                "repository": "ghcr.io/acme/homecloud/" + role,
+                "digest": "sha256:" + digit * 64,
+                "platform": "linux/amd64",
+            }
+
+            self.lock["images"][role] = image
+
+            self.values[
+                "RELEASE_" + role.upper() + "_IMAGE"
+            ] = image["repository"] + "@" + image["digest"]
+
+        self.write_runtime()
+        self.write_manifest()
+
+    def write_runtime(self, update_hash=True):
+        raw = "".join(
+            key + "=" + value + chr(10)
+            for key, value in self.values.items()
+        ).encode()
+
+        self.runtime.write_bytes(raw)
+        self.runtime.chmod(0o600)
+
+        if update_hash:
+            self.env[
+                "HOMECLOUD_RECOVERY_RUNTIME_SHA256"
+            ] = hashlib.sha256(raw).hexdigest()
+
+    def write_manifest(self, update_hash=True):
+        body = dict(self.lock)
+        body.pop("manifest_sha256", None)
+
+        digest = hashlib.sha256(
+            json.dumps(
+                body, sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode()
+        ).hexdigest()
+
+        self.lock["manifest_sha256"] = digest
+
+        self.installed.write_text(json.dumps(self.lock))
+        self.installed.chmod(0o640)
+
+        if update_hash:
+            self.env[
+                "HOMECLOUD_RECOVERY_MANIFEST_SHA256"
+            ] = digest
+
+    def verify(self, **updates):
+        return storage.verify_user_recovery_identity(
+            dict(self.env, **updates)
+        )
+
+    def refuse(self, reason, **updates):
+        with self.assertRaisesRegex(
+            storage.StorageError, reason
+        ) as caught:
+            self.verify(**updates)
+
+        self.assertNotIn(
+            "synthetic-db-secret", str(caught.exception)
+        )
+        self.assertNotIn(
+            "synthetic-jwt-secret", str(caught.exception)
+        )
+
+        self.fixture.assert_both_held()
+
+    def test_valid_receiver_identity(self):
+        self.assertEqual(self.verify(), self.values)
+        self.fixture.assert_both_held()
+
+    def test_runtime_contract_matches_worker(self):
+        tree = ast.parse(
+            (ROOT / "deploy/user/update-worker.py").read_text()
+        )
+
+        assignment = next(
+            node for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id == "RECOVERY_RUNTIME_KEYS"
+                for target in node.targets
+            )
+        )
+
+        keys = ast.literal_eval(
+            assignment.value.args[0]
+        )
+
+        self.assertEqual(
+            storage.USER_RECOVERY_RUNTIME_KEYS,
+            frozenset(keys),
+        )
+
+    def test_foreign_paths_refused(self):
+        self.refuse(
+            "deployment root mismatch",
+            HOMECLOUD_RECOVERY_ROOT="/foreign",
+        )
+
+        self.refuse(
+            "runtime path mismatch",
+            HOMECLOUD_RECOVERY_RUNTIME_ENV="/foreign.env",
+        )
+
+    def test_changed_runtime_refused(self):
+        self.values["JWT_SECRET"] = "changed"
+        self.write_runtime(update_hash=False)
+
+        self.refuse("runtime fingerprint mismatch")
+
+    def test_test_channel_refused(self):
+        self.values["UPDATE_CHANNEL"] = "test"
+        self.write_runtime()
+
+        self.refuse("requires RELEASE channel")
+
+    def test_foreign_project_refused(self):
+        self.refuse(
+            "Compose project mismatch",
+            HOMECLOUD_RECOVERY_PROJECT="foreign",
+        )
+
+    def test_duplicate_runtime_key_refused(self):
+        raw = (
+            self.runtime.read_bytes()
+            + b"UPDATE_CHANNEL=release"
+            + bytes((10,))
+        )
+
+        self.runtime.write_bytes(raw)
+
+        self.env[
+            "HOMECLOUD_RECOVERY_RUNTIME_SHA256"
+        ] = hashlib.sha256(raw).hexdigest()
+
+        self.refuse("Invalid user recovery runtime entry")
+
+    def test_missing_runtime_key_refused(self):
+        del self.values["JWT_SECRET"]
+        self.write_runtime()
+
+        self.refuse("Incomplete user recovery runtime")
+
+    def test_changed_manifest_refused(self):
+        self.lock["commit"] = "a" * 40
+        self.write_manifest(update_hash=False)
+
+        self.refuse("manifest fingerprint mismatch")
+
+    def test_forged_manifest_hash_refused(self):
+        self.lock["commit"] = "a" * 40
+
+        # Preserve the old embedded digest.
+        self.installed.write_text(json.dumps(self.lock))
+
+        self.refuse("manifest fingerprint mismatch")
+
+    def test_runtime_image_mismatch_refused(self):
+        self.values["RELEASE_BACKEND_IMAGE"] = (
+            "ghcr.io/acme/homecloud/backend@sha256:"
+            + "f" * 64
+        )
+
+        self.write_runtime()
+
+        self.refuse("installed image mismatch")
+
+    def test_unsafe_file_modes_and_links_refused(self):
+        for path, original_mode in (
+            (self.runtime, 0o600),
+            (self.installed, 0o640),
+        ):
+            with self.subTest(path=path):
+                path.chmod(0o666)
+
+                try:
+                    self.refuse("Unsafe user recovery identity file")
+                finally:
+                    path.chmod(original_mode)
+
+                alias = path.with_suffix(".alias")
+                os.link(path, alias)
+
+                try:
+                    self.refuse("Unsafe user recovery identity file")
+                finally:
+                    alias.unlink()
+
+    def test_fifo_and_symlink_refused(self):
+        for path in (self.runtime, self.installed):
+            original = path.with_suffix(".original")
+            path.rename(original)
+
+            try:
+                os.mkfifo(path, 0o600)
+
+                try:
+                    self.refuse(
+                        "Unsafe user recovery identity file"
+                    )
+                finally:
+                    path.unlink()
+
+                path.symlink_to(original)
+
+                try:
+                    with self.assertRaises(OSError):
+                        self.verify()
+                finally:
+                    path.unlink()
+            finally:
+                original.rename(path)
+
+        self.fixture.assert_both_held()
+
+    def test_invalid_lock_refused_before_reading_secrets(self):
+        with patch.object(
+            storage, "read_user_recovery_file"
+        ) as reader:
+            self.refuse(
+                "Invalid user recovery descriptor",
+                HOMECLOUD_RECOVERY_OPERATION_FD="0",
+            )
+
+            reader.assert_not_called()
 
 
 if __name__ == "__main__":

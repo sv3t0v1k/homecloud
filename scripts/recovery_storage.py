@@ -8,6 +8,7 @@ source directory. Each helper run re-resolves identity immediately before use.
 from contextlib import contextmanager
 import errno
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -721,6 +722,288 @@ def verify_user_recovery_locks(environment):
         )
 
     return shared, local
+
+
+USER_RECOVERY_RUNTIME_KEYS = frozenset((
+    'COMPOSE_PROJECT_NAME',
+    'DB_PASSWORD',
+    'JWT_SECRET',
+    'JWT_REFRESH_SECRET',
+    'REDIS_PASSWORD',
+    'PUBLIC_HOST',
+    'PUBLIC_BIND_IP',
+    'PUBLIC_HTTP_PORT',
+    'PUBLIC_HTTPS_PORT',
+    'PUBLIC_ORIGIN',
+    'SSD_DB_DIR',
+    'HDD_STORAGE_DIR',
+    'TLS_CERT_DIR',
+    'ACME_WEBROOT_DIR',
+    'RELEASE_BACKEND_IMAGE',
+    'RELEASE_FRONTEND_IMAGE',
+    'INGRESS_SUBNET',
+    'INGRESS_PROXY_IP',
+    'BACKEND_PROXY_SUBNET',
+    'FRONTEND_PROXY_IP',
+    'UPDATE_CHANNEL',
+    'UPDATE_RELEASE_PUBLIC_KEY',
+    'UPDATE_INSTALL_BRIDGE_ENABLED',
+    'UPDATE_ADMIN_USER_ID',
+))
+
+USER_RECOVERY_ROOT = Path(__file__).resolve().parent.parent
+USER_RECOVERY_STATUS_GID = 65533
+USER_RECOVERY_MAX_LOCK = 2 * 1024 * 1024
+
+
+def read_user_recovery_file(path, mode, gid, limit):
+    """Read a bounded trusted file without following symlinks."""
+    qualified_state_path(path.parent)
+
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW
+        | os.O_NONBLOCK | os.O_CLOEXEC,
+    )
+
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        visible = path.lstat()
+
+        backup_require(
+            stat.S_ISREG(opened.st_mode)
+            and stat.S_ISREG(visible.st_mode)
+            and opened.st_uid == BACKUP_STATE_UID
+            and opened.st_gid == gid
+            and opened.st_nlink == 1
+            and stat.S_IMODE(opened.st_mode) == mode
+            and inode_identity(opened) == inode_identity(visible)
+            and 0 < opened.st_size <= limit,
+            "Unsafe user recovery identity file",
+        )
+
+        if hasattr(os, "listxattr"):
+            backup_require(
+                not any(
+                    attr in (
+                        "system.posix_acl_access",
+                        "system.posix_acl_default",
+                    )
+                    for attr in os.listxattr(stream.fileno())
+                ),
+                "Unsafe user recovery file ACL",
+            )
+
+        data = stream.read(limit + 1)
+        current = os.fstat(stream.fileno())
+
+        backup_require(
+            len(data) == opened.st_size
+            and len(data) <= limit
+            and current.st_size == opened.st_size
+            and current.st_mtime_ns == opened.st_mtime_ns
+            and current.st_ctime_ns == opened.st_ctime_ns
+            and inode_identity(path.lstat())
+                == inode_identity(opened),
+            "User recovery identity file changed",
+        )
+
+    return data
+
+
+def verify_user_recovery_identity(environment):
+    """Validate a handoff while both worker OFDs remain held.
+
+    This verifier does not launch Recovery and is not a
+    replacement for the host worker's signature admission.
+    """
+    verify_user_recovery_locks(environment)
+
+    root = USER_RECOVERY_ROOT
+
+    backup_require(
+        environment.get("HOMECLOUD_RECOVERY_ROOT") == str(root)
+        and root.is_absolute()
+        and root.resolve(strict=True) == root,
+        "User recovery deployment root mismatch",
+    )
+
+    qualified_state_path(root)
+
+    runtime_path = (
+        RELEASE_MAINTENANCE_ROOT.parent / "runtime.env"
+    )
+
+    backup_require(
+        environment.get("HOMECLOUD_RECOVERY_RUNTIME_ENV")
+        == str(runtime_path),
+        "User recovery runtime path mismatch",
+    )
+
+    runtime_hash = environment.get(
+        "HOMECLOUD_RECOVERY_RUNTIME_SHA256", ""
+    )
+
+    manifest_hash = environment.get(
+        "HOMECLOUD_RECOVERY_MANIFEST_SHA256", ""
+    )
+
+    for digest in (runtime_hash, manifest_hash):
+        backup_require(
+            type(digest) is str
+            and re.fullmatch(r"[a-f0-9]{64}", digest),
+            "Invalid user recovery fingerprint",
+        )
+
+    raw = read_user_recovery_file(
+        runtime_path, 0o600,
+        BACKUP_STATE_GID, 65536,
+    )
+
+    backup_require(
+        hashlib.sha256(raw).hexdigest() == runtime_hash,
+        "User recovery runtime fingerprint mismatch",
+    )
+
+    backup_require(
+        raw.endswith(bytes((10,))),
+        "Invalid user recovery runtime format",
+    )
+
+    values = {}
+
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeError:
+        raise StorageError(
+            "Invalid user recovery runtime encoding"
+        ) from None
+
+    for line in lines:
+        key, separator, value = line.partition("=")
+
+        backup_require(
+            separator == "="
+            and key in USER_RECOVERY_RUNTIME_KEYS
+            and key not in values
+            and re.fullmatch(
+                r"[A-Za-z0-9_./:@=+,-]+", value
+            ),
+            "Invalid user recovery runtime entry",
+        )
+
+        values[key] = value
+
+    backup_require(
+        set(values) == USER_RECOVERY_RUNTIME_KEYS,
+        "Incomplete user recovery runtime",
+    )
+
+    backup_require(
+        values["UPDATE_CHANNEL"] == "release",
+        "User recovery requires RELEASE channel",
+    )
+
+    backup_require(
+        values["COMPOSE_PROJECT_NAME"]
+        == environment.get("HOMECLOUD_RECOVERY_PROJECT"),
+        "User recovery Compose project mismatch",
+    )
+
+    path = (
+        RELEASE_UPDATER_ROOT / "status"
+        / "installed-lock.json"
+    )
+
+    payload = read_user_recovery_file(
+        path, 0o640,
+        USER_RECOVERY_STATUS_GID,
+        USER_RECOVERY_MAX_LOCK,
+    )
+
+    def unique_object(pairs):
+        result = {}
+
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+
+            result[key] = value
+
+        return result
+
+    try:
+        lock = json.loads(
+            payload, object_pairs_hook=unique_object
+        )
+    except (ValueError, UnicodeError):
+        raise StorageError(
+            "Invalid installed release manifest"
+        ) from None
+
+    backup_require(
+        type(lock) is dict
+        and lock.get("format")
+            == "homecloud-ci-candidate-v1",
+        "Invalid installed release manifest",
+    )
+
+    body = dict(lock)
+
+    embedded_hash = body.pop("manifest_sha256", None)
+
+    actual_hash = hashlib.sha256(
+        json.dumps(
+            body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode()
+    ).hexdigest()
+
+    backup_require(
+        embedded_hash == actual_hash == manifest_hash,
+        "Installed release manifest fingerprint mismatch",
+    )
+
+    images = lock.get("images")
+
+    backup_require(
+        type(images) is dict
+        and set(images) == {"backend", "frontend"},
+        "Invalid installed recovery image pair",
+    )
+
+    for role in ("backend", "frontend"):
+        image = images[role]
+
+        backup_require(
+            type(image) is dict
+            and type(image.get("repository")) is str
+            and type(image.get("digest")) is str
+            and re.fullmatch(
+                r"sha256:[a-f0-9]{64}",
+                image["digest"],
+            )
+            and image.get("platform") == "linux/amd64",
+            "Invalid installed recovery image",
+        )
+
+        expected = (
+            image["repository"] + "@" + image["digest"]
+        )
+
+        backup_require(
+            values["RELEASE_" + role.upper() + "_IMAGE"]
+            == expected,
+            "User recovery installed image mismatch",
+        )
+
+    # Recheck the exact caller-owned OFDs before returning.
+    verify_user_recovery_locks(environment)
+
+    # Internal use only. Contains runtime secrets.
+    return values
 
 
 def read_test_backup_checkpoint(backup_id, *, capturing=False):
