@@ -17,13 +17,29 @@ concurrency:
   cancel-in-progress: false
 jobs:
   validate:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       tag_object: ${{ steps.source.outputs.tag_object }}
     steps:
+      - name: Require manual RELEASE from protected MAIN
+        shell: bash
+        env:
+          CALLER_EVENT: ${{ github.event_name }}
+          CALLER_REF: ${{ github.ref }}
+          CALLER_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CALLER_EVENT" != workflow_dispatch ||
+                "$CALLER_REF" != refs/heads/main ||
+                "$CALLER_PROTECTED" != true ]]; then
+            echo "BLOCKED: RELEASE requires protected MAIN manual dispatch" >&2
+            exit 1
+          fi
+
+          echo "PASS: RELEASE dispatch source"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0

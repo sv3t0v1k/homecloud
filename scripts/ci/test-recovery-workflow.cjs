@@ -397,3 +397,86 @@ test('RELEASE sets up host Node and npm only for dependency audits', () => {
     assert.equal(npm.length, name === 'security' ? 1 : 0, name);
   }
 });
+
+test('RELEASE rejects invalid dispatch instead of skipping publication', () => {
+  const { spawnSync } = require('node:child_process');
+  const release = read('release.yml');
+  const jobs = release.jobs;
+  const validate = jobs.validate;
+
+  assert.deepEqual(Object.keys(release.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(jobs), [
+    'validate', 'ci', 'images', 'draft'
+  ]);
+
+  for (const job of Object.values(jobs)) {
+    assert.equal(job.if, undefined);
+    assert.equal(job['continue-on-error'], undefined);
+  }
+
+  assert.equal(jobs.ci.needs, 'validate');
+  assert.deepEqual(jobs.images.needs, ['validate', 'ci']);
+  assert.deepEqual(jobs.draft.needs, ['validate', 'images']);
+
+  const guard = validate.steps[0];
+
+  assert.equal(guard.name, 'Require manual RELEASE from protected MAIN');
+  assert.equal(guard.shell, 'bash');
+  assert.equal(guard.if, undefined);
+  assert.equal(guard['continue-on-error'], undefined);
+  assert.ok(validate.steps[1].uses.startsWith('actions/checkout@'));
+
+  assert.deepEqual(guard.env, {
+    CALLER_EVENT: '${{ github.event_name }}',
+    CALLER_REF: '${{ github.ref }}',
+    CALLER_PROTECTED: '${{ github.ref_protected }}',
+  });
+
+  const valid = {
+    CALLER_EVENT: 'workflow_dispatch',
+    CALLER_REF: 'refs/heads/main',
+    CALLER_PROTECTED: 'true',
+  };
+
+  function execute(overrides) {
+    const result = spawnSync('bash', ['-c', guard.run], {
+      env: { ...process.env, ...valid, ...overrides },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    return result;
+  }
+
+  const accepted = execute({});
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /PASS:/);
+
+  for (const overrides of [
+    { CALLER_REF: 'refs/heads/test' },
+    { CALLER_REF: 'refs/heads/feature' },
+    { CALLER_REF: 'refs/tags/v0.9.0-beta.1' },
+    { CALLER_REF: '' },
+    { CALLER_EVENT: 'push' },
+    { CALLER_EVENT: 'pull_request' },
+    { CALLER_EVENT: 'workflow_call' },
+    { CALLER_PROTECTED: 'false' },
+    { CALLER_PROTECTED: '' },
+  ]) {
+    const rejected = execute(overrides);
+    assert.equal(rejected.status, 1, JSON.stringify(overrides));
+    assert.match(rejected.stderr, /BLOCKED:/);
+    assert.doesNotMatch(rejected.stdout, /PASS:/);
+  }
+
+  const draft = jobs.draft.steps.find(step =>
+    step.name === 'Create draft only; never overwrite'
+  );
+
+  assert.ok(draft);
+  assert.equal(draft.if, undefined);
+  assert.equal(draft['continue-on-error'], undefined);
+  assert.match(draft.run, /verify-lock-sig/);
+  assert.match(draft.run, /gh release create/);
+});
