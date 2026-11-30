@@ -14,8 +14,12 @@
 Подробный план:
 [CI-SIMPLIFY](runbooks/ci-simplify.md).
 
-Интеграция после успешного завершения текущего
-цикла установки и обновления двух RELEASE.
+Независимый технический review PR #105 завершён: PASS.
+Проверенный HEAD: 7fb8d85fa2ec2193b397ffa4b766141a253d1a12.
+Владелец отменил предварительный цикл RELEASE v2.
+Чистая установка и обновление проверяются на двух RELEASE v3
+после интеграции новой системы публикации.
+B-01, hosted qualification и серверная приёмка остаются PENDING.
 
 **TEST Channel — актуальное состояние VM 120 на 2026-11-24:** установлен `f5ae4fbbb94776bf0ff7c9909d070966d12d92f7` (защищённый `test`, merge PR #91; история включения PR #85–#91). Первый полный self-service цикл выполнен: UI-заявка владельца на manifest `c43ce7f…` принята постоянным single-slot listener `homecloud-update-admission.path` (`enabled/active`), установка прошла автоматически (~2 мин), terminal receipt архивирован, host вернулся в NO_JOB; 35 миграций, 4/4 healthy, `AUTO_UPDATE=false` сохраняется — автоматической установки по расписанию нет. Ручное открытие/закрытие admission-окна больше не требуется. [Evidence self-service цикла](./evidence/vm120-e2e/self-service-ui-window-20261124.md), [evidence перехода](./evidence/vm120-e2e/trusted-transition-20261124.md). **Production RELEASE — NO_GO.**
 
