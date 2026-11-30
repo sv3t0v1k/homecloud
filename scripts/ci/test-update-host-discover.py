@@ -5,6 +5,12 @@ from pathlib import Path
 from types import SimpleNamespace
 import runpy
 import unittest
+import sys
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / 'deploy/linux')
+)
+from update_source import select_test_run
 
 MODULE = runpy.run_path(str(Path(__file__).resolve().parents[2] /
                             'deploy/linux/update-host-discover.py'))
@@ -40,7 +46,9 @@ class HostDiscovery(unittest.TestCase):
         def require(value, reason):
             if not value: raise ValueError(reason)
         self.source = SimpleNamespace(SHA=re.compile(r'[a-f0-9]{40}\Z'),
-            require=require, fetch_test_evidence=lambda identity, shape, client:
+            require=require,
+            select_test_run=select_test_run,
+            fetch_test_evidence=lambda identity, shape, client:
             {'commit': HEAD, 'manifest_sha256': identity})
         self.modules = {'update_source': self.source,
             'test_contract': SimpleNamespace(shape=lambda _: None),
@@ -50,6 +58,14 @@ class HostDiscovery(unittest.TestCase):
     def test_selects_only_exact_protected_successful_pair(self):
         branch, head = MODULE['protected_head'](self.client, self.source)
         self.assertEqual(head, HEAD)
+        result, run_id, attempt, artifact_id = MODULE['fetch_current'](
+            self.modules, self.client, branch, head)
+        self.assertEqual(result['manifest_sha256'], IDENTITY)
+        self.assertEqual((run_id, attempt, artifact_id), (12, 1, 34))
+
+    def test_manual_publication_discovery(self):
+        self.client.runs['workflow_runs'][0]['event'] = 'workflow_dispatch'
+        branch, head = MODULE['protected_head'](self.client, self.source)
         result, run_id, attempt, artifact_id = MODULE['fetch_current'](
             self.modules, self.client, branch, head)
         self.assertEqual(result['manifest_sha256'], IDENTITY)
@@ -95,6 +111,22 @@ class HostDiscovery(unittest.TestCase):
                  'frontendDigest': 'sha256:' + 'd' * 64}
         MODULE['recheck_cache'](value, self.modules, self.client, HEAD)
         self.assertEqual(len(indexes), 2)
+
+        self.client.runs['workflow_runs'].append(dict(
+            self.client.runs['workflow_runs'][0],
+            id=13, event='workflow_dispatch'
+        ))
+        with self.assertRaises(ValueError):
+            MODULE['recheck_cache'](
+                value, self.modules, self.client, HEAD
+            )
+        self.client.runs['workflow_runs'].pop()
+
+        self.client.runs['workflow_runs'][0]['event'] = 'workflow_dispatch'
+        MODULE['recheck_cache'](
+            value, self.modules, self.client, HEAD
+        )
+
         self.client.runs['workflow_runs'][0]['run_attempt'] = 2
         with self.assertRaises(ValueError):
             MODULE['recheck_cache'](value, self.modules, self.client, HEAD)

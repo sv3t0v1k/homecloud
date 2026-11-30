@@ -43,7 +43,7 @@ def verify(request_hash, branch, run, artifact, manifest, shape):
             type(run.get("id")) is int and run["id"] > 0 and
             type(run.get("run_attempt")) is int and
             run["run_attempt"] > 0 and
-            run.get("event") == "push" and
+            run.get("event") in ("push", "workflow_dispatch") and
             run.get("head_branch") == "test" and
             run.get("head_sha") == validated["commit"] and
             run.get("path") == ".github/workflows/ci-v2-fast.yml" and

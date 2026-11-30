@@ -110,6 +110,10 @@ class EvidenceTests(unittest.TestCase):
     def test_valid_evidence(self):
         self.assertEqual(self.check(), self.manifest)
 
+    def test_manual_publication_evidence(self):
+        self.run["event"] = "workflow_dispatch"
+        self.assertEqual(self.check(), self.manifest)
+
     def test_valid_evidence_with_either_repository_name(self):
         for repo in evidence.REPOSITORIES:
             manifest = json.loads(json.dumps(self.manifest))
@@ -157,7 +161,7 @@ class EvidenceTests(unittest.TestCase):
             {"conclusion": "failure"},
             {"head_sha": "c" * 40},
             {"run_attempt": 2},
-            {"event": "workflow_dispatch"},
+            {"event": "pull_request"},
         ):
             with self.subTest(change=change):
                 with self.assertRaises(evidence.EvidenceError):
@@ -181,7 +185,8 @@ class EvidenceTests(unittest.TestCase):
 
 
 class SourceTests(EvidenceTests):
-    def source(self, branch_override=None, duplicate=False):
+    def source(self, branch_override=None, duplicate=False,
+               duplicate_run=False, incomplete=False):
         import update_source
 
         owner = self
@@ -197,7 +202,17 @@ class SourceTests(EvidenceTests):
                         return branch_override
                     return owner.branch
                 if path.startswith("/actions/runs?"):
-                    return {"workflow_runs": [owner.run]}
+                    items = [owner.run]
+                    if duplicate_run:
+                        items.append({
+                            **owner.run,
+                            "id": 124,
+                            "event": "workflow_dispatch",
+                        })
+                    return {
+                        "workflow_runs": items,
+                        "total_count": len(items) + int(incomplete),
+                    }
                 if path.endswith("/artifacts?per_page=100"):
                     items = [owner.artifact]
                     if duplicate:
@@ -215,6 +230,20 @@ class SourceTests(EvidenceTests):
 
     def test_source_success(self):
         self.assertEqual(self.source(), self.manifest)
+
+    def test_source_manual_publication(self):
+        self.run["event"] = "workflow_dispatch"
+        self.assertEqual(self.source(), self.manifest)
+
+    def test_source_rejects_ambiguous_publications(self):
+        import update_source
+        with self.assertRaises(update_source.SourceError):
+            self.source(duplicate_run=True)
+
+    def test_source_rejects_incomplete_inventory(self):
+        import update_source
+        with self.assertRaises(update_source.SourceError):
+            self.source(incomplete=True)
 
     def test_source_rejects_branch_move(self):
         import update_source

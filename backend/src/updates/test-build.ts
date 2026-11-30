@@ -201,14 +201,24 @@ export async function discoverTestBuildEvidence(installed: Installed, token: str
   const head = branch.commit?.sha;
   requireValid(branch.protected === true && typeof head === "string" && SHA.test(head));
   if (head === installed.gitSha) return null;
-  const results = await json(`/actions/runs?branch=test&event=push&head_sha=${head}&per_page=10`, token) as {
+  const results = await json(`/actions/runs?branch=test&head_sha=${head}&per_page=100`, token) as {
+    total_count?: number;
     workflow_runs?: { id: number; event: string; path: string; head_sha: string;
       head_branch: string; status: string; conclusion: string; run_attempt: number }[] };
   requireValid(Array.isArray(results.workflow_runs));
-  const run = results.workflow_runs.find((item) =>
-    item.head_sha === head && item.head_branch === "test" && item.event === "push" &&
+  requireValid(results.workflow_runs.length < 100 &&
+    (results.total_count ?? results.workflow_runs.length) === results.workflow_runs.length);
+
+  const selected = results.workflow_runs.filter((item) =>
+    item.head_sha === head && item.head_branch === "test" &&
+    ["push", "workflow_dispatch"].includes(item.event) &&
     item.path === ".github/workflows/ci-v2-fast.yml" && item.status === "completed" &&
-    item.conclusion === "success" && Number.isSafeInteger(item.id) && Number.isSafeInteger(item.run_attempt));
+    item.conclusion === "success" &&
+    Number.isSafeInteger(item.id) && item.id > 0 &&
+    Number.isSafeInteger(item.run_attempt) && item.run_attempt > 0);
+
+  requireValid(selected.length <= 1);
+  const run = selected[0];
   if (!run) return null;
   const list = await json(`/actions/runs/${run.id}/artifacts?per_page=100`, token) as {
     artifacts?: { id: number; name: string; expired: boolean; workflow_run?: { id: number; head_sha: string } }[] };

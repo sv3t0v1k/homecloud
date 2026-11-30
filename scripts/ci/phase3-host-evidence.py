@@ -17,21 +17,7 @@ def fetch_current(modules, client):
     source.require(type(head) is str and source.SHA.fullmatch(head),
                    'Invalid TEST HEAD')
 
-    runs = client.api_json(
-        f'/actions/runs?branch=test&event=push&head_sha={head}&per_page=10')
-    source.require(type(runs) is dict and type(runs.get('workflow_runs')) is list,
-                   'Invalid TEST run inventory')
-    selected = [item for item in runs['workflow_runs']
-                if type(item) is dict and item.get('head_sha') == head
-                and item.get('head_branch') == 'test' and item.get('event') == 'push'
-                and item.get('path') == '.github/workflows/ci-v2-fast.yml'
-                and item.get('status') == 'completed'
-                and item.get('conclusion') == 'success'
-                and type(item.get('id')) is int and item['id'] > 0
-                and type(item.get('run_attempt')) is int
-                and item['run_attempt'] > 0]
-    source.require(len(selected) == 1, 'Ambiguous or missing successful TEST run')
-    run = selected[0]
+    run = source.select_test_run(client, head)
 
     inventory = client.api_json(f"/actions/runs/{run['id']}/artifacts?per_page=100")
     source.require(type(inventory) is dict and type(inventory.get('artifacts')) is list,

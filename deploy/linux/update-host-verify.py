@@ -16,8 +16,8 @@ ANCHOR = Path('/usr/local/sbin/homecloud-update-verify')
 QUALIFIED = {
     'boundary': ('deploy/linux/root-boundary.py', 'f8199f84ff581cd34c27e20f29fc06398986de7b8722dcef10954c01526b8903'),
     'admission': ('deploy/linux/update-admission.py', '51cda835a4bbbd16f2821404e75e920aa8240a86c2bbcbeddce0eaf803b2f1f2'),
-    'update_evidence': ('deploy/linux/update_evidence.py', '66e8d3934aa7295d261ad34a3de5e2f8eb3ae42fa000b1393266ff24c0702cef'),
-    'update_source': ('deploy/linux/update_source.py', '2bd35239a22fe557cb0d2903f24c32476194ee75ba00986aa70994976c87b3b2'),
+    'update_evidence': ('deploy/linux/update_evidence.py', '90a1e633b8311f891e283d71521ad7540cb76989703585bd9ef9170cd000c65c'),
+    'update_source': ('deploy/linux/update_source.py', 'e1b9eaa65aaeed90929b3873c3df4850a3fdec7560f4808a2f565c81b7b7515d'),
     'provenance': ('scripts/ci/provenance.py', '40b97dd41b7a84d0c4a380992dcb2e7d9380b1c01bf2515a7846b5405c8818dc'),
     'test_contract': ('scripts/ci/test-channel.py', '458197501f93e4784d51d576964a1a47b43e9925ca3eb9ee6d961eb023c5f03c'),
 }

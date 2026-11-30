@@ -178,6 +178,45 @@ class GitHubClient:
             raise SourceError("Invalid TEST artifact") from error
 
 
+def select_test_run(client, head):
+    """Select the single successful publication for protected TEST HEAD."""
+    require(type(head) is str and SHA.fullmatch(head),
+            "Invalid TEST HEAD")
+
+    inventory = client.api_json(
+        f"/actions/runs?branch=test&head_sha={head}&per_page=100"
+    )
+
+    require(type(inventory) is dict
+            and type(inventory.get("workflow_runs")) is list,
+            "Invalid TEST run inventory")
+
+    items = inventory["workflow_runs"]
+
+    require(len(items) < 100
+            and inventory.get("total_count", len(items)) == len(items),
+            "Incomplete TEST run inventory")
+
+    selected = [
+        item for item in items
+        if type(item) is dict
+        and item.get("head_sha") == head
+        and item.get("head_branch") == "test"
+        and item.get("event") in ("push", "workflow_dispatch")
+        and item.get("path") == ".github/workflows/ci-v2-fast.yml"
+        and item.get("status") == "completed"
+        and item.get("conclusion") == "success"
+        and type(item.get("id")) is int and item["id"] > 0
+        and type(item.get("run_attempt")) is int
+        and item["run_attempt"] > 0
+    ]
+
+    require(len(selected) == 1,
+            "Ambiguous or missing successful TEST run")
+
+    return selected[0]
+
+
 def fetch_test_evidence(request_hash, shape, client):
     require(type(request_hash) is str
             and re.fullmatch(r"[a-f0-9]{64}", request_hash),
@@ -192,28 +231,7 @@ def fetch_test_evidence(request_hash, shape, client):
     require(type(head) is str and SHA.fullmatch(head),
             "Invalid TEST HEAD")
 
-    runs = client.api_json(
-        f"/actions/runs?branch=test&event=push&head_sha={head}&per_page=10"
-    )
-    require(type(runs) is dict
-            and type(runs.get("workflow_runs")) is list,
-            "Invalid TEST run inventory")
-
-    selected = [
-        item for item in runs["workflow_runs"]
-        if type(item) is dict
-        and item.get("head_sha") == head
-        and item.get("head_branch") == "test"
-        and item.get("event") == "push"
-        and item.get("path") == ".github/workflows/ci-v2-fast.yml"
-        and item.get("status") == "completed"
-        and item.get("conclusion") == "success"
-        and type(item.get("id")) is int and item["id"] > 0
-        and type(item.get("run_attempt")) is int
-        and item["run_attempt"] > 0
-    ]
-    require(len(selected) == 1, "Ambiguous or missing successful TEST run")
-    run = selected[0]
+    run = select_test_run(client, head)
 
     inventory = client.api_json(
         f"/actions/runs/{run['id']}/artifacts?per_page=100"

@@ -79,6 +79,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.proofs,['backend','frontend'])
         self.assertEqual(self.reads,4)
 
+    def test_manual_publication_checks_both_images(self):
+        self.run['event'] = 'workflow_dispatch'
+        self.assertEqual(
+            self.check()['status'],
+            'HOST_VERIFIED_READ_ONLY'
+        )
+        self.assertEqual(self.proofs, ['backend', 'frontend'])
+
     def test_exact_request(self):
         for change in (dict(channel='release'),dict(extra=True),dict(manifestSha256='0'*64)):
             raw=json.loads(self.request); raw.update(change)

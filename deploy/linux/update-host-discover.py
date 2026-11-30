@@ -132,19 +132,7 @@ def protected_head(client, source):
 
 def fetch_current(modules, client, branch, head):
     source, contract = modules['update_source'], modules['test_contract']
-    runs = client.api_json(
-        f'/actions/runs?branch=test&event=push&head_sha={head}&per_page=10')
-    source.require(type(runs) is dict and type(runs.get('workflow_runs')) is list,
-                   'invalid TEST run inventory')
-    selected = [item for item in runs['workflow_runs'] if type(item) is dict and
-                item.get('head_sha') == head and item.get('head_branch') == 'test' and
-                item.get('event') == 'push' and
-                item.get('path') == '.github/workflows/ci-v2-fast.yml' and
-                item.get('status') == 'completed' and item.get('conclusion') == 'success' and
-                type(item.get('id')) is int and item['id'] > 0 and
-                type(item.get('run_attempt')) is int and item['run_attempt'] > 0]
-    source.require(len(selected) == 1, 'missing or ambiguous successful TEST run')
-    run = selected[0]
+    run = source.select_test_run(client, head)
     inventory = client.api_json(f"/actions/runs/{run['id']}/artifacts?per_page=100")
     source.require(type(inventory) is dict and type(inventory.get('artifacts')) is list,
                    'invalid TEST artifact inventory')
@@ -168,11 +156,19 @@ def fetch_current(modules, client, branch, head):
 def recheck_cache(value, modules, client, head):
     """Refresh UI freshness only while the original run, artifact and digests exist."""
     source = modules['update_source']
+    selected = source.select_test_run(client, head)
+
+    source.require(
+        selected['id'] == value['runId']
+        and selected['run_attempt'] == value['attempt'],
+        'cached TEST publication no longer current'
+    )
+
     run = client.api_json(f"/actions/runs/{value['runId']}")
     source.require(type(run) is dict and run.get('id') == value['runId'] and
                    run.get('run_attempt') == value['attempt'] and
                    run.get('head_sha') == head and run.get('head_branch') == 'test' and
-                   run.get('event') == 'push' and
+                   run.get('event') in ('push', 'workflow_dispatch') and
                    run.get('path') == '.github/workflows/ci-v2-fast.yml' and
                    run.get('status') == 'completed' and run.get('conclusion') == 'success',
                    'verified TEST run no longer current')
