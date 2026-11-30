@@ -337,7 +337,8 @@ class WorkerCase(unittest.TestCase):
         self.proof_lock.chmod(0o600)
         self.proof_sig.chmod(0o600)
         etc = root / 'etc'
-        etc.mkdir()
+        etc.mkdir(mode=0o700)
+        etc.chmod(0o700)
         (etc / 'docker').mkdir()
         self.maintenance = etc / 'maintenance'
         self.maintenance.mkdir(mode=0o711)
@@ -347,6 +348,7 @@ class WorkerCase(unittest.TestCase):
         self.key_path = etc / 'release-public.b64'
         self.token_path = etc / 'github-token'
         self.key_path.write_text(PUBLIC_B64 + '\n')
+        self.key_path.chmod(0o644)
         self.config_path.write_text(json.dumps({
             'format': 'homecloud-user-update-worker-v1',
             'compose_project_dir': str(self.project),
@@ -756,6 +758,214 @@ class DurableAdmissionTests(WorkerCase):
 
                 self.assertEqual(deps.compose_calls, [])
                 self.assertTrue(journal.is_symlink())
+
+
+
+class RecoveryIdentityTests(WorkerCase):
+    def prepare_identity(self):
+        self.write_installed_lock(tag='v1.1.0')
+
+        self.values = {
+            key: 'fixture'
+            for key in worker.RECOVERY_RUNTIME_KEYS
+        }
+
+        self.values.update({
+            'COMPOSE_PROJECT_NAME': 'homecloud-user',
+            'UPDATE_CHANNEL': 'release',
+            'PUBLIC_HOST': 'cloud.example.com',
+            'PUBLIC_HTTPS_PORT': '443',
+            'UPDATE_ADMIN_USER_ID': '1',
+            'UPDATE_INSTALL_BRIDGE_ENABLED': 'false',
+            'UPDATE_RELEASE_PUBLIC_KEY': PUBLIC_B64,
+            'RELEASE_BACKEND_IMAGE': OLD_BACKEND,
+            'RELEASE_FRONTEND_IMAGE': OLD_FRONTEND,
+        })
+
+        self.write_values()
+
+    def write_values(self):
+        self.env_path.write_text(
+            ''.join(
+                key + '=' + value + chr(10)
+                for key, value in self.values.items()
+            )
+        )
+        self.env_path.chmod(0o600)
+
+    def assert_refused(self, reason):
+        deps = FakeDeps()
+        before = self.env_path.read_bytes()
+
+        with self.assertRaisesRegex(
+            worker.Refusal, reason
+        ):
+            worker.recovery_admission(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(
+            self.env_path.read_bytes(), before
+        )
+
+    def test_valid_release_identity(self):
+        self.prepare_identity()
+
+        raw = self.env_path.read_bytes()
+
+        self.assertTrue(raw.endswith(bytes((10,))))
+        self.assertEqual(
+            self.env_path.stat().st_gid,
+            worker.ROOT_GID,
+        )
+
+        deps = FakeDeps()
+
+        result = worker.recovery_admission(deps)
+
+        self.assertEqual(result['channel'], 'release')
+        self.assertEqual(result['project'], 'homecloud-user')
+        self.assertEqual(
+            result['deployment_commit'],
+            result['installed_commit'],
+        )
+
+        self.assertEqual(
+            set(result),
+            {
+                'channel', 'project',
+                'deployment_commit', 'installed_commit',
+                'manifest_sha256',
+            },
+        )
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(deps.http_calls, [])
+        self.assertTrue(deps.readonly_calls)
+
+    def test_test_channel_refused(self):
+        self.prepare_identity()
+        self.values['UPDATE_CHANNEL'] = 'test'
+        self.write_values()
+        self.assert_refused('Recovery requires RELEASE channel')
+
+    def test_unknown_runtime_key_refused(self):
+        self.prepare_identity()
+        self.values['COMPOSE_FILE'] = '/foreign.yml'
+        self.write_values()
+        self.assert_refused('invalid recovery runtime environment')
+
+    def test_duplicate_runtime_key_refused(self):
+        self.prepare_identity()
+        with self.env_path.open('a') as stream:
+            stream.write('UPDATE_CHANNEL=release\n')
+        self.assert_refused('invalid recovery runtime environment')
+
+    def test_missing_runtime_key_refused(self):
+        self.prepare_identity()
+        del self.values['UPDATE_ADMIN_USER_ID']
+        self.write_values()
+        self.assert_refused('incomplete recovery runtime environment')
+
+    def test_foreign_runtime_path_refused(self):
+        self.prepare_identity()
+
+        config = json.loads(
+            self.config_path.read_text()
+        )
+        config['runtime_env'] = str(
+            self.env_path.with_name('foreign.env')
+        )
+        self.config_path.write_text(json.dumps(config))
+        self.assert_refused('unexpected recovery runtime path')
+
+    def test_tampered_recovery_script_refused(self):
+        self.prepare_identity()
+
+        target = self.project / 'scripts/restore.sh'
+        target.write_bytes(b'tampered')
+
+        self.assert_refused('local deployment hash mismatch: scripts/restore.sh')
+
+    def test_foreign_release_signature_refused(self):
+        self.prepare_identity()
+
+        self.proof_sig.write_text(
+            openssl_sign(
+                self.proof_lock.read_bytes(),
+                FOREIGN_PRIVATE_DER,
+            )
+        )
+
+        self.assert_refused('release signature does not verify')
+
+    def test_foreign_runtime_key_refused(self):
+        self.prepare_identity()
+
+        self.values['UPDATE_RELEASE_PUBLIC_KEY'] = (
+            base64.b64encode(b'foreign').decode()
+        )
+
+        self.write_values()
+        self.assert_refused('recovery release key mismatch')
+
+    def test_image_mismatch_refused(self):
+        self.prepare_identity()
+
+        self.values['RELEASE_BACKEND_IMAGE'] = (
+            'ghcr.io/' + REPO
+            + '/backend@sha256:' + 'f' * 64
+        )
+
+        self.write_values()
+        self.assert_refused('runtime image references differ from installed lock')
+
+    def test_database_migration_mismatch_refused(self):
+        self.prepare_identity()
+
+        deps = FakeDeps()
+        deps.actual_migrations.append('UnexpectedMigration')
+
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'actual database migrations differ from release lock',
+        ):
+            worker.recovery_admission(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_pending_transaction_refused(self):
+        self.prepare_identity()
+
+        _, previous = make_lock(tag='v1.1.0')
+        worker.create_journal('a' * 64, previous)
+
+        self.assert_refused('unfinished updater transaction prevents recovery')
+        self.assertTrue(worker.journal_exists())
+
+    def test_maintenance_inhibitor_refused(self):
+        self.prepare_identity()
+
+        marker = self.maintenance / 'maintenance.inhibit'
+        marker.write_bytes(b'preserve')
+
+        self.assert_refused('unfinished maintenance')
+        self.assertEqual(marker.read_bytes(), b'preserve')
+
+    def test_literal_backslash_newline_refused(self):
+        self.prepare_identity()
+
+        raw = self.env_path.read_bytes()
+
+        self.assertTrue(raw.endswith(bytes((10,))))
+
+        self.env_path.write_bytes(
+            raw[:-1] + bytes((92, 110))
+        )
+
+        self.assert_refused(
+            'unsafe recovery runtime environment'
+        )
+
 
 
 class InstallTests(WorkerCase):

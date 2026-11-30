@@ -1563,15 +1563,225 @@ def archive(deps):
         release_operation_locks(lock_fds)
 
 
+RECOVERY_RUNTIME_KEYS = frozenset((
+    'COMPOSE_PROJECT_NAME',
+    'DB_PASSWORD',
+    'JWT_SECRET',
+    'JWT_REFRESH_SECRET',
+    'REDIS_PASSWORD',
+    'PUBLIC_HOST',
+    'PUBLIC_BIND_IP',
+    'PUBLIC_HTTP_PORT',
+    'PUBLIC_HTTPS_PORT',
+    'PUBLIC_ORIGIN',
+    'SSD_DB_DIR',
+    'HDD_STORAGE_DIR',
+    'TLS_CERT_DIR',
+    'ACME_WEBROOT_DIR',
+    'RELEASE_BACKEND_IMAGE',
+    'RELEASE_FRONTEND_IMAGE',
+    'INGRESS_SUBNET',
+    'INGRESS_PROXY_IP',
+    'BACKEND_PROXY_SUBNET',
+    'FRONTEND_PROXY_IP',
+    'UPDATE_CHANNEL',
+    'UPDATE_RELEASE_PUBLIC_KEY',
+    'UPDATE_INSTALL_BRIDGE_ENABLED',
+    'UPDATE_ADMIN_USER_ID',
+))
+
+
+def verify_recovery_runtime(config, public_der):
+    """Admit only the explicit user-installer runtime contract."""
+    etc = CONFIG_PATH.parent
+
+    require(
+        config['runtime_env'] == str(etc / 'runtime.env'),
+        'unexpected recovery runtime path',
+    )
+
+    root = Path(config['compose_project_dir'])
+
+    require(
+        root.is_absolute()
+        and root.resolve(strict=True) == root,
+        'noncanonical recovery deployment root',
+    )
+
+    path = Path(config['runtime_env'])
+
+    raw = read_deployment_file(path, 0o600)
+
+    require(
+        path.lstat().st_gid == ROOT_GID
+        and 0 < len(raw) <= 65536
+        and raw.endswith(b'\n'),
+        'unsafe recovery runtime environment',
+    )
+
+    values = {}
+
+    for line in raw.decode('utf-8').splitlines():
+        key, sep, value = line.partition('=')
+
+        require(
+            sep == '='
+            and key in RECOVERY_RUNTIME_KEYS
+            and key not in values
+            and re.fullmatch(
+                r'[A-Za-z0-9_./:@=+,-]+', value
+            ) is not None,
+            'invalid recovery runtime environment',
+        )
+
+        values[key] = value
+
+    require(
+        set(values) == RECOVERY_RUNTIME_KEYS,
+        'incomplete recovery runtime environment',
+    )
+
+    require(
+        values['UPDATE_CHANNEL'] == 'release',
+        'Recovery requires RELEASE channel',
+    )
+
+    project = values['COMPOSE_PROJECT_NAME']
+
+    require(
+        re.fullmatch(r'[a-z][a-z0-9-]{1,30}', project)
+        and project not in {
+            'homecloud-preview', 'homecloud',
+            'docker', 'test',
+        },
+        'invalid recovery project identity',
+    )
+
+    require(
+        values['PUBLIC_HOST'] == config['public_host']
+        and values['PUBLIC_HTTPS_PORT']
+            == str(config['https_port']),
+        'recovery endpoint identity mismatch',
+    )
+
+    require(
+        values['UPDATE_INSTALL_BRIDGE_ENABLED'] == 'false',
+        'unexpected base update bridge configuration',
+    )
+
+    require(
+        values['UPDATE_RELEASE_PUBLIC_KEY']
+        == base64.b64encode(public_der).decode('ascii'),
+        'recovery release key mismatch',
+    )
+
+    owner = values['UPDATE_ADMIN_USER_ID']
+
+    require(
+        re.fullmatch(r'[1-9][0-9]{0,9}', owner)
+        and int(owner) <= 2147483647,
+        'invalid recovery update owner',
+    )
+
+    return project
+
+
+def recovery_admission(deps):
+    """Read-only preflight, not authorization for a later operation."""
+    require(os.geteuid() == 0, 'requires root')
+
+    descriptors = acquire_operation_locks()
+
+    try:
+        assert_no_foreign_operation()
+
+        require(
+            not journal_exists(),
+            'unfinished updater transaction prevents recovery',
+        )
+
+        etc = CONFIG_PATH.parent
+
+        verify_deployment_parents(etc)
+        verify_deployment_directory(etc)
+
+        info = etc.lstat()
+
+        require(
+            info.st_uid == ROOT_UID
+            and info.st_gid == ROOT_GID
+            and stat.S_IMODE(info.st_mode) == 0o700,
+            'unsafe recovery configuration directory',
+        )
+
+        config = load_config()
+
+        require(
+            PUBLIC_KEY_PATH == etc / 'release-public.b64',
+            'unexpected recovery trust anchor path',
+        )
+
+        public_raw = read_deployment_file(
+            PUBLIC_KEY_PATH, 0o644
+        )
+
+        require(
+            PUBLIC_KEY_PATH.lstat().st_gid == ROOT_GID,
+            'unsafe recovery trust anchor group',
+        )
+
+        public_der = base64.b64decode(
+            public_raw.strip(), validate=True
+        )
+
+        project = verify_recovery_runtime(
+            config, public_der
+        )
+
+        deployment, _ = verify_local_deployment(
+            config, deps, public_der
+        )
+
+        installed, _ = read_installed_lock()
+
+        check_deployment_compatibility(
+            deployment, installed
+        )
+
+        verify_running_images(
+            config, deps, installed
+        )
+
+        verify_database_migrations(
+            config, deps, installed
+        )
+
+        # Never return environment values or secrets.
+        return {
+            'channel': 'release',
+            'project': project,
+            'deployment_commit': deployment['commit'],
+            'installed_commit': installed['commit'],
+            'manifest_sha256': installed['manifest_sha256'],
+        }
+
+    finally:
+        release_operation_locks(descriptors)
+
+
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap'))
+    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'recovery-admission'))
     args = parser.parse_args(argv)
     if args.mode == 'install':
         install(deps)
     elif args.mode == 'bootstrap':
         bootstrap(deps)
+    elif args.mode == 'recovery-admission':
+        result = recovery_admission(deps)
+        print(json.dumps(result, sort_keys=True))
+        print('RECOVERY_IDENTITY_PREFLIGHT_PASS')
     else:
         archive(deps)
 
