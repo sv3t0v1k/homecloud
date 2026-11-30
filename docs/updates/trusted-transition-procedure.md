@@ -156,7 +156,8 @@ Merge по подвижной ссылке origin/test запрещён.
 Запустить discovery вручную и проверить available.json:
 
 - commit равен EXPECTED_TRANSITION_SHA;
-- sourceGitSha равен новому checkout;
+- sourceGitSha равен исходному installed.json.gitSha
+  до завершения установки нового TEST-кандидата;
 - runId, attempt, artifactId совпадают с evidence;
 - manifestSha256 совпадает с утверждённым манифестом.
 
@@ -164,6 +165,15 @@ Merge по подвижной ссылке origin/test запрещён.
 
 Root verifier независимо перепроверяет источник.
 Выполнить штатную контролируемую установку TEST.
+
+До завершения установки installed.json сохраняет SHA
+фактически установленной версии, независимо от checkout.
+
+После успешной установки проверить, что installed.json.gitSha
+равен EXPECTED_TRANSITION_SHA.
+
+Запрещено вручную изменять installed.json или available.json
+ради устранения временного расхождения с checkout.
 
 При временном расхождении installed и checkout
 операторская подача заявки согласовывается отдельно.
