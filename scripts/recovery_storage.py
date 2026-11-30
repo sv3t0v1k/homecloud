@@ -177,6 +177,16 @@ def test_channel(project, checkout=None):
         if checkout is None
         else Path(checkout)
     )
+    if os.environ.get("HOMECLOUD_CONFIG_MODE") == "user-recovery-v1":
+        admitted_root = verified_user_recovery_root()
+
+        backup_require(
+            root == admitted_root
+            and project == os.environ.get("HOMECLOUD_RECOVERY_PROJECT"),
+            "User recovery channel identity mismatch",
+        )
+        return False
+
     return project == "homecloud-test" or root == TEST_PROJECT_ROOT
 
 
@@ -1184,6 +1194,11 @@ def finish_backup_maintenance(snapshot, marker_identity):
 
 
 RELEASE_PROJECT_ROOT = Path("/opt/homecloud")
+
+
+def release_recovery_root():
+    return verified_user_recovery_root() or RELEASE_PROJECT_ROOT
+
 RELEASE_OPERATION_LOCK = "release-operation.lock"
 RELEASE_UPDATER_ROOT = Path("/var/lib/homecloud-update")
 POSTGRES_TRANSITION_RECEIPT = "postgres-transition.pending.json"
@@ -1302,7 +1317,7 @@ def acquire_release_operation_lock():
 
 def create_release_inhibit():
     path = (
-        RELEASE_PROJECT_ROOT
+        release_recovery_root()
         / "deploy/linux/maintenance-inhibit.py"
     )
 
@@ -1431,7 +1446,7 @@ def release_backend_admission(snapshot, backend):
             str(RELEASE_MAINTENANCE_ROOT),
         "/run/homecloud/startup-gate.sh":
             str(
-                RELEASE_PROJECT_ROOT
+                release_recovery_root()
                 / "deploy/linux/startup-gate.sh"
             ),
     }
@@ -1556,13 +1571,19 @@ def release_backup_window():
 
     backup_require(
         Path(__file__).resolve().parent.parent
-        == RELEASE_PROJECT_ROOT,
+        == release_recovery_root(),
         "Wrong RELEASE checkout",
     )
 
-    qualified_state_path(RELEASE_PROJECT_ROOT)
+    qualified_state_path(release_recovery_root())
 
-    with release_backup_operation_lock() as operation_fd:
+    environment = (
+        os.environ
+        if verified_user_recovery_root() is not None
+        else None
+    )
+
+    with release_backup_operation_lock(environment) as operation_fd:
         assert_no_release_foreign_transaction()
 
         snapshot = resolve_storage()

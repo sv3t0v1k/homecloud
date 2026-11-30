@@ -1459,17 +1459,24 @@ class UserRecoveryIdentityTests(unittest.TestCase):
 
         self.fixture.assert_both_held()
 
-    def test_user_operation_loader_remains_disabled(self):
+    def test_user_operation_loader_requires_verified_identity(self):
         import recovery_config as config
 
         self.prepare_backup_policy()
 
-        with patch.dict(
-            os.environ, self.env, clear=True
-        ):
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(
+                config.load_config(),
+                config.load_user_backup_config(self.env),
+            )
+
+        environment = dict(self.env)
+        environment["HOMECLOUD_RECOVERY_RUNTIME_SHA256"] = "0" * 64
+
+        with patch.dict(os.environ, environment, clear=True):
             with self.assertRaisesRegex(
                 config.ConfigError,
-                "invalid HOMECLOUD_CONFIG_MODE",
+                "user recovery configuration refused",
             ):
                 config.load_config()
 

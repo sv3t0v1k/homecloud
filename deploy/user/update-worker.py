@@ -2258,6 +2258,107 @@ def recovery_backup_probe(deps):
         )
 
 
+def run_user_recovery(deps, mode, generation=None):
+    require(
+        os.geteuid() == 0 and sys.platform == 'linux',
+        'Recovery requires root Linux host',
+    )
+
+    operations = {
+        'recovery-backup': ['backup'],
+        'recovery-validate': ['restore'],
+        'recovery-restore': ['restore'],
+    }
+
+    require(mode in operations, 'invalid recovery operation')
+    arguments = list(operations[mode])
+
+    if mode == 'recovery-backup':
+        require(generation is None, 'unexpected backup argument')
+    else:
+        require(
+            type(generation) is str
+            and re.fullmatch(
+                r'hc_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}',
+                generation,
+            ),
+            'invalid recovery generation',
+        )
+        arguments.append(generation)
+        arguments.append(
+            '--validate-only'
+            if mode == 'recovery-validate'
+            else '--yes'
+        )
+
+    with recovery_operation_window(deps) as admitted:
+        identity, descriptors, environment = admitted
+        root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
+
+        result = subprocess.run(
+            [
+                '/usr/bin/python3', '-B', '-E', '-s', '-S',
+                str(root / 'scripts/backup-production.py'),
+                *arguments,
+            ],
+            cwd=str(root),
+            env=environment,
+            pass_fds=descriptors,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+        require(
+            result.returncode == 0,
+            'Recovery coordinator failed; inspect maintenance state',
+        )
+
+        expected = {
+            'recovery-backup': 'backup_production_completed',
+            'recovery-validate': 'encrypted_offsite_validation_completed',
+            'recovery-restore': 'encrypted_offsite_restore_completed',
+        }[mode]
+
+        events = []
+        for line in result.stdout.splitlines():
+            try:
+                item = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+
+            if type(item) is dict and item.get('event') == expected:
+                events.append(item)
+
+        require(len(events) == 1, 'Recovery success receipt missing')
+
+        observed = events[0].get('generation')
+
+        require(
+            type(observed) is str
+            and re.fullmatch(
+                r'hc_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}',
+                observed,
+            ),
+            'invalid recovery success receipt',
+        )
+
+        if generation is not None:
+            require(observed == generation, 'recovery generation mismatch')
+        else:
+            require(
+                events[0].get('offsite_verified') is True,
+                'offsite backup verification missing',
+            )
+
+        return {
+            'event': expected,
+            'generation': observed,
+            'manifest_sha256': identity['manifest_sha256'],
+        }
+
+
 def recovery_admission(deps):
     """Read-only preflight; does not authorize a later operation."""
     with recovery_operation_window(deps) as admitted:
@@ -2269,8 +2370,23 @@ def recovery_admission(deps):
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'recovery-admission'))
+    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
+    parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
+
+    if args.mode in (
+        'recovery-backup',
+        'recovery-validate',
+        'recovery-restore',
+    ):
+        print(json.dumps(
+            run_user_recovery(deps, args.mode, args.generation),
+            sort_keys=True,
+        ))
+        return
+
+    require(args.generation is None, 'unexpected worker argument')
+
     if args.mode == 'install':
         install(deps)
     elif args.mode == 'bootstrap':

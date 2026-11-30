@@ -151,6 +151,12 @@ done
 # ---------------------------------------------------------------------------
 source "$SCRIPT_DIR/recovery-config.sh"
 source "$SCRIPT_DIR/recovery-storage.sh"
+if [ "${HOMECLOUD_CONFIG_MODE:-}" = user-recovery-v1 ]; then
+  [ -n "${BACKUP_DIR:-}" ] || {
+    echo "ERROR: verified recovery staging required" >&2
+    exit 2
+  }
+fi
 BACKUP_DIR="${BACKUP_DIR:-$PROJECT_ROOT/backups}"
 
 DB_NAME="${DB_NAME:-homecloud}"
@@ -542,7 +548,9 @@ MIGRATION_COUNT=$(docker compose exec -T db psql -U "$DB_USER" -d "$DB_NAME" -tA
 # Collect app version from package.json
 APP_VERSION="unknown"
 BACKEND_PKG="$PROJECT_ROOT/backend/package.json"
-if [ -f "$BACKEND_PKG" ]; then
+if [ "${HOMECLOUD_CONFIG_MODE:-}" = user-recovery-v1 ]; then
+  APP_VERSION="manifest:${HOMECLOUD_RECOVERY_MANIFEST_SHA256}"
+elif [ -f "$BACKEND_PKG" ]; then
   APP_VERSION=$(python3 -c "import json; print(json.load(open('$BACKEND_PKG')).get('version','unknown'))" 2>/dev/null || echo "unknown")
 fi
 

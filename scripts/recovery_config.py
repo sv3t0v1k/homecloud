@@ -18,6 +18,45 @@ def load_config():
     env = os.environ.copy()
     path = env.get('HOMECLOUD_ENV_FILE')
     mode = env.get('HOMECLOUD_CONFIG_MODE', 'file')
+    if mode == 'user-recovery-v1':
+        if path:
+            raise ConfigError('conflicting recovery configuration')
+
+        try:
+            values = load_user_backup_config(env)
+
+            if 'BACKUP_DIR' in env:
+                import recovery_storage as storage
+
+                plain = Path(env['BACKUP_DIR'])
+                local = Path(values['BACKUP_PRODUCTION_DIR'])
+
+                if (
+                    plain.name != 'plain'
+                    or plain.parent.parent != local
+                    or not plain.parent.name.startswith(
+                        ('.plaintext_', '.restore_')
+                    )
+                    or plain.resolve(strict=True) != plain
+                ):
+                    raise ConfigError('invalid recovery staging directory')
+
+                storage.qualified_state_path(plain)
+                values['BACKUP_DIR'] = str(plain)
+
+            return values
+
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ConfigError(
+                'user recovery configuration refused'
+            ) from None
+
+    if any(
+        key.startswith('HOMECLOUD_RECOVERY_')
+        for key in env
+    ):
+        raise ConfigError('inconsistent user recovery handoff')
+
     if mode not in ('file', 'environment'):
         raise ConfigError('invalid HOMECLOUD_CONFIG_MODE')
     if mode == 'environment':

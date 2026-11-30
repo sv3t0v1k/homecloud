@@ -75,7 +75,13 @@ def runtime(snapshot):
         lock = channel / "install.lock"
 
     else:
-        require(ROOT == RELEASE_ROOT, "Wrong RELEASE checkout")
+        require(
+            ROOT == (
+                storage.verified_user_recovery_root()
+                or RELEASE_ROOT
+            ),
+            "Wrong RELEASE checkout",
+        )
 
         state = storage.RELEASE_MAINTENANCE_ROOT
         lock = state / storage.RELEASE_OPERATION_LOCK
@@ -112,6 +118,16 @@ def inspect_lock(lock, fd):
 
 
 def prepare_lock(lock):
+    if storage.verified_user_recovery_root() is not None:
+        shared, _ = storage.verify_user_recovery_locks(os.environ)
+        require(
+            lock == storage.RELEASE_MAINTENANCE_ROOT
+                / storage.RELEASE_OPERATION_LOCK,
+            "Invalid inherited restore lock path",
+        )
+        storage.verify_inherited_operation_lock(lock, shared)
+        return
+
     fd = os.open(
         lock,
         os.O_CREAT | os.O_RDWR
@@ -126,6 +142,16 @@ def prepare_lock(lock):
 
 
 def hold_operation(lock, fd, acquire=False):
+    if storage.verified_user_recovery_root() is not None:
+        storage.verify_user_recovery_locks(os.environ)
+        require(
+            lock == storage.RELEASE_MAINTENANCE_ROOT
+                / storage.RELEASE_OPERATION_LOCK,
+            "Invalid inherited restore operation",
+        )
+        storage.verify_inherited_operation_lock(lock, fd)
+        return
+
     inspect_lock(lock, fd)
 
     if not acquire:
@@ -843,6 +869,11 @@ def run_reconciliation(snapshot):
             "--backend-image", snapshot["image_id"],
         ],
         env=environment,
+        pass_fds=(
+            storage.verify_user_recovery_locks(os.environ)
+            if storage.verified_user_recovery_root() is not None
+            else ()
+        ),
         timeout=1800,
     )
 
