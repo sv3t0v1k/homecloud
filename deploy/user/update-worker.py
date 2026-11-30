@@ -511,6 +511,97 @@ def discover_lock_by_images(backend_ref, frontend_ref, config, deps, public_der)
     raise Refusal('no signed release matches the installed images', 'BOOTSTRAP')
 
 
+QUALIFICATION_V3_FORMAT = 'homecloud-production-qualification-v3'
+QUALIFICATION_V3_POLICY = 'OWNER_APPROVED_RUNTIME_ARTIFACTS_V3_NO_CVE_EXCEPTIONS'
+
+
+def qualification_v3(value, commit, run_id=None, attempt=None):
+    """Validate reduced exact-artifact coverage without claiming v2 coverage."""
+    require(type(value) is dict, 'invalid v3 qualification')
+    require(set(value) == {
+        'format', 'qualification_profile', 'source_commit', 'ci',
+        'status', 'coverage', 'policy', 'production', 'errors',
+        'runtime', 'build',
+    }, 'invalid v3 qualification fields')
+
+    require(value['format'] == QUALIFICATION_V3_FORMAT,
+            'invalid v3 qualification format')
+    require(value['qualification_profile'] == 'release',
+            'qualification is not release-profile evidence')
+    require(isinstance(commit, str) and SHA.fullmatch(commit)
+            and value['source_commit'] == commit,
+            'qualification/source mismatch')
+
+    ci = value['ci']
+    require(type(ci) is dict and set(ci) == {'run_id', 'attempt'}
+            and all(type(ci[key]) is str
+                    and re.fullmatch(r'[1-9][0-9]*', ci[key])
+                    for key in ('run_id', 'attempt')),
+            'invalid qualification run identity')
+
+    if run_id is not None or attempt is not None:
+        require(ci == dict(run_id=run_id, attempt=attempt),
+                'qualification/run mismatch')
+
+    require(value['status'] == 'PASS'
+            and value['coverage'] == 'COVERED',
+            'qualification blocked or incomplete')
+
+    require(value['policy'] == QUALIFICATION_V3_POLICY
+            and value['production'] == 'NO_GO'
+            and value['errors'] == [],
+            'unexpected v3 qualification policy')
+
+    for group, roles in (
+        ('runtime', {'backend', 'frontend', 'postgres', 'ingress'}),
+        ('build', {'buildkit'}),
+    ):
+        artifacts = value[group]
+        require(type(artifacts) is dict
+                and set(artifacts) == roles,
+                'incomplete v3 qualification: ' + group)
+
+        for role, item in artifacts.items():
+            label = group + '/' + role
+
+            require(type(item) is dict
+                    and item.get('format') ==
+                        'homecloud-qualified-artifact-v1'
+                    and item.get('role') == role
+                    and item.get('source_commit') == commit
+                    and item.get('platform') == 'linux/amd64'
+                    and item.get('production') == 'NO_GO'
+                    and item.get('binding') ==
+                        'ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED'
+                    and item.get('gate') == 'PASS',
+                    'invalid qualified artifact: ' + label)
+
+            require(all(
+                type(item.get(key)) is str
+                and DIGEST.fullmatch(item[key])
+                for key in (
+                    'archive_sha256', 'platform_digest',
+                    'config_digest', 'scan_sha256',
+                )
+            ), 'invalid bound digest: ' + label)
+
+            findings = item.get('findings')
+            require(type(findings) is dict
+                    and set(findings) <= {
+                        'UNKNOWN', 'LOW', 'MEDIUM',
+                        'HIGH', 'CRITICAL',
+                    }
+                    and all(type(count) is int and count >= 0
+                            for count in findings.values()),
+                    'invalid vulnerability findings: ' + label)
+
+            require(findings.get('HIGH', 0) == 0
+                    and findings.get('CRITICAL', 0) == 0,
+                    'qualified artifact has high/critical: ' + label)
+
+    return value
+
+
 def validate_lock(lock):
     require(
         type(lock) is dict
@@ -546,8 +637,10 @@ def validate_lock(lock):
 
     require(
         type(qualification) is dict
-        and qualification.get('format') ==
-            'homecloud-production-qualification-v2'
+        and qualification.get('format') in (
+            'homecloud-production-qualification-v2',
+            QUALIFICATION_V3_FORMAT,
+        )
         and qualification.get('status') == 'PASS'
         and qualification.get('coverage') == 'COVERED'
         and qualification.get('qualification_profile') == 'release'
@@ -599,6 +692,30 @@ def validate_lock(lock):
                 'DIGEST_SUBJECT_VCS_DOCKERFILE_ARGS_BASE_MATERIALS',
             'invalid image provenance: ' + role,
         )
+
+    if qualification['format'] == QUALIFICATION_V3_FORMAT:
+        qualification_v3(
+            qualification, lock['commit'],
+            ci['run_id'], ci['attempt'],
+        )
+
+        for role in ('backend', 'frontend'):
+            image = images[role]
+            proof = image['provenance_verification']
+
+            require(
+                type(proof.get('platform_digest')) is str
+                and DIGEST.fullmatch(proof['platform_digest'])
+                and proof['platform_digest'] ==
+                    qualification['runtime'][role]['platform_digest']
+                and type(proof.get('statement_digest')) is str
+                and DIGEST.fullmatch(proof['statement_digest'])
+                and proof.get('commit') == lock['commit']
+                and proof.get('version') == lock['tag']
+                and proof.get('repository') == image['repository']
+                and proof.get('signature') == 'UNSIGNED',
+                'invalid v3 qualified runtime: ' + role,
+            )
 
     body = dict(lock)
     identity = body.pop('manifest_sha256', None)

@@ -32,6 +32,89 @@ function asciiJson(value: unknown): string {
   return ascii;
 }
 
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+function validDigest(value: unknown): value is string {
+  return typeof value === "string" && DIGEST.test(value);
+}
+
+function validQualificationV3(lock: Lock): boolean {
+  const q: unknown = lock.production_qualification;
+
+  if (!record(q) || !exactKeys(q, [
+    "format", "qualification_profile", "source_commit", "ci",
+    "status", "coverage", "policy", "production", "errors",
+    "runtime", "build",
+  ])) return false;
+
+  if (q.format !== "homecloud-production-qualification-v3" ||
+      q.policy !== "OWNER_APPROVED_RUNTIME_ARTIFACTS_V3_NO_CVE_EXCEPTIONS" ||
+      q.production !== "NO_GO" ||
+      !Array.isArray(q.errors) || q.errors.length !== 0 ||
+      !record(q.ci) || !exactKeys(q.ci, ["run_id", "attempt"]) ||
+      typeof q.ci.run_id !== "string" ||
+      typeof q.ci.attempt !== "string" ||
+      !/^[1-9][0-9]*$/.test(q.ci.run_id) ||
+      !/^[1-9][0-9]*$/.test(q.ci.attempt)) return false;
+
+  const groups = [
+    [q.runtime, ["backend", "frontend", "postgres", "ingress"]],
+    [q.build, ["buildkit"]],
+  ] as const;
+
+  for (const [artifacts, roles] of groups) {
+    if (!record(artifacts) || !exactKeys(artifacts, roles)) return false;
+
+    for (const role of roles) {
+      const item = artifacts[role];
+
+      if (!record(item) ||
+          item.format !== "homecloud-qualified-artifact-v1" ||
+          item.role !== role ||
+          item.source_commit !== lock.commit ||
+          item.platform !== "linux/amd64" ||
+          item.production !== "NO_GO" ||
+          item.binding !== "ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED" ||
+          item.gate !== "PASS" ||
+          !["archive_sha256", "platform_digest", "config_digest", "scan_sha256"]
+            .every((key) => validDigest(item[key]))) return false;
+
+      const findings = item.findings;
+
+      if (!record(findings) ||
+          !Object.entries(findings).every(([severity, count]) =>
+            ["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"].includes(severity) &&
+            typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+          ) ||
+          (findings.HIGH ?? 0) !== 0 ||
+          (findings.CRITICAL ?? 0) !== 0) return false;
+
+      if (role === "backend" || role === "frontend") {
+        const proof: unknown = lock.images[role].provenance_verification;
+
+        if (!record(proof) ||
+            !validDigest(proof.platform_digest) ||
+            proof.platform_digest !== item.platform_digest ||
+            !validDigest(proof.statement_digest) ||
+            proof.commit !== lock.commit ||
+            proof.version !== lock.tag ||
+            proof.repository !== lock.images[role].repository ||
+            proof.signature !== "UNSIGNED") return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 export function verifiedLock(value: unknown): Lock | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const lock = value as Lock;
@@ -40,7 +123,8 @@ export function verifiedLock(value: unknown): Lock | null {
         !isVersion(lock.tag) || !SHA.test(lock.commit) || !SHA.test(lock.tag_object) || lock.deployment_status !== "NOT_DEPLOYED" ||
         lock.ci.status !== "success" || !/^\d+$/.test(lock.ci.run_id) || !/^\d+$/.test(lock.ci.attempt) ||
         lock.ci.url !== `https://github.com/${lock.repository}/actions/runs/${lock.ci.run_id}` ||
-        lock.production_qualification.format !== "homecloud-production-qualification-v2" ||
+        !["homecloud-production-qualification-v2", "homecloud-production-qualification-v3"]
+          .includes(lock.production_qualification.format) ||
         lock.production_qualification.status !== "PASS" || lock.production_qualification.coverage !== "COVERED" ||
         lock.production_qualification.qualification_profile !== "release" ||
         lock.production_qualification.source_commit !== lock.commit ||
@@ -56,6 +140,9 @@ export function verifiedLock(value: unknown): Lock | null {
           image.provenance_verification.index_digest !== image.digest ||
           image.provenance_verification.verified !== "DIGEST_SUBJECT_VCS_DOCKERFILE_ARGS_BASE_MATERIALS") return null;
     }
+    if (lock.production_qualification.format === "homecloud-production-qualification-v3" &&
+        !validQualificationV3(lock)) return null;
+
     const { manifest_sha256, ...body } = lock;
     if (manifest_sha256 !== createHash("sha256").update(canonical(body)).digest("hex")) return null;
     return lock;
