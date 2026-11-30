@@ -213,18 +213,97 @@ def read_request():
     return item['manifestSha256']
 
 
-def acquire_lock():
-    descriptor = os.open(BASE_DIR / 'status' / 'install.lock',
-                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def acquire_private_lock(path):
+    """Acquire a persistent root-owned lock without following symlinks."""
+    require(path.is_absolute(), 'lock path must be absolute')
+    parent = path.parent
+    require(parent.resolve(strict=True) == parent,
+            'noncanonical lock directory')
+
+    verify_deployment_parents(parent)
+    verify_deployment_directory(parent)
+
+    descriptor = os.open(
+        path,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+        | os.O_NONBLOCK | os.O_CLOEXEC,
+        0o600,
+    )
+
+    def verify_identity():
+        opened = os.fstat(descriptor)
+        visible = path.lstat()
+
+        require(
+            stat.S_ISREG(opened.st_mode)
+            and opened.st_uid == ROOT_UID
+            and opened.st_gid == ROOT_GID
+            and opened.st_nlink == 1
+            and stat.S_IMODE(opened.st_mode) == 0o600
+            and (opened.st_dev, opened.st_ino)
+                == (visible.st_dev, visible.st_ino),
+            'unsafe operation lock: ' + str(path),
+        )
+
     try:
-        info = os.fstat(descriptor)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and
-                stat.S_IMODE(info.st_mode) == 0o600, 'unsafe install lock')
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify_identity()
+        fcntl.flock(
+            descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB
+        )
+        verify_identity()
         return descriptor
-    except Exception:
+    except BaseException:
         os.close(descriptor)
         raise
+
+
+def acquire_lock():
+    """Keep the existing updater-specific lock."""
+    return acquire_private_lock(
+        BASE_DIR / 'status' / 'install.lock'
+    )
+
+
+def acquire_release_operation_lock():
+    """Coordinate with the existing RELEASE backup/restore lock."""
+    root = CONFIG_PATH.parent / 'maintenance'
+
+    verify_deployment_parents(root)
+    verify_deployment_directory(root)
+
+    info = root.lstat()
+    require(
+        info.st_uid == ROOT_UID
+        and info.st_gid == ROOT_GID
+        and stat.S_IMODE(info.st_mode) == 0o711,
+        'unsafe RELEASE maintenance directory',
+    )
+
+    return acquire_private_lock(
+        root / 'release-operation.lock'
+    )
+
+
+def acquire_operation_locks():
+    """Global operation lock always precedes the updater lock."""
+    shared = acquire_release_operation_lock()
+
+    try:
+        local = acquire_lock()
+    except BaseException:
+        os.close(shared)
+        raise
+
+    return shared, local
+
+
+def release_operation_locks(descriptors):
+    shared, local = descriptors
+
+    try:
+        os.close(local)
+    finally:
+        os.close(shared)
 
 
 def github_headers(config, accept):
@@ -1034,7 +1113,7 @@ def recover_transaction(config, deps):
 def install(deps):
     require(os.geteuid() == 0, 'requires root')
     config = load_config()
-    lock_fd = acquire_lock()
+    lock_fds = acquire_operation_locks()
     try:
         if recover_transaction(config, deps):
             return
@@ -1115,7 +1194,7 @@ def install(deps):
         publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
         clear_journal()
     finally:
-        os.close(lock_fd)
+        release_operation_locks(lock_fds)
 
 
 def read_runtime_values(config):
@@ -1241,7 +1320,7 @@ def bootstrap(deps):
     unavailable rather than guessing the deployment evidence."""
     require(os.geteuid() == 0, 'requires root')
     config = load_config()
-    lock_fd = acquire_lock()
+    lock_fds = acquire_operation_locks()
     try:
         installed_path = BASE_DIR / 'status' / 'installed-lock.json'
         require(not installed_path.exists() and not installed_path.is_symlink(),
@@ -1263,7 +1342,7 @@ def bootstrap(deps):
         smoke(config, deps, lock)
         write_installed_lock(lock_bytes)
     finally:
-        os.close(lock_fd)
+        release_operation_locks(lock_fds)
 
 
 def receipt_archive_name(receipt):
@@ -1312,7 +1391,7 @@ def archive(deps):
     status_path = status_dir / 'current.json'
     marker_path = status_dir / 'archiving.json'
     archive_dir = status_dir / 'archive'
-    lock_fd = acquire_lock()
+    lock_fds = acquire_operation_locks()
     try:
         if journal_exists():
             recover_transaction(load_config(), deps)
@@ -1392,7 +1471,7 @@ def archive(deps):
         os.unlink(marker_path)
         fsync_dir(status_dir)
     finally:
-        os.close(lock_fd)
+        release_operation_locks(lock_fds)
 
 
 def main(argv=None, deps=None):

@@ -309,7 +309,7 @@ class WorkerCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.base = root / 'update'
         (self.base / 'inbox').mkdir(parents=True)
         (self.base / 'status').mkdir(parents=True)
@@ -339,6 +339,9 @@ class WorkerCase(unittest.TestCase):
         etc = root / 'etc'
         etc.mkdir()
         (etc / 'docker').mkdir()
+        self.maintenance = etc / 'maintenance'
+        self.maintenance.mkdir(mode=0o711)
+        self.maintenance.chmod(0o711)
         self.env_path = etc / 'runtime.env'
         self.config_path = etc / 'update-worker.json'
         self.key_path = etc / 'release-public.b64'
@@ -417,6 +420,167 @@ class WorkerCase(unittest.TestCase):
         self.write_request(lock['manifest_sha256'])
         deps = FakeDeps(github_routes(payload, signature), **kwargs)
         return lock, payload, deps
+
+
+
+class OperationLockTests(WorkerCase):
+    def shared_path(self):
+        return self.maintenance / 'release-operation.lock'
+
+    def local_path(self):
+        return self.base / 'status' / 'install.lock'
+
+    def assert_locked(self, path):
+        descriptor = os.open(path, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):
+                worker.fcntl.flock(
+                    descriptor,
+                    worker.fcntl.LOCK_EX
+                    | worker.fcntl.LOCK_NB,
+                )
+        finally:
+            os.close(descriptor)
+
+    def test_both_locks_are_held_and_released(self):
+        descriptors = worker.acquire_operation_locks()
+        try:
+            self.assert_locked(self.shared_path())
+            self.assert_locked(self.local_path())
+        finally:
+            worker.release_operation_locks(descriptors)
+
+        again = worker.acquire_operation_locks()
+        worker.release_operation_locks(again)
+
+    def test_all_worker_modes_refuse_busy_shared_lock(self):
+        self.write_env()
+        self.write_request('a' * 64)
+
+        request = self.base / 'inbox' / 'request.json'
+        before_request = request.read_bytes()
+        before_env = self.read_env()
+
+        held = worker.acquire_release_operation_lock()
+        try:
+            for mode in (
+                worker.install,
+                worker.bootstrap,
+                worker.archive,
+            ):
+                with self.subTest(mode=mode.__name__):
+                    deps = FakeDeps()
+
+                    with self.assertRaises(BlockingIOError):
+                        mode(deps)
+
+                    self.assertEqual(deps.compose_calls, [])
+                    self.assertEqual(
+                        request.read_bytes(), before_request
+                    )
+                    self.assertEqual(self.read_env(), before_env)
+                    self.assertFalse(
+                        (self.base / 'status' / 'current.json').exists()
+                    )
+                    self.assertFalse(worker.journal_exists())
+        finally:
+            os.close(held)
+
+        self.assertFalse(self.local_path().exists())
+
+    def test_busy_local_lock_releases_shared_lock(self):
+        held = worker.acquire_lock()
+        try:
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_operation_locks()
+
+            shared = worker.acquire_release_operation_lock()
+            os.close(shared)
+        finally:
+            os.close(held)
+
+    def test_shared_lock_symlink_refused(self):
+        target = self.maintenance / 'target'
+        target.write_bytes(b'unchanged')
+        target.chmod(0o600)
+
+        self.shared_path().symlink_to(target)
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            worker.acquire_release_operation_lock()
+
+        self.assertEqual(target.read_bytes(), b'unchanged')
+
+    def test_shared_lock_dangling_symlink_refused(self):
+        self.shared_path().symlink_to(
+            self.maintenance / 'missing'
+        )
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            worker.acquire_release_operation_lock()
+
+        self.assertTrue(self.shared_path().is_symlink())
+
+    def test_shared_lock_hardlink_refused(self):
+        target = self.maintenance / 'target'
+        target.write_bytes(b'unchanged')
+        target.chmod(0o600)
+
+        os.link(target, self.shared_path())
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_release_operation_lock()
+
+        self.assertEqual(target.read_bytes(), b'unchanged')
+
+    def test_shared_lock_fifo_refused(self):
+        os.mkfifo(self.shared_path(), 0o600)
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            worker.acquire_release_operation_lock()
+
+    def test_shared_lock_wrong_mode_refused(self):
+        self.shared_path().touch(mode=0o644)
+        self.shared_path().chmod(0o644)
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_release_operation_lock()
+
+    def test_shared_lock_wrong_gid_refused(self):
+        with mock.patch.object(
+            worker, 'ROOT_GID', os.getgid() + 1
+        ):
+            with self.assertRaises(worker.Refusal):
+                worker.acquire_release_operation_lock()
+
+    def test_unsafe_maintenance_mode_refused(self):
+        self.maintenance.chmod(0o777)
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_release_operation_lock()
+
+        self.assertFalse(self.shared_path().exists())
+
+    def test_unsafe_local_lock_releases_shared_lock(self):
+        self.local_path().touch(mode=0o644)
+        self.local_path().chmod(0o644)
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_operation_locks()
+
+        shared = worker.acquire_release_operation_lock()
+        os.close(shared)
+
+    def test_base_exception_releases_shared_lock(self):
+        with mock.patch.object(
+            worker, 'acquire_lock',
+            side_effect=KeyboardInterrupt,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                worker.acquire_operation_locks()
+
+        shared = worker.acquire_release_operation_lock()
+        os.close(shared)
 
 
 class InstallTests(WorkerCase):
