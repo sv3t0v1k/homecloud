@@ -222,4 +222,103 @@ class DockerAuthorityContract(unittest.TestCase):
             user_compose_command(alias)
 
 
+
+    def run_shell_docker(self, args, exit_code=0):
+        fake = self.root / 'bin'
+        fake.mkdir(exist_ok=True)
+
+        executable = fake / 'docker'
+
+        executable.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\000" "$@"\n'
+            'exit ' + str(exit_code) + '\n'
+        )
+
+        executable.chmod(0o700)
+
+        environment = {
+            'PATH': str(fake) + ':' + os.environ['PATH'],
+            'HOMECLOUD_CONFIG_MODE': 'environment',
+            'DB_NAME': 'homecloud',
+            'DB_USER': 'homecloud',
+            'DB_PASSWORD': 'synthetic-test-secret',
+            'COMPOSE_PROJECT_NAME': 'recovery-test',
+            'COMPOSE_FILE': str(self.root / self.names[0]),
+        }
+
+        result = subprocess.run(
+            [
+                'bash', '-c',
+                'SCRIPT_DIR="$1"; shift; '
+                'source "$SCRIPT_DIR/recovery-config.sh"; '
+                'docker "$@"',
+                'test', str(SOURCE), *args,
+            ],
+            cwd=self.root,
+            env=environment,
+            capture_output=True,
+            timeout=10,
+        )
+
+        self.assertNotIn(
+            b'synthetic-test-secret',
+            result.stdout + result.stderr,
+        )
+
+        return result
+
+    def test_shell_direct_docker_preserves_arguments(self):
+        arguments = [
+            'inspect',
+            'name with spaces',
+            '$(not-a-command)',
+            'quoted"value',
+            '',
+        ]
+
+        result = self.run_shell_docker(arguments)
+
+        self.assertEqual(result.returncode, 0)
+
+        self.assertEqual(
+            result.stdout,
+            b''.join(
+                item.encode() + bytes((0,))
+                for item in arguments
+            ),
+        )
+
+    def test_shell_compose_uses_shared_constructor(self):
+        arguments = [
+            'compose', 'exec', '-T', 'db',
+            'psql', '-c', 'SELECT 1;',
+        ]
+
+        result = self.run_shell_docker(arguments)
+
+        self.assertEqual(result.returncode, 0)
+
+        expected = [
+            'compose', '--env-file', '/dev/null',
+            *arguments[1:],
+        ]
+
+        self.assertEqual(
+            result.stdout,
+            b''.join(
+                item.encode() + bytes((0,))
+                for item in expected
+            ),
+        )
+
+    def test_shell_docker_preserves_failure_status(self):
+        result = self.run_shell_docker(
+            ['inspect', 'container'],
+            exit_code=37,
+        )
+
+        self.assertEqual(result.returncode, 37)
+
+
 if __name__=='__main__': unittest.main()

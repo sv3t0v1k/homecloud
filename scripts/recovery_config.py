@@ -151,7 +151,38 @@ def user_compose_command(project_root):
 
     return command
 
+def shell_docker_command(args):
+    """Use the same command constructors as Python recovery."""
+    if args and args[0] == 'compose':
+        return [*compose_command(), *args[1:]]
+
+    return docker_command(*args)
+
+
+def exec_shell_docker(args):
+    command = shell_docker_command(args)
+
+    try:
+        os.execvp(command[0], command)
+    except OSError:
+        print(
+            'ERROR: recovery Docker execution failed',
+            file=sys.stderr,
+        )
+        return 127
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1:
+        if sys.argv[1] != 'docker':
+            print(
+                'ERROR: unsupported recovery config action',
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+        sys.exit(exec_shell_docker(sys.argv[2:]))
+
     try:
         config = load_config()
         for key in sorted(KEYS | {'COMPOSE_PATH_SEPARATOR', 'COMPOSE_ENV_FILES', 'COMPOSE_DISABLE_ENV_FILE'}):
