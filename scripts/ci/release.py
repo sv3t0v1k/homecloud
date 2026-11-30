@@ -263,8 +263,27 @@ def qualification_v3(value, commit, run_id=None, attempt=None):
     return value
 
 
+def qualification_for_release(value, commit, run_id=None, attempt=None):
+    """Dispatch only explicitly supported qualification contracts."""
+    require(type(value) is dict, 'invalid production qualification')
+
+    if value.get('format') == QUALIFICATION_V3_FORMAT:
+        return qualification_v3(
+            value, commit, run_id, attempt
+        )
+
+    require(
+        value.get('format') == 'homecloud-production-qualification-v2',
+        'unsupported qualification format'
+    )
+
+    return qualification(
+        value, commit, run_id, attempt
+    )
+
+
 def verify_qualified(args):
-    value = qualification(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
+    value = qualification_for_release(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
     require(TAG.fullmatch(args.tag) and REPO.fullmatch(args.repository), 'invalid candidate source')
     spec = importlib.util.spec_from_file_location('oci_scan_binding', Path(__file__).with_name('oci-scan-binding.py'))
     binding = importlib.util.module_from_spec(spec)
@@ -375,7 +394,7 @@ def shape(value):
     for role, ref in value['base_images'].items():
         require(bool(re.fullmatch(r'docker.io/library/'+role+r':[A-Za-z0-9_.-]+@sha256:[a-f0-9]{64}', ref)), 'unpinned base image')
     require(set(value['images']) == {'backend', 'frontend'}, 'full image pair required')
-    qualified = qualification(value['production_qualification'], value['commit'], value['ci']['run_id'], value['ci']['attempt'])
+    qualified = qualification_for_release(value['production_qualification'], value['commit'], value['ci']['run_id'], value['ci']['attempt'])
     for role, image in value['images'].items():
         require(image['repository'] == 'ghcr.io/'+value['repository']+'/'+role, 'unexpected registry')
         require(bool(DIGEST.fullmatch(image['digest'])), 'immutable digest required')
@@ -396,7 +415,7 @@ def create(args):
     verify_tag(args.tag, args.commit)
     require(bool(REPO.fullmatch(args.repository)), 'invalid repository')
     require(args.run_id.isdigit() and args.attempt.isdigit(), 'invalid run provenance')
-    qualified = qualification(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
+    qualified = qualification_for_release(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
     images = {}
     for role in ('backend', 'frontend'):
         digest = getattr(args, role)

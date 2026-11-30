@@ -313,6 +313,52 @@ class ReleaseTests(unittest.TestCase):
                 ):
                     r.shape(candidate)
 
+    def test_complete_v3_release_manifest(self):
+        value = self.manifest()
+        q = value['production_qualification']
+
+        q.update(
+            format=r.QUALIFICATION_V3_FORMAT,
+            policy=r.QUALIFICATION_V3_POLICY,
+        )
+
+        q.pop('environments')
+        q.pop('raw_bases')
+
+        q['build'] = {'buildkit': q['build']['buildkit']}
+
+        for group in ('runtime', 'build'):
+            for artifact in q[group].values():
+                artifact.update(
+                    format='homecloud-qualified-artifact-v1',
+                    production='NO_GO',
+                )
+
+        value['manifest_sha256'] = r.identity(value)
+        r.shape(value)
+
+        # Новый контракт не ослабляет связь
+        # опубликованного образа с квалифицированным OCI.
+        value['images']['backend']['provenance_verification'][
+            'platform_digest'
+        ] = 'sha256:' + 'f' * 64
+
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(ValueError, 'published/qualified'):
+            r.shape(value)
+
+    def test_publisher_rejects_unknown_qualification_contract(self):
+        value = self.manifest()
+        value['production_qualification']['format'] = 'unknown'
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'unsupported qualification format'
+        ):
+            r.shape(value)
+
+
     def test_valid_candidate(self):
         r.shape(self.manifest())
 
