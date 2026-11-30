@@ -1,247 +1,196 @@
-# Процедура доверенного перехода VM120 после батча trusted-правок
+# Доверенный переход legacy TEST
 
-Статус: утверждённая процедура (2026-11-18). Владелец: Alex.
-Основание: план стенда `docs/updates/update-install-e2e-stand-plan.md`, п. 2–3
-("Any trusted helper change requires a separate review and root-owned anchor
-replacement before a new qualification campaign").
-
-## 0. Зачем это
-
-Trust gate VM120 принимает кандидата только при неизменных деревьях `deploy/`
-и `scripts/` (вне CI-only белого списка). Батч trusted-правок (ветка
-`батч-trusted-правок-и-переименование`) законно меняет оба дерева, поэтому
-после его влития кандидат **неустанавливаем** до проведения перехода.
-Переход = принять новые деревья как новый доверенный базовый уровень:
-заменить root-якоря, передвинуть checkout-бейзлайн, прогнать квалификацию.
-
-Важно: рабочее приложение (контейнеры) при переходе **не трогаем**. Версия
-приложения задаётся пинами образов в `.runtime/runtime.env`; смена версии
-произойдёт штатно — установкой кандидата через UI.
-
-### Миграционный контракт после изменения 2026-11-19
-
-TEST-кандидат с новыми миграциями теперь является штатным путём, а не только
-кандидат с совпадающим набором миграций. Разрешены точное совпадение или строгое
-добавление: все установленные записи `{name,file,sha256}` сохраняются без
-изменений, а applied-набор перед установкой точно равен установленному checkpoint.
-Удаление, замена, переименование, изменение источника и applied-drift отклоняются
-до backup. Backend-гейт помечает такой путь как `additive-migrations`.
-
-После проверенного `BACKUP` и `WRITE_REFS` фаза `MIGRATION_APPLY` запускает только
-`db` и новый `backend`. Entrypoint backend выполняет TypeORM
-`migration:run --transaction all` до запуска API. Установщик проверяет образ backend
-и точное равенство applied-миграций манифесту, затем переводит транзакцию в
-`START_SERVICES` и повторяет проверку после полного запуска. Backup остаётся снимком
-**старой** схемы и проверяется против прежнего active-checkpoint.
-
-Любая ошибка или SIGKILL в `MIGRATION_APPLY` требует `MANUAL_RECOVERY_REQUIRED`;
-`pending.json` сохраняется, повторный apply заблокирован до `recovery-inspect` и
-ручного reconciliation. Down-миграции и автоматический перезапуск старых контейнеров
-не являются откатом: схему восстанавливают только из проверенного backup.
-
-Этот батч меняет доверенные `deploy/linux/test-channel.py` и
-`deploy/linux/update-install-bridge.py`. QUALIFIED-хэши намеренно не обновлены в
-рабочем дереве: перед кампанией обязателен независимый review точных байтов и
-trusted transition с заменой соответствующих root-якорей и checkout-бейзлайна.
-Локальные mocked drills не заменяют реальные миграционные E2E на изолированном стенде.
+Статус: подготовлено для CI-SIMPLIFY.
+Историческая процедура ноября 2026 сохранена в Git.
+Текущий переход требует отдельного разрешения владельца.
 
 ## 1. Предусловия
 
-1. Батч влит в `test`; push-прогон зелёный; опубликован кандидат `test-<SHA>`.
-2. Независимый review точных байтов диффа батча (правило 4 AGENTS.md) —
-   выполнен соседним агентом, замечания закрыты.
-3. SSH-доступ к vm120 (`ubuntu@192.168.3.117`), sudo без пароля.
-4. Согласие владельца на операцию (explicit «да») и выбранное окно.
-5. На стенде нет незавершённой транзакции установки:
-   `ls /home/hs/homecloud-test/.runtime/test-channel/pending.json` не существует.
+- Независимый review фактического интеграционного коммита.
+- Заранее утверждённый EXPECTED_TRANSITION_SHA.
+- Защищённый HEAD TEST совпадает с утверждённым SHA.
+- Успешная ручная публикация workflow_dispatch.
+- Проверенные run ID, attempt, artifact ID и manifestSha256.
+- Проверенный snapshot VM120 и backup всех данных.
+- Подтверждена возможность восстановления.
 
-## 2. Зафиксировать исходное состояние
+Ожидаемый SHA задаётся из независимого заключения.
+Запрещено автоматически получать его из origin/test.
 
-```bash
-ssh ubuntu@192.168.3.117
-SNAP=$(date -u +%Y%m%dT%H%M%SZ)
-sudo mkdir -p /root/anchor-backup-$SNAP
+На доверенном MacBook проверить GitHub API:
+protected=true, точный HEAD, полные inventories,
+единственный успешный publication run и точный artifact.
 
-# Текущие якоря и их хэши
-sudo sha256sum \
-  /usr/local/sbin/homecloud-update-verify \
-  /usr/local/sbin/homecloud-update-install \
-  /usr/local/sbin/homecloud-update-archive \
-  /usr/local/sbin/homecloud-update-discover \
-  /usr/local/libexec/homecloud/update-admission.py \
-  /usr/local/sbin/homecloud-test-launcher | sudo tee /root/anchor-backup-$SNAP/anchors.sha256
+Неполный inventory, изменение HEAD или неоднозначность
+блокируют переход до изменения системных файлов.
 
-sudo cp -a /usr/local/sbin/homecloud-update-verify /usr/local/sbin/homecloud-update-install \
-  /usr/local/sbin/homecloud-update-archive /usr/local/sbin/homecloud-update-discover \
-  /usr/local/libexec/homecloud/update-admission.py /usr/local/sbin/homecloud-test-launcher \
-  /root/anchor-backup-$SNAP/
+## 2. Подготовка VM120
 
-# Checkout и статус
-sudo git -C /home/hs/homecloud-test rev-parse HEAD | sudo tee /root/anchor-backup-$SNAP/checkout.head
-sudo docker ps --format '{{.Names}} {{.Status}}' | sudo tee /root/anchor-backup-$SNAP/docker.ps
-cat /var/lib/homecloud-update/status/installed.json | sudo tee /root/anchor-backup-$SNAP/installed.json
-```
+Сохранить исходные checkout, anchors, SHA256, metadata,
+runtime.env, installed.json, состояние контейнеров и systemd.
 
-## 3. Заменить root-якоря из коммита батча
+Состав заменяемых anchors определяется фактическим diff.
 
-Якоря ставятся из git-blob'ов коммита батча — не из рабочего дерева и не с
-ручной правкой. Меняются только якоря файлов, вошедших в батч; остальные —
-проверить по хэшу и не трогать.
+Заблокировать новые UI/API-заявки и остановить triggers:
 
-```bash
-sudo git -C /home/hs/homecloud-test fetch --no-tags origin test
-BATCH=$(sudo git -C /home/hs/homecloud-test rev-parse refs/remotes/origin/test)
-echo "Базовый коммит перехода: $BATCH"
+- homecloud-update-admission.path;
+- homecloud-update-archive.timer;
+- homecloud-update-discover.timer.
 
-install_from_git () {  # install_from_git <git-path> <target> <mode>
-  sudo git -C /home/hs/homecloud-test show "$BATCH:$1" | sudo tee /root/anchor-backup-$SNAP/next-$(basename $2) >/dev/null
-  sudo install -o root -g root -m "$3" /root/anchor-backup-$SNAP/next-$(basename $2) "$2"
-}
+Дождаться завершения всех активных update services.
+Не прерывать работающую установку.
 
-install_from_git deploy/linux/update-host-verify.py       /usr/local/sbin/homecloud-update-verify   0755
-install_from_git deploy/linux/update-install-bridge.py    /usr/local/sbin/homecloud-update-install  0755
-install_from_git deploy/linux/update-status-archive.py    /usr/local/sbin/homecloud-update-archive  0700
-install_from_git deploy/linux/update-host-discover.py     /usr/local/sbin/homecloud-update-discover 0755
-install_from_git deploy/linux/update-admission.py         /usr/local/libexec/homecloud/update-admission.py 0755
-# root-boundary.py в батч не входил: хэш должен совпасть с ранее записанным.
-```
+Проверить отсутствие:
 
-Контрольные точки (обязательны, каждая — до следующего шага):
+- /var/lib/homecloud-update/inbox/request.json;
+- /var/lib/homecloud-update/status/current.json;
+- /var/lib/homecloud-update/status/archiving.json;
+- /home/hs/homecloud-test/.runtime/test-channel/pending.json.
 
-```bash
-# 1. Каждый якорь побайтово равен blob'у коммита батча (сверка только хэшей)
-check_anchor () {  # check_anchor <git-path> <anchor-path>
-  a=$(sudo sha256sum "$2" | awk '{print $1}')
-  b=$(sudo git -C /home/hs/homecloud-test show "$BATCH:$1" | sha256sum | awk '{print $1}')
-  if [ "$a" = "$b" ]; then echo "OK $2"; else echo "РАСХОЖДЕНИЕ $2"; exit 1; fi
-}
-check_anchor deploy/linux/update-host-verify.py    /usr/local/sbin/homecloud-update-verify
-check_anchor deploy/linux/update-install-bridge.py /usr/local/sbin/homecloud-update-install
-check_anchor deploy/linux/update-status-archive.py /usr/local/sbin/homecloud-update-archive
-check_anchor deploy/linux/update-host-discover.py  /usr/local/sbin/homecloud-update-discover
-check_anchor deploy/linux/update-admission.py      /usr/local/libexec/homecloud/update-admission.py
+Даже symlink вместо отсутствующего файла блокирует переход.
 
-# 2. Метаданные: владелец root, без ACL, без symlinks
-sudo stat -c '%U:%G %a %F %n' /usr/local/sbin/homecloud-update-verify /usr/local/sbin/homecloud-update-install \
-  /usr/local/sbin/homecloud-update-archive /usr/local/sbin/homecloud-update-discover \
-  /usr/local/libexec/homecloud/update-admission.py
-```
+Получить существующие блокировки в порядке:
 
-## 4. Передвинуть checkout-бейзлайн
+1. /var/lib/homecloud-update/status/install.lock
+2. /home/hs/homecloud-test/.runtime/test-channel/install.lock
+
+Проверить root-owned regular files, mode 0600,
+отсутствие symlinks. Захватить exclusive nonblocking flock.
+Дескрипторы удерживать в одной операторской root-сессии.
+
+Lock files не удалять и не пересоздавать.
+При занятой блокировке — STOP.
+
+## 3. Закрепить доверенный источник
+
+Команды выполняются только на VM120 после подготовки.
+EXPECTED_TRANSITION_SHA вводится из утверждённого evidence.
 
 ```bash
-sudo git -C /home/hs/homecloud-test status --porcelain   # должно быть пусто
-sudo git -C /home/hs/homecloud-test merge --ff-only refs/remotes/origin/test
-sudo git -C /home/hs/homecloud-test rev-parse HEAD        # == $BATCH
+set -euo pipefail
+
+ROOT=/home/hs/homecloud-test
+
+: "${EXPECTED_TRANSITION_SHA:?Approved full SHA required}"
+[[ "$EXPECTED_TRANSITION_SHA" =~ ^[a-f0-9]{40}$ ]]
+
+sudo git -C "$ROOT" fetch --no-tags origin test
+
+BATCH="$EXPECTED_TRANSITION_SHA"
+
+test "$(sudo git -C "$ROOT" rev-parse refs/remotes/origin/test)" = "$BATCH"
+test "$(sudo git -C "$ROOT" cat-file -t "$BATCH")" = commit
+
+LIVE=$(sudo git -C "$ROOT" ls-remote origin refs/heads/test)
+test "$LIVE" = "$(printf '%s\trefs/heads/test' "$BATCH")"
+
+STATUS=$(sudo git -C "$ROOT" status --porcelain)
+test -z "$STATUS"
+
+sudo git -C "$ROOT" merge-base --is-ancestor HEAD "$BATCH"
 ```
 
-После этого верификатор читает helper-байты из checkout, совпадающие с новыми
-закреплёнными хэшами (QUALIFIED в `update-host-verify.py`), и gate
-`target_sources` для кандидатов на базе `test` проходит.
+Перед первой мутацией повторить проверку protected TEST
+и сравнить HEAD с BATCH.
 
-Контроль: контейнеры продолжают работать на прежних пинах —
-`sudo docker ps` без изменений, HTTPS отвечает.
+## 4. Заменить утверждённые anchors
 
-## 5. Синтетическая проверка якорей
+Под удерживаемыми блокировками подготовить root-owned
+backup и staging.
+
+Для каждого изменённого anchor:
+
+1. Проверить regular Git blob точного BATCH.
+2. Извлечь байты исключительно из BATCH.
+3. Проверить SHA256 до установки.
+4. Установить с доверенными owner/group/mode.
+5. Повторно проверить SHA256 и metadata.
+
+Ожидаемые изменения CI-SIMPLIFY:
+
+- deploy/linux/update-host-verify.py:
+  /usr/local/sbin/homecloud-update-verify
+- deploy/linux/update-host-discover.py:
+  /usr/local/sbin/homecloud-update-discover
+
+Остальные anchors сохраняются, если их изменение
+не было отдельно проверено и утверждено.
+
+При частичной ошибке не возобновлять обслуживание.
+
+## 5. Продвинуть checkout на тот же SHA
+
+Продолжать только после проверки всех anchors.
 
 ```bash
-# Discovery: должен перепубликовать available.json новым якорем
-sudo systemctl start homecloud-update-discover.service
-journalctl -u homecloud-update-discover.service --since '-2 min' --no-pager
-sudo cat /var/lib/homecloud-update/status/available.json   # commit == $BATCH
+set -euo pipefail
 
-# Верификатор без заявки обязан отказать (fail-closed)
-sudo /usr/bin/python3 -I -S /usr/local/sbin/homecloud-update-verify; echo "exit=$?"  # ожидается STOP
+: "${BATCH:?Pinned SHA required}"
+: "${EXPECTED_TRANSITION_SHA:?Approved SHA required}"
+
+test "$BATCH" = "$EXPECTED_TRANSITION_SHA"
+
+ROOT=/home/hs/homecloud-test
+
+STATUS=$(sudo git -C "$ROOT" status --porcelain)
+test -z "$STATUS"
+
+LIVE=$(sudo git -C "$ROOT" ls-remote origin refs/heads/test)
+test "$LIVE" = "$(printf '%s\trefs/heads/test' "$BATCH")"
+
+sudo git -C "$ROOT" merge --ff-only "$BATCH"
+
+test "$(sudo git -C "$ROOT" rev-parse HEAD)" = "$BATCH"
 ```
 
-## 6. Квалификационная кампания
+Merge по подвижной ссылке origin/test запрещён.
 
-Полная первичная кампания — план стенда, п. 4–5. Для перехода достаточно
-пяти прогонов с записью evidence в `docs/evidence/vm120-e2e/`:
+Проверить все шесть QUALIFIED SHA256 по Git blobs BATCH.
+Контейнеры и runtime image references пока не менять.
 
-1. **Успешная additive-установка кандидата через UI** — главный прогон 31→34
-   (или эквивалент на свежем кандидате): фазы CHECKOUT…COMPLETE на новых
-   helper'ах, обязательный `MIGRATION_APPLY` после `BACKUP` и до
-   `START_SERVICES`, включая вылеченные дискриминаторы (backup-fence в
-   TEST-ветке при `homecloud-e2e-120`; restart-identity по runtime-имени
-   проекта). Записать backup_id из last-status.json и applied-набор, точно
-   равный манифесту.
+## 6. Приёмка
 
-   В момент перехода UI/API-инициирование недоступно: backend-гейт требует
-   `sourceGitSha == installed.gitSha`, а после ff-merge (шаг 4) они
-   расходятся до первой установки. Заявку подаём записью в inbox
-   (байт-в-байт формат, который пишет backend): файл
-   `/var/lib/homecloud-update/inbox/request.json`, владелец `1001:65533`,
-   mode 0600, атомарно через tmp + hardlink; затем
-   `systemctl start homecloud-update-admission.service`. В штатном потоке
-   (installed == checkout HEAD) пользовательский путь через UI работает
-   без изменений. Внимание: заявка с commit, равным installed, получит от
-   установщика `SKIP` и будет отклонена мостом как ambiguous — для
-   drill'ов нужен кандидат с новым коммитом.
-2. **Отказ до бэкапа**: заявка с несуществующим `manifestSha256` →
-   статус STOP, `pending.json` отсутствует, данные и контейнеры не тронуты.
-3. **Потерянное подтверждение**: SIGKILL установщика после фазы BACKUP →
-   статус MANUAL_RECOVERY_REQUIRED, журнал указывает на backup_id,
-   восстановление по recovery-inspect завершается сравнением данных.
-4. **Неприменимая новая миграция**: отдельно проверенный disposable-кандидат
-   с заведомо failing up-миграцией → отказ в `MIGRATION_APPLY`, статус
-   MANUAL_RECOVERY_REQUIRED, `pending.json` и backup_id сохранены, полный
-   `START_SERVICES` не выполнен, повторный apply заблокирован. Восстановление
-   только из backup; down-миграция запрещена.
-5. **SIGKILL в миграционной фазе**: завершить установщик после записи
-   `MIGRATION_APPLY` → MANUAL_RECOVERY_REQUIRED по pending/recovery-inspect,
-   повторный apply заблокирован до operator reconciliation; затем выполнить
-   восстановление из backup и сравнить схему и данные.
+Освободить обе блокировки после согласованной замены.
+Пользовательские операции пока не возобновлять.
 
-Каждый прогон: зафиксировать phase/pending/last-status, список контейнеров,
-миграции, контрольные суммы данных (по регламенту плана стенда).
+Запустить discovery вручную и проверить available.json:
 
-## 7. Пост-проверки успешной установки
+- commit равен EXPECTED_TRANSITION_SHA;
+- sourceGitSha равен новому checkout;
+- runId, attempt, artifactId совпадают с evidence;
+- manifestSha256 совпадает с утверждённым манифестом.
 
-- 4 контейнера healthy; публичный HTTPS отвечает 200.
-- `installed.json`: `gitSha == $BATCH` (или новее); applied-миграции,
-  `state.json`, `installed.json` и манифест содержат один и тот же целевой набор.
-- `last-status.json`: status INSTALLED, backup_id записан.
-- Discovery: кандидат «current» (commit == HEAD == installed).
+При изменении HEAD или evidence — STOP.
 
-## 8. Переименование репозитория (после зелёного состояния)
+Root verifier независимо перепроверяет источник.
+Выполнить штатную контролируемую установку TEST.
 
-Код батча dual-name: helper'ы и бэкенд работают с любым именем
-(основное `sv3t0v1k/homecloud`, запасное — прежнее). Переименование
-безопасно в любой момент после шага 7.
+При временном расхождении installed и checkout
+операторская подача заявки согласовывается отдельно.
+Admission и verifier не обходить.
 
-```bash
-gh repo rename homecloud        # требуется scope delete_repo; имя свободно
-```
+Подтвердить точные digest, четыре healthy сервиса,
+HTTPS, авторизацию, доступ к файлам, сохранность данных,
+миграции и отсутствие незавершённых операций.
 
-Проверки после rename (≤ 6 минут, таймер discovery):
-- `curl -s -o /dev/null -w '%{http_code}' https://api.github.com/repos/sv3t0v1k/homecloud` → 200.
-- Discovery на vm120 перепубликовал available.json (journalctl).
-- В UI «Проверить снова» — канал test отвечает, версии совпадают.
-- CI: триггерный прогон (мелкий docs-PR) зелёный.
+Возобновить исходные triggers после приёмки.
 
-GHCR: ранее опубликованные образы остаются по прежнему пути и продолжают
-pull'иться; новые сборки пойдут под `ghcr.io/sv3t0v1k/homecloud/*` —
-проверки дайджестов умеют оба имени.
+## 7. Rollback
 
-## 9. Закрытие окна перехода
+При ошибке не возобновлять пользовательские операции.
+Восстановить проверенный snapshot и при необходимости
+внешние хранилища из backup.
 
-Операторское окно trusted-перехода закрывается финальными проверками и
-фиксацией evidence; штатный `homecloud-update-admission.path` при этом **не
-выключается**, если на стенде используется self-service TEST update. Path
-остаётся single-slot listener и готов принять следующую явную UI-заявку.
-Отдельное `systemctl disable --now homecloud-update-admission.path` требуется
-только при явном отказе от self-service или при несовместимом изменении
-контракта admission/install.
+Проверить исходные anchors, checkout, installed state,
+OCI digest, миграции, HTTPS и доступ к данным.
 
-Финальный отчёт владельцу: исходное/конечное состояние (checkout.head,
-anchors.sha256 до/после), результаты кампании, решения по замечаниям.
+Запрещено обходить trust checks, удалять данные
+или выполнять reset --hard ради завершения перехода.
 
-## Приложение. Точки отката
+## 8. Evidence
 
-- **До шага 6**: вернуть якоря из `/root/anchor-backup-$SNAP/` и
-  `git -C /home/hs/homecloud-test reset --hard <старый HEAD>`.
-- **После успешной установки (шаг 7)**: откат версии приложения только через
-  восстановление из записанного `backup_id` (recovery-inspect), не через git.
-- **После rename**: обратное переименование репозитория возможно в любой
-  момент (код работает с обоими именами).
+Зафиксировать исходный и конечный HEAD, утверждённый SHA,
+run/attempt/artifact/manifest identity, SHA256 anchors,
+snapshot, backup_id и результаты испытаний.
+
+Реальные серверные операции пока не разрешены.
