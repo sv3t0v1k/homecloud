@@ -629,6 +629,100 @@ def verify_inherited_operation_lock(path, fd):
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def verify_user_recovery_locks(environment):
+    """Require both inherited OFDs from the trusted recovery window.
+
+    A valid environment alone is not authorization.
+    Never create missing locks or release the caller's descriptors.
+    """
+    backup_require(
+        sys.platform == "linux" and os.geteuid() == 0,
+        "User recovery requires a root Linux host",
+    )
+
+    backup_require(
+        environment.get("HOMECLOUD_CONFIG_MODE")
+        == "user-recovery-v1",
+        "Invalid user recovery mode",
+    )
+
+    keys = (
+        "HOMECLOUD_RECOVERY_OPERATION_FD",
+        "HOMECLOUD_RECOVERY_INSTALL_FD",
+    )
+
+    descriptors = []
+
+    for key in keys:
+        value = environment.get(key)
+
+        backup_require(
+            type(value) is str
+            and re.fullmatch(r"[1-9][0-9]{0,8}", value)
+            is not None,
+            "Invalid user recovery descriptor",
+        )
+
+        descriptor = int(value)
+
+        backup_require(
+            descriptor >= 3,
+            "Invalid user recovery descriptor",
+        )
+
+        descriptors.append(descriptor)
+
+    shared, local = descriptors
+
+    backup_require(
+        shared != local,
+        "Duplicate user recovery descriptors",
+    )
+
+    paths = (
+        RELEASE_MAINTENANCE_ROOT / RELEASE_OPERATION_LOCK,
+        RELEASE_UPDATER_ROOT / "status" / "install.lock",
+    )
+
+    identities = set()
+
+    for path, fd in zip(paths, descriptors):
+        qualified_state_path(path.parent)
+
+        opened = os.fstat(fd)
+        visible = path.lstat()
+
+        backup_require(
+            stat.S_ISREG(opened.st_mode)
+            and stat.S_ISREG(visible.st_mode)
+            and opened.st_uid == BACKUP_STATE_UID
+            and opened.st_gid == BACKUP_STATE_GID
+            and visible.st_gid == BACKUP_STATE_GID
+            and opened.st_nlink == 1
+            and stat.S_IMODE(opened.st_mode) == 0o600
+            and inode_identity(opened) == inode_identity(visible),
+            "Unsafe user recovery lock identity",
+        )
+
+        identity = inode_identity(opened)
+
+        backup_require(
+            identity not in identities,
+            "Duplicate user recovery lock identity",
+        )
+
+        identities.add(identity)
+
+        verify_inherited_operation_lock(path, fd)
+
+        backup_require(
+            inode_identity(path.lstat()) == identity,
+            "User recovery lock identity changed",
+        )
+
+    return shared, local
+
+
 def read_test_backup_checkpoint(backup_id, *, capturing=False):
     path = TEST_MAINTENANCE_ROOT.parent / "test-channel" / "pending.json"
 

@@ -180,5 +180,308 @@ finally:os.close(contender)
 
 
 
+
+class UserRecoveryLockTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = fixture_module.BackupFenceTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+
+        self.parent = self.fixture.parent
+        self.state = self.fixture.marker_root
+
+        self.updater = self.parent / "updater"
+        self.status = self.updater / "status"
+        self.status.mkdir(parents=True)
+
+        patches = (
+            ("RELEASE_MAINTENANCE_ROOT", self.state),
+            ("RELEASE_UPDATER_ROOT", self.updater),
+        )
+
+        for name, value in patches:
+            context = patch.object(storage, name, value)
+            context.start()
+            self.addCleanup(context.stop)
+
+        self.paths = (
+            self.state / storage.RELEASE_OPERATION_LOCK,
+            self.status / "install.lock",
+        )
+
+        self.descriptors = []
+
+        for path in self.paths:
+            fd = os.open(
+                path, os.O_CREAT | os.O_RDWR, 0o600
+            )
+
+            self.addCleanup(os.close, fd)
+
+            fcntl.flock(
+                fd, fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+            self.descriptors.append(fd)
+
+        self.env = {
+            "HOMECLOUD_CONFIG_MODE":
+                "user-recovery-v1",
+            "HOMECLOUD_RECOVERY_OPERATION_FD":
+                str(self.descriptors[0]),
+            "HOMECLOUD_RECOVERY_INSTALL_FD":
+                str(self.descriptors[1]),
+        }
+
+    def verify(self, **updates):
+        environment = dict(self.env, **updates)
+        return storage.verify_user_recovery_locks(environment)
+
+    def assert_both_held(self):
+        for path in self.paths:
+            fd = os.open(path, os.O_RDWR)
+
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(
+                        fd, fcntl.LOCK_EX | fcntl.LOCK_NB
+                    )
+            finally:
+                os.close(fd)
+
+    def test_both_inherited_locks_accepted(self):
+        self.assertEqual(
+            self.verify(), tuple(self.descriptors)
+        )
+        self.assert_both_held()
+
+    def test_invalid_mode_refused(self):
+        with self.assertRaisesRegex(
+            storage.StorageError,
+            "Invalid user recovery mode",
+        ):
+            self.verify(
+                HOMECLOUD_CONFIG_MODE="environment"
+            )
+
+        self.assert_both_held()
+
+    def test_missing_and_invalid_descriptors_refused(self):
+        for key in (
+            "HOMECLOUD_RECOVERY_OPERATION_FD",
+            "HOMECLOUD_RECOVERY_INSTALL_FD",
+        ):
+            for value in (
+                "", "-1", "0", "2", "+3", "03", "3.0",
+                "99999999999999999",
+            ):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Invalid user recovery descriptor",
+                    ):
+                        self.verify(**{key: value})
+
+            environment = dict(self.env)
+            del environment[key]
+
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                "Invalid user recovery descriptor",
+            ):
+                storage.verify_user_recovery_locks(
+                    environment
+                )
+
+        self.assert_both_held()
+
+    def test_duplicate_and_swapped_descriptors_refused(self):
+        first, second = self.descriptors
+
+        with self.assertRaisesRegex(
+            storage.StorageError,
+            "Duplicate user recovery descriptors",
+        ):
+            self.verify(
+                HOMECLOUD_RECOVERY_INSTALL_FD=str(first)
+            )
+
+        with self.assertRaisesRegex(
+            storage.StorageError,
+            "Unsafe user recovery lock identity",
+        ):
+            self.verify(
+                HOMECLOUD_RECOVERY_OPERATION_FD=str(second),
+                HOMECLOUD_RECOVERY_INSTALL_FD=str(first),
+            )
+
+        self.assert_both_held()
+
+    def test_independent_ofd_cannot_borrow_lock(self):
+        keys = (
+            "HOMECLOUD_RECOVERY_OPERATION_FD",
+            "HOMECLOUD_RECOVERY_INSTALL_FD",
+        )
+
+        for key, path in zip(keys, self.paths):
+            with self.subTest(key=key):
+                foreign = os.open(path, os.O_RDWR)
+
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        self.verify(**{key: str(foreign)})
+                finally:
+                    os.close(foreign)
+
+        self.assert_both_held()
+
+    def test_unlocked_descriptor_is_not_reacquired(self):
+        for fd, path in zip(self.descriptors, self.paths):
+            with self.subTest(path=path):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+                try:
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Operation lock is not held",
+                    ):
+                        self.verify()
+
+                    contender = os.open(path, os.O_RDWR)
+
+                    try:
+                        fcntl.flock(
+                            contender,
+                            fcntl.LOCK_EX | fcntl.LOCK_NB,
+                        )
+                    finally:
+                        os.close(contender)
+                finally:
+                    fcntl.flock(
+                        fd, fcntl.LOCK_EX | fcntl.LOCK_NB
+                    )
+
+        self.assert_both_held()
+
+    def test_changed_lock_inode_refused(self):
+        for path in self.paths:
+            with self.subTest(path=path):
+                original = path.with_suffix(".original")
+                path.rename(original)
+                path.touch(mode=0o600)
+
+                try:
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Unsafe user recovery lock identity",
+                    ):
+                        self.verify()
+                finally:
+                    path.unlink()
+                    original.rename(path)
+
+        self.assert_both_held()
+
+    def test_unsafe_lock_metadata_refused(self):
+        for path in self.paths:
+            with self.subTest(path=path):
+                path.chmod(0o644)
+
+                try:
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Unsafe user recovery lock identity",
+                    ):
+                        self.verify()
+                finally:
+                    path.chmod(0o600)
+
+                alias = path.with_suffix(".alias")
+                os.link(path, alias)
+
+                try:
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Unsafe user recovery lock identity",
+                    ):
+                        self.verify()
+                finally:
+                    alias.unlink()
+
+        self.assert_both_held()
+
+    def test_wrong_lock_owner_and_group_refused(self):
+        for field in (
+            "BACKUP_STATE_UID",
+            "BACKUP_STATE_GID",
+        ):
+            with self.subTest(field=field):
+                original = getattr(storage, field)
+
+                with patch.object(
+                    storage, field, original + 1
+                ):
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Unsafe user recovery lock identity",
+                    ):
+                        self.verify()
+
+        self.assert_both_held()
+
+    def test_real_child_verifies_both_inherited_locks(self):
+        probe = """
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import recovery_storage as storage
+
+# Portable qualification: substitute only host metadata.
+storage.sys.platform = "linux"
+storage.BACKUP_STATE_UID = os.getuid()
+storage.BACKUP_STATE_GID = os.getgid()
+storage.os.geteuid = lambda: 0
+storage.qualified_state_path = lambda path: None
+
+storage.RELEASE_MAINTENANCE_ROOT = Path(sys.argv[2])
+storage.RELEASE_UPDATER_ROOT = Path(sys.argv[3])
+
+result = storage.verify_user_recovery_locks(os.environ)
+
+assert len(result) == 2
+assert result[0] != result[1]
+
+print("RECOVERY_RECEIVER_OFD_PASS")
+"""
+
+        result = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-S", "-c",
+                probe,
+                str(ROOT / "scripts"),
+                str(self.state),
+                str(self.updater),
+            ],
+            env=dict(self.env),
+            pass_fds=tuple(self.descriptors),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+        self.assertEqual(
+            result.returncode, 0, result.stderr
+        )
+
+        self.assertEqual(
+            result.stdout.strip(),
+            "RECOVERY_RECEIVER_OFD_PASS",
+        )
+
+        self.assert_both_held()
+
+
 if __name__ == "__main__":
     unittest.main()
