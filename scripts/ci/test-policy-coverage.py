@@ -52,8 +52,13 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(result['status'], 'BLOCKED')
         self.assertTrue(any('Missing installed Node' in error for error in result['errors']))
 
-    def fixture(self):
-        for role in (*coverage.RUNTIME, *coverage.STAGES, 'buildkit'):
+    def fixture(self, v3=False):
+        roles = (
+            (*coverage.RUNTIME, 'buildkit') if v3
+            else (*coverage.RUNTIME, *coverage.STAGES, 'buildkit')
+        )
+
+        for role in roles:
             name = 'image-'+role+'.json' if role in ('backend', 'frontend') else role+'.scan.json'
             report = self.report('/tmp/'+role+'.tar')
             if role == 'backend' or role in coverage.STAGES:
@@ -63,7 +68,7 @@ class CoverageTests(unittest.TestCase):
                        dict(evidence_status='PASS', source_kind='archive', vulnerability_db=self.db,
                             requested_reference='/tmp/'+role+'.tar'))
             platform = self.lock[role].split('@')[1] if role in self.lock else 'sha256:'+'c'*64
-            self.write(role+'.binding.json', dict(format='homecloud-qualified-artifact-v1', role=role,
+            self.write(role+'.binding.json', dict(format='homecloud-qualified-artifact-v1', production='NO_GO', role=role,
                        source_commit=self.source, platform='linux/amd64', binding='ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED',
                        platform_digest=platform, config_digest='sha256:'+'b'*64, archive_sha256='sha256:'+'d'*64,
                        scan_sha256='sha256:'+coverage.sha(p)))
@@ -76,6 +81,9 @@ class CoverageTests(unittest.TestCase):
                 self.write(role+'.cache.json', dict(status='CACHED_RUNTIME_BUILD_OPERATIONS', role=role, source_commit=self.source,
                            config_digest='sha256:'+'b'*64, runtime_platform_digest='sha256:'+'c'*64,
                            progress_sha256=coverage.sha(progress), metadata_sha256=coverage.sha(metadata)))
+        if v3:
+            return
+
         for name in coverage.ENVIRONMENTS:
             p = self.write('env-'+name+'/rootfs.json', self.report('/', image=False))
             rootfs_report = json.loads(p.read_text())
@@ -142,6 +150,121 @@ class CoverageTests(unittest.TestCase):
             self.write(str(p.relative_to(self.root).with_suffix('.evidence.json')),
                        dict(evidence_status='PASS', source_kind='remote', vulnerability_db=self.db,
                             requested_reference=ref))
+
+    def qualify_v3(self):
+        return coverage.qualify_v3(
+            self.root, self.source, '123', '1'
+        )
+
+    def test_v3_requires_only_five_real_artifacts(self):
+        self.fixture(v3=True)
+        result = self.qualify_v3()
+
+        self.assertEqual(result['status'], 'PASS', result['errors'])
+        self.assertEqual(result['coverage'], 'COVERED')
+        self.assertEqual(
+            result['format'],
+            'homecloud-production-qualification-v3'
+        )
+        self.assertEqual(set(result['runtime']), set(coverage.RUNTIME))
+        self.assertEqual(set(result['build']), {'buildkit'})
+        self.assertNotIn('environments', result)
+        self.assertNotIn('raw_bases', result)
+
+        # Those same five artifacts are insufficient for v2.
+        self.assertEqual(self.qualify()['status'], 'BLOCKED')
+
+    def test_v3_empty_coverage_fails(self):
+        result = self.qualify_v3()
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['coverage'], 'INCOMPLETE')
+        self.assertEqual(len(result['errors']), 5)
+
+    def test_v3_missing_artifact_fails(self):
+        self.fixture(v3=True)
+        (self.root / 'buildkit.binding.json').unlink()
+
+        result = self.qualify_v3()
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertTrue(any(
+            'build/buildkit' in error for error in result['errors']
+        ))
+
+    def test_v3_duplicate_artifact_fails(self):
+        self.fixture(v3=True)
+        self.write(
+            'duplicate/backend.binding.json',
+            json.loads(
+                (self.root / 'backend.binding.json').read_text()
+            )
+        )
+        self.assertEqual(self.qualify_v3()['status'], 'BLOCKED')
+
+    def test_v3_rejects_tampered_scan(self):
+        self.fixture(v3=True)
+        path = self.root / 'image-backend.json'
+        report = json.loads(path.read_text())
+        report['ArtifactName'] = 'different-artifact'
+        path.write_text(json.dumps(report))
+
+        result = self.qualify_v3()
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertTrue(any(
+            'Retained scan changed' in error
+            for error in result['errors']
+        ))
+
+    def test_v3_rejects_high_even_with_matching_scan_hash(self):
+        self.fixture(v3=True)
+        path = self.root / 'ingress.scan.json'
+        report = json.loads(path.read_text())
+
+        report['Results'][0]['Vulnerabilities'] = [
+            dict(
+                PkgName='libc',
+                VulnerabilityID='CVE-TEST',
+                Severity='HIGH',
+            )
+        ]
+        path.write_text(json.dumps(report))
+
+        binding_path = self.root / 'ingress.binding.json'
+        binding = json.loads(binding_path.read_text())
+        binding['scan_sha256'] = 'sha256:' + coverage.sha(path)
+        binding_path.write_text(json.dumps(binding))
+
+        result = self.qualify_v3()
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(
+            result['runtime']['ingress']['findings']['HIGH'], 1
+        )
+
+    def test_v3_rejects_missing_runtime_smoke_binding(self):
+        self.fixture(v3=True)
+        (self.root / 'backend.loaded.binding.json').unlink()
+        self.assertEqual(self.qualify_v3()['status'], 'BLOCKED')
+
+    def test_v3_rejects_wrong_pinned_support_digest(self):
+        self.fixture(v3=True)
+        path = self.root / 'postgres.binding.json'
+        binding = json.loads(path.read_text())
+        binding['platform_digest'] = 'sha256:' + 'f' * 64
+        path.write_text(json.dumps(binding))
+        self.assertEqual(self.qualify_v3()['status'], 'BLOCKED')
+
+    def test_v3_rejects_invalid_run_identity(self):
+        self.fixture(v3=True)
+
+        for run, attempt in (
+            ('', '1'), ('123', '0'), ('0', '1'),
+            ('123', '2x'), ('123', 1)
+        ):
+            with self.subTest(run=run, attempt=attempt):
+                result = coverage.qualify_v3(
+                    self.root, self.source, run, attempt
+                )
+                self.assertEqual(result['status'], 'BLOCKED')
+
 
     def qualify(self, profile='release'):
         # Only the independently tested environment capture contract is abstracted here.

@@ -123,7 +123,7 @@ class TestChannelTests(unittest.TestCase):
         )
         for path in ('scripts/ci/ci-v2-merge-reuse.py',
                      'scripts/ci/test-ci-v2-merge-reuse.py'):
-            self.assertIn(path, installer.CI_ONLY_SCRIPT_CHANGES)
+            self.assertNotIn(path, installer.CI_ONLY_SCRIPT_CHANGES)
 
         for path, permitted in (
             ('scripts/ci/stage-cache-proof.py', True),

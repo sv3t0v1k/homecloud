@@ -72,6 +72,107 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('release-environment/skopeo-closure.json', text[scan:publish])
         self.assertIn('--apt-update-status release-environment/apt-update.json', text[closure:scan])
 
+    def support_fixture(self):
+        raw = {
+            role: json.dumps({
+                'schemaVersion': 2,
+                'fixture': role,
+            }).encode()
+            for role in ('postgres', 'ingress', 'buildkit')
+        }
+        references = {
+            role: 'registry.example/owner/' + role
+                + ':fixture@sha256:'
+                + r.hashlib.sha256(data).hexdigest()
+            for role, data in raw.items()
+        }
+        qualification = self.qualification()
+
+        for role, group in (
+            ('postgres', 'runtime'),
+            ('ingress', 'runtime'),
+            ('buildkit', 'build'),
+        ):
+            qualification[group][role]['platform_digest'] = (
+                references[role].split('@')[1]
+            )
+
+        return qualification, references, raw
+
+    def test_exact_support_registry_manifests(self):
+        qualified, references, raw = self.support_fixture()
+
+        def inspect(command, timeout):
+            self.assertEqual(
+                command[:5],
+                ['skopeo', 'inspect', '--raw',
+                 '--authfile', 'fixture-auth.json'],
+            )
+            self.assertEqual(timeout, 90)
+
+            role = command[-1].split('/')[-1].split('@')[0]
+
+            self.assertEqual(
+                command[-1],
+                'docker://registry.example/owner/' + role + '@'
+                + references[role].split('@')[1]
+            )
+
+            return raw[role]
+
+        with patch.object(
+            r.subprocess, 'check_output', side_effect=inspect
+        ) as verifier:
+            r.verify_support_manifests(
+                qualified, references, 'fixture-auth.json'
+            )
+            self.assertEqual(verifier.call_count, 3)
+
+    def test_support_registry_digest_substitution_refused(self):
+        qualified, references, _ = self.support_fixture()
+
+        with patch.object(
+            r.subprocess, 'check_output',
+            return_value=b'different registry manifest'
+        ):
+            with self.assertRaisesRegex(
+                ValueError, 'registry support manifest digest mismatch'
+            ):
+                r.verify_support_manifests(
+                    qualified, references, 'fixture-auth.json'
+                )
+
+    def test_support_qualification_digest_mismatch_refused(self):
+        qualified, references, _ = self.support_fixture()
+
+        qualified['runtime']['postgres']['platform_digest'] = (
+            'sha256:' + 'f' * 64
+        )
+
+        with patch.object(
+            r.subprocess, 'check_output'
+        ) as verifier:
+            with self.assertRaisesRegex(
+                ValueError, 'support qualification digest mismatch'
+            ):
+                r.verify_support_manifests(
+                    qualified, references, 'fixture-auth.json'
+                )
+            verifier.assert_not_called()
+
+    def test_support_registry_failure_is_not_ignored(self):
+        qualified, references, _ = self.support_fixture()
+
+        with patch.object(
+            r.subprocess, 'check_output',
+            side_effect=subprocess.CalledProcessError(1, 'skopeo')
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                r.verify_support_manifests(
+                    qualified, references, 'fixture-auth.json'
+                )
+
+
     def test_apt_update_pipeline_propagates_failure(self):
         result = subprocess.run(['bash', '-eo', 'pipefail', '-c', 'false | tee /dev/null'], check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -313,6 +414,52 @@ class ReleaseTests(unittest.TestCase):
                 ):
                     r.shape(candidate)
 
+    def test_complete_v3_release_manifest(self):
+        value = self.manifest()
+        q = value['production_qualification']
+
+        q.update(
+            format=r.QUALIFICATION_V3_FORMAT,
+            policy=r.QUALIFICATION_V3_POLICY,
+        )
+
+        q.pop('environments')
+        q.pop('raw_bases')
+
+        q['build'] = {'buildkit': q['build']['buildkit']}
+
+        for group in ('runtime', 'build'):
+            for artifact in q[group].values():
+                artifact.update(
+                    format='homecloud-qualified-artifact-v1',
+                    production='NO_GO',
+                )
+
+        value['manifest_sha256'] = r.identity(value)
+        r.shape(value)
+
+        # Новый контракт не ослабляет связь
+        # опубликованного образа с квалифицированным OCI.
+        value['images']['backend']['provenance_verification'][
+            'platform_digest'
+        ] = 'sha256:' + 'f' * 64
+
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(ValueError, 'published/qualified'):
+            r.shape(value)
+
+    def test_publisher_rejects_unknown_qualification_contract(self):
+        value = self.manifest()
+        value['production_qualification']['format'] = 'unknown'
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'unsupported qualification format'
+        ):
+            r.shape(value)
+
+
     def test_valid_candidate(self):
         r.shape(self.manifest())
 
@@ -423,6 +570,173 @@ class ReleaseTests(unittest.TestCase):
             deployment.write_text(json.dumps(dict(source_revision=self.commit, evidence=evidence, observed_at=observed)))
             with self.assertRaises(ValueError):
                 r.reconcile(args)
+
+
+class QualificationV3Tests(unittest.TestCase):
+    def setUp(self):
+        self.commit = 'a' * 40
+
+    def qualification(self):
+        def artifact(role):
+            return dict(
+                format='homecloud-qualified-artifact-v1',
+                role=role,
+                source_commit=self.commit,
+                platform='linux/amd64',
+                production='NO_GO',
+                binding='ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED',
+                gate='PASS',
+                findings={'LOW': 2, 'MEDIUM': 1},
+                **{
+                    key: 'sha256:' + 'b' * 64
+                    for key in (
+                        'archive_sha256', 'platform_digest',
+                        'config_digest', 'scan_sha256',
+                    )
+                },
+            )
+
+        return dict(
+            format=r.QUALIFICATION_V3_FORMAT,
+            qualification_profile='release',
+            source_commit=self.commit,
+            ci=dict(run_id='123', attempt='1'),
+            status='PASS',
+            coverage='COVERED',
+            policy=r.QUALIFICATION_V3_POLICY,
+            production='NO_GO',
+            errors=[],
+            runtime={
+                role: artifact(role)
+                for role in r.RUNTIME
+            },
+            build={'buildkit': artifact('buildkit')},
+        )
+
+    def test_exact_v3_coverage(self):
+        value = self.qualification()
+        self.assertEqual(len(value['runtime']), 4)
+        self.assertEqual(len(value['build']), 1)
+        self.assertIs(
+            r.qualification_v3(
+                value, self.commit, '123', '1'
+            ),
+            value,
+        )
+
+    def test_v3_cannot_masquerade_as_v2(self):
+        value = self.qualification()
+
+        with self.assertRaises(ValueError):
+            r.qualification(value, self.commit)
+
+        value['format'] = (
+            'homecloud-production-qualification-v2'
+        )
+
+        with self.assertRaises(ValueError):
+            r.qualification(value, self.commit)
+
+        with self.assertRaises(ValueError):
+            r.qualification_v3(value, self.commit)
+
+    def test_v3_rejects_missing_or_extra_artifacts(self):
+        for group in ('runtime', 'build'):
+            for role in self.qualification()[group]:
+                with self.subTest(group=group, missing=role):
+                    value = self.qualification()
+                    value[group].pop(role)
+
+                    with self.assertRaises(ValueError):
+                        r.qualification_v3(value, self.commit)
+
+            with self.subTest(group=group, extra=True):
+                value = self.qualification()
+                value[group]['unexpected'] = {}
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+    def test_v3_rejects_wrong_source_or_policy(self):
+        cases = [
+            dict(source_commit='c' * 40),
+            dict(qualification_profile='pull-request'),
+            dict(format='unknown'),
+            dict(policy='OWNER_APPROVED_NO_CVE_EXCEPTIONS'),
+            dict(status='BLOCKED'),
+            dict(coverage='INCOMPLETE'),
+            dict(production='GO'),
+            dict(errors=['missing scan']),
+            dict(environments={}),
+            dict(raw_bases={}),
+            dict(ci={'run_id': '0', 'attempt': '1'}),
+            dict(ci={'run_id': '123', 'attempt': '-1'}),
+            dict(ci={'run_id': '123', 'attempt': 1}),
+        ]
+
+        for changes in cases:
+            with self.subTest(changes=changes):
+                value = self.qualification()
+                value.update(changes)
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+    def test_v3_requires_exact_run_and_attempt(self):
+        for run_id, attempt in (
+            ('999', '1'), ('123', '2'),
+            ('123', None), (None, '1'),
+        ):
+            with self.subTest(run_id=run_id, attempt=attempt):
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(
+                        self.qualification(),
+                        self.commit,
+                        run_id,
+                        attempt,
+                    )
+
+    def test_v3_rejects_invalid_artifact_binding(self):
+        mutations = [
+            dict(format='unknown'),
+            dict(role='frontend'),
+            dict(source_commit='d' * 40),
+            dict(platform='linux/arm64'),
+            dict(production='GO'),
+            dict(binding='UNVERIFIED'),
+            dict(gate='BLOCKED'),
+            dict(archive_sha256='bad'),
+            dict(platform_digest='latest'),
+            dict(config_digest=None),
+            dict(scan_sha256=''),
+            dict(findings={'HIGH': 1}),
+            dict(findings={'CRITICAL': 1}),
+            dict(findings={'HIGH': -1}),
+            dict(findings={'HIGH': False}),
+            dict(findings={'MEDIUM': '0'}),
+            dict(findings={'unknown': 1}),
+            dict(findings=None),
+        ]
+
+        for changes in mutations:
+            with self.subTest(changes=changes):
+                value = self.qualification()
+                value['runtime']['backend'].update(changes)
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+    def test_v3_requires_findings_and_all_digests(self):
+        for key in (
+            'findings', 'archive_sha256', 'platform_digest',
+            'config_digest', 'scan_sha256', 'binding',
+        ):
+            with self.subTest(missing=key):
+                value = self.qualification()
+                value['runtime']['backend'].pop(key)
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
 
 
 class AuditTests(unittest.TestCase):

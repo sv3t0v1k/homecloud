@@ -88,10 +88,10 @@ run_backend_tests() {
     const passed = suites.filter((suite) => suite.status === "passed").length;
     console.log(`Сводка Jest: ${passed} passed, ${skipped} skipped, ${failed} failed; PostgreSQL suites: ${postgres.length} обнаружено, ${postgres.filter((suite) => suite.status === "passed").length} запущено и прошло.`);
     if (postgres.length && postgres.some((suite) => suite.status === "pending")) {
-      console.log("Ограничение: PostgreSQL integration suites пропущены без отдельной disposable test DB; они остаются обязательными в CI.");
+      console.log("Ограничение: PostgreSQL integration suites пропущены без отдельной disposable test DB; они выполняются отдельно при профильной PostgreSQL-квалификации.");
     }
     if (process.platform === "darwin") {
-      console.log("Ограничение macOS: пропущены secure-filesystem.spec.ts, upload-workspace.spec.ts, upload-rate-limit.spec.ts и ingress-file-cleanup.interceptor.spec.ts — все достигают Linux-only SecureFilesystem. Полный набор остаётся обязательным в Linux CI.");
+      console.log("Ограничение macOS: пропущены secure-filesystem.spec.ts, upload-workspace.spec.ts, upload-rate-limit.spec.ts и ingress-file-cleanup.interceptor.spec.ts — все достигают Linux-only SecureFilesystem. Полный набор выполняется отдельно при native Linux-квалификации.");
     }
   ' "$REPORT_DIR/backend-tests.json"
 }

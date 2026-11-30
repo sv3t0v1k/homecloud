@@ -39,10 +39,10 @@ const expectedScenarios = [
   'foreign-writer',
 ];
 
-test('recovery is read-only and callable-only', () => {
+test('recovery is read-only and manual-only', () => {
   assert.deepEqual(workflow.permissions, { contents: 'read' });
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
-  assert.deepEqual(workflow.on.workflow_call.inputs, {
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs, {
     source_sha: { type: 'string', required: true },
   });
   assert.deepEqual(Object.keys(workflow.jobs), [
@@ -68,13 +68,13 @@ test('recovery checks exact source and builds offline AMD64 OCI once', () => {
     step => (step.uses || '').startsWith('actions/checkout@')
   );
   assert.equal(checkout.with.repository, '${{ github.repository }}');
-  assert.equal(checkout.with.ref, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(checkout.with.ref, '${{ github.sha }}');
   assert.equal(checkout.with['persist-credentials'], false);
 
   const verify = named('Verify exact checkout before candidate code');
 
   assert.ok(verify);
-  assert.equal(verify.env.EXPECTED_SOURCE_SHA, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(verify.env.EXPECTED_SOURCE_SHA, '${{ github.sha }}');
   assert.match(verify.run, /git rev-parse HEAD.*EXPECTED_SOURCE_SHA/);
   assert.equal(steps.indexOf(verify), steps.indexOf(checkout) + 1);
 
@@ -87,7 +87,7 @@ test('recovery checks exact source and builds offline AMD64 OCI once', () => {
   assert.doesNotMatch(allRuns, /minimize-runner\.py/);
 
   const source = steps.find(step => step.id === 'source');
-  assert.equal(source.env.EXPECTED_SOURCE_SHA, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(source.env.EXPECTED_SOURCE_SHA, '${{ github.sha }}');
   assert.match(source.run, /git rev-parse HEAD.*EXPECTED_SOURCE_SHA/);
 
   const build = steps.find(step => step.id === 'offline');
@@ -145,7 +145,7 @@ test('one verified OCI reaches ten independent parallel recovery scenarios', () 
   const checkout = scenarioSteps.find(
     step => (step.uses || '').startsWith('actions/checkout@')
   );
-  assert.equal(checkout.with.ref, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(checkout.with.ref, '${{ github.sha }}');
   assert.equal(checkout.with['persist-credentials'], false);
 
   const download = scenarioSteps.find(
@@ -169,7 +169,7 @@ test('one verified OCI reaches ten independent parallel recovery scenarios', () 
   );
   assert.equal(
     scenarioBinding.env.EXPECTED_SOURCE_SHA,
-    '${{ github.event.pull_request.head.sha }}'
+    '${{ github.sha }}'
   );
   assert.equal(scenarioBinding.run, binding.run);
 
@@ -252,147 +252,149 @@ test('recovery does not run the entire release pipeline', () => {
   assert.doesNotMatch(upload.with.path, /\.oci\.tar/);
 });
 
-test('fast CI executes the new routing regression', () => {
+test('TEST publication contains only the required publication jobs', () => {
   const fast = read('ci-v2-fast.yml');
 
-  const commands = fast.jobs['pr-fast-backend'].steps
-    .map(step => step.run || '').join('\n');
+  assert.deepEqual(fast.on, {
+    workflow_dispatch: {
+      inputs: {
+        commit: {
+          description: 'Полный SHA защищённой ветки TEST',
+          required: true,
+          type: 'string',
+        },
+      },
+    },
+  });
 
-  assert.match(commands, /node --test scripts\/ci\/test-recovery-native-workflow\.cjs/);
+  assert.deepEqual(Object.keys(fast.jobs), [
+    'test-image',
+    'test-pair',
+    'test-publication-gate',
+  ]);
 
-  const gate = fast.jobs['fast-integration-gate'];
+  const image = fast.jobs['test-image'];
 
-  assert.equal(gate.name, 'ci-v2-fast-terminal');
-  assert.equal(gate.if, 'always()');
+  assert.equal(image.needs, undefined);
+  assert.equal(
+    image.if,
+    "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' }}"
+  );
 
-  for (const name of [
-    'pr-fast-backend', 'backend',
-    'frontend', 'configuration', 'secrets',
-    'recovery-qualification',
-  ]) {
-    assert.ok(gate.needs.includes(name), name);
-  }
+  assert.deepEqual(
+    image.strategy.matrix.component,
+    ['backend', 'frontend']
+  );
+
+  assert.equal(image['continue-on-error'], undefined);
+  assert.equal(
+    fast.jobs['test-pair']['continue-on-error'],
+    undefined
+  );
 });
 
 
-test('native recovery binds the requested source to the PR event before checkout', () => {
-  const guard = named('Verify trusted PR source before checkout');
-  const checkout = steps.find(
-    step => (step.uses || '').startsWith('actions/checkout@')
+test('native recovery binds manual source before checkout', () => {
+  const guard = named('Verify trusted manual source before checkout');
+  const checkout = steps.find(step =>
+    (step.uses || '').startsWith('actions/checkout@')
   );
 
   assert.ok(guard);
   assert.equal(steps[0], guard);
   assert.equal(steps[1], checkout);
   assert.equal(guard.shell, 'bash');
-
-  assert.deepEqual(guard.env, {
-    CALLER_EVENT_NAME: '${{ github.event_name }}',
-    CALLER_HEAD_SHA: '${{ github.event.pull_request.head.sha }}',
-    CALLER_BASE_REPOSITORY: '${{ github.event.pull_request.base.repo.full_name }}',
-    EXPECTED_REPOSITORY: '${{ github.repository }}',
-    REQUESTED_SOURCE_SHA: '${{ inputs.source_sha }}',
-  });
-
   assert.equal(guard.if, undefined);
   assert.equal(guard['continue-on-error'], undefined);
 
+  assert.deepEqual(guard.env, {
+    CALLER_EVENT_NAME: '${{ github.event_name }}',
+    CALLER_HEAD_SHA: '${{ github.sha }}',
+    CALLER_REF: '${{ github.ref }}',
+    CALLER_REF_PROTECTED: '${{ github.ref_protected }}',
+    REQUESTED_SOURCE_SHA: '${{ inputs.source_sha }}',
+  });
+
   const { spawnSync } = require('node:child_process');
   const sha = 'a'.repeat(40);
-  const repo = 'fixture/repository';
 
   const valid = {
-    CALLER_EVENT_NAME: 'pull_request',
+    CALLER_EVENT_NAME: 'workflow_dispatch',
     CALLER_HEAD_SHA: sha,
-    CALLER_BASE_REPOSITORY: repo,
-    EXPECTED_REPOSITORY: repo,
+    CALLER_REF: 'refs/heads/test',
+    CALLER_REF_PROTECTED: 'true',
     REQUESTED_SOURCE_SHA: sha,
   };
 
   function execute(overrides) {
     const result = spawnSync('bash', ['-c', guard.run], {
-      env: {
-        ...process.env,
-        ...valid,
-        ...overrides,
-      },
+      env: { ...process.env, ...valid, ...overrides },
       encoding: 'utf8',
       timeout: 5000,
     });
-
     assert.ifError(result.error);
     assert.equal(result.signal, null);
     return result;
   }
 
-  assert.equal(execute({}).status, 0);
+  for (const branch of ['refs/heads/test', 'refs/heads/main']) {
+    const result = execute({ CALLER_REF: branch });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /PASS:/);
+  }
 
   const rejected = [
-    ['different valid SHA', {
-      REQUESTED_SOURCE_SHA: 'b'.repeat(40),
-    }],
-    ['missing caller HEAD', {
-      CALLER_HEAD_SHA: '',
-    }],
-    ['malformed requested SHA', {
-      REQUESTED_SOURCE_SHA: 'not-a-commit',
-    }],
-    ['malformed matching SHAs', {
-      CALLER_HEAD_SHA: 'invalid',
-      REQUESTED_SOURCE_SHA: 'invalid',
-    }],
-    ['matching SHA too short', {
-      CALLER_HEAD_SHA: 'a'.repeat(39),
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39),
-    }],
-    ['matching SHA too long', {
-      CALLER_HEAD_SHA: 'a'.repeat(41),
-      REQUESTED_SOURCE_SHA: 'a'.repeat(41),
-    }],
-    ['matching SHA with non-hex character', {
-      CALLER_HEAD_SHA: 'a'.repeat(39) + 'g',
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39) + 'g',
-    }],
-    ['matching SHA with newline', {
-      CALLER_HEAD_SHA: 'a'.repeat(39) + '\n',
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39) + '\n',
-    }],
-    ['matching SHA with space', {
-      CALLER_HEAD_SHA: 'a'.repeat(39) + ' ',
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39) + ' ',
-    }],
-    ['uppercase SHA', {
-      CALLER_HEAD_SHA: sha.toUpperCase(),
-      REQUESTED_SOURCE_SHA: sha.toUpperCase(),
-    }],
-    ['empty requested SHA', {
-      REQUESTED_SOURCE_SHA: '',
-    }],
-    ['push event', {
-      CALLER_EVENT_NAME: 'push',
-    }],
-    ['dispatch event', {
-      CALLER_EVENT_NAME: 'workflow_dispatch',
-    }],
-    ['pull_request_target event', {
-      CALLER_EVENT_NAME: 'pull_request_target',
-    }],
-    ['wrong repository', {
-      CALLER_BASE_REPOSITORY: 'fixture/another-repository',
-    }],
-    ['missing repository', {
-      EXPECTED_REPOSITORY: '',
-      CALLER_BASE_REPOSITORY: '',
-    }],
+    { REQUESTED_SOURCE_SHA: 'b'.repeat(40) },
+    { CALLER_HEAD_SHA: '' },
+    { REQUESTED_SOURCE_SHA: '' },
+    { CALLER_REF: 'refs/heads/feature' },
+    { CALLER_REF: 'refs/tags/v1.0.0' },
+    { CALLER_REF: '' },
+    { CALLER_REF_PROTECTED: 'false' },
+    { CALLER_REF_PROTECTED: '' },
+    { CALLER_EVENT_NAME: 'push' },
+    { CALLER_EVENT_NAME: 'pull_request' },
+    { CALLER_EVENT_NAME: 'pull_request_target' },
+    { CALLER_EVENT_NAME: 'workflow_call' },
   ];
 
-  for (const [name, overrides] of rejected) {
-    const result = execute(overrides);
-    assert.notEqual(result.status, 0, name);
-    assert.doesNotMatch(result.stdout, /PASS:/, name);
+  for (const value of [
+    'invalid', 'a'.repeat(39), 'a'.repeat(41),
+    'a'.repeat(39) + 'g',
+    'a'.repeat(39) + '\n',
+    'a'.repeat(39) + ' ',
+    sha.toUpperCase(),
+  ]) {
+    rejected.push({
+      CALLER_HEAD_SHA: value,
+      REQUESTED_SOURCE_SHA: value,
+    });
   }
-});
 
+  for (const overrides of rejected) {
+    const result = execute(overrides);
+    assert.notEqual(result.status, 0, JSON.stringify(overrides));
+    assert.doesNotMatch(result.stdout, /PASS:/);
+  }
+
+  for (const item of [job, scenarioJob]) {
+    const check = item.steps.find(step =>
+      (step.uses || '').startsWith('actions/checkout@')
+    );
+    assert.equal(check.with.ref, '${{ github.sha }}');
+    assert.equal(check.with['persist-credentials'], false);
+  }
+
+  const scenarioGuard = scenarioNamed('Verify exact scenario checkout');
+  assert.equal(
+    scenarioGuard.env.REQUESTED_SOURCE_SHA,
+    '${{ inputs.source_sha }}'
+  );
+  assert.match(
+    scenarioGuard.run,
+    /test "\$EXPECTED_SOURCE_SHA" = "\$REQUESTED_SOURCE_SHA"/
+  );
+});
 
 test('native recovery verifies exact backend context immediately before build', () => {
   const context = steps.find(step => step.id === 'context');
@@ -414,7 +416,7 @@ test('native recovery verifies exact backend context immediately before build', 
 
   assert.equal(
     context.env.EXPECTED_SOURCE_SHA,
-    '${{ github.event.pull_request.head.sha }}'
+    '${{ github.sha }}'
   );
 
   assert.equal(
@@ -445,11 +447,7 @@ test('native recovery verifies exact backend context immediately before build', 
 
   assert.equal(upload.with['if-no-files-found'], 'error');
 
-  const commands = read('ci-v2-fast.yml')
-    .jobs['pr-fast-backend'].steps
-    .map(step => step.run || '').join('\n');
 
-  assert.match(commands, /python3 -B scripts\/ci\/test-recovery-context\.py/);
 });
 
 
@@ -465,7 +463,7 @@ test('runtime OCI binding rejects substituted images', () => {
 
   assert.equal(
     guard.env.EXPECTED_SOURCE_SHA,
-    '${{ github.event.pull_request.head.sha }}'
+    '${{ github.sha }}'
   );
 
   const smoke = named(
@@ -578,74 +576,16 @@ test('runtime OCI binding rejects substituted images', () => {
 });
 
 
-test('Fast CI invokes Native Recovery directly and only for pull requests', () => {
-  const fast = read('ci-v2-fast.yml');
-  const call = fast.jobs['recovery-qualification'];
-  const gate = fast.jobs['fast-integration-gate'];
-
-  assert.deepEqual(call, {
-    needs: 'recovery-scope',
-    if: "github.event_name == 'pull_request' && needs.recovery-scope.outputs.mode == 'full'",
-    uses: './.github/workflows/recovery-native.yml',
-    with: {
-      source_sha: '${{ github.event.pull_request.head.sha }}',
-    },
-    permissions: { contents: 'read', packages: 'read', attestations: 'read' },
-  });
-
-  assert.deepEqual(new Set(gate.needs), new Set([
-    'sec02-provenance',
-    'recovery-scope',
-    'merge-reuse',
-    'pr-fast-backend',
-    'backend',
-    'frontend',
-    'configuration',
-    'secrets',
-    'recovery-qualification',
-  ]));
-
-  assert.equal(gate.name, 'ci-v2-fast-terminal');
-  assert.equal(gate.if, 'always()');
-  assert.equal(gate['continue-on-error'], undefined);
-
-  const job = workflow.jobs['native-recovery'];
-
-  assert.equal(job.uses, undefined);
-  assert.equal(job['continue-on-error'], undefined);
-});
-
-
-test('TEST publication survives an intentionally skipped PR-only recovery job', () => {
+test('TEST manifest requires successful image publication', () => {
   const jobs = read('ci-v2-fast.yml').jobs;
-
-  assert.equal(
-    jobs['recovery-qualification'].if,
-    "github.event_name == 'pull_request' && needs.recovery-scope.outputs.mode == 'full'"
-  );
-
-  assert.equal(jobs['fast-integration-gate'].if, 'always()');
-
-  assert.equal(jobs['test-image'].needs, 'fast-integration-gate');
-
-  assert.equal(
-    jobs['test-image'].if,
-    "${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/test' && needs.fast-integration-gate.result == 'success' }}"
-  );
 
   assert.equal(jobs['test-pair'].needs, 'test-image');
 
   assert.equal(
     jobs['test-pair'].if,
-    "${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}"
+    "${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' && needs.test-image.result == 'success' }}"
   );
 
-  assert.deepEqual(
-    jobs['test-image'].strategy.matrix.component,
-    ['backend', 'frontend']
-  );
-
-  assert.equal(jobs['test-image']['continue-on-error'], undefined);
   assert.equal(jobs['test-pair']['continue-on-error'], undefined);
 });
 
@@ -671,22 +611,22 @@ test('TEST pair exposes the identity of the actual uploaded manifest', () => {
   assert.equal(upload.with['if-no-files-found'], 'error');
 });
 
-test('TEST publication terminal is push-only and checks the entire chain', () => {
+test('TEST publication terminal is manual-only and checks the entire chain', () => {
   const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
 
   assert.equal(gate.name, 'test-publication-terminal');
 
   assert.equal(
     gate.if,
-    "${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/test' }}"
+    "${{ always() }}"
   );
 
   assert.deepEqual(
     gate.needs,
-    ['fast-integration-gate', 'test-image', 'test-pair']
+    ['test-image', 'test-pair']
   );
 
-  assert.deepEqual(gate.permissions, {});
+  assert.deepEqual(gate.permissions, { contents: 'read', actions: 'read' });
   assert.equal(gate['continue-on-error'], undefined);
 
   const step = gate.steps[0];
@@ -694,7 +634,6 @@ test('TEST publication terminal is push-only and checks the entire chain', () =>
   assert.equal(step.shell, 'bash');
 
   assert.deepEqual(step.env, {
-    GATE_RESULT: '${{ needs.fast-integration-gate.result }}',
     IMAGE_RESULT: '${{ needs.test-image.result }}',
     PAIR_RESULT: '${{ needs.test-pair.result }}',
     MANIFEST_SHA256: '${{ needs.test-pair.outputs.manifest_sha256 }}',
@@ -708,7 +647,6 @@ test('TEST publication terminal executes successfully only with complete evidenc
   const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
 
   const valid = {
-    GATE_RESULT: 'success',
     IMAGE_RESULT: 'success',
     PAIR_RESULT: 'success',
     MANIFEST_SHA256: 'a'.repeat(64),
@@ -734,9 +672,9 @@ test('TEST publication terminal executes successfully only with complete evidenc
   const success = execute({});
 
   assert.equal(success.status, 0);
-  assert.match(success.stdout, /PASS: complete TEST publication/);
+  assert.match(success.stdout, /PASS: TEST publication inputs validated/);
 
-  for (const key of ['GATE_RESULT', 'IMAGE_RESULT', 'PAIR_RESULT']) {
+  for (const key of ['IMAGE_RESULT', 'PAIR_RESULT']) {
     for (const state of ['failure', 'skipped', 'cancelled', '']) {
       const result = execute({ [key]: state });
 
@@ -760,23 +698,97 @@ test('TEST publication terminal executes successfully only with complete evidenc
   }
 });
 
-
-test('Native Recovery routing uses the exact base policy, never candidate policy', () => {
+test('manual TEST publication validates protected HEAD before OCI writes', () => {
   const fast = read('ci-v2-fast.yml');
-  const route = fast.jobs['recovery-scope'];
-  const gate = fast.jobs['fast-integration-gate'];
 
-  assert.deepEqual(route.permissions, { contents: 'read' });
-  assert.equal(route.steps[0].with['fetch-depth'], 0);
-  assert.equal(route.steps[0].with['persist-credentials'], false);
+  assert.deepEqual(Object.keys(fast.on), ['workflow_dispatch']);
+  assert.equal(fast.on.workflow_dispatch.inputs.commit.required, true);
+  assert.equal(fast.on.workflow_dispatch.inputs.commit.type, 'string');
+  assert.equal(fast.concurrency['cancel-in-progress'], false);
 
-  const step = route.steps.find(item => item.id === 'classify');
+  for (const name of ['test-image', 'test-pair']) {
+    const job = fast.jobs[name];
 
-  assert.equal(step.env.GIT_NO_REPLACE_OBJECTS, '1');
-  assert.ok(step.run.includes("base + ':scripts/ci/ci-v3-recovery-scope.py'"));
-  assert.ok(step.run.includes("mode = 'full'"));
-  assert.ok(step.run.includes("pr['base']['ref'] == 'test'"));
-  assert.ok(step.run.includes('input=policy.stdout'));
-  assert.ok(step.run.includes("actual != head"));
-  assert.ok(gate.needs.includes('recovery-scope'));
+    assert.match(job.if, /workflow_dispatch/);
+    assert.match(job.if, /refs\/heads\/test/);
+    assert.equal(job.permissions.actions, 'read');
+
+    const index = job.steps.findIndex(step =>
+      (step.run || '').includes('scripts/ci/ci-v2-candidate.py')
+    );
+
+    assert.ok(index >= 0, name);
+
+    const verification = job.steps[index];
+
+    assert.match(verification.run, /branches\/test/);
+    assert.match(verification.run, /head_sha=\$GITHUB_SHA/);
+    assert.match(verification.run, /--dispatch-sha "\$GITHUB_SHA"/);
+    assert.match(verification.run, /--run-id "\$GITHUB_RUN_ID"/);
+    assert.match(verification.run, /--runs /);
+    assert.equal(verification['continue-on-error'], undefined);
+    assert.equal(verification.if, undefined);
+
+    if (name === 'test-image') {
+      const build = job.steps.findIndex(step =>
+        (step.uses || '').startsWith('docker/build-push-action@')
+      );
+      const login = job.steps.findIndex(step =>
+        (step.uses || '').startsWith('docker/login-action@')
+      );
+
+      assert.ok(index < login && login < build);
+    } else {
+      assert.match(verification.run, /test-channel\.py create/);
+    }
+  }
+
+  assert.equal(fast.jobs['test-publication-gate'].if, '${{ always() }}');
+  assert.deepEqual(
+    fast.jobs['test-publication-gate'].needs,
+    ['test-image', 'test-pair']
+  );
+});
+
+test('TEST terminal revalidates the actual publication before PASS', () => {
+  const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
+
+  assert.equal(gate.steps.length, 4);
+  assert.equal(gate.steps[1].with.ref, '${{ github.sha }}');
+  assert.equal(gate.steps[1].with['persist-credentials'], false);
+
+  const download = gate.steps[2];
+  assert.equal(download.with.name, 'test-channel-${{ github.run_attempt }}');
+  assert.equal(download.with.path, 'terminal-evidence');
+
+  const final = gate.steps[3];
+
+  assert.equal(final.if, undefined);
+  assert.equal(final['continue-on-error'], undefined);
+  assert.equal(final.env.GH_TOKEN, '${{ github.token }}');
+
+  for (const required of [
+    'test-channel.py check',
+    'validate_terminal_artifact',
+    'validate_publication_inventory',
+    'validate_dispatch',
+    'actions/runs/$GITHUB_RUN_ID/artifacts',
+    'actions/workflows/ci-v2-fast.yml/runs',
+    'branches/test',
+    'GITHUB_RUN_ATTEMPT',
+    'MANIFEST_SHA256',
+    'ARTIFACT_ID',
+  ]) {
+    assert.ok(final.run.includes(required), required);
+  }
+
+  assert.ok(
+    final.run.lastIndexOf('validate_dispatch') <
+    final.run.lastIndexOf('PASS: complete TEST publication')
+  );
+
+  assert.doesNotMatch(
+    gate.steps[0].run,
+    /PASS: complete TEST publication/
+  );
 });

@@ -17,13 +17,29 @@ concurrency:
   cancel-in-progress: false
 jobs:
   validate:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       tag_object: ${{ steps.source.outputs.tag_object }}
     steps:
+      - name: Require manual RELEASE from protected MAIN
+        shell: bash
+        env:
+          CALLER_EVENT: ${{ github.event_name }}
+          CALLER_REF: ${{ github.ref }}
+          CALLER_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CALLER_EVENT" != workflow_dispatch ||
+                "$CALLER_REF" != refs/heads/main ||
+                "$CALLER_PROTECTED" != true ]]; then
+            echo "BLOCKED: RELEASE requires protected MAIN manual dispatch" >&2
+            exit 1
+          fi
+
+          echo "PASS: RELEASE dispatch source"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
@@ -100,6 +116,37 @@ jobs:
           path: qualified
       - id: names
         run: echo "repository=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image-scan-backend-${{ github.run_attempt }}
+          path: release-scan-evidence/image-scan-backend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image-scan-frontend-${{ github.run_attempt }}
+          path: release-scan-evidence/image-scan-frontend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: production-binding-backend-${{ github.run_attempt }}
+          path: release-scan-evidence/production-binding-backend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: production-binding-frontend-${{ github.run_attempt }}
+          path: release-scan-evidence/production-binding-frontend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: support-image-postgres-${{ github.run_attempt }}
+          path: release-scan-evidence/support-image-postgres
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: support-image-ingress-${{ github.run_attempt }}
+          path: release-scan-evidence/support-image-ingress
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: support-image-buildkit-${{ github.run_attempt }}
+          path: release-scan-evidence/support-image-buildkit
+      - name: Require RELEASE qualification v3
+        run: |
+          python3 -c 'import json; q=json.load(open("qualified/production-qualification.json")); assert q["format"]=="homecloud-production-qualification-v3", "Unexpected qualification contract"'
       - name: Verify same-run qualified archives before registry access
         env:
           REPOSITORY: ${{ steps.names.outputs.repository }}
@@ -179,34 +226,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/ci/release.py create --tag "$TAG" --commit "$COMMIT" --repository "$REPOSITORY" --backend "$BACKEND_DIGEST" --frontend "$FRONTEND_DIGEST" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --qualification qualified/production-qualification.json --output release-lock.json
-      - name: Scan exact published digests before any draft is created
-        env:
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ github.token }}
-          REPOSITORY: ${{ steps.names.outputs.repository }}
-          BACKEND_DIGEST: ${{ steps.publish.outputs.backend }}
-          FRONTEND_DIGEST: ${{ steps.publish.outputs.frontend }}
+      - name: Revalidate original scan evidence and exact registry manifests
         run: |
-          set +e
-          sh scripts/ci/scan-image.sh "$RUNNER_TEMP/homecloud-trivy/trivy" remote "ghcr.io/$REPOSITORY/backend@$BACKEND_DIGEST" image-backend.json
-          backend_result=$?
-          sh scripts/ci/scan-image.sh "$RUNNER_TEMP/homecloud-trivy/trivy" remote "ghcr.io/$REPOSITORY/frontend@$FRONTEND_DIGEST" image-frontend.json
-          frontend_result=$?
-          postgres=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')
-          ingress=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["ingress"])')
-          sh scripts/ci/scan-image.sh "$RUNNER_TEMP/homecloud-trivy/trivy" remote "$postgres" image-postgres.json
-          postgres_result=$?
-          sh scripts/ci/scan-image.sh "$RUNNER_TEMP/homecloud-trivy/trivy" remote "$ingress" image-ingress.json
-          ingress_result=$?
-          set -e
-          test "$backend_result" -eq 0 && test "$frontend_result" -eq 0 && test "$postgres_result" -eq 0 && test "$ingress_result" -eq 0
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: release-image-scan-${{ github.run_attempt }}
-          path: image-*.json
-          if-no-files-found: error
-          retention-days: 90
+          python3 scripts/ci/policy-coverage.py --directory release-scan-evidence --source "$COMMIT" --profile release --contract v3 --output "$RUNNER_TEMP/rechecked-qualification.json"
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/ci")
+          import release
+          original = json.loads(Path("qualified/production-qualification.json").read_text())
+          current = json.loads(Path(os.environ["RUNNER_TEMP"], "rechecked-qualification.json").read_text())
+          if current != original:
+              raise ValueError("Original qualification differs from revalidated scan evidence")
+          lock = json.loads(Path("release-lock.json").read_text())
+          release.shape(lock)
+          if lock["production_qualification"] != current:
+              raise ValueError("Release lock differs from revalidated qualification")
+          references = json.loads(Path("scripts/ci/production-images.lock.json").read_text())
+          release.verify_support_manifests(
+              current, references,
+              Path(os.environ["RUNNER_TEMP"], "registry-auth.json"),
+          )
+          print("PASS: original exact-artifact scan evidence remains valid")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-lock-${{ github.run_attempt }}
@@ -252,7 +294,12 @@ jobs:
 
           ## Квалификация
           Исходный commit: $COMMIT.
-          Тесты, Compose, dependency и secret gates успешно выполнены в текущем CI run.
+          Предусмотренные релизным workflow проверки Compose, installer contract, runtime smoke, dependency и secret gates успешно выполнены.
+          Полные backend unit/integration и frontend unit suites выполняются отдельно при разработке и приёмке.
+          Квалификация v3 охватывает четыре production runtime образа и BuildKit.
+          Полное покрытие временных CI environments и cached build stages не заявляется.
+          Полная матрица Backup/Restore E2E не входит в обязательную публикацию.
+          Эти испытания выполняются отдельно при профильной приёмке.
           Linux/amd64 backend/frontend опубликованы в GHCR и проверены по digest и OCI revision.
           Неизменяемые ссылки и source contract записаны в release-lock.json.
           release-lock.json подписан ключом релизов Ed25519: подпись release-lock.json.sig,

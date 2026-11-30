@@ -92,7 +92,7 @@ def fixture_deployment_hashes():
 
 
 def make_lock(tag='v1.2.0', migrations=('20260101000000Init',),
-              commit=None, source_files=None):
+              commit=None, source_files=None, v3=False):
     commit = commit or hashlib.sha256(('commit:' + tag).encode()).hexdigest()[:40]
     hashes = dict(
         fixture_deployment_hashes()
@@ -144,6 +144,47 @@ def make_lock(tag='v1.2.0', migrations=('20260101000000Init',),
             } for role in ('backend', 'frontend')
         },
     }
+    if v3:
+        digest = 'sha256:' + 'b' * 64
+
+        def artifact(role):
+            return dict(
+                format='homecloud-qualified-artifact-v1',
+                role=role,
+                source_commit=commit,
+                platform='linux/amd64',
+                production='NO_GO',
+                binding='ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED',
+                gate='PASS',
+                findings={'LOW': 2},
+                **{key: digest for key in (
+                    'archive_sha256', 'platform_digest',
+                    'config_digest', 'scan_sha256',
+                )},
+            )
+
+        lock['production_qualification'].update(
+            format=worker.QUALIFICATION_V3_FORMAT,
+            policy=worker.QUALIFICATION_V3_POLICY,
+            production='NO_GO',
+            errors=[],
+            runtime={
+                role: artifact(role)
+                for role in ('backend', 'frontend', 'postgres', 'ingress')
+            },
+            build={'buildkit': artifact('buildkit')},
+        )
+
+        for role, image in lock['images'].items():
+            image['provenance_verification'].update(
+                platform_digest=digest,
+                statement_digest=digest,
+                commit=commit,
+                version=tag,
+                repository=image['repository'],
+                signature='UNSIGNED',
+            )
+
     lock['manifest_sha256'] = hashlib.sha256(
         worker.canonical(dict(lock)).encode()).hexdigest()
     payload = (json.dumps(lock, indent=2, ensure_ascii=False) + '\n').encode()
@@ -2440,10 +2481,16 @@ class InstallTests(WorkerCase):
         self.assertEqual(deps.compose_calls, [])
 
     def test_happy_path_installs_signed_release(self):
+        self.check_signed_release_install(v3=False)
+
+    def test_happy_path_installs_signed_v3_release(self):
+        self.check_signed_release_install(v3=True)
+
+    def check_signed_release_install(self, v3):
         self.write_env()
         self.write_installed_lock(tag='v1.1.0')
         with tempfile.TemporaryDirectory() as directory:
-            lock, payload = make_lock(tag='v1.2.0')
+            lock, payload = make_lock(tag='v1.2.0', v3=v3)
             signature = release_py_sign(payload, directory)  # подпись настоящим CI
             self.write_request(lock['manifest_sha256'])
             deps = FakeDeps(github_routes(payload, signature))
@@ -2845,6 +2892,68 @@ class ArchiveTests(WorkerCase):
         with self.assertRaises(worker.Refusal):
             worker.archive(FakeDeps())
         self.assertTrue((self.base / 'status' / 'current.json').exists())
+
+
+class QualificationCompatibilityTests(unittest.TestCase):
+    def rehash(self, lock):
+        lock.pop('manifest_sha256', None)
+        lock['manifest_sha256'] = hashlib.sha256(
+            worker.canonical(lock).encode()
+        ).hexdigest()
+
+    def test_accepts_v2_and_v3(self):
+        for v3 in (False, True):
+            with self.subTest(v3=v3):
+                lock, _ = make_lock(v3=v3)
+                worker.validate_lock(lock)
+
+    def test_v3_refuses_invalid_evidence(self):
+        mutations = (
+            lambda q: q.update(format='unknown'),
+            lambda q: q.update(status='BLOCKED'),
+            lambda q: q.update(policy='unknown'),
+            lambda q: q.update(errors=['missing']),
+            lambda q: q['ci'].update(attempt='2'),
+            lambda q: q['runtime'].pop('postgres'),
+            lambda q: q['build'].pop('buildkit'),
+            lambda q: q['runtime']['backend'].update(
+                findings={'HIGH': 1}),
+            lambda q: q['runtime']['ingress'].update(
+                findings={'CRITICAL': 1}),
+            lambda q: q['runtime']['backend'].update(
+                findings={'HIGH': -1}),
+            lambda q: q['runtime']['backend'].update(
+                findings={'HIGH': False}),
+            lambda q: q['runtime']['backend'].update(
+                binding='UNVERIFIED'),
+            lambda q: q['runtime']['frontend'].update(
+                platform_digest='sha256:' + 'f' * 64),
+        )
+
+        for index, mutate in enumerate(mutations):
+            with self.subTest(case=index):
+                lock, _ = make_lock(v3=True)
+                mutate(lock['production_qualification'])
+                self.rehash(lock)
+
+                with self.assertRaises(worker.Refusal):
+                    worker.validate_lock(lock)
+
+    def test_v3_refuses_provenance_mismatch(self):
+        for key, value in (
+            ('platform_digest', 'sha256:' + 'f' * 64),
+            ('statement_digest', 'bad'),
+            ('commit', 'f' * 40),
+            ('version', 'v9.9.9'),
+            ('signature', 'SIGNED'),
+        ):
+            with self.subTest(key=key):
+                lock, _ = make_lock(v3=True)
+                lock['images']['backend']['provenance_verification'][key] = value
+                self.rehash(lock)
+
+                with self.assertRaises(worker.Refusal):
+                    worker.validate_lock(lock)
 
 
 if __name__ == '__main__':

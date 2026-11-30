@@ -171,8 +171,119 @@ def qualification(value, commit, run_id=None, attempt=None):
     return value
 
 
+
+QUALIFICATION_V3_FORMAT = 'homecloud-production-qualification-v3'
+QUALIFICATION_V3_POLICY = 'OWNER_APPROVED_RUNTIME_ARTIFACTS_V3_NO_CVE_EXCEPTIONS'
+
+
+def qualification_v3(value, commit, run_id=None, attempt=None):
+    """Validate reduced exact-artifact coverage without claiming v2 coverage."""
+    require(type(value) is dict, 'invalid v3 qualification')
+    require(set(value) == {
+        'format', 'qualification_profile', 'source_commit', 'ci',
+        'status', 'coverage', 'policy', 'production', 'errors',
+        'runtime', 'build',
+    }, 'invalid v3 qualification fields')
+
+    require(value['format'] == QUALIFICATION_V3_FORMAT,
+            'invalid v3 qualification format')
+    require(value['qualification_profile'] == 'release',
+            'qualification is not release-profile evidence')
+    require(isinstance(commit, str) and SHA.fullmatch(commit)
+            and value['source_commit'] == commit,
+            'qualification/source mismatch')
+
+    ci = value['ci']
+    require(type(ci) is dict and set(ci) == {'run_id', 'attempt'}
+            and all(type(ci[key]) is str
+                    and re.fullmatch(r'[1-9][0-9]*', ci[key])
+                    for key in ('run_id', 'attempt')),
+            'invalid qualification run identity')
+
+    if run_id is not None or attempt is not None:
+        require(ci == dict(run_id=run_id, attempt=attempt),
+                'qualification/run mismatch')
+
+    require(value['status'] == 'PASS'
+            and value['coverage'] == 'COVERED',
+            'qualification blocked or incomplete')
+
+    require(value['policy'] == QUALIFICATION_V3_POLICY
+            and value['production'] == 'NO_GO'
+            and value['errors'] == [],
+            'unexpected v3 qualification policy')
+
+    for group, roles in (
+        ('runtime', RUNTIME),
+        ('build', {'buildkit'}),
+    ):
+        artifacts = value[group]
+        require(type(artifacts) is dict
+                and set(artifacts) == roles,
+                'incomplete v3 qualification: ' + group)
+
+        for role, item in artifacts.items():
+            label = group + '/' + role
+
+            require(type(item) is dict
+                    and item.get('format') ==
+                        'homecloud-qualified-artifact-v1'
+                    and item.get('role') == role
+                    and item.get('source_commit') == commit
+                    and item.get('platform') == 'linux/amd64'
+                    and item.get('production') == 'NO_GO'
+                    and item.get('binding') ==
+                        'ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED'
+                    and item.get('gate') == 'PASS',
+                    'invalid qualified artifact: ' + label)
+
+            require(all(
+                type(item.get(key)) is str
+                and DIGEST.fullmatch(item[key])
+                for key in (
+                    'archive_sha256', 'platform_digest',
+                    'config_digest', 'scan_sha256',
+                )
+            ), 'invalid bound digest: ' + label)
+
+            findings = item.get('findings')
+            require(type(findings) is dict
+                    and set(findings) <= {
+                        'UNKNOWN', 'LOW', 'MEDIUM',
+                        'HIGH', 'CRITICAL',
+                    }
+                    and all(type(count) is int and count >= 0
+                            for count in findings.values()),
+                    'invalid vulnerability findings: ' + label)
+
+            require(findings.get('HIGH', 0) == 0
+                    and findings.get('CRITICAL', 0) == 0,
+                    'qualified artifact has high/critical: ' + label)
+
+    return value
+
+
+def qualification_for_release(value, commit, run_id=None, attempt=None):
+    """Dispatch only explicitly supported qualification contracts."""
+    require(type(value) is dict, 'invalid production qualification')
+
+    if value.get('format') == QUALIFICATION_V3_FORMAT:
+        return qualification_v3(
+            value, commit, run_id, attempt
+        )
+
+    require(
+        value.get('format') == 'homecloud-production-qualification-v2',
+        'unsupported qualification format'
+    )
+
+    return qualification(
+        value, commit, run_id, attempt
+    )
+
+
 def verify_qualified(args):
-    value = qualification(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
+    value = qualification_for_release(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
     require(TAG.fullmatch(args.tag) and REPO.fullmatch(args.repository), 'invalid candidate source')
     spec = importlib.util.spec_from_file_location('oci_scan_binding', Path(__file__).with_name('oci-scan-binding.py'))
     binding = importlib.util.module_from_spec(spec)
@@ -283,7 +394,7 @@ def shape(value):
     for role, ref in value['base_images'].items():
         require(bool(re.fullmatch(r'docker.io/library/'+role+r':[A-Za-z0-9_.-]+@sha256:[a-f0-9]{64}', ref)), 'unpinned base image')
     require(set(value['images']) == {'backend', 'frontend'}, 'full image pair required')
-    qualified = qualification(value['production_qualification'], value['commit'], value['ci']['run_id'], value['ci']['attempt'])
+    qualified = qualification_for_release(value['production_qualification'], value['commit'], value['ci']['run_id'], value['ci']['attempt'])
     for role, image in value['images'].items():
         require(image['repository'] == 'ghcr.io/'+value['repository']+'/'+role, 'unexpected registry')
         require(bool(DIGEST.fullmatch(image['digest'])), 'immutable digest required')
@@ -300,11 +411,57 @@ def shape(value):
     require(value['manifest_sha256'] == identity(value), 'manifest checksum mismatch')
 
 
+def verify_support_manifests(qualified, references, authfile):
+    """Recheck the exact already-qualified support manifests."""
+    for role, group in (
+        ('postgres', 'runtime'),
+        ('ingress', 'runtime'),
+        ('buildkit', 'build'),
+    ):
+        reference = references[role]
+
+        require(type(reference) is str
+                and reference.count('@') == 1,
+                'invalid support image reference: ' + role)
+
+        name, expected = reference.rsplit('@', 1)
+
+        require(bool(name) and DIGEST.fullmatch(expected),
+                'invalid support image digest: ' + role)
+
+        require(
+            qualified[group][role]['platform_digest'] == expected,
+            'support qualification digest mismatch: ' + role,
+        )
+
+        # Remove optional tag, retain immutable digest.
+        if ':' in name.rsplit('/', 1)[-1]:
+            name = name.rsplit(':', 1)[0]
+
+        source = name + '@' + expected
+
+        raw = subprocess.check_output(
+            [
+                'skopeo', 'inspect', '--raw',
+                '--authfile', str(authfile),
+                'docker://' + source,
+            ],
+            timeout=90,
+        )
+
+        require(
+            'sha256:' + hashlib.sha256(raw).hexdigest() == expected,
+            'registry support manifest digest mismatch: ' + role,
+        )
+
+        print('PASS: exact support registry manifest', role, expected)
+
+
 def create(args):
     verify_tag(args.tag, args.commit)
     require(bool(REPO.fullmatch(args.repository)), 'invalid repository')
     require(args.run_id.isdigit() and args.attempt.isdigit(), 'invalid run provenance')
-    qualified = qualification(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
+    qualified = qualification_for_release(json.loads(Path(args.qualification).read_text()), args.commit, args.run_id, args.attempt)
     images = {}
     for role in ('backend', 'frontend'):
         digest = getattr(args, role)

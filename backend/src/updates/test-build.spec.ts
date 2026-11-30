@@ -65,21 +65,47 @@ describe("TEST channel read-only discovery", () => {
   let original: typeof fetch;
   let current = manifest();
   let branchProtected = true;
+  let publicationEvent = "push";
+  let duplicateRun = false;
+  let incompleteInventory = false;
+  let runCountOverride: { value: unknown } | undefined;
+  let artifactCount: unknown;
+  let observedArtifactId: unknown;
   let archive: Buffer;
   const installed = { version: oldSha.slice(0, 7), gitSha: oldSha, schemaMigrations: ["MigrationOne"] };
   beforeEach(() => {
     original = global.fetch;
     current = manifest();
     branchProtected = true;
+    publicationEvent = "push";
+    duplicateRun = false;
+    incompleteInventory = false;
+    runCountOverride = undefined;
+    artifactCount = 1;
+    observedArtifactId = artifactId;
     archive = zipManifest(current);
     global.fetch = jest.fn(async (input: string, init?: RequestInit): Promise<Response> => {
       const url = String(input);
       if (url.endsWith("/branches/test")) return Response.json({ protected: branchProtected, commit: { sha: nextSha } });
-      if (url.includes("/actions/runs?")) return Response.json({ workflow_runs: [{ id: 123,
-        head_sha: nextSha, head_branch: "test", event: "push", status: "completed", conclusion: "success",
-        path: ".github/workflows/ci-v2-fast.yml", run_attempt: 1 }] });
-      if (url.endsWith("/actions/runs/123/artifacts?per_page=100")) return Response.json({ artifacts: [{
-        id: artifactId, name: "test-channel-1", expired: false, workflow_run: { id: 123, head_sha: nextSha },
+      if (url.includes("/actions/runs?")) {
+        const run = {
+          id: 123, head_sha: nextSha, head_branch: "test",
+          event: publicationEvent, status: "completed",
+          conclusion: "success",
+          path: ".github/workflows/ci-v2-fast.yml", run_attempt: 1,
+        };
+        const items = duplicateRun
+          ? [run, { ...run, id: 124 }]
+          : [run];
+        return Response.json({
+          workflow_runs: items,
+          total_count: runCountOverride
+            ? runCountOverride.value
+            : items.length + Number(incompleteInventory),
+        });
+      }
+      if (url.endsWith("/actions/runs/123/artifacts?per_page=100")) return Response.json({ total_count: artifactCount, artifacts: [{
+        id: observedArtifactId, name: "test-channel-1", expired: false, workflow_run: { id: 123, head_sha: nextSha },
       }] });
       if (url.endsWith(`/actions/artifacts/${artifactId}/zip`)) return new Response(null, {
         status: 302, headers: { location: "https://productionresultssa30.blob.core.windows.net/result?sig=sample" },
@@ -104,6 +130,54 @@ describe("TEST channel read-only discovery", () => {
       changes: "", compatibility: "exact-migrations",
     });
   });
+  it("accepts a verified manual TEST publication", async () => {
+    publicationEvent = "workflow_dispatch";
+    expect(await discoverTestBuild(installed, "read-only", "")).toMatchObject({
+      gitSha: nextSha,
+      manifestSha256: current.manifest_sha256,
+    });
+  });
+  it("does not accept PR runs as TEST publications", async () => {
+    publicationEvent = "pull_request";
+    expect(await discoverTestBuild(installed, "read-only", "")).toBeNull();
+  });
+  it("rejects ambiguous TEST publications", async () => {
+    duplicateRun = true;
+    await expect(
+      discoverTestBuild(installed, "read-only", "")
+    ).rejects.toThrow("Invalid TEST");
+  });
+  it("rejects incomplete TEST run inventory", async () => {
+    incompleteInventory = true;
+    await expect(
+      discoverTestBuild(installed, "read-only", "")
+    ).rejects.toThrow("Invalid TEST");
+  });
+
+  it.each([undefined, null, true, "1", 0, 2, 1.5])(
+    "rejects invalid run count %s", async (value) => {
+      runCountOverride = { value };
+      await expect(discoverTestBuild(installed, "read-only", ""))
+        .rejects.toThrow("Invalid TEST");
+    }
+  );
+
+  it.each([undefined, null, true, "1", 0, 2, 1.5])(
+    "rejects invalid artifact count %s", async (value) => {
+      artifactCount = value;
+      await expect(discoverTestBuild(installed, "read-only", ""))
+        .rejects.toThrow("Invalid TEST");
+    }
+  );
+
+  it.each([true, "52", 0, -1, 1.5, 9007199254740992])(
+    "rejects invalid artifact ID %s", async (value) => {
+      observedArtifactId = value;
+      await expect(discoverTestBuild(installed, "read-only", ""))
+        .rejects.toThrow("Invalid TEST");
+    }
+  );
+
   it("returns a verified additive-migration TEST candidate", async () => {
     current = manifest([{ name: "MigrationTwo", file: "124-MigrationTwo.ts", sha256: "7".repeat(64) }]);
     archive = zipManifest(current);
