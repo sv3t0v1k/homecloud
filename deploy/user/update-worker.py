@@ -55,7 +55,42 @@ MAX_BODY = 2 * 1024 * 1024
 ASSET_HOSTS = ('release-assets.githubusercontent.com', 'objects.githubusercontent.com')
 
 
-USER_DEPLOYMENT_PATHS = ('docker-compose.yml', 'docker-compose.production.yml', 'docker-compose.production-updates.yml', 'deploy/user/install.sh', 'deploy/user/probe.py', 'deploy/user/generate.py', 'deploy/user/update-worker.py', 'deploy/user/bootstrap.py', 'deploy/user/bootstrap.sh', 'deploy/user/release-public.b64', 'deploy/user/systemd/homecloud-user-update.path', 'deploy/user/systemd/homecloud-user-update.service', 'deploy/user/systemd/homecloud-user-update-archive.service', 'deploy/user/systemd/homecloud-user-update-archive.timer', 'deploy/linux/preflight.py', 'deploy/linux/startup-gate.sh', 'deploy/ingress/19-validate-public-host.sh', 'deploy/ingress/default.conf.template', 'deploy/ingress/upgrade.conf')
+USER_DEPLOYMENT_PATHS = (
+    'docker-compose.yml',
+    'docker-compose.production.yml',
+    'docker-compose.production-updates.yml',
+    'deploy/user/install.sh',
+    'deploy/user/probe.py',
+    'deploy/user/generate.py',
+    'deploy/user/update-worker.py',
+    'deploy/user/bootstrap.py',
+    'deploy/user/bootstrap.sh',
+    'deploy/user/release-public.b64',
+    'deploy/user/systemd/homecloud-user-update.path',
+    'deploy/user/systemd/homecloud-user-update.service',
+    'deploy/user/systemd/homecloud-user-update-archive.service',
+    'deploy/user/systemd/homecloud-user-update-archive.timer',
+    'deploy/linux/preflight.py',
+    'deploy/linux/startup-gate.sh',
+    'deploy/ingress/19-validate-public-host.sh',
+    'deploy/ingress/default.conf.template',
+    'deploy/ingress/upgrade.conf',
+    'scripts/backup-production.py',
+    'scripts/backup-production.sh',
+    'scripts/backup.sh',
+    'scripts/backup-dump-structure.sh',
+    'scripts/restore.sh',
+    'scripts/restore-offsite.sh',
+    'scripts/restore_maintenance.py',
+    'scripts/restore_storage.py',
+    'scripts/recovery_config.py',
+    'scripts/recovery_storage.py',
+    'scripts/recovery-config.sh',
+    'scripts/recovery-storage.sh',
+    'scripts/recovery-pending.sql',
+    'scripts/reconcile.py',
+    'deploy/linux/maintenance-inhibit.py',
+)
 INSTALLER_ONLY_PATHS = ('deploy/user/bootstrap.py', 'deploy/user/bootstrap.sh', 'deploy/user/generate.py', 'deploy/user/install.sh', 'deploy/user/probe.py')
 RELEASE_EVIDENCE_DIR = '.homecloud-release'
 RELEASE_COMPOSE_FILES = (
