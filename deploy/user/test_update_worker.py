@@ -1567,7 +1567,7 @@ print("RECOVERY_CHILD_LOCKS_PASS")
         deps = RecoveryDeps(self)
 
         with worker.recovery_operation_window(deps) as admitted:
-            identity, descriptors = admitted
+            identity, descriptors, environment = admitted
 
             self.assertEqual(identity['channel'], 'release')
             self.assertEqual(len(descriptors), 2)
@@ -1646,6 +1646,208 @@ print("RECOVERY_CHILD_LOCKS_PASS")
 
         descriptors = worker.acquire_operation_locks()
         worker.release_operation_locks(descriptors)
+
+
+
+    def test_child_environment_is_exact_and_contains_no_secrets(self):
+        self.prepare_identity()
+
+        pollution = {
+            'DOCKER_HOST': 'ssh://foreign',
+            'DOCKER_CONTEXT': 'foreign',
+            'DOCKER_CONFIG': '/foreign',
+            'COMPOSE_FILE': '/foreign.yml',
+            'COMPOSE_PROJECT_NAME': 'foreign',
+            'COMPOSE_ENV_FILES': '/foreign.env',
+            'PYTHONPATH': '/foreign/python',
+            'BASH_ENV': '/foreign/bash',
+            'HOMECLOUD_ENV_FILE': '/foreign/recovery.env',
+            'BACKUP_DIR': '/foreign/backup',
+            'SKIP_RECONCILE': '1',
+            'DB_PASSWORD': 'ambient-secret',
+            'JWT_SECRET': 'ambient-jwt',
+        }
+
+        self.values['DB_PASSWORD'] = 'synthetic-db-secret'
+        self.values['JWT_SECRET'] = 'synthetic-jwt-secret'
+        self.write_values()
+
+        deps = RecoveryDeps(self)
+
+        with mock.patch.dict(os.environ, pollution):
+            with worker.recovery_operation_window(deps) as admitted:
+                identity, descriptors, environment = admitted
+
+                expected = {
+                    'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+                    'HOME': '/root',
+                    'LC_ALL': 'C',
+                    'PYTHONDONTWRITEBYTECODE': '1',
+                    'HOMECLOUD_CONFIG_MODE': 'user-recovery-v1',
+                    'HOMECLOUD_RECOVERY_ROOT': str(self.project),
+                    'HOMECLOUD_RECOVERY_RUNTIME_ENV':
+                        str(self.env_path),
+                    'HOMECLOUD_RECOVERY_RUNTIME_SHA256':
+                        hashlib.sha256(
+                            self.env_path.read_bytes()
+                        ).hexdigest(),
+                    'HOMECLOUD_RECOVERY_PROJECT':
+                        'homecloud-user',
+                    'HOMECLOUD_RECOVERY_MANIFEST_SHA256':
+                        identity['manifest_sha256'],
+                    'HOMECLOUD_RECOVERY_OPERATION_FD':
+                        str(descriptors[0]),
+                    'HOMECLOUD_RECOVERY_INSTALL_FD':
+                        str(descriptors[1]),
+                }
+
+                self.assertEqual(environment, expected)
+
+                for key in pollution:
+                    self.assertNotIn(key, environment)
+
+                for secret in (
+                    'ambient-secret',
+                    'ambient-jwt',
+                    'synthetic-db-secret',
+                    'synthetic-jwt-secret',
+                ):
+                    self.assertNotIn(secret, repr(environment))
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_real_child_receives_only_verified_environment(self):
+        self.prepare_identity()
+
+        probe = """
+import hashlib
+import json
+import os
+from pathlib import Path
+
+env = dict(os.environ)
+
+path = Path(env['HOMECLOUD_RECOVERY_RUNTIME_ENV'])
+
+assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+    env['HOMECLOUD_RECOVERY_RUNTIME_SHA256']
+)
+
+for key in (
+    'HOMECLOUD_RECOVERY_OPERATION_FD',
+    'HOMECLOUD_RECOVERY_INSTALL_FD',
+):
+    os.fstat(int(env[key]))
+
+print(json.dumps(env, sort_keys=True))
+"""
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            identity, descriptors, environment = admitted
+
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', '-S', '-c', probe],
+                env=environment,
+                cwd=self.project,
+                pass_fds=descriptors,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            self.assertEqual(
+                result.returncode, 0, result.stderr
+            )
+
+            actual = json.loads(result.stdout)
+
+            # macOS can add CoreFoundation encoding metadata
+            # during interpreter startup. No other additions
+            # are permitted, including on macOS.
+            if sys.platform == 'darwin':
+                if '__CF_USER_TEXT_ENCODING' in actual:
+                    self.assertNotIn(
+                        '__CF_USER_TEXT_ENCODING', environment
+                    )
+
+                    metadata = actual.pop(
+                        '__CF_USER_TEXT_ENCODING'
+                    )
+
+                    self.assertRegex(
+                        metadata,
+                        r'\A0x[0-9a-fA-F]+:0x[0-9a-fA-F]+:0x[0-9a-fA-F]+\Z',
+                    )
+
+            self.assertEqual(
+                set(actual) - set(environment),
+                set(),
+                'Unexpected child environment keys',
+            )
+
+            self.assertEqual(
+                set(environment) - set(actual),
+                set(),
+                'Missing child environment keys',
+            )
+
+            self.assertEqual(actual, environment)
+
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_release_operation_lock()
+
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_lock()
+
+    def test_runtime_change_during_admission_is_refused(self):
+        self.prepare_identity()
+
+        original = worker.verify_database_migrations
+
+        def changed_runtime(config, deps, installed):
+            original(config, deps, installed)
+
+            self.values['JWT_SECRET'] = 'changed-secret'
+            self.write_values()
+
+        deps = RecoveryDeps(self)
+
+        with mock.patch.object(
+            worker,
+            'verify_database_migrations',
+            side_effect=changed_runtime,
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'recovery runtime changed during admission',
+            ):
+                with worker.recovery_operation_window(deps):
+                    self.fail("Changed runtime was admitted")
+
+        self.assertEqual(deps.compose_calls, [])
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_public_admission_does_not_expose_environment(self):
+        self.prepare_identity()
+
+        result = worker.recovery_admission(
+            RecoveryDeps(self)
+        )
+
+        self.assertEqual(
+            set(result),
+            {
+                'channel',
+                'project',
+                'deployment_commit',
+                'installed_commit',
+                'manifest_sha256',
+            },
+        )
 
 
 class InstallTests(WorkerCase):

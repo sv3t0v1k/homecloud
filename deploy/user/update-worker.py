@@ -1684,7 +1684,7 @@ def verify_recovery_runtime(config, public_der):
         'invalid recovery update owner',
     )
 
-    return project
+    return project, hashlib.sha256(raw).hexdigest()
 
 
 def recovery_mount_path(value):
@@ -2030,6 +2030,49 @@ def verify_recovery_services(config, deps, installed, project):
         )
 
 
+def recovery_child_environment(
+    config, identity, runtime_sha256, descriptors
+):
+    """Build a fresh environment without inherited secrets or overrides."""
+    shared, local = descriptors
+
+    require(
+        type(shared) is int
+        and type(local) is int
+        and shared >= 3
+        and local >= 3
+        and shared != local,
+        'invalid recovery operation descriptors',
+    )
+
+    require(
+        HASH.fullmatch(runtime_sha256),
+        'invalid recovery runtime fingerprint',
+    )
+
+    return {
+        'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+        'HOME': '/root',
+        'LC_ALL': 'C',
+        'PYTHONDONTWRITEBYTECODE': '1',
+        'HOMECLOUD_CONFIG_MODE': 'user-recovery-v1',
+        'HOMECLOUD_RECOVERY_ROOT':
+            config['compose_project_dir'],
+        'HOMECLOUD_RECOVERY_RUNTIME_ENV':
+            config['runtime_env'],
+        'HOMECLOUD_RECOVERY_RUNTIME_SHA256':
+            runtime_sha256,
+        'HOMECLOUD_RECOVERY_PROJECT':
+            identity['project'],
+        'HOMECLOUD_RECOVERY_MANIFEST_SHA256':
+            identity['manifest_sha256'],
+        'HOMECLOUD_RECOVERY_OPERATION_FD':
+            str(shared),
+        'HOMECLOUD_RECOVERY_INSTALL_FD':
+            str(local),
+    }
+
+
 @contextmanager
 def recovery_operation_window(deps):
     """Keep both operation locks for the entire admitted window."""
@@ -2079,7 +2122,7 @@ def recovery_operation_window(deps):
             public_raw.strip(), validate=True
         )
 
-        project = verify_recovery_runtime(
+        project, runtime_sha256 = verify_recovery_runtime(
             config, public_der
         )
 
@@ -2110,7 +2153,21 @@ def recovery_operation_window(deps):
             'manifest_sha256': installed['manifest_sha256'],
         }
 
-        yield identity, descriptors
+        current = read_deployment_file(
+            Path(config['runtime_env']), 0o600
+        )
+
+        require(
+            hashlib.sha256(current).hexdigest()
+                == runtime_sha256,
+            'recovery runtime changed during admission',
+        )
+
+        child_environment = recovery_child_environment(
+            config, identity, runtime_sha256, descriptors
+        )
+
+        yield identity, descriptors, child_environment
 
     finally:
         release_operation_locks(descriptors)
@@ -2119,7 +2176,7 @@ def recovery_operation_window(deps):
 def recovery_admission(deps):
     """Read-only preflight; does not authorize a later operation."""
     with recovery_operation_window(deps) as admitted:
-        identity, _ = admitted
+        identity, _, _ = admitted
         return identity
 
 
