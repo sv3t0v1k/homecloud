@@ -1,7 +1,6 @@
 name: Phase 3 host qualification and failure drills
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
@@ -9,17 +8,17 @@ permissions:
   attestations: read
 jobs:
   phase3-host-drills:
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Повторить синтетические отказные сценарии на Linux/amd64
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = x86_64
           python3 scripts/ci/test-update-install-host.py
           python3 scripts/ci/test-update-install-bridge.py
@@ -74,7 +73,7 @@ jobs:
               assert hashlib.sha256((verifier['ROOT'] / path).read_bytes()).hexdigest() == expected
           assert worker['PROVISIONED'] is False
           client = modules['update_source'].GitHubClient(os.environ['GH_TOKEN'])
-          # The previous step's PR-checkout code supplies only an untrusted hint.
+          # The previous step's selected-checkout code supplies only an untrusted hint.
           manifest = modules['update_source'].fetch_test_evidence(
               os.environ['TEST_MANIFEST_SHA256'], modules['test_contract'].shape, client)
           source = verifier['GitSource'](verifier['ROOT'], boundary.clean_environment())

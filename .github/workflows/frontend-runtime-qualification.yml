@@ -1,14 +1,13 @@
 name: Frontend runtime qualification
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: frontend-runtime-${{ github.event.pull_request.number }}
+  group: frontend-runtime-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -23,22 +22,22 @@ jobs:
       - name: Initialize retained evidence
         run: |
           mkdir "$RUNNER_TEMP/frontend-runtime-evidence"
-          printf 'PR_HEAD_SHA=%s\nRUN_ID=%s\n' '${{ github.event.pull_request.head.sha }}' '${{ github.run_id }}' > "$RUNNER_TEMP/frontend-runtime-evidence/request.txt"
+          printf 'SOURCE_SHA=%s\nRUN_ID=%s\n' '${{ github.sha }}' '${{ github.run_id }}' > "$RUNNER_TEMP/frontend-runtime-evidence/request.txt"
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Test stage-cache proof regressions
         run: python3 scripts/ci/test-stage-cache-proof.py
 
-      - name: Verify exact PR source and image pins
+      - name: Verify exact selected source and image pins
         id: source
         run: |
           set -euo pipefail
           ln -s "$RUNNER_TEMP/frontend-runtime-evidence" evidence
-          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git rev-parse HEAD)" = '${{ github.sha }}'
           git diff --quiet HEAD -- frontend scripts/ci/images.lock.json scripts/ci/images.platforms.json
           python3 - <<'PY'
           import json

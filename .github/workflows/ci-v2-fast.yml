@@ -1,7 +1,5 @@
 name: HomeCloud PR Fast + Integration v2
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [test]
 permissions:

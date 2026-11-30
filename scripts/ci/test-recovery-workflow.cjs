@@ -51,15 +51,28 @@ test('real age is installed before scheduled recovery contracts in both CI route
   }
 });
 
-test('every full-route PR reaches read-only exact-HEAD native recovery', () => {
+test('TEST publication is push-only and retained recovery contract is read-only', () => {
   const parent = read('ci-v2-fast.yml');
 
-  assert.deepEqual(
-    new Set(parent.on.pull_request.types),
-    new Set(['opened', 'synchronize', 'reopened', 'ready_for_review'])
-  );
+  assert.deepEqual(parent.on, {
+    push: { branches: ['test'] },
+  });
 
-  assert.deepEqual(Object.keys(parent.on.pull_request), ['types']);
+  for (const filename of [
+    'frontend-runtime-qualification.yml',
+    'ingress-runtime-qualification.yml',
+    'phase3-host-drills.yml',
+  ]) {
+    const manual = read(filename);
+    assert.deepEqual(manual.on, { workflow_dispatch: null }, filename);
+
+    const source = fs.readFileSync(
+      path.join(root, '.github/workflows', filename), 'utf8'
+    );
+
+    assert.doesNotMatch(source, /github\.event\.pull_request/, filename);
+    assert.ok(source.includes('${{ github.sha }}'), filename);
+  }
 
   const invocation = parent.jobs['recovery-qualification'];
 
