@@ -294,7 +294,7 @@ def validate_backend(snapshot, state):
 
     backend = storage.only(
         storage.query([
-            "docker", "inspect", snapshot["container_id"],
+            *storage.docker_command(), "inspect", snapshot["container_id"],
         ], True),
         "restore backend",
     )
@@ -497,7 +497,7 @@ def assert_no_migration_container(token):
     ):
         require(
             not storage.query([
-                "docker", "ps", "-a", "-q",
+                *storage.docker_command(), "ps", "-a", "-q",
                 "--no-trunc", "--filter", selector,
             ]),
             "Restore migration container remains present",

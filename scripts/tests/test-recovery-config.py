@@ -12,7 +12,14 @@ from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE))
-from recovery_config import load_config, ConfigError
+from recovery_config import (
+    load_config,
+    ConfigError,
+    docker_command,
+    compose_command,
+    user_docker_command,
+    user_compose_command,
+)
 
 class Contract(unittest.TestCase):
     def setUp(self):
@@ -103,5 +110,116 @@ class Contract(unittest.TestCase):
     def test_reconcile_same_config_and_cli_mismatch(self):
         p=subprocess.run([sys.executable,str(SOURCE/'reconcile.py'),'--db-user','wrong','--db-name','custom_db','--storage-volume','unused','--backend-image','unused'],env=self.env,cwd=self.root,capture_output=True,text=True)
         self.assertEqual(p.returncode,2); self.assertNotIn(self.secret,p.stderr)
+
+
+class DockerAuthorityContract(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+
+        self.root = Path(scratch.name).resolve()
+
+        self.names = (
+            'docker-compose.yml',
+            'docker-compose.production.yml',
+            'docker-compose.production-updates.yml',
+        )
+
+        for name in self.names:
+            (self.root / name).write_text('services: {}')
+
+    def test_legacy_commands_unchanged(self):
+        self.assertEqual(
+            docker_command('inspect', 'container'),
+            ['docker', 'inspect', 'container'],
+        )
+
+        self.assertEqual(
+            compose_command(),
+            ['docker', 'compose', '--env-file', '/dev/null'],
+        )
+
+    def test_fixed_user_docker_authority(self):
+        expected = [
+            '/usr/bin/env', '-i',
+            'HOME=/root',
+            'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+            'docker',
+            '--config', '/etc/homecloud/docker',
+            '--host', 'unix:///var/run/docker.sock',
+            'inspect', 'container',
+        ]
+
+        with patch.dict(os.environ, {
+            'DOCKER_HOST': 'ssh://foreign',
+            'DOCKER_CONTEXT': 'foreign',
+            'DOCKER_CONFIG': '/foreign',
+            'DOCKER_TLS_VERIFY': '1',
+            'HOME': '/foreign',
+            'PATH': '/foreign',
+        }):
+            self.assertEqual(
+                user_docker_command('inspect', 'container'),
+                expected,
+            )
+
+    def test_fixed_user_compose_authority(self):
+        expected = user_docker_command(
+            'compose',
+            '--project-directory', str(self.root),
+            '--env-file', '/etc/homecloud/runtime.env',
+        )
+
+        for name in self.names:
+            expected.extend(('-f', str(self.root / name)))
+
+        with patch.dict(os.environ, {
+            'COMPOSE_FILE': '/foreign.yml',
+            'COMPOSE_PROJECT_NAME': 'foreign',
+            'COMPOSE_ENV_FILES': '/foreign.env',
+            'COMPOSE_PROFILES': 'foreign',
+            'COMPOSE_PATH_SEPARATOR': ';',
+            'DB_PASSWORD': 'foreign-secret',
+        }):
+            command = user_compose_command(self.root)
+
+        self.assertEqual(command, expected)
+        self.assertNotIn('foreign-secret', command)
+        self.assertNotIn('/foreign.yml', command)
+
+    def test_missing_manifest_refused(self):
+        (self.root / self.names[2]).unlink()
+
+        with self.assertRaisesRegex(
+            ConfigError, 'invalid user recovery Compose manifest'
+        ):
+            user_compose_command(self.root)
+
+    def test_symlink_manifest_refused(self):
+        path = self.root / self.names[2]
+        path.unlink()
+        path.symlink_to(self.root / self.names[0])
+
+        with self.assertRaises(ConfigError):
+            user_compose_command(self.root)
+
+    def test_noncanonical_root_refused(self):
+        with self.assertRaises(ConfigError):
+            user_compose_command('relative/path')
+
+        with self.assertRaises(ConfigError):
+            user_compose_command('/')
+
+        target = self.root / 'actual'
+        target.mkdir()
+
+        alias = self.root / 'alias'
+        alias.symlink_to(target, target_is_directory=True)
+
+        with self.assertRaisesRegex(
+            ConfigError, 'noncanonical'
+        ):
+            user_compose_command(alias)
+
 
 if __name__=='__main__': unittest.main()

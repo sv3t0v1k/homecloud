@@ -17,7 +17,7 @@ import re
 import shlex
 import subprocess
 import sys
-from recovery_config import compose_command, load_config
+from recovery_config import compose_command, docker_command, load_config
 
 class StorageError(ValueError):
     pass
@@ -65,7 +65,7 @@ def resolve_storage():
     ids = query([*compose_command(), 'ps', '--all', '-q', 'backend']).splitlines()
     if len(ids) != 1 or not re.fullmatch(r'[0-9a-f]{12,64}', ids[0]):
         raise StorageError('exactly one existing backend container is required')
-    container = only(query(['docker', 'inspect', ids[0]], True), 'backend container')
+    container = only(query([*docker_command(), 'inspect', ids[0]], True), 'backend container')
     cid = container.get('Id', '')
     labels = container.get('Config', {}).get('Labels') or {}
     if not re.fullmatch(r'[0-9a-f]{64}', cid) or not cid.startswith(ids[0]) or labels.get('com.docker.compose.project') != project or labels.get('com.docker.compose.service') != 'backend' or labels.get('com.docker.compose.oneoff', '').lower() != 'false':
@@ -76,7 +76,7 @@ def resolve_storage():
     backend_image = config.get('services', {}).get('backend', {}).get('image')
     if not backend_image:
         raise StorageError('explicit local backend image is required')
-    image_info = only(query(['docker', 'image', 'inspect', backend_image], True), 'configured local backend image')
+    image_info = only(query([*docker_command(), 'image', 'inspect', backend_image], True), 'configured local backend image')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', container.get('Image', '')) or image_info.get('Id') != container['Image']:
         raise StorageError('configured backend image differs from pinned container image')
     mount = only([m for m in container.get('Mounts' , []) if isinstance(m, dict) and m.get('Destination') == target], 'actual backend storage mount')
@@ -93,7 +93,7 @@ def resolve_storage():
         name = info['name']
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name) or mount.get('Name') != name or (override and override != name):
             raise StorageError('actual storage volume identity mismatch')
-        volume = only(query(['docker', 'volume', 'inspect', name], True), 'existing storage volume')
+        volume = only(query([*docker_command(), 'volume', 'inspect', name], True), 'existing storage volume')
         if volume.get('Name') != name or not volume.get('Mountpoint') or volume.get('Mountpoint') != mount.get('Source') or volume.get('Driver') != mount.get('Driver'):
             raise StorageError('storage volume inspection identity mismatch')
         result.update(name=name, volume=volume)
@@ -124,7 +124,7 @@ def storage_command(snapshot, mode, image, command, options=()):
         raise StorageError('unsupported storage helper option')
     # Pin an existing local helper image. Extra VOLUME declarations create
     # anonymous disks even when the selected storage itself is inherited.
-    helper = only(query(['docker', 'image', 'inspect', image], True), 'local helper image')
+    helper = only(query([*docker_command(), 'image', 'inspect', image], True), 'local helper image')
     image_id = helper.get('Id', '')
     declared_volumes = helper.get('Config', {}).get('Volumes') or {}
     if image_id != snapshot['image_id'] or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id) or not isinstance(declared_volumes, dict) or not set(declared_volumes).issubset({snapshot['target']}):
@@ -136,7 +136,7 @@ def storage_command(snapshot, mode, image, command, options=()):
         if mode == 'ro':
             spec += ',readonly'
         mount = ['--mount', spec]
-    return ['docker', 'run', '--rm', '--network', 'none', '--pull=never', *options, *mount, image_id, *command]
+    return [*docker_command(), 'run', '--rm', '--network', 'none', '--pull=never', *options, *mount, image_id, *command]
 
 
 
@@ -205,7 +205,7 @@ def backup_local_daemon():
 
     if not host or context == "default":
         host = query([
-            "docker", "context", "inspect",
+            *docker_command(), "context", "inspect",
             "--format", "{{.Endpoints.docker.Host}}",
         ])
 
@@ -361,7 +361,7 @@ def verify_backup_inhibitor(
 def verify_backup_writers(snapshot):
     backend = only(
         query([
-            "docker", "inspect",
+            *docker_command(), "inspect",
             snapshot["container_id"],
         ], True),
         "installed backend",
@@ -395,7 +395,7 @@ def verify_backup_writers(snapshot):
     }
 
     ids = query([
-        "docker", "ps", "-q", "--no-trunc",
+        *docker_command(), "ps", "-q", "--no-trunc",
     ]).splitlines()
 
     backup_require(
@@ -406,7 +406,7 @@ def verify_backup_writers(snapshot):
 
     for cid in ids:
         item = only(
-            query(["docker", "inspect", cid], True),
+            query([*docker_command(), "inspect", cid], True),
             "running container",
         )
 
@@ -964,7 +964,7 @@ def release_service_inventory(snapshot, require_ready=True):
 
         item = only(
             query([
-                "docker", "inspect", ids[0],
+                *docker_command(), "inspect", ids[0],
             ], True),
             "installed RELEASE service",
         )

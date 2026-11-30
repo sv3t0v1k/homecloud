@@ -76,8 +76,80 @@ def load_config():
     env['COMPOSE_DISABLE_ENV_FILE'] = '1'
     return env
 
+USER_COMPOSE_FILES = (
+    'docker-compose.yml',
+    'docker-compose.production.yml',
+    'docker-compose.production-updates.yml',
+)
+
+USER_RUNTIME_ENV = '/etc/homecloud/runtime.env'
+USER_DOCKER_CONFIG = '/etc/homecloud/docker'
+USER_DOCKER_SOCKET = 'unix:///var/run/docker.sock'
+
+
+def docker_command(*args):
+    """Preserve the existing legacy recovery command contract."""
+    return ['docker', *args]
+
+
 def compose_command():
-    return ['docker', 'compose', '--env-file', '/dev/null']
+    return docker_command(
+        'compose', '--env-file', '/dev/null'
+    )
+
+
+def user_docker_command(*args):
+    """Construct fixed local Docker authority.
+
+    This function builds argv only. It does not authorize recovery.
+    """
+    return [
+        '/usr/bin/env', '-i',
+        'HOME=/root',
+        'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+        'docker',
+        '--config', USER_DOCKER_CONFIG,
+        '--host', USER_DOCKER_SOCKET,
+        *args,
+    ]
+
+
+def user_compose_command(project_root):
+    """Build Compose argv from an already verified deployment root."""
+    root = Path(project_root)
+
+    if (
+        not root.is_absolute()
+        or root == Path('/')
+        or '..' in root.parts
+        or root.resolve(strict=True) != root
+        or not root.is_dir()
+    ):
+        raise ConfigError(
+            'noncanonical user recovery deployment root'
+        )
+
+    command = user_docker_command(
+        'compose',
+        '--project-directory', str(root),
+        '--env-file', USER_RUNTIME_ENV,
+    )
+
+    for name in USER_COMPOSE_FILES:
+        path = root / name
+
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or path.resolve(strict=True) != path
+        ):
+            raise ConfigError(
+                'invalid user recovery Compose manifest'
+            )
+
+        command.extend(('-f', str(path)))
+
+    return command
 
 if __name__ == '__main__':
     try:
