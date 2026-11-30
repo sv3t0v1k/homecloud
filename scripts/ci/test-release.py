@@ -72,6 +72,107 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('release-environment/skopeo-closure.json', text[scan:publish])
         self.assertIn('--apt-update-status release-environment/apt-update.json', text[closure:scan])
 
+    def support_fixture(self):
+        raw = {
+            role: json.dumps({
+                'schemaVersion': 2,
+                'fixture': role,
+            }).encode()
+            for role in ('postgres', 'ingress', 'buildkit')
+        }
+        references = {
+            role: 'registry.example/owner/' + role
+                + ':fixture@sha256:'
+                + r.hashlib.sha256(data).hexdigest()
+            for role, data in raw.items()
+        }
+        qualification = self.qualification()
+
+        for role, group in (
+            ('postgres', 'runtime'),
+            ('ingress', 'runtime'),
+            ('buildkit', 'build'),
+        ):
+            qualification[group][role]['platform_digest'] = (
+                references[role].split('@')[1]
+            )
+
+        return qualification, references, raw
+
+    def test_exact_support_registry_manifests(self):
+        qualified, references, raw = self.support_fixture()
+
+        def inspect(command, timeout):
+            self.assertEqual(
+                command[:5],
+                ['skopeo', 'inspect', '--raw',
+                 '--authfile', 'fixture-auth.json'],
+            )
+            self.assertEqual(timeout, 90)
+
+            role = command[-1].split('/')[-1].split('@')[0]
+
+            self.assertEqual(
+                command[-1],
+                'docker://registry.example/owner/' + role + '@'
+                + references[role].split('@')[1]
+            )
+
+            return raw[role]
+
+        with patch.object(
+            r.subprocess, 'check_output', side_effect=inspect
+        ) as verifier:
+            r.verify_support_manifests(
+                qualified, references, 'fixture-auth.json'
+            )
+            self.assertEqual(verifier.call_count, 3)
+
+    def test_support_registry_digest_substitution_refused(self):
+        qualified, references, _ = self.support_fixture()
+
+        with patch.object(
+            r.subprocess, 'check_output',
+            return_value=b'different registry manifest'
+        ):
+            with self.assertRaisesRegex(
+                ValueError, 'registry support manifest digest mismatch'
+            ):
+                r.verify_support_manifests(
+                    qualified, references, 'fixture-auth.json'
+                )
+
+    def test_support_qualification_digest_mismatch_refused(self):
+        qualified, references, _ = self.support_fixture()
+
+        qualified['runtime']['postgres']['platform_digest'] = (
+            'sha256:' + 'f' * 64
+        )
+
+        with patch.object(
+            r.subprocess, 'check_output'
+        ) as verifier:
+            with self.assertRaisesRegex(
+                ValueError, 'support qualification digest mismatch'
+            ):
+                r.verify_support_manifests(
+                    qualified, references, 'fixture-auth.json'
+                )
+            verifier.assert_not_called()
+
+    def test_support_registry_failure_is_not_ignored(self):
+        qualified, references, _ = self.support_fixture()
+
+        with patch.object(
+            r.subprocess, 'check_output',
+            side_effect=subprocess.CalledProcessError(1, 'skopeo')
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                r.verify_support_manifests(
+                    qualified, references, 'fixture-auth.json'
+                )
+
+
     def test_apt_update_pipeline_propagates_failure(self):
         result = subprocess.run(['bash', '-eo', 'pipefail', '-c', 'false | tee /dev/null'], check=False)
         self.assertNotEqual(result.returncode, 0)

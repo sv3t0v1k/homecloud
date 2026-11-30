@@ -315,3 +315,77 @@ test('functional qualification remains available outside mandatory RELEASE', () 
   assert.doesNotMatch(runs, /npm test -- --runInBand/);
   assert.doesNotMatch(runs, /run-restore-fault-e2e-local\.sh/);
 });
+
+test('RELEASE does not repeat qualified OCI vulnerability scans', () => {
+  const publisher = read('release.yml');
+  const steps = publisher.jobs.images.steps;
+
+  const find = value => steps.findIndex(step =>
+    (step.run || '').includes(value)
+  );
+
+  const verify = find('scripts/ci/release.py verify-qualified');
+  const publish = find('skopeo copy');
+  const create = find('scripts/ci/release.py create');
+  const recheck = find('release.verify_support_manifests(');
+
+  assert.ok(verify >= 0);
+  assert.ok(verify < publish);
+  assert.ok(publish < create);
+  assert.ok(create < recheck);
+
+  const commands = steps.map(step => step.run || '').join('\n');
+
+  assert.doesNotMatch(commands, /scripts\/ci\/scan-image\.sh/);
+  assert.match(steps[publish].run, /--preserve-digests/);
+  assert.match(steps[recheck].run, /--contract v3/);
+  assert.match(steps[recheck].run, /current != original/);
+  assert.match(
+    steps[recheck].run,
+    /lock\["production_qualification"\] != current/
+  );
+  assert.equal(steps[recheck]['continue-on-error'], undefined);
+  assert.equal(steps[recheck].if, undefined);
+
+  const names = steps
+    .filter(step => (step.uses || '').startsWith('actions/download-artifact@'))
+    .map(step => step.with.name);
+
+  for (const name of [
+    'image-scan-backend',
+    'image-scan-frontend',
+    'production-binding-backend',
+    'production-binding-frontend',
+    'support-image-postgres',
+    'support-image-ingress',
+    'support-image-buildkit',
+  ]) {
+    assert.ok(names.includes(name + '-${{ github.run_attempt }}'), name);
+  }
+
+  assert.deepEqual(publisher.jobs.draft.needs, ['validate', 'images']);
+
+  const artifact = steps.find(step =>
+    step.with && step.with.name === 'release-lock-${{ github.run_attempt }}'
+  );
+
+  assert.ok(artifact);
+  assert.ok(steps.indexOf(artifact) > recheck);
+});
+
+test('RELEASE sets up host Node and npm only for dependency audits', () => {
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    const steps = job.steps || [];
+
+    const setup = steps.filter(step =>
+      (step.uses || '').startsWith('actions/setup-node@')
+    );
+
+    const npm = steps.filter(step =>
+      (step.run || '').includes('scripts/ci/install-npm.py')
+    );
+
+    assert.equal(setup.length, name === 'security' ? 1 : 0, name);
+    assert.equal(npm.length, name === 'security' ? 1 : 0, name);
+  }
+});

@@ -316,3 +316,27 @@ Native Linux/AMD64 испытания выполняются в подходящ
 
 Обязательные проверки точного OCI-кандидата, подписанного
 происхождения, npm audit, Gitleaks и Ed25519 сохраняются.
+
+### Повторная проверка вместо повторного сканирования
+
+RELEASE v3 не повторяет Trivy scan четырёх production
+образов после их публикации.
+
+До создания release draft издатель повторно валидирует
+оригинальные scan reports и bindings текущего run/attempt,
+включая freshness DB и severity policy. Повторно полученная
+qualification обязана совпасть с исходной qualification
+и подписываемым release-lock.
+
+Backend/frontend проверяются по точным OCI digest,
+platform manifest, provenance и фактическому docker pull.
+PostgreSQL, ingress и BuildKit дополнительно проверяются
+по SHA256 байтов неизменяемых registry manifests.
+
+Это повторная проверка ранее выполненного scan,
+а не утверждение о новом vulnerability scan.
+
+Квалификация apt-installed инструментов в отдельных
+runner environments и строгая проверка publication
+environment сохраняются. Они не входят в пять объектов
+artifact coverage v3.

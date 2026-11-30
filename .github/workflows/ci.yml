@@ -57,13 +57,6 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - name: Remove unused hosted .NET SDK before workload; retain evidence
-        run: python3 scripts/ci/minimize-runner.py
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Upgrade global npm from the verified archive before workload
-        run: python3 scripts/ci/install-npm.py
       - name: Pin normalized Compose API; preserve explicit false bind flags
         shell: bash
         env:
@@ -104,11 +97,6 @@ jobs:
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Upgrade global npm from the verified archive before workload
-        run: python3 scripts/ci/install-npm.py
       - id: bases
         run: |
           python3 -c 'import json,os; d=json.load(open("scripts/ci/images.lock.json")); f=open(os.environ["GITHUB_OUTPUT"],"a"); [f.write(k+"="+v+"\n") for k,v in d.items()]'
@@ -285,8 +273,6 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - name: Remove unused hosted .NET SDK before workload; retain evidence
-        run: python3 scripts/ci/minimize-runner.py
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.21.0'
@@ -335,13 +321,6 @@ jobs:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Remove unused hosted .NET SDK before workload; retain evidence
-        run: python3 scripts/ci/minimize-runner.py
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Upgrade global npm from the verified archive before workload
-        run: python3 scripts/ci/install-npm.py
       - name: Verify excluded audit path before reading history
         run: python3 scripts/ci/check-excluded-history.py
       - name: Pinned gitleaks; full reachable history, forbidden audit excluded before reading
@@ -381,11 +360,6 @@ jobs:
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.21.0'
-      - name: Upgrade global npm from the verified archive before workload
-        run: python3 scripts/ci/install-npm.py
       - name: Verify signed support image provenance before export
         if: matrix.role != 'ingress'
         env:

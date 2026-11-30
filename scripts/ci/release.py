@@ -411,6 +411,52 @@ def shape(value):
     require(value['manifest_sha256'] == identity(value), 'manifest checksum mismatch')
 
 
+def verify_support_manifests(qualified, references, authfile):
+    """Recheck the exact already-qualified support manifests."""
+    for role, group in (
+        ('postgres', 'runtime'),
+        ('ingress', 'runtime'),
+        ('buildkit', 'build'),
+    ):
+        reference = references[role]
+
+        require(type(reference) is str
+                and reference.count('@') == 1,
+                'invalid support image reference: ' + role)
+
+        name, expected = reference.rsplit('@', 1)
+
+        require(bool(name) and DIGEST.fullmatch(expected),
+                'invalid support image digest: ' + role)
+
+        require(
+            qualified[group][role]['platform_digest'] == expected,
+            'support qualification digest mismatch: ' + role,
+        )
+
+        # Remove optional tag, retain immutable digest.
+        if ':' in name.rsplit('/', 1)[-1]:
+            name = name.rsplit(':', 1)[0]
+
+        source = name + '@' + expected
+
+        raw = subprocess.check_output(
+            [
+                'skopeo', 'inspect', '--raw',
+                '--authfile', str(authfile),
+                'docker://' + source,
+            ],
+            timeout=90,
+        )
+
+        require(
+            'sha256:' + hashlib.sha256(raw).hexdigest() == expected,
+            'registry support manifest digest mismatch: ' + role,
+        )
+
+        print('PASS: exact support registry manifest', role, expected)
+
+
 def create(args):
     verify_tag(args.tag, args.commit)
     require(bool(REPO.fullmatch(args.repository)), 'invalid repository')

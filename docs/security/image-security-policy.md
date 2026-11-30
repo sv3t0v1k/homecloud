@@ -46,6 +46,31 @@ RELEASE сохраняет проверки Compose, startup/entrypoint,
 Успешная публикация не означает выполнения вынесенных
 функциональных тестов или подтверждения target health.
 
+
+### Повторная проверка вместо повторного сканирования
+
+RELEASE v3 не повторяет Trivy scan четырёх production
+образов после их публикации.
+
+До создания release draft издатель повторно валидирует
+оригинальные scan reports и bindings текущего run/attempt,
+включая freshness DB и severity policy. Повторно полученная
+qualification обязана совпасть с исходной qualification
+и подписываемым release-lock.
+
+Backend/frontend проверяются по точным OCI digest,
+platform manifest, provenance и фактическому docker pull.
+PostgreSQL, ingress и BuildKit дополнительно проверяются
+по SHA256 байтов неизменяемых registry manifests.
+
+Это повторная проверка ранее выполненного scan,
+а не утверждение о новом vulnerability scan.
+
+Квалификация apt-installed инструментов в отдельных
+runner environments и строгая проверка publication
+environment сохраняются. Они не входят в пять объектов
+artifact coverage v3.
+
 Следующие исторические разделы сохраняют описание v2.
 Их требования о 17 environments, cached stages
 и raw base diagnostics не применяются к v3 после
