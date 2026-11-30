@@ -425,6 +425,173 @@ class ReleaseTests(unittest.TestCase):
                 r.reconcile(args)
 
 
+class QualificationV3Tests(unittest.TestCase):
+    def setUp(self):
+        self.commit = 'a' * 40
+
+    def qualification(self):
+        def artifact(role):
+            return dict(
+                format='homecloud-qualified-artifact-v1',
+                role=role,
+                source_commit=self.commit,
+                platform='linux/amd64',
+                production='NO_GO',
+                binding='ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED',
+                gate='PASS',
+                findings={'LOW': 2, 'MEDIUM': 1},
+                **{
+                    key: 'sha256:' + 'b' * 64
+                    for key in (
+                        'archive_sha256', 'platform_digest',
+                        'config_digest', 'scan_sha256',
+                    )
+                },
+            )
+
+        return dict(
+            format=r.QUALIFICATION_V3_FORMAT,
+            qualification_profile='release',
+            source_commit=self.commit,
+            ci=dict(run_id='123', attempt='1'),
+            status='PASS',
+            coverage='COVERED',
+            policy=r.QUALIFICATION_V3_POLICY,
+            production='NO_GO',
+            errors=[],
+            runtime={
+                role: artifact(role)
+                for role in r.RUNTIME
+            },
+            build={'buildkit': artifact('buildkit')},
+        )
+
+    def test_exact_v3_coverage(self):
+        value = self.qualification()
+        self.assertEqual(len(value['runtime']), 4)
+        self.assertEqual(len(value['build']), 1)
+        self.assertIs(
+            r.qualification_v3(
+                value, self.commit, '123', '1'
+            ),
+            value,
+        )
+
+    def test_v3_cannot_masquerade_as_v2(self):
+        value = self.qualification()
+
+        with self.assertRaises(ValueError):
+            r.qualification(value, self.commit)
+
+        value['format'] = (
+            'homecloud-production-qualification-v2'
+        )
+
+        with self.assertRaises(ValueError):
+            r.qualification(value, self.commit)
+
+        with self.assertRaises(ValueError):
+            r.qualification_v3(value, self.commit)
+
+    def test_v3_rejects_missing_or_extra_artifacts(self):
+        for group in ('runtime', 'build'):
+            for role in self.qualification()[group]:
+                with self.subTest(group=group, missing=role):
+                    value = self.qualification()
+                    value[group].pop(role)
+
+                    with self.assertRaises(ValueError):
+                        r.qualification_v3(value, self.commit)
+
+            with self.subTest(group=group, extra=True):
+                value = self.qualification()
+                value[group]['unexpected'] = {}
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+    def test_v3_rejects_wrong_source_or_policy(self):
+        cases = [
+            dict(source_commit='c' * 40),
+            dict(qualification_profile='pull-request'),
+            dict(format='unknown'),
+            dict(policy='OWNER_APPROVED_NO_CVE_EXCEPTIONS'),
+            dict(status='BLOCKED'),
+            dict(coverage='INCOMPLETE'),
+            dict(production='GO'),
+            dict(errors=['missing scan']),
+            dict(environments={}),
+            dict(raw_bases={}),
+            dict(ci={'run_id': '0', 'attempt': '1'}),
+            dict(ci={'run_id': '123', 'attempt': '-1'}),
+            dict(ci={'run_id': '123', 'attempt': 1}),
+        ]
+
+        for changes in cases:
+            with self.subTest(changes=changes):
+                value = self.qualification()
+                value.update(changes)
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+    def test_v3_requires_exact_run_and_attempt(self):
+        for run_id, attempt in (
+            ('999', '1'), ('123', '2'),
+            ('123', None), (None, '1'),
+        ):
+            with self.subTest(run_id=run_id, attempt=attempt):
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(
+                        self.qualification(),
+                        self.commit,
+                        run_id,
+                        attempt,
+                    )
+
+    def test_v3_rejects_invalid_artifact_binding(self):
+        mutations = [
+            dict(format='unknown'),
+            dict(role='frontend'),
+            dict(source_commit='d' * 40),
+            dict(platform='linux/arm64'),
+            dict(production='GO'),
+            dict(binding='UNVERIFIED'),
+            dict(gate='BLOCKED'),
+            dict(archive_sha256='bad'),
+            dict(platform_digest='latest'),
+            dict(config_digest=None),
+            dict(scan_sha256=''),
+            dict(findings={'HIGH': 1}),
+            dict(findings={'CRITICAL': 1}),
+            dict(findings={'HIGH': -1}),
+            dict(findings={'HIGH': False}),
+            dict(findings={'MEDIUM': '0'}),
+            dict(findings={'unknown': 1}),
+            dict(findings=None),
+        ]
+
+        for changes in mutations:
+            with self.subTest(changes=changes):
+                value = self.qualification()
+                value['runtime']['backend'].update(changes)
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+    def test_v3_requires_findings_and_all_digests(self):
+        for key in (
+            'findings', 'archive_sha256', 'platform_digest',
+            'config_digest', 'scan_sha256', 'binding',
+        ):
+            with self.subTest(missing=key):
+                value = self.qualification()
+                value['runtime']['backend'].pop(key)
+
+                with self.assertRaises(ValueError):
+                    r.qualification_v3(value, self.commit)
+
+
 class AuditTests(unittest.TestCase):
     def report(self, **updates):
         counts = dict(info=0, low=0, moderate=0, high=0, critical=0, total=0)
