@@ -18,7 +18,12 @@ import re
 import shlex
 import subprocess
 import sys
-from recovery_config import compose_command, docker_command, load_config
+from recovery_config import (
+    compose_command,
+    docker_command,
+    load_config,
+    verified_user_recovery_root,
+)
 
 class StorageError(ValueError):
     pass
@@ -190,6 +195,11 @@ def backup_local_daemon():
         sys.platform == "linux" and os.geteuid() == 0,
         "Backup fence requires a root Linux host",
     )
+
+    if verified_user_recovery_root() is not None:
+        # All subsequent Docker calls use the fixed local
+        # endpoint and a fresh process environment.
+        return
 
     context = os.environ.get("DOCKER_CONTEXT", "")
     host = os.environ.get("DOCKER_HOST", "")

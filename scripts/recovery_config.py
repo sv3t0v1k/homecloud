@@ -87,15 +87,56 @@ USER_DOCKER_CONFIG = '/etc/homecloud/docker'
 USER_DOCKER_SOCKET = 'unix:///var/run/docker.sock'
 
 
+def verified_user_recovery_root(environment=None):
+    """Select user authority only after verifying the handoff."""
+    if environment is None:
+        environment = os.environ
+
+    mode = environment.get(
+        'HOMECLOUD_CONFIG_MODE', 'file'
+    )
+
+    if mode != 'user-recovery-v1':
+        if any(
+            key.startswith('HOMECLOUD_RECOVERY_')
+            for key in environment
+        ):
+            raise ConfigError(
+                'inconsistent user recovery handoff'
+            )
+
+        return None
+
+    import recovery_storage as storage
+
+    try:
+        storage.verify_user_recovery_identity(
+            environment
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ConfigError(
+            'user recovery Docker authority refused'
+        ) from None
+
+    return storage.USER_RECOVERY_ROOT
+
+
 def docker_command(*args):
-    """Preserve the existing legacy recovery command contract."""
+    root = verified_user_recovery_root()
+
+    if root is not None:
+        return user_docker_command(*args)
+
     return ['docker', *args]
 
 
 def compose_command():
-    return docker_command(
-        'compose', '--env-file', '/dev/null'
-    )
+    root = verified_user_recovery_root()
+
+    if root is not None:
+        return user_compose_command(root)
+
+    return ['docker', 'compose', '--env-file', '/dev/null']
 
 
 def user_docker_command(*args):
@@ -396,6 +437,24 @@ def load_user_backup_config(environment):
 
 def shell_docker_command(args):
     """Use the same command constructors as Python recovery."""
+    if os.environ.get(
+        'HOMECLOUD_CONFIG_MODE'
+    ) == 'user-recovery-v1':
+        if (
+            not args
+            or args[0].startswith('-')
+            or (
+                args[0] == 'compose'
+                and (
+                    len(args) < 2
+                    or args[1].startswith('-')
+                )
+            )
+        ):
+            raise ConfigError(
+                'unsupported user recovery Docker invocation'
+            )
+
     if args and args[0] == 'compose':
         return [*compose_command(), *args[1:]]
 
@@ -403,7 +462,14 @@ def shell_docker_command(args):
 
 
 def exec_shell_docker(args):
-    command = shell_docker_command(args)
+    try:
+        command = shell_docker_command(args)
+    except (ConfigError, OSError):
+        print(
+            'ERROR: recovery Docker authority refused',
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         os.execvp(command[0], command)

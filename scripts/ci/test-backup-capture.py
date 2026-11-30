@@ -1256,5 +1256,225 @@ class UserRecoveryIdentityTests(unittest.TestCase):
         self.fixture.assert_both_held()
 
 
+
+    def test_user_docker_authority_ignores_ambient_context(self):
+        import recovery_config as config
+
+        self.prepare_backup_policy()
+
+        pollution = {
+            "DOCKER_HOST": "ssh://foreign",
+            "DOCKER_CONTEXT": "foreign",
+            "DOCKER_CONFIG": "/foreign",
+            "DOCKER_TLS_VERIFY": "1",
+            "DOCKER_CERT_PATH": "/foreign",
+            "HOME": "/foreign",
+            "PATH": "/foreign",
+        }
+
+        with patch.dict(
+            os.environ,
+            {**self.env, **pollution},
+            clear=True,
+        ):
+            expected = [
+                "/usr/bin/env", "-i",
+                "HOME=/root",
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                "docker",
+                "--config", "/etc/homecloud/docker",
+                "--host", "unix:///var/run/docker.sock",
+            ]
+
+            self.assertEqual(
+                config.docker_command(),
+                expected,
+            )
+
+            self.assertEqual(
+                config.docker_command("inspect", "container"),
+                expected + ["inspect", "container"],
+            )
+
+        self.fixture.assert_both_held()
+
+    def test_user_compose_and_shell_share_authority(self):
+        import recovery_config as config
+
+        self.prepare_backup_policy()
+
+        expected = [
+            "/usr/bin/env", "-i",
+            "HOME=/root",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "docker",
+            "--config", "/etc/homecloud/docker",
+            "--host", "unix:///var/run/docker.sock",
+            "compose",
+            "--project-directory", str(self.root),
+            "--env-file", "/etc/homecloud/runtime.env",
+        ]
+
+        for name in config.USER_COMPOSE_FILES:
+            expected.extend(("-f", str(self.root / name)))
+
+        with patch.dict(
+            os.environ,
+            {
+                **self.env,
+                "COMPOSE_FILE": "/foreign.yml",
+                "COMPOSE_PROJECT_NAME": "foreign",
+                "COMPOSE_ENV_FILES": "/foreign.env",
+                "DB_PASSWORD": "foreign-secret",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                config.compose_command(),
+                expected,
+            )
+
+            self.assertEqual(
+                config.shell_docker_command(
+                    ["compose", "exec", "-T", "db", "psql"]
+                ),
+                expected + [
+                    "exec", "-T", "db", "psql"
+                ],
+            )
+
+            self.assertEqual(
+                config.shell_docker_command(
+                    ["inspect", "container"]
+                ),
+                config.docker_command(
+                    "inspect", "container"
+                ),
+            )
+
+        self.fixture.assert_both_held()
+
+    def test_user_docker_refuses_invalid_identity(self):
+        import recovery_config as config
+
+        self.prepare_backup_policy()
+
+        environment = dict(self.env)
+        environment[
+            "HOMECLOUD_RECOVERY_RUNTIME_SHA256"
+        ] = "0" * 64
+
+        with patch.dict(
+            os.environ, environment, clear=True
+        ):
+            with patch.object(
+                config, "user_docker_command"
+            ) as command:
+                with self.assertRaisesRegex(
+                    config.ConfigError,
+                    "user recovery Docker authority refused",
+                ):
+                    config.docker_command("inspect", "db")
+
+                command.assert_not_called()
+
+            with self.assertRaisesRegex(
+                config.ConfigError,
+                "user recovery Docker authority refused",
+            ):
+                config.compose_command()
+
+        self.fixture.assert_both_held()
+
+    def test_incomplete_handoff_never_falls_back_to_legacy(self):
+        import recovery_config as config
+
+        self.prepare_backup_policy()
+
+        for mode in ("file", "environment", ""):
+            with self.subTest(mode=mode):
+                environment = dict(self.env)
+                environment["HOMECLOUD_CONFIG_MODE"] = mode
+
+                with patch.dict(
+                    os.environ, environment, clear=True
+                ):
+                    with self.assertRaisesRegex(
+                        config.ConfigError,
+                        "inconsistent user recovery handoff",
+                    ):
+                        config.docker_command("inspect", "db")
+
+                    with self.assertRaisesRegex(
+                        config.ConfigError,
+                        "inconsistent user recovery handoff",
+                    ):
+                        config.compose_command()
+
+        self.fixture.assert_both_held()
+
+    def test_user_shell_refuses_global_option_prefix(self):
+        import recovery_config as config
+
+        self.prepare_backup_policy()
+
+        cases = (
+            [],
+            ["--host", "ssh://foreign", "ps"],
+            ["--config", "/foreign", "ps"],
+            ["compose"],
+            ["compose", "-f", "/foreign.yml", "ps"],
+            ["compose", "--env-file", "/foreign", "ps"],
+        )
+
+        with patch.dict(
+            os.environ, self.env, clear=True
+        ):
+            for args in cases:
+                with self.subTest(args=args):
+                    with self.assertRaisesRegex(
+                        config.ConfigError,
+                        "unsupported user recovery Docker invocation",
+                    ):
+                        config.shell_docker_command(args)
+
+        self.fixture.assert_both_held()
+
+    def test_user_local_daemon_does_not_use_default_context(self):
+        self.prepare_backup_policy()
+
+        with patch.dict(
+            os.environ,
+            {
+                **self.env,
+                "DOCKER_HOST": "ssh://foreign",
+                "DOCKER_CONTEXT": "foreign",
+            },
+            clear=True,
+        ):
+            with patch.object(storage, "query") as query:
+                storage.backup_local_daemon()
+
+                query.assert_not_called()
+
+        self.fixture.assert_both_held()
+
+    def test_user_operation_loader_remains_disabled(self):
+        import recovery_config as config
+
+        self.prepare_backup_policy()
+
+        with patch.dict(
+            os.environ, self.env, clear=True
+        ):
+            with self.assertRaisesRegex(
+                config.ConfigError,
+                "invalid HOMECLOUD_CONFIG_MODE",
+            ):
+                config.load_config()
+
+        self.fixture.assert_both_held()
+
+
 if __name__ == "__main__":
     unittest.main()
