@@ -357,6 +357,89 @@ python3() {
                 self.assertEqual(result.returncode, 0 if status == 0 else 61, result.stderr)
                 self.assertEqual("SQL_SENTINEL" in log.read_text(), status == 0)
 
+    def test_release_restore_refuses_updater_journal(self):
+        self.snapshot["project"] = "homecloud-release"
+
+        root = self.parent / "updater"
+        status = root / "status"
+
+        status.mkdir(parents=True)
+
+        journal = status / "transaction.json"
+
+        for kind in ("regular", "symlink", "directory", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "regular":
+                    journal.write_bytes(b"preserve")
+                elif kind == "symlink":
+                    journal.symlink_to(status / "missing")
+                elif kind == "directory":
+                    journal.mkdir()
+                else:
+                    os.mkfifo(journal, 0o600)
+
+                try:
+                    with patch.object(
+                        storage, "RELEASE_UPDATER_ROOT", root
+                    ), patch.object(
+                        storage, "RELEASE_MAINTENANCE_ROOT", self.state
+                    ), patch.object(
+                        storage, "qualified_state_path"
+                    ):
+                        with self.assertRaisesRegex(
+                            storage.StorageError,
+                            "Unfinished RELEASE updater transaction",
+                        ):
+                            self.begin()
+
+                    self.assertFalse(self.marker.exists())
+                    self.assertFalse(
+                        (self.state / maintenance.RECEIPT).exists()
+                    )
+
+                    self.stop.assert_not_called()
+
+                    if kind == "regular":
+                        self.assertEqual(
+                            journal.read_bytes(), b"preserve"
+                        )
+                finally:
+                    # This fixture owns the inherited operation FD.
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+                    if kind == "directory":
+                        journal.rmdir()
+                    else:
+                        journal.unlink()
+
+    def test_release_restore_refuses_transition_receipt(self):
+        self.snapshot["project"] = "homecloud-release"
+
+        receipt = (
+            self.state / storage.POSTGRES_TRANSITION_RECEIPT
+        )
+
+        receipt.write_bytes(b"preserve")
+
+        with patch.object(
+            storage, "RELEASE_MAINTENANCE_ROOT", self.state
+        ), patch.object(
+            storage, "qualified_state_path"
+        ):
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                "Unfinished PostgreSQL transition",
+            ):
+                self.begin()
+
+        self.assertEqual(receipt.read_bytes(), b"preserve")
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(
+            (self.state / maintenance.RECEIPT).exists()
+        )
+
+        self.stop.assert_not_called()
+
     def test_pending_test_install_refused(self):
         (self.lock.parent / "pending.json").write_text("{}")
 

@@ -33,6 +33,7 @@ import tempfile
 import urllib.request
 import urllib.error
 import ssl
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
@@ -55,7 +56,42 @@ MAX_BODY = 2 * 1024 * 1024
 ASSET_HOSTS = ('release-assets.githubusercontent.com', 'objects.githubusercontent.com')
 
 
-USER_DEPLOYMENT_PATHS = ('docker-compose.yml', 'docker-compose.production.yml', 'docker-compose.production-updates.yml', 'deploy/user/install.sh', 'deploy/user/probe.py', 'deploy/user/generate.py', 'deploy/user/update-worker.py', 'deploy/user/bootstrap.py', 'deploy/user/bootstrap.sh', 'deploy/user/release-public.b64', 'deploy/user/systemd/homecloud-user-update.path', 'deploy/user/systemd/homecloud-user-update.service', 'deploy/user/systemd/homecloud-user-update-archive.service', 'deploy/user/systemd/homecloud-user-update-archive.timer', 'deploy/linux/preflight.py', 'deploy/linux/startup-gate.sh', 'deploy/ingress/19-validate-public-host.sh', 'deploy/ingress/default.conf.template', 'deploy/ingress/upgrade.conf')
+USER_DEPLOYMENT_PATHS = (
+    'docker-compose.yml',
+    'docker-compose.production.yml',
+    'docker-compose.production-updates.yml',
+    'deploy/user/install.sh',
+    'deploy/user/probe.py',
+    'deploy/user/generate.py',
+    'deploy/user/update-worker.py',
+    'deploy/user/bootstrap.py',
+    'deploy/user/bootstrap.sh',
+    'deploy/user/release-public.b64',
+    'deploy/user/systemd/homecloud-user-update.path',
+    'deploy/user/systemd/homecloud-user-update.service',
+    'deploy/user/systemd/homecloud-user-update-archive.service',
+    'deploy/user/systemd/homecloud-user-update-archive.timer',
+    'deploy/linux/preflight.py',
+    'deploy/linux/startup-gate.sh',
+    'deploy/ingress/19-validate-public-host.sh',
+    'deploy/ingress/default.conf.template',
+    'deploy/ingress/upgrade.conf',
+    'scripts/backup-production.py',
+    'scripts/backup-production.sh',
+    'scripts/backup.sh',
+    'scripts/backup-dump-structure.sh',
+    'scripts/restore.sh',
+    'scripts/restore-offsite.sh',
+    'scripts/restore_maintenance.py',
+    'scripts/restore_storage.py',
+    'scripts/recovery_config.py',
+    'scripts/recovery_storage.py',
+    'scripts/recovery-config.sh',
+    'scripts/recovery-storage.sh',
+    'scripts/recovery-pending.sql',
+    'scripts/reconcile.py',
+    'deploy/linux/maintenance-inhibit.py',
+)
 INSTALLER_ONLY_PATHS = ('deploy/user/bootstrap.py', 'deploy/user/bootstrap.sh', 'deploy/user/generate.py', 'deploy/user/install.sh', 'deploy/user/probe.py')
 RELEASE_EVIDENCE_DIR = '.homecloud-release'
 RELEASE_COMPOSE_FILES = (
@@ -151,7 +187,11 @@ def publish_status(identity, status, phase, deps):
 
 
 def read_json_root(path, mode, gid, limit=65536, links=(1,)):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW
+        | os.O_CLOEXEC | os.O_NONBLOCK,
+    )
     try:
         info = os.fstat(descriptor)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and
@@ -213,18 +253,132 @@ def read_request():
     return item['manifestSha256']
 
 
-def acquire_lock():
-    descriptor = os.open(BASE_DIR / 'status' / 'install.lock',
-                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def acquire_private_lock(path):
+    """Acquire a persistent root-owned lock without following symlinks."""
+    require(path.is_absolute(), 'lock path must be absolute')
+    parent = path.parent
+    require(parent.resolve(strict=True) == parent,
+            'noncanonical lock directory')
+
+    verify_deployment_parents(parent)
+    verify_deployment_directory(parent)
+
+    descriptor = os.open(
+        path,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+        | os.O_NONBLOCK | os.O_CLOEXEC,
+        0o600,
+    )
+
+    def verify_identity():
+        opened = os.fstat(descriptor)
+        visible = path.lstat()
+
+        require(
+            stat.S_ISREG(opened.st_mode)
+            and opened.st_uid == ROOT_UID
+            and opened.st_gid == ROOT_GID
+            and opened.st_nlink == 1
+            and stat.S_IMODE(opened.st_mode) == 0o600
+            and (opened.st_dev, opened.st_ino)
+                == (visible.st_dev, visible.st_ino),
+            'unsafe operation lock: ' + str(path),
+        )
+
     try:
-        info = os.fstat(descriptor)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and
-                stat.S_IMODE(info.st_mode) == 0o600, 'unsafe install lock')
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify_identity()
+        fcntl.flock(
+            descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB
+        )
+        verify_identity()
         return descriptor
-    except Exception:
+    except BaseException:
         os.close(descriptor)
         raise
+
+
+def acquire_lock():
+    """Keep the existing updater-specific lock."""
+    return acquire_private_lock(
+        BASE_DIR / 'status' / 'install.lock'
+    )
+
+
+def acquire_release_operation_lock():
+    """Coordinate with the existing RELEASE backup/restore lock."""
+    root = CONFIG_PATH.parent / 'maintenance'
+
+    verify_deployment_parents(root)
+    verify_deployment_directory(root)
+
+    info = root.lstat()
+    require(
+        info.st_uid == ROOT_UID
+        and info.st_gid == ROOT_GID
+        and stat.S_IMODE(info.st_mode) == 0o711,
+        'unsafe RELEASE maintenance directory',
+    )
+
+    return acquire_private_lock(
+        root / 'release-operation.lock'
+    )
+
+
+def acquire_operation_locks():
+    """Global operation lock always precedes the updater lock."""
+    shared = acquire_release_operation_lock()
+
+    try:
+        local = acquire_lock()
+    except BaseException:
+        os.close(shared)
+        raise
+
+    return shared, local
+
+
+def release_operation_locks(descriptors):
+    shared, local = descriptors
+
+    try:
+        os.close(local)
+    finally:
+        os.close(shared)
+
+
+def assert_no_foreign_operation():
+    """Reject unfinished maintenance while holding both locks."""
+    root = CONFIG_PATH.parent / 'maintenance'
+
+    verify_deployment_parents(root)
+    verify_deployment_directory(root)
+
+    require(
+        root.resolve(strict=True) == root,
+        'noncanonical RELEASE maintenance directory',
+    )
+
+    info = root.lstat()
+
+    require(
+        info.st_uid == ROOT_UID
+        and info.st_gid == ROOT_GID
+        and stat.S_IMODE(info.st_mode) == 0o711,
+        'unsafe RELEASE maintenance directory',
+    )
+
+    blocked = {
+        'maintenance.inhibit',
+        'restore.pending.json',
+        'postgres-transition.pending.json',
+    }
+
+    for name in os.listdir(root):
+        require(
+            name not in blocked
+            and not name.startswith('restore-migration.'),
+            'unfinished maintenance requires operator review',
+        )
 
 
 def github_headers(config, accept):
@@ -886,8 +1040,12 @@ def journal_path():
 
 
 def journal_exists():
-    path = journal_path()
-    return path.exists() or path.is_symlink()
+    try:
+        journal_path().lstat()
+    except FileNotFoundError:
+        return False
+
+    return True
 
 
 def create_journal(identity, previous_payload):
@@ -1034,8 +1192,10 @@ def recover_transaction(config, deps):
 def install(deps):
     require(os.geteuid() == 0, 'requires root')
     config = load_config()
-    lock_fd = acquire_lock()
+    lock_fds = acquire_operation_locks()
     try:
+        assert_no_foreign_operation()
+
         if recover_transaction(config, deps):
             return
 
@@ -1115,7 +1275,7 @@ def install(deps):
         publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
         clear_journal()
     finally:
-        os.close(lock_fd)
+        release_operation_locks(lock_fds)
 
 
 def read_runtime_values(config):
@@ -1241,8 +1401,15 @@ def bootstrap(deps):
     unavailable rather than guessing the deployment evidence."""
     require(os.geteuid() == 0, 'requires root')
     config = load_config()
-    lock_fd = acquire_lock()
+    lock_fds = acquire_operation_locks()
     try:
+        assert_no_foreign_operation()
+
+        require(
+            not journal_exists(),
+            'unfinished updater transaction prevents bootstrap',
+        )
+
         installed_path = BASE_DIR / 'status' / 'installed-lock.json'
         require(not installed_path.exists() and not installed_path.is_symlink(),
                 'installed lock already exists')
@@ -1263,7 +1430,7 @@ def bootstrap(deps):
         smoke(config, deps, lock)
         write_installed_lock(lock_bytes)
     finally:
-        os.close(lock_fd)
+        release_operation_locks(lock_fds)
 
 
 def receipt_archive_name(receipt):
@@ -1312,8 +1479,10 @@ def archive(deps):
     status_path = status_dir / 'current.json'
     marker_path = status_dir / 'archiving.json'
     archive_dir = status_dir / 'archive'
-    lock_fd = acquire_lock()
+    lock_fds = acquire_operation_locks()
     try:
+        assert_no_foreign_operation()
+
         if journal_exists():
             recover_transaction(load_config(), deps)
             return
@@ -1392,18 +1561,840 @@ def archive(deps):
         os.unlink(marker_path)
         fsync_dir(status_dir)
     finally:
-        os.close(lock_fd)
+        release_operation_locks(lock_fds)
+
+
+RECOVERY_RUNTIME_KEYS = frozenset((
+    'COMPOSE_PROJECT_NAME',
+    'DB_PASSWORD',
+    'JWT_SECRET',
+    'JWT_REFRESH_SECRET',
+    'REDIS_PASSWORD',
+    'PUBLIC_HOST',
+    'PUBLIC_BIND_IP',
+    'PUBLIC_HTTP_PORT',
+    'PUBLIC_HTTPS_PORT',
+    'PUBLIC_ORIGIN',
+    'SSD_DB_DIR',
+    'HDD_STORAGE_DIR',
+    'TLS_CERT_DIR',
+    'ACME_WEBROOT_DIR',
+    'RELEASE_BACKEND_IMAGE',
+    'RELEASE_FRONTEND_IMAGE',
+    'INGRESS_SUBNET',
+    'INGRESS_PROXY_IP',
+    'BACKEND_PROXY_SUBNET',
+    'FRONTEND_PROXY_IP',
+    'UPDATE_CHANNEL',
+    'UPDATE_RELEASE_PUBLIC_KEY',
+    'UPDATE_INSTALL_BRIDGE_ENABLED',
+    'UPDATE_ADMIN_USER_ID',
+))
+
+
+def verify_recovery_runtime(config, public_der):
+    """Admit only the explicit user-installer runtime contract."""
+    etc = CONFIG_PATH.parent
+
+    require(
+        config['runtime_env'] == str(etc / 'runtime.env'),
+        'unexpected recovery runtime path',
+    )
+
+    root = Path(config['compose_project_dir'])
+
+    require(
+        root.is_absolute()
+        and root.resolve(strict=True) == root,
+        'noncanonical recovery deployment root',
+    )
+
+    path = Path(config['runtime_env'])
+
+    raw = read_deployment_file(path, 0o600)
+
+    require(
+        path.lstat().st_gid == ROOT_GID
+        and 0 < len(raw) <= 65536
+        and raw.endswith(b'\n'),
+        'unsafe recovery runtime environment',
+    )
+
+    values = {}
+
+    for line in raw.decode('utf-8').splitlines():
+        key, sep, value = line.partition('=')
+
+        require(
+            sep == '='
+            and key in RECOVERY_RUNTIME_KEYS
+            and key not in values
+            and re.fullmatch(
+                r'[A-Za-z0-9_./:@=+,-]+', value
+            ) is not None,
+            'invalid recovery runtime environment',
+        )
+
+        values[key] = value
+
+    require(
+        set(values) == RECOVERY_RUNTIME_KEYS,
+        'incomplete recovery runtime environment',
+    )
+
+    require(
+        values['UPDATE_CHANNEL'] == 'release',
+        'Recovery requires RELEASE channel',
+    )
+
+    project = values['COMPOSE_PROJECT_NAME']
+
+    require(
+        re.fullmatch(r'[a-z][a-z0-9-]{1,30}', project)
+        and project not in {
+            'homecloud-preview', 'homecloud',
+            'docker', 'test',
+        },
+        'invalid recovery project identity',
+    )
+
+    require(
+        values['PUBLIC_HOST'] == config['public_host']
+        and values['PUBLIC_HTTPS_PORT']
+            == str(config['https_port']),
+        'recovery endpoint identity mismatch',
+    )
+
+    require(
+        values['UPDATE_INSTALL_BRIDGE_ENABLED'] == 'false',
+        'unexpected base update bridge configuration',
+    )
+
+    require(
+        values['UPDATE_RELEASE_PUBLIC_KEY']
+        == base64.b64encode(public_der).decode('ascii'),
+        'recovery release key mismatch',
+    )
+
+    owner = values['UPDATE_ADMIN_USER_ID']
+
+    require(
+        re.fullmatch(r'[1-9][0-9]{0,9}', owner)
+        and int(owner) <= 2147483647,
+        'invalid recovery update owner',
+    )
+
+    return project, hashlib.sha256(raw).hexdigest()
+
+
+def recovery_mount_path(value):
+    require(
+        type(value) is str
+        and value.startswith('/')
+        and value != '/'
+        and not any(
+            char in value
+            for char in ('\x00', '\r', '\n', '\\')
+        ),
+        'invalid recovery mount path',
+    )
+
+    normalized = os.path.normpath(value)
+
+    require(
+        normalized != '/'
+        and not normalized.startswith('//'),
+        'invalid normalized recovery mount path',
+    )
+
+    return normalized
+
+
+def verify_recovery_mounts(
+    config, deps, docker, role, container, service, runtime
+):
+    """Verify every declared bind against the existing container."""
+    declared = service.get('volumes', [])
+
+    require(
+        type(declared) is list,
+        'invalid recovery mount contract: ' + role,
+    )
+
+    expected = {}
+
+    for mount in declared:
+        require(
+            type(mount) is dict
+            and mount.get('type') == 'bind'
+            and type(mount.get('read_only', False)) is bool,
+            'unsupported recovery mount: ' + role,
+        )
+
+        target = recovery_mount_path(mount.get('target'))
+        source = recovery_mount_path(mount.get('source'))
+
+        require(
+            target not in expected,
+            'duplicate declared recovery mount: ' + role,
+        )
+
+        expected[target] = (
+            source, not mount.get('read_only', False)
+        )
+
+    db_root = runtime.get('SSD_DB_DIR')
+    storage_root = runtime.get('HDD_STORAGE_DIR')
+
+    require(
+        recovery_mount_path(db_root) == db_root
+        and recovery_mount_path(storage_root) == storage_root,
+        'noncanonical recovery data directory',
+    )
+
+    common = os.path.commonpath(
+        (db_root, storage_root)
+    )
+
+    require(
+        common not in (db_root, storage_root),
+        'overlapping recovery data directories',
+    )
+
+    gate = str(
+        Path(config['compose_project_dir'])
+        / 'deploy/linux/startup-gate.sh'
+    )
+
+    critical = {}
+
+    if role == 'db':
+        critical = {
+            '/var/lib/postgresql/data': (
+                db_root, True
+            ),
+            '/run/homecloud/startup-gate.sh': (
+                gate, False
+            ),
+            '/run/homecloud/startup.gate': (
+                '/etc/homecloud/startup-db.gate', False
+            ),
+        }
+
+    elif role == 'backend':
+        critical = {
+            '/storage': (
+                storage_root, True
+            ),
+            '/run/homecloud/startup-gate.sh': (
+                gate, False
+            ),
+            '/run/homecloud/startup.gate': (
+                '/etc/homecloud/startup-backend.gate', False
+            ),
+            '/run/homecloud/maintenance': (
+                '/etc/homecloud/maintenance', False
+            ),
+        }
+
+    for target, binding in critical.items():
+        require(
+            expected.get(target) == binding,
+            'critical recovery mount mismatch: '
+            + role + ': ' + target,
+        )
+
+    inspected = json.loads(check_output(
+        config, deps,
+        docker + [
+            'container', 'inspect', '--format',
+            '{{json .Mounts}}', container,
+        ],
+    ))
+
+    require(
+        type(inspected) is list,
+        'invalid actual recovery mounts: ' + role,
+    )
+
+    actual = {}
+
+    for mount in inspected:
+        require(
+            type(mount) is dict
+            and mount.get('Type') == 'bind'
+            and type(mount.get('RW')) is bool,
+            'unsupported actual recovery mount: ' + role,
+        )
+
+        target = recovery_mount_path(
+            mount.get('Destination')
+        )
+
+        source = recovery_mount_path(
+            mount.get('Source')
+        )
+
+        require(
+            target not in actual,
+            'duplicate actual recovery mount: ' + role,
+        )
+
+        actual[target] = (source, mount['RW'])
+
+    require(
+        actual == expected,
+        'actual recovery mount mismatch: ' + role,
+    )
+
+
+def verify_recovery_services(config, deps, installed, project):
+    """Bind recovery admission to the actual four-service deployment."""
+    assert_runtime_identity(config, installed)
+
+    roles = ('db', 'backend', 'frontend', 'ingress')
+    runtime = read_runtime_values(config)
+
+    rendered = json.loads(check_output(
+        config, deps, compose_command(
+            config, 'config', '--format', 'json'
+        )
+    ))
+
+    require(
+        type(rendered) is dict
+        and rendered.get('name') == project,
+        'recovery Compose project mismatch',
+    )
+
+    services = rendered.get('services')
+
+    require(
+        type(services) is dict
+        and all(role in services for role in roles),
+        'incomplete recovery service contract',
+    )
+
+    app_refs = dict(zip(
+        ('backend', 'frontend'),
+        lock_image_refs(installed),
+    ))
+
+    base = compose_command(config)
+    docker = base[:base.index('compose')]
+
+    expected_files = ','.join(
+        str(Path(config['compose_project_dir']) / name)
+        for name in RELEASE_COMPOSE_FILES
+    )
+
+    identities = set()
+
+    for role in roles:
+        service = services[role]
+
+        require(
+            type(service) is dict
+            and service.get('platform') == 'linux/amd64',
+            'unqualified recovery service platform: ' + role,
+        )
+
+        reference = service.get('image')
+
+        require(
+            type(reference) is str
+            and re.fullmatch(
+                r'[A-Za-z0-9./:_-]+@sha256:[a-f0-9]{64}',
+                reference,
+            ),
+            'unpinned recovery image: ' + role,
+        )
+
+        if role in app_refs:
+            require(
+                reference == app_refs[role],
+                'recovery application image mismatch: ' + role,
+            )
+
+        container = check_output(
+            config, deps, compose_command(
+                config, 'ps', '--all', '-q', role
+            )
+        )
+
+        require(
+            re.fullmatch(r'[a-f0-9]{64}', container)
+            and container not in identities,
+            'expected exactly one recovery container: ' + role,
+        )
+
+        identities.add(container)
+
+        fields = check_output(
+            config, deps,
+            docker + [
+                'container', 'inspect', '--format',
+                '{{.Id}}\n'
+                '{{json .Config.Labels}}\n'
+                '{{.Config.Image}}\n'
+                '{{.Image}}\n'
+                '{{.State.Status}} '
+                '{{.State.Health.Status}} '
+                '{{.State.Restarting}} '
+                '{{.State.Paused}}',
+                container,
+            ],
+        ).splitlines()
+
+        require(
+            len(fields) == 5
+            and fields[0] == container,
+            'recovery container identity mismatch: ' + role,
+        )
+
+        labels = json.loads(fields[1])
+
+        require(
+            type(labels) is dict,
+            'invalid recovery container labels: ' + role,
+        )
+
+        expected_labels = {
+            'com.docker.compose.project': project,
+            'com.docker.compose.service': role,
+            'com.docker.compose.oneoff': 'False',
+            'com.docker.compose.project.working_dir':
+                config['compose_project_dir'],
+            'com.docker.compose.project.config_files':
+                expected_files,
+        }
+
+        for key, expected in expected_labels.items():
+            require(
+                labels.get(key) == expected,
+                'recovery Compose label mismatch: '
+                + role + ': ' + key,
+            )
+
+        config_hash = check_output(
+            config, deps, compose_command(
+                config, 'config', '--hash', role
+            )
+        ).split()
+
+        require(
+            len(config_hash) == 2
+            and config_hash[0] == role
+            and re.fullmatch(
+                r'[a-f0-9]{64}', config_hash[1]
+            )
+            and labels.get('com.docker.compose.config-hash')
+                == config_hash[1],
+            'recovery Compose hash mismatch: ' + role,
+        )
+
+        require(
+            fields[2] == reference,
+            'recovery container image reference mismatch: ' + role,
+        )
+
+        require(
+            re.fullmatch(
+                r'sha256:[a-f0-9]{64}', fields[3]
+            ),
+            'invalid recovery container image ID: ' + role,
+        )
+
+        require(
+            fields[4] == 'running healthy false false',
+            'recovery container is not healthy: ' + role,
+        )
+
+        local = check_output(
+            config, deps,
+            docker + [
+                'image', 'inspect', '--format',
+                '{{.Id}} {{.Os}}/{{.Architecture}}',
+                reference,
+            ],
+        )
+
+        require(
+            local == fields[3] + ' linux/amd64',
+            'recovery local image identity mismatch: ' + role,
+        )
+
+        verify_recovery_mounts(
+            config, deps, docker, role,
+            container, service, runtime,
+        )
+
+
+def recovery_child_environment(
+    config, identity, runtime_sha256, descriptors
+):
+    """Build a fresh environment without inherited secrets or overrides."""
+    shared, local = descriptors
+
+    require(
+        type(shared) is int
+        and type(local) is int
+        and shared >= 3
+        and local >= 3
+        and shared != local,
+        'invalid recovery operation descriptors',
+    )
+
+    require(
+        HASH.fullmatch(runtime_sha256),
+        'invalid recovery runtime fingerprint',
+    )
+
+    return {
+        'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+        'HOME': '/root',
+        'LC_ALL': 'C',
+        'PYTHONDONTWRITEBYTECODE': '1',
+        'HOMECLOUD_CONFIG_MODE': 'user-recovery-v1',
+        'HOMECLOUD_RECOVERY_ROOT':
+            config['compose_project_dir'],
+        'HOMECLOUD_RECOVERY_RUNTIME_ENV':
+            config['runtime_env'],
+        'HOMECLOUD_RECOVERY_RUNTIME_SHA256':
+            runtime_sha256,
+        'HOMECLOUD_RECOVERY_PROJECT':
+            identity['project'],
+        'HOMECLOUD_RECOVERY_MANIFEST_SHA256':
+            identity['manifest_sha256'],
+        'HOMECLOUD_RECOVERY_OPERATION_FD':
+            str(shared),
+        'HOMECLOUD_RECOVERY_INSTALL_FD':
+            str(local),
+    }
+
+
+@contextmanager
+def recovery_handoff_descriptors(descriptors):
+    """Duplicate caller-owned OFDs above reserved shell descriptors."""
+    inherited = []
+
+    try:
+        for fd in descriptors:
+            inherited.append(
+                fcntl.fcntl(
+                    fd, fcntl.F_DUPFD_CLOEXEC, 10
+                )
+            )
+
+        require(
+            len(inherited) == 2
+            and len(set(inherited)) == 2
+            and all(fd >= 10 for fd in inherited),
+            'invalid recovery handoff descriptors',
+        )
+
+        yield tuple(inherited)
+
+    finally:
+        for fd in reversed(inherited):
+            os.close(fd)
+
+
+@contextmanager
+def recovery_operation_window(deps):
+    """Keep both operation locks for the entire admitted window."""
+    require(os.geteuid() == 0, 'requires root')
+
+    descriptors = acquire_operation_locks()
+
+    try:
+        assert_no_foreign_operation()
+
+        require(
+            not journal_exists(),
+            'unfinished updater transaction prevents recovery',
+        )
+
+        etc = CONFIG_PATH.parent
+
+        verify_deployment_parents(etc)
+        verify_deployment_directory(etc)
+
+        info = etc.lstat()
+
+        require(
+            info.st_uid == ROOT_UID
+            and info.st_gid == ROOT_GID
+            and stat.S_IMODE(info.st_mode) == 0o700,
+            'unsafe recovery configuration directory',
+        )
+
+        config = load_config()
+
+        require(
+            PUBLIC_KEY_PATH == etc / 'release-public.b64',
+            'unexpected recovery trust anchor path',
+        )
+
+        public_raw = read_deployment_file(
+            PUBLIC_KEY_PATH, 0o644
+        )
+
+        require(
+            PUBLIC_KEY_PATH.lstat().st_gid == ROOT_GID,
+            'unsafe recovery trust anchor group',
+        )
+
+        public_der = base64.b64decode(
+            public_raw.strip(), validate=True
+        )
+
+        project, runtime_sha256 = verify_recovery_runtime(
+            config, public_der
+        )
+
+        deployment, _ = verify_local_deployment(
+            config, deps, public_der
+        )
+
+        installed, _ = read_installed_lock()
+
+        check_deployment_compatibility(
+            deployment, installed
+        )
+
+        verify_recovery_services(
+            config, deps, installed, project
+        )
+
+        verify_database_migrations(
+            config, deps, installed
+        )
+
+        # Never return environment values or secrets.
+        identity = {
+            'channel': 'release',
+            'project': project,
+            'deployment_commit': deployment['commit'],
+            'installed_commit': installed['commit'],
+            'manifest_sha256': installed['manifest_sha256'],
+        }
+
+        current = read_deployment_file(
+            Path(config['runtime_env']), 0o600
+        )
+
+        require(
+            hashlib.sha256(current).hexdigest()
+                == runtime_sha256,
+            'recovery runtime changed during admission',
+        )
+
+        with recovery_handoff_descriptors(
+            descriptors
+        ) as inherited:
+            child_environment = recovery_child_environment(
+                config, identity, runtime_sha256, inherited
+            )
+
+            yield identity, inherited, child_environment
+
+    finally:
+        release_operation_locks(descriptors)
+
+
+def run_backup_admission_probe(environment, descriptors):
+    root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
+
+    result = subprocess.run(
+        [
+            '/usr/bin/python3', '-B', '-E', '-s', '-S',
+            str(root / 'scripts/backup-production.py'),
+            'probe-user-backup',
+        ],
+        cwd=str(root),
+        env=environment,
+        pass_fds=tuple(descriptors),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
+
+    require(
+        result.returncode == 0,
+        'backup coordinator admission refused',
+    )
+
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        raise Refusal(
+            'invalid backup coordinator admission response'
+        ) from None
+
+    require(
+        response == {
+            'format': 'homecloud-user-backup-probe-v1',
+            'manifest_sha256':
+                environment[
+                    'HOMECLOUD_RECOVERY_MANIFEST_SHA256'
+                ],
+        },
+        'backup coordinator identity mismatch',
+    )
+
+    return response
+
+
+def recovery_backup_probe(deps):
+    """Probe the coordinator inside the verified operation window."""
+    with recovery_operation_window(deps) as admitted:
+        _, descriptors, environment = admitted
+
+        return run_backup_admission_probe(
+            environment, descriptors
+        )
+
+
+def run_user_recovery(deps, mode, generation=None):
+    require(
+        os.geteuid() == 0 and sys.platform == 'linux',
+        'Recovery requires root Linux host',
+    )
+
+    operations = {
+        'recovery-backup': ['backup'],
+        'recovery-validate': ['restore'],
+        'recovery-restore': ['restore'],
+    }
+
+    require(mode in operations, 'invalid recovery operation')
+    arguments = list(operations[mode])
+
+    if mode == 'recovery-backup':
+        require(generation is None, 'unexpected backup argument')
+    else:
+        require(
+            type(generation) is str
+            and re.fullmatch(
+                r'hc_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}',
+                generation,
+            ),
+            'invalid recovery generation',
+        )
+        arguments.append(generation)
+        arguments.append(
+            '--validate-only'
+            if mode == 'recovery-validate'
+            else '--yes'
+        )
+
+    with recovery_operation_window(deps) as admitted:
+        identity, descriptors, environment = admitted
+        root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
+
+        result = subprocess.run(
+            [
+                '/usr/bin/python3', '-B', '-E', '-s', '-S',
+                str(root / 'scripts/backup-production.py'),
+                *arguments,
+            ],
+            cwd=str(root),
+            env=environment,
+            pass_fds=descriptors,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+        require(
+            result.returncode == 0,
+            'Recovery coordinator failed; inspect maintenance state',
+        )
+
+        expected = {
+            'recovery-backup': 'backup_production_completed',
+            'recovery-validate': 'encrypted_offsite_validation_completed',
+            'recovery-restore': 'encrypted_offsite_restore_completed',
+        }[mode]
+
+        events = []
+        for line in result.stdout.splitlines():
+            try:
+                item = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+
+            if type(item) is dict and item.get('event') == expected:
+                events.append(item)
+
+        require(len(events) == 1, 'Recovery success receipt missing')
+
+        observed = events[0].get('generation')
+
+        require(
+            type(observed) is str
+            and re.fullmatch(
+                r'hc_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}',
+                observed,
+            ),
+            'invalid recovery success receipt',
+        )
+
+        if generation is not None:
+            require(observed == generation, 'recovery generation mismatch')
+        else:
+            require(
+                events[0].get('offsite_verified') is True,
+                'offsite backup verification missing',
+            )
+
+        return {
+            'event': expected,
+            'generation': observed,
+            'manifest_sha256': identity['manifest_sha256'],
+        }
+
+
+def recovery_admission(deps):
+    """Read-only preflight; does not authorize a later operation."""
+    with recovery_operation_window(deps) as admitted:
+        identity, _, _ = admitted
+        return identity
+
 
 
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap'))
+    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
+    parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
+
+    if args.mode in (
+        'recovery-backup',
+        'recovery-validate',
+        'recovery-restore',
+    ):
+        print(json.dumps(
+            run_user_recovery(deps, args.mode, args.generation),
+            sort_keys=True,
+        ))
+        return
+
+    require(args.generation is None, 'unexpected worker argument')
+
     if args.mode == 'install':
         install(deps)
     elif args.mode == 'bootstrap':
         bootstrap(deps)
+    elif args.mode == 'recovery-admission':
+        result = recovery_admission(deps)
+        print(json.dumps(result, sort_keys=True))
+        print('RECOVERY_IDENTITY_PREFLIGHT_PASS')
     else:
         archive(deps)
 
