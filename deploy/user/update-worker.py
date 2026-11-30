@@ -1686,11 +1686,173 @@ def verify_recovery_runtime(config, public_der):
     return project
 
 
+def recovery_mount_path(value):
+    require(
+        type(value) is str
+        and value.startswith('/')
+        and value != '/'
+        and not any(
+            char in value
+            for char in ('\x00', '\r', '\n', '\\')
+        ),
+        'invalid recovery mount path',
+    )
+
+    normalized = os.path.normpath(value)
+
+    require(
+        normalized != '/'
+        and not normalized.startswith('//'),
+        'invalid normalized recovery mount path',
+    )
+
+    return normalized
+
+
+def verify_recovery_mounts(
+    config, deps, docker, role, container, service, runtime
+):
+    """Verify every declared bind against the existing container."""
+    declared = service.get('volumes', [])
+
+    require(
+        type(declared) is list,
+        'invalid recovery mount contract: ' + role,
+    )
+
+    expected = {}
+
+    for mount in declared:
+        require(
+            type(mount) is dict
+            and mount.get('type') == 'bind'
+            and type(mount.get('read_only', False)) is bool,
+            'unsupported recovery mount: ' + role,
+        )
+
+        target = recovery_mount_path(mount.get('target'))
+        source = recovery_mount_path(mount.get('source'))
+
+        require(
+            target not in expected,
+            'duplicate declared recovery mount: ' + role,
+        )
+
+        expected[target] = (
+            source, not mount.get('read_only', False)
+        )
+
+    db_root = runtime.get('SSD_DB_DIR')
+    storage_root = runtime.get('HDD_STORAGE_DIR')
+
+    require(
+        recovery_mount_path(db_root) == db_root
+        and recovery_mount_path(storage_root) == storage_root,
+        'noncanonical recovery data directory',
+    )
+
+    common = os.path.commonpath(
+        (db_root, storage_root)
+    )
+
+    require(
+        common not in (db_root, storage_root),
+        'overlapping recovery data directories',
+    )
+
+    gate = str(
+        Path(config['compose_project_dir'])
+        / 'deploy/linux/startup-gate.sh'
+    )
+
+    critical = {}
+
+    if role == 'db':
+        critical = {
+            '/var/lib/postgresql/data': (
+                db_root, True
+            ),
+            '/run/homecloud/startup-gate.sh': (
+                gate, False
+            ),
+            '/run/homecloud/startup.gate': (
+                '/etc/homecloud/startup-db.gate', False
+            ),
+        }
+
+    elif role == 'backend':
+        critical = {
+            '/storage': (
+                storage_root, True
+            ),
+            '/run/homecloud/startup-gate.sh': (
+                gate, False
+            ),
+            '/run/homecloud/startup.gate': (
+                '/etc/homecloud/startup-backend.gate', False
+            ),
+            '/run/homecloud/maintenance': (
+                '/etc/homecloud/maintenance', False
+            ),
+        }
+
+    for target, binding in critical.items():
+        require(
+            expected.get(target) == binding,
+            'critical recovery mount mismatch: '
+            + role + ': ' + target,
+        )
+
+    inspected = json.loads(check_output(
+        config, deps,
+        docker + [
+            'container', 'inspect', '--format',
+            '{{json .Mounts}}', container,
+        ],
+    ))
+
+    require(
+        type(inspected) is list,
+        'invalid actual recovery mounts: ' + role,
+    )
+
+    actual = {}
+
+    for mount in inspected:
+        require(
+            type(mount) is dict
+            and mount.get('Type') == 'bind'
+            and type(mount.get('RW')) is bool,
+            'unsupported actual recovery mount: ' + role,
+        )
+
+        target = recovery_mount_path(
+            mount.get('Destination')
+        )
+
+        source = recovery_mount_path(
+            mount.get('Source')
+        )
+
+        require(
+            target not in actual,
+            'duplicate actual recovery mount: ' + role,
+        )
+
+        actual[target] = (source, mount['RW'])
+
+    require(
+        actual == expected,
+        'actual recovery mount mismatch: ' + role,
+    )
+
+
 def verify_recovery_services(config, deps, installed, project):
     """Bind recovery admission to the actual four-service deployment."""
     assert_runtime_identity(config, installed)
 
     roles = ('db', 'backend', 'frontend', 'ingress')
+    runtime = read_runtime_values(config)
 
     rendered = json.loads(check_output(
         config, deps, compose_command(
@@ -1859,6 +2021,11 @@ def verify_recovery_services(config, deps, installed, project):
         require(
             local == fields[3] + ' linux/amd64',
             'recovery local image identity mismatch: ' + role,
+        )
+
+        verify_recovery_mounts(
+            config, deps, docker, role,
+            container, service, runtime,
         )
 
 

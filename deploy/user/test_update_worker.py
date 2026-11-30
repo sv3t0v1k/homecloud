@@ -786,6 +786,101 @@ class RecoveryDeps(FakeDeps):
             for role in self.roles
         }
 
+        gate = str(
+            case.project / 'deploy/linux/startup-gate.sh'
+        )
+
+        def bind(source, target, readonly=False):
+            return {
+                'type': 'bind',
+                'source': source,
+                'target': target,
+                'read_only': readonly,
+            }
+
+        self.mounts = {
+            'db': [
+                bind(
+                    case.values['SSD_DB_DIR'],
+                    '/var/lib/postgresql/data',
+                ),
+                bind(
+                    gate, '/run/homecloud/startup-gate.sh',
+                    True,
+                ),
+                bind(
+                    '/etc/homecloud/startup-db.gate',
+                    '/run/homecloud/startup.gate',
+                    True,
+                ),
+                bind(
+                    '/proc/1/mountinfo',
+                    '/run/homecloud/host-mountinfo',
+                    True,
+                ),
+                bind('/dev', '/run/homecloud/dev', True),
+                bind(
+                    '/srv/db/.homecloud-db',
+                    '/run/homecloud/volume-marker',
+                    True,
+                ),
+            ],
+            'backend': [
+                bind(
+                    case.values['HDD_STORAGE_DIR'],
+                    '/storage',
+                ),
+                bind(
+                    gate, '/run/homecloud/startup-gate.sh',
+                    True,
+                ),
+                bind(
+                    '/etc/homecloud/startup-backend.gate',
+                    '/run/homecloud/startup.gate',
+                    True,
+                ),
+                bind(
+                    '/etc/homecloud/maintenance',
+                    '/run/homecloud/maintenance',
+                    True,
+                ),
+                bind(
+                    '/proc/1/mountinfo',
+                    '/run/homecloud/host-mountinfo',
+                    True,
+                ),
+                bind('/dev', '/run/homecloud/dev', True),
+                bind(
+                    '/srv/data/.homecloud-backend',
+                    '/run/homecloud/volume-marker',
+                    True,
+                ),
+                bind(
+                    '/var/lib/homecloud-update/inbox',
+                    '/run/homecloud-update/inbox',
+                ),
+                bind(
+                    '/var/lib/homecloud-update/status',
+                    '/run/homecloud-update/status',
+                    True,
+                ),
+            ],
+            'frontend': [],
+            'ingress': [
+                bind(
+                    str(case.project / 'deploy/ingress/default.conf.template'),
+                    '/etc/nginx/templates/default.conf.template',
+                    True,
+                ),
+                bind(
+                    '/srv/tls',
+                    '/etc/nginx/tls',
+                    True,
+                ),
+            ],
+        }
+
+        self.verified_mount_roles = set()
         self.overrides = {}
         self.verified_roles = set()
 
@@ -819,6 +914,10 @@ class RecoveryDeps(FakeDeps):
                         role: {
                             'image': self.images[role],
                             'platform': 'linux/amd64',
+                            'volumes': self.overrides.get(
+                                ('declared_mounts', role),
+                                self.mounts[role],
+                            ),
                         }
                         for role in self.roles
                     },
@@ -850,6 +949,26 @@ class RecoveryDeps(FakeDeps):
                 role for role in self.roles
                 if self.ids[role] == args[-1]
             )
+
+            if args[-2] == '{{json .Mounts}}':
+                self.verified_mount_roles.add(role)
+
+                mounts = [
+                    {
+                        'Type': item['type'],
+                        'Source': item['source'],
+                        'Destination': item['target'],
+                        'RW': not item['read_only'],
+                    }
+                    for item in self.mounts[role]
+                ]
+
+                return self.response(
+                    args,
+                    json.dumps(self.overrides.get(
+                        ('actual_mounts', role), mounts
+                    )),
+                )
 
             labels = {
                 'com.docker.compose.project':
@@ -916,6 +1035,8 @@ class RecoveryIdentityTests(WorkerCase):
 
         self.values.update({
             'COMPOSE_PROJECT_NAME': 'homecloud-user',
+            'SSD_DB_DIR': '/srv/db/postgres',
+            'HDD_STORAGE_DIR': '/srv/data/storage',
             'UPDATE_CHANNEL': 'release',
             'PUBLIC_HOST': 'cloud.example.com',
             'PUBLIC_HTTPS_PORT': '443',
@@ -1236,6 +1357,166 @@ class RecoveryIdentityTests(WorkerCase):
                         {('state', role): state},
                         'recovery container is not healthy',
                     )
+
+
+    def actual_mounts(self, role):
+        deps = RecoveryDeps(self)
+
+        return [
+            {
+                'Type': item['type'],
+                'Source': item['source'],
+                'Destination': item['target'],
+                'RW': not item['read_only'],
+            }
+            for item in deps.mounts[role]
+        ]
+
+    def test_all_four_mount_contracts_verified(self):
+        self.prepare_identity()
+
+        deps = RecoveryDeps(self)
+
+        worker.recovery_admission(deps)
+
+        self.assertEqual(
+            deps.verified_mount_roles,
+            {'db', 'backend', 'frontend', 'ingress'},
+        )
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_foreign_data_bind_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+                mounts[0]['Source'] = '/foreign/data'
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts},
+                    'actual recovery mount mismatch',
+                )
+
+    def test_missing_and_extra_mounts_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'ingress'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts[:-1]},
+                    'actual recovery mount mismatch',
+                )
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+
+                mounts.append({
+                    'Type': 'bind',
+                    'Source': '/foreign',
+                    'Destination': '/unexpected',
+                    'RW': True,
+                })
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts},
+                    'actual recovery mount mismatch',
+                )
+
+    def test_writable_startup_gate_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+
+                gate = next(
+                    item for item in mounts
+                    if item['Destination']
+                    == '/run/homecloud/startup-gate.sh'
+                )
+
+                gate['RW'] = True
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts},
+                    'actual recovery mount mismatch',
+                )
+
+    def test_writable_maintenance_bind_refused(self):
+        self.prepare_identity()
+
+        mounts = self.actual_mounts('backend')
+
+        marker = next(
+            item for item in mounts
+            if item['Destination']
+            == '/run/homecloud/maintenance'
+        )
+
+        marker['RW'] = True
+
+        self.assert_service_refused(
+            {('actual_mounts', 'backend'): mounts},
+            'actual recovery mount mismatch',
+        )
+
+    def test_critical_declared_bind_mismatch_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend'):
+            with self.subTest(role=role):
+                declared = RecoveryDeps(self).mounts[role]
+                declared[0]['source'] = '/foreign/data'
+
+                actual = self.actual_mounts(role)
+                actual[0]['Source'] = '/foreign/data'
+
+                self.assert_service_refused(
+                    {
+                        ('declared_mounts', role): declared,
+                        ('actual_mounts', role): actual,
+                    },
+                    'critical recovery mount mismatch',
+                )
+
+    def test_named_volume_refused(self):
+        self.prepare_identity()
+
+        mounts = self.actual_mounts('db')
+        mounts[0]['Type'] = 'volume'
+
+        self.assert_service_refused(
+            {('actual_mounts', 'db'): mounts},
+            'unsupported actual recovery mount',
+        )
+
+    def test_duplicate_mount_target_refused(self):
+        self.prepare_identity()
+
+        mounts = self.actual_mounts('backend')
+        mounts.append(dict(mounts[0]))
+
+        self.assert_service_refused(
+            {('actual_mounts', 'backend'): mounts},
+            'duplicate actual recovery mount',
+        )
+
+    def test_overlapping_data_directories_refused(self):
+        self.prepare_identity()
+
+        self.values['HDD_STORAGE_DIR'] = (
+            self.values['SSD_DB_DIR'] + '/storage'
+        )
+        self.write_values()
+
+        self.assert_refused(
+            'overlapping recovery data directories'
+        )
 
 
 class InstallTests(WorkerCase):
