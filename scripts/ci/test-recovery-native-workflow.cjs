@@ -626,7 +626,7 @@ test('TEST publication terminal is manual-only and checks the entire chain', () 
     ['test-image', 'test-pair']
   );
 
-  assert.deepEqual(gate.permissions, {});
+  assert.deepEqual(gate.permissions, { contents: 'read', actions: 'read' });
   assert.equal(gate['continue-on-error'], undefined);
 
   const step = gate.steps[0];
@@ -672,7 +672,7 @@ test('TEST publication terminal executes successfully only with complete evidenc
   const success = execute({});
 
   assert.equal(success.status, 0);
-  assert.match(success.stdout, /PASS: complete TEST publication/);
+  assert.match(success.stdout, /PASS: TEST publication inputs validated/);
 
   for (const key of ['IMAGE_RESULT', 'PAIR_RESULT']) {
     for (const state of ['failure', 'skipped', 'cancelled', '']) {
@@ -747,5 +747,48 @@ test('manual TEST publication validates protected HEAD before OCI writes', () =>
   assert.deepEqual(
     fast.jobs['test-publication-gate'].needs,
     ['test-image', 'test-pair']
+  );
+});
+
+test('TEST terminal revalidates the actual publication before PASS', () => {
+  const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
+
+  assert.equal(gate.steps.length, 4);
+  assert.equal(gate.steps[1].with.ref, '${{ github.sha }}');
+  assert.equal(gate.steps[1].with['persist-credentials'], false);
+
+  const download = gate.steps[2];
+  assert.equal(download.with.name, 'test-channel-${{ github.run_attempt }}');
+  assert.equal(download.with.path, 'terminal-evidence');
+
+  const final = gate.steps[3];
+
+  assert.equal(final.if, undefined);
+  assert.equal(final['continue-on-error'], undefined);
+  assert.equal(final.env.GH_TOKEN, '${{ github.token }}');
+
+  for (const required of [
+    'test-channel.py check',
+    'validate_terminal_artifact',
+    'validate_publication_inventory',
+    'validate_dispatch',
+    'actions/runs/$GITHUB_RUN_ID/artifacts',
+    'actions/workflows/ci-v2-fast.yml/runs',
+    'branches/test',
+    'GITHUB_RUN_ATTEMPT',
+    'MANIFEST_SHA256',
+    'ARTIFACT_ID',
+  ]) {
+    assert.ok(final.run.includes(required), required);
+  }
+
+  assert.ok(
+    final.run.lastIndexOf('validate_dispatch') <
+    final.run.lastIndexOf('PASS: complete TEST publication')
+  );
+
+  assert.doesNotMatch(
+    gate.steps[0].run,
+    /PASS: complete TEST publication/
   );
 });

@@ -140,8 +140,10 @@ jobs:
     if: ${{ always() }}
     needs: [test-image, test-pair]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    permissions: {}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Require completed TEST publication and manifest identity
         env:
@@ -166,6 +168,81 @@ jobs:
             echo "BLOCKED: missing or invalid TEST manifest artifact ID" >&2
             exit 1
           fi
-          echo "PASS: complete TEST publication"
+          echo "PASS: TEST publication inputs validated"
           echo "Manifest SHA256: $MANIFEST_SHA256"
           echo "Manifest artifact ID: $ARTIFACT_ID"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-channel-${{ github.run_attempt }}
+          path: terminal-evidence
+      - name: Recheck exact artifact, current attempt and protected TEST HEAD
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_SHA256: ${{ needs.test-pair.outputs.manifest_sha256 }}
+          ARTIFACT_ID: ${{ needs.test-pair.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+
+          python3 -B scripts/ci/test-channel.py check --manifest terminal-evidence/test-channel.json
+
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/terminal-artifacts.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-v2-fast.yml/runs?branch=test&head_sha=$GITHUB_SHA&per_page=100" > "$RUNNER_TEMP/terminal-runs.json"
+          gh api "repos/$GITHUB_REPOSITORY/branches/test" > "$RUNNER_TEMP/terminal-branch.json"
+
+          python3 -B - <<'PYTHON'
+          import json
+          import os
+          import runpy
+          import subprocess
+          from pathlib import Path
+
+          validator = runpy.run_path("scripts/ci/ci-v2-candidate.py")
+          env = os.environ
+          temp = Path(env["RUNNER_TEMP"])
+
+          def read(name):
+              return json.loads((temp / name).read_text())
+
+          head = env["GITHUB_SHA"]
+          run_id = env["GITHUB_RUN_ID"]
+          attempt = env["GITHUB_RUN_ATTEMPT"]
+
+          validator["validate_terminal_artifact"](
+              read("terminal-artifacts.json"),
+              head, run_id, attempt, env["ARTIFACT_ID"]
+          )
+
+          manifest = json.loads(
+              Path("terminal-evidence/test-channel.json").read_text()
+          )
+
+          if (manifest["manifest_sha256"] != env["MANIFEST_SHA256"]
+                  or manifest["commit"] != head
+                  or manifest["repository"] != env["GITHUB_REPOSITORY"].lower()
+                  or manifest["ci"] != dict(
+                      run_id=run_id,
+                      attempt=attempt,
+                      workflow="ci-v2-fast.yml"
+                  )):
+              raise ValueError("terminal manifest identity mismatch")
+
+          validator["validate_publication_inventory"](
+              read("terminal-runs.json"), head, run_id, attempt
+          )
+
+          validator["validate_dispatch"](
+              json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text()),
+              read("terminal-branch.json"),
+              subprocess.check_output(
+                  ["git", "rev-parse", "HEAD"], text=True
+              ).strip(),
+              "test", head
+          )
+
+          print("PASS: complete TEST publication")
+          PYTHON

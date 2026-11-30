@@ -61,7 +61,7 @@ def validate_dispatch(event, live, checkout, branch, dispatch_sha):
     return {'head_sha': requested, 'branch': branch}
 
 
-def validate_publication_inventory(inventory, head, run_id):
+def validate_publication_inventory(inventory, head, run_id, attempt=None):
     if (type(head) is not str or not SHA.fullmatch(head)
             or type(run_id) is not str
             or not re.fullmatch(r'[1-9][0-9]*', run_id)):
@@ -106,7 +106,59 @@ def validate_publication_inventory(inventory, head, run_id):
     if len(current) != 1 or current[0].get('event') != 'workflow_dispatch':
         raise ValueError('current manual TEST run unavailable')
 
+    if attempt is not None:
+        if (type(attempt) is not str
+                or not re.fullmatch(r'[1-9][0-9]*', attempt)
+                or type(current[0].get('run_attempt')) is not int
+                or str(current[0]['run_attempt']) != attempt):
+            raise ValueError('current publication attempt mismatch')
+
     return {'head_sha': head, 'run_id': run_id}
+
+
+def validate_terminal_artifact(inventory, head, run_id,
+                               attempt, artifact_id):
+    if (type(head) is not str or not SHA.fullmatch(head)
+            or not all(
+                type(value) is str
+                and re.fullmatch(r'[1-9][0-9]*', value)
+                for value in (run_id, attempt, artifact_id)
+            )):
+        raise ValueError('invalid terminal artifact identity')
+
+    if type(inventory) is not dict:
+        raise ValueError('invalid terminal artifact inventory')
+
+    items = inventory.get('artifacts')
+
+    if (type(items) is not list
+            or len(items) >= 100
+            or type(inventory.get('total_count')) is not int
+            or inventory['total_count'] != len(items)
+            or any(type(item) is not dict for item in items)):
+        raise ValueError('incomplete terminal artifact inventory')
+
+    matches = [
+        item for item in items
+        if item.get('name') == f'test-channel-{attempt}'
+    ]
+
+    if len(matches) != 1:
+        raise ValueError('missing or ambiguous terminal artifact')
+
+    item = matches[0]
+    owner = item.get('workflow_run')
+
+    if (type(item.get('id')) is not int
+            or str(item['id']) != artifact_id
+            or item.get('expired') is not False
+            or type(owner) is not dict
+            or type(owner.get('id')) is not int
+            or str(owner['id']) != run_id
+            or owner.get('head_sha') != head):
+        raise ValueError('terminal artifact binding mismatch')
+
+    return item
 
 
 def main():
