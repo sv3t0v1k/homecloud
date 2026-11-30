@@ -33,6 +33,7 @@ import tempfile
 import urllib.request
 import urllib.error
 import ssl
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
@@ -2029,8 +2030,9 @@ def verify_recovery_services(config, deps, installed, project):
         )
 
 
-def recovery_admission(deps):
-    """Read-only preflight, not authorization for a later operation."""
+@contextmanager
+def recovery_operation_window(deps):
+    """Keep both operation locks for the entire admitted window."""
     require(os.geteuid() == 0, 'requires root')
 
     descriptors = acquire_operation_locks()
@@ -2100,7 +2102,7 @@ def recovery_admission(deps):
         )
 
         # Never return environment values or secrets.
-        return {
+        identity = {
             'channel': 'release',
             'project': project,
             'deployment_commit': deployment['commit'],
@@ -2108,8 +2110,18 @@ def recovery_admission(deps):
             'manifest_sha256': installed['manifest_sha256'],
         }
 
+        yield identity, descriptors
+
     finally:
         release_operation_locks(descriptors)
+
+
+def recovery_admission(deps):
+    """Read-only preflight; does not authorize a later operation."""
+    with recovery_operation_window(deps) as admitted:
+        identity, _ = admitted
+        return identity
+
 
 
 def main(argv=None, deps=None):

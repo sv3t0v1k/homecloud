@@ -1519,6 +1519,135 @@ class RecoveryIdentityTests(WorkerCase):
         )
 
 
+
+class RecoveryWindowTests(WorkerCase):
+    prepare_identity = RecoveryIdentityTests.prepare_identity
+    write_values = RecoveryIdentityTests.write_values
+    def test_window_preserves_both_locks_across_child(self):
+        self.prepare_identity()
+
+        child = """
+import fcntl
+import os
+import sys
+
+for number, path in zip(sys.argv[1::2], sys.argv[2::2]):
+    fd = int(number)
+    opened = os.fstat(fd)
+    visible = os.stat(path)
+
+    assert (opened.st_dev, opened.st_ino) == (
+        visible.st_dev, visible.st_ino
+    )
+
+    contender = os.open(path, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(
+                contender, fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("Operation lock not held")
+    finally:
+        os.close(contender)
+
+    # Must own the inherited OFD, not merely a busy path.
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+print("RECOVERY_CHILD_LOCKS_PASS")
+"""
+
+        paths = (
+            self.maintenance / 'release-operation.lock',
+            self.base / 'status' / 'install.lock',
+        )
+
+        deps = RecoveryDeps(self)
+
+        with worker.recovery_operation_window(deps) as admitted:
+            identity, descriptors = admitted
+
+            self.assertEqual(identity['channel'], 'release')
+            self.assertEqual(len(descriptors), 2)
+
+            for fd in descriptors:
+                self.assertFalse(os.get_inheritable(fd))
+
+            arguments = [
+                sys.executable, '-B', '-c', child,
+            ]
+
+            for fd, path in zip(descriptors, paths):
+                arguments.extend((str(fd), str(path)))
+
+            result = subprocess.run(
+                arguments,
+                pass_fds=tuple(descriptors),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            self.assertEqual(
+                result.returncode, 0, result.stderr
+            )
+
+            self.assertEqual(
+                result.stdout.strip(),
+                'RECOVERY_CHILD_LOCKS_PASS',
+            )
+
+            # The parent must still own the window after
+            # its child exits.
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_release_operation_lock()
+
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_lock()
+
+        # Both locks must be released after context exit.
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_window_releases_locks_after_body_failure(self):
+        self.prepare_identity()
+
+        with self.assertRaisesRegex(
+            RuntimeError, 'synthetic operation failure'
+        ):
+            with worker.recovery_operation_window(
+                RecoveryDeps(self)
+            ):
+                raise RuntimeError(
+                    'synthetic operation failure'
+                )
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_failed_admission_never_enters_window(self):
+        self.prepare_identity()
+
+        self.values['UPDATE_CHANNEL'] = 'test'
+        self.write_values()
+
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'Recovery requires RELEASE channel',
+        ):
+            with worker.recovery_operation_window(
+                RecoveryDeps(self)
+            ):
+                self.fail("Unqualified window entered")
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+
 class InstallTests(WorkerCase):
     def test_tampered_local_deployment_blocks_update(self):
         self.write_env()
