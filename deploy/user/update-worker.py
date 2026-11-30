@@ -2203,6 +2203,61 @@ def recovery_operation_window(deps):
         release_operation_locks(descriptors)
 
 
+def run_backup_admission_probe(environment, descriptors):
+    root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
+
+    result = subprocess.run(
+        [
+            '/usr/bin/python3', '-B', '-E', '-s', '-S',
+            str(root / 'scripts/backup-production.py'),
+            'probe-user-backup',
+        ],
+        cwd=str(root),
+        env=environment,
+        pass_fds=tuple(descriptors),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
+
+    require(
+        result.returncode == 0,
+        'backup coordinator admission refused',
+    )
+
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        raise Refusal(
+            'invalid backup coordinator admission response'
+        ) from None
+
+    require(
+        response == {
+            'format': 'homecloud-user-backup-probe-v1',
+            'manifest_sha256':
+                environment[
+                    'HOMECLOUD_RECOVERY_MANIFEST_SHA256'
+                ],
+        },
+        'backup coordinator identity mismatch',
+    )
+
+    return response
+
+
+def recovery_backup_probe(deps):
+    """Probe the coordinator inside the verified operation window."""
+    with recovery_operation_window(deps) as admitted:
+        _, descriptors, environment = admitted
+
+        return run_backup_admission_probe(
+            environment, descriptors
+        )
+
+
 def recovery_admission(deps):
     """Read-only preflight; does not authorize a later operation."""
     with recovery_operation_window(deps) as admitted:

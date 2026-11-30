@@ -191,6 +191,19 @@ def operation():
             event('encrypted_offsite_validation_completed' if '--validate-only' in sys.argv[3:] else 'encrypted_offsite_restore_completed',generation=source.name)
     else: raise ValueError('invalid operation')
 
+def probe_user_backup(environment):
+    """Validate the worker handoff without starting backup."""
+    from recovery_config import load_user_backup_config
+
+    load_user_backup_config(environment)
+
+    return {
+        'format': 'homecloud-user-backup-probe-v1',
+        'manifest_sha256':
+            environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'],
+    }
+
+
 def main():
     global stage
     os.umask(0o077)
@@ -206,7 +219,14 @@ def main():
     finally: lock.rmdir()
 
 if __name__=='__main__':
-    try: main()
+    try:
+        if sys.argv[1:] == ['probe-user-backup']:
+            print(json.dumps(
+                probe_user_backup(os.environ),
+                sort_keys=True,
+            ))
+        else:
+            main()
     except Exception:
         event('backup_production_failed',stage=stage)
         sys.exit({'configuration':2,'legacy_backup':10,'archive':11,'metadata':12,'encryption':13,'offsite_replication':14,'offsite_verification':15,'decryption':16,'archive_validation':17,'legacy_restore':18}.get(stage,1))

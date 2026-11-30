@@ -1955,6 +1955,154 @@ print('RESERVED_DESCRIPTOR_PASS')
         worker.release_operation_locks(locks)
 
 
+
+    def test_backup_probe_launch_contract(self):
+        self.prepare_identity()
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            identity, descriptors, environment = admitted
+
+            response = {
+                'format': 'homecloud-user-backup-probe-v1',
+                'manifest_sha256':
+                    identity['manifest_sha256'],
+            }
+
+            def launch(args, **kwargs):
+                self.assertEqual(args, [
+                    '/usr/bin/python3',
+                    '-B', '-E', '-s', '-S',
+                    str(
+                        self.project
+                        / 'scripts/backup-production.py'
+                    ),
+                    'probe-user-backup',
+                ])
+
+                self.assertEqual(
+                    kwargs['env'], environment
+                )
+
+                self.assertEqual(
+                    kwargs['cwd'], str(self.project)
+                )
+
+                self.assertEqual(
+                    kwargs['pass_fds'], descriptors
+                )
+
+                self.assertEqual(
+                    kwargs['stdin'], subprocess.DEVNULL
+                )
+
+                self.assertTrue(
+                    all(fd >= 10 for fd in descriptors)
+                )
+
+                for fd in descriptors:
+                    os.fstat(fd)
+
+                with self.assertRaises(BlockingIOError):
+                    worker.acquire_release_operation_lock()
+
+                with self.assertRaises(BlockingIOError):
+                    worker.acquire_lock()
+
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps(response).encode(),
+                    b'',
+                )
+
+            with mock.patch.object(
+                worker.subprocess, 'run',
+                side_effect=launch,
+            ) as runner:
+                self.assertEqual(
+                    worker.run_backup_admission_probe(
+                        environment, descriptors
+                    ),
+                    response,
+                )
+
+                runner.assert_called_once()
+
+    def test_backup_probe_rejects_invalid_responses(self):
+        self.prepare_identity()
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            _, descriptors, environment = admitted
+
+            cases = (
+                (
+                    1, b'',
+                    'backup coordinator admission refused',
+                ),
+                (
+                    0, b'not-json',
+                    'invalid backup coordinator admission response',
+                ),
+                (
+                    0, b'{}',
+                    'backup coordinator identity mismatch',
+                ),
+                (
+                    0, json.dumps({
+                        'format':
+                            'homecloud-user-backup-probe-v1',
+                        'manifest_sha256': '0' * 64,
+                    }).encode(),
+                    'backup coordinator identity mismatch',
+                ),
+            )
+
+            for code, output, reason in cases:
+                with self.subTest(code=code, reason=reason):
+                    with mock.patch.object(
+                        worker.subprocess, 'run',
+                        return_value=subprocess.CompletedProcess(
+                            [], code, output, b'synthetic-secret'
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            worker.Refusal, reason
+                        ) as caught:
+                            worker.run_backup_admission_probe(
+                                environment, descriptors
+                            )
+
+                        self.assertNotIn(
+                            'synthetic-secret',
+                            str(caught.exception),
+                        )
+
+    def test_backup_probe_never_runs_after_failed_admission(self):
+        self.prepare_identity()
+
+        self.values['UPDATE_CHANNEL'] = 'test'
+        self.write_values()
+
+        with mock.patch.object(
+            worker, 'run_backup_admission_probe'
+        ) as probe:
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'Recovery requires RELEASE channel',
+            ):
+                worker.recovery_backup_probe(
+                    RecoveryDeps(self)
+                )
+
+            probe.assert_not_called()
+
+        locks = worker.acquire_operation_locks()
+        worker.release_operation_locks(locks)
+
+
 class InstallTests(WorkerCase):
     def test_tampered_local_deployment_blocks_update(self):
         self.write_env()

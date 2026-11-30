@@ -1165,5 +1165,96 @@ class UserRecoveryIdentityTests(unittest.TestCase):
         self.fixture.assert_both_held()
 
 
+
+    def load_backup_coordinator(self):
+        spec = importlib.util.spec_from_file_location(
+            "user_backup_probe_fixture",
+            ROOT / "scripts/backup-production.py",
+        )
+
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_coordinator_probe_validates_real_handoff(self):
+        self.prepare_backup_policy()
+        coordinator = self.load_backup_coordinator()
+
+        with patch.object(
+            coordinator, "operation"
+        ) as operation:
+            with patch.object(
+                coordinator, "child"
+            ) as child:
+                response = coordinator.probe_user_backup(
+                    self.env
+                )
+
+                operation.assert_not_called()
+                child.assert_not_called()
+
+        self.assertEqual(response, {
+            "format": "homecloud-user-backup-probe-v1",
+            "manifest_sha256":
+                self.env[
+                    "HOMECLOUD_RECOVERY_MANIFEST_SHA256"
+                ],
+        })
+
+        self.assertNotIn(
+            "synthetic-db-secret", repr(response)
+        )
+
+        self.assertFalse(
+            Path(
+                self.policy["BACKUP_PRODUCTION_DIR"]
+            ).exists()
+        )
+
+        self.fixture.assert_both_held()
+
+    def test_coordinator_probe_refuses_invalid_policy(self):
+        from recovery_config import ConfigError
+
+        self.prepare_backup_policy()
+        coordinator = self.load_backup_coordinator()
+
+        self.policy["DB_PASSWORD"] = "foreign-secret"
+        self.write_backup_policy()
+
+        with patch.object(
+            coordinator, "operation"
+        ) as operation:
+            with self.assertRaisesRegex(
+                ConfigError,
+                "invalid or duplicate backup policy key",
+            ):
+                coordinator.probe_user_backup(self.env)
+
+            operation.assert_not_called()
+
+        self.fixture.assert_both_held()
+
+    def test_coordinator_probe_refuses_missing_lock(self):
+        self.prepare_backup_policy()
+        coordinator = self.load_backup_coordinator()
+
+        environment = dict(self.env)
+        del environment["HOMECLOUD_RECOVERY_INSTALL_FD"]
+
+        with patch.object(
+            coordinator, "operation"
+        ) as operation:
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                "Invalid user recovery descriptor",
+            ):
+                coordinator.probe_user_backup(environment)
+
+            operation.assert_not_called()
+
+        self.fixture.assert_both_held()
+
+
 if __name__ == "__main__":
     unittest.main()
