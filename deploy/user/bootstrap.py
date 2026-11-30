@@ -81,6 +81,21 @@ USER_DEPLOYMENT_PATHS = (
     'deploy/ingress/19-validate-public-host.sh',
     'deploy/ingress/default.conf.template',
     'deploy/ingress/upgrade.conf',
+    'scripts/backup-production.py',
+    'scripts/backup-production.sh',
+    'scripts/backup.sh',
+    'scripts/backup-dump-structure.sh',
+    'scripts/restore.sh',
+    'scripts/restore-offsite.sh',
+    'scripts/restore_maintenance.py',
+    'scripts/restore_storage.py',
+    'scripts/recovery_config.py',
+    'scripts/recovery_storage.py',
+    'scripts/recovery-config.sh',
+    'scripts/recovery-storage.sh',
+    'scripts/recovery-pending.sql',
+    'scripts/reconcile.py',
+    'deploy/linux/maintenance-inhibit.py',
 )
 
 class Failure(Exception):

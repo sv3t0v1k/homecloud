@@ -179,6 +179,7 @@ test('one verified OCI reaches ten independent parallel recovery scenarios', () 
     SCENARIO: '${{ matrix.scenario }}',
     HOMECLOUD_E2E_BACKEND_IMAGE: exactImage,
     HOMECLOUD_E2E_BACKEND_IMAGE_ID: exactImage,
+    GH_TOKEN: '${{ github.token }}',
   });
   assert.match(recovery.run, /encrypted\) options=\(--encrypted-only\)/);
   assert.match(recovery.run, /historical\) options=\(--historical-schema-only\)/);
@@ -589,10 +590,11 @@ test('Fast CI invokes Native Recovery directly and only for pull requests', () =
     with: {
       source_sha: '${{ github.event.pull_request.head.sha }}',
     },
-    permissions: { contents: 'read' },
+    permissions: { contents: 'read', packages: 'read', attestations: 'read' },
   });
 
   assert.deepEqual(new Set(gate.needs), new Set([
+    'sec02-provenance',
     'recovery-scope',
     'merge-reuse',
     'pr-fast-backend',

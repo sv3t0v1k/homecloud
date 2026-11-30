@@ -112,9 +112,12 @@ class ReleaseTests(unittest.TestCase):
                     production='NO_GO', errors=[], runtime={role:image(role) for role in r.RUNTIME},
                     build={role:image(role) for role in r.BUILD},
                     environments={role:dict(source_commit=self.commit,gate='PASS',
-                                            runner_policy='PINNED_CONTAINER_STRICT' if role in ('backend', 'pr-fast-backend') else 'GITHUB_HOSTED_PLATFORM_ASSURANCE',
-                                            scans={'rootfs':dict(gate='PASS',findings={}) if role in ('backend', 'pr-fast-backend') else
-                                                   dict(gate='PLATFORM_ASSURANCE',findings={'HIGH':1},risk_domain='github-hosted-runner-platform',raw_findings_retained=True),
+                                            runner_policy='GITHUB_HOSTED_BACKEND_UNCHANGED_OS' if role in ('backend', 'pr-fast-backend') else 'GITHUB_HOSTED_PLATFORM_ASSURANCE',
+                                            scans={'rootfs':dict(gate='PLATFORM_ASSURANCE',findings={'HIGH':1},
+                                                                  risk_domain='github-hosted-runner-platform',
+                                                                  raw_findings_retained=True,
+                                                                  **({'backend_os_baseline_sha256':'a'*64}
+                                                                     if role in ('backend', 'pr-fast-backend') else {})),
                                                   'global-npm':dict(gate='PASS',findings={}),
                                                   'tools':dict(gate='PASS',findings={}),
                                                   **({'component':dict(gate='PASS',findings={})} if role in ('backend','pr-fast-backend','frontend','security-backend','security-frontend') else {})})
@@ -149,7 +152,10 @@ class ReleaseTests(unittest.TestCase):
                      lambda q:q['raw_bases'].pop('postgres'), lambda q:q.update(errors=['missing evidence']),
                      lambda q:q['runtime']['backend'].update(gate='BLOCKED'),
                      lambda q:q['runtime']['backend'].update(findings={'HIGH':1}),
-                     lambda q:q['environments']['backend']['scans']['rootfs'].update(findings={'CRITICAL':1}),
+                     lambda q:q['environments']['backend']['scans']['rootfs'].pop('backend_os_baseline_sha256'),
+                     lambda q:q['environments']['backend']['scans']['rootfs'].update(backend_os_baseline_sha256='invalid'),
+                     lambda q:q['environments']['backend']['scans']['component'].update(findings={'CRITICAL':1}),
+                     lambda q:q['environments']['backend'].update(runner_policy='PINNED_CONTAINER_STRICT'),
                      lambda q:q['environments']['frontend']['scans']['global-npm'].update(gate='BLOCKED',findings={'HIGH':1}),
                      lambda q:q['environments']['frontend']['scans']['tools'].update(gate='BLOCKED',findings={'CRITICAL':1}),
                      lambda q:q['environments']['frontend']['scans']['rootfs'].update(raw_findings_retained=False),
@@ -220,16 +226,35 @@ class ReleaseTests(unittest.TestCase):
             'deploy/ingress/19-validate-public-host.sh',
             'deploy/ingress/default.conf.template',
             'deploy/ingress/upgrade.conf',
+            'scripts/backup-production.py',
+            'scripts/backup-production.sh',
+            'scripts/backup.sh',
+            'scripts/backup-dump-structure.sh',
+            'scripts/restore.sh',
+            'scripts/restore-offsite.sh',
+            'scripts/restore_maintenance.py',
+            'scripts/restore_storage.py',
+            'scripts/recovery_config.py',
+            'scripts/recovery_storage.py',
+            'scripts/recovery-config.sh',
+            'scripts/recovery-storage.sh',
+            'scripts/recovery-pending.sql',
+            'scripts/reconcile.py',
+            'deploy/linux/maintenance-inhibit.py',
         }
 
         self.assertEqual(set(r.USER_DEPLOYMENT_PATHS), expected)
         self.assertEqual(len(r.USER_DEPLOYMENT_PATHS), len(expected))
         self.assertEqual(len(r.SOURCE_PATHS), len(set(r.SOURCE_PATHS)))
         self.assertTrue(expected.issubset(r.SOURCE_PATHS))
+        self.assertIn('docs/security/image-security-policy.md', r.SOURCE_PATHS)
+        for name in ('scripts/ci/sec02-provenance.py', 'scripts/ci/sec02-provenance.lock.json',
+                     '.github/workflows/sec02-oci-provenance.yml', '.github/workflows/sec02-oci-transfer.yml'):
+            self.assertIn(name, r.SOURCE_PATHS)
 
         checkout = Path(__file__).resolve().parents[2]
 
-        for name in expected:
+        for name in r.SOURCE_PATHS:
             with self.subTest(name=name):
                 target = checkout / name
                 self.assertTrue(target.is_file())
@@ -290,6 +315,16 @@ class ReleaseTests(unittest.TestCase):
 
     def test_valid_candidate(self):
         r.shape(self.manifest())
+
+    def test_release_rejects_missing_security_tool_source_hash(self):
+        for name in ('scripts/ci/qualify-apt-tool.sh', 'scripts/ci/install-oci-scanner.sh'):
+            with self.subTest(missing=name):
+                candidate = self.manifest()
+                self.assertIn(name, candidate['source_files'])
+                del candidate['source_files'][name]
+                candidate['manifest_sha256'] = r.identity(candidate)
+                with self.assertRaisesRegex(ValueError, 'incomplete source contract'):
+                    r.shape(candidate)
 
     def test_broken_identity(self):
         value = self.manifest()

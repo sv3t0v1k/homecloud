@@ -52,7 +52,11 @@ def root(key, create=True):
     # Reject symlink components before creating directories.
     for ancestor in (p, *p.parents):
         if ancestor.is_symlink(): raise ValueError('symlink root')
-    if create: p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.environ.get('HOMECLOUD_CONFIG_MODE') == 'user-recovery-v1':
+        from recovery_storage import qualified_state_path
+        qualified_state_path(p)
+    elif create:
+        p.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not p.is_dir(): raise ValueError('invalid root')
     if create and p.stat().st_mode & 0o077: raise ValueError('local root permissions')
     return p.resolve()
@@ -62,6 +66,19 @@ def keyfile(key, secret=False):
     if any(x.is_symlink() for x in (p,*p.parents)): raise ValueError('symlink key path')
     if not p.is_absolute() or not regular(p): raise ValueError('invalid key file')
     if p.stat().st_mode & 0o077: raise ValueError('key file permissions')
+    if os.environ.get('HOMECLOUD_CONFIG_MODE') == 'user-recovery-v1':
+        from recovery_storage import qualified_state_path
+        qualified_state_path(p.parent)
+
+        info = p.lstat()
+        if (
+            info.st_uid != 0
+            or info.st_gid != 0
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+        ):
+            raise ValueError('untrusted recovery key')
+
     repo = SCRIPT.parent
     if p.resolve().is_relative_to(repo): raise ValueError('key file must be external')
     for variable in ('BACKUP_PRODUCTION_DIR','BACKUP_OFFSITE_DIR'):
@@ -127,6 +144,14 @@ def retain(target, count, days, protected=None):
                 shutil.rmtree(tombstone)
             except OSError: event('retention_warning',reason='cleanup_failed')
 
+def recovery_descriptors():
+    if os.environ.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1':
+        return ()
+
+    from recovery_storage import verify_user_recovery_locks
+    return verify_user_recovery_locks(os.environ)
+
+
 def operation():
     global stage
     os.umask(0o077)
@@ -151,7 +176,13 @@ def operation():
                 fd = capture['operation_fd']
                 env['HOMECLOUD_BACKUP_OPERATION_FD'] = str(fd)
                 env['HOMECLOUD_BACKUP_MARKER_IDENTITY'] = json.dumps(capture['marker_identity'])
-                child(['bash',str(SCRIPT/'backup.sh')],env,pass_fds=(fd,))
+                child(
+                    ['bash', str(SCRIPT / 'backup.sh')],
+                    env,
+                    pass_fds=tuple(dict.fromkeys(
+                        (fd, *recovery_descriptors())
+                    )),
+                )
                 members=[x for x in plain.iterdir() if MEMBER.fullmatch(x.name)]
                 if len(members)!=4 or not all(regular(p) for p in members):
                     raise ValueError('legacy artifact set incomplete')
@@ -187,9 +218,26 @@ def operation():
                 for member in members:
                     with archive.extractfile(member) as src, (plain/member.name).open('xb') as dst: shutil.copyfileobj(src,dst)
             stage='legacy_restore'; env=os.environ.copy(); env['BACKUP_DIR']=str(plain)
-            child(['bash',str(SCRIPT/'restore.sh'),*sys.argv[3:]],env)
+            child(
+                ['bash', str(SCRIPT / 'restore.sh'), *sys.argv[3:]],
+                env,
+                pass_fds=recovery_descriptors(),
+            )
             event('encrypted_offsite_validation_completed' if '--validate-only' in sys.argv[3:] else 'encrypted_offsite_restore_completed',generation=source.name)
     else: raise ValueError('invalid operation')
+
+def probe_user_backup(environment):
+    """Validate the worker handoff without starting backup."""
+    from recovery_config import load_user_backup_config
+
+    load_user_backup_config(environment)
+
+    return {
+        'format': 'homecloud-user-backup-probe-v1',
+        'manifest_sha256':
+            environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'],
+    }
+
 
 def main():
     global stage
@@ -206,7 +254,14 @@ def main():
     finally: lock.rmdir()
 
 if __name__=='__main__':
-    try: main()
+    try:
+        if sys.argv[1:] == ['probe-user-backup']:
+            print(json.dumps(
+                probe_user_backup(os.environ),
+                sort_keys=True,
+            ))
+        else:
+            main()
     except Exception:
         event('backup_production_failed',stage=stage)
         sys.exit({'configuration':2,'legacy_backup':10,'archive':11,'metadata':12,'encryption':13,'offsite_replication':14,'offsite_verification':15,'decryption':16,'archive_validation':17,'legacy_restore':18}.get(stage,1))

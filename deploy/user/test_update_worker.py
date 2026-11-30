@@ -309,7 +309,7 @@ class WorkerCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.base = root / 'update'
         (self.base / 'inbox').mkdir(parents=True)
         (self.base / 'status').mkdir(parents=True)
@@ -337,13 +337,18 @@ class WorkerCase(unittest.TestCase):
         self.proof_lock.chmod(0o600)
         self.proof_sig.chmod(0o600)
         etc = root / 'etc'
-        etc.mkdir()
+        etc.mkdir(mode=0o700)
+        etc.chmod(0o700)
         (etc / 'docker').mkdir()
+        self.maintenance = etc / 'maintenance'
+        self.maintenance.mkdir(mode=0o711)
+        self.maintenance.chmod(0o711)
         self.env_path = etc / 'runtime.env'
         self.config_path = etc / 'update-worker.json'
         self.key_path = etc / 'release-public.b64'
         self.token_path = etc / 'github-token'
         self.key_path.write_text(PUBLIC_B64 + '\n')
+        self.key_path.chmod(0o644)
         self.config_path.write_text(json.dumps({
             'format': 'homecloud-user-update-worker-v1',
             'compose_project_dir': str(self.project),
@@ -417,6 +422,1685 @@ class WorkerCase(unittest.TestCase):
         self.write_request(lock['manifest_sha256'])
         deps = FakeDeps(github_routes(payload, signature), **kwargs)
         return lock, payload, deps
+
+
+
+class OperationLockTests(WorkerCase):
+    def shared_path(self):
+        return self.maintenance / 'release-operation.lock'
+
+    def local_path(self):
+        return self.base / 'status' / 'install.lock'
+
+    def assert_locked(self, path):
+        descriptor = os.open(path, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):
+                worker.fcntl.flock(
+                    descriptor,
+                    worker.fcntl.LOCK_EX
+                    | worker.fcntl.LOCK_NB,
+                )
+        finally:
+            os.close(descriptor)
+
+    def test_both_locks_are_held_and_released(self):
+        descriptors = worker.acquire_operation_locks()
+        try:
+            self.assert_locked(self.shared_path())
+            self.assert_locked(self.local_path())
+        finally:
+            worker.release_operation_locks(descriptors)
+
+        again = worker.acquire_operation_locks()
+        worker.release_operation_locks(again)
+
+    def test_all_worker_modes_refuse_busy_shared_lock(self):
+        self.write_env()
+        self.write_request('a' * 64)
+
+        request = self.base / 'inbox' / 'request.json'
+        before_request = request.read_bytes()
+        before_env = self.read_env()
+
+        held = worker.acquire_release_operation_lock()
+        try:
+            for mode in (
+                worker.install,
+                worker.bootstrap,
+                worker.archive,
+            ):
+                with self.subTest(mode=mode.__name__):
+                    deps = FakeDeps()
+
+                    with self.assertRaises(BlockingIOError):
+                        mode(deps)
+
+                    self.assertEqual(deps.compose_calls, [])
+                    self.assertEqual(
+                        request.read_bytes(), before_request
+                    )
+                    self.assertEqual(self.read_env(), before_env)
+                    self.assertFalse(
+                        (self.base / 'status' / 'current.json').exists()
+                    )
+                    self.assertFalse(worker.journal_exists())
+        finally:
+            os.close(held)
+
+        self.assertFalse(self.local_path().exists())
+
+    def test_busy_local_lock_releases_shared_lock(self):
+        held = worker.acquire_lock()
+        try:
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_operation_locks()
+
+            shared = worker.acquire_release_operation_lock()
+            os.close(shared)
+        finally:
+            os.close(held)
+
+    def test_shared_lock_symlink_refused(self):
+        target = self.maintenance / 'target'
+        target.write_bytes(b'unchanged')
+        target.chmod(0o600)
+
+        self.shared_path().symlink_to(target)
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            worker.acquire_release_operation_lock()
+
+        self.assertEqual(target.read_bytes(), b'unchanged')
+
+    def test_shared_lock_dangling_symlink_refused(self):
+        self.shared_path().symlink_to(
+            self.maintenance / 'missing'
+        )
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            worker.acquire_release_operation_lock()
+
+        self.assertTrue(self.shared_path().is_symlink())
+
+    def test_shared_lock_hardlink_refused(self):
+        target = self.maintenance / 'target'
+        target.write_bytes(b'unchanged')
+        target.chmod(0o600)
+
+        os.link(target, self.shared_path())
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_release_operation_lock()
+
+        self.assertEqual(target.read_bytes(), b'unchanged')
+
+    def test_shared_lock_fifo_refused(self):
+        os.mkfifo(self.shared_path(), 0o600)
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            worker.acquire_release_operation_lock()
+
+    def test_shared_lock_wrong_mode_refused(self):
+        self.shared_path().touch(mode=0o644)
+        self.shared_path().chmod(0o644)
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_release_operation_lock()
+
+    def test_shared_lock_wrong_gid_refused(self):
+        with mock.patch.object(
+            worker, 'ROOT_GID', os.getgid() + 1
+        ):
+            with self.assertRaises(worker.Refusal):
+                worker.acquire_release_operation_lock()
+
+    def test_unsafe_maintenance_mode_refused(self):
+        self.maintenance.chmod(0o777)
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_release_operation_lock()
+
+        self.assertFalse(self.shared_path().exists())
+
+    def test_unsafe_local_lock_releases_shared_lock(self):
+        self.local_path().touch(mode=0o644)
+        self.local_path().chmod(0o644)
+
+        with self.assertRaises(worker.Refusal):
+            worker.acquire_operation_locks()
+
+        shared = worker.acquire_release_operation_lock()
+        os.close(shared)
+
+    def test_base_exception_releases_shared_lock(self):
+        with mock.patch.object(
+            worker, 'acquire_lock',
+            side_effect=KeyboardInterrupt,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                worker.acquire_operation_locks()
+
+        shared = worker.acquire_release_operation_lock()
+        os.close(shared)
+
+
+
+class DurableAdmissionTests(WorkerCase):
+    def prepare_pending_update(self):
+        self.write_env()
+        self.write_installed_lock()
+        self.write_request('a' * 64)
+
+        _, previous = make_lock(tag='v1.1.0')
+
+        worker.create_journal('a' * 64, previous)
+
+    def state_bytes(self):
+        paths = (
+            self.env_path,
+            self.base / 'inbox' / 'request.json',
+            self.base / 'status' / 'installed-lock.json',
+            self.base / 'status' / 'transaction.json',
+            self.base / 'status' / 'current.json',
+            self.base / 'status' / 'archiving.json',
+        )
+
+        return {
+            str(path): (
+                path.read_bytes() if path.exists() else None
+            )
+            for path in paths
+        }
+
+    def assert_foreign_operation_blocks_all_modes(self):
+        before = self.state_bytes()
+
+        for mode in (
+            worker.install,
+            worker.bootstrap,
+            worker.archive,
+        ):
+            with self.subTest(mode=mode.__name__):
+                deps = FakeDeps()
+
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'unfinished maintenance',
+                ):
+                    mode(deps)
+
+                self.assertEqual(deps.compose_calls, [])
+                self.assertEqual(self.state_bytes(), before)
+
+        # Rejection must not retain either kernel lock.
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_foreign_receipts_block_all_worker_modes(self):
+        self.prepare_pending_update()
+
+        names = (
+            'maintenance.inhibit',
+            'restore.pending.json',
+            'restore-migration.' + 'a' * 32,
+            'postgres-transition.pending.json',
+        )
+
+        for name in names:
+            with self.subTest(receipt=name):
+                marker = self.maintenance / name
+                marker.write_bytes(b'preserve')
+                marker.chmod(0o600)
+
+                try:
+                    self.assert_foreign_operation_blocks_all_modes()
+                    self.assertEqual(
+                        marker.read_bytes(), b'preserve'
+                    )
+                finally:
+                    marker.unlink()
+
+    def test_invalid_foreign_receipts_fail_closed(self):
+        self.prepare_pending_update()
+
+        marker = self.maintenance / 'restore.pending.json'
+
+        marker.symlink_to(self.maintenance / 'absent')
+
+        try:
+            self.assert_foreign_operation_blocks_all_modes()
+            self.assertTrue(marker.is_symlink())
+        finally:
+            marker.unlink()
+
+        marker.mkdir()
+
+        try:
+            self.assert_foreign_operation_blocks_all_modes()
+            self.assertTrue(marker.is_dir())
+        finally:
+            marker.rmdir()
+
+        os.mkfifo(marker, 0o600)
+
+        try:
+            self.assert_foreign_operation_blocks_all_modes()
+        finally:
+            marker.unlink()
+
+    def test_pending_update_prevents_bootstrap(self):
+        self.write_env()
+
+        _, previous = make_lock(tag='v1.1.0')
+        worker.create_journal('a' * 64, previous)
+
+        before = self.state_bytes()
+        deps = FakeDeps()
+
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'unfinished updater transaction',
+        ):
+            worker.bootstrap(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(self.state_bytes(), before)
+
+    def test_fifo_update_journal_refused_without_blocking(self):
+        self.write_env()
+
+        journal = worker.journal_path()
+        os.mkfifo(journal, 0o600)
+
+        self.assertTrue(worker.journal_exists())
+
+        for mode in (
+            worker.install,
+            worker.archive,
+        ):
+            with self.subTest(mode=mode.__name__):
+                deps = FakeDeps()
+
+                with self.assertRaises(
+                    (worker.Refusal, OSError)
+                ):
+                    mode(deps)
+
+                self.assertEqual(deps.compose_calls, [])
+                self.assertTrue(worker.journal_exists())
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_dangling_update_journal_is_not_absent(self):
+        self.write_env()
+
+        journal = worker.journal_path()
+        journal.symlink_to(
+            self.base / 'status' / 'missing'
+        )
+
+        self.assertTrue(worker.journal_exists())
+
+        for mode in (
+            worker.install,
+            worker.bootstrap,
+            worker.archive,
+        ):
+            with self.subTest(mode=mode.__name__):
+                deps = FakeDeps()
+
+                with self.assertRaises(
+                    (worker.Refusal, OSError)
+                ):
+                    mode(deps)
+
+                self.assertEqual(deps.compose_calls, [])
+                self.assertTrue(journal.is_symlink())
+
+
+
+class RecoveryDeps(FakeDeps):
+    def __init__(self, case):
+        super().__init__()
+
+        self.case = case
+
+        self.roles = ('db', 'backend', 'frontend', 'ingress')
+
+        self.ids = {
+            role: str(index) * 64
+            for index, role in enumerate(self.roles, 1)
+        }
+
+        self.images = {
+            'db': 'ghcr.io/acme/postgres@sha256:' + 'c' * 64,
+            'backend': case.values['RELEASE_BACKEND_IMAGE'],
+            'frontend': case.values['RELEASE_FRONTEND_IMAGE'],
+            'ingress': 'docker.io/library/nginx@sha256:' + 'd' * 64,
+        }
+
+        self.local_ids = {
+            role: 'sha256:' + self.ids[role]
+            for role in self.roles
+        }
+
+        gate = str(
+            case.project / 'deploy/linux/startup-gate.sh'
+        )
+
+        def bind(source, target, readonly=False):
+            return {
+                'type': 'bind',
+                'source': source,
+                'target': target,
+                'read_only': readonly,
+            }
+
+        self.mounts = {
+            'db': [
+                bind(
+                    case.values['SSD_DB_DIR'],
+                    '/var/lib/postgresql/data',
+                ),
+                bind(
+                    gate, '/run/homecloud/startup-gate.sh',
+                    True,
+                ),
+                bind(
+                    '/etc/homecloud/startup-db.gate',
+                    '/run/homecloud/startup.gate',
+                    True,
+                ),
+                bind(
+                    '/proc/1/mountinfo',
+                    '/run/homecloud/host-mountinfo',
+                    True,
+                ),
+                bind('/dev', '/run/homecloud/dev', True),
+                bind(
+                    '/srv/db/.homecloud-db',
+                    '/run/homecloud/volume-marker',
+                    True,
+                ),
+            ],
+            'backend': [
+                bind(
+                    case.values['HDD_STORAGE_DIR'],
+                    '/storage',
+                ),
+                bind(
+                    gate, '/run/homecloud/startup-gate.sh',
+                    True,
+                ),
+                bind(
+                    '/etc/homecloud/startup-backend.gate',
+                    '/run/homecloud/startup.gate',
+                    True,
+                ),
+                bind(
+                    '/etc/homecloud/maintenance',
+                    '/run/homecloud/maintenance',
+                    True,
+                ),
+                bind(
+                    '/proc/1/mountinfo',
+                    '/run/homecloud/host-mountinfo',
+                    True,
+                ),
+                bind('/dev', '/run/homecloud/dev', True),
+                bind(
+                    '/srv/data/.homecloud-backend',
+                    '/run/homecloud/volume-marker',
+                    True,
+                ),
+                bind(
+                    '/var/lib/homecloud-update/inbox',
+                    '/run/homecloud-update/inbox',
+                ),
+                bind(
+                    '/var/lib/homecloud-update/status',
+                    '/run/homecloud-update/status',
+                    True,
+                ),
+            ],
+            'frontend': [],
+            'ingress': [
+                bind(
+                    str(case.project / 'deploy/ingress/default.conf.template'),
+                    '/etc/nginx/templates/default.conf.template',
+                    True,
+                ),
+                bind(
+                    '/srv/tls',
+                    '/etc/nginx/tls',
+                    True,
+                ),
+            ],
+        }
+
+        self.verified_mount_roles = set()
+        self.overrides = {}
+        self.verified_roles = set()
+
+    def response(self, args, output):
+        self.readonly_calls.append(args)
+        return subprocess.CompletedProcess(
+            args, 0, stdout=output.encode()
+        )
+
+    def run(self, args, **kwargs):
+        args = list(args)
+
+        if 'pkeyutl' in args:
+            return super().run(args, **kwargs)
+
+        if 'compose' in args:
+            index = max(
+                i for i, value in enumerate(args)
+                if value == '-f'
+            ) + 2
+
+            sub = args[index:]
+
+            if sub == ['config', '--format', 'json']:
+                result = {
+                    'name': self.overrides.get(
+                        'project',
+                        self.case.values['COMPOSE_PROJECT_NAME'],
+                    ),
+                    'services': {
+                        role: {
+                            'image': self.images[role],
+                            'platform': 'linux/amd64',
+                            'volumes': self.overrides.get(
+                                ('declared_mounts', role),
+                                self.mounts[role],
+                            ),
+                        }
+                        for role in self.roles
+                    },
+                }
+
+                return self.response(
+                    args, json.dumps(result)
+                )
+
+            if sub[:3] == ['ps', '--all', '-q']:
+                role = sub[3]
+
+                return self.response(
+                    args,
+                    self.overrides.get(
+                        ('ps', role), self.ids[role]
+                    ),
+                )
+
+            if sub[:2] == ['config', '--hash']:
+                role = sub[2]
+
+                return self.response(
+                    args, role + ' ' + self.ids[role]
+                )
+
+        if 'container' in args and 'inspect' in args:
+            role = next(
+                role for role in self.roles
+                if self.ids[role] == args[-1]
+            )
+
+            if args[-2] == '{{json .Mounts}}':
+                self.verified_mount_roles.add(role)
+
+                mounts = [
+                    {
+                        'Type': item['type'],
+                        'Source': item['source'],
+                        'Destination': item['target'],
+                        'RW': not item['read_only'],
+                    }
+                    for item in self.mounts[role]
+                ]
+
+                return self.response(
+                    args,
+                    json.dumps(self.overrides.get(
+                        ('actual_mounts', role), mounts
+                    )),
+                )
+
+            labels = {
+                'com.docker.compose.project':
+                    self.case.values['COMPOSE_PROJECT_NAME'],
+                'com.docker.compose.service': role,
+                'com.docker.compose.oneoff': 'False',
+                'com.docker.compose.project.working_dir':
+                    str(self.case.project),
+                'com.docker.compose.project.config_files':
+                    ','.join(
+                        str(self.case.project / name)
+                        for name in worker.RELEASE_COMPOSE_FILES
+                    ),
+                'com.docker.compose.config-hash':
+                    self.ids[role],
+            }
+
+            labels.update(
+                self.overrides.get(('labels', role), {})
+            )
+
+            fields = [
+                self.ids[role],
+                json.dumps(labels),
+                self.overrides.get(
+                    ('reference', role), self.images[role]
+                ),
+                self.local_ids[role],
+                self.overrides.get(
+                    ('state', role),
+                    'running healthy false false',
+                ),
+            ]
+
+            return self.response(args, '\n'.join(fields))
+
+        if 'image' in args and 'inspect' in args:
+            role = next(
+                role for role in self.roles
+                if self.images[role] == args[-1]
+            )
+
+            self.verified_roles.add(role)
+
+            return self.response(
+                args,
+                self.overrides.get(
+                    ('local', role),
+                    self.local_ids[role] + ' linux/amd64',
+                ),
+            )
+
+        return super().run(args, **kwargs)
+
+
+class RecoveryIdentityTests(WorkerCase):
+    def prepare_identity(self):
+        self.write_installed_lock(tag='v1.1.0')
+
+        self.values = {
+            key: 'fixture'
+            for key in worker.RECOVERY_RUNTIME_KEYS
+        }
+
+        self.values.update({
+            'COMPOSE_PROJECT_NAME': 'homecloud-user',
+            'SSD_DB_DIR': '/srv/db/postgres',
+            'HDD_STORAGE_DIR': '/srv/data/storage',
+            'UPDATE_CHANNEL': 'release',
+            'PUBLIC_HOST': 'cloud.example.com',
+            'PUBLIC_HTTPS_PORT': '443',
+            'UPDATE_ADMIN_USER_ID': '1',
+            'UPDATE_INSTALL_BRIDGE_ENABLED': 'false',
+            'UPDATE_RELEASE_PUBLIC_KEY': PUBLIC_B64,
+            'RELEASE_BACKEND_IMAGE': OLD_BACKEND,
+            'RELEASE_FRONTEND_IMAGE': OLD_FRONTEND,
+        })
+
+        self.write_values()
+
+    def write_values(self):
+        self.env_path.write_text(
+            ''.join(
+                key + '=' + value + chr(10)
+                for key, value in self.values.items()
+            )
+        )
+        self.env_path.chmod(0o600)
+
+    def assert_refused(self, reason):
+        deps = RecoveryDeps(self)
+        before = self.env_path.read_bytes()
+
+        with self.assertRaisesRegex(
+            worker.Refusal, reason
+        ):
+            worker.recovery_admission(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(
+            self.env_path.read_bytes(), before
+        )
+
+    def test_valid_release_identity(self):
+        self.prepare_identity()
+
+        raw = self.env_path.read_bytes()
+
+        self.assertTrue(raw.endswith(bytes((10,))))
+        self.assertEqual(
+            self.env_path.stat().st_gid,
+            worker.ROOT_GID,
+        )
+
+        deps = RecoveryDeps(self)
+
+        result = worker.recovery_admission(deps)
+
+        self.assertEqual(result['channel'], 'release')
+        self.assertEqual(result['project'], 'homecloud-user')
+        self.assertEqual(
+            result['deployment_commit'],
+            result['installed_commit'],
+        )
+
+        self.assertEqual(
+            set(result),
+            {
+                'channel', 'project',
+                'deployment_commit', 'installed_commit',
+                'manifest_sha256',
+            },
+        )
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(deps.http_calls, [])
+        self.assertTrue(deps.readonly_calls)
+
+    def test_test_channel_refused(self):
+        self.prepare_identity()
+        self.values['UPDATE_CHANNEL'] = 'test'
+        self.write_values()
+        self.assert_refused('Recovery requires RELEASE channel')
+
+    def test_unknown_runtime_key_refused(self):
+        self.prepare_identity()
+        self.values['COMPOSE_FILE'] = '/foreign.yml'
+        self.write_values()
+        self.assert_refused('invalid recovery runtime environment')
+
+    def test_duplicate_runtime_key_refused(self):
+        self.prepare_identity()
+        with self.env_path.open('a') as stream:
+            stream.write('UPDATE_CHANNEL=release\n')
+        self.assert_refused('invalid recovery runtime environment')
+
+    def test_missing_runtime_key_refused(self):
+        self.prepare_identity()
+        del self.values['UPDATE_ADMIN_USER_ID']
+        self.write_values()
+        self.assert_refused('incomplete recovery runtime environment')
+
+    def test_foreign_runtime_path_refused(self):
+        self.prepare_identity()
+
+        config = json.loads(
+            self.config_path.read_text()
+        )
+        config['runtime_env'] = str(
+            self.env_path.with_name('foreign.env')
+        )
+        self.config_path.write_text(json.dumps(config))
+        self.assert_refused('unexpected recovery runtime path')
+
+    def test_tampered_recovery_script_refused(self):
+        self.prepare_identity()
+
+        target = self.project / 'scripts/restore.sh'
+        target.write_bytes(b'tampered')
+
+        self.assert_refused('local deployment hash mismatch: scripts/restore.sh')
+
+    def test_foreign_release_signature_refused(self):
+        self.prepare_identity()
+
+        self.proof_sig.write_text(
+            openssl_sign(
+                self.proof_lock.read_bytes(),
+                FOREIGN_PRIVATE_DER,
+            )
+        )
+
+        self.assert_refused('release signature does not verify')
+
+    def test_foreign_runtime_key_refused(self):
+        self.prepare_identity()
+
+        self.values['UPDATE_RELEASE_PUBLIC_KEY'] = (
+            base64.b64encode(b'foreign').decode()
+        )
+
+        self.write_values()
+        self.assert_refused('recovery release key mismatch')
+
+    def test_image_mismatch_refused(self):
+        self.prepare_identity()
+
+        self.values['RELEASE_BACKEND_IMAGE'] = (
+            'ghcr.io/' + REPO
+            + '/backend@sha256:' + 'f' * 64
+        )
+
+        self.write_values()
+        self.assert_refused('runtime image references differ from installed lock')
+
+    def test_database_migration_mismatch_refused(self):
+        self.prepare_identity()
+
+        deps = RecoveryDeps(self)
+        deps.actual_migrations.append('UnexpectedMigration')
+
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'actual database migrations differ from release lock',
+        ):
+            worker.recovery_admission(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_pending_transaction_refused(self):
+        self.prepare_identity()
+
+        _, previous = make_lock(tag='v1.1.0')
+        worker.create_journal('a' * 64, previous)
+
+        self.assert_refused('unfinished updater transaction prevents recovery')
+        self.assertTrue(worker.journal_exists())
+
+    def test_maintenance_inhibitor_refused(self):
+        self.prepare_identity()
+
+        marker = self.maintenance / 'maintenance.inhibit'
+        marker.write_bytes(b'preserve')
+
+        self.assert_refused('unfinished maintenance')
+        self.assertEqual(marker.read_bytes(), b'preserve')
+
+    def test_literal_backslash_newline_refused(self):
+        self.prepare_identity()
+
+        raw = self.env_path.read_bytes()
+
+        self.assertTrue(raw.endswith(bytes((10,))))
+
+        self.env_path.write_bytes(
+            raw[:-1] + bytes((92, 110))
+        )
+
+        self.assert_refused(
+            'unsafe recovery runtime environment'
+        )
+
+    def test_all_four_services_verified(self):
+        self.prepare_identity()
+
+        deps = RecoveryDeps(self)
+
+        worker.recovery_admission(deps)
+
+        self.assertEqual(
+            deps.verified_roles,
+            {'db', 'backend', 'frontend', 'ingress'},
+        )
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def assert_service_refused(self, overrides, reason):
+        deps = RecoveryDeps(self)
+        deps.overrides.update(overrides)
+
+        before = self.env_path.read_bytes()
+
+        with self.assertRaisesRegex(worker.Refusal, reason):
+            worker.recovery_admission(deps)
+
+        self.assertEqual(deps.compose_calls, [])
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+        # No migration SQL may run against a foreign deployment.
+        self.assertFalse(any(
+            call and call[0] == 'exec'
+            for call in deps.readonly_calls
+        ))
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_rendered_compose_project_mismatch(self):
+        self.prepare_identity()
+
+        self.assert_service_refused(
+            {'project': 'foreign-project'},
+            'recovery Compose project mismatch',
+        )
+
+    def test_foreign_container_labels_refused(self):
+        self.prepare_identity()
+
+        cases = {
+            'com.docker.compose.project': 'foreign-project',
+            'com.docker.compose.service': 'foreign-service',
+            'com.docker.compose.oneoff': 'True',
+            'com.docker.compose.project.working_dir': '/foreign',
+            'com.docker.compose.project.config_files': '/foreign.yml',
+        }
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            for key, value in cases.items():
+                with self.subTest(role=role, key=key):
+                    self.assert_service_refused(
+                        {('labels', role): {key: value}},
+                        'recovery Compose label mismatch',
+                    )
+
+    def test_foreign_config_hash_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            with self.subTest(role=role):
+                self.assert_service_refused(
+                    {('labels', role): {
+                        'com.docker.compose.config-hash': 'f' * 64,
+                    }},
+                    'recovery Compose hash mismatch',
+                )
+
+    def test_missing_duplicate_or_shared_container_refused(self):
+        self.prepare_identity()
+
+        for output in (
+            '',
+            '1' * 64 + '\n' + '2' * 64,
+            '1' * 64,
+        ):
+            with self.subTest(output=output):
+                self.assert_service_refused(
+                    {('ps', 'backend'): output},
+                    'expected exactly one recovery container',
+                )
+
+    def test_foreign_db_or_ingress_reference_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'ingress'):
+            with self.subTest(role=role):
+                self.assert_service_refused(
+                    {('reference', role): 'foreign:latest'},
+                    'recovery container image reference mismatch',
+                )
+
+    def test_wrong_local_image_or_architecture_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            for output in (
+                'sha256:' + 'f' * 64 + ' linux/amd64',
+                'sha256:' + RecoveryDeps(self).ids[role] + ' linux/arm64',
+            ):
+                with self.subTest(role=role, output=output):
+                    self.assert_service_refused(
+                        {('local', role): output},
+                        'recovery local image identity mismatch',
+                    )
+
+    def test_unhealthy_or_paused_service_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            for state in (
+                'running unhealthy false false',
+                'running healthy false true',
+                'restarting unhealthy true false',
+            ):
+                with self.subTest(role=role, state=state):
+                    self.assert_service_refused(
+                        {('state', role): state},
+                        'recovery container is not healthy',
+                    )
+
+
+    def actual_mounts(self, role):
+        deps = RecoveryDeps(self)
+
+        return [
+            {
+                'Type': item['type'],
+                'Source': item['source'],
+                'Destination': item['target'],
+                'RW': not item['read_only'],
+            }
+            for item in deps.mounts[role]
+        ]
+
+    def test_all_four_mount_contracts_verified(self):
+        self.prepare_identity()
+
+        deps = RecoveryDeps(self)
+
+        worker.recovery_admission(deps)
+
+        self.assertEqual(
+            deps.verified_mount_roles,
+            {'db', 'backend', 'frontend', 'ingress'},
+        )
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_foreign_data_bind_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+                mounts[0]['Source'] = '/foreign/data'
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts},
+                    'actual recovery mount mismatch',
+                )
+
+    def test_missing_and_extra_mounts_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend', 'ingress'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts[:-1]},
+                    'actual recovery mount mismatch',
+                )
+
+        for role in ('db', 'backend', 'frontend', 'ingress'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+
+                mounts.append({
+                    'Type': 'bind',
+                    'Source': '/foreign',
+                    'Destination': '/unexpected',
+                    'RW': True,
+                })
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts},
+                    'actual recovery mount mismatch',
+                )
+
+    def test_writable_startup_gate_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend'):
+            with self.subTest(role=role):
+                mounts = self.actual_mounts(role)
+
+                gate = next(
+                    item for item in mounts
+                    if item['Destination']
+                    == '/run/homecloud/startup-gate.sh'
+                )
+
+                gate['RW'] = True
+
+                self.assert_service_refused(
+                    {('actual_mounts', role): mounts},
+                    'actual recovery mount mismatch',
+                )
+
+    def test_writable_maintenance_bind_refused(self):
+        self.prepare_identity()
+
+        mounts = self.actual_mounts('backend')
+
+        marker = next(
+            item for item in mounts
+            if item['Destination']
+            == '/run/homecloud/maintenance'
+        )
+
+        marker['RW'] = True
+
+        self.assert_service_refused(
+            {('actual_mounts', 'backend'): mounts},
+            'actual recovery mount mismatch',
+        )
+
+    def test_critical_declared_bind_mismatch_refused(self):
+        self.prepare_identity()
+
+        for role in ('db', 'backend'):
+            with self.subTest(role=role):
+                declared = RecoveryDeps(self).mounts[role]
+                declared[0]['source'] = '/foreign/data'
+
+                actual = self.actual_mounts(role)
+                actual[0]['Source'] = '/foreign/data'
+
+                self.assert_service_refused(
+                    {
+                        ('declared_mounts', role): declared,
+                        ('actual_mounts', role): actual,
+                    },
+                    'critical recovery mount mismatch',
+                )
+
+    def test_named_volume_refused(self):
+        self.prepare_identity()
+
+        mounts = self.actual_mounts('db')
+        mounts[0]['Type'] = 'volume'
+
+        self.assert_service_refused(
+            {('actual_mounts', 'db'): mounts},
+            'unsupported actual recovery mount',
+        )
+
+    def test_duplicate_mount_target_refused(self):
+        self.prepare_identity()
+
+        mounts = self.actual_mounts('backend')
+        mounts.append(dict(mounts[0]))
+
+        self.assert_service_refused(
+            {('actual_mounts', 'backend'): mounts},
+            'duplicate actual recovery mount',
+        )
+
+    def test_overlapping_data_directories_refused(self):
+        self.prepare_identity()
+
+        self.values['HDD_STORAGE_DIR'] = (
+            self.values['SSD_DB_DIR'] + '/storage'
+        )
+        self.write_values()
+
+        self.assert_refused(
+            'overlapping recovery data directories'
+        )
+
+
+
+class RecoveryWindowTests(WorkerCase):
+    prepare_identity = RecoveryIdentityTests.prepare_identity
+    write_values = RecoveryIdentityTests.write_values
+    def test_window_preserves_both_locks_across_child(self):
+        self.prepare_identity()
+
+        child = """
+import fcntl
+import os
+import sys
+
+for number, path in zip(sys.argv[1::2], sys.argv[2::2]):
+    fd = int(number)
+    opened = os.fstat(fd)
+    visible = os.stat(path)
+
+    assert (opened.st_dev, opened.st_ino) == (
+        visible.st_dev, visible.st_ino
+    )
+
+    contender = os.open(path, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(
+                contender, fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("Operation lock not held")
+    finally:
+        os.close(contender)
+
+    # Must own the inherited OFD, not merely a busy path.
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+print("RECOVERY_CHILD_LOCKS_PASS")
+"""
+
+        paths = (
+            self.maintenance / 'release-operation.lock',
+            self.base / 'status' / 'install.lock',
+        )
+
+        deps = RecoveryDeps(self)
+
+        with worker.recovery_operation_window(deps) as admitted:
+            identity, descriptors, environment = admitted
+
+            self.assertEqual(identity['channel'], 'release')
+            self.assertEqual(len(descriptors), 2)
+
+            for fd in descriptors:
+                self.assertFalse(os.get_inheritable(fd))
+
+            arguments = [
+                sys.executable, '-B', '-c', child,
+            ]
+
+            for fd, path in zip(descriptors, paths):
+                arguments.extend((str(fd), str(path)))
+
+            result = subprocess.run(
+                arguments,
+                pass_fds=tuple(descriptors),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            self.assertEqual(
+                result.returncode, 0, result.stderr
+            )
+
+            self.assertEqual(
+                result.stdout.strip(),
+                'RECOVERY_CHILD_LOCKS_PASS',
+            )
+
+            # The parent must still own the window after
+            # its child exits.
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_release_operation_lock()
+
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_lock()
+
+        # Both locks must be released after context exit.
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_window_releases_locks_after_body_failure(self):
+        self.prepare_identity()
+
+        with self.assertRaisesRegex(
+            RuntimeError, 'synthetic operation failure'
+        ):
+            with worker.recovery_operation_window(
+                RecoveryDeps(self)
+            ):
+                raise RuntimeError(
+                    'synthetic operation failure'
+                )
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_failed_admission_never_enters_window(self):
+        self.prepare_identity()
+
+        self.values['UPDATE_CHANNEL'] = 'test'
+        self.write_values()
+
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'Recovery requires RELEASE channel',
+        ):
+            with worker.recovery_operation_window(
+                RecoveryDeps(self)
+            ):
+                self.fail("Unqualified window entered")
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+
+
+    def test_child_environment_is_exact_and_contains_no_secrets(self):
+        self.prepare_identity()
+
+        pollution = {
+            'DOCKER_HOST': 'ssh://foreign',
+            'DOCKER_CONTEXT': 'foreign',
+            'DOCKER_CONFIG': '/foreign',
+            'COMPOSE_FILE': '/foreign.yml',
+            'COMPOSE_PROJECT_NAME': 'foreign',
+            'COMPOSE_ENV_FILES': '/foreign.env',
+            'PYTHONPATH': '/foreign/python',
+            'BASH_ENV': '/foreign/bash',
+            'HOMECLOUD_ENV_FILE': '/foreign/recovery.env',
+            'BACKUP_DIR': '/foreign/backup',
+            'SKIP_RECONCILE': '1',
+            'DB_PASSWORD': 'ambient-secret',
+            'JWT_SECRET': 'ambient-jwt',
+        }
+
+        self.values['DB_PASSWORD'] = 'synthetic-db-secret'
+        self.values['JWT_SECRET'] = 'synthetic-jwt-secret'
+        self.write_values()
+
+        deps = RecoveryDeps(self)
+
+        with mock.patch.dict(os.environ, pollution):
+            with worker.recovery_operation_window(deps) as admitted:
+                identity, descriptors, environment = admitted
+
+                expected = {
+                    'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+                    'HOME': '/root',
+                    'LC_ALL': 'C',
+                    'PYTHONDONTWRITEBYTECODE': '1',
+                    'HOMECLOUD_CONFIG_MODE': 'user-recovery-v1',
+                    'HOMECLOUD_RECOVERY_ROOT': str(self.project),
+                    'HOMECLOUD_RECOVERY_RUNTIME_ENV':
+                        str(self.env_path),
+                    'HOMECLOUD_RECOVERY_RUNTIME_SHA256':
+                        hashlib.sha256(
+                            self.env_path.read_bytes()
+                        ).hexdigest(),
+                    'HOMECLOUD_RECOVERY_PROJECT':
+                        'homecloud-user',
+                    'HOMECLOUD_RECOVERY_MANIFEST_SHA256':
+                        identity['manifest_sha256'],
+                    'HOMECLOUD_RECOVERY_OPERATION_FD':
+                        str(descriptors[0]),
+                    'HOMECLOUD_RECOVERY_INSTALL_FD':
+                        str(descriptors[1]),
+                }
+
+                self.assertEqual(environment, expected)
+
+                for key in pollution:
+                    self.assertNotIn(key, environment)
+
+                for secret in (
+                    'ambient-secret',
+                    'ambient-jwt',
+                    'synthetic-db-secret',
+                    'synthetic-jwt-secret',
+                ):
+                    self.assertNotIn(secret, repr(environment))
+
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_real_child_receives_only_verified_environment(self):
+        self.prepare_identity()
+
+        probe = """
+import hashlib
+import json
+import os
+from pathlib import Path
+
+env = dict(os.environ)
+
+path = Path(env['HOMECLOUD_RECOVERY_RUNTIME_ENV'])
+
+assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+    env['HOMECLOUD_RECOVERY_RUNTIME_SHA256']
+)
+
+for key in (
+    'HOMECLOUD_RECOVERY_OPERATION_FD',
+    'HOMECLOUD_RECOVERY_INSTALL_FD',
+):
+    os.fstat(int(env[key]))
+
+print(json.dumps(env, sort_keys=True))
+"""
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            identity, descriptors, environment = admitted
+
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', '-S', '-c', probe],
+                env=environment,
+                cwd=self.project,
+                pass_fds=descriptors,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            self.assertEqual(
+                result.returncode, 0, result.stderr
+            )
+
+            actual = json.loads(result.stdout)
+
+            # macOS can add CoreFoundation encoding metadata
+            # during interpreter startup. No other additions
+            # are permitted, including on macOS.
+            if sys.platform == 'darwin':
+                if '__CF_USER_TEXT_ENCODING' in actual:
+                    self.assertNotIn(
+                        '__CF_USER_TEXT_ENCODING', environment
+                    )
+
+                    metadata = actual.pop(
+                        '__CF_USER_TEXT_ENCODING'
+                    )
+
+                    self.assertRegex(
+                        metadata,
+                        r'\A0x[0-9a-fA-F]+:0x[0-9a-fA-F]+:0x[0-9a-fA-F]+\Z',
+                    )
+
+            self.assertEqual(
+                set(actual) - set(environment),
+                set(),
+                'Unexpected child environment keys',
+            )
+
+            self.assertEqual(
+                set(environment) - set(actual),
+                set(),
+                'Missing child environment keys',
+            )
+
+            self.assertEqual(actual, environment)
+
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_release_operation_lock()
+
+            with self.assertRaises(BlockingIOError):
+                worker.acquire_lock()
+
+    def test_runtime_change_during_admission_is_refused(self):
+        self.prepare_identity()
+
+        original = worker.verify_database_migrations
+
+        def changed_runtime(config, deps, installed):
+            original(config, deps, installed)
+
+            self.values['JWT_SECRET'] = 'changed-secret'
+            self.write_values()
+
+        deps = RecoveryDeps(self)
+
+        with mock.patch.object(
+            worker,
+            'verify_database_migrations',
+            side_effect=changed_runtime,
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'recovery runtime changed during admission',
+            ):
+                with worker.recovery_operation_window(deps):
+                    self.fail("Changed runtime was admitted")
+
+        self.assertEqual(deps.compose_calls, [])
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_public_admission_does_not_expose_environment(self):
+        self.prepare_identity()
+
+        result = worker.recovery_admission(
+            RecoveryDeps(self)
+        )
+
+        self.assertEqual(
+            set(result),
+            {
+                'channel',
+                'project',
+                'deployment_commit',
+                'installed_commit',
+                'manifest_sha256',
+            },
+        )
+
+
+
+    def test_handoff_reserves_shell_descriptors(self):
+        self.prepare_identity()
+
+        probe = """
+import fcntl
+import os
+
+for key in (
+    'HOMECLOUD_RECOVERY_OPERATION_FD',
+    'HOMECLOUD_RECOVERY_INSTALL_FD',
+):
+    fd = int(os.environ[key])
+    assert fd >= 10
+    os.fstat(fd)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+print('RESERVED_DESCRIPTOR_PASS')
+"""
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            _, descriptors, environment = admitted
+
+            self.assertEqual(len(descriptors), 2)
+
+            self.assertTrue(
+                all(fd >= 10 for fd in descriptors)
+            )
+
+            result = subprocess.run(
+                [
+                    '/bin/bash', '-c',
+                    'exec 8</dev/null; exec 9</dev/null; '
+                    'exec "$1" -I -B -S -c "$2"',
+                    'recovery-test', sys.executable, probe,
+                ],
+                env=environment,
+                pass_fds=descriptors,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            self.assertEqual(
+                result.returncode, 0, result.stderr
+            )
+
+            self.assertEqual(
+                result.stdout.strip(),
+                'RESERVED_DESCRIPTOR_PASS',
+            )
+
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+        locks = worker.acquire_operation_locks()
+        worker.release_operation_locks(locks)
+
+    def test_partial_handoff_failure_releases_descriptors(self):
+        self.prepare_identity()
+
+        real_fcntl = worker.fcntl.fcntl
+        duplicates = []
+
+        def fail_second(fd, operation, *arguments):
+            if operation != worker.fcntl.F_DUPFD_CLOEXEC:
+                return real_fcntl(
+                    fd, operation, *arguments
+                )
+
+            if duplicates:
+                raise OSError('synthetic duplication failure')
+
+            duplicated = real_fcntl(
+                fd, operation, *arguments
+            )
+
+            duplicates.append(duplicated)
+            return duplicated
+
+        with mock.patch.object(
+            worker.fcntl,
+            'fcntl',
+            side_effect=fail_second,
+        ):
+            with self.assertRaisesRegex(
+                OSError, 'synthetic duplication failure'
+            ):
+                with worker.recovery_operation_window(
+                    RecoveryDeps(self)
+                ):
+                    self.fail('Unexpected admitted window')
+
+        self.assertEqual(len(duplicates), 1)
+
+        with self.assertRaises(OSError):
+            os.fstat(duplicates[0])
+
+        locks = worker.acquire_operation_locks()
+        worker.release_operation_locks(locks)
+
+
+
+    def test_backup_probe_launch_contract(self):
+        self.prepare_identity()
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            identity, descriptors, environment = admitted
+
+            response = {
+                'format': 'homecloud-user-backup-probe-v1',
+                'manifest_sha256':
+                    identity['manifest_sha256'],
+            }
+
+            def launch(args, **kwargs):
+                self.assertEqual(args, [
+                    '/usr/bin/python3',
+                    '-B', '-E', '-s', '-S',
+                    str(
+                        self.project
+                        / 'scripts/backup-production.py'
+                    ),
+                    'probe-user-backup',
+                ])
+
+                self.assertEqual(
+                    kwargs['env'], environment
+                )
+
+                self.assertEqual(
+                    kwargs['cwd'], str(self.project)
+                )
+
+                self.assertEqual(
+                    kwargs['pass_fds'], descriptors
+                )
+
+                self.assertEqual(
+                    kwargs['stdin'], subprocess.DEVNULL
+                )
+
+                self.assertTrue(
+                    all(fd >= 10 for fd in descriptors)
+                )
+
+                for fd in descriptors:
+                    os.fstat(fd)
+
+                with self.assertRaises(BlockingIOError):
+                    worker.acquire_release_operation_lock()
+
+                with self.assertRaises(BlockingIOError):
+                    worker.acquire_lock()
+
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps(response).encode(),
+                    b'',
+                )
+
+            with mock.patch.object(
+                worker.subprocess, 'run',
+                side_effect=launch,
+            ) as runner:
+                self.assertEqual(
+                    worker.run_backup_admission_probe(
+                        environment, descriptors
+                    ),
+                    response,
+                )
+
+                runner.assert_called_once()
+
+    def test_backup_probe_rejects_invalid_responses(self):
+        self.prepare_identity()
+
+        with worker.recovery_operation_window(
+            RecoveryDeps(self)
+        ) as admitted:
+            _, descriptors, environment = admitted
+
+            cases = (
+                (
+                    1, b'',
+                    'backup coordinator admission refused',
+                ),
+                (
+                    0, b'not-json',
+                    'invalid backup coordinator admission response',
+                ),
+                (
+                    0, b'{}',
+                    'backup coordinator identity mismatch',
+                ),
+                (
+                    0, json.dumps({
+                        'format':
+                            'homecloud-user-backup-probe-v1',
+                        'manifest_sha256': '0' * 64,
+                    }).encode(),
+                    'backup coordinator identity mismatch',
+                ),
+            )
+
+            for code, output, reason in cases:
+                with self.subTest(code=code, reason=reason):
+                    with mock.patch.object(
+                        worker.subprocess, 'run',
+                        return_value=subprocess.CompletedProcess(
+                            [], code, output, b'synthetic-secret'
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            worker.Refusal, reason
+                        ) as caught:
+                            worker.run_backup_admission_probe(
+                                environment, descriptors
+                            )
+
+                        self.assertNotIn(
+                            'synthetic-secret',
+                            str(caught.exception),
+                        )
+
+    def test_backup_probe_never_runs_after_failed_admission(self):
+        self.prepare_identity()
+
+        self.values['UPDATE_CHANNEL'] = 'test'
+        self.write_values()
+
+        with mock.patch.object(
+            worker, 'run_backup_admission_probe'
+        ) as probe:
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'Recovery requires RELEASE channel',
+            ):
+                worker.recovery_backup_probe(
+                    RecoveryDeps(self)
+                )
+
+            probe.assert_not_called()
+
+        locks = worker.acquire_operation_locks()
+        worker.release_operation_locks(locks)
 
 
 class InstallTests(WorkerCase):

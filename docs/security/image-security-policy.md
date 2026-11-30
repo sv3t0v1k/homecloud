@@ -9,6 +9,27 @@
 расширение coverage, не исключение или изменение порогов. GitHub run ещё не
 подтвердил новую схему; Production NO_GO сохраняется.
 
+## SEC-02.3 — переход backend RELEASE CI на hosted runner
+
+Для jobs backend и pr-fast-backend в ci.yml применяется GitHub-hosted
+Ubuntu 24.04 вместо отдельного Debian Node container. Сохраняются
+полный raw rootfs scan, проверка identity и minimization evidence.
+
+Дополнительно обязательна привязанная к source, job, run и attempt
+исходная инвентаризация системных пакетов. Изменение состава или версий
+пакетов блокирует квалификацию. Collector повторно проверяет evidence.
+
+Установленные зависимости приложения, global npm и зарегистрированные
+исполняемые инструменты остаются под строгим HIGH/CRITICAL gate.
+Политика publication environment не меняется.
+
+Это изменение заменяет требования к pinned backend CI containers
+только в RELEASE qualification. Быстрый TEST CI остаётся прежним.
+Старый node-ci raw-base report пока сохраняется как диагностика.
+
+Индивидуальные CVE exceptions не вводятся.
+Production и RELEASE остаются NO_GO до полной квалификации.
+
 ## Действующая блокировка
 
 Общий gate требует все существующие функциональные/dependency/secret проверки и полную квалификацию следующих контуров:
@@ -28,7 +49,11 @@ Medium/low/unknown сохраняются в evidence для triage. Unfixed и 
 
 Публикационный `skopeo` проверяется отдельно от provider rootfs: apt-closure связывает точный установленный dependency graph и ELF libraries с исходной/final dpkg inventory, Ubuntu runner image identity либо подписанными apt indices и SHA-256 скачанных package archives и установленных файлов. Полный rootfs Trivy report остаётся неизменным platform evidence; findings пакетов closure оцениваются строгим HIGH/CRITICAL gate. Evidence привязано к source commit, run/attempt, `ImageOS`/`ImageVersion`, closure hash и rootfs report hash. Проверка в release workflow выполняется до GHCR login.
 
-`skopeo` apt closure квалифицируется в release job `images`: проверяются фактически установленные пакет и ELF closure, полный rootfs report и зарегистрированные publication tools; неполное evidence или HIGH/CRITICAL блокирует до GHCR login/write. Эта проверка выполняется в том же job и перед обеими операциями входа в registry. Отдельный PR `skopeo-qualification` удалён: это был отдельный ephemeral runner и его PASS не удостоверял бинарники в `image-build`/`support-images`, где `skopeo` тоже устанавливается из apt. Эти jobs работают без registry-write credentials; их OCI outputs проверяются существующими exact digest, manifest/config, scan, source и provenance bindings. Локальная смена job-графа не заявляет per-job apt-closure qualification; при требовании policy доказать closure каждого такого экземпляра понадобится отдельная работа. Release проверяет собственную фактически установленную publisher closure до login и не наследует PR PASS. Изменённый workflow ещё не подтверждён GitHub run.
+**SEC-02.12B / H-02.** Workflow, устанавливающие `skopeo` или `age` на GitHub-hosted Ubuntu, проверяют фактические экземпляры в том же job до использования. Для `age` проверяется также `age-keygen`, рекурсивные зависимости и ELF-библиотеки обоих бинарников. Несовпадение с runner/source/run/attempt, неполные evidence либо HIGH/CRITICAL в closure блокируют job. RELEASE publisher проверяет собственную closure до входа в GHCR. Provider-managed пакеты вне closure остаются в raw platform evidence. `qualify-apt-tool.sh` и `install-oci-scanner.sh` входят в подписываемый `source_files`.
+
+Вложенный recovery runner с Debian проверяет на своём фактическом image ID принадлежность бинарников пакету `age` по `dpkg`, SHA256 фактических файлов, архитектуру, `Depends`/`Pre-Depends` и ELF-библиотеки. Оба запуска используют этот ID. Контейнер recovery использует синтетические данные, ему не передаются токены, рабочие данные, хостовый сокет или сеть. Вложенный `dockerd` требует `--privileged`: контейнер разделяет ядро с ephemeral VM и не защищает VM или её credentials в случае выхода из контейнера. Локально запускать только на изолированной одноразовой машине. Инвентаризация не сверяет бинарники с `.deb` и не подтверждает свежесть пакета или отсутствие CVE. Она не заменяет строгий Ubuntu closure gate и не авторизует использование Debian `age` в публикации или production.
+
+**SEC-02.12C / H-01.** PostgreSQL, BuildKit, Gitleaks и Compose закреплены по новым digest. В доверенном GitHub-hosted workflow подписаны OCI-архивы, а отдельная аттестация переносит связь с архивом на неизменённый registry digest после проверки всех blob. Перед исполнением в CI и публикацией принимаются только точные digest с проверенными identity, commit/workflow, run/attempt и рецептами. Отсутствующая или неоднозначная подпись блокирует путь. При перезапуске установленного хоста доверие опирается на квалифицированный неизменяемый digest. Проверка на каждом старте не выполняется. Доказательства и границы описаны в [приёмке SEC-02](../evidence/sec-02/final-acceptance.md).
 
 PR CI теперь пропускает четыре прямых диагностических скана upstream bases (`node`, `nginx`, `postgres`, `node-ci`). Исключаются только эти base reports и четыре соответствующие base environment records; production/runtime/support image scans, application/dependency/secret checks и обязательные bindings остаются в PR gate. Recovery workflow не менялся. Прямой push в `main` и reusable CI, вызванный release workflow, запускают все четыре скана. Release явно передаёт обязательный `qualification_profile: release`; профиль не выводится из `github.event_name`, поскольку reusable workflow наследует контекст caller. `policy-coverage` маркирует результаты профилем: `pull-request`, `main` или `release`; неизвестный профиль блокируется. PR evidence profile v2 не принимается release validator: публикация требует профиль `release`, все 17 environments, все четыре raw base reports и все прежние runtime/build evidence. Ошибка или неожиданный skip блокирует `gate`; разрешён только `base-image-scan` skip в PR-профиле. Эта оптимизация локально проверяется, но hosted execution не подтверждён. Production остаётся NO_GO.
 
@@ -175,3 +200,36 @@ primary advisory, проверенный путь эксплуатации ил�
 и скрытое подавление недопустимы.
 
 Изменение архитектуры raw diagnostics / strict actual runtime-build-CI явно согласовано владельцем в D5.1.5. Это согласование не принимает ни одну из перечисленных CVE. При оставшихся HIGH/CRITICAL обязательных проверок итог остаётся BLOCKED.
+
+
+## SEC-02.5A — обновление сторонних компонентов
+
+Кандидаты PostgreSQL 16.16, BuildKit 0.35.1 и Compose 5.8.1
+закреплены по точным digest/SHA256 после предварительных
+локальных сканов Trivy 0.76.2 от 2026-11-28.
+
+| Компонент | Исходные HIGH/CRITICAL | Кандидат |
+|---|---:|---:|
+| PostgreSQL | 55 | 33 |
+| BuildKit | 142 | 97 |
+| Compose | 7 | 1 |
+| Gitleaks | 38 | 38 (предыдущий отчёт) |
+
+Предварительные сканы не являются RELEASE-квалификацией.
+Исходные findings сохраняются. Severity gate не изменён.
+Ни одно остаточное CVE не признано допустимым автоматически.
+
+Историческое решение по CVE-2025-68121 относилось к прежнему
+PostgreSQL digest, истекло и не переносится на новый образ.
+Его валидатор, тесты и доказательства сохранены, но обязательный
+вызов исторической квалификации в текущем workflow удалён.
+Полный строгий скан PostgreSQL и OCI binding остаются обязательными.
+
+Production: NO_GO до завершения SEC-02 и INS-05.
+
+Все CI-маршруты сборки и recovery синхронизированы
+по BuildKit 0.35.1. PostgreSQL multiarch index и AMD64
+production manifest согласованы. Recovery runner использует
+Compose 5.8.1 с отдельными SHA256 для AMD64 и ARM64.
+Изменены только pins, без изменения маршрутизации CI
+или правил severity gate.

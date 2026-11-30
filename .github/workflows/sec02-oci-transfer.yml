@@ -1,0 +1,236 @@
+name: SEC-02.12C Перенос подписанных OCI
+on:
+  push:
+    branches: ['безопасность-окружения-и-политика']
+    paths: ['.github/workflows/sec02-oci-transfer.yml']
+permissions:
+  contents: read
+concurrency:
+  group: sec02-oci-transfer-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  transfer:
+    if: github.repository == 'sv3t0v1k/homecloud'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: postgres
+            artifact_id: '15300357439'
+            artifact_digest: 'sha256:7082eb807587378ea53b81b22b8a43e844e6e7770550773dee5cab6bef0dbe56'
+          - role: buildkit
+            artifact_id: '15299942540'
+            artifact_digest: 'sha256:a229bc0a2612f8be06bb6ba3549394d9282a24d55b2b880b665a1071afc8f072'
+          - role: gitleaks
+            artifact_id: '15300081994'
+            artifact_digest: 'sha256:d022930f36beb228e6e025a687143c96d6e97d412ad92e10a336095099b18346'
+          - role: compose
+            artifact_id: '15300352551'
+            artifact_digest: 'sha256:5f58cca00474acddb1d131a139d6d54a40833b3171576d0bb44708eac8d2cf5c'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      BUILD_SHA: f7fb1e214963de04b33e7ba008b7f48b36824a4e
+      BUILD_RUN: '46236710608'
+      BUILD_ATTEMPT: '1'
+      PREDICATE_TYPE: https://github.com/sv3t0v1k/homecloud/attestations/sec02-oci-transfer/v1
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: f7fb1e214963de04b33e7ba008b7f48b36824a4e
+          persist-credentials: false
+      - name: Получить исходный архив только из закреплённого build run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ matrix.role }}
+          ARTIFACT_ID: ${{ matrix.artifact_id }}
+          ARTIFACT_DIGEST: ${{ matrix.artifact_digest }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+          mkdir -p "$RUNNER_TEMP/sec02-built"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, zipfile
+          repo = os.environ['GITHUB_REPOSITORY']
+          artifact_id = os.environ['ARTIFACT_ID']
+          role = os.environ['ROLE']
+          run_id = os.environ['BUILD_RUN']
+          sha = os.environ['BUILD_SHA']
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
+          run = api(f'repos/{repo}/actions/runs/{run_id}')
+          artifact = api(f'repos/{repo}/actions/artifacts/{artifact_id}')
+          origin = artifact.get('workflow_run') or {}
+          if (run.get('run_attempt') != 1 or run.get('head_sha') != sha or
+                  run.get('event') != 'push' or origin.get('id') != int(run_id) or
+                  origin.get('head_sha') != sha or origin.get('repository_id') != 1361208027 or
+                  artifact.get('id') != int(artifact_id) or artifact.get('expired') is not False or
+                  artifact.get('name') != 'sec02-built-' + role or
+                  artifact.get('digest') != os.environ['ARTIFACT_DIGEST']):
+              raise SystemExit('Build artifact custody mismatch')
+          archive = pathlib.Path(os.environ['RUNNER_TEMP']) / 'sec02-built'
+          zip_path = archive / (role + '.artifact.zip')
+          with zip_path.open('wb') as output:
+              subprocess.run(['gh', 'api', '--allow-escape-sequences',
+                              f'repos/{repo}/actions/artifacts/{artifact_id}/zip'],
+                             stdout=output, check=True)
+          if 'sha256:' + hashlib.sha256(zip_path.read_bytes()).hexdigest() != artifact['digest']:
+              raise SystemExit('Artifact ZIP digest mismatch')
+          with zipfile.ZipFile(zip_path) as bundle:
+              expected = {role + '.oci.tar', role + '.build.json'}
+              if set(bundle.namelist()) != expected:
+                  raise SystemExit('Unexpected build artifact members')
+              for name in expected:
+                  with bundle.open(name) as source, (archive / name).open('xb') as target:
+                      shutil.copyfileobj(source, target)
+          zip_path.unlink()
+          PY
+          python3 -B scripts/ci/sec02-build-evidence.py --role "$ROLE" --source "$BUILD_SHA" \
+            --archive "$RUNNER_TEMP/sec02-built/$ROLE.oci.tar" \
+            --expected "$RUNNER_TEMP/sec02-built/$ROLE.build.json"
+      - name: Проверить build-time подпись до выдачи доступа к реестру
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "$RUNNER_TEMP/sec02-built/$ROLE.oci.tar" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/sec02-oci-provenance.yml" \
+            --signer-digest "$BUILD_SHA" --source-digest "$BUILD_SHA" \
+            --source-ref "$GITHUB_REF" --deny-self-hosted-runners --format json \
+            > "$RUNNER_TEMP/sec02-built/verified-build.json"
+          python3 - "$RUNNER_TEMP/sec02-built/verified-build.json" "$RUNNER_TEMP/sec02-built/$ROLE.build.json" <<'PY'
+          import json, os, sys
+          verified = json.load(open(sys.argv[1]))
+          evidence = json.load(open(sys.argv[2]))
+          if len(verified) != 1:
+              raise SystemExit('Expected one signed build archive')
+          result = verified[0]['verificationResult']
+          subject = result['statement']['subject']
+          if subject != [{'name': evidence['role'] + '.oci.tar',
+                          'digest': {'sha256': evidence['archive_sha256']}}]:
+              raise SystemExit('Signed build archive subject mismatch')
+          if str(result['signature']['certificate'].get('sourceRepositoryIdentifier')) != '1361208027':
+              raise SystemExit('Signed build repository identity mismatch')
+          expected_run = (f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/"
+                          f"{os.environ['BUILD_RUN']}/attempts/{os.environ['BUILD_ATTEMPT']}")
+          if result['signature']['certificate'].get('runInvocationURI') != expected_run:
+              raise SystemExit('Signed build run/attempt identity mismatch')
+          if not result['verifiedTimestamps']:
+              raise SystemExit('Signed build timestamp missing')
+          PY
+      - name: Квалифицировать фактически установленный skopeo
+        run: bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"
+      - uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Перенести подписанный manifest в отдельный связанный пакет
+        id: transferred
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/sec02-built/$ROLE.oci.tar"
+          digest=$(python3 - "$RUNNER_TEMP/sec02-built/$ROLE.build.json" <<'PY'
+          import json, sys
+          print(json.load(open(sys.argv[1]))['manifest_digest'])
+          PY
+          )
+          image="ghcr.io/sv3t0v1k/homecloud-sec02c-$ROLE"
+          tag="build-$BUILD_SHA-$ROLE"
+          skopeo copy --preserve-digests --override-os linux --override-arch amd64 \
+            "oci-archive:$archive" "docker://$image:$tag"
+          skopeo inspect --raw "docker://$image:$tag" > "$RUNNER_TEMP/registry-manifest.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/registry-manifest.json" | cut -d' ' -f1)" = "$digest"
+          skopeo copy --preserve-digests --override-os linux --override-arch amd64 \
+            "docker://$image@$digest" "oci-archive:$RUNNER_TEMP/roundtrip.oci.tar"
+          python3 - "$RUNNER_TEMP/sec02-built/$ROLE.build.json" "$RUNNER_TEMP/roundtrip.oci.tar" <<'PY'
+          import hashlib, json, pathlib, sys, tarfile
+          build = json.load(open(sys.argv[1]))
+          with tarfile.open(sys.argv[2], 'r') as archive:
+              names = archive.getnames()
+              if len(names) != len(set(names)) or any(name.startswith('/') or '..' in pathlib.PurePosixPath(name).parts for name in names):
+                  raise SystemExit('Unsafe authenticated registry archive')
+              def blob(digest):
+                  if not isinstance(digest, str) or not digest.startswith('sha256:') or len(digest) != 71:
+                      raise SystemExit('Invalid authenticated registry blob digest')
+                  member = archive.getmember('blobs/sha256/' + digest[7:])
+                  if not member.isfile():
+                      raise SystemExit('Non-file authenticated registry blob')
+                  with archive.extractfile(member) as stream:
+                      data = stream.read()
+                  if hashlib.sha256(data).hexdigest() != digest[7:]:
+                      raise SystemExit('Authenticated registry blob digest mismatch')
+                  return data
+              index = json.load(archive.extractfile('index.json'))
+              manifests = index.get('manifests')
+              if not isinstance(manifests, list) or len(manifests) != 1 or manifests[0].get('digest') != build['manifest_digest']:
+                  raise SystemExit('Authenticated registry manifest mismatch')
+              manifest = json.loads(blob(build['manifest_digest']))
+              config = json.loads(blob(manifest['config']['digest']))
+              if config.get('os') != 'linux' or config.get('architecture') != 'amd64':
+                  raise SystemExit('Authenticated registry platform mismatch')
+              if not manifest.get('layers'):
+                  raise SystemExit('Empty authenticated registry image')
+              for layer in manifest['layers']:
+                  blob(layer['digest'])
+          PY
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Записать проверяемую связь build tar и OCI digest
+        env:
+          ROLE: ${{ matrix.role }}
+          DIGEST: ${{ steps.transferred.outputs.digest }}
+        run: |
+          python3 - "$RUNNER_TEMP/sec02-built/$ROLE.build.json" "$RUNNER_TEMP/transfer-predicate.json" <<'PY'
+          import json, os, sys
+          build = json.load(open(sys.argv[1]))
+          if build['manifest_digest'] != os.environ['DIGEST']:
+              raise SystemExit('Transferred digest differs from signed build manifest')
+          claim = {'schema': 1, 'role': os.environ['ROLE'],
+                   'build_archive_sha256': build['archive_sha256'],
+                   'build_manifest_digest': build['manifest_digest'],
+                   'build_source_commit': os.environ['BUILD_SHA'],
+                   'build_workflow_sha': os.environ['BUILD_SHA'],
+                   'build_run_id': os.environ['BUILD_RUN'],
+                   'build_run_attempt': os.environ['BUILD_ATTEMPT'],
+                   'recipe_sha256': build['recipe_sha256']}
+          with open(sys.argv[2], 'w') as stream:
+              json.dump(claim, stream, sort_keys=True)
+          PY
+      - name: Подписать transfer attestation с точной связью digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ steps.transferred.outputs.image }}
+          subject-digest: ${{ steps.transferred.outputs.digest }}
+          predicate-type: https://github.com/sv3t0v1k/homecloud/attestations/sec02-oci-transfer/v1
+          predicate-path: ${{ runner.temp }}/transfer-predicate.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Проверить подпись registry digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${{ steps.transferred.outputs.image }}@${{ steps.transferred.outputs.digest }}" \
+            --repo "$GITHUB_REPOSITORY" --bundle-from-oci --predicate-type "$PREDICATE_TYPE" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/sec02-oci-transfer.yml" \
+            --signer-digest "$GITHUB_WORKFLOW_SHA" --source-digest "$GITHUB_SHA" \
+            --source-ref "$GITHUB_REF" --deny-self-hosted-runners --format json \
+            > "$RUNNER_TEMP/verified-transfer.json"
+          python3 - "$RUNNER_TEMP/verified-transfer.json" <<'PY'
+          import json, sys
+          if len(json.load(open(sys.argv[1]))) != 1:
+              raise SystemExit('Expected one signed transfer attestation')
+          PY
+          printf '%s %s\n' '${{ matrix.role }}' '${{ steps.transferred.outputs.digest }}' >> "$GITHUB_STEP_SUMMARY"

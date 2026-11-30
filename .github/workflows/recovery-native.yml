@@ -14,6 +14,10 @@ jobs:
   native-recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     steps:
       - name: Verify trusted PR source before checkout
         shell: bash
@@ -75,10 +79,14 @@ jobs:
           test -z "$(git ls-files --others --exclude-standard -- backend frontend)"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "repository=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Проверить подпись BuildKit до запуска builder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=moby/buildkit@sha256:98cc6a3fc46220d00f8224ae483f3274fc874e9be8d7dd1e2e2c5481209228b5
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
       - name: Verify exact backend context before build
         id: context
         shell: bash
@@ -136,8 +144,7 @@ jobs:
           assert 'desktop' not in host['operating_system'].lower()
           print('NATIVE_AMD64_HOST:', json.dumps(host, sort_keys=True))
           PY
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends skopeo
+          bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-native-recovery"
           skopeo copy --override-os linux --override-arch amd64 "oci-archive:$RUNNER_TEMP/backend.oci.tar" "docker-daemon:homecloud-ci-backend:${{ steps.source.outputs.commit }}"
           docker image inspect "homecloud-ci-backend:${{ steps.source.outputs.commit }}" > "backend.loaded.inspect.json"
           python3 scripts/ci/oci-scan-binding.py --archive "$RUNNER_TEMP/backend.oci.tar" --loaded-inspect "backend.loaded.inspect.json" --role "backend" --source "$(git rev-parse HEAD)" --output "backend.loaded.binding.json"
@@ -211,9 +218,14 @@ jobs:
           .then(output=>sharp(output).metadata())
           .then(meta=>{assert.equal(meta.width,10);assert.equal(meta.height,5);console.log("PASS: linux/amd64 musl native addon and image decoder");})
           .catch(error=>{console.error(error.message);process.exitCode=1;});'
+      - name: Проверить подпись PostgreSQL до copy recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
       - name: Real copy recovery and maintenance admission on the production image
         env:
           IMAGE: ${{ steps.image.outputs.image_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           docker run --rm --pull=never --platform linux/amd64 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$IMAGE" -e "$(cat scripts/ci/native-boundary-preflight.cjs)" -- --strict
           bash scripts/ci/test-maintenance-supervisor.sh "$IMAGE" linux/amd64
@@ -247,6 +259,8 @@ jobs:
             backend.native-host.json
             backend.loaded.inspect.json
             backend.loaded.binding.json
+            ${{ runner.temp }}/apt-skopeo-native-recovery/*.json
+            ${{ runner.temp }}/apt-skopeo-native-recovery/*.log
           if-no-files-found: error
           retention-days: 14
       - name: Retain the exact verified OCI for parallel scenarios
@@ -262,7 +276,12 @@ jobs:
   native-recovery-scenarios:
     needs: native-recovery
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Budget for the apt scan, OCI load and the complete restore on the same runner.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     strategy:
       fail-fast: false
       matrix:
@@ -312,8 +331,7 @@ jobs:
           assert 'desktop' not in host['operating_system'].lower()
           print('NATIVE_AMD64_HOST:', json.dumps(host, sort_keys=True))
           PY
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends skopeo
+          bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-native-scenario"
           skopeo copy --override-os linux --override-arch amd64 "oci-archive:$RUNNER_TEMP/native-recovery-candidate/backend.oci.tar" "docker-daemon:homecloud-ci-backend:${{ inputs.source_sha }}"
           docker image inspect "homecloud-ci-backend:${{ inputs.source_sha }}" > backend.loaded.inspect.json
           python3 scripts/ci/oci-scan-binding.py --archive "$RUNNER_TEMP/native-recovery-candidate/backend.oci.tar" --loaded-inspect backend.loaded.inspect.json --role backend --source "$(git rev-parse HEAD)" --output backend.loaded.binding.json
@@ -365,6 +383,10 @@ jobs:
 
           print("PASS: runtime image bound to verified OCI config ID", image_id)
           PY
+      - name: Проверить подпись PostgreSQL до сценария
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
       - name: Run one fresh isolated Backup Restore scenario
         id: scenario
         shell: bash
@@ -372,6 +394,7 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
           HOMECLOUD_E2E_BACKEND_IMAGE: ${{ steps.image.outputs.image_id }}
           HOMECLOUD_E2E_BACKEND_IMAGE_ID: ${{ steps.image.outputs.image_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           options=()
@@ -389,6 +412,7 @@ jobs:
           esac
           pg_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')
           stub_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/images.lock.json"))["node"])')
+          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$pg_image"
           docker pull --platform linux/amd64 "$pg_image"
           docker tag "$pg_image" postgres:16-alpine
           docker pull --platform linux/amd64 "$stub_image"
@@ -423,6 +447,8 @@ jobs:
             backend.native-host.json
             backend.loaded.inspect.json
             backend.loaded.binding.json
+            ${{ runner.temp }}/apt-skopeo-native-scenario/*.json
+            ${{ runner.temp }}/apt-skopeo-native-scenario/*.log
           if-no-files-found: error
           retention-days: 14
 

@@ -38,6 +38,20 @@ class GateTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, 'failed'):
                 gate.validate(results, profile)
 
+    def test_signed_oci_provenance_is_mandatory_in_every_profile(self):
+        self.assertIn('sec02-provenance', gate.REQUIRED)
+        for profile in gate.PROFILES:
+            for state in ('skipped', 'failure', 'cancelled', None):
+                with self.subTest(profile=profile, state=state):
+                    results = self.results()
+                    results['sec02-provenance']['result'] = state
+                    with self.assertRaises(ValueError):
+                        gate.validate(results, profile)
+            results = self.results()
+            results.pop('sec02-provenance')
+            with self.subTest(profile=profile, state='missing'), self.assertRaises(ValueError):
+                gate.validate(results, profile)
+
     def test_missing_or_unknown_jobs_and_profiles_fail(self):
         results = self.results()
         results.pop('secrets')

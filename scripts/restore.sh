@@ -63,6 +63,12 @@ done
 # ---------------------------------------------------------------------------
 source "$SCRIPT_DIR/recovery-config.sh"
 source "$SCRIPT_DIR/recovery-storage.sh"
+if [ "${HOMECLOUD_CONFIG_MODE:-}" = user-recovery-v1 ]; then
+  [ -n "${BACKUP_DIR:-}" ] || {
+    echo "ERROR: verified recovery staging required" >&2
+    exit 2
+  }
+fi
 BACKUP_DIR="${BACKUP_DIR:-$PROJECT_ROOT/backups}"
 
 DB_NAME="${DB_NAME:-homecloud}"
@@ -936,8 +942,13 @@ RESTORE_MAINTENANCE="$SCRIPT_DIR/restore_maintenance.py"
 RESTORE_OPERATION_LOCK=$(python3 -B "$RESTORE_MAINTENANCE" prepare) \
   || die "Restore maintenance preparation refused"
 
-exec 8<"$RESTORE_OPERATION_LOCK" \
-  || die "Cannot open restore operation lock"
+if [ "${HOMECLOUD_CONFIG_MODE:-}" = user-recovery-v1 ]; then
+  exec 8<&"$HOMECLOUD_RECOVERY_OPERATION_FD" \
+    || die "Cannot inherit restore operation lock"
+else
+  exec 8<"$RESTORE_OPERATION_LOCK" \
+    || die "Cannot open restore operation lock"
+fi
 
 python3 -B "$RESTORE_MAINTENANCE" lock \
   || die "Restore operation lock unavailable"

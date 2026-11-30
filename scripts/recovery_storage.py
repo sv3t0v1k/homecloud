@@ -8,6 +8,7 @@ source directory. Each helper run re-resolves identity immediately before use.
 from contextlib import contextmanager
 import errno
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -17,7 +18,12 @@ import re
 import shlex
 import subprocess
 import sys
-from recovery_config import compose_command, load_config
+from recovery_config import (
+    compose_command,
+    docker_command,
+    load_config,
+    verified_user_recovery_root,
+)
 
 class StorageError(ValueError):
     pass
@@ -65,7 +71,7 @@ def resolve_storage():
     ids = query([*compose_command(), 'ps', '--all', '-q', 'backend']).splitlines()
     if len(ids) != 1 or not re.fullmatch(r'[0-9a-f]{12,64}', ids[0]):
         raise StorageError('exactly one existing backend container is required')
-    container = only(query(['docker', 'inspect', ids[0]], True), 'backend container')
+    container = only(query([*docker_command(), 'inspect', ids[0]], True), 'backend container')
     cid = container.get('Id', '')
     labels = container.get('Config', {}).get('Labels') or {}
     if not re.fullmatch(r'[0-9a-f]{64}', cid) or not cid.startswith(ids[0]) or labels.get('com.docker.compose.project') != project or labels.get('com.docker.compose.service') != 'backend' or labels.get('com.docker.compose.oneoff', '').lower() != 'false':
@@ -76,7 +82,7 @@ def resolve_storage():
     backend_image = config.get('services', {}).get('backend', {}).get('image')
     if not backend_image:
         raise StorageError('explicit local backend image is required')
-    image_info = only(query(['docker', 'image', 'inspect', backend_image], True), 'configured local backend image')
+    image_info = only(query([*docker_command(), 'image', 'inspect', backend_image], True), 'configured local backend image')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', container.get('Image', '')) or image_info.get('Id') != container['Image']:
         raise StorageError('configured backend image differs from pinned container image')
     mount = only([m for m in container.get('Mounts' , []) if isinstance(m, dict) and m.get('Destination') == target], 'actual backend storage mount')
@@ -93,7 +99,7 @@ def resolve_storage():
         name = info['name']
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name) or mount.get('Name') != name or (override and override != name):
             raise StorageError('actual storage volume identity mismatch')
-        volume = only(query(['docker', 'volume', 'inspect', name], True), 'existing storage volume')
+        volume = only(query([*docker_command(), 'volume', 'inspect', name], True), 'existing storage volume')
         if volume.get('Name') != name or not volume.get('Mountpoint') or volume.get('Mountpoint') != mount.get('Source') or volume.get('Driver') != mount.get('Driver'):
             raise StorageError('storage volume inspection identity mismatch')
         result.update(name=name, volume=volume)
@@ -124,7 +130,7 @@ def storage_command(snapshot, mode, image, command, options=()):
         raise StorageError('unsupported storage helper option')
     # Pin an existing local helper image. Extra VOLUME declarations create
     # anonymous disks even when the selected storage itself is inherited.
-    helper = only(query(['docker', 'image', 'inspect', image], True), 'local helper image')
+    helper = only(query([*docker_command(), 'image', 'inspect', image], True), 'local helper image')
     image_id = helper.get('Id', '')
     declared_volumes = helper.get('Config', {}).get('Volumes') or {}
     if image_id != snapshot['image_id'] or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id) or not isinstance(declared_volumes, dict) or not set(declared_volumes).issubset({snapshot['target']}):
@@ -136,7 +142,7 @@ def storage_command(snapshot, mode, image, command, options=()):
         if mode == 'ro':
             spec += ',readonly'
         mount = ['--mount', spec]
-    return ['docker', 'run', '--rm', '--network', 'none', '--pull=never', *options, *mount, image_id, *command]
+    return [*docker_command(), 'run', '--rm', '--network', 'none', '--pull=never', *options, *mount, image_id, *command]
 
 
 
@@ -171,6 +177,16 @@ def test_channel(project, checkout=None):
         if checkout is None
         else Path(checkout)
     )
+    if os.environ.get("HOMECLOUD_CONFIG_MODE") == "user-recovery-v1":
+        admitted_root = verified_user_recovery_root()
+
+        backup_require(
+            root == admitted_root
+            and project == os.environ.get("HOMECLOUD_RECOVERY_PROJECT"),
+            "User recovery channel identity mismatch",
+        )
+        return False
+
     return project == "homecloud-test" or root == TEST_PROJECT_ROOT
 
 
@@ -190,6 +206,11 @@ def backup_local_daemon():
         "Backup fence requires a root Linux host",
     )
 
+    if verified_user_recovery_root() is not None:
+        # All subsequent Docker calls use the fixed local
+        # endpoint and a fresh process environment.
+        return
+
     context = os.environ.get("DOCKER_CONTEXT", "")
     host = os.environ.get("DOCKER_HOST", "")
 
@@ -205,7 +226,7 @@ def backup_local_daemon():
 
     if not host or context == "default":
         host = query([
-            "docker", "context", "inspect",
+            *docker_command(), "context", "inspect",
             "--format", "{{.Endpoints.docker.Host}}",
         ])
 
@@ -361,7 +382,7 @@ def verify_backup_inhibitor(
 def verify_backup_writers(snapshot):
     backend = only(
         query([
-            "docker", "inspect",
+            *docker_command(), "inspect",
             snapshot["container_id"],
         ], True),
         "installed backend",
@@ -395,7 +416,7 @@ def verify_backup_writers(snapshot):
     }
 
     ids = query([
-        "docker", "ps", "-q", "--no-trunc",
+        *docker_command(), "ps", "-q", "--no-trunc",
     ]).splitlines()
 
     backup_require(
@@ -406,7 +427,7 @@ def verify_backup_writers(snapshot):
 
     for cid in ids:
         item = only(
-            query(["docker", "inspect", cid], True),
+            query([*docker_command(), "inspect", cid], True),
             "running container",
         )
 
@@ -629,6 +650,382 @@ def verify_inherited_operation_lock(path, fd):
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def verify_user_recovery_locks(environment):
+    """Require both inherited OFDs from the trusted recovery window.
+
+    A valid environment alone is not authorization.
+    Never create missing locks or release the caller's descriptors.
+    """
+    backup_require(
+        sys.platform == "linux" and os.geteuid() == 0,
+        "User recovery requires a root Linux host",
+    )
+
+    backup_require(
+        environment.get("HOMECLOUD_CONFIG_MODE")
+        == "user-recovery-v1",
+        "Invalid user recovery mode",
+    )
+
+    keys = (
+        "HOMECLOUD_RECOVERY_OPERATION_FD",
+        "HOMECLOUD_RECOVERY_INSTALL_FD",
+    )
+
+    descriptors = []
+
+    for key in keys:
+        value = environment.get(key)
+
+        backup_require(
+            type(value) is str
+            and re.fullmatch(r"[1-9][0-9]{0,8}", value)
+            is not None,
+            "Invalid user recovery descriptor",
+        )
+
+        descriptor = int(value)
+
+        backup_require(
+            descriptor >= 3,
+            "Invalid user recovery descriptor",
+        )
+
+        descriptors.append(descriptor)
+
+    shared, local = descriptors
+
+    backup_require(
+        shared != local,
+        "Duplicate user recovery descriptors",
+    )
+
+    paths = (
+        RELEASE_MAINTENANCE_ROOT / RELEASE_OPERATION_LOCK,
+        RELEASE_UPDATER_ROOT / "status" / "install.lock",
+    )
+
+    identities = set()
+
+    for path, fd in zip(paths, descriptors):
+        qualified_state_path(path.parent)
+
+        opened = os.fstat(fd)
+        visible = path.lstat()
+
+        backup_require(
+            stat.S_ISREG(opened.st_mode)
+            and stat.S_ISREG(visible.st_mode)
+            and opened.st_uid == BACKUP_STATE_UID
+            and opened.st_gid == BACKUP_STATE_GID
+            and visible.st_gid == BACKUP_STATE_GID
+            and opened.st_nlink == 1
+            and stat.S_IMODE(opened.st_mode) == 0o600
+            and inode_identity(opened) == inode_identity(visible),
+            "Unsafe user recovery lock identity",
+        )
+
+        identity = inode_identity(opened)
+
+        backup_require(
+            identity not in identities,
+            "Duplicate user recovery lock identity",
+        )
+
+        identities.add(identity)
+
+        verify_inherited_operation_lock(path, fd)
+
+        backup_require(
+            inode_identity(path.lstat()) == identity,
+            "User recovery lock identity changed",
+        )
+
+    return shared, local
+
+
+USER_RECOVERY_RUNTIME_KEYS = frozenset((
+    'COMPOSE_PROJECT_NAME',
+    'DB_PASSWORD',
+    'JWT_SECRET',
+    'JWT_REFRESH_SECRET',
+    'REDIS_PASSWORD',
+    'PUBLIC_HOST',
+    'PUBLIC_BIND_IP',
+    'PUBLIC_HTTP_PORT',
+    'PUBLIC_HTTPS_PORT',
+    'PUBLIC_ORIGIN',
+    'SSD_DB_DIR',
+    'HDD_STORAGE_DIR',
+    'TLS_CERT_DIR',
+    'ACME_WEBROOT_DIR',
+    'RELEASE_BACKEND_IMAGE',
+    'RELEASE_FRONTEND_IMAGE',
+    'INGRESS_SUBNET',
+    'INGRESS_PROXY_IP',
+    'BACKEND_PROXY_SUBNET',
+    'FRONTEND_PROXY_IP',
+    'UPDATE_CHANNEL',
+    'UPDATE_RELEASE_PUBLIC_KEY',
+    'UPDATE_INSTALL_BRIDGE_ENABLED',
+    'UPDATE_ADMIN_USER_ID',
+))
+
+USER_RECOVERY_ROOT = Path(__file__).resolve().parent.parent
+USER_RECOVERY_STATUS_GID = 65533
+USER_RECOVERY_MAX_LOCK = 2 * 1024 * 1024
+
+
+def read_user_recovery_file(path, mode, gid, limit):
+    """Read a bounded trusted file without following symlinks."""
+    qualified_state_path(path.parent)
+
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW
+        | os.O_NONBLOCK | os.O_CLOEXEC,
+    )
+
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        visible = path.lstat()
+
+        backup_require(
+            stat.S_ISREG(opened.st_mode)
+            and stat.S_ISREG(visible.st_mode)
+            and opened.st_uid == BACKUP_STATE_UID
+            and opened.st_gid == gid
+            and opened.st_nlink == 1
+            and stat.S_IMODE(opened.st_mode) == mode
+            and inode_identity(opened) == inode_identity(visible)
+            and 0 < opened.st_size <= limit,
+            "Unsafe user recovery identity file",
+        )
+
+        if hasattr(os, "listxattr"):
+            backup_require(
+                not any(
+                    attr in (
+                        "system.posix_acl_access",
+                        "system.posix_acl_default",
+                    )
+                    for attr in os.listxattr(stream.fileno())
+                ),
+                "Unsafe user recovery file ACL",
+            )
+
+        data = stream.read(limit + 1)
+        current = os.fstat(stream.fileno())
+
+        backup_require(
+            len(data) == opened.st_size
+            and len(data) <= limit
+            and current.st_size == opened.st_size
+            and current.st_mtime_ns == opened.st_mtime_ns
+            and current.st_ctime_ns == opened.st_ctime_ns
+            and inode_identity(path.lstat())
+                == inode_identity(opened),
+            "User recovery identity file changed",
+        )
+
+    return data
+
+
+def verify_user_recovery_identity(environment):
+    """Validate a handoff while both worker OFDs remain held.
+
+    This verifier does not launch Recovery and is not a
+    replacement for the host worker's signature admission.
+    """
+    verify_user_recovery_locks(environment)
+
+    root = USER_RECOVERY_ROOT
+
+    backup_require(
+        environment.get("HOMECLOUD_RECOVERY_ROOT") == str(root)
+        and root.is_absolute()
+        and root.resolve(strict=True) == root,
+        "User recovery deployment root mismatch",
+    )
+
+    qualified_state_path(root)
+
+    runtime_path = (
+        RELEASE_MAINTENANCE_ROOT.parent / "runtime.env"
+    )
+
+    backup_require(
+        environment.get("HOMECLOUD_RECOVERY_RUNTIME_ENV")
+        == str(runtime_path),
+        "User recovery runtime path mismatch",
+    )
+
+    runtime_hash = environment.get(
+        "HOMECLOUD_RECOVERY_RUNTIME_SHA256", ""
+    )
+
+    manifest_hash = environment.get(
+        "HOMECLOUD_RECOVERY_MANIFEST_SHA256", ""
+    )
+
+    for digest in (runtime_hash, manifest_hash):
+        backup_require(
+            type(digest) is str
+            and re.fullmatch(r"[a-f0-9]{64}", digest),
+            "Invalid user recovery fingerprint",
+        )
+
+    raw = read_user_recovery_file(
+        runtime_path, 0o600,
+        BACKUP_STATE_GID, 65536,
+    )
+
+    backup_require(
+        hashlib.sha256(raw).hexdigest() == runtime_hash,
+        "User recovery runtime fingerprint mismatch",
+    )
+
+    backup_require(
+        raw.endswith(bytes((10,))),
+        "Invalid user recovery runtime format",
+    )
+
+    values = {}
+
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeError:
+        raise StorageError(
+            "Invalid user recovery runtime encoding"
+        ) from None
+
+    for line in lines:
+        key, separator, value = line.partition("=")
+
+        backup_require(
+            separator == "="
+            and key in USER_RECOVERY_RUNTIME_KEYS
+            and key not in values
+            and re.fullmatch(
+                r"[A-Za-z0-9_./:@=+,-]+", value
+            ),
+            "Invalid user recovery runtime entry",
+        )
+
+        values[key] = value
+
+    backup_require(
+        set(values) == USER_RECOVERY_RUNTIME_KEYS,
+        "Incomplete user recovery runtime",
+    )
+
+    backup_require(
+        values["UPDATE_CHANNEL"] == "release",
+        "User recovery requires RELEASE channel",
+    )
+
+    backup_require(
+        values["COMPOSE_PROJECT_NAME"]
+        == environment.get("HOMECLOUD_RECOVERY_PROJECT"),
+        "User recovery Compose project mismatch",
+    )
+
+    path = (
+        RELEASE_UPDATER_ROOT / "status"
+        / "installed-lock.json"
+    )
+
+    payload = read_user_recovery_file(
+        path, 0o640,
+        USER_RECOVERY_STATUS_GID,
+        USER_RECOVERY_MAX_LOCK,
+    )
+
+    def unique_object(pairs):
+        result = {}
+
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+
+            result[key] = value
+
+        return result
+
+    try:
+        lock = json.loads(
+            payload, object_pairs_hook=unique_object
+        )
+    except (ValueError, UnicodeError):
+        raise StorageError(
+            "Invalid installed release manifest"
+        ) from None
+
+    backup_require(
+        type(lock) is dict
+        and lock.get("format")
+            == "homecloud-ci-candidate-v1",
+        "Invalid installed release manifest",
+    )
+
+    body = dict(lock)
+
+    embedded_hash = body.pop("manifest_sha256", None)
+
+    actual_hash = hashlib.sha256(
+        json.dumps(
+            body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode()
+    ).hexdigest()
+
+    backup_require(
+        embedded_hash == actual_hash == manifest_hash,
+        "Installed release manifest fingerprint mismatch",
+    )
+
+    images = lock.get("images")
+
+    backup_require(
+        type(images) is dict
+        and set(images) == {"backend", "frontend"},
+        "Invalid installed recovery image pair",
+    )
+
+    for role in ("backend", "frontend"):
+        image = images[role]
+
+        backup_require(
+            type(image) is dict
+            and type(image.get("repository")) is str
+            and type(image.get("digest")) is str
+            and re.fullmatch(
+                r"sha256:[a-f0-9]{64}",
+                image["digest"],
+            )
+            and image.get("platform") == "linux/amd64",
+            "Invalid installed recovery image",
+        )
+
+        expected = (
+            image["repository"] + "@" + image["digest"]
+        )
+
+        backup_require(
+            values["RELEASE_" + role.upper() + "_IMAGE"]
+            == expected,
+            "User recovery installed image mismatch",
+        )
+
+    # Recheck the exact caller-owned OFDs before returning.
+    verify_user_recovery_locks(environment)
+
+    # Internal use only. Contains runtime secrets.
+    return values
+
+
 def read_test_backup_checkpoint(backup_id, *, capturing=False):
     path = TEST_MAINTENANCE_ROOT.parent / "test-channel" / "pending.json"
 
@@ -797,7 +1194,67 @@ def finish_backup_maintenance(snapshot, marker_identity):
 
 
 RELEASE_PROJECT_ROOT = Path("/opt/homecloud")
+
+
+def release_recovery_root():
+    return verified_user_recovery_root() or RELEASE_PROJECT_ROOT
+
 RELEASE_OPERATION_LOCK = "release-operation.lock"
+RELEASE_UPDATER_ROOT = Path("/var/lib/homecloud-update")
+POSTGRES_TRANSITION_RECEIPT = "postgres-transition.pending.json"
+
+
+def assert_no_release_foreign_transaction():
+    """Called under the shared RELEASE operation lock.
+
+    Never open or interpret a foreign journal. Its presence,
+    including malformed filesystem objects, blocks admission.
+    """
+    qualified_state_path(RELEASE_MAINTENANCE_ROOT)
+
+    transition = (
+        RELEASE_MAINTENANCE_ROOT
+        / POSTGRES_TRANSITION_RECEIPT
+    )
+
+    try:
+        transition.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise StorageError(
+            "Unfinished PostgreSQL transition requires operator review"
+        )
+
+    root = RELEASE_UPDATER_ROOT
+
+    # Verify ancestry before treating an absent directory
+    # as the legacy installation without a user updater.
+    qualified_state_path(root.parent)
+
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return
+
+    qualified_state_path(root)
+
+    status = root / "status"
+
+    # An existing updater root with a missing or unsafe
+    # status directory is not a legacy installation.
+    qualified_state_path(status)
+
+    journal = status / "transaction.json"
+
+    try:
+        journal.lstat()
+    except FileNotFoundError:
+        return
+
+    raise StorageError(
+        "Unfinished RELEASE updater transaction requires operator review"
+    )
 
 
 def acquire_release_operation_lock():
@@ -860,7 +1317,7 @@ def acquire_release_operation_lock():
 
 def create_release_inhibit():
     path = (
-        RELEASE_PROJECT_ROOT
+        release_recovery_root()
         / "deploy/linux/maintenance-inhibit.py"
     )
 
@@ -909,7 +1366,7 @@ def release_service_inventory(snapshot, require_ready=True):
 
         item = only(
             query([
-                "docker", "inspect", ids[0],
+                *docker_command(), "inspect", ids[0],
             ], True),
             "installed RELEASE service",
         )
@@ -989,7 +1446,7 @@ def release_backend_admission(snapshot, backend):
             str(RELEASE_MAINTENANCE_ROOT),
         "/run/homecloud/startup-gate.sh":
             str(
-                RELEASE_PROJECT_ROOT
+                release_recovery_root()
                 / "deploy/linux/startup-gate.sh"
             ),
     }
@@ -1087,21 +1544,48 @@ def restart_existing_services(snapshot, before=None):
 
 
 @contextmanager
+def release_backup_operation_lock(environment=None):
+    """Acquire a legacy lock or borrow a verified user recovery lock."""
+    if environment is not None:
+        verify_user_recovery_identity(environment)
+
+        shared, _ = verify_user_recovery_locks(
+            environment
+        )
+
+        yield shared
+        return
+
+    fd = acquire_release_operation_lock()
+
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def release_backup_window():
     """Capture one immutable backup; never clear another operation's marker."""
     backup_local_daemon()
 
     backup_require(
         Path(__file__).resolve().parent.parent
-        == RELEASE_PROJECT_ROOT,
+        == release_recovery_root(),
         "Wrong RELEASE checkout",
     )
 
-    qualified_state_path(RELEASE_PROJECT_ROOT)
+    qualified_state_path(release_recovery_root())
 
-    operation_fd = acquire_release_operation_lock()
+    environment = (
+        os.environ
+        if verified_user_recovery_root() is not None
+        else None
+    )
 
-    try:
+    with release_backup_operation_lock(environment) as operation_fd:
+        assert_no_release_foreign_transaction()
+
         snapshot = resolve_storage()
 
         backup_require(
@@ -1168,9 +1652,6 @@ def release_backup_window():
 
         # Start existing containers only, with explicit readiness.
         restart_existing_services(snapshot, before)
-
-    finally:
-        os.close(operation_fd)
 
 
 def main():

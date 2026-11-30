@@ -18,6 +18,45 @@ def load_config():
     env = os.environ.copy()
     path = env.get('HOMECLOUD_ENV_FILE')
     mode = env.get('HOMECLOUD_CONFIG_MODE', 'file')
+    if mode == 'user-recovery-v1':
+        if path:
+            raise ConfigError('conflicting recovery configuration')
+
+        try:
+            values = load_user_backup_config(env)
+
+            if 'BACKUP_DIR' in env:
+                import recovery_storage as storage
+
+                plain = Path(env['BACKUP_DIR'])
+                local = Path(values['BACKUP_PRODUCTION_DIR'])
+
+                if (
+                    plain.name != 'plain'
+                    or plain.parent.parent != local
+                    or not plain.parent.name.startswith(
+                        ('.plaintext_', '.restore_')
+                    )
+                    or plain.resolve(strict=True) != plain
+                ):
+                    raise ConfigError('invalid recovery staging directory')
+
+                storage.qualified_state_path(plain)
+                values['BACKUP_DIR'] = str(plain)
+
+            return values
+
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ConfigError(
+                'user recovery configuration refused'
+            ) from None
+
+    if any(
+        key.startswith('HOMECLOUD_RECOVERY_')
+        for key in env
+    ):
+        raise ConfigError('inconsistent user recovery handoff')
+
     if mode not in ('file', 'environment'):
         raise ConfigError('invalid HOMECLOUD_CONFIG_MODE')
     if mode == 'environment':
@@ -76,10 +115,422 @@ def load_config():
     env['COMPOSE_DISABLE_ENV_FILE'] = '1'
     return env
 
+USER_COMPOSE_FILES = (
+    'docker-compose.yml',
+    'docker-compose.production.yml',
+    'docker-compose.production-updates.yml',
+)
+
+USER_RUNTIME_ENV = '/etc/homecloud/runtime.env'
+USER_DOCKER_CONFIG = '/etc/homecloud/docker'
+USER_DOCKER_SOCKET = 'unix:///var/run/docker.sock'
+
+
+def verified_user_recovery_root(environment=None):
+    """Select user authority only after verifying the handoff."""
+    if environment is None:
+        environment = os.environ
+
+    mode = environment.get(
+        'HOMECLOUD_CONFIG_MODE', 'file'
+    )
+
+    if mode != 'user-recovery-v1':
+        if any(
+            key.startswith('HOMECLOUD_RECOVERY_')
+            for key in environment
+        ):
+            raise ConfigError(
+                'inconsistent user recovery handoff'
+            )
+
+        return None
+
+    import recovery_storage as storage
+
+    try:
+        storage.verify_user_recovery_identity(
+            environment
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ConfigError(
+            'user recovery Docker authority refused'
+        ) from None
+
+    return storage.USER_RECOVERY_ROOT
+
+
+def docker_command(*args):
+    root = verified_user_recovery_root()
+
+    if root is not None:
+        return user_docker_command(*args)
+
+    return ['docker', *args]
+
+
 def compose_command():
+    root = verified_user_recovery_root()
+
+    if root is not None:
+        return user_compose_command(root)
+
     return ['docker', 'compose', '--env-file', '/dev/null']
 
+
+def user_docker_command(*args):
+    """Construct fixed local Docker authority.
+
+    This function builds argv only. It does not authorize recovery.
+    """
+    return [
+        '/usr/bin/env', '-i',
+        'HOME=/root',
+        'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+        'docker',
+        '--config', USER_DOCKER_CONFIG,
+        '--host', USER_DOCKER_SOCKET,
+        *args,
+    ]
+
+
+def user_compose_command(project_root):
+    """Build Compose argv from an already verified deployment root."""
+    root = Path(project_root)
+
+    if (
+        not root.is_absolute()
+        or root == Path('/')
+        or '..' in root.parts
+        or root.resolve(strict=True) != root
+        or not root.is_dir()
+    ):
+        raise ConfigError(
+            'noncanonical user recovery deployment root'
+        )
+
+    command = user_docker_command(
+        'compose',
+        '--project-directory', str(root),
+        '--env-file', USER_RUNTIME_ENV,
+    )
+
+    for name in USER_COMPOSE_FILES:
+        path = root / name
+
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or path.resolve(strict=True) != path
+        ):
+            raise ConfigError(
+                'invalid user recovery Compose manifest'
+            )
+
+        command.extend(('-f', str(path)))
+
+    return command
+
+USER_BACKUP_POLICY_REQUIRED = frozenset((
+    'BACKUP_PRODUCTION_DIR',
+    'BACKUP_OFFSITE_DIR',
+    'BACKUP_OFFSITE_CONFIRMED',
+    'BACKUP_WRITE_BARRIER_CONFIRMED',
+    'BACKUP_AGE_RECIPIENTS_FILE',
+))
+
+USER_BACKUP_POLICY_OPTIONAL = frozenset((
+    'BACKUP_AGE_IDENTITY_FILE',
+    'BACKUP_RETAIN_COUNT',
+    'BACKUP_RETENTION_DAYS',
+))
+
+USER_BACKUP_POLICY_PATH_KEYS = frozenset((
+    'BACKUP_PRODUCTION_DIR',
+    'BACKUP_OFFSITE_DIR',
+    'BACKUP_AGE_RECIPIENTS_FILE',
+    'BACKUP_AGE_IDENTITY_FILE',
+))
+
+
+def parse_user_backup_policy(raw):
+    """Accept only backup policy keys; never interpret shell syntax."""
+    if not raw.endswith(bytes((10,))):
+        raise ConfigError('invalid backup policy format')
+
+    try:
+        lines = raw.decode('utf-8').split('\n')
+    except UnicodeError:
+        raise ConfigError(
+            'invalid backup policy encoding'
+        ) from None
+
+    allowed = (
+        USER_BACKUP_POLICY_REQUIRED
+        | USER_BACKUP_POLICY_OPTIONAL
+    )
+
+    values = {}
+
+    for line in lines:
+        if not line or line.startswith('#'):
+            continue
+
+        key, separator, value = line.partition('=')
+
+        if (
+            separator != '='
+            or key not in allowed
+            or key in values
+            or not value
+        ):
+            raise ConfigError(
+                'invalid or duplicate backup policy key'
+            )
+
+        if key in USER_BACKUP_POLICY_PATH_KEYS:
+            path = Path(value)
+
+            if (
+                not re.fullmatch(
+                    r'/[A-Za-z0-9_./-]+', value
+                )
+                or path == Path('/')
+                or not path.is_absolute()
+                or os.path.normpath(value) != value
+            ):
+                raise ConfigError(
+                    'invalid backup policy path'
+                )
+
+        elif key in (
+            'BACKUP_OFFSITE_CONFIRMED',
+            'BACKUP_WRITE_BARRIER_CONFIRMED',
+        ):
+            if value != '1':
+                raise ConfigError(
+                    'backup policy confirmation required'
+                )
+
+        elif not re.fullmatch(r'[0-9]{1,9}', value):
+            raise ConfigError(
+                'invalid backup retention value'
+            )
+
+        values[key] = value
+
+    if not USER_BACKUP_POLICY_REQUIRED.issubset(values):
+        raise ConfigError('incomplete backup policy')
+
+    values.setdefault('BACKUP_RETAIN_COUNT', '7')
+    values.setdefault('BACKUP_RETENTION_DAYS', '30')
+
+    if int(values['BACKUP_RETAIN_COUNT']) < 2:
+        raise ConfigError('invalid backup retention count')
+
+    return values
+
+
+def load_user_backup_config(environment):
+    """Resolve an admitted backup configuration, without executing it.
+
+    Authority comes from the verified worker handoff,
+    not from ambient recovery variables.
+    """
+    import recovery_storage as storage
+
+    runtime = storage.verify_user_recovery_identity(
+        environment
+    )
+
+    policy_path = (
+        storage.RELEASE_MAINTENANCE_ROOT.parent
+        / 'recovery-policy.env'
+    )
+
+    try:
+        raw = storage.read_user_recovery_file(
+            policy_path,
+            0o600,
+            storage.BACKUP_STATE_GID,
+            16384,
+        )
+    except (OSError, ValueError):
+        raise ConfigError(
+            'unsafe or unavailable backup policy'
+        ) from None
+
+    policy = parse_user_backup_policy(raw)
+
+    root = storage.USER_RECOVERY_ROOT
+
+    # Validate the same fixed Compose manifest set.
+    user_compose_command(root)
+
+    def canonical_path(value):
+        path = Path(value)
+
+        if (
+            not path.is_absolute()
+            or path == Path('/')
+            or os.path.normpath(value) != value
+            or '..' in path.parts
+            or path.resolve(strict=False) != path
+        ):
+            raise ConfigError(
+                'noncanonical backup configuration path'
+            )
+
+        return path
+
+    local = canonical_path(
+        policy['BACKUP_PRODUCTION_DIR']
+    )
+
+    remote = canonical_path(
+        policy['BACKUP_OFFSITE_DIR']
+    )
+
+    protected = (
+        root,
+        storage.RELEASE_MAINTENANCE_ROOT.parent,
+        storage.RELEASE_UPDATER_ROOT,
+        canonical_path(runtime['SSD_DB_DIR']),
+        canonical_path(runtime['HDD_STORAGE_DIR']),
+    )
+
+    def overlaps(first, second):
+        return (
+            first == second
+            or first.is_relative_to(second)
+            or second.is_relative_to(first)
+        )
+
+    if overlaps(local, remote):
+        raise ConfigError('overlapping backup roots')
+
+    for destination in (local, remote):
+        if any(
+            overlaps(destination, path)
+            for path in protected
+        ):
+            raise ConfigError(
+                'backup root overlaps protected deployment data'
+            )
+
+    for key in (
+        'BACKUP_AGE_RECIPIENTS_FILE',
+        'BACKUP_AGE_IDENTITY_FILE',
+    ):
+        if key not in policy:
+            continue
+
+        path = canonical_path(policy[key])
+
+        if any(
+            path == directory
+            or path.is_relative_to(directory)
+            for directory in (
+                local, remote, root,
+                protected[-2], protected[-1],
+            )
+        ):
+            raise ConfigError(
+                'backup key overlaps protected data'
+            )
+
+    # These SQL identities are fixed defaults of the
+    # signed user-installer Compose contract.
+    result = {
+        'DB_NAME': 'homecloud',
+        'DB_USER': 'homecloud',
+        'DB_PASSWORD': runtime['DB_PASSWORD'],
+        'COMPOSE_PROJECT_NAME':
+            runtime['COMPOSE_PROJECT_NAME'],
+        'COMPOSE_FILE': ':'.join(
+            str(root / name)
+            for name in USER_COMPOSE_FILES
+        ),
+        'COMPOSE_PATH_SEPARATOR': ':',
+        'COMPOSE_ENV_FILES': '/dev/null',
+        'COMPOSE_DISABLE_ENV_FILE': '1',
+        'RELEASE_BACKEND_IMAGE':
+            runtime['RELEASE_BACKEND_IMAGE'],
+        'RELEASE_FRONTEND_IMAGE':
+            runtime['RELEASE_FRONTEND_IMAGE'],
+        'BACKEND_IMAGE':
+            runtime['RELEASE_BACKEND_IMAGE'],
+        'SSD_DB_DIR': runtime['SSD_DB_DIR'],
+        'HDD_STORAGE_DIR': runtime['HDD_STORAGE_DIR'],
+        'STORAGE_PATH': '/storage',
+    }
+
+    result.update(policy)
+
+    # Refuse if either inherited lock disappeared.
+    storage.verify_user_recovery_locks(environment)
+
+    # Internal use only; do not print this mapping.
+    return result
+
+
+def shell_docker_command(args):
+    """Use the same command constructors as Python recovery."""
+    if os.environ.get(
+        'HOMECLOUD_CONFIG_MODE'
+    ) == 'user-recovery-v1':
+        if (
+            not args
+            or args[0].startswith('-')
+            or (
+                args[0] == 'compose'
+                and (
+                    len(args) < 2
+                    or args[1].startswith('-')
+                )
+            )
+        ):
+            raise ConfigError(
+                'unsupported user recovery Docker invocation'
+            )
+
+    if args and args[0] == 'compose':
+        return [*compose_command(), *args[1:]]
+
+    return docker_command(*args)
+
+
+def exec_shell_docker(args):
+    try:
+        command = shell_docker_command(args)
+    except (ConfigError, OSError):
+        print(
+            'ERROR: recovery Docker authority refused',
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        os.execvp(command[0], command)
+    except OSError:
+        print(
+            'ERROR: recovery Docker execution failed',
+            file=sys.stderr,
+        )
+        return 127
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1:
+        if sys.argv[1] != 'docker':
+            print(
+                'ERROR: unsupported recovery config action',
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+        sys.exit(exec_shell_docker(sys.argv[2:]))
+
     try:
         config = load_config()
         for key in sorted(KEYS | {'COMPOSE_PATH_SEPARATOR', 'COMPOSE_ENV_FILES', 'COMPOSE_DISABLE_ENV_FILE'}):
