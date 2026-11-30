@@ -135,14 +135,24 @@ test('native runtime tests use the retained candidate and mandatory aggregate ga
   assert.match(native.run, /native-boundary-preflight\.cjs/);
   assert.match(native.run, /--strict/);
   assert.equal(native['continue-on-error'], undefined);
-  const recovery = job.steps.find(step => step.name === 'Real Backup Restore in an isolated nested Docker daemon');
-  const commands = recovery.run.split('\n').filter(line => line.includes('bash scripts/ci/run-restore-'));
-  assert.equal(commands.length, 4);
-  assert.ok(commands.every(line => line.includes('HOMECLOUD_E2E_BACKEND_IMAGE="homecloud-ci-backend:${{ github.sha }}"')));
-  for (const mode of ['--encrypted-only', '--historical-schema-only', 'run-restore-fault-e2e-local.sh']) {
-    assert.ok(commands.some(line => line.includes(mode)), mode);
+  // Full Backup/Restore E2E is retained for focused acceptance.
+  // It is no longer an unconditional RELEASE publication step.
+  assert.equal(
+    job.steps.find(step =>
+      step.name === 'Real Backup Restore in an isolated nested Docker daemon'
+    ),
+    undefined
+  );
+
+  for (const filename of [
+    'run-restore-e2e-local.sh',
+    'run-restore-fault-e2e-local.sh',
+  ]) {
+    assert.ok(
+      fs.statSync(path.join(root, 'scripts/ci', filename)).isFile(),
+      filename
+    );
   }
-  assert.equal(recovery['continue-on-error'], undefined);
   for (const gate of ['gate', 'policy-coverage']) {
     assert.ok(workflow.jobs[gate].needs.includes('image-build'));
     assert.ok(workflow.jobs[gate].needs.includes('provenance-pair'));

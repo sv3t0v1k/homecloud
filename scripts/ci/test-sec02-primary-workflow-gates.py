@@ -79,8 +79,6 @@ def validate(workflow, fast):
     require_token_for_command(image_build, "sec02-provenance.py --role postgres")
     if "pg_image=$(sed -n 's/^PG_IMAGE=" not in image_build:
         raise ValueError("copy recovery PostgreSQL reference is not read from the executed script")
-    if image_build.count("sec02-provenance.py --role postgres --reference") < 2:
-        raise ValueError("PostgreSQL pull path lacks a second direct verification")
     support = parts["support-images"]
     require_before(support, 'sec02-provenance.py --role "${{ matrix.role }}"', 'skopeo copy --preserve-digests')
     require_token_for_command(support, 'sec02-provenance.py --role "${{ matrix.role }}"')

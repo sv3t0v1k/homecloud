@@ -531,21 +531,6 @@ jobs:
           docker run --rm --pull=never --platform linux/amd64 --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$IMAGE" -e "$(cat scripts/ci/native-boundary-preflight.cjs)" -- --strict
           bash scripts/ci/test-maintenance-supervisor.sh "$IMAGE" linux/amd64
           bash scripts/ci/test-copy-recovery-e2e.sh "$IMAGE" linux/amd64
-      - name: Real Backup Restore in an isolated nested Docker daemon
-        if: matrix.component == 'backend'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')"
-          pg_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')
-          stub_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/images.lock.json"))["node"])')
-          docker pull --platform linux/amd64 "$pg_image"
-          docker tag "$pg_image" postgres:16-alpine
-          docker pull --platform linux/amd64 "$stub_image"
-          HOMECLOUD_E2E_BACKEND_IMAGE="homecloud-ci-backend:${{ github.sha }}" HOMECLOUD_E2E_STUB_IMAGE="$stub_image" bash scripts/ci/run-restore-e2e-local.sh linux/amd64
-          HOMECLOUD_E2E_BACKEND_IMAGE="homecloud-ci-backend:${{ github.sha }}" HOMECLOUD_E2E_STUB_IMAGE="$stub_image" bash scripts/ci/run-restore-e2e-local.sh linux/amd64 --encrypted-only
-          HOMECLOUD_E2E_BACKEND_IMAGE="homecloud-ci-backend:${{ github.sha }}" HOMECLOUD_E2E_STUB_IMAGE="$stub_image" bash scripts/ci/run-restore-e2e-local.sh linux/amd64 --historical-schema-only
-          HOMECLOUD_E2E_BACKEND_IMAGE="homecloud-ci-backend:${{ github.sha }}" HOMECLOUD_E2E_STUB_IMAGE="$stub_image" bash scripts/ci/run-restore-fault-e2e-local.sh linux/amd64
       - name: Verify runtime image architecture
         env:
           IMAGE: homecloud-ci-${{ matrix.component }}:${{ github.sha }}

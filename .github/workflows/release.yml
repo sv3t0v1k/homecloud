@@ -252,7 +252,9 @@ jobs:
 
           ## Квалификация
           Исходный commit: $COMMIT.
-          Тесты, Compose, dependency и secret gates успешно выполнены в текущем CI run.
+          Предусмотренные релизным workflow тесты, Compose, dependency и secret gates успешно выполнены.
+          Полная матрица Backup/Restore E2E не входит в обязательную публикацию.
+          Эти испытания выполняются отдельно при профильной приёмке.
           Linux/amd64 backend/frontend опубликованы в GHCR и проверены по digest и OCI revision.
           Неизменяемые ссылки и source contract записаны в release-lock.json.
           release-lock.json подписан ключом релизов Ed25519: подпись release-lock.json.sig,
