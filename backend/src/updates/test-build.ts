@@ -205,27 +205,40 @@ export async function discoverTestBuildEvidence(installed: Installed, token: str
     total_count?: number;
     workflow_runs?: { id: number; event: string; path: string; head_sha: string;
       head_branch: string; status: string; conclusion: string; run_attempt: number }[] };
-  requireValid(Array.isArray(results.workflow_runs));
-  requireValid(results.workflow_runs.length < 100 &&
-    (results.total_count ?? results.workflow_runs.length) === results.workflow_runs.length);
+  requireValid(Array.isArray(results.workflow_runs) &&
+    results.workflow_runs.length < 100 &&
+    Number.isSafeInteger(results.total_count) &&
+    results.total_count === results.workflow_runs.length &&
+    results.workflow_runs.every((item) => item !== null &&
+      typeof item === "object" && !Array.isArray(item)));
 
   const selected = results.workflow_runs.filter((item) =>
     item.head_sha === head && item.head_branch === "test" &&
     ["push", "workflow_dispatch"].includes(item.event) &&
     item.path === ".github/workflows/ci-v2-fast.yml" && item.status === "completed" &&
-    item.conclusion === "success" &&
-    Number.isSafeInteger(item.id) && item.id > 0 &&
-    Number.isSafeInteger(item.run_attempt) && item.run_attempt > 0);
+    item.conclusion === "success");
 
   requireValid(selected.length <= 1);
   const run = selected[0];
   if (!run) return null;
+  requireValid(Number.isSafeInteger(run.id) && run.id > 0 &&
+    Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0);
   const list = await json(`/actions/runs/${run.id}/artifacts?per_page=100`, token) as {
+    total_count?: number;
     artifacts?: { id: number; name: string; expired: boolean; workflow_run?: { id: number; head_sha: string } }[] };
-  requireValid(Array.isArray(list.artifacts));
-  const matching = list.artifacts.filter((a) => a.name === `test-channel-${run.run_attempt}` &&
-    a.expired === false && a.workflow_run?.id === run.id && a.workflow_run?.head_sha === head);
+  requireValid(Array.isArray(list.artifacts) &&
+    list.artifacts.length < 100 &&
+    Number.isSafeInteger(list.total_count) &&
+    list.total_count === list.artifacts.length &&
+    list.artifacts.every((item) => item !== null &&
+      typeof item === "object" && !Array.isArray(item)));
+  const matching = list.artifacts.filter((a) => a.name === `test-channel-${run.run_attempt}`);
   requireValid(matching.length === 1);
+  const artifact = matching[0];
+  requireValid(Number.isSafeInteger(artifact.id) && artifact.id > 0 &&
+    artifact.expired === false &&
+    artifact.workflow_run?.id === run.id &&
+    artifact.workflow_run?.head_sha === head);
   const manifest = verifiedManifest(await downloadArtifact(matching[0].id, token), head, run.id, run.run_attempt);
   const compatibility = testMigrationCompatibility(
     manifest.schema_migrations.map((item) => item.name), installed.schemaMigrations);

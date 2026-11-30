@@ -58,8 +58,8 @@ class Tests(unittest.TestCase):
         if path == '/branches/test':
             self.reads += 1
             return self.branch
-        if path.startswith('/actions/runs?'): return dict(workflow_runs=[self.run])
-        return dict(artifacts=[self.artifact])
+        if path.startswith('/actions/runs?'): return dict(workflow_runs=[self.run], total_count=1)
+        return dict(artifacts=[self.artifact], total_count=1)
 
     def artifact_json(self, identifier):
         self.assertEqual(identifier,42)

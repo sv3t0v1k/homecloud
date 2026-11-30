@@ -178,6 +178,27 @@ class GitHubClient:
             raise SourceError("Invalid TEST artifact") from error
 
 
+def complete_inventory(inventory, key):
+    require(type(inventory) is dict,
+            "Invalid TEST inventory")
+
+    items = inventory.get(key)
+    count = inventory.get("total_count")
+
+    require(type(items) is list
+            and len(items) < 100
+            and type(count) is int
+            and count == len(items)
+            and all(type(item) is dict for item in items),
+            "Incomplete or invalid TEST inventory")
+
+    return items
+
+
+def positive_id(value):
+    return type(value) is int and 0 < value <= 9007199254740991
+
+
 def select_test_run(client, head):
     """Select the single successful publication for protected TEST HEAD."""
     require(type(head) is str and SHA.fullmatch(head),
@@ -187,15 +208,7 @@ def select_test_run(client, head):
         f"/actions/runs?branch=test&head_sha={head}&per_page=100"
     )
 
-    require(type(inventory) is dict
-            and type(inventory.get("workflow_runs")) is list,
-            "Invalid TEST run inventory")
-
-    items = inventory["workflow_runs"]
-
-    require(len(items) < 100
-            and inventory.get("total_count", len(items)) == len(items),
-            "Incomplete TEST run inventory")
+    items = complete_inventory(inventory, "workflow_runs")
 
     selected = [
         item for item in items
@@ -206,15 +219,49 @@ def select_test_run(client, head):
         and item.get("path") == ".github/workflows/ci-v2-fast.yml"
         and item.get("status") == "completed"
         and item.get("conclusion") == "success"
-        and type(item.get("id")) is int and item["id"] > 0
-        and type(item.get("run_attempt")) is int
-        and item["run_attempt"] > 0
     ]
 
     require(len(selected) == 1,
             "Ambiguous or missing successful TEST run")
 
-    return selected[0]
+    run = selected[0]
+    require(positive_id(run.get("id"))
+            and positive_id(run.get("run_attempt")),
+            "Invalid TEST run identity")
+
+    return run
+
+
+def select_test_artifact(client, head, run):
+    require(positive_id(run.get("id"))
+            and positive_id(run.get("run_attempt")),
+            "Invalid TEST run identity")
+
+    inventory = client.api_json(
+        f"/actions/runs/{run['id']}/artifacts?per_page=100"
+    )
+
+    items = complete_inventory(inventory, "artifacts")
+    matches = [
+        item for item in items
+        if item.get("name") == f"test-channel-{run['run_attempt']}"
+    ]
+
+    require(len(matches) == 1,
+            "Ambiguous or missing TEST artifact")
+
+    artifact = matches[0]
+    origin = artifact.get("workflow_run")
+
+    require(positive_id(artifact.get("id"))
+            and artifact.get("expired") is False
+            and type(origin) is dict
+            and positive_id(origin.get("id"))
+            and origin["id"] == run["id"]
+            and origin.get("head_sha") == head,
+            "Invalid TEST artifact identity")
+
+    return artifact
 
 
 def fetch_test_evidence(request_hash, shape, client):
@@ -233,24 +280,7 @@ def fetch_test_evidence(request_hash, shape, client):
 
     run = select_test_run(client, head)
 
-    inventory = client.api_json(
-        f"/actions/runs/{run['id']}/artifacts?per_page=100"
-    )
-    require(type(inventory) is dict
-            and type(inventory.get("artifacts")) is list,
-            "Invalid TEST artifact inventory")
-    artifacts = [
-        item for item in inventory["artifacts"]
-        if type(item) is dict
-        and item.get("name") == f"test-channel-{run['run_attempt']}"
-        and item.get("expired") is False
-        and type(item.get("workflow_run")) is dict
-        and item["workflow_run"].get("id") == run["id"]
-        and item["workflow_run"].get("head_sha") == head
-        and type(item.get("id")) is int and item["id"] > 0
-    ]
-    require(len(artifacts) == 1, "Ambiguous or missing TEST artifact")
-    artifact = artifacts[0]
+    artifact = select_test_artifact(client, head, run)
     manifest = client.artifact_json(artifact["id"])
 
     validated = verify(
