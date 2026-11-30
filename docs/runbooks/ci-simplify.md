@@ -616,3 +616,39 @@ stage-cache-proof, qualify-stages и minimize-runner.
 Локальные сообщения приёмки актуализированы:
 платформенные тесты выполняются отдельно согласно
 scope и требованиям значимой версии.
+
+## CI-SIMPLIFY-06.3 — ручная Native Recovery qualification
+
+Существующий recovery-native.yml переведён с workflow_call
+на workflow_dispatch. Автоматический вызывающий workflow
+больше не требуется.
+
+Допускаются только защищённые ветки test и main.
+Полный source_sha обязан совпадать с immutable GitHub SHA
+конкретного workflow run. Все jobs используют этот SHA.
+
+Квалификация относится к точному коммиту запуска,
+даже если HEAD ветки позднее продвинется. Это не
+разрешение публикации нового кандидата.
+
+Пример ручного запуска после интеграции:
+
+    git fetch origin test
+    SHA=$(git rev-parse origin/test)
+    gh workflow run recovery-native.yml --ref test -f source_sha="$SHA"
+
+Сохраняются одна offline OCI-сборка backend linux/amd64,
+десять изолированных сценариев, native dependencies,
+maintenance admission, copy recovery, provenance,
+артефакты и обязательный aggregate gate.
+
+Workflow не публикует образы, не создаёт RELEASE
+и не устанавливает программу на пользовательские серверы.
+
+Запуск выполняется отдельно при существенных изменениях
+Backup/Restore, PostgreSQL, storage или native filesystem,
+а также по запросу владельца.
+
+Реальные десять AMD64-сценариев должны быть подтверждены
+при интеграционной квалификации. Локальные метатесты
+не являются доказательством их прохождения.

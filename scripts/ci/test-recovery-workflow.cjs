@@ -205,7 +205,7 @@ test('TEST publication is manual-only and retained recovery contract is read-onl
   const recovery = read('recovery-native.yml');
 
   assert.deepEqual(recovery.on, {
-    workflow_call: {
+    workflow_dispatch: {
       inputs: {
         source_sha: { type: 'string', required: true },
       },
@@ -235,7 +235,7 @@ test('TEST publication is manual-only and retained recovery contract is read-onl
 
   assert.equal(
     job.steps[0].name,
-    'Verify trusted PR source before checkout'
+    'Verify trusted manual source before checkout'
   );
 });
 

@@ -39,10 +39,10 @@ const expectedScenarios = [
   'foreign-writer',
 ];
 
-test('recovery is read-only and callable-only', () => {
+test('recovery is read-only and manual-only', () => {
   assert.deepEqual(workflow.permissions, { contents: 'read' });
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
-  assert.deepEqual(workflow.on.workflow_call.inputs, {
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs, {
     source_sha: { type: 'string', required: true },
   });
   assert.deepEqual(Object.keys(workflow.jobs), [
@@ -68,13 +68,13 @@ test('recovery checks exact source and builds offline AMD64 OCI once', () => {
     step => (step.uses || '').startsWith('actions/checkout@')
   );
   assert.equal(checkout.with.repository, '${{ github.repository }}');
-  assert.equal(checkout.with.ref, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(checkout.with.ref, '${{ github.sha }}');
   assert.equal(checkout.with['persist-credentials'], false);
 
   const verify = named('Verify exact checkout before candidate code');
 
   assert.ok(verify);
-  assert.equal(verify.env.EXPECTED_SOURCE_SHA, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(verify.env.EXPECTED_SOURCE_SHA, '${{ github.sha }}');
   assert.match(verify.run, /git rev-parse HEAD.*EXPECTED_SOURCE_SHA/);
   assert.equal(steps.indexOf(verify), steps.indexOf(checkout) + 1);
 
@@ -87,7 +87,7 @@ test('recovery checks exact source and builds offline AMD64 OCI once', () => {
   assert.doesNotMatch(allRuns, /minimize-runner\.py/);
 
   const source = steps.find(step => step.id === 'source');
-  assert.equal(source.env.EXPECTED_SOURCE_SHA, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(source.env.EXPECTED_SOURCE_SHA, '${{ github.sha }}');
   assert.match(source.run, /git rev-parse HEAD.*EXPECTED_SOURCE_SHA/);
 
   const build = steps.find(step => step.id === 'offline');
@@ -145,7 +145,7 @@ test('one verified OCI reaches ten independent parallel recovery scenarios', () 
   const checkout = scenarioSteps.find(
     step => (step.uses || '').startsWith('actions/checkout@')
   );
-  assert.equal(checkout.with.ref, '${{ github.event.pull_request.head.sha }}');
+  assert.equal(checkout.with.ref, '${{ github.sha }}');
   assert.equal(checkout.with['persist-credentials'], false);
 
   const download = scenarioSteps.find(
@@ -169,7 +169,7 @@ test('one verified OCI reaches ten independent parallel recovery scenarios', () 
   );
   assert.equal(
     scenarioBinding.env.EXPECTED_SOURCE_SHA,
-    '${{ github.event.pull_request.head.sha }}'
+    '${{ github.sha }}'
   );
   assert.equal(scenarioBinding.run, binding.run);
 
@@ -294,124 +294,107 @@ test('TEST publication contains only the required publication jobs', () => {
 });
 
 
-test('native recovery binds the requested source to the PR event before checkout', () => {
-  const guard = named('Verify trusted PR source before checkout');
-  const checkout = steps.find(
-    step => (step.uses || '').startsWith('actions/checkout@')
+test('native recovery binds manual source before checkout', () => {
+  const guard = named('Verify trusted manual source before checkout');
+  const checkout = steps.find(step =>
+    (step.uses || '').startsWith('actions/checkout@')
   );
 
   assert.ok(guard);
   assert.equal(steps[0], guard);
   assert.equal(steps[1], checkout);
   assert.equal(guard.shell, 'bash');
-
-  assert.deepEqual(guard.env, {
-    CALLER_EVENT_NAME: '${{ github.event_name }}',
-    CALLER_HEAD_SHA: '${{ github.event.pull_request.head.sha }}',
-    CALLER_BASE_REPOSITORY: '${{ github.event.pull_request.base.repo.full_name }}',
-    EXPECTED_REPOSITORY: '${{ github.repository }}',
-    REQUESTED_SOURCE_SHA: '${{ inputs.source_sha }}',
-  });
-
   assert.equal(guard.if, undefined);
   assert.equal(guard['continue-on-error'], undefined);
 
+  assert.deepEqual(guard.env, {
+    CALLER_EVENT_NAME: '${{ github.event_name }}',
+    CALLER_HEAD_SHA: '${{ github.sha }}',
+    CALLER_REF: '${{ github.ref }}',
+    CALLER_REF_PROTECTED: '${{ github.ref_protected }}',
+    REQUESTED_SOURCE_SHA: '${{ inputs.source_sha }}',
+  });
+
   const { spawnSync } = require('node:child_process');
   const sha = 'a'.repeat(40);
-  const repo = 'fixture/repository';
 
   const valid = {
-    CALLER_EVENT_NAME: 'pull_request',
+    CALLER_EVENT_NAME: 'workflow_dispatch',
     CALLER_HEAD_SHA: sha,
-    CALLER_BASE_REPOSITORY: repo,
-    EXPECTED_REPOSITORY: repo,
+    CALLER_REF: 'refs/heads/test',
+    CALLER_REF_PROTECTED: 'true',
     REQUESTED_SOURCE_SHA: sha,
   };
 
   function execute(overrides) {
     const result = spawnSync('bash', ['-c', guard.run], {
-      env: {
-        ...process.env,
-        ...valid,
-        ...overrides,
-      },
+      env: { ...process.env, ...valid, ...overrides },
       encoding: 'utf8',
       timeout: 5000,
     });
-
     assert.ifError(result.error);
     assert.equal(result.signal, null);
     return result;
   }
 
-  assert.equal(execute({}).status, 0);
+  for (const branch of ['refs/heads/test', 'refs/heads/main']) {
+    const result = execute({ CALLER_REF: branch });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /PASS:/);
+  }
 
   const rejected = [
-    ['different valid SHA', {
-      REQUESTED_SOURCE_SHA: 'b'.repeat(40),
-    }],
-    ['missing caller HEAD', {
-      CALLER_HEAD_SHA: '',
-    }],
-    ['malformed requested SHA', {
-      REQUESTED_SOURCE_SHA: 'not-a-commit',
-    }],
-    ['malformed matching SHAs', {
-      CALLER_HEAD_SHA: 'invalid',
-      REQUESTED_SOURCE_SHA: 'invalid',
-    }],
-    ['matching SHA too short', {
-      CALLER_HEAD_SHA: 'a'.repeat(39),
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39),
-    }],
-    ['matching SHA too long', {
-      CALLER_HEAD_SHA: 'a'.repeat(41),
-      REQUESTED_SOURCE_SHA: 'a'.repeat(41),
-    }],
-    ['matching SHA with non-hex character', {
-      CALLER_HEAD_SHA: 'a'.repeat(39) + 'g',
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39) + 'g',
-    }],
-    ['matching SHA with newline', {
-      CALLER_HEAD_SHA: 'a'.repeat(39) + '\n',
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39) + '\n',
-    }],
-    ['matching SHA with space', {
-      CALLER_HEAD_SHA: 'a'.repeat(39) + ' ',
-      REQUESTED_SOURCE_SHA: 'a'.repeat(39) + ' ',
-    }],
-    ['uppercase SHA', {
-      CALLER_HEAD_SHA: sha.toUpperCase(),
-      REQUESTED_SOURCE_SHA: sha.toUpperCase(),
-    }],
-    ['empty requested SHA', {
-      REQUESTED_SOURCE_SHA: '',
-    }],
-    ['push event', {
-      CALLER_EVENT_NAME: 'push',
-    }],
-    ['dispatch event', {
-      CALLER_EVENT_NAME: 'workflow_dispatch',
-    }],
-    ['pull_request_target event', {
-      CALLER_EVENT_NAME: 'pull_request_target',
-    }],
-    ['wrong repository', {
-      CALLER_BASE_REPOSITORY: 'fixture/another-repository',
-    }],
-    ['missing repository', {
-      EXPECTED_REPOSITORY: '',
-      CALLER_BASE_REPOSITORY: '',
-    }],
+    { REQUESTED_SOURCE_SHA: 'b'.repeat(40) },
+    { CALLER_HEAD_SHA: '' },
+    { REQUESTED_SOURCE_SHA: '' },
+    { CALLER_REF: 'refs/heads/feature' },
+    { CALLER_REF: 'refs/tags/v1.0.0' },
+    { CALLER_REF: '' },
+    { CALLER_REF_PROTECTED: 'false' },
+    { CALLER_REF_PROTECTED: '' },
+    { CALLER_EVENT_NAME: 'push' },
+    { CALLER_EVENT_NAME: 'pull_request' },
+    { CALLER_EVENT_NAME: 'pull_request_target' },
+    { CALLER_EVENT_NAME: 'workflow_call' },
   ];
 
-  for (const [name, overrides] of rejected) {
-    const result = execute(overrides);
-    assert.notEqual(result.status, 0, name);
-    assert.doesNotMatch(result.stdout, /PASS:/, name);
+  for (const value of [
+    'invalid', 'a'.repeat(39), 'a'.repeat(41),
+    'a'.repeat(39) + 'g',
+    'a'.repeat(39) + '\n',
+    'a'.repeat(39) + ' ',
+    sha.toUpperCase(),
+  ]) {
+    rejected.push({
+      CALLER_HEAD_SHA: value,
+      REQUESTED_SOURCE_SHA: value,
+    });
   }
-});
 
+  for (const overrides of rejected) {
+    const result = execute(overrides);
+    assert.notEqual(result.status, 0, JSON.stringify(overrides));
+    assert.doesNotMatch(result.stdout, /PASS:/);
+  }
+
+  for (const item of [job, scenarioJob]) {
+    const check = item.steps.find(step =>
+      (step.uses || '').startsWith('actions/checkout@')
+    );
+    assert.equal(check.with.ref, '${{ github.sha }}');
+    assert.equal(check.with['persist-credentials'], false);
+  }
+
+  const scenarioGuard = scenarioNamed('Verify exact scenario checkout');
+  assert.equal(
+    scenarioGuard.env.REQUESTED_SOURCE_SHA,
+    '${{ inputs.source_sha }}'
+  );
+  assert.match(
+    scenarioGuard.run,
+    /test "\$EXPECTED_SOURCE_SHA" = "\$REQUESTED_SOURCE_SHA"/
+  );
+});
 
 test('native recovery verifies exact backend context immediately before build', () => {
   const context = steps.find(step => step.id === 'context');
@@ -433,7 +416,7 @@ test('native recovery verifies exact backend context immediately before build', 
 
   assert.equal(
     context.env.EXPECTED_SOURCE_SHA,
-    '${{ github.event.pull_request.head.sha }}'
+    '${{ github.sha }}'
   );
 
   assert.equal(
@@ -480,7 +463,7 @@ test('runtime OCI binding rejects substituted images', () => {
 
   assert.equal(
     guard.env.EXPECTED_SOURCE_SHA,
-    '${{ github.event.pull_request.head.sha }}'
+    '${{ github.sha }}'
   );
 
   const smoke = named(
