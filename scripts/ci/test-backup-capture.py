@@ -838,5 +838,332 @@ class UserRecoveryIdentityTests(unittest.TestCase):
         self.fixture.assert_both_held()
 
 
+
+    def prepare_backup_policy(self):
+        from recovery_config import USER_COMPOSE_FILES
+
+        for name in USER_COMPOSE_FILES:
+            (self.root / name).write_text('services: {}')
+
+        parent = self.fixture.parent
+
+        # The receiver fixture parent represents /etc/homecloud.
+        # Backup destinations must be outside that protected tree.
+        import tempfile
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+
+        backup_root = Path(scratch.name).resolve()
+
+        self.assertNotEqual(backup_root, parent)
+        self.assertFalse(backup_root.is_relative_to(parent))
+        self.assertFalse(parent.is_relative_to(backup_root))
+
+        self.values['SSD_DB_DIR'] = str(
+            parent / 'postgres-data'
+        )
+
+        self.values['HDD_STORAGE_DIR'] = str(
+            parent / 'application-storage'
+        )
+
+        self.write_runtime()
+
+        self.policy_path = (
+            self.fixture.state.parent
+            / 'recovery-policy.env'
+        )
+
+        self.policy = {
+            'BACKUP_PRODUCTION_DIR':
+                str(backup_root / 'local-backup'),
+            'BACKUP_OFFSITE_DIR':
+                str(backup_root / 'remote-backup'),
+            'BACKUP_OFFSITE_CONFIRMED': '1',
+            'BACKUP_WRITE_BARRIER_CONFIRMED': '1',
+            'BACKUP_AGE_RECIPIENTS_FILE':
+                str(backup_root / 'keys' / 'recipients'),
+        }
+
+        self.write_backup_policy()
+
+    def write_backup_policy(self):
+        self.policy_path.write_text(
+            ''.join(
+                key + '=' + value + chr(10)
+                for key, value in self.policy.items()
+            )
+        )
+
+        self.policy_path.chmod(0o600)
+
+    def backup_config(self, **updates):
+        from recovery_config import load_user_backup_config
+
+        return load_user_backup_config(
+            dict(self.env, **updates)
+        )
+
+    def refuse_backup_config(self, reason, **updates):
+        from recovery_config import ConfigError
+
+        with self.assertRaisesRegex(
+            ConfigError, reason
+        ) as caught:
+            self.backup_config(**updates)
+
+        self.assertNotIn(
+            'synthetic-db-secret',
+            str(caught.exception),
+        )
+
+        self.fixture.assert_both_held()
+
+    def test_backup_policy_valid_configuration(self):
+        self.prepare_backup_policy()
+
+        config = self.backup_config()
+
+        self.assertEqual(config['DB_NAME'], 'homecloud')
+        self.assertEqual(config['DB_USER'], 'homecloud')
+
+        self.assertEqual(
+            config['DB_PASSWORD'],
+            self.values['DB_PASSWORD'],
+        )
+
+        self.assertEqual(
+            config['BACKEND_IMAGE'],
+            self.values['RELEASE_BACKEND_IMAGE'],
+        )
+
+        self.assertEqual(
+            config['COMPOSE_PROJECT_NAME'],
+            self.values['COMPOSE_PROJECT_NAME'],
+        )
+
+        self.assertEqual(
+            config['BACKUP_RETAIN_COUNT'], '7'
+        )
+
+        self.assertEqual(
+            config['BACKUP_RETENTION_DAYS'], '30'
+        )
+
+        for key in (
+            'JWT_SECRET',
+            'JWT_REFRESH_SECRET',
+            'UPDATE_RELEASE_PUBLIC_KEY',
+            'REDIS_PASSWORD',
+        ):
+            self.assertNotIn(key, config)
+
+        self.fixture.assert_both_held()
+
+    def test_backup_policy_ignores_ambient_overrides(self):
+        self.prepare_backup_policy()
+
+        pollution = {
+            'DB_USER': 'foreign',
+            'DB_PASSWORD': 'foreign-secret',
+            'BACKEND_IMAGE': 'foreign:latest',
+            'COMPOSE_PROJECT_NAME': 'foreign',
+            'COMPOSE_FILE': '/foreign.yml',
+            'DOCKER_HOST': 'ssh://foreign',
+            'DOCKER_CONFIG': '/foreign',
+            'BACKUP_PRODUCTION_DIR': '/foreign',
+            'PYTHONPATH': '/foreign',
+        }
+
+        with patch.dict(os.environ, pollution):
+            baseline = self.backup_config()
+            actual = self.backup_config(**pollution)
+
+        self.assertEqual(actual, baseline)
+
+        self.assertNotIn(
+            'foreign-secret', repr(actual)
+        )
+
+        self.assertNotIn('DOCKER_HOST', actual)
+        self.assertNotIn('DOCKER_CONFIG', actual)
+
+    def test_backup_policy_cannot_override_runtime(self):
+        self.prepare_backup_policy()
+
+        for key in (
+            'DB_NAME',
+            'DB_USER',
+            'DB_PASSWORD',
+            'COMPOSE_FILE',
+            'COMPOSE_PROJECT_NAME',
+            'DOCKER_HOST',
+            'RELEASE_BACKEND_IMAGE',
+            'BACKUP_DIR',
+            'HOMECLOUD_CONFIG_MODE',
+        ):
+            with self.subTest(key=key):
+                self.policy[key] = 'foreign'
+                self.write_backup_policy()
+
+                self.refuse_backup_config(
+                    'invalid or duplicate backup policy key'
+                )
+
+                del self.policy[key]
+
+    def test_backup_policy_requires_confirmations(self):
+        self.prepare_backup_policy()
+
+        for key in (
+            'BACKUP_OFFSITE_CONFIRMED',
+            'BACKUP_WRITE_BARRIER_CONFIRMED',
+        ):
+            with self.subTest(key=key):
+                self.policy[key] = '0'
+                self.write_backup_policy()
+
+                self.refuse_backup_config(
+                    'backup policy confirmation required'
+                )
+
+                self.policy[key] = '1'
+
+    def test_backup_policy_duplicate_and_missing_keys(self):
+        self.prepare_backup_policy()
+
+        with self.policy_path.open('a') as stream:
+            stream.write('BACKUP_OFFSITE_CONFIRMED=1\n')
+
+        self.refuse_backup_config(
+            'invalid or duplicate backup policy key'
+        )
+
+        del self.policy['BACKUP_OFFSITE_CONFIRMED']
+
+        self.write_backup_policy()
+
+        self.refuse_backup_config(
+            'incomplete backup policy'
+        )
+
+    def test_backup_policy_invalid_retention_refused(self):
+        self.prepare_backup_policy()
+
+        for value in ('1', '-1', 'bad', '0'):
+            with self.subTest(value=value):
+                self.policy['BACKUP_RETAIN_COUNT'] = value
+                self.write_backup_policy()
+
+                self.refuse_backup_config(
+                    'invalid backup retention'
+                )
+
+    def test_backup_policy_overlapping_destinations(self):
+        self.prepare_backup_policy()
+
+        self.policy['BACKUP_OFFSITE_DIR'] = (
+            self.policy['BACKUP_PRODUCTION_DIR'] + '/nested'
+        )
+
+        self.write_backup_policy()
+
+        self.refuse_backup_config(
+            'overlapping backup roots'
+        )
+
+    def test_backup_policy_protected_roots_refused(self):
+        self.prepare_backup_policy()
+
+        for path in (
+            str(self.root),
+            self.values['SSD_DB_DIR'],
+            self.values['HDD_STORAGE_DIR'],
+            str(self.fixture.state.parent),
+            str(self.fixture.updater),
+        ):
+            with self.subTest(path=path):
+                self.policy['BACKUP_PRODUCTION_DIR'] = path
+
+                self.write_backup_policy()
+
+                self.refuse_backup_config(
+                    'backup root overlaps protected deployment data'
+                )
+
+    def test_backup_policy_key_in_backup_root_refused(self):
+        self.prepare_backup_policy()
+
+        self.policy['BACKUP_AGE_RECIPIENTS_FILE'] = (
+            self.policy['BACKUP_PRODUCTION_DIR']
+            + '/recipients'
+        )
+
+        self.write_backup_policy()
+
+        self.refuse_backup_config(
+            'backup key overlaps protected data'
+        )
+
+    def test_backup_policy_shell_expressions_refused(self):
+        self.prepare_backup_policy()
+
+        for value in (
+            '/tmp/$(touch-injected)',
+            '/tmp/../foreign',
+            'relative/path',
+            '/tmp//foreign',
+        ):
+            with self.subTest(value=value):
+                self.policy['BACKUP_OFFSITE_DIR'] = value
+
+                self.write_backup_policy()
+
+                self.refuse_backup_config(
+                    'invalid backup policy path'
+                )
+
+    def test_backup_policy_unsafe_file_refused(self):
+        self.prepare_backup_policy()
+
+        self.policy_path.chmod(0o644)
+
+        self.refuse_backup_config(
+            'unsafe or unavailable backup policy'
+        )
+
+        self.policy_path.chmod(0o600)
+
+        alias = self.policy_path.with_suffix('.alias')
+
+        os.link(self.policy_path, alias)
+
+        try:
+            self.refuse_backup_config(
+                'unsafe or unavailable backup policy'
+            )
+        finally:
+            alias.unlink()
+
+    def test_backup_policy_invalid_handoff_refused_first(self):
+        self.prepare_backup_policy()
+
+        with patch.object(
+            storage, 'read_user_recovery_file'
+        ) as reader:
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                'Invalid user recovery descriptor',
+            ):
+                self.backup_config(
+                    HOMECLOUD_RECOVERY_OPERATION_FD='0'
+                )
+
+            reader.assert_not_called()
+
+        self.fixture.assert_both_held()
+
+
 if __name__ == "__main__":
     unittest.main()

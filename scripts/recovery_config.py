@@ -151,6 +151,249 @@ def user_compose_command(project_root):
 
     return command
 
+USER_BACKUP_POLICY_REQUIRED = frozenset((
+    'BACKUP_PRODUCTION_DIR',
+    'BACKUP_OFFSITE_DIR',
+    'BACKUP_OFFSITE_CONFIRMED',
+    'BACKUP_WRITE_BARRIER_CONFIRMED',
+    'BACKUP_AGE_RECIPIENTS_FILE',
+))
+
+USER_BACKUP_POLICY_OPTIONAL = frozenset((
+    'BACKUP_AGE_IDENTITY_FILE',
+    'BACKUP_RETAIN_COUNT',
+    'BACKUP_RETENTION_DAYS',
+))
+
+USER_BACKUP_POLICY_PATH_KEYS = frozenset((
+    'BACKUP_PRODUCTION_DIR',
+    'BACKUP_OFFSITE_DIR',
+    'BACKUP_AGE_RECIPIENTS_FILE',
+    'BACKUP_AGE_IDENTITY_FILE',
+))
+
+
+def parse_user_backup_policy(raw):
+    """Accept only backup policy keys; never interpret shell syntax."""
+    if not raw.endswith(bytes((10,))):
+        raise ConfigError('invalid backup policy format')
+
+    try:
+        lines = raw.decode('utf-8').split('\n')
+    except UnicodeError:
+        raise ConfigError(
+            'invalid backup policy encoding'
+        ) from None
+
+    allowed = (
+        USER_BACKUP_POLICY_REQUIRED
+        | USER_BACKUP_POLICY_OPTIONAL
+    )
+
+    values = {}
+
+    for line in lines:
+        if not line or line.startswith('#'):
+            continue
+
+        key, separator, value = line.partition('=')
+
+        if (
+            separator != '='
+            or key not in allowed
+            or key in values
+            or not value
+        ):
+            raise ConfigError(
+                'invalid or duplicate backup policy key'
+            )
+
+        if key in USER_BACKUP_POLICY_PATH_KEYS:
+            path = Path(value)
+
+            if (
+                not re.fullmatch(
+                    r'/[A-Za-z0-9_./-]+', value
+                )
+                or path == Path('/')
+                or not path.is_absolute()
+                or os.path.normpath(value) != value
+            ):
+                raise ConfigError(
+                    'invalid backup policy path'
+                )
+
+        elif key in (
+            'BACKUP_OFFSITE_CONFIRMED',
+            'BACKUP_WRITE_BARRIER_CONFIRMED',
+        ):
+            if value != '1':
+                raise ConfigError(
+                    'backup policy confirmation required'
+                )
+
+        elif not re.fullmatch(r'[0-9]{1,9}', value):
+            raise ConfigError(
+                'invalid backup retention value'
+            )
+
+        values[key] = value
+
+    if not USER_BACKUP_POLICY_REQUIRED.issubset(values):
+        raise ConfigError('incomplete backup policy')
+
+    values.setdefault('BACKUP_RETAIN_COUNT', '7')
+    values.setdefault('BACKUP_RETENTION_DAYS', '30')
+
+    if int(values['BACKUP_RETAIN_COUNT']) < 2:
+        raise ConfigError('invalid backup retention count')
+
+    return values
+
+
+def load_user_backup_config(environment):
+    """Resolve an admitted backup configuration, without executing it.
+
+    Authority comes from the verified worker handoff,
+    not from ambient recovery variables.
+    """
+    import recovery_storage as storage
+
+    runtime = storage.verify_user_recovery_identity(
+        environment
+    )
+
+    policy_path = (
+        storage.RELEASE_MAINTENANCE_ROOT.parent
+        / 'recovery-policy.env'
+    )
+
+    try:
+        raw = storage.read_user_recovery_file(
+            policy_path,
+            0o600,
+            storage.BACKUP_STATE_GID,
+            16384,
+        )
+    except (OSError, ValueError):
+        raise ConfigError(
+            'unsafe or unavailable backup policy'
+        ) from None
+
+    policy = parse_user_backup_policy(raw)
+
+    root = storage.USER_RECOVERY_ROOT
+
+    # Validate the same fixed Compose manifest set.
+    user_compose_command(root)
+
+    def canonical_path(value):
+        path = Path(value)
+
+        if (
+            not path.is_absolute()
+            or path == Path('/')
+            or os.path.normpath(value) != value
+            or '..' in path.parts
+            or path.resolve(strict=False) != path
+        ):
+            raise ConfigError(
+                'noncanonical backup configuration path'
+            )
+
+        return path
+
+    local = canonical_path(
+        policy['BACKUP_PRODUCTION_DIR']
+    )
+
+    remote = canonical_path(
+        policy['BACKUP_OFFSITE_DIR']
+    )
+
+    protected = (
+        root,
+        storage.RELEASE_MAINTENANCE_ROOT.parent,
+        storage.RELEASE_UPDATER_ROOT,
+        canonical_path(runtime['SSD_DB_DIR']),
+        canonical_path(runtime['HDD_STORAGE_DIR']),
+    )
+
+    def overlaps(first, second):
+        return (
+            first == second
+            or first.is_relative_to(second)
+            or second.is_relative_to(first)
+        )
+
+    if overlaps(local, remote):
+        raise ConfigError('overlapping backup roots')
+
+    for destination in (local, remote):
+        if any(
+            overlaps(destination, path)
+            for path in protected
+        ):
+            raise ConfigError(
+                'backup root overlaps protected deployment data'
+            )
+
+    for key in (
+        'BACKUP_AGE_RECIPIENTS_FILE',
+        'BACKUP_AGE_IDENTITY_FILE',
+    ):
+        if key not in policy:
+            continue
+
+        path = canonical_path(policy[key])
+
+        if any(
+            path == directory
+            or path.is_relative_to(directory)
+            for directory in (
+                local, remote, root,
+                protected[-2], protected[-1],
+            )
+        ):
+            raise ConfigError(
+                'backup key overlaps protected data'
+            )
+
+    # These SQL identities are fixed defaults of the
+    # signed user-installer Compose contract.
+    result = {
+        'DB_NAME': 'homecloud',
+        'DB_USER': 'homecloud',
+        'DB_PASSWORD': runtime['DB_PASSWORD'],
+        'COMPOSE_PROJECT_NAME':
+            runtime['COMPOSE_PROJECT_NAME'],
+        'COMPOSE_FILE': ':'.join(
+            str(root / name)
+            for name in USER_COMPOSE_FILES
+        ),
+        'COMPOSE_PATH_SEPARATOR': ':',
+        'COMPOSE_ENV_FILES': '/dev/null',
+        'COMPOSE_DISABLE_ENV_FILE': '1',
+        'RELEASE_BACKEND_IMAGE':
+            runtime['RELEASE_BACKEND_IMAGE'],
+        'RELEASE_FRONTEND_IMAGE':
+            runtime['RELEASE_FRONTEND_IMAGE'],
+        'BACKEND_IMAGE':
+            runtime['RELEASE_BACKEND_IMAGE'],
+        'SSD_DB_DIR': runtime['SSD_DB_DIR'],
+        'HDD_STORAGE_DIR': runtime['HDD_STORAGE_DIR'],
+        'STORAGE_PATH': '/storage',
+    }
+
+    result.update(policy)
+
+    # Refuse if either inherited lock disappeared.
+    storage.verify_user_recovery_locks(environment)
+
+    # Internal use only; do not print this mapping.
+    return result
+
+
 def shell_docker_command(args):
     """Use the same command constructors as Python recovery."""
     if args and args[0] == 'compose':
