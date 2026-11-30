@@ -624,6 +624,7 @@ class ReleaseBackupLifecycleTests(unittest.TestCase):
         for name, value in (
             ("RELEASE_PROJECT_ROOT", ROOT),
             ("RELEASE_MAINTENANCE_ROOT", self.state),
+            ("RELEASE_UPDATER_ROOT", self.state.parent / "updater"),
             ("BACKUP_STORAGE_UID", info.st_uid),
             ("BACKUP_STATE_UID", self.state.stat().st_uid),
             ("BACKUP_STATE_GID", self.state.stat().st_gid),
@@ -814,6 +815,79 @@ class ReleaseBackupLifecycleTests(unittest.TestCase):
 
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.events, [])
+
+    def test_release_backup_refuses_updater_journal(self):
+        root = storage.RELEASE_UPDATER_ROOT
+        status = root / "status"
+
+        status.mkdir(parents=True)
+
+        journal = status / "transaction.json"
+
+        for kind in ("regular", "symlink", "directory", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "regular":
+                    journal.write_bytes(b"preserve")
+                elif kind == "symlink":
+                    journal.symlink_to(status / "missing")
+                elif kind == "directory":
+                    journal.mkdir()
+                else:
+                    os.mkfifo(journal, 0o600)
+
+                try:
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        "Unfinished RELEASE updater transaction",
+                    ):
+                        with storage.release_backup_window():
+                            self.fail("Backup was admitted")
+
+                    self.assertFalse(self.marker.exists())
+                    self.assertEqual(self.events, [])
+
+                    if kind == "regular":
+                        self.assertEqual(
+                            journal.read_bytes(), b"preserve"
+                        )
+
+                    # The shared operation lock must be released
+                    # after rejection, with no writer shutdown.
+                    fd = storage.acquire_release_operation_lock()
+                    os.close(fd)
+                finally:
+                    if kind == "directory":
+                        journal.rmdir()
+                    else:
+                        journal.unlink()
+
+    def test_release_backup_refuses_transition_receipt(self):
+        receipt = (
+            self.state / storage.POSTGRES_TRANSITION_RECEIPT
+        )
+
+        receipt.symlink_to(self.state / "missing")
+
+        with self.assertRaisesRegex(
+            storage.StorageError,
+            "Unfinished PostgreSQL transition",
+        ):
+            with storage.release_backup_window():
+                self.fail("Backup was admitted")
+
+        self.assertTrue(receipt.is_symlink())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.events, [])
+
+    def test_release_backup_allows_idle_updater(self):
+        status = storage.RELEASE_UPDATER_ROOT / "status"
+        status.mkdir(parents=True)
+
+        with storage.release_backup_window():
+            self.events.append("backup")
+
+        self.assertFalse(self.marker.exists())
+        self.assertIn("backup", self.events)
 
     def test_test_project_refused_by_release_lifecycle(self):
         self.snapshot["project"] = "homecloud-test"

@@ -364,6 +364,8 @@ def begin(snapshot, state, lock, operation_fd, token):
             missing(lock.parent / "pending.json"),
             "Pending TEST installation prevents restore",
         )
+    else:
+        storage.assert_no_release_foreign_transaction()
 
     require(
         missing(state / RECEIPT)

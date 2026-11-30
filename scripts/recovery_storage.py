@@ -798,6 +798,61 @@ def finish_backup_maintenance(snapshot, marker_identity):
 
 RELEASE_PROJECT_ROOT = Path("/opt/homecloud")
 RELEASE_OPERATION_LOCK = "release-operation.lock"
+RELEASE_UPDATER_ROOT = Path("/var/lib/homecloud-update")
+POSTGRES_TRANSITION_RECEIPT = "postgres-transition.pending.json"
+
+
+def assert_no_release_foreign_transaction():
+    """Called under the shared RELEASE operation lock.
+
+    Never open or interpret a foreign journal. Its presence,
+    including malformed filesystem objects, blocks admission.
+    """
+    qualified_state_path(RELEASE_MAINTENANCE_ROOT)
+
+    transition = (
+        RELEASE_MAINTENANCE_ROOT
+        / POSTGRES_TRANSITION_RECEIPT
+    )
+
+    try:
+        transition.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise StorageError(
+            "Unfinished PostgreSQL transition requires operator review"
+        )
+
+    root = RELEASE_UPDATER_ROOT
+
+    # Verify ancestry before treating an absent directory
+    # as the legacy installation without a user updater.
+    qualified_state_path(root.parent)
+
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return
+
+    qualified_state_path(root)
+
+    status = root / "status"
+
+    # An existing updater root with a missing or unsafe
+    # status directory is not a legacy installation.
+    qualified_state_path(status)
+
+    journal = status / "transaction.json"
+
+    try:
+        journal.lstat()
+    except FileNotFoundError:
+        return
+
+    raise StorageError(
+        "Unfinished RELEASE updater transaction requires operator review"
+    )
 
 
 def acquire_release_operation_lock():
@@ -1102,6 +1157,8 @@ def release_backup_window():
     operation_fd = acquire_release_operation_lock()
 
     try:
+        assert_no_release_foreign_transaction()
+
         snapshot = resolve_storage()
 
         backup_require(
