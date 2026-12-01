@@ -239,10 +239,10 @@ class EvidenceTests(unittest.TestCase):
         images_start = release.index('  images:\n')
         images_end = release.index('  draft:\n', images_start)
         images = release[images_start:images_end]
-        self.assertIn('scripts/ci/skopeo-closure.py baseline', images)
-        self.assertIn('scripts/ci/skopeo-closure.py capture', images)
+        self.assertIn('Install checksum-pinned publication tools', images)
+        self.assertIn('PUBLICATION_TOOLS_STATIC_PASS', images)
         self.assertIn('scan-environment.sh', images)
-        self.assertIn('release-images none', images)
+        self.assertIn('release-images-static none', images)
         scan = images.index('scan-environment.sh')
         login = images.index('docker/login-action')
         registry_login = images.index('skopeo login')

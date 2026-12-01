@@ -1,103 +1,197 @@
-name: Проверка окружения публикации RELEASE
-
+name: Квалификация инструментов публикации RELEASE
 on:
   workflow_dispatch:
     inputs:
       commit:
         required: true
         type: string
-
 permissions:
   contents: read
-
 jobs:
   publication-tools:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-
       - name: Verify source
         env:
           EXPECTED: ${{ inputs.commit }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           test "$GITHUB_SHA" = "$EXPECTED"
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(uname -m)" = x86_64
-          cat /etc/os-release
-
+      - name: Minimize disposable runner
+        run: python3 scripts/ci/minimize-runner.py
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.21.0'
 
-      - name: Prepare npm and publication tools
+      - name: Install checksum-pinned publication tools
         run: |
           set -euo pipefail
+
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
           python3 scripts/ci/install-npm.py
-          sudo apt-get update --error-on=any
-          sudo apt-get install --no-install-recommends -y skopeo
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/homecloud-trivy"
 
-      - name: Scan actual publication tools
+          work="$RUNNER_TEMP/homecloud-publication"
+          mkdir -p "$work/bin" release-environment
+
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            https://download.docker.com/linux/static/stable/x86_64/docker-29.10.1.tgz \
+            -o "$work/docker.tgz"
+
+          echo "061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962  $work/docker.tgz" \
+            | sha256sum --check
+
+          tar -xOf "$work/docker.tgz" docker/docker > "$work/bin/docker"
+          chmod 755 "$work/bin/docker"
+
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            https://go.dev/dl/go1.27.4.linux-amd64.tar.gz \
+            -o "$work/go.tgz"
+
+          echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  $work/go.tgz" \
+            | sha256sum --check
+
+          tar -xzf "$work/go.tgz" -C "$work"
+
+          export PATH="$work/go/bin:$work/bin:$PATH"
+          export GOTOOLCHAIN=local GOENV=off GOWORK=off
+          export GOOS=linux GOARCH=amd64 CGO_ENABLED=0
+          export GOPATH="$work/gopath"
+          export GOBIN="$work/bin"
+          export GOMODCACHE="$work/modcache"
+          export GOCACHE="$work/buildcache"
+          export GOPROXY=https://proxy.golang.org
+          export GOSUMDB=sum.golang.org
+          export GOPRIVATE='' GONOSUMDB='' GONOPROXY=''
+          export GOINSECURE='' GOFLAGS=''
+          export GOVCS='*:off'
+
+          test "$(go env GOVERSION)" = go1.27.4
+
+          (
+            cd "$work"
+            go mod download -json go.podman.io/skopeo@v1.25.1 \
+              > "$GITHUB_WORKSPACE/release-environment/skopeo-module.json"
+
+            go install -trimpath \
+              -tags 'exclude_graphdriver_btrfs containers_image_openpgp' \
+              go.podman.io/skopeo/cmd/skopeo@v1.25.1
+          )
+
+          go version -m "$work/bin/skopeo" \
+            > release-environment/skopeo-build-info.txt
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          module = json.loads(
+              Path("release-environment/skopeo-module.json").read_text()
+          )
+          info = Path(
+              "release-environment/skopeo-build-info.txt"
+          ).read_text()
+
+          assert module["Path"] == "go.podman.io/skopeo"
+          assert module["Version"] == "v1.25.1"
+          assert module["Sum"].startswith("h1:")
+          assert module["GoModSum"].startswith("h1:")
+          assert not module.get("Error")
+
+          assert "go1.27.4" in info
+          assert "\tmod\tgo.podman.io/skopeo\tv1.25.1\t" + module["Sum"] in info
+          assert "CGO_ENABLED=0" in info
+          PY
+
+          echo "$work/bin" >> "$GITHUB_PATH"
+
+      - name: Qualify actual static publication environment
         run: |
           set -euo pipefail
-          mkdir -p publication-probe/tools
+          mkdir -p release-environment
 
-          {
-            cat /etc/os-release
-            docker --version
-            skopeo --version
-            gh --version
-            node --version
-            npm --version
-            npm root --global
-            apt-cache policy skopeo
-          } | tee publication-probe/versions.txt
+          for tool in docker skopeo; do
+            binary="$(command -v "$tool")"
 
-          for tool in docker skopeo gh; do
-            cp -L "$(command -v "$tool")" "publication-probe/tools/$tool"
+            test "$binary" = \
+              "$RUNNER_TEMP/homecloud-publication/bin/$tool"
+
+            LC_ALL=C readelf -lW "$binary" \
+              > "release-environment/$tool-elf-program.txt"
+
+            LC_ALL=C readelf -dW "$binary" \
+              > "release-environment/$tool-elf-dynamic.txt"
+
+            if grep -Eq '^[[:space:]]*INTERP[[:space:]]' \
+              "release-environment/$tool-elf-program.txt"; then
+              echo "Dynamic interpreter is not permitted"
+              exit 1
+            fi
+
+            if grep -Fq '(NEEDED)' \
+              "release-environment/$tool-elf-dynamic.txt"; then
+              echo "Unexpected dynamic dependency"
+              exit 1
+            fi
           done
 
-          cp "$RUNNER_TEMP/homecloud-trivy/trivy" publication-probe/tools/trivy
+          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/homecloud-trivy"
 
-          SCANNER="$RUNNER_TEMP/homecloud-trivy/trivy"
+          python3 -c 'import json,shutil,sys; names=("docker","gh","skopeo"); tools=[dict(id=name,path=shutil.which(name)) for name in names]; assert all(tool["path"] for tool in tools); json.dump(tools,open(sys.argv[1],"w"))' \
+            "$RUNNER_TEMP/release-tools.json"
 
-          "$SCANNER" rootfs \
-            --config /dev/null \
-            --ignorefile /dev/null \
-            --ignore-unfixed=false \
-            --scanners vuln \
-            --list-all-pkgs \
-            --format json \
-            --output publication-probe/tools.json \
-            publication-probe/tools
+          sh scripts/ci/scan-environment.sh \
+            "$RUNNER_TEMP/homecloud-trivy/trivy" \
+            release-images-static none release-environment \
+            "$RUNNER_TEMP/release-tools.json"
 
-          "$SCANNER" rootfs \
-            --config /dev/null \
-            --ignorefile /dev/null \
-            --ignore-unfixed=false \
-            --scanners vuln \
-            --list-all-pkgs \
-            --format json \
-            --output publication-probe/global-npm.json \
-            "$(npm root --global)"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          from pathlib import Path
 
-          STATUS=0
+          evidence = json.loads(
+              Path("release-environment/environment.json").read_text()
+          )
 
-          python3 scripts/ci/scan-policy.py \
-            publication-probe/tools.json --component || STATUS=1
+          assert evidence["evidence_status"] == "PASS"
+          assert evidence["environment_id"] == "release-images-static"
+          assert evidence["source_commit"] == os.environ["GITHUB_SHA"]
+          assert evidence["github"]["run_id"] == os.environ["GITHUB_RUN_ID"]
+          assert evidence["github"]["run_attempt"] == os.environ["GITHUB_RUN_ATTEMPT"]
 
-          python3 scripts/ci/scan-policy.py \
-            publication-probe/global-npm.json --component || STATUS=1
+          tools = evidence["executed_tools"]
+          assert len(tools) == 4
+          assert {tool["id"] for tool in tools} == {
+              "docker", "skopeo", "gh", "trivy"
+          }
 
-          exit "$STATUS"
+          for tool in tools:
+              actual = Path(tool["real_path"])
+              digest = hashlib.sha256(actual.read_bytes()).hexdigest()
 
+              assert digest == tool["sha256"]
+              assert digest == tool["postscan_real_sha256"]
+              assert digest == tool["postscan_staged_sha256"]
+
+              if tool["id"] in ("docker", "skopeo"):
+                  assert Path(shutil.which(tool["id"])).resolve() == actual
+
+          print("PUBLICATION_TOOLS_STATIC_PASS")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: publication-probe
-          path: publication-probe/*.json
-          if-no-files-found: warn
+          name: publication-environment
+          path: release-environment
+          if-no-files-found: error
