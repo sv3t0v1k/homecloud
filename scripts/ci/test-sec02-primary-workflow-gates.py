@@ -42,6 +42,16 @@ def verify_install_step(block, tool):
 
 def validate(workflow, fast):
     parts = jobs(workflow)
+    if fast:
+        publisher = parts["test-image"]
+        require_before(publisher, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
+        require_token_for_command(publisher, "sec02-provenance.py --role buildkit")
+        buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", publisher)
+        if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in publisher:
+            raise ValueError("TEST BuildKit digest is not bound to signed provenance")
+        if "attestations: read" not in publisher:
+            raise ValueError("TEST publisher lacks verification permissions")
+        return
     prerequisite = parts["sec02-provenance"]
     if "packages: read" not in prerequisite or "attestations: read" not in prerequisite:
         raise ValueError("SEC-02 prerequisite lacks verification permissions")
@@ -50,43 +60,31 @@ def validate(workflow, fast):
     for role in ("postgres", "buildkit", "gitleaks", "compose"):
         if f"sec02-provenance.py --role {role}" not in prerequisite:
             raise ValueError("SEC-02 prerequisite missing " + role)
-    backend = parts["backend"]
-    required_needs = ("needs: [merge-reuse, sec02-provenance]" if fast
-                      else "needs: sec02-provenance")
-    if required_needs not in backend.split("    services:", 1)[0]:
-        raise ValueError("PostgreSQL service starts before signed provenance gate")
-    postgres = re.search(r"image: (ghcr\.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:[0-9a-f]{64})", backend)
-    if not postgres or f"--role postgres --reference {postgres.group(1)}" not in prerequisite:
-        raise ValueError("PostgreSQL service digest is not bound to signed provenance")
+    for name in (
+        "configuration", "image-build", "secrets", "support-images",
+    ):
+        if "needs: sec02-provenance" not in parts[name]:
+            raise ValueError(
+                "OCI consumer lacks signed provenance dependency: " + name
+            )
     verify_install_step(parts["configuration"], "compose")
     verify_install_step(parts["secrets"], "gitleaks")
-    if fast:
-        publisher = parts["test-image"]
-        require_before(publisher, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
-        require_token_for_command(publisher, "sec02-provenance.py --role buildkit")
-        buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", publisher)
-        if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in publisher:
-            raise ValueError("TEST BuildKit digest is not bound to signed provenance")
-        terminal = parts["fast-integration-gate"]
-    else:
-        image_build = parts["image-build"]
-        require_before(image_build, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
-        require_token_for_command(image_build, "sec02-provenance.py --role buildkit")
-        buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", image_build)
-        if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in image_build:
-            raise ValueError("qualification BuildKit digest is not bound to signed provenance")
-        require_before(image_build, "sec02-provenance.py --role postgres", 'bash scripts/ci/test-copy-recovery-e2e.sh')
-        require_token_for_command(image_build, "sec02-provenance.py --role postgres")
-        if "pg_image=$(sed -n 's/^PG_IMAGE=" not in image_build:
-            raise ValueError("copy recovery PostgreSQL reference is not read from the executed script")
-        if image_build.count("sec02-provenance.py --role postgres --reference") < 2:
-            raise ValueError("PostgreSQL pull path lacks a second direct verification")
-        support = parts["support-images"]
-        require_before(support, 'sec02-provenance.py --role "${{ matrix.role }}"', 'skopeo copy --preserve-digests')
-        require_token_for_command(support, 'sec02-provenance.py --role "${{ matrix.role }}"')
-        if "if: matrix.role != 'ingress'" not in support:
-            raise ValueError("support-image verifier role routing missing")
-        terminal = parts["gate"]
+    image_build = parts["image-build"]
+    require_before(image_build, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
+    require_token_for_command(image_build, "sec02-provenance.py --role buildkit")
+    buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", image_build)
+    if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in image_build:
+        raise ValueError("qualification BuildKit digest is not bound to signed provenance")
+    require_before(image_build, "sec02-provenance.py --role postgres", 'bash scripts/ci/test-copy-recovery-e2e.sh')
+    require_token_for_command(image_build, "sec02-provenance.py --role postgres")
+    if "pg_image=$(sed -n 's/^PG_IMAGE=" not in image_build:
+        raise ValueError("copy recovery PostgreSQL reference is not read from the executed script")
+    support = parts["support-images"]
+    require_before(support, 'sec02-provenance.py --role "${{ matrix.role }}"', 'skopeo copy --preserve-digests')
+    require_token_for_command(support, 'sec02-provenance.py --role "${{ matrix.role }}"')
+    if "if: matrix.role != 'ingress'" not in support:
+        raise ValueError("support-image verifier role routing missing")
+    terminal = parts["gate"]
     if "needs: [sec02-provenance," not in terminal:
         raise ValueError("terminal CI gate omits signed provenance result")
 
@@ -100,10 +98,21 @@ class WorkflowGateTests(unittest.TestCase):
         validate(self.fast, True)
         validate(self.full, False)
 
-    def test_service_dependency_removal_fails(self):
-        damaged = self.fast.replace("needs: [merge-reuse, sec02-provenance]", "needs: merge-reuse", 1)
-        with self.assertRaisesRegex(ValueError, "PostgreSQL service"):
-            validate(damaged, True)
+    def test_consumer_dependency_removal_fails(self):
+        for name in (
+            "configuration", "image-build", "secrets", "support-images",
+        ):
+            marker = f"  {name}:\n    needs: sec02-provenance\n"
+            self.assertEqual(self.full.count(marker), 1)
+
+            damaged = self.full.replace(
+                marker, f"  {name}:\n", 1
+            )
+
+            with self.subTest(job=name), self.assertRaisesRegex(
+                ValueError, "OCI consumer lacks signed provenance"
+            ):
+                validate(damaged, False)
 
     def test_unverified_test_builder_fails(self):
         damaged = self.fast.replace("run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference", "run: python3 -B scripts/ci/sec02-provenance.py --role unknown --reference", 1)
@@ -127,10 +136,11 @@ class WorkflowGateTests(unittest.TestCase):
             validate(damaged, False)
 
     def test_installer_without_token_fails(self):
-        damaged = self.fast.replace("GH_TOKEN: ${{ github.token }}\n        run: |\n          mkdir -p \"$RUNNER_TEMP/homecloud-compose-bin\"",
+        damaged = self.full.replace("GH_TOKEN: ${{ github.token }}\n        run: |\n          mkdir -p \"$RUNNER_TEMP/homecloud-compose-bin\"",
                                     "run: |\n          mkdir -p \"$RUNNER_TEMP/homecloud-compose-bin\"", 1)
+        self.assertNotEqual(damaged, self.full)
         with self.assertRaisesRegex(ValueError, "installer lacks"):
-            validate(damaged, True)
+            validate(damaged, False)
 
 
 if __name__ == "__main__":

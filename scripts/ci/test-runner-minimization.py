@@ -147,7 +147,24 @@ class MinimizationTests(unittest.TestCase):
         self.assertIn('--platform-host-evidence', script)
         self.assertNotIn('if [ "$environment_id" = backend ]', script)
         workflow = (Path(__file__).parents[2] / '.github/workflows/ci.yml').read_text()
-        self.assertEqual(workflow.count('scripts/ci/environment-evidence.py baseline'), 2)
+        self.assertEqual(workflow.count('scripts/ci/environment-evidence.py baseline'), 0)
+        publisher = (
+            Path(__file__).parents[2] /
+            '.github/workflows/release.yml'
+        ).read_text()
+
+        minimize_step = publisher.index(
+            'scripts/ci/minimize-runner.py'
+        )
+        scan_step = publisher.index(
+            'scripts/ci/scan-environment.sh'
+        )
+        publish_step = publisher.index(
+            'Publish the qualified archives without rebuilding'
+        )
+
+        self.assertLess(minimize_step, scan_step)
+        self.assertLess(scan_step, publish_step)
 
 
 if __name__ == '__main__':

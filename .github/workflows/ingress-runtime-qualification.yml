@@ -1,19 +1,13 @@
 name: Ingress runtime qualification
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - docker-compose.production.yml
-      - scripts/ci/production-images.lock.json
-      - deploy/ingress/**
-      - .github/workflows/ingress-runtime-qualification.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ingress-runtime-${{ github.event.pull_request.number }}
+  group: ingress-runtime-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -24,20 +18,20 @@ jobs:
       - name: Initialize retained evidence
         run: |
           mkdir "$RUNNER_TEMP/ingress-runtime-evidence"
-          printf 'PR_HEAD_SHA=%s\nRUN_ID=%s\n' '${{ github.event.pull_request.head.sha }}' '${{ github.run_id }}' > "$RUNNER_TEMP/ingress-runtime-evidence/request.txt"
+          printf 'SOURCE_SHA=%s\nRUN_ID=%s\n' '${{ github.sha }}' '${{ github.run_id }}' > "$RUNNER_TEMP/ingress-runtime-evidence/request.txt"
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Bind PR source to exact production pin
+      - name: Bind selected source to exact production pin
         id: source
         shell: bash
         run: |
           set -euo pipefail
           ln -s "$RUNNER_TEMP/ingress-runtime-evidence" evidence
-          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git rev-parse HEAD)" = '${{ github.sha }}'
           git diff --quiet HEAD -- docker-compose.production.yml deploy/ingress scripts/ci/production-images.lock.json
           python3 - <<'PY'
           import json, re

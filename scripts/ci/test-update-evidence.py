@@ -110,6 +110,10 @@ class EvidenceTests(unittest.TestCase):
     def test_valid_evidence(self):
         self.assertEqual(self.check(), self.manifest)
 
+    def test_manual_publication_evidence(self):
+        self.run["event"] = "workflow_dispatch"
+        self.assertEqual(self.check(), self.manifest)
+
     def test_valid_evidence_with_either_repository_name(self):
         for repo in evidence.REPOSITORIES:
             manifest = json.loads(json.dumps(self.manifest))
@@ -157,7 +161,7 @@ class EvidenceTests(unittest.TestCase):
             {"conclusion": "failure"},
             {"head_sha": "c" * 40},
             {"run_attempt": 2},
-            {"event": "workflow_dispatch"},
+            {"event": "pull_request"},
         ):
             with self.subTest(change=change):
                 with self.assertRaises(evidence.EvidenceError):
@@ -181,7 +185,8 @@ class EvidenceTests(unittest.TestCase):
 
 
 class SourceTests(EvidenceTests):
-    def source(self, branch_override=None, duplicate=False):
+    def source(self, branch_override=None, duplicate=False,
+               duplicate_run=False, incomplete=False):
         import update_source
 
         owner = self
@@ -197,12 +202,22 @@ class SourceTests(EvidenceTests):
                         return branch_override
                     return owner.branch
                 if path.startswith("/actions/runs?"):
-                    return {"workflow_runs": [owner.run]}
+                    items = [owner.run]
+                    if duplicate_run:
+                        items.append({
+                            **owner.run,
+                            "id": 124,
+                            "event": "workflow_dispatch",
+                        })
+                    return {
+                        "workflow_runs": items,
+                        "total_count": len(items) + int(incomplete),
+                    }
                 if path.endswith("/artifacts?per_page=100"):
                     items = [owner.artifact]
                     if duplicate:
                         items.append(dict(owner.artifact))
-                    return {"artifacts": items}
+                    return {"artifacts": items, "total_count": len(items)}
                 raise AssertionError(path)
 
             def artifact_json(self, artifact_id):
@@ -213,8 +228,80 @@ class SourceTests(EvidenceTests):
             self.request_hash, contract.shape, Client()
         )
 
+
+    def test_strict_inventory_contract(self):
+        import update_source
+
+        for key in ("workflow_runs", "artifacts"):
+            valid = {key: [{}], "total_count": 1}
+            self.assertEqual(
+                update_source.complete_inventory(valid, key), [{}]
+            )
+
+            invalid = [{key: [{}]}]
+
+            invalid.extend(
+                {key: [{}], "total_count": count}
+                for count in (None, True, "1", 0, 2, 1.5)
+            )
+
+            invalid.extend([
+                {key: [{}] * 100, "total_count": 100},
+                {key: [None], "total_count": 1},
+                {key: [[]], "total_count": 1},
+            ])
+
+            for item in invalid:
+                with self.subTest(key=key, item=item):
+                    with self.assertRaises(update_source.SourceError):
+                        update_source.complete_inventory(item, key)
+
+    def test_artifact_selector_rejects_bad_identity(self):
+        import update_source
+
+        for changes in (
+            {"id": True},
+            {"id": "42"},
+            {"id": 0},
+            {"id": 9007199254740992},
+            {"expired": True},
+            {"workflow_run": None},
+            {"workflow_run": {
+                "id": True,
+                "head_sha": self.run["head_sha"],
+            }},
+        ):
+            with self.subTest(changes=changes):
+                class Client:
+                    def api_json(inner, path):
+                        return {
+                            "artifacts": [
+                                dict(self.artifact, **changes)
+                            ],
+                            "total_count": 1,
+                        }
+
+                with self.assertRaises(update_source.SourceError):
+                    update_source.select_test_artifact(
+                        Client(), self.run["head_sha"], self.run
+                    )
+
     def test_source_success(self):
         self.assertEqual(self.source(), self.manifest)
+
+    def test_source_manual_publication(self):
+        self.run["event"] = "workflow_dispatch"
+        self.assertEqual(self.source(), self.manifest)
+
+    def test_source_rejects_ambiguous_publications(self):
+        import update_source
+        with self.assertRaises(update_source.SourceError):
+            self.source(duplicate_run=True)
+
+    def test_source_rejects_incomplete_inventory(self):
+        import update_source
+        with self.assertRaises(update_source.SourceError):
+            self.source(incomplete=True)
 
     def test_source_rejects_branch_move(self):
         import update_source

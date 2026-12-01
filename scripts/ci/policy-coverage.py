@@ -186,19 +186,107 @@ def qualify(root, source, profile='release'):
     return result
 
 
+def qualify_v3(root, source, run_id, attempt):
+    """Qualify only exact artifacts required by RELEASE v3."""
+    release = module('release')
+
+    if not isinstance(source, str) or not re.fullmatch(
+            r'[a-f0-9]{40}', source):
+        raise ValueError('Full source commit required')
+
+    result = dict(
+        format=release.QUALIFICATION_V3_FORMAT,
+        qualification_profile='release',
+        source_commit=source,
+        ci=dict(run_id=run_id, attempt=attempt),
+        production='NO_GO',
+        policy=release.QUALIFICATION_V3_POLICY,
+        runtime={},
+        build={},
+        errors=[],
+        status='BLOCKED',
+        coverage='INCOMPLETE',
+    )
+
+    if not all(
+        type(value) is str and re.fullmatch(r'[1-9][0-9]*', value)
+        for value in (run_id, attempt)
+    ):
+        result['errors'].append('Invalid GitHub run identity')
+        return result
+
+    lock = read(
+        Path(__file__).with_name('production-images.lock.json')
+    )
+
+    for group, roles in (
+        ('runtime', RUNTIME),
+        ('build', ('buildkit',)),
+    ):
+        for role in roles:
+            try:
+                artifact = image(root, role, source, lock)
+                result[group][role] = artifact
+
+                if artifact.get('gate') != 'PASS':
+                    result['errors'].append(
+                        group + '/' + role + ': blocked scan'
+                    )
+
+            except (
+                OSError, ValueError, TypeError,
+                KeyError, AttributeError,
+            ) as error:
+                result['errors'].append(
+                    f'{group}/{role}: {error}'
+                )
+
+    if result['errors']:
+        return result
+
+    result['status'] = 'PASS'
+    result['coverage'] = 'COVERED'
+
+    try:
+        # Единственный издательский контракт.
+        # Никаких фиктивных v2 environment records.
+        release.qualification_v3(
+            result, source, run_id, attempt
+        )
+    except (ValueError, KeyError, TypeError) as error:
+        result['errors'].append(str(error))
+        result['status'] = 'BLOCKED'
+        result['coverage'] = 'INCOMPLETE'
+
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', required=True)
     parser.add_argument('--source', required=True)
     parser.add_argument('--output', required=True)
     parser.add_argument('--profile', choices=PROFILES, default='release')
+    parser.add_argument(
+        '--contract', choices=('v2', 'v3'), default='v2'
+    )
     args = parser.parse_args()
-    result = qualify(Path(args.directory), args.source, args.profile)
     run_id, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
-    if not run_id.isdigit() or not attempt.isdigit():
-        result["errors"].append("Missing GitHub run identity")
-        result["status"], result["coverage"] = "BLOCKED", "INCOMPLETE"
-    result["ci"] = dict(run_id=run_id, attempt=attempt)
+    if args.contract == 'v3':
+        if args.profile != 'release':
+            parser.error('v3 requires release profile')
+
+        result = qualify_v3(
+            Path(args.directory), args.source, run_id, attempt
+        )
+    else:
+        result = qualify(
+            Path(args.directory), args.source, args.profile
+        )
+        if not run_id.isdigit() or not attempt.isdigit():
+            result["errors"].append("Missing GitHub run identity")
+            result["status"], result["coverage"] = "BLOCKED", "INCOMPLETE"
+        result["ci"] = dict(run_id=run_id, attempt=attempt)
     Path(args.output).write_text(json.dumps(result, indent=2) + '\n')
     return 0 if result['status'] == 'PASS' else 1
 

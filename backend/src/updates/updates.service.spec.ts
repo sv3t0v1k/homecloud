@@ -37,6 +37,112 @@ function lock(commit: string, tag: string) {
   return { ...body, manifest_sha256: createHash("sha256").update(canonical(body)).digest("hex") };
 }
 
+
+function rehash<T extends { manifest_sha256: string }>(value: T): T {
+  const body: Record<string, unknown> = { ...value };
+  delete body.manifest_sha256;
+  value.manifest_sha256 = createHash("sha256")
+    .update(canonical(body)).digest("hex");
+  return value;
+}
+
+function lockV3(commit: string, tag: string) {
+  const original = lock(commit, tag);
+
+  const artifact = (role: string) => ({
+    format: "homecloud-qualified-artifact-v1",
+    role,
+    source_commit: commit,
+    platform: "linux/amd64",
+    production: "NO_GO",
+    binding: "ARCHIVE_MANIFEST_CONFIG_SCAN_VERIFIED",
+    gate: "PASS",
+    archive_sha256: digest,
+    platform_digest: digest,
+    config_digest: digest,
+    scan_sha256: digest,
+    findings: { LOW: 2 } as Record<string, number>,
+  });
+
+  const image = (role: "backend" | "frontend") => ({
+    ...original.images[role],
+    provenance_verification: {
+      ...original.images[role].provenance_verification,
+      platform_digest: digest,
+      statement_digest: digest,
+      commit,
+      version: tag,
+      repository: original.images[role].repository,
+      signature: "UNSIGNED",
+    },
+  });
+
+  return rehash({
+    ...original,
+    production_qualification: {
+      ...original.production_qualification,
+      format: "homecloud-production-qualification-v3",
+      policy: "OWNER_APPROVED_RUNTIME_ARTIFACTS_V3_NO_CVE_EXCEPTIONS",
+      production: "NO_GO",
+      errors: [] as string[],
+      runtime: {
+        backend: artifact("backend"),
+        frontend: artifact("frontend"),
+        postgres: artifact("postgres"),
+        ingress: artifact("ingress"),
+      },
+      build: { buildkit: artifact("buildkit") },
+    },
+    images: {
+      backend: image("backend"),
+      frontend: image("frontend"),
+    },
+  });
+}
+
+describe("RELEASE qualification compatibility", () => {
+  it("accepts retained v2 and complete v3 contracts", () => {
+    expect(verifiedLock(lock(newSha, "v0.9.1-beta.1"))).not.toBeNull();
+    expect(verifiedLock(lockV3(newSha, "v0.9.1-beta.1"))).not.toBeNull();
+  });
+
+  const mutations: Array<[string, (value: ReturnType<typeof lockV3>) => void]> = [
+    ["unknown format", (v) => { v.production_qualification.format = "unknown"; }],
+    ["blocked qualification", (v) => { v.production_qualification.status = "BLOCKED"; }],
+    ["wrong policy", (v) => { v.production_qualification.policy = "unknown"; }],
+    ["missing evidence", (v) => { v.production_qualification.errors.push("missing"); }],
+    ["wrong source", (v) => { v.production_qualification.source_commit = oldSha; }],
+    ["wrong attempt", (v) => { v.production_qualification.ci.attempt = "2"; }],
+    ["wrong runtime role", (v) => { v.production_qualification.runtime.backend.role = "frontend"; }],
+    ["blocked buildkit", (v) => { v.production_qualification.build.buildkit.gate = "BLOCKED"; }],
+    ["HIGH finding", (v) => { v.production_qualification.runtime.backend.findings.HIGH = 1; }],
+    ["CRITICAL finding", (v) => { v.production_qualification.runtime.postgres.findings.CRITICAL = 1; }],
+    ["negative count", (v) => { v.production_qualification.runtime.backend.findings.HIGH = -1; }],
+    ["wrong archive", (v) => { v.production_qualification.runtime.ingress.archive_sha256 = "bad"; }],
+    ["wrong image platform", (v) => { v.production_qualification.runtime.backend.platform_digest = "sha256:" + "f".repeat(64); }],
+    ["wrong provenance source", (v) => { v.images.backend.provenance_verification.commit = oldSha; }],
+    ["wrong provenance statement", (v) => { v.images.frontend.provenance_verification.statement_digest = "bad"; }],
+  ];
+
+  it.each(mutations)("rejects %s even with recomputed manifest identity", (_name, mutate) => {
+    const value = lockV3(newSha, "v0.9.1-beta.1");
+    mutate(value);
+    expect(verifiedLock(rehash(value))).toBeNull();
+  });
+
+  it("rejects missing runtime evidence", () => {
+    const value = lockV3(newSha, "v0.9.1-beta.1");
+    Reflect.deleteProperty(value.production_qualification.runtime, "postgres");
+    expect(verifiedLock(rehash(value))).toBeNull();
+  });
+
+  it("rejects missing buildkit evidence", () => {
+    const value = lockV3(newSha, "v0.9.1-beta.1");
+    Reflect.deleteProperty(value.production_qualification.build, "buildkit");
+    expect(verifiedLock(rehash(value))).toBeNull();
+  });
+});
+
 describe("updates discovery", () => {
   let directory: string;
   let originalFetch: typeof fetch;
@@ -130,7 +236,12 @@ describe("updates discovery", () => {
     expect((await service.check()).status).toBe("current");
   });
 
-  it.each([true, false])("checks generated RELEASE notes, changes heading: %s", async (withChanges) => {
+  it.each([
+    { withChanges: true, v3: false },
+    { withChanges: false, v3: false },
+    { withChanges: true, v3: true },
+    { withChanges: false, v3: true },
+  ])("checks generated RELEASE notes: $withChanges, v3: $v3", async ({ withChanges, v3 }) => {
     const workflow = await readFile(join(__dirname, "../../../.github/workflows/release.yml"), "utf8");
     const lines = workflow.split(/\r?\n/);
     const start = lines.findIndex((line) => line.trim() === 'cat > "$RUNNER_TEMP/notes.md" <<NOTES');
@@ -145,7 +256,9 @@ describe("updates discovery", () => {
     await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
     const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
       key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
-    const candidate = lock(newSha, "v0.9.1-beta.1");
+    const candidate = v3
+      ? lockV3(newSha, "v0.9.1-beta.1")
+      : lock(newSha, "v0.9.1-beta.1");
     const candidateText = JSON.stringify(candidate);
     global.fetch = jest.fn(async (url: string) => {
       if (url.includes("/releases?")) return Response.json([{ draft: false, prerelease: true, tag_name: "v0.9.1-beta.1", body, assets: [

@@ -55,9 +55,9 @@ class Client:
             return dict(protected=self.protected, commit=dict(sha=head))
         if path.startswith('/actions/runs?'):
             assert 'head_sha=' + self.commit in path
-            return {'workflow_runs': [self.run]}
+            return {'workflow_runs': [self.run], 'total_count': 1}
         if path == f'/actions/runs/{self.run_id}/artifacts?per_page=100':
-            return {'artifacts': [self.artifact]}
+            return {'artifacts': [self.artifact], 'total_count': 1}
         raise AssertionError(path)
 
     def artifact_json(self, artifact_id):
@@ -75,7 +75,16 @@ class HostEvidenceTests(unittest.TestCase):
         self.assertNotEqual(first.manifest['manifest_sha256'],
                             second.manifest['manifest_sha256'])
 
-    def test_unprotected_or_non_push_run_refused(self):
+    def test_manual_publication(self):
+        client = Client(
+            'a' * 40, 101, event='workflow_dispatch'
+        )
+        self.assertEqual(
+            discovery.fetch_current(MODULES, client),
+            client.manifest
+        )
+
+    def test_unprotected_or_untrusted_event_refused(self):
         for client in (Client('a' * 40, 101, protected=False),
                        Client('a' * 40, 101, event='pull_request')):
             with self.assertRaises(source.SourceError):
