@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
@@ -250,26 +251,49 @@ class EvidenceTests(unittest.TestCase):
         self.assertLess(scan, registry_login)
         self.assertIn('Verify same-run qualified archives before registry access', images)
 
-    def test_base_image_scans_are_pr_optional_but_main_and_release_required(self):
-        workflow = (Path(__file__).parents[2] / '.github/workflows/ci.yml').read_text()
-        start = workflow.index('  base-image-scan:\n')
-        end = workflow.index('  security:\n', start)
-        job = workflow[start:end]
-        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", job)
-        self.assertIn("inputs.qualification_profile == 'release'", job)
-        self.assertIn('base: [node, nginx, postgres, node-ci]', job)
-        profile = workflow[workflow.index('  policy-coverage:\n'):workflow.index('  gate:\n')]
-        self.assertIn("'pull-request'", profile)
-        self.assertIn("'main'", profile)
-        self.assertIn("'release'", profile)
-        self.assertIn('--profile "$QUALIFICATION_PROFILE"', profile)
-        gate = workflow[workflow.index('  gate:\n'):]
-        self.assertIn('scripts/ci/ci-gate.py', gate)
-        self.assertIn('qualification_profile:\n        type: string\n        required: true', workflow)
-        release = (Path(__file__).parents[2] / '.github/workflows/release.yml').read_text()
-        call_start = release.index('  ci:\n')
-        call_end = release.index('  images:\n', call_start)
-        self.assertIn('qualification_profile: release', release[call_start:call_end])
+    def test_release_v3_requires_exact_artifact_coverage(self):
+        root = Path(__file__).parents[2]
+        workflow = (root / '.github/workflows/ci.yml').read_text()
+
+        self.assertNotIn('  base-image-scan:', workflow)
+
+        jobs = set(re.findall(r'^  ([a-z][a-z0-9-]+):$', workflow, re.M))
+        self.assertTrue({
+            'sec02-provenance', 'configuration', 'image-build',
+            'security', 'secrets', 'support-images',
+            'policy-coverage', 'gate'
+        }.issubset(jobs))
+
+        self.assertIn('component: [backend, frontend]', workflow)
+        self.assertIn('role: [postgres, ingress, buildkit]', workflow)
+
+        profile = workflow[
+            workflow.index('  policy-coverage:'):
+            workflow.index('  gate:')
+        ]
+
+        for role in ('backend', 'frontend'):
+            self.assertIn('image-scan-' + role, profile)
+            self.assertIn('production-binding-' + role, profile)
+
+        for role in ('postgres', 'ingress', 'buildkit'):
+            self.assertIn('support-image-' + role, profile)
+
+        self.assertIn('--profile release --contract v3', profile)
+
+        gate = workflow[workflow.index('  gate:'):]
+        self.assertIn(
+            'needs: [sec02-provenance, configuration, image-build, security, secrets, support-images, policy-coverage]',
+            gate
+        )
+        self.assertIn(
+            'scripts/ci/ci-gate.py --profile release-v3',
+            gate
+        )
+
+        release = (root / '.github/workflows/release.yml').read_text()
+        call = release[release.index('  ci:'):release.index('  images:')]
+        self.assertIn('qualification_profile: release', call)
 
     def test_checkout_exclusion_mandatory(self):
         self.evidence['rootfs_excluded_dirs'] = ['/proc']
