@@ -243,6 +243,7 @@ export class UploadQueue {
       .then((result) => {
         if (this.disposed) return
         const sessions = Array.isArray(result) ? result : result.sessions
+        let imported = false
         for (const session of sessions) {
           if (!validSession(session) || this.dismissedDuringDiscovery.has(session.uploadId)) continue
           // A delayed list response can predate accepted chunks or finalization.
@@ -254,8 +255,10 @@ export class UploadQueue {
             committedBytes: session.uploadedSize })
           job.session = session
           this.jobs.set(id, job)
+          imported = true
         }
         this.publish()
+        if (imported) notifyStorageChanged()
       })
       .finally(() => { this.discovery = undefined; this.dismissedDuringDiscovery.clear() })
     return this.discovery

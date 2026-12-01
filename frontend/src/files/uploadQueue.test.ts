@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
 import { ApiError } from '../api/errors'
+import * as storageChanges from '../account/storageChanges'
 import { localFileReadError, UploadQueue } from './uploadQueue'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
@@ -272,17 +273,28 @@ describe('UploadQueue', () => {
     expect(server.creates()).toBe(1)
   })
 
-  it('lost creation response discovers server session and prevents duplicate creation on Resume', async () => {
-    const server = fixture()
-    server.onCreate = async () => { throw new ApiError('lost response', 'network') }
-    const q = queue()
-    const [id] = q.enqueue([file()])
-    await vi.waitFor(() => expect(q.getSnapshot()).toHaveLength(2))
-    expect(state(q, id).state).toBe('error')
-    q.resume(id)
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(server.creates()).toBe(1)
-    expect(q.getSnapshot().filter((item) => item.needsFile)).toHaveLength(1)
+  it('lost creation response discovers server session, refreshes quota and prevents duplicate creation on Resume', async () => {
+    const quotaRefresh = vi.spyOn(storageChanges, 'notifyStorageChanged')
+    try {
+      const server = fixture()
+      server.onCreate = async () => { throw new ApiError('lost response', 'network') }
+      const q = queue()
+      const [id] = q.enqueue([file()])
+      await vi.waitFor(() => expect(q.getSnapshot()).toHaveLength(2))
+      expect(state(q, id).state).toBe('error')
+      expect(quotaRefresh).toHaveBeenCalledTimes(1)
+
+      await q.discover()
+      expect(quotaRefresh).toHaveBeenCalledTimes(1)
+
+      q.resume(id)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(server.creates()).toBe(1)
+      expect(q.getSnapshot().filter((item) => item.needsFile)).toHaveLength(1)
+      expect(quotaRefresh).toHaveBeenCalledTimes(1)
+    } finally {
+      quotaRefresh.mockRestore()
+    }
   })
 
   it('lost completion response never claims success early; Resume discovers finalized file without recreating it', async () => {
