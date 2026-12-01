@@ -71,7 +71,7 @@ def check_release(text):
     if '"$role" --reference "$image"' not in body or 'production-images.lock.json' not in body:
         raise ValueError("release support image differs from signed reference")
     if text.index("      - name: " + name) >= text.index(
-            "- name: Prepare publication tools and qualify actual publication environment"):
+            "- name: Install checksum-pinned publication tools"):
         raise ValueError("signed OCI gate runs too late")
     caller = text.split("\n  ci:", 1)[1].split("\n  images:", 1)[0]
     if "      packages: read" not in caller or "      attestations: read" not in caller:
