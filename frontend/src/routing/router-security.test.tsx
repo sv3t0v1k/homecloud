@@ -8,9 +8,19 @@ vi.mock('../auth/SessionContext', () => ({
 }))
 
 // Package-level regression: these targets are not exposed as public HomeCloud input.
-function NavigationProbe({ target }: { target: string }) {
+function NavigationProbe({ target, onError }: {
+  target: string
+  onError?: (error: unknown) => void
+}) {
   const navigate = useNavigate()
-  return <button onClick={() => navigate(target)}>Navigate</button>
+  return <button onClick={() => {
+    try {
+      navigate(target)
+    } catch (error) {
+      if (!onError) throw error
+      onError(error)
+    }
+  }}>Navigate</button>
 }
 
 afterEach(() => {
@@ -26,11 +36,17 @@ describe('GHSA-wrjc-x8rr-h8h6 package navigation', () => {
   })
 
   it.each(['//attacker.example', '/\\attacker.example', '\\/attacker.example', '\\\\attacker.example'])('keeps mixed-separator target %s on the current origin', (target) => {
-    const origin = window.location.origin
-    render(<BrowserRouter><NavigationProbe target={target} /></BrowserRouter>)
+    const originalUrl = window.location.href
+    const historyLength = window.history.length
+    const onError = vi.fn()
+    render(<BrowserRouter><NavigationProbe target={target} onError={onError} /></BrowserRouter>)
     fireEvent.click(screen.getByRole('button', { name: 'Navigate' }))
-    expect(window.location.origin).toBe(origin)
-    expect(window.location.pathname).toBe('/attacker.example')
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'External navigation is not allowed' }),
+    )
+    expect(window.location.href).toBe(originalUrl)
+    expect(window.history.length).toBe(historyLength)
   })
 })
 
@@ -42,7 +58,11 @@ describe('HomeCloud login return navigation', () => {
     ['/files/trash', '/files/trash'],
     ['//attacker.example', '/files'],
     ['https://attacker.example', '/files'],
-    ['/\\attacker.example', '/attacker.example'],
+    ['/\\attacker.example', '/files'],
+    ['\\/attacker.example', '/files'],
+    ['\\\\attacker.example', '/files'],
+    ['/\t/attacker.example', '/files'],
+    ['/files/search?q=report&offset=20', '/files/search'],
   ])('handles local return state %s without leaving the origin', async (from, expected) => {
     const origin = window.location.origin
     window.history.replaceState({ usr: { from } }, '', '/login')
@@ -52,5 +72,6 @@ describe('HomeCloud login return navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Войти' }))
     await waitFor(() => expect(window.location.pathname).toBe(expected))
     expect(window.location.origin).toBe(origin)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
