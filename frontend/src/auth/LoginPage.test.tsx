@@ -40,6 +40,8 @@ describe('completed login rendering preserves the same return destination as sub
     ['/files/folders/7', '/files/folders/7'],
     ['https://outside.example', '/files'],
     ['//outside.example', '/files'],
+    ['/\\outside.example', '/files'],
+    ['/\t/outside.example', '/files'],
   ])('keeps destination %s through an authenticated render', async (from, expected) => {
     render(<MemoryRouter initialEntries={[{ pathname: '/login', state: { from } }]}><Routes>
       <Route path="/login" element={<LoginPage />} />

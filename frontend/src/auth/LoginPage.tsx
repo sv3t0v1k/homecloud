@@ -135,7 +135,12 @@ function readReturnPath(state: unknown): string {
     'from' in state &&
     typeof state.from === 'string' &&
     state.from.startsWith('/') &&
-    !state.from.startsWith('//')
+    !state.from.startsWith('//') &&
+    !state.from.includes('\\') &&
+    Array.from(state.from).every((character) => {
+      const code = character.charCodeAt(0)
+      return code >= 32 && code !== 127
+    })
   ) {
     return state.from
   }
