@@ -90,7 +90,7 @@ describe("public browser download HTTP boundary", () => {
   it("keeps a successful browser response streaming with its attachment header", async () => {
     const response = await browserRequest().expect(200);
     expect(response.headers["content-disposition"]).toBe(
-      'attachment; filename="synthetic.txt"',
+      "attachment; filename=\"synthetic.txt\"; filename*=UTF-8''synthetic.txt",
     );
     expect(response.headers["content-length"]).toBe(
       String(fs.statSync(filePath).size),

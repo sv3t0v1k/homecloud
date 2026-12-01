@@ -19,6 +19,7 @@ import { Request as ExpressRequest, Response } from "express";
 import * as fs from "fs";
 import { IsInt, IsOptional, IsString, MaxLength, Min } from "class-validator";
 import { JwtGuard } from "../auth/guards/jwt.guard";
+import { attachmentContentDisposition } from "../common/content-disposition";
 import { FilesService } from "./files.service";
 import { searchPageNumber, searchQuery } from "./search-input";
 import { StorageService } from "../storage/storage.service";
@@ -450,23 +451,6 @@ export async function streamOriginalDownload(
     }
 
     const fileSize = stat.size;
-    // Keep the ASCII fallback and provide the exact safe Unicode name through
-    // RFC 5987. Legacy control characters never reach either header parameter.
-    const downloadName = [...(file.name || "download")]
-      .map((character) => {
-        const code = character.codePointAt(0)!;
-        return code < 32 ||
-          (code >= 127 && code <= 159) ||
-          (code >= 0xd800 && code <= 0xdfff)
-          ? "_"
-          : character;
-      })
-      .join("");
-    const safeFileName = downloadName.replace(/[^\x20-\x7e]|["\\]/g, "_");
-    const encodedFileName = encodeURIComponent(downloadName).replace(
-      /['()*]/g,
-      (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
-    );
     const mimeType =
       file.mimeType &&
       /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(file.mimeType)
@@ -474,7 +458,7 @@ export async function streamOriginalDownload(
         : "application/octet-stream";
     const baseHeaders = {
       "Content-Type": mimeType,
-      "Content-Disposition": `attachment; filename="${safeFileName}"; filename*=UTF-8''${encodedFileName}`,
+      "Content-Disposition": attachmentContentDisposition(file.name),
       "Accept-Ranges": "bytes",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",

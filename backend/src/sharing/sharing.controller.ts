@@ -22,6 +22,7 @@ import { Request as ExpressRequest, Response } from "express";
 import * as fs from "fs";
 import { IsOptional, IsString, MaxLength } from "class-validator";
 import { JwtGuard } from "../auth/guards/jwt.guard";
+import { attachmentContentDisposition } from "../common/content-disposition";
 import { SharingService } from "./sharing.service";
 import { browserDownloadErrorLocation } from "./browser-download-redirect";
 import { StorageService } from "../storage/storage.service";
@@ -275,8 +276,6 @@ export class SharingController {
       if (!stat.isFile())
         throw new NotFoundException("File not found on storage");
       const fileSize = stat.size;
-      const fileName = downloadFile.name || "download";
-      const safeFileName = fileName.replace(/[^\x20-\x7e]|["\\]/g, "_");
       const mimeType =
         downloadFile.mimeType &&
         /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(
@@ -284,6 +283,12 @@ export class SharingController {
         )
           ? downloadFile.mimeType
           : "application/octet-stream";
+
+      const baseHeaders = {
+        "Content-Type": mimeType,
+        "Content-Disposition": attachmentContentDisposition(downloadFile.name),
+        "Accept-Ranges": "bytes",
+      };
 
       const rangeHeader = req?.headers?.range as string | undefined;
       const parsed = parseRangeHeader(rangeHeader, fileSize);
@@ -298,20 +303,12 @@ export class SharingController {
           return;
         }
         res.status(416).set({
-          "Content-Type": mimeType,
-          "Content-Disposition": `attachment; filename="${safeFileName}"`,
-          "Accept-Ranges": "bytes",
+          ...baseHeaders,
           "Content-Range": `bytes */${fileSize}`,
         });
         res.end();
         return;
       }
-
-      const baseHeaders = {
-        "Content-Type": mimeType,
-        "Content-Disposition": `attachment; filename="${safeFileName}"`,
-        "Accept-Ranges": "bytes",
-      };
 
       // Списываем допуск только после успешного открытия файла и проверки Range.
       // Отмена клиентом после допуска не возвращает слот: иначе лимит обходится abort.
@@ -367,13 +364,10 @@ export class SharingController {
     // Atomic admission: one slot for the whole archive.
     await this.sharingService.incrementFolderArchiveDownloadCount(token);
 
-    const rootName = (share.file.name || "folder").replace(
-      /[^\x20-\x7e]|["\\]/g,
-      "_",
-    );
+    const archiveName = `${share.file.name || "folder"}.zip`;
     res.set({
       "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="${rootName}.zip"`,
+      "Content-Disposition": attachmentContentDisposition(archiveName),
       "Cache-Control": "no-store",
       "Accept-Ranges": "none",
     });
