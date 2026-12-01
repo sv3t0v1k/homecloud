@@ -51,18 +51,18 @@ export function copyFile(id: number, targetParentId?: number) {
   return apiRequest<FileItem>({ method: 'POST', url: `/files/${id}/copy`, data: targetParentId === undefined ? {} : { targetParentId } }).then(confirmedMutation)
 }
 
-export function moveToTrash(kind: 'file' | 'folder', id: number) {
+export function moveToTrash(kind: 'file' | 'folder', id: number, ownerGenerationUsed?: number) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}` }).then(confirmedMutation)
+  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}`, ownerGenerationUsed }).then(confirmedMutation)
 }
 
 export function getTrash(signal?: AbortSignal) {
   return apiRequest<TrashContents>({ method: 'GET', url: '/files/trash', signal })
 }
 
-export function restoreTrashItem(kind: 'file' | 'folder', id: number) {
+export function restoreTrashItem(kind: 'file' | 'folder', id: number, ownerGenerationUsed?: number) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'POST', url: `${prefix}/${id}/restore` }).then(confirmedMutation)
+  return apiRequest<{ message: string }>({ method: 'POST', url: `${prefix}/${id}/restore`, ownerGenerationUsed }).then(confirmedMutation)
 }
 
 export function permanentlyDelete(kind: 'file' | 'folder', id: number) {

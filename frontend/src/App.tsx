@@ -5,7 +5,7 @@ import { safeOperationError } from './files/operationErrors'
 import { useDialogFocus } from './accessibility/useDialogFocus'
 import { LoginPage } from './auth/LoginPage'
 import { useSession } from './auth/SessionContext'
-import { FileBrowserPage, UploadQueueProvider } from './files/FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './files/FileBrowserPage'
 import { TrashPage } from './files/TrashPage'
 import { ProtectedRoute } from './routing/ProtectedRoute'
 import { Icon } from './ui/Icon'
@@ -99,7 +99,7 @@ function FileBrowserLayout() {
   }, [modalOpen])
 
   function closeTrash() { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }
-  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}>
+  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider>
     <div className="app-shell ux-v2">
       {offline ? (
         <div className="offline-banner" role="status">
@@ -119,7 +119,7 @@ function FileBrowserLayout() {
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} /> : null}
       <HolidayDecorAuto />
     </div>
-  </UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
+  </FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
 }
 
 function TrashDialog({ onClose }: { onClose(): void }) {

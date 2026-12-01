@@ -27,7 +27,8 @@ import { FileThumbnail } from './FileThumbnail'
 import { safeOperationError } from './operationErrors'
 import { locatedTarget, searchReturn } from './searchNavigation'
 import { ToastProvider } from '../ui/toast'
-import { useToast } from '../ui/toastContext'
+import { useToast, type ToastOptions } from '../ui/toastContext'
+import { tokenStorage } from '../auth/tokenStorage'
 import { DIRECTORY_SHORTCUTS } from './shortcuts'
 import { clearActiveDrag, encodeDragItems, setActiveDrag, useItemsDrop } from './dragItems'
 import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
@@ -78,7 +79,105 @@ type PageState =
 
 type SelectionItem = FileTarget & { name: string }
 
+type TrashNotice = Pick<ToastOptions, 'message' | 'kind' | 'key'>
+
+type FileWorkspace = {
+  undoRevision: number
+  isCurrent(generation: number): boolean
+  reportTrash(
+    notice: TrashNotice,
+    targets: FileTarget[],
+    generation: number,
+    refresh: boolean,
+  ): void
+}
+
+const FileWorkspaceContext = createContext<FileWorkspace | null>(null)
+
+function useFileWorkspace(): FileWorkspace {
+  const workspace = useContext(FileWorkspaceContext)
+  if (!workspace) throw new Error('FileWorkspaceProvider is required')
+  return workspace
+}
+
+export function FileWorkspaceProvider({ children }: { children: ReactNode }) {
+  return <ToastProvider><FileWorkspaceScope>{children}</FileWorkspaceScope></ToastProvider>
+}
+
+function FileWorkspaceScope({ children }: { children: ReactNode }) {
+  const toast = useToast()
+  const [undoRevision, setUndoRevision] = useState(0)
+  const alive = useRef(true)
+
+  useLayoutEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+
+  function isCurrent(generation: number) {
+    return alive.current && generation === tokenStorage.getOwnerGeneration()
+  }
+
+  async function restore(targets: FileTarget[], generation: number) {
+    if (!isCurrent(generation)) return
+    const outcome = await runFileBatch(targets, ({ kind, id }) => {
+      if (!isCurrent(generation)) {
+        throw new ApiError('Сессия пользователя изменилась.', 'authentication')
+      }
+      return restoreTrashItem(kind, id, generation)
+    })
+
+    if (!isCurrent(generation)) return
+
+    // Reload whichever directory is now open, not the original table.
+    setUndoRevision((value) => value + 1)
+
+    const summary = fileBatchMessage('Восстановлено', outcome)
+    if (outcome.failed) {
+      const remaining = [outcome.failed.item, ...outcome.notAttempted]
+      toast.notify({
+        kind: 'error',
+        message: `${summary} ${safeOperationError(outcome.failed.cause, 'Не удалось отменить перемещение в корзину.')}`,
+        actionLabel: 'Повторить восстановление',
+        onAction: () => void restore(remaining, generation),
+      })
+    } else {
+      toast.notify({ kind: 'success', message: summary })
+    }
+  }
+
+  function reportTrash(
+    notice: TrashNotice,
+    targets: FileTarget[],
+    generation: number,
+    refresh: boolean,
+  ) {
+    if (!isCurrent(generation)) return
+    if (refresh) setUndoRevision((value) => value + 1)
+    toast.notify({
+      ...notice,
+      ...(targets.length ? {
+        actionLabel: 'Отменить',
+        onAction: () => void restore(targets, generation),
+      } : {}),
+    })
+  }
+
+  return <FileWorkspaceContext.Provider value={{ undoRevision, isCurrent, reportTrash }}>
+    {children}
+  </FileWorkspaceContext.Provider>
+}
+
 export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
+  const workspace = useContext(FileWorkspaceContext)
+  if (!workspace) {
+    return <FileWorkspaceProvider><FileBrowserContent revision={revision} /></FileWorkspaceProvider>
+  }
+  return <FileBrowserContent revision={revision} />
+}
+
+function FileBrowserContent({ revision }: { revision: number }) {
+  const { undoRevision } = useFileWorkspace()
   const { folderId: folderIdParam } = useParams()
   const location = useLocation()
   const target = locatedTarget(location.state)
@@ -143,7 +242,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
         setPage((current) => current.status === 'ready' && current.folderId === folderId ? { ...current, warning: message } : { status: 'error', message })
       })
     return () => controller.abort()
-  }, [folderId, folderIdParam, location.state, reloadKey, revision])
+  }, [folderId, folderIdParam, location.state, reloadKey, revision, undoRevision])
 
   const readyPage = page.status === 'ready' && page.folderId === folderId ? page : null
   const crumbs = readyPage ? readyPage.crumbs : readStateCrumbs(location.state)
@@ -172,7 +271,6 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
   }
 
   return (
-    <ToastProvider>
     <section aria-labelledby="files-heading" className={`files-page${dragging ? ' files-page--drop' : ''}`}
       onDragEnter={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); dragDepth.current += 1; setDragging(true) }}
       onDragOver={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = readyPage ? 'copy' : 'none' }}
@@ -289,7 +387,6 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
       ) : null}
       {!providedQueue ? <UploadManager queue={queue} /> : null}
     </section>
-    </ToastProvider>
   )
 }
 
@@ -593,6 +690,7 @@ function DirectoryTable({
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const archivePendingRef = useRef(false)
   const toast = useToast()
+  const workspace = useFileWorkspace()
   const [highlight, setHighlight] = useState<{ key: string; navigation: string } | null>(null)
   const appliedLocation = useRef<string>()
   useEffect(() => {
@@ -845,41 +943,32 @@ function DirectoryTable({
       if (mounted.current) setArchivePending(false)
     }
   }
-  async function restoreFromTrash(targets: FileTarget[]) {
-    const outcome = await runFileBatch(targets, ({ kind, id }) => restoreTrashItem(kind, id))
-    if (outcome.succeeded.length) onChanged()
-    if (outcome.failed && mounted.current) {
-      const remaining = [outcome.failed.item, ...outcome.notAttempted]
-      toast.notify({
-        kind: 'error',
-        message: `${fileBatchMessage('Восстановлено', outcome)} ${safeOperationError(outcome.failed.cause, 'Не удалось отменить перемещение в корзину.')}`,
-        actionLabel: 'Повторить восстановление',
-        onAction: () => void restoreFromTrash(remaining),
-      })
-    }
-  }
   async function trashSelection() {
     if (pendingRef.current || archivePendingRef.current || !bulkTargets.length) return
+    const generation = tokenStorage.getOwnerGeneration()
     pendingRef.current = true
     setPending(true)
     try {
-      const outcome = await runFileBatch(bulkTargets, ({ kind, id }) => moveToTrash(kind, id))
-      if (outcome.succeeded.length) {
-        const succeeded = new Set(outcome.succeeded.map(fileTargetKey))
-        setSelection((previous) => new Set([...previous].filter((key) => !succeeded.has(key))))
+      const outcome = await runFileBatch(bulkTargets, ({ kind, id }) => {
+        if (!workspace.isCurrent(generation)) {
+          throw new ApiError('Сессия пользователя изменилась.', 'authentication')
+        }
+        return moveToTrash(kind, id, generation)
+      })
+      if (!workspace.isCurrent(generation)) return
+      if (mounted.current) {
+        if (outcome.succeeded.length) {
+          const succeeded = new Set(outcome.succeeded.map(fileTargetKey))
+          setSelection((previous) => new Set([...previous].filter((key) => !succeeded.has(key))))
+        }
+        onChanged(outcome.succeeded)
+        setBulk(null)
       }
-      onChanged(outcome.succeeded)
-      if (!mounted.current) return
-      setBulk(null)
       const message = fileBatchMessage('Перемещено в корзину', outcome)
-      toast.notify({
+      workspace.reportTrash({
         kind: outcome.failed ? 'error' : 'success',
         message: outcome.failed ? `${message} ${safeOperationError(outcome.failed.cause, 'Не удалось переместить объекты в корзину.')}` : message,
-        ...(outcome.succeeded.length ? {
-          actionLabel: 'Отменить',
-          onAction: () => void restoreFromTrash(outcome.succeeded),
-        } : {}),
-      })
+      }, outcome.succeeded, generation, !mounted.current)
     } finally {
       pendingRef.current = false
       if (mounted.current) setPending(false)
@@ -896,24 +985,23 @@ function DirectoryTable({
     pendingRef.current = true
     setPending(true)
     setError(null)
+    const generation = tokenStorage.getOwnerGeneration()
     const { kind, item, action: operation } = action
     const parent = destination === '' ? undefined : Number(destination)
     try {
       if (operation === 'rename') await (kind === 'file' ? renameFile(item.id, name) : renameFolder(item.id, name))
       if (operation === 'move') await (kind === 'file' ? moveFile(item.id, parent) : moveFolder(item.id, parent ?? null))
       if (operation === 'copy') await copyFile(item.id, parent)
-      if (operation === 'trash') await moveToTrash(kind, item.id)
-      if (!mounted.current) return
+      if (operation === 'trash') {
+        await moveToTrash(kind, item.id, generation)
+        workspace.reportTrash({
+          message: kind === 'folder' ? 'Папка перемещена в корзину' : 'Файл перемещён в корзину',
+          key: `trash-${kind}-${item.id}`,
+        }, [{ kind, id: item.id }], generation, !mounted.current)
+      }
+      if (!mounted.current || !workspace.isCurrent(generation)) return
       setAction(null)
       onChanged(operation === 'trash' ? [{ kind, id: item.id }] : undefined)
-      if (operation === 'trash') {
-        toast.notify({
-          message: kind === 'folder' ? 'Папка перемещена в корзину' : 'Файл перемещён в корзину',
-          actionLabel: 'Отменить',
-          key: `trash-${kind}-${item.id}`,
-          onAction: () => void restoreFromTrash([{ kind, id: item.id }]),
-        })
-      }
     } catch (caught) {
       if (mounted.current) setError(safeOperationError(caught, 'Не удалось выполнить действие.'))
     } finally {
@@ -1077,7 +1165,15 @@ function DirectoryTable({
         </button>
       </div></WorkspaceDockItem>{archiveError ? <p className="inline-alert" role="alert">{archiveError}</p> : null}</> : null}
       {bulk ? (
-        <SmallDialog title="Переместить выбранное в корзину?" onClose={() => { if (!pending) setBulk(null) }}>
+        <SmallDialog
+          title="Переместить выбранное в корзину?"
+          onClose={() => { if (!pending) setBulk(null) }}
+          restoreFallback={() =>
+            directoryRef.current?.querySelector<HTMLElement>('.file-name') ??
+            directoryRef.current?.querySelector<HTMLElement>('.directory-filter-input') ??
+            null
+          }
+        >
           {bulk.hidden.length ? (
             <label className="field">
               <span><input
@@ -1205,8 +1301,13 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
   </tr>
 }
 
-function SmallDialog({ title, children, onClose }: { title: string; children: ReactNode; onClose(): void }) {
-  const ref = useDialogFocus(onClose)
+function SmallDialog({ title, children, onClose, restoreFallback }: {
+  title: string
+  children: ReactNode
+  onClose(): void
+  restoreFallback?: () => HTMLElement | null
+}) {
+  const ref = useDialogFocus(onClose, undefined, true, restoreFallback)
   return (
     <div className="dialog-overlay liquid-operation-overlay">
       <div

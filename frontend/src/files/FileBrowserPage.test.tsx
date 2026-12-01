@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
 import { apiClient } from '../api/client'
-import { FileBrowserPage, UploadQueueProvider } from './FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './FileBrowserPage'
+import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
 
 describe('FileBrowserPage', () => {
@@ -1264,6 +1265,101 @@ describe('FileBrowserPage', () => {
     expect(calls.slice(3)).toEqual(['/files/12', '/files/13'])
   })
 
+  it.each([false, true])('preserves Undo across directory navigation, partial failure: %s', async (partial) => {
+    const files = [file(11, 'a.txt', 1), file(12, 'b.txt', 1), file(13, 'c.txt', 1)]
+    const trashed = new Set<number>()
+    const restored: number[] = []
+    let denySecond = partial
+
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders/7') return ok(config, folder(7, 'Documents', null))
+      if (config.url === '/files/folders') {
+        return ok(config, config.params?.parentId ? [] : [folder(7, 'Documents', null)])
+      }
+      if (config.url === '/files') {
+        return ok(config, config.params?.parentId === 7
+          ? [file(21, 'nested.txt', 1, 7)]
+          : files.filter((item) => !trashed.has(item.id)))
+      }
+
+      const id = Number(config.url?.split('/')[2])
+      if (config.method === 'delete') {
+        trashed.add(id)
+      } else if (config.url?.endsWith('/restore')) {
+        restored.push(id)
+        if (id === 12 && denySecond) throw responseFailure(config, 500, 'private error')
+        trashed.delete(id)
+      }
+      return ok(config, {})
+    }
+
+    renderPage('/files')
+    const user = userEvent.setup()
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) {
+      await user.click(await screen.findByRole('checkbox', { name: `Выбрать ${name}` }))
+    }
+
+    await user.click(screen.getByRole('button', { name: 'В корзину' }))
+    await user.click(screen.getByRole('button', { name: 'Переместить выбранное' }))
+    await screen.findByText('Перемещено в корзину: 3')
+    await user.dblClick(screen.getByRole('button', { name: 'Documents' }))
+    await screen.findByRole('button', { name: 'nested.txt' })
+    await user.click(screen.getByRole('button', { name: 'Отменить' }))
+
+    if (partial) {
+      await screen.findByText(/Восстановлено: 1.*Не удалось: 1.*Без попытки: 1/)
+      expect(restored).toEqual([11, 12])
+      denySecond = false
+      await user.click(screen.getByRole('button', { name: 'Повторить восстановление' }))
+      await screen.findByText('Восстановлено: 2')
+      expect(restored).toEqual([11, 12, 12, 13])
+    } else {
+      await screen.findByText('Восстановлено: 3')
+      expect(restored).toEqual([11, 12, 13])
+    }
+
+    expect(screen.getByRole('button', { name: 'nested.txt' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'a.txt' })).not.toBeInTheDocument()
+    expect(trashed.size).toBe(0)
+
+    await user.click(screen.getByRole('link', { name: 'Мои файлы' }))
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) {
+      expect(await screen.findByRole('button', { name })).toBeInTheDocument()
+    }
+  })
+
+  it.each([false, true])('never continues Undo after session replacement, during batch: %s', async (during) => {
+    const files = [file(11, 'a.txt', 1), file(12, 'b.txt', 1)]
+    const trashed = new Set<number>()
+    const restored: number[] = []
+
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.url === '/files') return ok(config, files.filter((item) => !trashed.has(item.id)))
+      const id = Number(config.url?.split('/')[2])
+      if (config.method === 'delete') trashed.add(id)
+      if (config.url?.endsWith('/restore')) {
+        restored.push(id)
+        if (during && restored.length === 1) tokenStorage.clear()
+        trashed.delete(id)
+      }
+      return ok(config, {})
+    }
+
+    renderPage('/files')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'a.txt' }))
+    await user.click(screen.getByRole('button', { name: 'Выбрать всё' }))
+    await user.click(screen.getByRole('button', { name: 'В корзину' }))
+    await user.click(screen.getByRole('button', { name: 'Переместить выбранное' }))
+    await screen.findByText('Перемещено в корзину: 2')
+
+    if (!during) tokenStorage.clear()
+    await user.click(screen.getByRole('button', { name: 'Отменить' }))
+    expect(restored).toEqual(during ? [11] : [])
+    expect(screen.queryByRole('button', { name: 'Повторить восстановление' })).not.toBeInTheDocument()
+  })
+
   it('requires explicit confirmation before trashing a selection fully hidden by a filter', async () => {
     const deleted: string[] = []
     apiClient.defaults.adapter = async (config) => {
@@ -1385,6 +1481,86 @@ describe('FileBrowserPage', () => {
     await user.keyboard('{Delete}')
     expect(screen.getByRole('dialog')).toHaveTextContent('Переместить выбранное в корзину?')
   })
+
+  it.each(['empty', 'remaining', 'partial', 'cancel'] as const)(
+    'restores accessible focus after bulk trash: %s',
+    async (scenario) => {
+      const files = [
+        file(11, 'a.txt', 1),
+        file(12, 'b.txt', 1),
+        ...(scenario === 'remaining' ? [file(13, 'c.txt', 1)] : []),
+      ]
+      const trashed = new Set<number>()
+
+      apiClient.defaults.adapter = async (config) => {
+        if (config.url === '/files/folders') return ok(config, [])
+        if (config.url === '/files') {
+          return ok(config, files.filter((item) => !trashed.has(item.id)))
+        }
+        if (config.method === 'delete') {
+          const id = Number(config.url?.split('/')[2])
+          if (scenario === 'partial' && id === 12) {
+            throw responseFailure(config, 500, 'private error')
+          }
+          trashed.add(id)
+          return ok(config, {})
+        }
+        throw new Error(`Unexpected request: ${config.url}`)
+      }
+
+      renderPage('/files')
+      const user = userEvent.setup()
+
+      await user.click(await screen.findByRole('checkbox', {
+        name: 'Выбрать a.txt',
+      }))
+      await user.click(screen.getByRole('checkbox', {
+        name: 'Выбрать b.txt',
+      }))
+
+      const opener = screen.getByRole('button', { name: 'a.txt' })
+      opener.focus()
+
+      if (scenario === 'empty') {
+        await user.click(screen.getByRole('button', { name: 'В корзину' }))
+      } else {
+        await user.keyboard('{Delete}')
+      }
+
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toContainElement(document.activeElement as HTMLElement)
+
+      if (scenario === 'cancel') {
+        await user.keyboard('{Escape}')
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+        expect(opener).toHaveFocus()
+        expect(trashed.size).toBe(0)
+        return
+      }
+
+      await user.click(within(dialog).getByRole('button', {
+        name: 'Переместить выбранное',
+      }))
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+        expect(opener).not.toBeInTheDocument()
+      })
+
+      if (scenario === 'partial') {
+        expect(screen.getByRole('button', { name: 'b.txt' })).toHaveFocus()
+        expect(trashed.size).toBe(1)
+      } else if (scenario === 'remaining') {
+        expect(screen.getByRole('button', { name: 'c.txt' })).toHaveFocus()
+        expect(trashed.size).toBe(2)
+      } else {
+        expect(screen.getByRole('searchbox', {
+          name: 'Фильтр по имени в этой папке',
+        })).toHaveFocus()
+        expect(trashed.size).toBe(2)
+      }
+    },
+  )
 
   it('opens the rename dialog with F2 for a single selection', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders' ? [] : [file(11, 'a.txt', 1)])
@@ -1637,10 +1813,12 @@ function dataTransfer() {
 function renderPage(path: string) {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <Routes>
-        <Route path="/files" element={<FileBrowserPage />} />
-        <Route path="/files/folders/:folderId" element={<FileBrowserPage />} />
-      </Routes>
+      <FileWorkspaceProvider>
+        <Routes>
+          <Route path="/files" element={<FileBrowserPage />} />
+          <Route path="/files/folders/:folderId" element={<FileBrowserPage />} />
+        </Routes>
+      </FileWorkspaceProvider>
     </MemoryRouter>,
   )
 }
