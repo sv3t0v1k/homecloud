@@ -1,55 +1,103 @@
-
-name: HomeCloud D5.1 — квалификация без публикации
+name: Проверка окружения публикации RELEASE
 
 on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "Полный SHA текущей main"
         required: true
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: homecloud-d5-1-qualification
-  cancel-in-progress: false
-
 jobs:
-  verify:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      commit: ${{ steps.check.outputs.commit }}
+  publication-tools:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
 
-      - id: check
+      - name: Verify source
         env:
-          APPROVED_SHA: ${{ inputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
+          EXPECTED: ${{ inputs.commit }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$GITHUB_SHA" = "$EXPECTED"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = x86_64
+          cat /etc/os-release
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.21.0'
+
+      - name: Prepare npm and publication tools
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == "refs/heads/main" ]]
-          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$APPROVED_SHA" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse HEAD)" == "$APPROVED_SHA" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')" == "$APPROVED_SHA" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.protected')" == "true" ]]
-          echo "commit=$APPROVED_SHA" >> "$GITHUB_OUTPUT"
+          python3 scripts/ci/install-npm.py
+          sudo apt-get update --error-on=any
+          sudo apt-get install --no-install-recommends -y skopeo
+          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/homecloud-trivy"
 
-  qualify:
-    needs: verify
-    uses: ./.github/workflows/ci.yml
-    with:
-      source_sha: ${{ needs.verify.outputs.commit }}
-      candidate_version: dry-run
-      qualification_profile: release
-    permissions:
-      contents: read
-      packages: read
-      attestations: read
+      - name: Scan actual publication tools
+        run: |
+          set -euo pipefail
+          mkdir -p publication-probe/tools
+
+          {
+            cat /etc/os-release
+            docker --version
+            skopeo --version
+            gh --version
+            node --version
+            npm --version
+            npm root --global
+            apt-cache policy skopeo
+          } | tee publication-probe/versions.txt
+
+          for tool in docker skopeo gh; do
+            cp -L "$(command -v "$tool")" "publication-probe/tools/$tool"
+          done
+
+          cp "$RUNNER_TEMP/homecloud-trivy/trivy" publication-probe/tools/trivy
+
+          SCANNER="$RUNNER_TEMP/homecloud-trivy/trivy"
+
+          "$SCANNER" rootfs \
+            --config /dev/null \
+            --ignorefile /dev/null \
+            --ignore-unfixed=false \
+            --scanners vuln \
+            --list-all-pkgs \
+            --format json \
+            --output publication-probe/tools.json \
+            publication-probe/tools
+
+          "$SCANNER" rootfs \
+            --config /dev/null \
+            --ignorefile /dev/null \
+            --ignore-unfixed=false \
+            --scanners vuln \
+            --list-all-pkgs \
+            --format json \
+            --output publication-probe/global-npm.json \
+            "$(npm root --global)"
+
+          STATUS=0
+
+          python3 scripts/ci/scan-policy.py \
+            publication-probe/tools.json --component || STATUS=1
+
+          python3 scripts/ci/scan-policy.py \
+            publication-probe/global-npm.json --component || STATUS=1
+
+          exit "$STATUS"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: publication-probe
+          path: publication-probe/*.json
+          if-no-files-found: warn
