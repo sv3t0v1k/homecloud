@@ -228,6 +228,8 @@ describe('UploadQueue', () => {
     gate.resolve()
     await vi.waitFor(() => expect(state(q, siblingId).state).toBe('completed'))
     await vi.waitFor(() => expect(state(q, cancelId).state).toBe('error'))
+    q.dismissCompleted()
+    expect(q.getSnapshot().map((item) => item.id)).toEqual([cancelId])
     expect(state(q, cancelId).error).toContain('Не удалось подтвердить отмену')
     expect(state(q, cancelId).committedBytes).toBeGreaterThan(0)
     expect(server.sessions.has(state(q, cancelId).uploadId!)).toBe(true)
@@ -239,6 +241,8 @@ describe('UploadQueue', () => {
     await vi.waitFor(() => expect(state(restored, cancelId).state).toBe('cancelled'))
     expect(state(restored, cancelId)).toMatchObject({ committedBytes: 0, percent: 0 })
     expect(server.sessions.has(state(q, cancelId).uploadId!)).toBe(false)
+    restored.dismissCompleted()
+    expect(restored.getSnapshot()).toHaveLength(0)
   })
 
   it('pause interrupts Retry-After wait; Resume retains server notBefore and committed progress', async () => {
@@ -371,9 +375,11 @@ describe('UploadQueue', () => {
     const discovery = q.discover()
     chunkGate.resolve()
     await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(state(q, id)).toMatchObject({ committedBytes: 10, percent: 100, state: 'completed' })
+    q.dismissCompleted()
     discoveryGate.resolve()
     await discovery
-    expect(state(q, id)).toMatchObject({ committedBytes: 10, percent: 100, state: 'completed' })
+    expect(q.getSnapshot()).toHaveLength(0)
   })
 
   it('restores and retains more than 200 locally known sessions without HTTP or file reads', () => {

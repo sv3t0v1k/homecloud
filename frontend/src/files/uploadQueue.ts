@@ -1,3 +1,4 @@
+import { notifyStorageChanged } from '../account/storageChanges'
 import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
 import { ApiError, isUploadCapacityError, isUploadBusyError } from '../api/errors'
@@ -9,17 +10,26 @@ import { hashFileSha256 } from './wholeSha256'
 export type UploadQueueState = 'selected' | 'queued' | 'preparing' | 'hashing' | 'uploading' | 'pausing' | 'paused' |
   'retrying' | 'completing' | 'completed' | 'error' | 'cancelling' | 'cancelled' | 'needs-file'
 
+export const uploadStateLabels: Record<UploadQueueState, string> = {
+  selected: 'Ожидает запуска', queued: 'В очереди', preparing: 'Подготовка загрузки…', hashing: 'Проверяем файл…', uploading: 'Загрузка…',
+  pausing: 'Приостанавливаем после текущей части…', paused: 'Приостановлено', retrying: 'Ожидание повторной попытки…',
+  completing: 'Завершаем сохранение…', completed: 'Файл загружен', error: 'Требуется действие', cancelling: 'Отменяем загрузку…',
+  cancelled: 'Загрузка отменена.', 'needs-file': 'Для докачки выберите исходный файл',
+}
+
 export interface UploadQueueItem {
   id: string
   name: string
   size: number
   parentId?: number
+  destinationPath?: string
   state: UploadQueueState
   committedBytes: number
   hashedBytes?: number
   hashPercent?: number
   percent: number
   needsFile: boolean
+  cancellationPending?: boolean
   error?: string
   uploadId?: string
   completedFile?: FileItem
@@ -96,6 +106,7 @@ export class UploadQueue {
   private storage: Storage | null
   private storageKey: string
   private sequence = 0
+  private dismissedDuringDiscovery = new Set<string>()
   private discovery?: Promise<void>
 
   constructor(ownerId: number, storage?: Storage | null, private transport?: UploadTransport) {
@@ -112,19 +123,22 @@ export class UploadQueue {
   getSnapshot = (): readonly UploadQueueItem[] => this.snapshot
 
   dismissCompleted() {
-    if (this.jobs.size === 0 || [...this.jobs.values()].some((job) => job.view.state !== 'completed')) return
-    this.jobs.clear()
+    for (const [id, job] of this.jobs) {
+      if (!terminal(job) || job.cancellationPending) continue
+      if (this.discovery && job.view.uploadId) this.dismissedDuringDiscovery.add(job.view.uploadId)
+      this.jobs.delete(id)
+    }
     this.publish()
   }
 
-  enqueue(files: File[], parentId?: number, start = true): string[] {
+  enqueue(files: File[], parentId?: number, start = true, destinationPath?: string): string[] {
     if (this.disposed) return []
     const ids = files.map((file) => {
       const id = `local-${Date.now()}-${++this.sequence}`
       const valid = Number.isSafeInteger(file.size) && file.size > 0
       this.jobs.set(id, {
         createKey: this.transport ? crypto.randomUUID() : undefined,
-        view: { id, name: file.name, size: file.size, parentId, state: valid ? (start ? 'queued' : 'selected') : 'error',
+        view: { id, name: file.name, size: file.size, parentId, destinationPath, state: valid ? (start ? 'queued' : 'selected') : 'error',
           committedBytes: 0, percent: 0, needsFile: false,
           error: valid ? undefined : 'Пустые файлы пока не поддерживаются. Размер должен быть положительным.' },
         file, budget: { remainingWaitMs: WAIT_BUDGET_MS }, pauseRequested: false,
@@ -230,7 +244,7 @@ export class UploadQueue {
         if (this.disposed) return
         const sessions = Array.isArray(result) ? result : result.sessions
         for (const session of sessions) {
-          if (!validSession(session)) continue
+          if (!validSession(session) || this.dismissedDuringDiscovery.has(session.uploadId)) continue
           // A delayed list response can predate accepted chunks or finalization.
           // Existing jobs reconcile via their own detail request; discovery only imports.
           if ([...this.jobs.values()].some((entry) => entry.view.uploadId === session.uploadId)) continue
@@ -243,7 +257,7 @@ export class UploadQueue {
         }
         this.publish()
       })
-      .finally(() => { this.discovery = undefined })
+      .finally(() => { this.discovery = undefined; this.dismissedDuringDiscovery.clear() })
     return this.discovery
   }
 
@@ -330,6 +344,7 @@ export class UploadQueue {
           }
         }, job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
         job.creationUncertain = false
+        if (!this.transport) notifyStorageChanged()
         job.view.uploadId = session.uploadId
         // Ambiguous creation responses are recovered by discovery, never replayed.
         job.session = { ...session, filename: file.name, totalSize: file.size, chunkSize,
@@ -389,6 +404,7 @@ export class UploadQueue {
       this.publish()
       const completed = await withChunkRetry(
         () => this.complete(session.uploadId, undefined, (receipt) => {
+          if (!this.transport) notifyStorageChanged()
           job.view.completedFile = receipt
           this.publish()
         }), undefined, 250, job.budget,
@@ -396,6 +412,7 @@ export class UploadQueue {
       // A late Pause/Cancel cannot pretend that a successfully finalized file is still an upload.
       job.cancellationPending = false
       job.view.state = 'completed'
+      if (!this.transport) notifyStorageChanged()
       job.view.completedFile = completed
       job.view.committedBytes = file.size
       job.file = undefined
@@ -466,6 +483,7 @@ export class UploadQueue {
           deadline === undefined ? undefined : Math.max(1, deadline - Date.now())),
           control?.signal, 250, replayBudget)
         job.view.state = 'completed'
+        if (!this.transport) notifyStorageChanged()
         job.view.completedFile = completed
         job.view.committedBytes = job.view.size
         job.file = undefined
@@ -525,6 +543,7 @@ export class UploadQueue {
           ])
         } finally { window.clearTimeout(timeout); control.abort() }
       }
+      if (job.view.uploadId && !this.transport) notifyStorageChanged()
       job.view.state = 'cancelled'
       // Confirmed abort deletes accepted chunks; they are no longer durable progress.
       job.view.committedBytes = 0
@@ -553,7 +572,7 @@ export class UploadQueue {
     this.snapshot = [...this.jobs.values()].map((job) => {
       job.view.hashPercent = Math.min(100, Math.floor((job.view.hashedBytes ?? 0) / job.view.size * 100) || 0)
       job.view.percent = job.view.state === 'completed' ? 100 : Math.min(99, Math.floor(job.view.committedBytes / job.view.size * 100) || 0)
-      return { ...job.view }
+      return { ...job.view, cancellationPending: job.cancellationPending }
     })
     const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => job.view.uploadId && !terminal(job))
       .map((job) => ({ id: job.view.id, name: job.view.name, size: job.view.size, parentId: job.view.parentId,

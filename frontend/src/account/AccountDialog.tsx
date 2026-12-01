@@ -1,12 +1,13 @@
 import { Icon } from '../ui/Icon'
 import { InitialsAvatar } from '../ui/InitialsAvatar'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
-import { formatBytes, storagePercent } from '../ui/formatBytes'
+import { formatBytes, remainingBytes, storagePercent } from '../ui/formatBytes'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { useSession } from '../auth/SessionContext'
 import { ApiError } from '../api/errors'
 import { safeOperationError } from '../files/operationErrors'
+import { observeStorageChanges } from './storageChanges'
 import { changePassword, getStorageInfo, updateProfile, type StorageInfo } from './api'
 import { UpdatesSection } from './UpdatesSection'
 import { UsersSection } from './UsersSection'
@@ -49,6 +50,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
     })
     return () => controller.abort()
   }, [refresh])
+  useEffect(() => observeStorageChanges(() => setRefresh((value) => value + 1)), [])
   function setMutationBusy(value: boolean) {
     lock.current = value
     setBusy(value)
@@ -162,7 +164,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
         </section>
         ) : null}
         {activeSection === 'storage' ? (
-        <section aria-label="Хранилище" className="account-section"><h3>Хранилище</h3>{storage ? <><p>Использовано {formatBytes(storage.storageUsed)} из {formatBytes(storage.storageQuota)}. Файлов: {storage.fileCount}. Папок: {storage.folderCount}.</p>{showReserved ? <p>Ещё {formatBytes(storage.storageReserved)} зарезервировано активными загрузками и копированиями.</p> : null}{percent !== null ? <progress aria-label="Использование хранилища" className="upload-progress-bar" max={100} value={percent} /> : null}</> : !storageError ? <p role="status">Получаем информацию о хранилище…</p> : null}{storageError ? <><p role="alert">{storageError}</p><button className="button button--ghost" onClick={() => setRefresh((value) => value + 1)} type="button">Повторить загрузку квоты</button></> : null}</section>
+        <section aria-label="Хранилище" className="account-section"><h3>Хранилище</h3>{storage ? <><p>Свободно {formatBytes(storage.storageAvailable ?? remainingBytes(storage.storageQuota, storage.storageUsed, storage.storageReserved))}. Использовано {formatBytes(storage.storageUsed)} из {formatBytes(storage.storageQuota)}. Файлов: {storage.fileCount}. Папок: {storage.folderCount}.</p>{showReserved ? <p>Ещё {formatBytes(storage.storageReserved)} зарезервировано активными загрузками и копированиями.</p> : null}{percent !== null ? <progress aria-label="Использование хранилища" className="upload-progress-bar" max={100} value={percent} /> : null}</> : !storageError ? <p role="status">Получаем информацию о хранилище…</p> : null}{storageError ? <><p role="alert">{storageError}</p><button className="button button--ghost" onClick={() => setRefresh((value) => value + 1)} type="button">Повторить загрузку квоты</button></> : null}</section>
         ) : null}
         <UpdatesSection
           visible={activeSection === 'updates'}

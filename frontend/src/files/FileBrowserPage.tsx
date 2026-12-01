@@ -9,14 +9,14 @@ import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 
 import { ApiError } from '../api/errors'
-import { apiRequest } from '../api/client'
+import { DestinationBranch } from './DestinationBranch'
 import type { FileItem, FolderContents, FolderItem } from '../types/files'
 import { copyFile, createFolder, getFolder, getFolderContents, moveFile, moveFolder, moveToTrash, renameFile, renameFolder, restoreTrashItem } from './api'
 import { downloadOriginalFile, downloadSelectionArchive } from './download'
 import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from './fileBatch'
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
-import { localFileReadError, UploadQueue, type UploadQueueItem } from './uploadQueue'
+import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem } from './uploadQueue'
 import { formatEta, UploadSpeedTracker } from './uploadSpeed'
 import {
   ShareDialog,
@@ -147,6 +147,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
 
   const readyPage = page.status === 'ready' && page.folderId === folderId ? page : null
   const crumbs = readyPage ? readyPage.crumbs : readStateCrumbs(location.state)
+  const directoryPath = ['Мои файлы', ...crumbs.map((folder) => folder.name)].join(' / ')
   const title = crumbs[crumbs.length - 1]?.name ?? 'Мои файлы'
 
   function openFolder(folder: FolderItem) {
@@ -184,7 +185,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
         collectionLock.current = true; setCollecting(true); setDropError(null)
         const target = folderId ?? undefined
         void droppedEntries(event.dataTransfer.items ?? [] as unknown as DataTransferItemList, event.dataTransfer.files)
-          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }))
+          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath))
           .catch((cause: unknown) => { if (alive.current) setDropError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить дерево папки. Уже добавленные объекты сохранены. Проверьте папку перед повтором.')) })
           .finally(() => { collectionLock.current = false; if (alive.current) setCollecting(false) })
       }}>
@@ -255,6 +256,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
           <UploadControl
             enabled={readyPage !== null}
             queue={queue}
+            destinationPath={directoryPath}
             onUploaded={() => setReloadKey((key) => key + 1)}
             parentId={folderId ?? undefined}
           />
@@ -280,7 +282,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
         <DirectoryAccessState message="У вас нет доступа к этой папке." />
       ) : null}
       {readyPage ? (
-        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentFolderId={readyPage.folderId} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey} locationKey={location.key} dropLock={dropLock}
+        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentPath={readyPage.crumbs} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey} locationKey={location.key} dropLock={dropLock}
           motionHistory={motionHistory}
           motionPath={`/${readyPage.crumbs.map(crumb => crumb.id).join('/')}`}
         /></>
@@ -395,11 +397,11 @@ function SortableTh({ column, label, sort, onSort }: { column: SortKey; label: s
 }
 
 function DirectoryTable({
-  contents, currentFolderId, onChanged, onOpenFolder,
+  contents, currentPath, onChanged, onOpenFolder,
   locatedKey, locationKey, motionHistory, motionPath, dropLock,
 }: {
   contents: FolderContents
-  currentFolderId: number | null
+  currentPath: Crumb[]
   onChanged(removed?: FileTarget[]): void
   onOpenFolder(folder: FolderItem): void
   locatedKey?: string
@@ -1148,7 +1150,7 @@ function DirectoryTable({
           y={menuState.y}
         />
       ) : null}
-      {action ? <OperationDialog action={action} busy={pending} currentFolderId={currentFolderId} error={error} onClose={() => { setAction(null); setError(null) }} onSubmit={mutate} /> : null}
+      {action ? <OperationDialog key={`${action.kind}-${action.item.id}-${action.action}`} action={action} busy={pending} currentPath={currentPath} error={error} onClose={() => { setAction(null); setError(null) }} onSubmit={mutate} /> : null}
     </div>
   )
 }
@@ -1228,109 +1230,28 @@ function SmallDialog({ title, children, onClose }: { title: string; children: Re
   )
 }
 
-function OperationDialog({ action, busy, currentFolderId, error, onClose, onSubmit }: { action: ItemAction; busy: boolean; currentFolderId: number | null; error: string | null; onClose(): void; onSubmit(name: string, destination: string): Promise<void> }) {
+function OperationDialog({ action, busy, currentPath, error, onClose, onSubmit }: { action: ItemAction; busy: boolean; currentPath: Crumb[]; error: string | null; onClose(): void; onSubmit(name: string, destination: string): Promise<void> }) {
   const [name, setName] = useState(action.item.name)
-  const [destination, setDestination] = useState(action.action === 'copy' ? String(currentFolderId ?? '') : '')
+  const [path, setPath] = useState<Crumb[]>(action.action === 'copy' ? currentPath : [])
+  const destination = path[path.length - 1]?.id ?? null
   const [validation, setValidation] = useState<string | null>(null)
-  const [destinations, setDestinations] = useState<Array<{ id: number; name: string; parentId: number | null; depth: number }>>([])
-  const [collapsed, setCollapsed] = useState<Set<number>>(new Set())
-  const [destinationLoading, setDestinationLoading] = useState(true)
-  const [destinationError, setDestinationError] = useState<string | null>(null)
-  const [destinationReload, setDestinationReload] = useState(0)
-  useEffect(() => {
-    if (action.action !== 'move' && action.action !== 'copy') return
-    const controller = new AbortController()
-    setDestinationLoading(true)
-    setDestinationError(null)
-    async function load() {
-      const options: Array<{ id: number; name: string; parentId: number | null; depth: number }> = []
-      const visited = new Set<number>()
-      async function walk(parentId: number | undefined, depth: number) {
-        const folders = await apiRequest<FolderItem[]>({ method: 'GET', url: '/files/folders', params: parentId === undefined ? undefined : { parentId }, signal: controller.signal })
-        for (const folder of folders) {
-          if (visited.has(folder.id)) continue
-          visited.add(folder.id)
-          // Do not offer the moved folder or any part of its subtree.
-          if (action.kind === 'folder' && folder.id === action.item.id) continue
-          options.push({ id: folder.id, name: folder.name, parentId: parentId ?? null, depth })
-          await walk(folder.id, depth + 1)
-        }
-      }
-      await walk(undefined, 0)
-      if (!controller.signal.aborted) setDestinations(options)
-    }
-    void load().catch((cause: unknown) => {
-      if (!controller.signal.aborted) setDestinationError(safeOperationError(cause, 'Не удалось загрузить папки назначения.'))
-    }).finally(() => { if (!controller.signal.aborted) setDestinationLoading(false) })
-    return () => controller.abort()
-  }, [action.action, action.kind, action.item.id, destinationReload])
   const titles = { rename: 'Переименовать', move: 'Переместить', copy: 'Копировать', trash: 'Переместить в корзину' }
   const selecting = action.action === 'move' || action.action === 'copy'
-  const childCounts = new Map<number, number>()
-  for (const node of destinations) {
-    if (node.parentId !== null) childCounts.set(node.parentId, (childCounts.get(node.parentId) ?? 0) + 1)
-  }
-  const visibleDestinations: typeof destinations = []
-  const hiddenBelow: number[] = []
-  for (const node of destinations) {
-    while (hiddenBelow.length > 0 && node.depth <= hiddenBelow[hiddenBelow.length - 1]) hiddenBelow.pop()
-    if (hiddenBelow.length > 0) continue
-    visibleDestinations.push(node)
-    if (collapsed.has(node.id)) hiddenBelow.push(node.depth)
-  }
-  const destinationControlsDisabled = busy || destinationLoading || destinationError !== null
-  function toggleCollapsed(id: number) {
-    setCollapsed((previous) => {
-      const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-  return <SmallDialog title={titles[action.action]} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); if (busy || (selecting && (destinationLoading || destinationError))) return; if (action.action === 'rename' && (!name.trim() || name.trim().length > 255)) { setValidation('Введите название от 1 до 255 символов.'); return } setValidation(null); void onSubmit(name.trim(), destination) }}>
+  return <SmallDialog title={titles[action.action]} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); if (busy) return; if (action.action === 'rename' && (!name.trim() || name.trim().length > 255)) { setValidation('Введите название от 1 до 255 символов.'); return } setValidation(null); void onSubmit(name.trim(), String(destination ?? '')) }}>
     <p className="muted dialog-item-name">{action.item.name}</p>
     {action.action === 'rename' ? <label className="field">Новое название<input className="input" disabled={busy} maxLength={255} onChange={(event) => { setName(event.target.value); setValidation(null) }} value={name} /></label> : null}
     {selecting ? <div className="field">
       <span className="field-label" id="destination-tree-label">Папка назначения</span>
-      <div aria-busy={destinationLoading} aria-labelledby="destination-tree-label" className="folder-tree" role="group">
-        <button
-          aria-pressed={destination === ''}
-          className={`folder-tree-option folder-tree-root${destination === '' ? ' is-selected' : ''}`}
-          disabled={destinationControlsDisabled}
-          onClick={() => setDestination('')}
-          type="button"
-        >Мои файлы</button>
-        {visibleDestinations.map((node) => {
-          const hasChildren = (childCounts.get(node.id) ?? 0) > 0
-          const isCollapsed = collapsed.has(node.id)
-          const selected = destination === String(node.id)
-          return <div className="folder-tree-row" key={node.id} style={{ paddingLeft: `${node.depth * 18}px` }}>
-            {hasChildren
-              ? <button
-                  aria-expanded={!isCollapsed}
-                  aria-label={`${isCollapsed ? 'Развернуть' : 'Свернуть'}: ${node.name}`}
-                  className="folder-tree-toggle"
-                  disabled={destinationControlsDisabled}
-                  onClick={() => toggleCollapsed(node.id)}
-                  type="button"
-                ><Icon name="chevron" /></button>
-              : <span aria-hidden="true" className="folder-tree-spacer" />}
-            <button
-              aria-pressed={selected}
-              className={`folder-tree-option${selected ? ' is-selected' : ''}`}
-              disabled={destinationControlsDisabled}
-              onClick={() => setDestination(String(node.id))}
-              type="button"
-            >{node.name}</button>
-          </div>
-        })}
+      <p className="muted" role="status">Выбрано: {['Мои файлы', ...path.map((folder) => folder.name)].join(' / ')}</p>
+      <div aria-labelledby="destination-tree-label" className="folder-tree" role="group">
+        <button aria-pressed={destination === null} className={`folder-tree-option folder-tree-root${destination === null ? ' is-selected' : ''}`}
+          disabled={busy} onClick={() => setPath([])} type="button">Мои файлы</button>
+        <DestinationBranch path={[]} selected={destination} excluded={action.kind === 'folder' ? action.item.id : undefined} busy={busy} onSelect={setPath} />
       </div>
     </div> : null}
-    {selecting && destinationLoading ? <p role="status">Загружаем папки назначения…</p> : null}
-    {selecting && destinationError ? <p className="inline-alert" role="alert">{destinationError} <button className="text-link" onClick={() => setDestinationReload((value) => value + 1)} type="button">Повторить</button></p> : null}
     {action.action === 'trash' ? <p>{action.kind === 'folder' ? 'Папка и её содержимое попадут в корзину.' : 'Файл попадёт в корзину.'} Вы сможете восстановить их позже.</p> : null}
     {validation || error ? <p className="inline-alert" role="alert">{validation || error}</p> : null}
-    <div className="dialog-actions"><button className="button button--ghost" onClick={onClose} type="button">{busy ? 'Закрыть' : 'Отмена'}</button><button className={action.action === 'trash' ? 'button button--danger' : 'button button--primary'} disabled={busy || (selecting && (destinationLoading || destinationError !== null))} type="submit">{busy ? 'Выполняется…' : titles[action.action]}</button></div>
+    <div className="dialog-actions"><button className="button button--ghost" onClick={onClose} type="button">{busy ? 'Закрыть' : 'Отмена'}</button><button className={action.action === 'trash' ? 'button button--danger' : 'button button--primary'} disabled={busy} type="submit">{busy ? 'Выполняется…' : titles[action.action]}</button></div>
   </form></SmallDialog>
 }
 
@@ -1373,7 +1294,7 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
     </DirectoryMotionContext.Provider>
 }
 
-function UploadControl({ enabled, parentId, onUploaded, queue }: { enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
+function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const [createOpen, setCreateOpen] = useState(false)
   const [createBusy, setCreateBusy] = useState(false)
@@ -1394,7 +1315,7 @@ function UploadControl({ enabled, parentId, onUploaded, queue }: { enabled: bool
   async function add(entries: Parameters<typeof enqueueTree>[0], target = parentId) {
     if (busy.current || !enabled) return
     busy.current = true; setCollecting(true); setTreeError(null)
-    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded) }
+    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath) }
     catch (cause) { if (alive.current) setTreeError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить папку. Уже добавленные объекты сохранены. Проверьте результат перед повтором.')) }
     finally { busy.current = false; if (alive.current) setCollecting(false) }
   }
@@ -1430,25 +1351,23 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const [collapsed, setCollapsed] = useState(false)
   const problems = items.filter((item) => item.state === 'error' || item.needsFile).length
-  const completedCount = items.filter(
-    item => item.state === 'completed',
-  ).length
-
-  const allCompleted = items.length > 0 &&
-    completedCount === items.length
+  const terminalCount = items.filter((item) => item.state === 'completed' || item.state === 'cancelled').length
+  const outstanding = items.length - terminalCount
+  const summary = `Завершено: ${terminalCount} · Осталось: ${outstanding}`
+  const destinations = useUploadDestinations(items)
   return <>
     {items.length ? <div
       className="upload-manager liquid-upload-dock"
       aria-label="Загрузки"
       data-collapsed={collapsed ? 'true' : 'false'}
-      data-completed={allCompleted ? 'true' : 'false'}
+      data-completed={outstanding === 0 ? 'true' : 'false'}
     >
       <div className="upload-manager-header">
         <button
           className="button button--ghost upload-summary"
           aria-expanded={!collapsed}
           aria-controls="upload-list"
-          aria-label={`Загрузки · ${completedCount}/${items.length}${problems ? ` · Требуют внимания: ${problems}` : ''} · ${collapsed ? 'Развернуть' : 'Свернуть'}`}
+          aria-label={`Загрузки · ${summary}${problems ? ` · Требуют внимания: ${problems}` : ''} · ${collapsed ? 'Развернуть' : 'Свернуть'}`}
           onClick={() => setCollapsed(value => !value)}
           type="button"
         >
@@ -1459,9 +1378,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
           <span className="upload-dock-heading">
             <strong>Загрузки</strong>
             <span className="upload-dock-subtitle">
-              {allCompleted
-                ? 'Все файлы загружены'
-                : `${completedCount} из ${items.length} файлов`}
+              {summary}
             </span>
             {problems ? (
               <span className="upload-dock-warning">
@@ -1475,33 +1392,47 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
           </span>
         </button>
 
-        {allCompleted ? (
-          <div className="upload-dismiss-slot">
-            <LiquidCloseButton
-              aria-label="Закрыть"
-              className="upload-dismiss"
-              onClick={() => queue.dismissCompleted()}
-            />
-          </div>
+        {terminalCount > 0 ? (
+          <button type="button" className="button button--ghost" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
         ) : null}
       </div>
       <div id="upload-list" hidden={collapsed}>
-      <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} />)}</ul>
+      <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
       </div>
     </div> : null}
   </>
 }
 
-const uploadStateLabels: Record<UploadQueueItem['state'], string> = {
-  selected: 'Ожидает запуска', queued: 'В очереди', preparing: 'Подготовка загрузки…', hashing: 'Вычисление SHA-256…', uploading: 'Загрузка…',
-  pausing: 'Приостанавливаем после текущей части…', paused: 'Приостановлено', retrying: 'Ожидание повторной попытки…',
-  completing: 'Финализация файла на HDD…', completed: 'Файл загружен', error: 'Требуется действие', cancelling: 'Отменяем загрузку…',
-  cancelled: 'Загрузка отменена.', 'needs-file': 'Для докачки выберите исходный файл',
+function useUploadDestinations(items: readonly UploadQueueItem[]) {
+  // Local jobs carry their captured path. Restored sessions only carry an ID.
+  const folderIds = [...new Set(items.flatMap((item) => item.parentId !== undefined && !item.destinationPath ? [item.parentId] : []))].sort((a, b) => a - b).join(',')
+  const names = useRef(new Map<number, string>())
+  const [paths, setPaths] = useState<Map<number, string>>(() => new Map())
+  useEffect(() => {
+    const controller = new AbortController()
+    async function resolve() {
+      for (const id of folderIds.split(',').filter(Boolean).map(Number)) {
+        if (controller.signal.aborted || names.current.size >= 32) return
+        if (names.current.has(id)) continue
+        let label = `Папка №${id}`
+        try {
+          const folder = await getFolder(id, controller.signal)
+          if (folder.id === id && folder.name) label = `${folder.name} · №${id}`
+        } catch { /* Missing or inaccessible destinations retain their number. */ }
+        if (controller.signal.aborted) return
+        names.current.set(id, label)
+        setPaths(new Map(names.current))
+      }
+    }
+    void resolve()
+    return () => controller.abort()
+  }, [folderIds])
+  return paths
 }
 
-function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue }) {
+function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
   const canPause = ['queued', 'preparing', 'hashing', 'uploading', 'retrying'].includes(item.state)
-  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile
+  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile && !item.cancellationPending
   const canCancel = !['completed', 'cancelled', 'cancelling', 'completing'].includes(item.state)
   const [reselectionError, setReselectionError] = useState<string | null>(null)
   const speedTrackerRef = useRef<UploadSpeedTracker | null>(null)
@@ -1520,6 +1451,7 @@ function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue 
   return <li
       className="upload-queue-item"
       aria-label={`Загрузка: ${item.name}`}
+      aria-describedby={`upload-destination-${item.id}`}
       data-upload-state={item.state}
       data-needs-file={item.needsFile ? 'true' : undefined}
     >
@@ -1533,9 +1465,10 @@ function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue 
 
       <div className="upload-file-copy">
         <strong title={item.name}>{item.name}</strong>
+        <small className="muted" id={`upload-destination-${item.id}`} title={destination}>Куда: {destination}</small>
         <div className="upload-file-statusline">
           <span className="muted" role="status">
-            {uploadStateLabels[item.state]}
+            {item.cancellationPending && item.state === 'error' ? 'Повторите отмену' : uploadStateLabels[item.state]}
           </span>
           {completed ? (
             <span className="upload-file-size">
@@ -1578,7 +1511,7 @@ function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue 
     <div className="state-actions">
       {canPause ? <button aria-label={`Пауза: ${item.name}`} className="button button--ghost" onClick={() => queue.pause(item.id)} type="button">Пауза</button> : null}
       {canResume ? <button aria-label={`Продолжить: ${item.name}`} className="button button--ghost" onClick={() => queue.resume(item.id)} type="button">{item.state === 'error' && !item.uploadId ? 'Повторить загрузку' : 'Продолжить'}</button> : null}
-      {item.needsFile ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
+      {item.needsFile && !item.cancellationPending ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
       {canCancel ? <button aria-label={`Отменить загрузку: ${item.name}`} className="button button--ghost" onClick={() => queue.cancel(item.id)} type="button">Отменить загрузку</button> : null}
     </div>
   </li>

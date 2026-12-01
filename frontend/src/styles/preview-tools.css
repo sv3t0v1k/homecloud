@@ -99,3 +99,26 @@
     max-height: 60vh;
   }
 }
+
+.ux-v2 .preview-dialog .preview-content[data-recovery='true'] {
+  flex-direction: column;
+  gap: var(--space-3);
+  height: auto;
+  min-height: 160px;
+}
+
+.ux-v2 .preview-dialog > .dialog-header:has(.preview-nav) {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--space-2);
+}
+
+.ux-v2 .preview-dialog .preview-title {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .ux-v2 .preview-dialog .preview-heading {
+    flex-direction: column;
+    gap: 2px;
+  }
+}

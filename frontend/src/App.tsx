@@ -266,7 +266,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
-        {session.status === 'authenticated' ? <QuotaBadge /> : null}
+        {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button
             aria-label={`Открыть аккаунт: ${session.user.name}`}

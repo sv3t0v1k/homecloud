@@ -341,7 +341,8 @@ h1, h2, h3, h4, p { margin-top: 0; }
 .public-share-password { margin-top: 24px; }
 .public-share-password .input { font-size: 16px; }
 .public-share-folder { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--divider); }
-.public-share-navigation { display: flex; flex-wrap: wrap; gap: 8px; }
+.public-share-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.public-current-folder { min-width: 0; overflow-wrap: anywhere; }
 .public-share-items { padding: 0; list-style: none; margin-block: 16px; }
 .public-share-item { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding-block: 16px; border-bottom: 1px solid var(--divider); }
 .public-share-item-copy { min-width: 0; flex: 1 1 150px; display: grid; overflow-wrap: anywhere; }

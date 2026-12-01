@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
 import { apiClient } from '../api/client'
-import { FileBrowserPage } from './FileBrowserPage'
+import { FileBrowserPage, UploadQueueProvider } from './FileBrowserPage'
 import { ITEMS_MIME } from './dragItems'
 
 describe('FileBrowserPage', () => {
@@ -345,17 +345,38 @@ describe('FileBrowserPage', () => {
       'data-upload-state', 'completed',
     )
     expect(completedCard).toHaveTextContent('· 4 Б')
+    expect(completedCard).toHaveTextContent('Куда: Мои файлы / ')
 
     expect(screen.getByRole('progressbar', {
       name: 'Прогресс: new.png',
     })).toHaveAttribute('value', '100')
     expect(screen.queryByText(/Принято сервером:/)).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Закрыть' }))
+    await user.click(screen.getByRole('button', { name: 'Очистить завершённые' }))
     expect(screen.queryByLabelText('Загрузки')).not.toBeInTheDocument()
     expect(await screen.findByRole('button', { name: 'new.png' })).toBeInTheDocument()
     expect(sessionPayloads).toEqual([{ filename: 'new.png', totalSize: 4, chunkSize: 10 * 1024 * 1024, parentId: 9 }])
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), selected)
     await waitFor(() => expect(sessionPayloads).toHaveLength(2))
+  })
+
+  it('resolves each restored destination once and keeps identical filenames distinguishable', async () => {
+    const lookups: string[] = []
+    const storageKey = 'homecloud.uploads.v1.owner.971'
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/uploads/sessions') return ok(config, [71, 72, 71].map((parentId, index) => ({
+        parentId, uploadId: `session-${index}`, filename: 'report.txt', totalSize: 1, totalChunks: 1, chunkSize: 10, uploadedSize: 0,
+      })))
+      lookups.push(config.url!)
+      if (config.url === '/files/folders/71') return ok(config, folder(71, 'Архив', 90))
+      throw responseFailure(config, 404)
+    }
+    const view = render(<UploadQueueProvider ownerId={971}><span /></UploadQueueProvider>)
+    try {
+      await waitFor(() => expect(screen.getAllByText('Куда: Архив · №71')).toHaveLength(2))
+      expect(screen.getByText('Куда: Папка №72')).toBeVisible()
+      expect(lookups).toEqual(['/files/folders/71', '/files/folders/72'])
+      expect(localStorage.getItem(storageKey)).not.toContain('Архив')
+    } finally { view.unmount(); localStorage.removeItem(storageKey) }
   })
 
   it('accepts a mixed multi-select batch and isolates an empty-file failure', async () => {
@@ -390,8 +411,10 @@ describe('FileBrowserPage', () => {
     for (const name of names) await waitFor(() => expect(screen.getByRole('listitem', { name: `Загрузка: ${name}` })).toHaveTextContent('Файл загружен'))
     expect(createdNames.sort()).toEqual([...names].sort())
     expect(screen.getByRole('alert')).toHaveTextContent('Пустые файлы пока не поддерживаются')
-    expect(screen.queryByRole('button', { name: 'Закрыть' })).not.toBeInTheDocument()
     expect(screen.getByRole('progressbar', { name: 'Прогресс: artifact.bin' })).toHaveAttribute('value', '100')
+    await user.click(screen.getByRole('button', { name: 'Очистить завершённые' }))
+    expect(screen.getByRole('listitem', { name: 'Загрузка: empty.bin' })).toBeVisible()
+    expect(screen.queryByRole('listitem', { name: 'Загрузка: artifact.bin' })).not.toBeInTheDocument()
   })
 
   it('drops multiple files into the current folder queue and prevents browser navigation', async () => {
@@ -497,15 +520,47 @@ describe('FileBrowserPage', () => {
     const user = userEvent.setup()
     await chooseAction(user, 'inside.txt', 'Переместить')
     const firstTree = await screen.findByRole('group', { name: 'Папка назначения' })
-    await waitFor(() => expect(within(firstTree).getByRole('button', { name: 'Deep' })).toBeEnabled())
+    expect(within(firstTree).queryByRole('button', { name: 'Deep' })).toBeNull()
+    await user.click(await within(firstTree).findByRole('button', { name: 'Развернуть: Sibling' }))
     await user.click(within(firstTree).getByRole('button', { name: 'Deep' }))
     await user.click(screen.getByRole('button', { name: 'Переместить' }))
     await waitFor(() => expect(mutations).toContainEqual({ targetParentId: 10 }))
     await chooseAction(user, 'Moving', 'Переместить')
     const secondTree = await screen.findByRole('group', { name: 'Папка назначения' })
-    await within(secondTree).findByRole('button', { name: 'Deep' })
+    await user.click(await within(secondTree).findByRole('button', { name: 'Развернуть: Source' }))
+    await within(secondTree).findByText('В папке «Source» нет доступных подпапок.')
     expect(within(secondTree).queryByRole('button', { name: 'Moving' })).not.toBeInTheDocument()
     expect(within(secondTree).queryByRole('button', { name: 'Child' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the selected destination usable while a different branch fails and retries locally', async () => {
+    const reads: (number | undefined)[] = []
+    let fail = true
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files') return ok(config, [file(1, 'source.txt', 5)])
+      if (config.url === '/files/folders') {
+        const parent = config.params?.parentId
+        reads.push(parent)
+        if (!parent) return ok(config, [folder(2, 'Снимки', null), folder(3, 'Архив', null)])
+        if (parent === 3 && fail) throw serverError(config)
+        return ok(config, [folder(4, 'Весна', 3)])
+      }
+      throw new Error('unexpected request')
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    await chooseAction(user, 'source.txt', 'Копировать')
+    const dialog = within(screen.getByRole('dialog'))
+    await user.click(await dialog.findByRole('button', { name: 'Снимки' }))
+    const before = reads.length
+    await user.click(dialog.getByRole('button', { name: 'Развернуть: Архив' }))
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Архив')
+    expect(dialog.getByText('Выбрано: Мои файлы / Снимки')).toBeVisible()
+    expect(dialog.getByRole('button', { name: 'Копировать' })).toBeEnabled()
+    fail = false
+    await user.click(dialog.getByRole('button', { name: 'Повторить' }))
+    expect(await dialog.findByRole('button', { name: 'Весна' })).toBeEnabled()
+    expect(reads.slice(before)).toEqual([3, 3])
   })
 
   it.each([

@@ -1,10 +1,29 @@
 import { AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { observeStorageChanges } from '../account/storageChanges'
+import { runFileBatch } from './fileBatch'
 import { apiClient } from '../api/client'
 import { copyFile, createFolder, emptyTrash, getTrash, moveFolder, moveToTrash, permanentlyDelete, renameFile, restoreTrashItem } from './api'
 
 describe('file operation API contracts', () => {
   afterEach(() => { apiClient.defaults.adapter = undefined })
+
+  it('refreshes quota once when a batch succeeds partially', async () => {
+    vi.useFakeTimers()
+    const onChange = vi.fn()
+    const stop = observeStorageChanges(onChange)
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/3/permanent') throw new Error('unavailable')
+      return ok(config, {})
+    }
+    try {
+      const result = await runFileBatch([1, 2, 3].map((id) => ({ kind: 'file' as const, id })), (item) => permanentlyDelete(item.kind, item.id))
+      expect(result.succeeded).toHaveLength(2)
+      expect(result.failed?.item.id).toBe(3)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(onChange).toHaveBeenCalledTimes(1)
+    } finally { stop(); vi.useRealTimers() }
+  })
 
   it('uses FolderEntity ids and exact mutation payloads', async () => {
     const requests: Array<{ method?: string; url?: string; data?: unknown }> = []

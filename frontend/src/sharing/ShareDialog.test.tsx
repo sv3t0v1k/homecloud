@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { useState } from 'react'
@@ -51,6 +51,10 @@ describe('ShareDialog', () => {
     await user.click(screen.getByRole('button', { name: 'Создать ссылку' }))
 
     expect(await screen.findByText('Ссылка создана.')).toBeInTheDocument()
+    const result = screen.getByRole('region', { name: 'Новая ссылка' })
+    expect(within(result).getByRole('button', { name: 'Копировать ссылку' })).toHaveFocus()
+    expect(within(result).getByRole('button', { name: 'Копировать ссылку' })).toHaveClass('button--primary')
+    expect(within(result).getByRole('button', { name: 'Открыть' })).toHaveClass('button--ghost')
     expect(payloads).toEqual([{ fileId: 12, isFolder: false, expiresInDays: 30, password: 'secret phrase', maxDownloads: 4 }])
     expect(screen.getByLabelText('Пароль (необязательно)')).toHaveValue('')
     expect(screen.queryByText('secret phrase')).not.toBeInTheDocument()

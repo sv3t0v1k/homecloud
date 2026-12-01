@@ -330,13 +330,14 @@
 
 .liquid-upload-dock .upload-manager-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
 
 /* A real disclosure button with a compact visual chevron. */
 .liquid-upload-dock .upload-summary {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
 
   display: flex;
@@ -569,6 +570,10 @@ and (min-width: 601px) {
   min-width: 0;
   flex: 1;
   gap: 4px;
+}
+
+.liquid-upload-dock .upload-file-copy small {
+  overflow-wrap: anywhere;
 }
 
 .liquid-upload-dock .upload-file-statusline {

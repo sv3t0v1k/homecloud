@@ -1,3 +1,4 @@
+import { notifyStorageChanged } from '../account/storageChanges'
 import { apiRequest } from '../api/client'
 import type { FileItem, FolderContents, FolderItem, TrashContents } from '../types/files'
 
@@ -21,8 +22,13 @@ export function getFolder(folderId: number, signal?: AbortSignal) {
   })
 }
 
+function confirmedMutation<T>(result: T): T {
+  notifyStorageChanged()
+  return result
+}
+
 export function createFolder(name: string, parentId?: number) {
-  return apiRequest<FileItem & { folderId: number }>({ method: 'POST', url: '/files/folders', data: { name, ...(parentId === undefined ? {} : { parentId }) } })
+  return apiRequest<FileItem & { folderId: number }>({ method: 'POST', url: '/files/folders', data: { name, ...(parentId === undefined ? {} : { parentId }) } }).then(confirmedMutation)
 }
 
 export function renameFile(id: number, name: string) {
@@ -42,12 +48,12 @@ export function moveFolder(id: number, parentId: number | null) {
 }
 
 export function copyFile(id: number, targetParentId?: number) {
-  return apiRequest<FileItem>({ method: 'POST', url: `/files/${id}/copy`, data: targetParentId === undefined ? {} : { targetParentId } })
+  return apiRequest<FileItem>({ method: 'POST', url: `/files/${id}/copy`, data: targetParentId === undefined ? {} : { targetParentId } }).then(confirmedMutation)
 }
 
 export function moveToTrash(kind: 'file' | 'folder', id: number) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}` })
+  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}` }).then(confirmedMutation)
 }
 
 export function getTrash(signal?: AbortSignal) {
@@ -56,14 +62,14 @@ export function getTrash(signal?: AbortSignal) {
 
 export function restoreTrashItem(kind: 'file' | 'folder', id: number) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'POST', url: `${prefix}/${id}/restore` })
+  return apiRequest<{ message: string }>({ method: 'POST', url: `${prefix}/${id}/restore` }).then(confirmedMutation)
 }
 
 export function permanentlyDelete(kind: 'file' | 'folder', id: number) {
   const prefix = kind === 'folder' ? '/files/folders' : '/files'
-  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}/permanent` })
+  return apiRequest<{ message: string }>({ method: 'DELETE', url: `${prefix}/${id}/permanent` }).then(confirmedMutation)
 }
 
 export function emptyTrash() {
-  return apiRequest<{ message: string }>({ method: 'POST', url: '/files/empty-trash' })
+  return apiRequest<{ message: string }>({ method: 'POST', url: '/files/empty-trash' }).then(confirmedMutation)
 }
