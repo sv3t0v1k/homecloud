@@ -81,9 +81,28 @@ jobs:
             go mod download -json go.podman.io/skopeo@v1.25.1 \
               > "$GITHUB_WORKSPACE/release-environment/skopeo-module.json"
 
-            go install -trimpath \
+            source=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["Sum"]=="h1:nBWldHLD/l3CDIDeNb1g65Da52I4YmyUFTbMHBmdJmQ="; assert m["GoModSum"]=="h1:XW7/MBxUWyG3TjQwl7y1dohh5HxOkkC4BaFxQYhCcWs="; print(m["Dir"])' "$GITHUB_WORKSPACE/release-environment/skopeo-module.json")
+
+            cp -R "$source" "$work/skopeo-src"
+            cd "$work/skopeo-src"
+            chmod u+w . go.mod go.sum
+
+            evidence="$GITHUB_WORKSPACE/release-environment"
+
+            go list -mod=mod -m all > "$evidence/skopeo-modules-before.txt"
+
+            go get github.com/go-jose/go-jose/v4@v4.1.6 golang.org/x/net@v0.62.0
+
+            go build -mod=readonly -trimpath -buildvcs=false \
               -tags 'exclude_graphdriver_btrfs containers_image_openpgp' \
-              go.podman.io/skopeo/cmd/skopeo@v1.25.1
+              -o "$work/bin/skopeo" ./cmd/skopeo
+
+            go mod verify
+            go list -mod=readonly -m all > "$evidence/skopeo-modules-after.txt"
+
+            cp go.mod "$evidence/skopeo-patched.go.mod"
+            cp go.sum "$evidence/skopeo-patched.go.sum"
+
           )
 
           go version -m "$work/bin/skopeo" \
@@ -107,7 +126,24 @@ jobs:
           assert not module.get("Error")
 
           assert "go1.27.4" in info
-          assert "\tmod\tgo.podman.io/skopeo\tv1.25.1\t" + module["Sum"] in info
+          assert "\tmod\tgo.podman.io/skopeo\t" in info
+          assert "\tdep\tgithub.com/go-jose/go-jose/v4\tv4.1.6\t" in info
+          assert "\tdep\tgolang.org/x/net\tv0.62.0\t" in info
+
+          def graph(name):
+              lines = Path("release-environment", name).read_text().splitlines()
+              return dict(line.split(maxsplit=1) for line in lines[1:])
+
+          before = graph("skopeo-modules-before.txt")
+          after = graph("skopeo-modules-after.txt")
+
+          assert before["github.com/go-jose/go-jose/v4"] == "v4.1.5"
+          assert before["golang.org/x/net"] == "v0.60.0"
+
+          before["github.com/go-jose/go-jose/v4"] = "v4.1.6"
+          before["golang.org/x/net"] = "v0.62.0"
+
+          assert before == after, "Unexpected dependency graph changes"
           assert "CGO_ENABLED=0" in info
           PY
 
