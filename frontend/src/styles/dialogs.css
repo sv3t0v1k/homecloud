@@ -2,6 +2,37 @@
 
 /* UI foundation: liquid trash */
 
+@supports (backdrop-filter: blur(5px)) or (-webkit-backdrop-filter: blur(5px)) {
+  .dialog-overlay {
+    background: var(--overlay);
+    -webkit-backdrop-filter: blur(5px);
+    backdrop-filter: blur(5px);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :is(
+      .ux-v2 .dialog-overlay:has(> .trash-dialog),
+      .ux-v2 .preview-overlay,
+      .liquid-settings-overlay
+    ) {
+      animation: var(--dialog-backdrop-animation, homecloud-dialog-backdrop-appear)
+        750ms cubic-bezier(.4, 0, .3, 1);
+    }
+
+    @keyframes homecloud-dialog-backdrop-appear {
+      from {
+        background-color: transparent;
+        backdrop-filter: blur(0px);
+      }
+
+      to {
+        background-color: var(--overlay);
+        backdrop-filter: blur(5px);
+      }
+    }
+  }
+}
+
 /* Floating neutral glass capsule. */
 .ux-v2 .trash-launcher {
   box-sizing: border-box;
@@ -215,26 +246,9 @@
 
 /* Soft entrance, no scale or directional movement. */
 @media (prefers-reduced-motion: no-preference) {
-  .ux-v2 .dialog-overlay:has(> .trash-dialog) {
-    animation: homecloud-trash-backdrop-appear
-      750ms cubic-bezier(.4,0,.3,1);
-  }
-
   .ux-v2 .trash-dialog {
     animation: homecloud-trash-appear
       750ms cubic-bezier(.4,0,.3,1);
-  }
-
-  @keyframes homecloud-trash-backdrop-appear {
-    from {
-      background-color: transparent;
-      backdrop-filter: blur(0px);
-    }
-
-    to {
-      background-color: var(--overlay);
-      backdrop-filter: blur(5px);
-    }
   }
 
   @keyframes homecloud-trash-appear {
@@ -254,6 +268,13 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
+  .dialog-overlay {
+    --dialog-backdrop-animation: none;
+    background: var(--bg-app);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
   .ux-v2 .trash-launcher,
   .ux-v2 .trash-dialog {
     background-color: var(--surface-elevated);
@@ -594,26 +615,9 @@ and (min-width: 601px) {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .ux-v2 .preview-overlay {
-    animation: homecloud-preview-backdrop
-      750ms cubic-bezier(.4,0,.3,1);
-  }
-
   .ux-v2 .preview-dialog {
     animation: homecloud-preview-surface
       750ms cubic-bezier(.4,0,.3,1);
-  }
-
-  @keyframes homecloud-preview-backdrop {
-    from {
-      background-color: transparent;
-      backdrop-filter: blur(0px);
-    }
-
-    to {
-      background-color: var(--overlay);
-      backdrop-filter: blur(5px);
-    }
   }
 
   @keyframes homecloud-preview-surface {
@@ -1252,11 +1256,6 @@ and (min-width: 601px) {
 
 /* Reuse the already approved 750ms entrance. */
 @media (prefers-reduced-motion: no-preference) {
-  .liquid-settings-overlay {
-    animation: homecloud-trash-backdrop-appear
-      750ms cubic-bezier(.4,0,.3,1);
-  }
-
   .liquid-settings-dialog {
     animation: homecloud-trash-appear
       750ms cubic-bezier(.4,0,.3,1);

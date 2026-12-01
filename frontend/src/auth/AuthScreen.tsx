@@ -3,7 +3,7 @@ import { type ReactNode, useState } from 'react'
 import { Icon } from '../ui/Icon'
 
 type AuthScreenProps = {
-  mode: 'loading' | 'form' | 'closing' | 'unavailable'
+  mode: 'loading' | 'form' | 'unavailable'
   children: ReactNode
 }
 

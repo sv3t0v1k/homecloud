@@ -233,29 +233,38 @@ export function UpdatesSection({
   if (!admin || !visible) return null
   return <section aria-label="Обновления" className="account-section">
     <h3>Обновления</h3>
-    {result ? <>
-      {channel ? <p>Канал: {channel}.</p> : null}
-      <p>Установленная версия: {result.installed ? `${result.installed.version} (${result.installed.gitSha.slice(0, 7)})` : 'не определена'}.</p>
-    </> : null}
-    {result?.status === 'available' && result.available ? <>
-      <p role="status">Доступна проверенная сборка {result.available.version}.</p>
-      {result.available.changes ? <p>{result.available.changes}</p> : null}
-    </> : result?.status === 'current' ? <p role="status">Новой проверенной сборки нет.</p>
-      : result?.status === 'installed_unknown' ? <p role="status">Нет подтверждённых данных об установленной сборке. Сравнение недоступно.</p>
-      : result || checkFailed ? <p role="status">Проверка сейчас недоступна. Наличие обновления неизвестно.</p>
-      : <p role="status">Проверяем доступные сборки…</p>}
-    <button className="button button--ghost" onClick={() => { setResult(null); setRefresh((value) => value + 1) }} type="button">Проверить снова</button>
-    <p role="status">{job ? statusText(job) : 'Получаем статус установки…'}</p>
-    {statusError ? <p role="alert">Связь с сервером статуса прервана. Проверка повторится автоматически; не запускайте установку повторно.</p> : null}
-    {submitError ? <p role="alert">{submitError}</p> : null}
-    {canSubmit && available && channel ? (
-      <InstallConfirmation
-        key={available.manifestSha256}
-        version={available.version}
-        channel={channel}
-        manifestSha256={available.manifestSha256}
-        onConfirm={submit}
-      />
+    {result ? (
+      <div className="updates-fact">
+        <h4>Текущая сборка</h4>
+        <p>Установленная версия: {result.installed ? `${result.installed.version} (${result.installed.gitSha.slice(0, 7)})` : 'не определена'}.</p>
+        {channel ? <p>Канал: {channel}.</p> : null}
+      </div>
     ) : null}
+    <div className="updates-fact">
+      <h4>Проверка обновлений</h4>
+      {result?.status === 'available' && result.available ? <>
+        <p role="status">Доступна проверенная сборка {result.available.version}.</p>
+        {result.available.changes ? <p>{result.available.changes}</p> : null}
+      </> : result?.status === 'current' ? <p role="status">Новой проверенной сборки нет.</p>
+        : result?.status === 'installed_unknown' ? <p role="status">Нет подтверждённых данных об установленной сборке. Сравнение недоступно.</p>
+        : result || checkFailed ? <p role="status">Проверка сейчас недоступна. Наличие обновления неизвестно.</p>
+        : <p role="status">Проверяем доступные сборки…</p>}
+      <button className="button button--ghost" onClick={() => { setResult(null); setRefresh((value) => value + 1) }} type="button">Проверить снова</button>
+    </div>
+    <div className="updates-fact">
+      <h4>Установка</h4>
+      <p role="status">{job ? statusText(job) : 'Получаем статус установки…'}</p>
+      {statusError ? <p role="alert">Связь с сервером статуса прервана. Проверка повторится автоматически; не запускайте установку повторно.</p> : null}
+      {submitError ? <p role="alert">{submitError}</p> : null}
+      {canSubmit && available && channel ? (
+        <InstallConfirmation
+          key={available.manifestSha256}
+          version={available.version}
+          channel={channel}
+          manifestSha256={available.manifestSha256}
+          onConfirm={submit}
+        />
+      ) : null}
+    </div>
   </section>
 }
