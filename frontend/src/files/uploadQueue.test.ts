@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
 import { ApiError } from '../api/errors'
+import * as storageChanges from '../account/storageChanges'
 import { localFileReadError, UploadQueue } from './uploadQueue'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
@@ -228,6 +229,8 @@ describe('UploadQueue', () => {
     gate.resolve()
     await vi.waitFor(() => expect(state(q, siblingId).state).toBe('completed'))
     await vi.waitFor(() => expect(state(q, cancelId).state).toBe('error'))
+    q.dismissCompleted()
+    expect(q.getSnapshot().map((item) => item.id)).toEqual([cancelId])
     expect(state(q, cancelId).error).toContain('Не удалось подтвердить отмену')
     expect(state(q, cancelId).committedBytes).toBeGreaterThan(0)
     expect(server.sessions.has(state(q, cancelId).uploadId!)).toBe(true)
@@ -239,6 +242,8 @@ describe('UploadQueue', () => {
     await vi.waitFor(() => expect(state(restored, cancelId).state).toBe('cancelled'))
     expect(state(restored, cancelId)).toMatchObject({ committedBytes: 0, percent: 0 })
     expect(server.sessions.has(state(q, cancelId).uploadId!)).toBe(false)
+    restored.dismissCompleted()
+    expect(restored.getSnapshot()).toHaveLength(0)
   })
 
   it('pause interrupts Retry-After wait; Resume retains server notBefore and committed progress', async () => {
@@ -268,17 +273,28 @@ describe('UploadQueue', () => {
     expect(server.creates()).toBe(1)
   })
 
-  it('lost creation response discovers server session and prevents duplicate creation on Resume', async () => {
-    const server = fixture()
-    server.onCreate = async () => { throw new ApiError('lost response', 'network') }
-    const q = queue()
-    const [id] = q.enqueue([file()])
-    await vi.waitFor(() => expect(q.getSnapshot()).toHaveLength(2))
-    expect(state(q, id).state).toBe('error')
-    q.resume(id)
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(server.creates()).toBe(1)
-    expect(q.getSnapshot().filter((item) => item.needsFile)).toHaveLength(1)
+  it('lost creation response discovers server session, refreshes quota and prevents duplicate creation on Resume', async () => {
+    const quotaRefresh = vi.spyOn(storageChanges, 'notifyStorageChanged')
+    try {
+      const server = fixture()
+      server.onCreate = async () => { throw new ApiError('lost response', 'network') }
+      const q = queue()
+      const [id] = q.enqueue([file()])
+      await vi.waitFor(() => expect(q.getSnapshot()).toHaveLength(2))
+      expect(state(q, id).state).toBe('error')
+      expect(quotaRefresh).toHaveBeenCalledTimes(1)
+
+      await q.discover()
+      expect(quotaRefresh).toHaveBeenCalledTimes(1)
+
+      q.resume(id)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(server.creates()).toBe(1)
+      expect(q.getSnapshot().filter((item) => item.needsFile)).toHaveLength(1)
+      expect(quotaRefresh).toHaveBeenCalledTimes(1)
+    } finally {
+      quotaRefresh.mockRestore()
+    }
   })
 
   it('lost completion response never claims success early; Resume discovers finalized file without recreating it', async () => {
@@ -371,9 +387,11 @@ describe('UploadQueue', () => {
     const discovery = q.discover()
     chunkGate.resolve()
     await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(state(q, id)).toMatchObject({ committedBytes: 10, percent: 100, state: 'completed' })
+    q.dismissCompleted()
     discoveryGate.resolve()
     await discovery
-    expect(state(q, id)).toMatchObject({ committedBytes: 10, percent: 100, state: 'completed' })
+    expect(q.getSnapshot()).toHaveLength(0)
   })
 
   it('restores and retains more than 200 locally known sessions without HTTP or file reads', () => {

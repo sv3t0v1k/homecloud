@@ -58,6 +58,16 @@ beforeEach(() => {
 })
 
 describe('UsersSection mutations', () => {
+  it('focuses an inline editor and returns to the invoking user action after cancel', async () => {
+    mockRequests()
+    render(<UsersSection />)
+    const trigger = await screen.findByRole('button', { name: 'Редактировать Мария' })
+    await userEvent.click(trigger)
+    expect(screen.getByRole('textbox', { name: 'Имя' })).toHaveFocus()
+    await userEvent.click(screen.getByRole('button', { name: 'Отмена' }))
+    expect(trigger).toHaveFocus()
+  })
+
   it('creates a user with an exact large quota and submits only once', async () => {
     let resolve!: (value: AdminUser) => void
     mockRequests((config) => {

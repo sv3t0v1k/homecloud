@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
-import { formatBytes, storagePercent } from '../ui/formatBytes'
+import { formatBytes, remainingBytes, storagePercent } from '../ui/formatBytes'
+import { observeStorageChanges } from './storageChanges'
 import { getStorageInfo, type StorageInfo } from './api'
 
 type QuotaState =
@@ -10,41 +11,37 @@ type QuotaState =
 
 export function QuotaBadge() {
   const [state, setState] = useState<QuotaState>({ status: 'loading' })
-  const alive = useRef(true)
-
   useEffect(() => {
-    alive.current = true
-    const controller = new AbortController()
-
+    let current: AbortController
     function load() {
+      current?.abort()
+      const controller = new AbortController()
+      current = controller
       void getStorageInfo(controller.signal)
-        .then((info) => {
-          if (alive.current && !controller.signal.aborted) setState({ status: 'ready', info })
-        })
-        .catch(() => {
-          if (alive.current && !controller.signal.aborted) setState({ status: 'error' })
-        })
+        .then((info) => { if (!controller.signal.aborted) setState({ status: 'ready', info }) })
+        .catch(() => { if (!controller.signal.aborted) setState({ status: 'error' }) })
     }
-
-    function onFocus() {
-      load()
-    }
-
     load()
-    window.addEventListener('focus', onFocus)
+    const unsubscribe = observeStorageChanges(load)
+    window.addEventListener('focus', load)
     return () => {
-      alive.current = false
-      controller.abort()
-      window.removeEventListener('focus', onFocus)
+      current.abort()
+      unsubscribe()
+      window.removeEventListener('focus', load)
     }
   }, [])
 
   if (state.status !== 'ready') return null
 
   const percent = storagePercent(state.info.storageUsed, state.info.storageQuota)
-  if (percent === null) return null
+  const { storageAvailable, storageQuota, storageUsed, storageReserved } = state.info
+  const free = storageAvailable ?? remainingBytes(storageQuota, storageUsed, storageReserved)
+  if (percent === null && free === null) return null
+  const available = formatBytes(free)
 
-  const level = percent >= 85 ? 'danger' : percent >= 70 ? 'warning' : 'ok'
+  const freePercent = storagePercent(free, storageQuota)
+  const occupiedPercent = freePercent === null ? (String(free) === '0' ? 100 : percent ?? 0) : 100 - freePercent
+  const level = occupiedPercent >= 85 ? 'danger' : occupiedPercent >= 70 ? 'warning' : 'ok'
   const used = formatBytes(state.info.storageUsed)
   const quota = formatBytes(state.info.storageQuota)
 
@@ -53,14 +50,14 @@ export function QuotaBadge() {
       className="quota-badge"
       data-level={level}
       role="status"
-      title={`Занято ${used} из ${quota}`}
+      title={`Свободно ${available}. Занято ${used} из ${quota}`}
     >
       <span className="quota-badge-track" aria-hidden="true">
-        <span className="quota-badge-fill" style={{ width: `${Math.min(100, percent)}%` }} />
+        <span className="quota-badge-fill" style={{ width: `${occupiedPercent}%` }} />
       </span>
-      <span className="quota-badge-value">{percent}%</span>
+      <span className="quota-badge-value">Свободно {available}</span>
       <span className="sr-only">
-        {`Занято ${used} из ${quota} (${percent}%)`}
+        {`Занято ${used} из ${quota} ${percent !== null ? `(${percent}%)` : ''}`}
       </span>
     </span>
   )

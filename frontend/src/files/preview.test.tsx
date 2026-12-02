@@ -156,7 +156,10 @@ describe('PreviewModal', () => {
     })
     const view = render(<PreviewModal file={file(42, 'clip.mp4', 'video/mp4')} onClose={() => undefined} />)
 
-    expect(await screen.findByRole('img', { name: 'Предпросмотр: clip.mp4' })).toHaveAttribute('src', 'blob:preview')
+    const poster = await screen.findByRole('img', { name: 'Предпросмотр: clip.mp4' })
+    expect(poster).toHaveAttribute('src', 'blob:preview')
+    fireEvent.load(poster)
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
     expect(createObjectURL).toHaveBeenCalledOnce()
 
     view.unmount()
@@ -237,6 +240,44 @@ describe('PreviewModal', () => {
 
     expect(await screen.findByText('Предпросмотр недоступен для этого типа файлов.')).toBeInTheDocument()
     expect(screen.queryByText('internal backend wording')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeVisible()
+  })
+
+  it('retries a temporary failure for the current file', async () => {
+    let calls = 0
+    apiClient.defaults.adapter = async (config) => {
+      if (++calls === 1) throw failure(config, 503, 'unavailable')
+      return ok(config, { type: 'text', content: 'Восстановлено', mimeType: 'text/plain' })
+    }
+    render(<PreviewModal file={file(12, 'notes.txt')} onClose={() => undefined} />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Повторить просмотр' }))
+    expect(await screen.findByText('Восстановлено')).toBeVisible()
+    expect(calls).toBe(2)
+  })
+
+  it('aborts native download preparation when switching to another file', async () => {
+    let release!: () => void
+    let signal: AbortSignal | undefined
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/native-downloads/80/prepare') {
+        signal = config.signal as AbortSignal
+        await new Promise<void>((done) => { release = done })
+        return ok(config, { downloadPath: '/native-downloads/80' })
+      }
+      return ok(config, { type: 'unsupported', content: '', mimeType: 'application/zip' })
+    }
+    try {
+      const siblings = [file(80, 'one.zip'), file(81, 'two.zip')]
+      render(<PreviewModal file={siblings[0]} siblings={siblings} onClose={() => undefined} />)
+      await userEvent.click(await screen.findByRole('button', { name: 'Скачать оригинал' }))
+      expect(signal?.aborted).toBe(false)
+      await userEvent.click(screen.getByRole('button', { name: 'Следующий файл' }))
+      expect(signal?.aborted).toBe(true)
+      release()
+      expect(await screen.findByRole('button', { name: 'Скачать оригинал' })).toBeEnabled()
+      expect(click).not.toHaveBeenCalled()
+    } finally { click.mockRestore() }
   })
 
   it.each([
@@ -251,6 +292,7 @@ describe('PreviewModal', () => {
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(expected)
     expect(alert).not.toHaveTextContent(backendMessage)
+    if (status === 403 || status === 404) expect(screen.queryByRole('button', { name: 'Скачать оригинал' })).toBeNull()
   })
 
   it('uses the existing session-expiry flow for an authentication failure', async () => {
@@ -335,6 +377,7 @@ describe('PreviewModal', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Файл слишком большой для предпросмотра.')
     expect(fetchMock).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeEnabled()
   })
 
   it('zooms an image with toolbar buttons and resets to fit', async () => {

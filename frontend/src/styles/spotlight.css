@@ -93,7 +93,7 @@
 
 .ux-v2 .global-search-page
 .search-input-wrap:focus-within {
-  border-color: var(--accent);
+  border-color: var(--border-focus);
   box-shadow:
     inset 0 1px 1px rgba(255,255,255,.14),
     0 0 0 3px var(--accent-soft);
@@ -380,15 +380,9 @@ and (min-width: 741px) {
   border-radius: 999px;
 
   background: var(--surface-primary);
-  border-color: var(--border-strong);
 
   box-shadow:
     inset 0 1px 1px rgba(255,255,255,.12);
-}
-
-.ux-v2 .spotlight-search
-.search-input-wrap:focus-within {
-  border-color: var(--accent);
 }
 
 .ux-v2 .spotlight-search
@@ -496,9 +490,16 @@ and (min-width: 741px) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
+
+  .ux-v2 .global-search-launcher,
+  .ux-v2 .global-search-page,
+  .ux-v2 .global-search-page :is(.search-input-wrap, .search-submit) {
+    background-image: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ux-v2 .global-search-page .search-input-wrap,
   .ux-v2 .spotlight-launcher-slot
   .global-search-launcher,
   .ux-v2 .spotlight-launcher-slot

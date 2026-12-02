@@ -13,6 +13,7 @@ export function useDialogFocus(
   onClose: () => void,
   initialFocusRef?: RefObject<HTMLElement | null>,
   active = true,
+  restoreFallback?: () => HTMLElement | null,
 ) {
   const dialogRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
@@ -21,6 +22,8 @@ export function useDialogFocus(
   const restoreFocusRef = useRef<HTMLElement | null>(null)
   const activeRef = useRef(active)
   activeRef.current = active
+  const restoreFallbackRef = useRef(restoreFallback)
+  restoreFallbackRef.current = restoreFallback
 
   useEffect(() => {
     if (!active) return
@@ -159,7 +162,43 @@ export function useDialogFocus(
       document.removeEventListener('focusin', keepFocusInside)
       document.removeEventListener('focusout', repairLostFocus)
       document.removeEventListener('keydown', handleKeyDown)
-      if (activeRef.current && restoreFocusRef.current?.isConnected) restoreFocusRef.current.focus()
+      if (!activeRef.current) return
+
+      const opener = restoreFocusRef.current
+      const getFallback = restoreFallbackRef.current
+
+      // Existing dialogs retain their restoration behavior.
+      if (!getFallback) {
+        if (opener?.isConnected) opener.focus()
+        return
+      }
+
+      // Navigation must not steal focus from the new page.
+      const fallback = getFallback()
+      if (!fallback?.isConnected) return
+
+      const focused = document.activeElement
+      if (
+        focused &&
+        focused !== document.body &&
+        focused !== document.documentElement &&
+        !dialog?.contains(focused)
+      ) return
+
+      // Another active modal layer owns focus.
+      if (Array.from(document.querySelectorAll('[aria-modal="true"]'))
+        .some((element) => element !== dialog)) return
+
+      for (const target of [opener, fallback]) {
+        if (
+          !target?.isConnected ||
+          target.matches(':disabled') ||
+          target.closest('[inert], [hidden], [aria-hidden="true"]')
+        ) continue
+
+        target.focus()
+        if (document.activeElement === target) break
+      }
     }
   }, [initialFocusRef, active])
 

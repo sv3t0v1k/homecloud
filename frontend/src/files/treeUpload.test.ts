@@ -10,10 +10,10 @@ describe('private folder upload through the existing queue', () => {
   it('creates empty folders and nested parents before queuing bytes into their actual IDs', async () => {
     const q = queue()
     vi.mocked(createFolder).mockResolvedValueOnce({ id: 300, folderId: 30 } as never).mockResolvedValueOnce({ id: 310, folderId: 31 } as never)
-    await enqueueTree([{ kind: 'folder', path: 'root/empty' }, { kind: 'file', path: 'root/leaf.txt', file }], q, 9)
+    await enqueueTree([{ kind: 'folder', path: 'root/empty' }, { kind: 'file', path: 'root/leaf.txt', file }], q, 9, undefined, undefined, 'Мои файлы / Архив')
     expect(createFolder).toHaveBeenNthCalledWith(1, 'root', 9)
     expect(createFolder).toHaveBeenNthCalledWith(2, 'empty', 30)
-    expect(q.enqueue).toHaveBeenCalledExactlyOnceWith([file], 30)
+    expect(q.enqueue).toHaveBeenCalledExactlyOnceWith([file], 30, true, 'Мои файлы / Архив / root')
   })
   it('does not flatten the tree or automatically retry an ambiguous mkdir error', async () => {
     const q = queue()

@@ -1,6 +1,7 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { notifyStorageChanged } from './storageChanges'
 import { getStorageInfo } from './api'
 import { QuotaBadge } from './QuotaBadge'
 
@@ -31,6 +32,23 @@ describe('QuotaBadge', () => {
     const badge = await screen.findByRole('status')
     expect(badge).toHaveTextContent('50%')
     expect(container.querySelector('.quota-badge')).toHaveAttribute('data-level', 'ok')
+  })
+
+  it('updates from confirmed changes and preserves the authoritative zero with reservations', async () => {
+    const initial = { storageUsed: '100', storageQuota: '1000', fileCount: 1, folderCount: 0 }
+    vi.mocked(getStorageInfo).mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, storageAvailable: 0 })
+    render(<QuotaBadge />)
+    expect(await screen.findByText('Свободно 900 Б')).toBeVisible()
+    notifyStorageChanged()
+    expect(await screen.findByText('Свободно 0 Б')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveAttribute('data-level', 'danger')
+  })
+
+  it('keeps a zero quota visible and reports no capacity', async () => {
+    vi.mocked(getStorageInfo).mockResolvedValue({ storageUsed: 0, storageQuota: 0, storageAvailable: '0', fileCount: 0, folderCount: 0 })
+    render(<QuotaBadge />)
+    expect(await screen.findByText('Свободно 0 Б')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveAttribute('data-level', 'danger')
   })
 
   it('switches to warning level from 70%', async () => {

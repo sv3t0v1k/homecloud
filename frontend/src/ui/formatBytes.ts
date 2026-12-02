@@ -31,3 +31,11 @@ export function storagePercent(used: ByteValue, quota: ByteValue): number | null
   if (usage === null || limit === null || limit === 0n) return null
   return Number(usage >= limit ? 10000n : usage * 10000n / limit) / 100
 }
+
+export function remainingBytes(quota: ByteValue, used: ByteValue, reserved: ByteValue = 0): bigint | null {
+  const limit = byteInteger(quota)
+  const usage = byteInteger(used)
+  const held = byteInteger(reserved)
+  if (limit === null || usage === null || held === null) return null
+  return limit > usage + held ? limit - usage - held : 0n
+}

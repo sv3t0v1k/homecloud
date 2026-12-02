@@ -1,12 +1,14 @@
+import { ApiError } from '../api/errors'
 import { API_BASE_URL, apiRequest } from '../api/client'
 import type { FileItem } from '../types/files'
 
 // Only tiny JSON capability preparation enters JavaScript. The file response
 // belongs to the browser download manager, never Axios/Blob/object URLs.
-export async function downloadOriginalFile(file: Pick<FileItem, 'id' | 'name' | 'size'>): Promise<void> {
+export async function downloadOriginalFile(file: Pick<FileItem, 'id' | 'name' | 'size'>, signal?: AbortSignal): Promise<void> {
   const size = Number(file.size)
   if (!Number.isSafeInteger(size) || size < 0) throw new RangeError('Invalid file size')
-  const result = await apiRequest<{ downloadPath: string }>({ method: 'POST', url: `/native-downloads/${file.id}/prepare`, withCredentials: true })
+  const result = await apiRequest<{ downloadPath: string }>({ method: 'POST', url: `/native-downloads/${file.id}/prepare`, withCredentials: true, signal })
+  if (signal?.aborted) throw new DOMException('Download aborted', 'AbortError')
   if (result.downloadPath !== `/native-downloads/${file.id}`) throw new Error('Invalid download endpoint')
   handOffToBrowser(result.downloadPath)
 }
@@ -36,7 +38,10 @@ export async function fetchFileBlob(
   const result = await apiRequest<{ downloadPath: string }>({ method: 'POST', url: `/native-downloads/${file.id}/prepare`, withCredentials: true, signal })
   if (result.downloadPath !== `/native-downloads/${file.id}`) throw new Error('Invalid download endpoint')
   const response = await fetch(nativeDownloadUrl(result.downloadPath), { signal })
-  if (!response.ok) throw new Error(`Binary preview download failed with status ${response.status}`)
+  if (!response.ok) {
+    const kind = response.status === 401 ? 'authentication' : response.status === 403 ? 'authorization' : response.status >= 500 ? 'server' : 'unknown'
+    throw new ApiError('Binary preview unavailable', kind, response.status)
+  }
   const buffer = await response.arrayBuffer()
   return new Blob([buffer], { type: mimeType })
 }

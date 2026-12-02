@@ -328,9 +328,7 @@
 }
 
 .files-page .directory-controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+  display: block;
   gap: var(--space-4);
   margin-bottom: var(--space-4);
   padding-bottom: var(--space-4);
@@ -372,7 +370,7 @@
 
 @media (max-width: 760px) {
   .files-page .files-page-header {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: var(--space-3);
   }
 
@@ -466,91 +464,7 @@
 }
 
 
-/* UI foundation: expanding add button */
-@media (hover: hover) and (pointer: fine) {
-  .files-page .files-page-header
-  .upload-control > .action-menu {
-    display: flex;
-    justify-content: flex-end;
-    inline-size: 128px;
-    flex: 0 0 128px;
-  }
-
-  .files-page .files-page-header
-  .upload-control > .action-menu > .button--primary {
-    box-sizing: border-box;
-    inline-size: 44px;
-    min-inline-size: 44px;
-    block-size: 44px;
-    border-radius: 999px;
-    flex-shrink: 0;
-    padding-inline: 12px;
-    gap: 0;
-    overflow: hidden;
-    white-space: nowrap;
-
-    transition:
-      inline-size 450ms cubic-bezier(.4,0,.3,1),
-      gap 450ms cubic-bezier(.4,0,.3,1),
-      background-color 120ms ease;
-  }
-
-  .files-page .files-page-header
-  .upload-control > .action-menu > .button--primary > svg {
-    flex-shrink: 0;
-  }
-
-  .files-page .files-page-header
-  .upload-control .action-menu-trigger-label {
-    display: block;
-    max-inline-size: 0;
-    min-inline-size: 0;
-    overflow: hidden;
-    opacity: 0;
-    white-space: nowrap;
-
-    transition:
-      max-inline-size 450ms cubic-bezier(.4,0,.3,1),
-      opacity 350ms ease;
-  }
-
-  .files-page .files-page-header
-  .upload-control > .action-menu >
-  .button--primary:is(
-    :hover,
-    :focus-visible,
-    [aria-expanded="true"]
-  ) {
-    inline-size: 128px;
-    gap: var(--space-2);
-  }
-
-  .files-page .files-page-header
-  .upload-control > .action-menu >
-  .button--primary:is(
-    :hover,
-    :focus-visible,
-    [aria-expanded="true"]
-  ) .action-menu-trigger-label {
-    max-inline-size: 90px;
-    opacity: 1;
-  }
-}
-
-/* Respect the system motion preference. */
-@media (prefers-reduced-motion: reduce) {
-  .files-page .files-page-header
-  .upload-control > .action-menu > .button--primary,
-  .files-page .files-page-header
-  .upload-control .action-menu-trigger-label {
-    transition: none;
-  }
-}
-
-
-/* UI foundation: liquid glass */
-
-/* Green glass capsule. Keep the existing expansion. */
+/* Primary file action */
 .files-page .files-page-header
 .upload-control > .action-menu > .button--primary {
   border-radius: 999px;

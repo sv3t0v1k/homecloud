@@ -120,11 +120,11 @@ describe("SharingController download — HTTP Range (integration)", () => {
     return file;
   }
 
-  function shareFor(file: string, buffer: Buffer) {
+  function shareFor(file: string, buffer: Buffer, name = "file.bin") {
     mockService.findShareByToken.mockResolvedValue(
       buildShare({
         id: 1,
-        name: "file.bin",
+        name,
         size: buffer.length,
         storagePath: file, storageLocationId: LEGACY_STORAGE_ID, relativeObjectKey: path.relative(trustedRoot, file),
         isFolder: false,
@@ -187,10 +187,10 @@ describe("SharingController download — HTTP Range (integration)", () => {
     });
   }
 
-  async function run(buffer: Buffer, range?: string) {
+  async function run(buffer: Buffer, range?: string, name?: string) {
     const file = makeFile(buffer);
     try {
-      shareFor(file, buffer);
+      shareFor(file, buffer, name);
       return await doRequest(range);
     } finally {
       fs.rmSync(file, { force: true });
@@ -202,9 +202,27 @@ describe("SharingController download — HTTP Range (integration)", () => {
     expect(res.status).toBe(200);
     expect(res.headers["accept-ranges"]).toBe("bytes");
     expect(res.headers["content-length"]).toBe("16");
-    expect(res.headers["content-disposition"]).toMatch(/attachment/);
+    expect(res.headers["content-disposition"]).toBe(
+      "attachment; filename=\"file.bin\"; filename*=UTF-8''file.bin",
+    );
     expect(res.body).toEqual(Buffer.from("0123456789ABCDEF"));
     expect(mockService.incrementDownloadCount).toHaveBeenCalledWith(TOKEN);
+  });
+
+  it.each([
+    [undefined, 200],
+    ["bytes=0-3", 206],
+    ["bytes=16-", 416],
+  ])("preserves the Unicode filename on a public file response for range %s", async (range, status) => {
+    const name = "Отчёт 📎.bin";
+    const res = await run(Buffer.from("0123456789ABCDEF"), range, name);
+
+    expect(res.status).toBe(status);
+    const [fallback, encoded] = res.headers["content-disposition"]!.split(
+      "; filename*=UTF-8''",
+    );
+    expect(fallback).toBe('attachment; filename="_____ __.bin"');
+    expect(decodeURIComponent(encoded)).toBe(name);
   });
 
   it("206 bytes=0-3 -> first 4 bytes", async () => {
@@ -356,11 +374,12 @@ describe("SharingController download — HTTP Range (integration)", () => {
   });
 
   it("folder archives stream a ZIP instead of leaving the HTTP request open", async () => {
-    const share = buildShare({ id: 1, name: "Folder", size: 0,
+    const name = "Архив 📁";
+    const share = buildShare({ id: 1, name, size: 0,
       storagePath: "", isFolder: true, mimeType: "application/zip" });
     mockService.findShareByToken.mockResolvedValue(share);
     mockService.listArchiveMembers.mockResolvedValue([
-      { folderId: 1, name: "Folder", logicalPath: "", isFolder: true, storagePath: null, size: 0 },
+      { folderId: 1, name, logicalPath: "", isFolder: true, storagePath: null, size: 0 },
     ]);
     mockService.incrementFolderArchiveDownloadCount.mockResolvedValue({ downloadCount: 1 });
     mockService.streamFolderArchive.mockImplementation(async (_share: any, res: any) => {
@@ -370,6 +389,11 @@ describe("SharingController download — HTTP Range (integration)", () => {
     const res = await doRequest();
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toContain("application/zip");
+    const [fallback, encoded] = res.headers["content-disposition"]!.split(
+      "; filename*=UTF-8''",
+    );
+    expect(fallback).toBe('attachment; filename="_____ __.zip"');
+    expect(decodeURIComponent(encoded)).toBe(`${name}.zip`);
     expect(mockService.incrementFolderArchiveDownloadCount).toHaveBeenCalledWith(TOKEN);
     expect(mockService.incrementDownloadCount).not.toHaveBeenCalled();
   });
