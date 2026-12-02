@@ -45,7 +45,7 @@ if len(images) != 1:
 print(images[0])
 PY
 )
-python3 -B scripts/ci/sec02-provenance.py --role compose --reference "$COMPOSE_IMAGE"
+python3 -B scripts/ci/sec03-provenance.py --role compose --reference "$COMPOSE_IMAGE"
 
 # No host socket/data/source bind mounts are passed into the test container.
 docker info >/dev/null

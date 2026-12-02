@@ -20,7 +20,7 @@ def require_gate(text, name, roles, before):
     if "GH_TOKEN: ${{ github.token }}" not in body:
         raise ValueError("missing authenticated verifier token")
     for role in roles:
-        if f"sec02-provenance.py --role {role}" not in body:
+        if f"sec03-provenance.py --role {role}" not in body:
             raise ValueError("missing signed OCI role: " + role)
     if text.index("      - name: " + name) >= text.index(before):
         raise ValueError("signed OCI gate runs too late")
@@ -37,8 +37,8 @@ def check_recovery(text):
     require_gate(text, "Проверить подпись PostgreSQL до сценария", ("postgres",),
                  "docker pull --platform linux/amd64 \"$pg_image\"")
     scenario = step(text, "Run one fresh isolated Backup Restore scenario")
-    if 'sec02-provenance.py --role postgres --reference "$pg_image"' not in scenario or \
-            scenario.index('sec02-provenance.py --role postgres --reference "$pg_image"') > scenario.index('docker pull --platform linux/amd64 "$pg_image"'):
+    if 'sec03-provenance.py --role postgres --reference "$pg_image"' not in scenario or \
+            scenario.index('sec03-provenance.py --role postgres --reference "$pg_image"') > scenario.index('docker pull --platform linux/amd64 "$pg_image"'):
         raise ValueError("scenario PostgreSQL pull differs from signed reference")
 
 
@@ -65,8 +65,8 @@ def check_release(text):
     body = step(text, name)
     if "GH_TOKEN: ${{ github.token }}" not in body:
         raise ValueError("missing authenticated verifier token")
-    if "for role in postgres buildkit gitleaks compose; do" not in body or \
-            'sec02-provenance.py --role "$role"' not in body:
+    if "for role in postgres ingress buildkit gitleaks compose; do" not in body or \
+            'sec03-provenance.py --role "$role"' not in body:
         raise ValueError("missing signed OCI role")
     if '"$role" --reference "$image"' not in body or 'production-images.lock.json' not in body:
         raise ValueError("release support image differs from signed reference")
@@ -92,10 +92,10 @@ class WorkflowGateTests(unittest.TestCase):
 
     def test_missing_or_late_gate_is_rejected(self):
         for name, check, phrase in (
-            ("recovery-native.yml", check_recovery, "sec02-provenance.py --role buildkit"),
-            ("frontend-runtime-qualification.yml", check_frontend, "sec02-provenance.py --role buildkit"),
-            ("phase3-host-drills.yml", check_phase3, "sec02-provenance.py --role postgres"),
-            ("release.yml", check_release, "for role in postgres buildkit gitleaks compose; do"),
+            ("recovery-native.yml", check_recovery, "sec03-provenance.py --role buildkit"),
+            ("frontend-runtime-qualification.yml", check_frontend, "sec03-provenance.py --role buildkit"),
+            ("phase3-host-drills.yml", check_phase3, "sec03-provenance.py --role postgres"),
+            ("release.yml", check_release, "for role in postgres ingress buildkit gitleaks compose; do"),
         ):
             with self.subTest(name=name):
                 original = self.read(name)

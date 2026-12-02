@@ -44,8 +44,8 @@ def validate(workflow, fast):
     parts = jobs(workflow)
     if fast:
         publisher = parts["test-image"]
-        require_before(publisher, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
-        require_token_for_command(publisher, "sec02-provenance.py --role buildkit")
+        require_before(publisher, "sec03-provenance.py --role buildkit", "docker/setup-buildx-action@")
+        require_token_for_command(publisher, "sec03-provenance.py --role buildkit")
         buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", publisher)
         if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in publisher:
             raise ValueError("TEST BuildKit digest is not bound to signed provenance")
@@ -57,8 +57,8 @@ def validate(workflow, fast):
         raise ValueError("SEC-02 prerequisite lacks verification permissions")
     if "GH_TOKEN: ${{ github.token }}" not in prerequisite:
         raise ValueError("SEC-02 prerequisite lacks attestation token")
-    for role in ("postgres", "buildkit", "gitleaks", "compose"):
-        if f"sec02-provenance.py --role {role}" not in prerequisite:
+    for role in ("postgres", "ingress", "buildkit", "gitleaks", "compose"):
+        if f"sec03-provenance.py --role {role}" not in prerequisite:
             raise ValueError("SEC-02 prerequisite missing " + role)
     for name in (
         "configuration", "image-build", "secrets", "support-images",
@@ -70,20 +70,23 @@ def validate(workflow, fast):
     verify_install_step(parts["configuration"], "compose")
     verify_install_step(parts["secrets"], "gitleaks")
     image_build = parts["image-build"]
-    require_before(image_build, "sec02-provenance.py --role buildkit", "docker/setup-buildx-action@")
-    require_token_for_command(image_build, "sec02-provenance.py --role buildkit")
+    require_before(image_build, "sec03-provenance.py --role buildkit", "docker/setup-buildx-action@")
+    require_token_for_command(image_build, "sec03-provenance.py --role buildkit")
     buildkit = re.search(r"driver-opts: image=(ghcr\.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:[0-9a-f]{64})", image_build)
     if not buildkit or f"--role buildkit --reference {buildkit.group(1)}" not in image_build:
         raise ValueError("qualification BuildKit digest is not bound to signed provenance")
-    require_before(image_build, "sec02-provenance.py --role postgres", 'bash scripts/ci/test-copy-recovery-e2e.sh')
-    require_token_for_command(image_build, "sec02-provenance.py --role postgres")
+    require_before(image_build, "sec03-provenance.py --role postgres", 'bash scripts/ci/test-copy-recovery-e2e.sh')
+    require_token_for_command(image_build, "sec03-provenance.py --role postgres")
     if "pg_image=$(sed -n 's/^PG_IMAGE=" not in image_build:
         raise ValueError("copy recovery PostgreSQL reference is not read from the executed script")
     support = parts["support-images"]
-    require_before(support, 'sec02-provenance.py --role "${{ matrix.role }}"', 'skopeo copy --preserve-digests')
-    require_token_for_command(support, 'sec02-provenance.py --role "${{ matrix.role }}"')
-    if "if: matrix.role != 'ingress'" not in support:
-        raise ValueError("support-image verifier role routing missing")
+    require_before(support, 'sec03-provenance.py --role "${{ matrix.role }}"', 'skopeo copy --preserve-digests')
+    require_token_for_command(support, 'sec03-provenance.py --role "${{ matrix.role }}"')
+    verification_step = support.split(
+        "      - name: Verify signed support image provenance before export", 1
+    )[1].split("\n      - name:", 1)[0]
+    if "if:" in verification_step:
+        raise ValueError("support-image verifier must cover every role")
     terminal = parts["gate"]
     if "needs: [sec02-provenance," not in terminal:
         raise ValueError("terminal CI gate omits signed provenance result")
@@ -115,23 +118,23 @@ class WorkflowGateTests(unittest.TestCase):
                 validate(damaged, False)
 
     def test_unverified_test_builder_fails(self):
-        damaged = self.fast.replace("run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference", "run: python3 -B scripts/ci/sec02-provenance.py --role unknown --reference", 1)
+        damaged = self.fast.replace("run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference", "run: python3 -B scripts/ci/sec03-provenance.py --role unknown --reference", 1)
         with self.assertRaisesRegex(ValueError, "verifier"):
             validate(damaged, True)
 
     def test_test_publisher_without_verification_token_fails(self):
-        damaged = self.fast.replace("GH_TOKEN: ${{ github.token }}\n        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit",
-                                    "MISSING_TOKEN: true\n        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit", 1)
+        damaged = self.fast.replace("GH_TOKEN: ${{ github.token }}\n        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit",
+                                    "MISSING_TOKEN: true\n        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit", 1)
         with self.assertRaisesRegex(ValueError, "attestation token"):
             validate(damaged, True)
 
     def test_support_export_without_verification_fails(self):
-        damaged = self.full.replace('sec02-provenance.py --role "${{ matrix.role }}"', 'sec02-provenance.py --role unchecked', 1)
+        damaged = self.full.replace('sec03-provenance.py --role "${{ matrix.role }}"', 'sec03-provenance.py --role unchecked', 1)
         with self.assertRaisesRegex(ValueError, "verifier"):
             validate(damaged, False)
 
     def test_copy_recovery_postgres_before_verification_fails(self):
-        damaged = self.full.replace('python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$pg_image"\n', '', 1)
+        damaged = self.full.replace('python3 -B scripts/ci/sec03-provenance.py --role postgres --reference "$pg_image"\n', '', 1)
         with self.assertRaisesRegex(ValueError, "verifier"):
             validate(damaged, False)
 

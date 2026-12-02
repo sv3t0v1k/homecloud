@@ -7,10 +7,10 @@ PLATFORM="${2:-linux/arm64}"
 # Backend remains native ARM64 on Apple Silicon.
 PG_PLATFORM="linux/amd64"
 
-PG_IMAGE="ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e"
+PG_IMAGE="ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:4a1bd431c00b35835f90460ca4769717fad5840dee58f40060bc3f78097c9fc1"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
-python3 -B "$SCRIPT_DIR/sec02-provenance.py" --role postgres --reference "$PG_IMAGE"
+python3 -B "$SCRIPT_DIR/sec03-provenance.py" --role postgres --reference "$PG_IMAGE"
 
 TOKEN="hc-copy-e2e-$(date +%s)-$$"
 

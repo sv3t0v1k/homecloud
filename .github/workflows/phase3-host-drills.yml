@@ -146,7 +146,7 @@ jobs:
       - name: Проверить подпись PostgreSQL до backup drill
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
+        run: python3 -B scripts/ci/sec03-provenance.py --role postgres
       - name: Проверить реальный синтетический backup и восстановление
         env:
           GH_TOKEN: ${{ github.token }}

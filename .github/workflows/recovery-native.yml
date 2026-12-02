@@ -85,11 +85,11 @@ jobs:
       - name: Проверить подпись BuildKit до запуска builder
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec02-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
+        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:82e7a3b7a5a74759d884f466fd4ed0f92c89d5e602934ed1819ff8fec933db55
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:9a54fe5775202143d1ac8a60377180cd3b12a86cb233f3c29333bdd59364bfbb
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:82e7a3b7a5a74759d884f466fd4ed0f92c89d5e602934ed1819ff8fec933db55
       - name: Verify exact backend context before build
         id: context
         shell: bash
@@ -224,7 +224,7 @@ jobs:
       - name: Проверить подпись PostgreSQL до copy recovery
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
+        run: python3 -B scripts/ci/sec03-provenance.py --role postgres
       - name: Real copy recovery and maintenance admission on the production image
         env:
           IMAGE: ${{ steps.image.outputs.image_id }}
@@ -390,7 +390,7 @@ jobs:
       - name: Проверить подпись PostgreSQL до сценария
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec02-provenance.py --role postgres
+        run: python3 -B scripts/ci/sec03-provenance.py --role postgres
       - name: Run one fresh isolated Backup Restore scenario
         id: scenario
         shell: bash
@@ -416,7 +416,7 @@ jobs:
           esac
           pg_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/production-images.lock.json"))["postgres"])')
           stub_image=$(python3 -c 'import json; print(json.load(open("scripts/ci/images.lock.json"))["node"])')
-          python3 -B scripts/ci/sec02-provenance.py --role postgres --reference "$pg_image"
+          python3 -B scripts/ci/sec03-provenance.py --role postgres --reference "$pg_image"
           docker pull --platform linux/amd64 "$pg_image"
           docker tag "$pg_image" postgres:16-alpine
           docker pull --platform linux/amd64 "$stub_image"
