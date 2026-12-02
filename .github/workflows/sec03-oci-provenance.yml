@@ -1,0 +1,149 @@
+name: SEC-03 Доверенная сборка OCI
+on:
+  push:
+    branches: ['исправление-уязвимостей-образов']
+    paths:
+      - '.github/workflows/sec03-oci-provenance.yml'
+permissions:
+  contents: read
+concurrency:
+  group: sec03-oci-provenance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'sv3t0v1k/homecloud' && github.ref == 'refs/heads/исправление-уязвимостей-образов'
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [postgres, ingress, buildkit, gitleaks, compose]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Закрепить исходный commit и рецепты
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+          python3 -B scripts/ci/sec03-build-evidence.py --role '${{ matrix.role }}' --source "$GITHUB_SHA"
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12
+      - name: Воспроизвести закреплённые бинарники и контекст
+        shell: bash
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/sec02-context"
+          case "$ROLE" in
+            postgres)
+              bash ops/postgres/sec02/build-gosu.sh "$RUNNER_TEMP/gosu-build"
+              bash ops/postgres/sec02/prepare-context.sh "$context" "$RUNNER_TEMP/gosu-build/gosu"
+              ;;
+            ingress)
+              mkdir "$context"
+              cp scripts/ci/ingress/Dockerfile "$context/Dockerfile"
+              ;;
+            buildkit)
+              bash scripts/ci/buildkit/build.sh "$RUNNER_TEMP/buildkit-build"
+              bash scripts/ci/buildkit/build-runc.sh "$RUNNER_TEMP/runc-build"
+              mkdir "$context"
+              cp scripts/ci/buildkit/Dockerfile "$context/Dockerfile"
+              cp "$RUNNER_TEMP/buildkit-build/linux/"* "$context/"
+              cp "$RUNNER_TEMP/runc-build/output/buildkit-runc" "$context/"
+              ;;
+            gitleaks)
+              bash scripts/ci/gitleaks/build.sh "$RUNNER_TEMP/gitleaks-build"
+              mkdir "$context"
+              cp scripts/ci/gitleaks/Dockerfile "$context/Dockerfile"
+              cp "$RUNNER_TEMP/gitleaks-build/gitleaks" "$context/gitleaks"
+              ;;
+            compose)
+              bash scripts/ci/compose/build.sh "$RUNNER_TEMP/compose-build"
+              mkdir "$context"
+              cp scripts/ci/compose/Dockerfile "$context/Dockerfile"
+              cp "$RUNNER_TEMP/compose-build/docker-compose" "$context/docker-compose"
+              ;;
+            *) exit 2 ;;
+          esac
+      - name: Собрать новый OCI archive
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ${{ runner.temp }}/sec02-context
+          file: ${{ runner.temp }}/sec02-context/Dockerfile
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          outputs: type=oci,dest=${{ runner.temp }}/${{ matrix.role }}.oci.tar
+      - name: Проверить точный архив и записать evidence
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/sec03-build-evidence.py --role '${{ matrix.role }}' \
+            --source "$GITHUB_SHA" --archive "$RUNNER_TEMP/${{ matrix.role }}.oci.tar" \
+            --output "$RUNNER_TEMP/${{ matrix.role }}.build.json"
+      - name: Установить закреплённый Trivy
+        run: sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/sec03-trivy"
+      - name: Строгая проверка собранного OCI
+        run: |
+          set -euo pipefail
+          sh scripts/ci/scan-image.sh "$RUNNER_TEMP/sec03-trivy/trivy" \
+            archive "$RUNNER_TEMP/${{ matrix.role }}.oci.tar" \
+            "$RUNNER_TEMP/${{ matrix.role }}.scan.json"
+      - name: Проверить идентичность просканированного OCI
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          python3 -B - <<'PYSCAN'
+          import importlib.util
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/ci")
+          spec = importlib.util.spec_from_file_location(
+              "binding", "scripts/ci/oci-scan-binding.py")
+          binding = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(binding)
+          role = os.environ["ROLE"]
+          root = Path(os.environ["RUNNER_TEMP"])
+          archive = root / (role + ".oci.tar")
+          report = json.loads((root / (role + ".scan.json")).read_text())
+          manifest_digest, manifest, config = binding.identity(archive)
+          layout = Path(str(archive) + ".scan-layout")
+          binding.verify_layout(archive, layout)
+          if (report.get("ArtifactType") != "container_image"
+                  or report.get("ArtifactName") != str(layout)
+                  or report["Metadata"]["ImageID"] != manifest["config"]["digest"]
+                  or report["Metadata"]["ImageConfig"]["rootfs"] != config["rootfs"]):
+              raise SystemExit("Scan/archive identity mismatch")
+          print("SEC03_SCAN_IDENTITY_PASS", role, manifest_digest)
+          PYSCAN
+      - name: Подписать результат этого build job
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/${{ matrix.role }}.oci.tar
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sec03-built-${{ matrix.role }}
+          path: |
+            ${{ runner.temp }}/${{ matrix.role }}.oci.tar
+            ${{ runner.temp }}/${{ matrix.role }}.build.json
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: sec03-scan-${{ matrix.role }}
+          path: |
+            ${{ runner.temp }}/${{ matrix.role }}.scan.json
+            ${{ runner.temp }}/${{ matrix.role }}.scan.evidence.json
+          if-no-files-found: warn
+          retention-days: 30

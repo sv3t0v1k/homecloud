@@ -157,8 +157,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for role in postgres buildkit gitleaks compose; do
-            if [[ "$role" = postgres || "$role" = buildkit ]]; then
+          for role in postgres ingress buildkit gitleaks compose; do
+            if [[ "$role" = postgres || "$role" = ingress || "$role" = buildkit ]]; then
               image=$(python3 - "$role" <<'PY'
           import json, sys
           print(json.load(open('scripts/ci/production-images.lock.json'))[sys.argv[1]])
@@ -167,11 +167,11 @@ jobs:
             else
               image=$(python3 - "$role" <<'PY'
           import json, sys
-          print(json.load(open('scripts/ci/sec02-provenance.lock.json'))['images'][sys.argv[1]]['reference'])
+          print(json.load(open('scripts/ci/sec03-provenance.lock.json'))['images'][sys.argv[1]]['reference'])
           PY
               )
             fi
-            python3 -B scripts/ci/sec02-provenance.py --role "$role" --reference "$image"
+            python3 -B scripts/ci/sec03-provenance.py --role "$role" --reference "$image"
           done
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:

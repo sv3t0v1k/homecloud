@@ -1,0 +1,75 @@
+{
+  "build_source_commit": "2180da5717f2fa7a6b150e0f5458cb360ca1bc40",
+  "build_workflow": "sv3t0v1k/homecloud/.github/workflows/sec03-oci-provenance.yml",
+  "build_workflow_sha": "2180da5717f2fa7a6b150e0f5458cb360ca1bc40",
+  "images": {
+    "buildkit": {
+      "build_archive_sha256": "391552cad889866b886f0d7ff571c2d93b217ff51b37c31df7edaf07dc265468",
+      "build_run_attempt": "1",
+      "build_run_id": "46854302082",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:82e7a3b7a5a74759d884f466fd4ed0f92c89d5e602934ed1819ff8fec933db55"
+    },
+    "compose": {
+      "build_archive_sha256": "9dacf24125b0407b4227e0d09b01dd24f6a45a3ec772e7627270ae31ea0d54bf",
+      "build_run_attempt": "1",
+      "build_run_id": "46854302082",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474"
+    },
+    "gitleaks": {
+      "build_archive_sha256": "4a1d73ebf98381b2a15fe2a5255cba9d0cd46c8a4b87792385c9078702053dfc",
+      "build_run_attempt": "1",
+      "build_run_id": "46854302082",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539"
+    },
+    "ingress": {
+      "build_archive_sha256": "21beeab83b3d22f3c076dadb53c1ba873a965c25f420573e58a7bec6a063c3dd",
+      "build_run_attempt": "1",
+      "build_run_id": "46854302082",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:418d49c5ab67537f3ba278841f6b89e1a214f9df9ec29d1470d4dd0ed2eec80d"
+    },
+    "postgres": {
+      "build_archive_sha256": "74285ee9d38a91f2a2aca09240f831c407790efdbe5a757e9c55aead12c71f73",
+      "build_run_attempt": "1",
+      "build_run_id": "46854302082",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:4a1bd431c00b35835f90460ca4769717fad5840dee58f40060bc3f78097c9fc1"
+    }
+  },
+  "recipe_sha256": {
+    "ops/postgres/sec02/Dockerfile": "d4a832409aef2906bef96a2d8a9b6d91594c6969860aa4186527af0271628213",
+    "ops/postgres/sec02/build-gosu.sh": "06ac9e027cabc470e74670aae7f24cb7a577a1f1730cec8486f6f8c899c668bd",
+    "ops/postgres/sec02/prepare-context.sh": "6fdc215280cb42cee165a7542c138ac0a6c1315816028c74f9b588500246c535",
+    "scripts/ci/buildkit/Dockerfile": "8ce8d261970c6279357377de55cde4f943dbdf0545b2497f1a63945da181c999",
+    "scripts/ci/buildkit/build-runc.sh": "c309a69da9a79dbc352da6a00f7d724f88ca25df2487b964bc17613eaff9a8be",
+    "scripts/ci/buildkit/build.sh": "246bf27a580de06aa556c741ef812a2482cab6e83250bfaa7046270c3cd3601e",
+    "scripts/ci/buildkit/buildkit/go.mod": "1637ce44a6a3b2e9be851286a14af31d2b52cf6306940acb447d0e7df30e3b84",
+    "scripts/ci/buildkit/buildkit/go.sum": "531e8f04269585a18f646509918e4767de9775817c93ccd866617a7fc45808ee",
+    "scripts/ci/buildkit/cni/go.mod": "b0c4514e74c27f6a0a86f98a9dacf4857b5392084688ad3aa75a0b3bc76a18e2",
+    "scripts/ci/buildkit/cni/go.sum": "9fb797985a1c6a41aff52d93183e2b5ef02244a41f162451d338105f860065ea",
+    "scripts/ci/buildkit/runc/Dockerfile": "9e33ca536ec322e5153f4499ed3f4db271c971f2d36443d67479d7de654b9e87",
+    "scripts/ci/buildkit/runc/builder-packages.txt": "4ef11e63f15fc8999f102f8cf06f72de8638b57173bdc3778045c23404a035f0",
+    "scripts/ci/buildkit/runc/go.mod": "cb5c87e186930c8c560d7de402ea7d1ce4a74e00fd2d6ce2b71d4eb473b9e3d2",
+    "scripts/ci/buildkit/runc/go.sum": "1340303edda87843a0636e0a261fe6d7525d40f9bd703dd80392b4676fa84c1e",
+    "scripts/ci/buildkit/runc/source.lock.json": "0e1cd8a95b4255507626214163b4b210589b4807b0dfaf654c1d9238c6b82d03",
+    "scripts/ci/buildkit/source.lock.json": "9c1f06974554dc9ff2b1d96ab6d1f142b3e7d152a7b02138f223e1c7305bdc9a",
+    "scripts/ci/compose/Dockerfile": "3b8fa08b54930f635aa0a99c2a31a4dc91d78dc716e14baa79f75fb05634f289",
+    "scripts/ci/compose/build.sh": "9ea653a59287f9ba3bbf191a30e32cd2ab10a515cea648f8f0cf56d8de18cfe2",
+    "scripts/ci/compose/go.mod": "fb3590b0952da18fa3bae04d4446448324779fd28b45127cb28ce53f599bac97",
+    "scripts/ci/compose/go.sum": "c457253346bb6c9237632eac855e9c04172e877a1d66f553d83d97e91ad55ce1",
+    "scripts/ci/compose/source.lock.json": "964c4e89806f2974399c41f96f6510c3e29505fa6532fd73cebb28822fe53e23",
+    "scripts/ci/gitleaks/Dockerfile": "250e1bc81f2aa40dd4bbcedff7873255d761d9e4c049b027ba72c1b40b7010b2",
+    "scripts/ci/gitleaks/build.sh": "c57335c285fc7edcf3302ae5570e7f964d10baf0b6c9c4e9d39e0f88659bb8ea",
+    "scripts/ci/gitleaks/go.mod": "0d21d8af0e74395d5b88a1fd5ca4f421818c45b3f7a2b38100566eeca61ad675",
+    "scripts/ci/gitleaks/go.sum": "2d491d6ab38b4c7eeae4dc0033811dc459b1b1e8a27bc2131a3c5fa55949b8c9",
+    "scripts/ci/gitleaks/source.lock.json": "6cf2a8c50170667d23680cd0dc2b688aaf432395585c67d2266551c375b9a434",
+    "scripts/ci/ingress/Dockerfile": "d84f0e833f61784d4cb1456d1b5e3c7ab9bac773bccf77f479be6439771b9a4e"
+  },
+  "repository": "sv3t0v1k/homecloud",
+  "repository_id": "1361208027",
+  "schema": 2,
+  "signer_workflow": "sv3t0v1k/homecloud/.github/workflows/sec03-oci-transfer.yml",
+  "signer_workflow_sha": "d311a1b584dbeb35c88a1c12c3ead4256676b949",
+  "source_ref": "refs/heads/\u0438\u0441\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435-\u0443\u044f\u0437\u0432\u0438\u043c\u043e\u0441\u0442\u0435\u0439-\u043e\u0431\u0440\u0430\u0437\u043e\u0432",
+  "transfer_run_attempt": "1",
+  "transfer_run_id": "46856106042",
+  "transfer_source_commit": "d311a1b584dbeb35c88a1c12c3ead4256676b949"
+}
