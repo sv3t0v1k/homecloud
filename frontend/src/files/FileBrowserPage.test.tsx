@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {
   AxiosError,
@@ -9,7 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
-import { apiClient } from '../api/client'
+import { apiClient, refreshSession, sessionClient } from '../api/client'
 import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './FileBrowserPage'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
@@ -1359,6 +1359,144 @@ describe('FileBrowserPage', () => {
     expect(restored).toEqual(during ? [11] : [])
     expect(screen.queryByRole('button', { name: 'Повторить восстановление' })).not.toBeInTheDocument()
   })
+
+  it.each([
+    ['restore', true],
+    ['restore', false],
+    ['bulk', true],
+    ['bulk', false],
+    ['single', true],
+    ['single', false],
+  ] as const)(
+    'binds %s mutation retry to workspace lifetime, unmount: %s',
+    async (operation, leaveWorkspace) => {
+      tokenStorage.set({
+        accessToken: 'old-access',
+        refreshToken: 'old-refresh',
+      })
+      const generation = tokenStorage.getOwnerGeneration()
+      const originalAdapter = sessionClient.defaults.adapter
+      const files = [file(11, 'a.txt', 1), file(12, 'b.txt', 1)]
+      const trashed = new Set<number>()
+      const calls: string[] = []
+      let mutationSignal: AbortSignal | undefined
+      let finishRefresh: (() => void) | undefined
+      let released = false
+      let refreshCalls = 0
+
+      sessionClient.defaults.adapter = (config) => {
+        refreshCalls += 1
+        return new Promise<AxiosResponse>((resolve) => {
+          finishRefresh = () => resolve(ok(config, {
+            accessToken: 'new-access',
+            refreshToken: 'new-refresh',
+          }))
+        })
+      }
+
+      apiClient.defaults.adapter = async (config) => {
+        if (config.url === '/files/folders') return ok(config, [])
+        if (config.url === '/files') {
+          return ok(config, files.filter((item) => !trashed.has(item.id)))
+        }
+
+        const id = Number(config.url?.split('/')[2])
+        const restoring = config.url?.endsWith('/restore')
+        const testedMutation = operation === 'restore'
+          ? restoring
+          : config.method === 'delete'
+
+        if (testedMutation) {
+          calls.push(config.url!)
+          mutationSignal ??= config.signal as AbortSignal | undefined
+
+          if (config.headers.Authorization === 'Bearer old-access') {
+            throw responseFailure(config, 401, 'Expired')
+          }
+
+          expect(config.headers.Authorization).toBe('Bearer new-access')
+          expect(config.signal).toBe(mutationSignal)
+        }
+
+        if (restoring) trashed.delete(id)
+        else if (config.method === 'delete') trashed.add(id)
+        return ok(config, {})
+      }
+
+      try {
+        const view = renderPage('/files')
+        const user = userEvent.setup()
+
+        if (operation === 'single') {
+          await chooseAction(user, 'a.txt', 'В корзину')
+          await user.click(screen.getByRole('button', {
+            name: 'Переместить в корзину',
+          }))
+        } else {
+          await user.click(await screen.findByRole('button', { name: 'a.txt' }))
+          await user.click(screen.getByRole('button', { name: 'Выбрать всё' }))
+          await user.click(screen.getByRole('button', { name: 'В корзину' }))
+          await user.click(screen.getByRole('button', {
+            name: 'Переместить выбранное',
+          }))
+
+          if (operation === 'restore') {
+            await screen.findByText('Перемещено в корзину: 2')
+            await user.click(screen.getByRole('button', { name: 'Отменить' }))
+          }
+        }
+
+        await waitFor(() => expect(finishRefresh).toBeDefined())
+        expect(refreshCalls).toBe(1)
+        expect(calls).toHaveLength(1)
+        expect(mutationSignal).toBeDefined()
+        expect(mutationSignal?.aborted).toBe(false)
+
+        if (leaveWorkspace) {
+          view.unmount()
+          expect(mutationSignal?.aborted).toBe(true)
+        }
+
+        await act(async () => {
+          const pending = refreshSession()
+          released = true
+          finishRefresh?.()
+          await pending
+        })
+
+        expect(tokenStorage.getOwnerGeneration()).toBe(generation)
+        expect(tokenStorage.getAccessToken()).toBe('new-access')
+        expect(refreshCalls).toBe(1)
+
+        if (leaveWorkspace) {
+          // No transport replay and no next item in the batch.
+          expect(calls).toHaveLength(1)
+          expect(screen.queryByText(/Восстановлено:/)).not.toBeInTheDocument()
+        } else {
+          const message = operation === 'restore'
+            ? 'Восстановлено: 2'
+            : operation === 'bulk'
+              ? 'Перемещено в корзину: 2'
+              : 'Файл перемещён в корзину'
+
+          await screen.findByText(message)
+          expect(calls).toHaveLength(operation === 'single' ? 2 : 3)
+          expect(calls[0]).toBe(calls[1])
+          expect(trashed.size).toBe(
+            operation === 'restore' ? 0 : operation === 'bulk' ? 2 : 1,
+          )
+        }
+      } finally {
+        if (finishRefresh && !released) {
+          const pending = refreshSession()
+          finishRefresh()
+          await pending.catch(() => undefined)
+        }
+        sessionClient.defaults.adapter = originalAdapter
+        tokenStorage.clear()
+      }
+    },
+  )
 
   it('requires explicit confirmation before trashing a selection fully hidden by a filter', async () => {
     const deleted: string[] = []

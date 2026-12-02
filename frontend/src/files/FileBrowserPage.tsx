@@ -83,11 +83,13 @@ type TrashNotice = Pick<ToastOptions, 'message' | 'kind' | 'key'>
 
 type FileWorkspace = {
   undoRevision: number
-  isCurrent(generation: number): boolean
+  getSignal(): AbortSignal | undefined
+  isCurrent(generation: number, signal: AbortSignal): boolean
   reportTrash(
     notice: TrashNotice,
     targets: FileTarget[],
     generation: number,
+    signal: AbortSignal,
     refresh: boolean,
   ): void
 }
@@ -107,27 +109,37 @@ export function FileWorkspaceProvider({ children }: { children: ReactNode }) {
 function FileWorkspaceScope({ children }: { children: ReactNode }) {
   const toast = useToast()
   const [undoRevision, setUndoRevision] = useState(0)
-  const alive = useRef(true)
+  const controller = useRef<AbortController | null>(null)
 
   useLayoutEffect(() => {
-    alive.current = true
-    return () => { alive.current = false }
+    const lifetime = new AbortController()
+    controller.current = lifetime
+    return () => {
+      controller.current = null
+      lifetime.abort()
+    }
   }, [])
 
-  function isCurrent(generation: number) {
-    return alive.current && generation === tokenStorage.getOwnerGeneration()
+  function getSignal() {
+    return controller.current?.signal
   }
 
-  async function restore(targets: FileTarget[], generation: number) {
-    if (!isCurrent(generation)) return
+  function isCurrent(generation: number, signal: AbortSignal) {
+    return controller.current?.signal === signal &&
+      !signal.aborted &&
+      generation === tokenStorage.getOwnerGeneration()
+  }
+
+  async function restore(targets: FileTarget[], generation: number, signal: AbortSignal) {
+    if (!isCurrent(generation, signal)) return
     const outcome = await runFileBatch(targets, ({ kind, id }) => {
-      if (!isCurrent(generation)) {
+      if (!isCurrent(generation, signal)) {
         throw new ApiError('Сессия пользователя изменилась.', 'authentication')
       }
-      return restoreTrashItem(kind, id, generation)
+      return restoreTrashItem(kind, id, generation, signal)
     })
 
-    if (!isCurrent(generation)) return
+    if (!isCurrent(generation, signal)) return
 
     // Reload whichever directory is now open, not the original table.
     setUndoRevision((value) => value + 1)
@@ -139,7 +151,7 @@ function FileWorkspaceScope({ children }: { children: ReactNode }) {
         kind: 'error',
         message: `${summary} ${safeOperationError(outcome.failed.cause, 'Не удалось отменить перемещение в корзину.')}`,
         actionLabel: 'Повторить восстановление',
-        onAction: () => void restore(remaining, generation),
+        onAction: () => void restore(remaining, generation, signal),
       })
     } else {
       toast.notify({ kind: 'success', message: summary })
@@ -150,20 +162,21 @@ function FileWorkspaceScope({ children }: { children: ReactNode }) {
     notice: TrashNotice,
     targets: FileTarget[],
     generation: number,
+    signal: AbortSignal,
     refresh: boolean,
   ) {
-    if (!isCurrent(generation)) return
+    if (!isCurrent(generation, signal)) return
     if (refresh) setUndoRevision((value) => value + 1)
     toast.notify({
       ...notice,
       ...(targets.length ? {
         actionLabel: 'Отменить',
-        onAction: () => void restore(targets, generation),
+        onAction: () => void restore(targets, generation, signal),
       } : {}),
     })
   }
 
-  return <FileWorkspaceContext.Provider value={{ undoRevision, isCurrent, reportTrash }}>
+  return <FileWorkspaceContext.Provider value={{ undoRevision, getSignal, isCurrent, reportTrash }}>
     {children}
   </FileWorkspaceContext.Provider>
 }
@@ -945,17 +958,19 @@ function DirectoryTable({
   }
   async function trashSelection() {
     if (pendingRef.current || archivePendingRef.current || !bulkTargets.length) return
+    const signal = workspace.getSignal()
+    if (!signal || signal.aborted) return
     const generation = tokenStorage.getOwnerGeneration()
     pendingRef.current = true
     setPending(true)
     try {
       const outcome = await runFileBatch(bulkTargets, ({ kind, id }) => {
-        if (!workspace.isCurrent(generation)) {
+        if (!workspace.isCurrent(generation, signal)) {
           throw new ApiError('Сессия пользователя изменилась.', 'authentication')
         }
-        return moveToTrash(kind, id, generation)
+        return moveToTrash(kind, id, generation, signal)
       })
-      if (!workspace.isCurrent(generation)) return
+      if (!workspace.isCurrent(generation, signal)) return
       if (mounted.current) {
         if (outcome.succeeded.length) {
           const succeeded = new Set(outcome.succeeded.map(fileTargetKey))
@@ -968,7 +983,7 @@ function DirectoryTable({
       workspace.reportTrash({
         kind: outcome.failed ? 'error' : 'success',
         message: outcome.failed ? `${message} ${safeOperationError(outcome.failed.cause, 'Не удалось переместить объекты в корзину.')}` : message,
-      }, outcome.succeeded, generation, !mounted.current)
+      }, outcome.succeeded, generation, signal, !mounted.current)
     } finally {
       pendingRef.current = false
       if (mounted.current) setPending(false)
@@ -982,6 +997,8 @@ function DirectoryTable({
 
   async function mutate(name: string, destination: string) {
     if (!action || pendingRef.current) return
+    const signal = workspace.getSignal()
+    if (!signal || signal.aborted) return
     pendingRef.current = true
     setPending(true)
     setError(null)
@@ -993,13 +1010,13 @@ function DirectoryTable({
       if (operation === 'move') await (kind === 'file' ? moveFile(item.id, parent) : moveFolder(item.id, parent ?? null))
       if (operation === 'copy') await copyFile(item.id, parent)
       if (operation === 'trash') {
-        await moveToTrash(kind, item.id, generation)
+        await moveToTrash(kind, item.id, generation, signal)
         workspace.reportTrash({
           message: kind === 'folder' ? 'Папка перемещена в корзину' : 'Файл перемещён в корзину',
           key: `trash-${kind}-${item.id}`,
-        }, [{ kind, id: item.id }], generation, !mounted.current)
+        }, [{ kind, id: item.id }], generation, signal, !mounted.current)
       }
-      if (!mounted.current || !workspace.isCurrent(generation)) return
+      if (!mounted.current || !workspace.isCurrent(generation, signal)) return
       setAction(null)
       onChanged(operation === 'trash' ? [{ kind, id: item.id }] : undefined)
     } catch (caught) {
