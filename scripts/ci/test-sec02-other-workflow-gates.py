@@ -78,9 +78,167 @@ def check_release(text):
         raise ValueError("release qualification lacks attestation read permission")
 
 
+
+def check_ingress(text):
+    name = "Проверить подпись ingress до обращения к образу"
+    require_gate(text, name, ("ingress",), "skopeo inspect --raw")
+
+    gate = step(text, name)
+    source = step(text, "Bind selected source to exact production pin")
+    export = step(text, "Export locked linux/amd64 OCI without publishing")
+    versions = step(text, "Pull exact locked digest and verify installed versions")
+    final = step(text, "Require complete passing qualification")
+
+    namespace = r"ghcr\.io/sv3t0v1k/homecloud-sec03-ingress@sha256:[a-f0-9]{64}"
+    if namespace not in source:
+        raise ValueError("wrong ingress namespace")
+
+    if "assert os.environ['IMAGE'] in image['RepoDigests']" not in versions:
+        raise ValueError("missing exact ingress RepoDigest binding")
+
+    if 'SOURCE="$IMAGE"' not in export:
+        raise ValueError("ingress export reference drift")
+
+    if 'sec03-provenance.py --role ingress --reference "$IMAGE"' not in gate:
+        raise ValueError("ingress verifier reference drift")
+
+    if "IMAGE: ${{ steps.source.outputs.image }}" not in gate:
+        raise ValueError("ingress verifier input drift")
+
+    if "set -euo pipefail" not in gate or "id: provenance" not in gate:
+        raise ValueError("ingress provenance failure not bound")
+
+    if "if:" in gate or "continue-on-error:" in text:
+        raise ValueError("conditional or bypassable ingress gate")
+
+    for body in (export, versions):
+        if "success() && steps.provenance.outcome == 'success'" not in body:
+            raise ValueError("ingress access without successful provenance")
+
+    if text.index(name) >= text.index("docker pull --platform"):
+        raise ValueError("ingress provenance runs after pull")
+
+    if "'${{ steps.provenance.outcome }}'" not in final:
+        raise ValueError("missing terminal provenance outcome")
+
+    if "evidence/provenance.txt" not in final:
+        raise ValueError("missing retained provenance evidence")
+
+    if 'grep -Fx "SEC03_SIGNED_OCI_PASS ingress $(cat evidence/production-pin.txt)" evidence/provenance.txt' not in final:
+        raise ValueError("missing terminal provenance identity")
+
+    if "packages: read" not in text or "attestations: read" not in text:
+        raise ValueError("missing ingress attestation read permissions")
+
+
 class WorkflowGateTests(unittest.TestCase):
     def read(self, name):
         return (ROOT / name).read_text()
+
+    def test_ingress_gate(self):
+        check_ingress(self.read("ingress-runtime-qualification.yml"))
+
+    def test_ingress_negative_workflow_mutations(self):
+        original = self.read("ingress-runtime-qualification.yml")
+
+        for old, new in (
+            (
+                r"ghcr\.io/sv3t0v1k/homecloud-sec03-ingress",
+                r"docker\.io/library/nginx",
+            ),
+            (
+                "assert os.environ['IMAGE'] in image['RepoDigests']",
+                "assert image['RepoDigests']",
+            ),
+            (
+                'sec03-provenance.py --role ingress --reference "$IMAGE"',
+                'sec03-provenance.py --role ingress',
+            ),
+            (
+                "sec03-provenance.py --role ingress",
+                "true",
+            ),
+            (
+                "success() && steps.provenance.outcome == 'success'",
+                "always()",
+            ),
+            (
+                "'${{ steps.provenance.outcome }}'",
+                "'success'",
+            ),
+            (
+                'grep -Fx "SEC03_SIGNED_OCI_PASS ingress',
+                'echo "SEC03_SIGNED_OCI_PASS ingress',
+            ),
+            (
+                "set -euo pipefail\n          python3 -B scripts/ci/sec03-provenance.py",
+                "set -eu\n          python3 -B scripts/ci/sec03-provenance.py",
+            ),
+            (
+                'SOURCE="$IMAGE"',
+                'SOURCE="unverified"',
+            ),
+        ):
+            with self.subTest(mutation=old):
+                self.assertIn(old, original)
+                mutated = original.replace(old, new, 1)
+                self.assertNotEqual(mutated, original)
+                with self.assertRaises(ValueError):
+                    check_ingress(mutated)
+
+    def test_ingress_actual_namespace_and_repodigest_assertions(self):
+        import os
+        from unittest.mock import patch
+
+        original = self.read("ingress-runtime-qualification.yml")
+        check_ingress(original)
+
+        source = step(original, "Bind selected source to exact production pin")
+        versions = step(original, "Pull exact locked digest and verify installed versions")
+
+        namespace_assertion = next(
+            line.strip() for line in source.splitlines()
+            if "assert re.fullmatch(" in line
+        )
+
+        digest_assertion = next(
+            line.strip() for line in versions.splitlines()
+            if "assert os.environ['IMAGE'] in" in line
+        )
+
+        prefix = "ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:"
+        reference = prefix + "a" * 64
+
+        exec(namespace_assertion, {"re": re, "image": reference})
+
+        for wrong in (
+            "docker.io/library/nginx:1.30.7-alpine3.24-slim@sha256:" + "a" * 64,
+            "ghcr.io/other/homecloud-sec03-ingress@sha256:" + "a" * 64,
+            prefix + "a" * 63,
+            prefix + "z" * 64,
+        ):
+            with self.subTest(reference=wrong):
+                with self.assertRaises(AssertionError):
+                    exec(namespace_assertion, {"re": re, "image": wrong})
+
+        with patch.dict(os.environ, {"IMAGE": reference}):
+            exec(digest_assertion, {
+                "os": os,
+                "image": {"RepoDigests": [reference]},
+            })
+
+            for wrong in (
+                [],
+                [prefix + "b" * 64],
+                ["ghcr.io/other/homecloud-sec03-ingress@sha256:" + "a" * 64],
+                ["docker.io/library/nginx@sha256:" + "a" * 64],
+            ):
+                with self.subTest(digests=wrong):
+                    with self.assertRaises(AssertionError):
+                        exec(digest_assertion, {
+                            "os": os,
+                            "image": {"RepoDigests": wrong},
+                        })
 
     def test_all_real_workflows_have_ordered_gates(self):
         for name, check in (("recovery-native.yml", check_recovery),
