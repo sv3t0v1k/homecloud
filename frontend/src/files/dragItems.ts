@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 
+import { fileBatchMessage, runFileBatch, type FileTarget } from './fileBatch'
 import { safeOperationError } from './operationErrors'
 import { moveFile, moveFolder } from './api'
 import { useToast } from '../ui/toastContext'
@@ -10,6 +11,7 @@ export const ITEMS_MIME = 'application/x-homecloud-items'
 // Во время dragover DataTransfer.getData недоступен, поэтому тащимые ключи
 // храним в модульном состоянии — перетаскивание всегда в пределах одной страницы.
 let activeDragKeys: string[] = []
+const handledDrops = new WeakSet<DataTransfer>()
 
 export function setActiveDrag(keys: string[]) {
   activeDragKeys = keys
@@ -24,6 +26,7 @@ export function clearActiveDrag() {
 }
 
 export function encodeDragItems(dataTransfer: DataTransfer, keys: string[]) {
+  handledDrops.delete(dataTransfer)
   dataTransfer.setData(ITEMS_MIME, JSON.stringify({ keys }))
   dataTransfer.effectAllowed = 'move'
 }
@@ -53,36 +56,36 @@ export interface DropTargetHandlers {
  * последовательное перемещение и уведомления. Используется строками папок
  * и элементами хлебных крошек.
  */
-export function useItemsDrop(onChanged: () => void) {
+export function useItemsDrop(
+  onChanged: (moved: FileTarget[]) => void,
+  pendingRef: { current: boolean },
+) {
   const toast = useToast()
   const [dropKey, setDropKey] = useState<string | null>(null)
-  const pendingRef = useRef(false)
-
   async function moveKeys(keys: string[], targetFolderId: number | null) {
-    const targets = keys.filter((key) => key !== `folder:${targetFolderId}`)
+    const targets: FileTarget[] = []
+    for (const key of new Set(keys)) {
+      const [kind, rawId, extra] = key.split(':')
+      if ((kind !== 'folder' && kind !== 'file') || extra !== undefined || !/^[1-9]\d*$/.test(rawId)) continue
+      const id = Number(rawId)
+      if (!Number.isSafeInteger(id)) continue
+      targets.push({ kind, id })
+    }
     if (pendingRef.current || !targets.length) return
     pendingRef.current = true
     try {
-      let moved = 0
-      for (const key of targets) {
-        const [kind, id] = key.split(':')
-        const numericId = Number(id)
-        if (!Number.isSafeInteger(numericId) || numericId <= 0) continue
-        if (kind === 'folder') await moveFolder(numericId, targetFolderId)
-        else await moveFile(numericId, targetFolderId ?? undefined)
-        moved += 1
-      }
-      if (moved) {
-        toast.notify({ kind: 'success', key: 'dnd-move', message: `Перемещено: ${moved}` })
-        onChanged()
-      }
-    } catch (cause) {
+      const outcome = await runFileBatch(targets, ({ kind, id }) => kind === 'folder'
+        ? moveFolder(id, targetFolderId)
+        : moveFile(id, targetFolderId ?? undefined))
+      onChanged(outcome.succeeded)
+      const message = fileBatchMessage('Перемещено', outcome)
       toast.notify({
-        kind: 'error',
+        kind: outcome.failed ? 'error' : 'success',
         key: 'dnd-move',
-        message: safeOperationError(cause, 'Не удалось переместить выбранные объекты. Папку нельзя переместить внутрь самой себя.'),
+        message: outcome.failed
+          ? `${message} ${safeOperationError(outcome.failed.cause, 'Не удалось переместить выбранные объекты.')}`
+          : message,
       })
-      onChanged()
     } finally {
       pendingRef.current = false
     }
@@ -92,7 +95,7 @@ export function useItemsDrop(onChanged: () => void) {
     return {
       onDragOver(event) {
         if (!hasDragItems(event.dataTransfer)) return
-        if (getActiveDrag().includes(targetKey)) return
+        if (pendingRef.current || getActiveDrag().includes(targetKey)) return
         event.preventDefault()
         event.dataTransfer.dropEffect = 'move'
         setDropKey(targetKey)
@@ -105,10 +108,13 @@ export function useItemsDrop(onChanged: () => void) {
         if (!hasDragItems(event.dataTransfer)) return
         event.preventDefault()
         setDropKey(null)
-        void moveKeys(decodeDragItems(event.dataTransfer), targetFolderId)
+        const keys = decodeDragItems(event.dataTransfer)
+        if (pendingRef.current || keys.includes(targetKey) || handledDrops.has(event.dataTransfer)) return
+        handledDrops.add(event.dataTransfer)
+        void moveKeys(keys, targetFolderId)
       },
     }
   }
 
-  return { dropKey, moveKeys, targetHandlers }
+  return { dropKey, targetHandlers }
 }

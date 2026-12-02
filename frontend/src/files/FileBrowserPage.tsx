@@ -1,6 +1,7 @@
 import { formatBytes } from '../ui/formatBytes'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
+import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { ActionMenu } from '../ui/ActionMenu'
@@ -8,13 +9,14 @@ import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 
 import { ApiError } from '../api/errors'
-import { apiRequest } from '../api/client'
+import { DestinationBranch } from './DestinationBranch'
 import type { FileItem, FolderContents, FolderItem } from '../types/files'
 import { copyFile, createFolder, getFolder, getFolderContents, moveFile, moveFolder, moveToTrash, renameFile, renameFolder, restoreTrashItem } from './api'
-import { downloadOriginalFile, downloadSelectionArchive, type ArchiveSelection } from './download'
+import { downloadOriginalFile, downloadSelectionArchive } from './download'
+import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from './fileBatch'
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
-import { localFileReadError, UploadQueue, type UploadQueueItem } from './uploadQueue'
+import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem } from './uploadQueue'
 import { formatEta, UploadSpeedTracker } from './uploadSpeed'
 import {
   ShareDialog,
@@ -25,7 +27,8 @@ import { FileThumbnail } from './FileThumbnail'
 import { safeOperationError } from './operationErrors'
 import { locatedTarget, searchReturn } from './searchNavigation'
 import { ToastProvider } from '../ui/toast'
-import { useToast } from '../ui/toastContext'
+import { useToast, type ToastOptions } from '../ui/toastContext'
+import { tokenStorage } from '../auth/tokenStorage'
 import { DIRECTORY_SHORTCUTS } from './shortcuts'
 import { clearActiveDrag, encodeDragItems, setActiveDrag, useItemsDrop } from './dragItems'
 import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
@@ -74,9 +77,120 @@ type PageState =
   | { status: 'not-found' }
   | { status: 'forbidden' }
 
-type RemovedItem = { kind: 'file' | 'folder'; id: number }
+type SelectionItem = FileTarget & { name: string }
+
+type TrashNotice = Pick<ToastOptions, 'message' | 'kind' | 'key'>
+
+type FileWorkspace = {
+  undoRevision: number
+  getSignal(): AbortSignal | undefined
+  isCurrent(generation: number, signal: AbortSignal): boolean
+  reportTrash(
+    notice: TrashNotice,
+    targets: FileTarget[],
+    generation: number,
+    signal: AbortSignal,
+    refresh: boolean,
+  ): void
+}
+
+const FileWorkspaceContext = createContext<FileWorkspace | null>(null)
+
+function useFileWorkspace(): FileWorkspace {
+  const workspace = useContext(FileWorkspaceContext)
+  if (!workspace) throw new Error('FileWorkspaceProvider is required')
+  return workspace
+}
+
+export function FileWorkspaceProvider({ children }: { children: ReactNode }) {
+  return <ToastProvider><FileWorkspaceScope>{children}</FileWorkspaceScope></ToastProvider>
+}
+
+function FileWorkspaceScope({ children }: { children: ReactNode }) {
+  const toast = useToast()
+  const [undoRevision, setUndoRevision] = useState(0)
+  const controller = useRef<AbortController | null>(null)
+
+  useLayoutEffect(() => {
+    const lifetime = new AbortController()
+    controller.current = lifetime
+    return () => {
+      controller.current = null
+      lifetime.abort()
+    }
+  }, [])
+
+  function getSignal() {
+    return controller.current?.signal
+  }
+
+  function isCurrent(generation: number, signal: AbortSignal) {
+    return controller.current?.signal === signal &&
+      !signal.aborted &&
+      generation === tokenStorage.getOwnerGeneration()
+  }
+
+  async function restore(targets: FileTarget[], generation: number, signal: AbortSignal) {
+    if (!isCurrent(generation, signal)) return
+    const outcome = await runFileBatch(targets, ({ kind, id }) => {
+      if (!isCurrent(generation, signal)) {
+        throw new ApiError('Сессия пользователя изменилась.', 'authentication')
+      }
+      return restoreTrashItem(kind, id, generation, signal)
+    })
+
+    if (!isCurrent(generation, signal)) return
+
+    // Reload whichever directory is now open, not the original table.
+    setUndoRevision((value) => value + 1)
+
+    const summary = fileBatchMessage('Восстановлено', outcome)
+    if (outcome.failed) {
+      const remaining = [outcome.failed.item, ...outcome.notAttempted]
+      toast.notify({
+        kind: 'error',
+        message: `${summary} ${safeOperationError(outcome.failed.cause, 'Не удалось отменить перемещение в корзину.')}`,
+        actionLabel: 'Повторить восстановление',
+        onAction: () => void restore(remaining, generation, signal),
+      })
+    } else {
+      toast.notify({ kind: 'success', message: summary })
+    }
+  }
+
+  function reportTrash(
+    notice: TrashNotice,
+    targets: FileTarget[],
+    generation: number,
+    signal: AbortSignal,
+    refresh: boolean,
+  ) {
+    if (!isCurrent(generation, signal)) return
+    if (refresh) setUndoRevision((value) => value + 1)
+    toast.notify({
+      ...notice,
+      ...(targets.length ? {
+        actionLabel: 'Отменить',
+        onAction: () => void restore(targets, generation, signal),
+      } : {}),
+    })
+  }
+
+  return <FileWorkspaceContext.Provider value={{ undoRevision, getSignal, isCurrent, reportTrash }}>
+    {children}
+  </FileWorkspaceContext.Provider>
+}
 
 export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
+  const workspace = useContext(FileWorkspaceContext)
+  if (!workspace) {
+    return <FileWorkspaceProvider><FileBrowserContent revision={revision} /></FileWorkspaceProvider>
+  }
+  return <FileBrowserContent revision={revision} />
+}
+
+function FileBrowserContent({ revision }: { revision: number }) {
+  const { undoRevision } = useFileWorkspace()
   const { folderId: folderIdParam } = useParams()
   const location = useLocation()
   const target = locatedTarget(location.state)
@@ -86,6 +200,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
   const [reloadKey, setReloadKey] = useState(0)
   const [page, setPage] = useState<PageState>({ status: 'loading' })
   const requestGeneration = useRef(0)
+  const dropLock = useRef(false)
   const folderId = parseFolderId(folderIdParam)
   const providedQueue = useContext(UploadQueueContext)
   const sharedMotionHistory = useContext(DirectoryMotionContext)
@@ -140,10 +255,11 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
         setPage((current) => current.status === 'ready' && current.folderId === folderId ? { ...current, warning: message } : { status: 'error', message })
       })
     return () => controller.abort()
-  }, [folderId, folderIdParam, location.state, reloadKey, revision])
+  }, [folderId, folderIdParam, location.state, reloadKey, revision, undoRevision])
 
   const readyPage = page.status === 'ready' && page.folderId === folderId ? page : null
   const crumbs = readyPage ? readyPage.crumbs : readStateCrumbs(location.state)
+  const directoryPath = ['Мои файлы', ...crumbs.map((folder) => folder.name)].join(' / ')
   const title = crumbs[crumbs.length - 1]?.name ?? 'Мои файлы'
 
   function openFolder(folder: FolderItem) {
@@ -152,33 +268,35 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
     })
   }
 
-  function refresh(remove?: RemovedItem) {
-    if (remove) {
+  function refresh(removed: FileTarget[] = []) {
+    if (removed.length) {
+      const removedKeys = new Set(removed.map(fileTargetKey))
       setPage((current) => current.status !== 'ready' || current.folderId !== folderId ? current : {
         ...current,
         contents: {
-          files: remove.kind === 'file' ? current.contents.files.filter((item) => item.id !== remove.id) : current.contents.files,
-          folders: remove.kind === 'folder' ? current.contents.folders.filter((item) => item.id !== remove.id) : current.contents.folders,
+          files: current.contents.files.filter((item) => !removedKeys.has(`file:${item.id}`)),
+          folders: current.contents.folders.filter((item) => !removedKeys.has(`folder:${item.id}`)),
         },
       })
     }
+    requestGeneration.current += 1
     setReloadKey((key) => key + 1)
   }
 
   return (
-    <ToastProvider>
     <section aria-labelledby="files-heading" className={`files-page${dragging ? ' files-page--drop' : ''}`}
       onDragEnter={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); dragDepth.current += 1; setDragging(true) }}
       onDragOver={(event) => { if (!Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = readyPage ? 'copy' : 'none' }}
       onDragLeave={(event) => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) }}
       onDrop={(event) => {
+        if (!Array.from(event.dataTransfer.types).includes('Files')) return
         event.preventDefault(); dragDepth.current = 0; setDragging(false)
         if (!readyPage) { setDropError('Дождитесь загрузки папки и повторите перетаскивание.'); return }
         if (collectionLock.current) { setDropError('Дождитесь добавления предыдущей папки.'); return }
         collectionLock.current = true; setCollecting(true); setDropError(null)
         const target = folderId ?? undefined
         void droppedEntries(event.dataTransfer.items ?? [] as unknown as DataTransferItemList, event.dataTransfer.files)
-          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }))
+          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath))
           .catch((cause: unknown) => { if (alive.current) setDropError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить дерево папки. Уже добавленные объекты сохранены. Проверьте папку перед повтором.')) })
           .finally(() => { collectionLock.current = false; if (alive.current) setCollecting(false) })
       }}>
@@ -240,8 +358,8 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
       ) : null}
       {dropError ? <p className="inline-alert" role="alert">{dropError}</p> : null}
       {collecting ? <p role="status">Добавляем папки и файлы…</p> : null}
-      <Breadcrumbs crumbs={crumbs} onChanged={refresh} />
-      {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Найденный объект выделен в папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
+      <Breadcrumbs key={folderId ?? 'root'} crumbs={crumbs} onChanged={refresh} dropLock={dropLock} />
+      {searchBack ? <div className="located-object-note"><Link className="text-link" to={searchBack}><Icon name="arrow-left" />Вернуться к результатам поиска</Link>{readyPage && target ? <span role="status">{(target.kind === 'file' ? readyPage.contents.files : readyPage.contents.folders).some(item => item.id === target.id) ? 'Объект найден в этой папке.' : 'Расположение изменилось или объект больше недоступен. Повторите поиск.'}</span> : null}</div> : null}
       <div className="files-page-header">
       <div className="page-heading"><h2 id="files-heading">{title}</h2></div>
       {folderIdParam === undefined || folderId !== null ? (
@@ -249,6 +367,7 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
           <UploadControl
             enabled={readyPage !== null}
             queue={queue}
+            destinationPath={directoryPath}
             onUploaded={() => setReloadKey((key) => key + 1)}
             parentId={folderId ?? undefined}
           />
@@ -274,14 +393,13 @@ export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
         <DirectoryAccessState message="У вас нет доступа к этой папке." />
       ) : null}
       {readyPage ? (
-        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentFolderId={readyPage.folderId} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey}
+        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentPath={readyPage.crumbs} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey} locationKey={location.key} dropLock={dropLock}
           motionHistory={motionHistory}
           motionPath={`/${readyPage.crumbs.map(crumb => crumb.id).join('/')}`}
         /></>
       ) : null}
       {!providedQueue ? <UploadManager queue={queue} /> : null}
     </section>
-    </ToastProvider>
   )
 }
 
@@ -330,19 +448,23 @@ async function loadAncestors(folderId: number, signal: AbortSignal): Promise<Cru
   return reversed.reverse()
 }
 
-function Breadcrumbs({ crumbs, onChanged }: { crumbs: Crumb[]; onChanged(): void }) {
-  // Middle crumbs collapse into an ellipsis on narrow screens.
+function Breadcrumbs({ crumbs, onChanged, dropLock }: {
+  crumbs: Crumb[]
+  onChanged(removed: FileTarget[]): void
+  dropLock: { current: boolean }
+}) {
+  const [expanded, setExpanded] = useState(false)
   const collapsible = crumbs.length > 2
-  const itemsDrop = useItemsDrop(onChanged)
+  const itemsDrop = useItemsDrop(onChanged, dropLock)
   const rootKey = 'folder:root'
   return (
-    <nav aria-label="Путь к папке" className={`breadcrumbs${collapsible ? ' breadcrumbs--collapsible' : ''}`}>
-      <ol className="breadcrumb-list">
+    <nav aria-label="Путь к папке" data-expanded={expanded} data-root={!crumbs.length} className={`breadcrumbs${collapsible ? ' breadcrumbs--collapsible' : ''}`}>
+      <ol id="directory-path" className="breadcrumb-list">
         <li
           className={itemsDrop.dropKey === rootKey ? 'is-drop-target' : undefined}
           {...(crumbs.length > 0 ? itemsDrop.targetHandlers(rootKey, null) : {})}
         >{crumbs.length === 0 ? <span aria-current="page">Мои файлы</span> : <Link className="text-link" to="/files">Мои файлы</Link>}</li>
-        {collapsible ? <li aria-hidden="true" className="breadcrumb-ellipsis">…</li> : null}
+        {collapsible ? <li className="breadcrumb-ellipsis"><button type="button" className="icon-button" aria-label={expanded ? 'Свернуть путь' : 'Показать весь путь'} aria-expanded={expanded} aria-controls="directory-path" onClick={() => setExpanded(!expanded)}><Icon name="more" /></button></li> : null}
         {crumbs.map((crumb, index) => {
           const current = index === crumbs.length - 1
           const middle = collapsible && index < crumbs.length - 1
@@ -385,14 +507,16 @@ function SortableTh({ column, label, sort, onSort }: { column: SortKey; label: s
 }
 
 function DirectoryTable({
-  contents, currentFolderId, onChanged, onOpenFolder,
-  locatedKey, motionHistory, motionPath,
+  contents, currentPath, onChanged, onOpenFolder,
+  locatedKey, locationKey, motionHistory, motionPath, dropLock,
 }: {
   contents: FolderContents
-  currentFolderId: number | null
-  onChanged(remove?: RemovedItem): void
+  currentPath: Crumb[]
+  onChanged(removed?: FileTarget[]): void
   onOpenFolder(folder: FolderItem): void
   locatedKey?: string
+  locationKey: string
+  dropLock: { current: boolean }
   motionHistory: DirectoryMotionHistory
   motionPath: string
 }) {
@@ -573,28 +697,36 @@ function DirectoryTable({
     }
   }
   const [selection, setSelection] = useState<Set<string>>(new Set())
-  const [bulkOpen, setBulkOpen] = useState(false)
+  const [bulk, setBulk] = useState<{ visible: SelectionItem[]; hidden: SelectionItem[]; includeHidden: boolean } | null>(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
-  const [bulkError, setBulkError] = useState<string | null>(null)
   const [archivePending, setArchivePending] = useState(false)
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const archivePendingRef = useRef(false)
   const toast = useToast()
+  const workspace = useFileWorkspace()
+  const [highlight, setHighlight] = useState<{ key: string; navigation: string } | null>(null)
+  const appliedLocation = useRef<string>()
   useEffect(() => {
-    if (!locatedKey) return
+    if (!locatedKey || appliedLocation.current === locationKey) return
     const exists = [...contents.files.map(item => `file:${item.id}`), ...contents.folders.map(item => `folder:${item.id}`)].includes(locatedKey)
     if (!exists) return
-    setSelection(new Set([locatedKey]))
-    const row = document.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
+    appliedLocation.current = locationKey
+    setHighlight({ key: locatedKey, navigation: locationKey })
+    const row = directoryRef.current?.querySelector<HTMLElement>(`[data-object-key="${locatedKey}"]`)
     row?.scrollIntoView?.({ block: 'center' })
     row?.querySelector<HTMLButtonElement>('.file-name')?.focus({ preventScroll: true })
-  }, [locatedKey, contents])
+  }, [locatedKey, locationKey, contents])
+  useEffect(() => {
+    if (!highlight) return
+    const timer = window.setTimeout(() => setHighlight(null), 4000)
+    return () => window.clearTimeout(timer)
+  }, [highlight])
+  const highlightedKey = highlight?.navigation === locationKey ? highlight.key : undefined
   useEffect(() => {
     const valid = new Set([...contents.folders.map((item) => `folder:${item.id}`), ...contents.files.map((item) => `file:${item.id}`)])
     setSelection((previous) => new Set([...previous].filter((key) => valid.has(key))))
   }, [contents])
   const anchor = useRef<string>()
-  const selectionDockRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!selection.size) return
@@ -608,7 +740,7 @@ function DirectoryTable({
       ) return
 
       const target = event.target
-      const page = selectionDockRef.current?.closest('.files-page')
+      const page = directoryRef.current?.closest('.files-page')
 
       if (!page) return
 
@@ -661,7 +793,35 @@ function DirectoryTable({
   )
   const filtering = filter.trim().length > 0
   const visibleKeys = [...folders.map((item) => `folder:${item.id}`), ...files.map((item) => `file:${item.id}`)]
-  function select(key: string, event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, toggle = false) {
+  const visibleKeySet = new Set(visibleKeys)
+  const visibleSelection: SelectionItem[] = []
+  const hiddenSelection: SelectionItem[] = []
+  for (const item of [
+    ...contents.folders.map(({ id, name }) => ({ kind: 'folder' as const, id, name })),
+    ...contents.files.map(({ id, name }) => ({ kind: 'file' as const, id, name })),
+  ]) {
+    const key = fileTargetKey(item)
+    if (selection.has(key)) {
+      const targets = visibleKeySet.has(key) ? visibleSelection : hiddenSelection
+      targets.push(item)
+    }
+  }
+
+  const canOpenBulk = visibleSelection.length + hiddenSelection.length > 0 && !pending && !archivePending
+  const bulkTargets = bulk?.includeHidden ? [...bulk.visible, ...bulk.hidden] : bulk?.visible ?? []
+
+  function selectAllVisible() {
+    anchor.current = visibleKeys[0]
+    setSelection((current) => new Set([...current, ...visibleKeys]))
+  }
+
+  function openBulk() {
+    if (canOpenBulk) setBulk({ visible: visibleSelection, hidden: hiddenSelection, includeHidden: false })
+  }
+
+  function select(key: string, event: React.MouseEvent, toggle = false) {
+    setHighlight(null)
+    if (!toggle) event.currentTarget.querySelector<HTMLElement>('.file-name')?.focus({ preventScroll: true })
     setSelection((previous) => {
       if (event.shiftKey && anchor.current && visibleKeys.includes(anchor.current)) {
         const indices = [visibleKeys.indexOf(anchor.current), visibleKeys.indexOf(key)].sort((a, b) => a - b)
@@ -724,55 +884,45 @@ function DirectoryTable({
       toast.notify({ kind: 'error', key: 'file-download', message: downloadErrorMessage(cause) })
     }
   }
-  // Горячие клавиши уровня страницы. Состояние читаем через ref, чтобы не
-  // перевешивать document-слушатель на каждый рендер.
-  const shortcutState = useRef({ selection, visibleKeys, folders, files, pending })
-  shortcutState.current = { selection, visibleKeys, folders, files, pending }
-  useEffect(() => {
-    function onShortcut(event: KeyboardEvent) {
-      if (event.defaultPrevented) return
-      const target = event.target as HTMLElement | null
-      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-      if (document.querySelector('[aria-modal="true"], [role="menu"]')) return
-      const state = shortcutState.current
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+  function onShortcut(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || !(event.target instanceof HTMLElement)) return
+    if (!event.target.closest('.directory-list, .liquid-selection-dock')) return
+    if (event.target.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]')) return
+    if (document.querySelector('[aria-modal="true"], [role="menu"], #homecloud-spotlight')) return
+
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a') {
+      event.preventDefault()
+      selectAllVisible()
+      return
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.key === 'Escape' && selection.size) {
+      event.preventDefault()
+      anchor.current = undefined
+      setSelection(new Set())
+      return
+    }
+    if (event.key === '?') {
+      event.preventDefault()
+      setShortcutsOpen(true)
+      return
+    }
+    if (event.key === 'Delete' && canOpenBulk) {
+      event.preventDefault()
+      openBulk()
+      return
+    }
+    if (event.key === 'F2' && !pending && !archivePending && visibleSelection.length === 1) {
+      const [target] = visibleSelection
+      const item = target.kind === 'folder'
+        ? folders.find((folder) => folder.id === target.id)
+        : files.find((file) => file.id === target.id)
+      if (item) {
         event.preventDefault()
-        anchor.current = state.visibleKeys[0]
-        setSelection(new Set(state.visibleKeys))
-        return
-      }
-      if (event.ctrlKey || event.metaKey || event.altKey) return
-      if (event.key === 'Escape' && state.selection.size) {
-        anchor.current = undefined
-        setSelection(new Set())
-        return
-      }
-      if (event.key === '?' ) {
-        event.preventDefault()
-        setShortcutsOpen(true)
-        return
-      }
-      if (!state.selection.size || state.pending) return
-      if (event.key === 'Delete') {
-        event.preventDefault()
-        setBulkError(null)
-        setBulkOpen(true)
-        return
-      }
-      if (event.key === 'F2' && state.selection.size === 1) {
-        event.preventDefault()
-        const [key] = state.selection
-        const [kind, id] = key.split(':')
-        const numericId = Number(id)
-        const item = kind === 'folder'
-          ? state.folders.find((folder) => folder.id === numericId)
-          : state.files.find((file) => file.id === numericId)
-        if (item) openAction({ kind: kind as 'file' | 'folder', item, action: 'rename' })
+        openAction({ kind: target.kind, item, action: 'rename' })
       }
     }
-    document.addEventListener('keydown', onShortcut)
-    return () => document.removeEventListener('keydown', onShortcut)
-  }, [])
+  }
   function onTableKeyDown(event: React.KeyboardEvent<HTMLTableElement>) {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
     // Стрелки/Home/End внутри открытого меню действий принадлежат меню.
@@ -790,15 +940,12 @@ function DirectoryTable({
     names[nextIndex]?.focus()
   }
   async function downloadArchive() {
-    if (archivePendingRef.current || selection.size < 2) return
+    if (archivePendingRef.current || pendingRef.current || visibleSelection.length < 2) return
     archivePendingRef.current = true
     setArchivePending(true)
     setArchiveError(null)
     toast.dismissKey('archive-download')
-    const items: ArchiveSelection[] = [...selection].map((key) => {
-      const [kind, id] = key.split(':')
-      return { kind: kind as ArchiveSelection['kind'], id: Number(id) }
-    })
+    const items = visibleSelection.map(({ kind, id }) => ({ kind, id }))
     try {
       await downloadSelectionArchive(items)
       if (mounted.current) toast.notify({ kind: 'success', key: 'archive-download', message: 'ZIP передан браузеру. Состояние смотрите в его загрузках.' })
@@ -809,40 +956,38 @@ function DirectoryTable({
       if (mounted.current) setArchivePending(false)
     }
   }
-  async function restoreFromTrash(targets: Array<{ kind: 'file' | 'folder'; id: number }>) {
-    try {
-      for (const target of targets) {
-        await restoreTrashItem(target.kind, target.id)
-        if (!mounted.current) return
-      }
-      onChanged()
-    } catch {
-      if (mounted.current) toast.notify({ kind: 'error', message: 'Не удалось отменить перемещение в корзину. Проверьте корзину.' })
-    }
-  }
   async function trashSelection() {
-    if (pendingRef.current) return
-    pendingRef.current = true; setPending(true); setBulkError(null)
-    const targets = [...selection]
-    const trashed: Array<{ kind: 'file' | 'folder'; id: number }> = []
+    if (pendingRef.current || archivePendingRef.current || !bulkTargets.length) return
+    const signal = workspace.getSignal()
+    if (!signal || signal.aborted) return
+    const generation = tokenStorage.getOwnerGeneration()
+    pendingRef.current = true
+    setPending(true)
     try {
-      for (const key of targets) {
-        const [kind, id] = key.split(':')
-        await moveToTrash(kind as 'file' | 'folder', Number(id))
-        if (!mounted.current) return
-        trashed.push({ kind: kind as 'file' | 'folder', id: Number(id) })
-        setSelection((previous) => { const next = new Set(previous); next.delete(key); return next })
-        onChanged({ kind: kind as 'file' | 'folder', id: Number(id) })
-      }
-      setBulkOpen(false)
-      toast.notify({
-        message: `Перемещено в корзину: ${trashed.length}`,
-        actionLabel: 'Отменить',
-        key: 'bulk-trash',
-        onAction: () => void restoreFromTrash(trashed),
+      const outcome = await runFileBatch(bulkTargets, ({ kind, id }) => {
+        if (!workspace.isCurrent(generation, signal)) {
+          throw new ApiError('Сессия пользователя изменилась.', 'authentication')
+        }
+        return moveToTrash(kind, id, generation, signal)
       })
-    } catch (cause) { if (mounted.current) setBulkError(safeOperationError(cause, 'Не удалось переместить все объекты в корзину. Уже обработанные объекты сохранены.')) }
-    finally { pendingRef.current = false; if (mounted.current) setPending(false) }
+      if (!workspace.isCurrent(generation, signal)) return
+      if (mounted.current) {
+        if (outcome.succeeded.length) {
+          const succeeded = new Set(outcome.succeeded.map(fileTargetKey))
+          setSelection((previous) => new Set([...previous].filter((key) => !succeeded.has(key))))
+        }
+        onChanged(outcome.succeeded)
+        setBulk(null)
+      }
+      const message = fileBatchMessage('Перемещено в корзину', outcome)
+      workspace.reportTrash({
+        kind: outcome.failed ? 'error' : 'success',
+        message: outcome.failed ? `${message} ${safeOperationError(outcome.failed.cause, 'Не удалось переместить объекты в корзину.')}` : message,
+      }, outcome.succeeded, generation, signal, !mounted.current)
+    } finally {
+      pendingRef.current = false
+      if (mounted.current) setPending(false)
+    }
   }
   const pendingRef = useRef(false)
   const mounted = useRef(true)
@@ -852,27 +997,28 @@ function DirectoryTable({
 
   async function mutate(name: string, destination: string) {
     if (!action || pendingRef.current) return
+    const signal = workspace.getSignal()
+    if (!signal || signal.aborted) return
     pendingRef.current = true
     setPending(true)
     setError(null)
+    const generation = tokenStorage.getOwnerGeneration()
     const { kind, item, action: operation } = action
     const parent = destination === '' ? undefined : Number(destination)
     try {
       if (operation === 'rename') await (kind === 'file' ? renameFile(item.id, name) : renameFolder(item.id, name))
       if (operation === 'move') await (kind === 'file' ? moveFile(item.id, parent) : moveFolder(item.id, parent ?? null))
       if (operation === 'copy') await copyFile(item.id, parent)
-      if (operation === 'trash') await moveToTrash(kind, item.id)
-      if (!mounted.current) return
-      setAction(null)
-      onChanged(operation === 'trash' ? { kind, id: item.id } : undefined)
       if (operation === 'trash') {
-        toast.notify({
+        await moveToTrash(kind, item.id, generation, signal)
+        workspace.reportTrash({
           message: kind === 'folder' ? 'Папка перемещена в корзину' : 'Файл перемещён в корзину',
-          actionLabel: 'Отменить',
           key: `trash-${kind}-${item.id}`,
-          onAction: () => void restoreFromTrash([{ kind, id: item.id }]),
-        })
+        }, [{ kind, id: item.id }], generation, signal, !mounted.current)
       }
+      if (!mounted.current || !workspace.isCurrent(generation, signal)) return
+      setAction(null)
+      onChanged(operation === 'trash' ? [{ kind, id: item.id }] : undefined)
     } catch (caught) {
       if (mounted.current) setError(safeOperationError(caught, 'Не удалось выполнить действие.'))
     } finally {
@@ -883,9 +1029,13 @@ function DirectoryTable({
 
   const empty = folders.length === 0 && files.length === 0
   const trulyEmpty = contents.folders.length === 0 && contents.files.length === 0
-  const itemsDrop = useItemsDrop(() => onChanged())
+  const itemsDrop = useItemsDrop(onChanged, dropLock)
   function rowDragStart(event: React.DragEvent, key: string) {
-    const keys = selection.has(key) ? [...selection] : [key]
+    if (pendingRef.current || archivePendingRef.current || dropLock.current) {
+      event.preventDefault()
+      return
+    }
+    const keys = selection.has(key) ? visibleSelection.map(fileTargetKey) : [key]
     if (!selection.has(key)) {
       anchor.current = key
       setSelection(new Set([key]))
@@ -897,13 +1047,28 @@ function DirectoryTable({
     clearActiveDrag()
   }
   return (
-    <div ref={directoryRef}>
+    <div onKeyDown={onShortcut} ref={directoryRef}>
       <div className="directory-controls">
-        <div className="directory-toolbar"><p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p><div className="directory-tools"><label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label><div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div><button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button></div></div>
+        <div className="directory-toolbar">
+          <p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p>
+          <div className="directory-tools">
+            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
+            <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
+              <select aria-label="Критерий сортировки" value={sort.key} onChange={event => changeSort(event.target.value as SortKey)}>
+                <option value="name">Название</option><option value="type">Тип</option><option value="size">Размер</option><option value="updatedAt">Изменено</option>
+              </select>
+              <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
+                <Icon name={sort.direction === 'asc' ? 'sort-asc' : 'sort-desc'} />
+              </button>
+            </div>
+            <div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div>
+            <button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button>
+          </div>
+        </div>
       </div>
-      {selection.size ? <><div
+      {selection.size ? <><WorkspaceDockItem><div
         className="selection-toolbar liquid-selection-dock"
-        ref={selectionDockRef}
+        data-has-archive={visibleSelection.length >= 2}
         role="region"
         aria-label="Выделенные объекты"
       >
@@ -925,6 +1090,10 @@ function DirectoryTable({
           >
             Выбрано
           </span>
+
+          {filtering ? (
+            <small className="muted">Видимых: {visibleSelection.length} · Скрытых: {hiddenSelection.length}</small>
+          ) : null}
         </div>
 
         <span
@@ -935,7 +1104,8 @@ function DirectoryTable({
         <button
           aria-label="Выбрать всё"
           className="icon-button selection-dock-action"
-          onClick={() => setSelection(new Set(visibleKeys))}
+          disabled={!visibleKeys.length || pending}
+          onClick={selectAllVisible}
           type="button"
         >
           <Icon name="check" />
@@ -947,7 +1117,7 @@ function DirectoryTable({
           </span>
         </button>
 
-        {selection.size >= 2 ? (
+        {visibleSelection.length >= 2 ? (
           <button
             aria-label={archivePending
               ? 'Подготавливаем ZIP…'
@@ -972,11 +1142,10 @@ function DirectoryTable({
         <button
           aria-label="В корзину"
           className="icon-button selection-dock-action selection-dock-trash"
-          disabled={pending || archivePending}
+          disabled={!canOpenBulk}
           onClick={(event) => {
             event.currentTarget.focus()
-            setBulkError(null)
-            setBulkOpen(true)
+            openBulk()
           }}
           type="button"
         >
@@ -1011,8 +1180,35 @@ function DirectoryTable({
             Снять выделение
           </span>
         </button>
-      </div>{archiveError ? <p className="inline-alert" role="alert">{archiveError}</p> : null}</> : null}
-      {bulkOpen ? <SmallDialog title="Переместить выбранное в корзину?" onClose={() => { if (!pending) setBulkOpen(false) }}><p>Объектов: {selection.size}. Их можно будет восстановить.</p>{bulkError ? <p role="alert">{bulkError}</p> : null}<div className="dialog-actions"><button className="button button--ghost" disabled={pending} onClick={() => setBulkOpen(false)} type="button">Отмена</button><button className="button button--danger" disabled={pending} onClick={() => void trashSelection()} type="button">{pending ? 'Выполняется…' : 'Переместить выбранное'}</button></div></SmallDialog> : null}
+      </div></WorkspaceDockItem>{archiveError ? <p className="inline-alert" role="alert">{archiveError}</p> : null}</> : null}
+      {bulk ? (
+        <SmallDialog
+          title="Переместить выбранное в корзину?"
+          onClose={() => { if (!pending) setBulk(null) }}
+          restoreFallback={() =>
+            directoryRef.current?.querySelector<HTMLElement>('.file-name') ??
+            directoryRef.current?.querySelector<HTMLElement>('.directory-filter-input') ??
+            null
+          }
+        >
+          {bulk.hidden.length ? (
+            <label className="field">
+              <span><input
+                checked={bulk.includeHidden}
+                disabled={pending}
+                onChange={(event) => setBulk({ ...bulk, includeHidden: event.target.checked })}
+                type="checkbox"
+              /> Включить скрытые фильтром объекты ({bulk.hidden.length})</span>
+            </label>
+          ) : null}
+          <p>Объектов: {bulkTargets.length}. Их можно будет восстановить.</p>
+          {bulkTargets.length ? <ul>{bulkTargets.map((item) => <li key={fileTargetKey(item)}>{item.name}</li>)}</ul> : null}
+          <div className="dialog-actions">
+            <button className="button button--ghost" disabled={pending} onClick={() => setBulk(null)} type="button">Отмена</button>
+            <button className="button button--danger" disabled={pending || !bulkTargets.length} onClick={() => void trashSelection()} type="button">{pending ? 'Выполняется…' : 'Переместить выбранное'}</button>
+          </div>
+        </SmallDialog>
+      ) : null}
       {shortcutsOpen ? <SmallDialog title="Горячие клавиши" onClose={() => setShortcutsOpen(false)}><ul className="shortcuts-list">{DIRECTORY_SHORTCUTS.map((hint) => <li key={hint.keys}><kbd>{hint.keys}</kbd><span>{hint.description}</span></li>)}</ul></SmallDialog> : null}
       {trulyEmpty ? <div className="empty-state"><Icon name="folder" /><h3>В этой папке пока пусто</h3><p>Перетащите файлы сюда или воспользуйтесь кнопкой «Добавить».</p></div> : empty ? (
         <div className="empty-state" role="status"><Icon name="search" /><h3>По фильтру ничего не найдено</h3><p>В этой папке нет имён, содержащих «{filter.trim()}».</p><button className="text-link" onClick={() => setFilter('')} type="button">Сбросить фильтр</button></div>
@@ -1033,10 +1229,10 @@ function DirectoryTable({
             <th scope="col"><span className="sr-only">Действия</span></th>
           </tr></thead>
           <tbody>
-            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${locatedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
-              <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${folder.name}`} type="checkbox" checked={selection.has(`folder:${folder.id}`)} onChange={() => {}} onClick={(event) => select(`folder:${folder.id}`, event, true)} /></label><span className="file-icon file-icon-folder"><Icon name="folder" /></span><button className="file-name" onDoubleClick={() => onOpenFolder(folder)} onKeyDown={(event) => { if (event.key === "Enter") onOpenFolder(folder) }} type="button">{folder.name}</button></td>
-              <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta"><span className="mobile-label">Размер: </span>—</td><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
-              <td className="file-actions"><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
+            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${highlightedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
+              <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${folder.name}`} type="checkbox" checked={selection.has(`folder:${folder.id}`)} onChange={() => {}} onClick={(event) => select(`folder:${folder.id}`, event, true)} /></label><span className="file-icon file-icon-folder"><Icon name="folder" /></span><ObjectName name={folder.name} onOpen={() => onOpenFolder(folder)} /></td>
+              <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
+              <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
                 { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, name: folder.name, isFolder: true }) },
                 { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
@@ -1044,7 +1240,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1054,7 +1250,7 @@ function DirectoryTable({
           </tbody>
         </table>
       )}
-      {!action && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
+      {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
       {previewFile ? <PreviewModal file={previewFile} siblings={files} onClose={() => setPreviewFile(null)} /> : null}
@@ -1067,12 +1263,29 @@ function DirectoryTable({
           y={menuState.y}
         />
       ) : null}
-      {action ? <OperationDialog action={action} busy={pending} currentFolderId={currentFolderId} error={error} onClose={() => { setAction(null); setError(null) }} onSubmit={mutate} /> : null}
+      {action ? <OperationDialog key={`${action.kind}-${action.item.id}-${action.action}`} action={action} busy={pending} currentPath={currentPath} error={error} onClose={() => { setAction(null); setError(null) }} onSubmit={mutate} /> : null}
     </div>
   )
 }
 
-function FileRow({ disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {
+function ObjectName({ name, onOpen }: { name: string; onOpen(): void }) {
+  return <button className="file-name" type="button" title={name}
+    onClick={(event) => {
+      // Native keyboard and assistive-technology activation produces a click with detail 0.
+      if (event.detail === 0) {
+        event.stopPropagation()
+        onOpen()
+      }
+    }}
+    onDoubleClick={(event) => { event.currentTarget.focus(); onOpen() }}
+  ><span>{name}</span></button>
+}
+
+function OpenObjectButton({ icon, label, onOpen }: { icon: 'chevron' | 'preview'; label: string; onOpen(): void }) {
+  return <button className="icon-button open-object" type="button" aria-label={label} title={label} onClick={event => { event.currentTarget.focus(); onOpen() }}><Icon name={icon} /></button>
+}
+
+function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'handed-off'>('idle')
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const downloadPending = useRef(false)
@@ -1087,12 +1300,12 @@ function FileRow({ disabled, file, onAction, onDownloadStarted, onDownloadHanded
     finally { downloadPending.current = false }
   }
   const fileType = file.mimeType?.startsWith('image/') ? 'image' : file.mimeType?.startsWith('text/') ? 'text' : 'file'
-  return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
-    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{['image/jpeg', 'image/png', 'image/webp'].includes(file.mimeType ?? '') ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} /> : <span className={`file-icon file-icon-${fileType}`}><Icon name={fileType} /></span>}<button className="file-name" onDoubleClick={(event) => { event.currentTarget.focus(); onPreview() }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); onPreview() } }} title={file.name} type="button">{file.name}</button></td>
+  return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}${highlighted ? ' is-located' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
+    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{['image/jpeg', 'image/png', 'image/webp'].includes(file.mimeType ?? '') ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} /> : <span className={`file-icon file-icon-${fileType}`}><Icon name={fileType} /></span>}<ObjectName name={file.name} onOpen={onPreview} /></td>
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
-    <td className="file-actions"><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
+    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
       { label: 'Просмотр', icon: 'file', onSelect: onPreview },
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },
@@ -1105,8 +1318,13 @@ function FileRow({ disabled, file, onAction, onDownloadStarted, onDownloadHanded
   </tr>
 }
 
-function SmallDialog({ title, children, onClose }: { title: string; children: ReactNode; onClose(): void }) {
-  const ref = useDialogFocus(onClose)
+function SmallDialog({ title, children, onClose, restoreFallback }: {
+  title: string
+  children: ReactNode
+  onClose(): void
+  restoreFallback?: () => HTMLElement | null
+}) {
+  const ref = useDialogFocus(onClose, undefined, true, restoreFallback)
   return (
     <div className="dialog-overlay liquid-operation-overlay">
       <div
@@ -1130,109 +1348,28 @@ function SmallDialog({ title, children, onClose }: { title: string; children: Re
   )
 }
 
-function OperationDialog({ action, busy, currentFolderId, error, onClose, onSubmit }: { action: ItemAction; busy: boolean; currentFolderId: number | null; error: string | null; onClose(): void; onSubmit(name: string, destination: string): Promise<void> }) {
+function OperationDialog({ action, busy, currentPath, error, onClose, onSubmit }: { action: ItemAction; busy: boolean; currentPath: Crumb[]; error: string | null; onClose(): void; onSubmit(name: string, destination: string): Promise<void> }) {
   const [name, setName] = useState(action.item.name)
-  const [destination, setDestination] = useState(action.action === 'copy' ? String(currentFolderId ?? '') : '')
+  const [path, setPath] = useState<Crumb[]>(action.action === 'copy' ? currentPath : [])
+  const destination = path[path.length - 1]?.id ?? null
   const [validation, setValidation] = useState<string | null>(null)
-  const [destinations, setDestinations] = useState<Array<{ id: number; name: string; parentId: number | null; depth: number }>>([])
-  const [collapsed, setCollapsed] = useState<Set<number>>(new Set())
-  const [destinationLoading, setDestinationLoading] = useState(true)
-  const [destinationError, setDestinationError] = useState<string | null>(null)
-  const [destinationReload, setDestinationReload] = useState(0)
-  useEffect(() => {
-    if (action.action !== 'move' && action.action !== 'copy') return
-    const controller = new AbortController()
-    setDestinationLoading(true)
-    setDestinationError(null)
-    async function load() {
-      const options: Array<{ id: number; name: string; parentId: number | null; depth: number }> = []
-      const visited = new Set<number>()
-      async function walk(parentId: number | undefined, depth: number) {
-        const folders = await apiRequest<FolderItem[]>({ method: 'GET', url: '/files/folders', params: parentId === undefined ? undefined : { parentId }, signal: controller.signal })
-        for (const folder of folders) {
-          if (visited.has(folder.id)) continue
-          visited.add(folder.id)
-          // Do not offer the moved folder or any part of its subtree.
-          if (action.kind === 'folder' && folder.id === action.item.id) continue
-          options.push({ id: folder.id, name: folder.name, parentId: parentId ?? null, depth })
-          await walk(folder.id, depth + 1)
-        }
-      }
-      await walk(undefined, 0)
-      if (!controller.signal.aborted) setDestinations(options)
-    }
-    void load().catch((cause: unknown) => {
-      if (!controller.signal.aborted) setDestinationError(safeOperationError(cause, 'Не удалось загрузить папки назначения.'))
-    }).finally(() => { if (!controller.signal.aborted) setDestinationLoading(false) })
-    return () => controller.abort()
-  }, [action.action, action.kind, action.item.id, destinationReload])
   const titles = { rename: 'Переименовать', move: 'Переместить', copy: 'Копировать', trash: 'Переместить в корзину' }
   const selecting = action.action === 'move' || action.action === 'copy'
-  const childCounts = new Map<number, number>()
-  for (const node of destinations) {
-    if (node.parentId !== null) childCounts.set(node.parentId, (childCounts.get(node.parentId) ?? 0) + 1)
-  }
-  const visibleDestinations: typeof destinations = []
-  const hiddenBelow: number[] = []
-  for (const node of destinations) {
-    while (hiddenBelow.length > 0 && node.depth <= hiddenBelow[hiddenBelow.length - 1]) hiddenBelow.pop()
-    if (hiddenBelow.length > 0) continue
-    visibleDestinations.push(node)
-    if (collapsed.has(node.id)) hiddenBelow.push(node.depth)
-  }
-  const destinationControlsDisabled = busy || destinationLoading || destinationError !== null
-  function toggleCollapsed(id: number) {
-    setCollapsed((previous) => {
-      const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-  return <SmallDialog title={titles[action.action]} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); if (busy || (selecting && (destinationLoading || destinationError))) return; if (action.action === 'rename' && (!name.trim() || name.trim().length > 255)) { setValidation('Введите название от 1 до 255 символов.'); return } setValidation(null); void onSubmit(name.trim(), destination) }}>
+  return <SmallDialog title={titles[action.action]} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); if (busy) return; if (action.action === 'rename' && (!name.trim() || name.trim().length > 255)) { setValidation('Введите название от 1 до 255 символов.'); return } setValidation(null); void onSubmit(name.trim(), String(destination ?? '')) }}>
     <p className="muted dialog-item-name">{action.item.name}</p>
     {action.action === 'rename' ? <label className="field">Новое название<input className="input" disabled={busy} maxLength={255} onChange={(event) => { setName(event.target.value); setValidation(null) }} value={name} /></label> : null}
     {selecting ? <div className="field">
       <span className="field-label" id="destination-tree-label">Папка назначения</span>
-      <div aria-busy={destinationLoading} aria-labelledby="destination-tree-label" className="folder-tree" role="group">
-        <button
-          aria-pressed={destination === ''}
-          className={`folder-tree-option folder-tree-root${destination === '' ? ' is-selected' : ''}`}
-          disabled={destinationControlsDisabled}
-          onClick={() => setDestination('')}
-          type="button"
-        >Мои файлы</button>
-        {visibleDestinations.map((node) => {
-          const hasChildren = (childCounts.get(node.id) ?? 0) > 0
-          const isCollapsed = collapsed.has(node.id)
-          const selected = destination === String(node.id)
-          return <div className="folder-tree-row" key={node.id} style={{ paddingLeft: `${node.depth * 18}px` }}>
-            {hasChildren
-              ? <button
-                  aria-expanded={!isCollapsed}
-                  aria-label={`${isCollapsed ? 'Развернуть' : 'Свернуть'}: ${node.name}`}
-                  className="folder-tree-toggle"
-                  disabled={destinationControlsDisabled}
-                  onClick={() => toggleCollapsed(node.id)}
-                  type="button"
-                ><Icon name="chevron" /></button>
-              : <span aria-hidden="true" className="folder-tree-spacer" />}
-            <button
-              aria-pressed={selected}
-              className={`folder-tree-option${selected ? ' is-selected' : ''}`}
-              disabled={destinationControlsDisabled}
-              onClick={() => setDestination(String(node.id))}
-              type="button"
-            >{node.name}</button>
-          </div>
-        })}
+      <p className="muted" role="status">Выбрано: {['Мои файлы', ...path.map((folder) => folder.name)].join(' / ')}</p>
+      <div aria-labelledby="destination-tree-label" className="folder-tree" role="group">
+        <button aria-pressed={destination === null} className={`folder-tree-option folder-tree-root${destination === null ? ' is-selected' : ''}`}
+          disabled={busy} onClick={() => setPath([])} type="button">Мои файлы</button>
+        <DestinationBranch path={[]} selected={destination} excluded={action.kind === 'folder' ? action.item.id : undefined} busy={busy} onSelect={setPath} />
       </div>
     </div> : null}
-    {selecting && destinationLoading ? <p role="status">Загружаем папки назначения…</p> : null}
-    {selecting && destinationError ? <p className="inline-alert" role="alert">{destinationError} <button className="text-link" onClick={() => setDestinationReload((value) => value + 1)} type="button">Повторить</button></p> : null}
     {action.action === 'trash' ? <p>{action.kind === 'folder' ? 'Папка и её содержимое попадут в корзину.' : 'Файл попадёт в корзину.'} Вы сможете восстановить их позже.</p> : null}
     {validation || error ? <p className="inline-alert" role="alert">{validation || error}</p> : null}
-    <div className="dialog-actions"><button className="button button--ghost" onClick={onClose} type="button">{busy ? 'Закрыть' : 'Отмена'}</button><button className={action.action === 'trash' ? 'button button--danger' : 'button button--primary'} disabled={busy || (selecting && (destinationLoading || destinationError !== null))} type="submit">{busy ? 'Выполняется…' : titles[action.action]}</button></div>
+    <div className="dialog-actions"><button className="button button--ghost" onClick={onClose} type="button">{busy ? 'Закрыть' : 'Отмена'}</button><button className={action.action === 'trash' ? 'button button--danger' : 'button button--primary'} disabled={busy} type="submit">{busy ? 'Выполняется…' : titles[action.action]}</button></div>
   </form></SmallDialog>
 }
 
@@ -1271,11 +1408,11 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
     return () => queue.dispose()
   }, [queue])
   return <DirectoryMotionContext.Provider value={motionHistory}>
-    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<UploadManager queue={queue} /></UploadQueueContext.Provider>
+    <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem></UploadQueueContext.Provider>
     </DirectoryMotionContext.Provider>
 }
 
-function UploadControl({ enabled, parentId, onUploaded, queue }: { enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
+function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const [createOpen, setCreateOpen] = useState(false)
   const [createBusy, setCreateBusy] = useState(false)
@@ -1296,7 +1433,7 @@ function UploadControl({ enabled, parentId, onUploaded, queue }: { enabled: bool
   async function add(entries: Parameters<typeof enqueueTree>[0], target = parentId) {
     if (busy.current || !enabled) return
     busy.current = true; setCollecting(true); setTreeError(null)
-    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded) }
+    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath) }
     catch (cause) { if (alive.current) setTreeError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить папку. Уже добавленные объекты сохранены. Проверьте результат перед повтором.')) }
     finally { busy.current = false; if (alive.current) setCollecting(false) }
   }
@@ -1332,25 +1469,23 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const [collapsed, setCollapsed] = useState(false)
   const problems = items.filter((item) => item.state === 'error' || item.needsFile).length
-  const completedCount = items.filter(
-    item => item.state === 'completed',
-  ).length
-
-  const allCompleted = items.length > 0 &&
-    completedCount === items.length
+  const terminalCount = items.filter((item) => item.state === 'completed' || item.state === 'cancelled').length
+  const outstanding = items.length - terminalCount
+  const summary = `Завершено: ${terminalCount} · Осталось: ${outstanding}`
+  const destinations = useUploadDestinations(items)
   return <>
     {items.length ? <div
       className="upload-manager liquid-upload-dock"
       aria-label="Загрузки"
       data-collapsed={collapsed ? 'true' : 'false'}
-      data-completed={allCompleted ? 'true' : 'false'}
+      data-completed={outstanding === 0 ? 'true' : 'false'}
     >
       <div className="upload-manager-header">
         <button
           className="button button--ghost upload-summary"
           aria-expanded={!collapsed}
           aria-controls="upload-list"
-          aria-label={`Загрузки · ${completedCount}/${items.length}${problems ? ` · Требуют внимания: ${problems}` : ''} · ${collapsed ? 'Развернуть' : 'Свернуть'}`}
+          aria-label={`Загрузки · ${summary}${problems ? ` · Требуют внимания: ${problems}` : ''} · ${collapsed ? 'Развернуть' : 'Свернуть'}`}
           onClick={() => setCollapsed(value => !value)}
           type="button"
         >
@@ -1361,9 +1496,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
           <span className="upload-dock-heading">
             <strong>Загрузки</strong>
             <span className="upload-dock-subtitle">
-              {allCompleted
-                ? 'Все файлы загружены'
-                : `${completedCount} из ${items.length} файлов`}
+              {summary}
             </span>
             {problems ? (
               <span className="upload-dock-warning">
@@ -1377,33 +1510,47 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
           </span>
         </button>
 
-        {allCompleted ? (
-          <div className="upload-dismiss-slot">
-            <LiquidCloseButton
-              aria-label="Закрыть"
-              className="upload-dismiss"
-              onClick={() => queue.dismissCompleted()}
-            />
-          </div>
+        {terminalCount > 0 ? (
+          <button type="button" className="button button--ghost" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
         ) : null}
       </div>
       <div id="upload-list" hidden={collapsed}>
-      <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} />)}</ul>
+      <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
       </div>
     </div> : null}
   </>
 }
 
-const uploadStateLabels: Record<UploadQueueItem['state'], string> = {
-  selected: 'Ожидает запуска', queued: 'В очереди', preparing: 'Подготовка загрузки…', hashing: 'Вычисление SHA-256…', uploading: 'Загрузка…',
-  pausing: 'Приостанавливаем после текущей части…', paused: 'Приостановлено', retrying: 'Ожидание повторной попытки…',
-  completing: 'Финализация файла на HDD…', completed: 'Файл загружен', error: 'Требуется действие', cancelling: 'Отменяем загрузку…',
-  cancelled: 'Загрузка отменена.', 'needs-file': 'Для докачки выберите исходный файл',
+function useUploadDestinations(items: readonly UploadQueueItem[]) {
+  // Local jobs carry their captured path. Restored sessions only carry an ID.
+  const folderIds = [...new Set(items.flatMap((item) => item.parentId !== undefined && !item.destinationPath ? [item.parentId] : []))].sort((a, b) => a - b).join(',')
+  const names = useRef(new Map<number, string>())
+  const [paths, setPaths] = useState<Map<number, string>>(() => new Map())
+  useEffect(() => {
+    const controller = new AbortController()
+    async function resolve() {
+      for (const id of folderIds.split(',').filter(Boolean).map(Number)) {
+        if (controller.signal.aborted || names.current.size >= 32) return
+        if (names.current.has(id)) continue
+        let label = `Папка №${id}`
+        try {
+          const folder = await getFolder(id, controller.signal)
+          if (folder.id === id && folder.name) label = `${folder.name} · №${id}`
+        } catch { /* Missing or inaccessible destinations retain their number. */ }
+        if (controller.signal.aborted) return
+        names.current.set(id, label)
+        setPaths(new Map(names.current))
+      }
+    }
+    void resolve()
+    return () => controller.abort()
+  }, [folderIds])
+  return paths
 }
 
-function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue }) {
+function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
   const canPause = ['queued', 'preparing', 'hashing', 'uploading', 'retrying'].includes(item.state)
-  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile
+  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile && !item.cancellationPending
   const canCancel = !['completed', 'cancelled', 'cancelling', 'completing'].includes(item.state)
   const [reselectionError, setReselectionError] = useState<string | null>(null)
   const speedTrackerRef = useRef<UploadSpeedTracker | null>(null)
@@ -1422,6 +1569,7 @@ function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue 
   return <li
       className="upload-queue-item"
       aria-label={`Загрузка: ${item.name}`}
+      aria-describedby={`upload-destination-${item.id}`}
       data-upload-state={item.state}
       data-needs-file={item.needsFile ? 'true' : undefined}
     >
@@ -1435,9 +1583,10 @@ function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue 
 
       <div className="upload-file-copy">
         <strong title={item.name}>{item.name}</strong>
+        <small className="muted" id={`upload-destination-${item.id}`} title={destination}>Куда: {destination}</small>
         <div className="upload-file-statusline">
           <span className="muted" role="status">
-            {uploadStateLabels[item.state]}
+            {item.cancellationPending && item.state === 'error' ? 'Повторите отмену' : uploadStateLabels[item.state]}
           </span>
           {completed ? (
             <span className="upload-file-size">
@@ -1480,7 +1629,7 @@ function UploadRow({ item, queue }: { item: UploadQueueItem; queue: UploadQueue 
     <div className="state-actions">
       {canPause ? <button aria-label={`Пауза: ${item.name}`} className="button button--ghost" onClick={() => queue.pause(item.id)} type="button">Пауза</button> : null}
       {canResume ? <button aria-label={`Продолжить: ${item.name}`} className="button button--ghost" onClick={() => queue.resume(item.id)} type="button">{item.state === 'error' && !item.uploadId ? 'Повторить загрузку' : 'Продолжить'}</button> : null}
-      {item.needsFile ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
+      {item.needsFile && !item.cancellationPending ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
       {canCancel ? <button aria-label={`Отменить загрузку: ${item.name}`} className="button button--ghost" onClick={() => queue.cancel(item.id)} type="button">Отменить загрузку</button> : null}
     </div>
   </li>

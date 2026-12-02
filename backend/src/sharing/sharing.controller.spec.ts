@@ -58,12 +58,17 @@ describe("SharingController - streaming code verification", () => {
     expect(res.set).toHaveBeenCalledWith(
       expect.objectContaining({
         "Content-Type": "application/zip",
+        "Content-Disposition":
+          "attachment; filename=\"MyFolder.zip\"; filename*=UTF-8''MyFolder.zip",
         "Cache-Control": "no-store",
       }),
     );
   });
 
-  it("should stream file data for valid public share", async () => {
+  it.each([
+    ["report.pdf", "report.pdf", "report.pdf"],
+    ["report\r\u0085\uD800📎.pdf", "report_____.pdf", "report___%F0%9F%93%8E.pdf"],
+  ])("streams a shared file with safe attachment names for %s", async (name, fallback, encoded) => {
     const tempFile = path.join("/tmp", `share-test-${Date.now()}.pdf`);
     fs.writeFileSync(tempFile, Buffer.from("PDF data"));
 
@@ -89,7 +94,7 @@ describe("SharingController - streaming code verification", () => {
       password: null,
       file: {
         id: 1,
-        name: "report.pdf",
+        name,
         mimeType: "application/pdf",
         size: 9,
         isFolder: false,
@@ -110,7 +115,8 @@ describe("SharingController - streaming code verification", () => {
     expect(mockService.incrementDownloadCount).toHaveBeenCalledWith("tok");
     expect(setMock).toHaveBeenCalledWith({
       "Content-Type": "application/pdf",
-      "Content-Disposition": 'attachment; filename="report.pdf"',
+      "Content-Disposition":
+        `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`,
       "Accept-Ranges": "bytes",
       "Content-Length": "8",
     });

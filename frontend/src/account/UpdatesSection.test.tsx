@@ -75,6 +75,34 @@ function mockUpdateLifecycle() {
   return state
 }
 
+it('shows no channel when the update check has not returned verified information', async () => {
+  vi.mocked(apiRequest).mockImplementation(async (config) => {
+    if (config.url === '/updates/access') return { admin: true }
+    if (config.url === '/updates/installations/current') {
+      return { status: 'NO_JOB', manifestSha256: null, phase: null, updatedAt: null }
+    }
+    throw new Error('update check unavailable')
+  })
+  render(<UpdatesSection />)
+  expect(await screen.findByText(/Проверка сейчас недоступна/)).toBeInTheDocument()
+  expect(screen.queryByText(/Канал: test/)).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /Установить/ })).not.toBeInTheDocument()
+})
+
+it('lets an administrator retry access without exposing update actions after denial', async () => {
+  vi.mocked(apiRequest).mockRejectedValueOnce(new Error('access unavailable')).mockResolvedValueOnce({ admin: false })
+  const onAccessChange = vi.fn()
+  render(<UpdatesSection onAccessChange={onAccessChange} showAccessError visible={false} />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Не удалось проверить право на обновление.')
+  expect(screen.queryByRole('region', { name: 'Обновления' })).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Повторить проверку права' }))
+  await waitFor(() => expect(onAccessChange).toHaveBeenCalledTimes(2))
+  expect(onAccessChange.mock.calls).toEqual([[false], [false]])
+  expect(apiRequest).toHaveBeenCalledTimes(2)
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(screen.queryByRole('region', { name: 'Обновления' })).not.toBeInTheDocument()
+})
+
 async function advancePolling(ms: number) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms)

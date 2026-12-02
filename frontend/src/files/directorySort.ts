@@ -46,6 +46,8 @@ export function toggleSort(current: DirectorySort, key: SortKey): DirectorySort 
 
 export function fileTypeLabel(mimeType: string | null | undefined): string {
   if (mimeType?.startsWith('image/')) return 'Изображение'
+  if (mimeType?.startsWith('video/')) return 'Видео'
+  if (mimeType?.startsWith('audio/')) return 'Аудио'
   if (mimeType?.startsWith('text/')) return 'Текстовый документ'
   if (mimeType === 'application/pdf') return 'Документ PDF'
   return 'Файл'

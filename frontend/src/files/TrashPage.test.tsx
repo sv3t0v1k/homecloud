@@ -54,6 +54,37 @@ describe('TrashPage', () => {
     expect(calls).toEqual(['/files/4/restore', '/files/5/permanent'])
   })
 
+  it.each(['restore', 'permanent'] as const)('retries only the remaining trash items after partial %s', async (operation) => {
+    let files = [file(4, 'one.txt'), file(5, 'two.txt'), file(6, 'three.txt')]
+    const calls: string[] = []
+    let denied = true
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/files/trash') return ok(config, { files, folders: [] })
+      calls.push(config.url!)
+      const id = Number(config.url?.split('/')[2])
+      if (id === 5 && denied) throw failure(config, 500, 'private error')
+      files = files.filter((item) => item.id !== id)
+      return ok(config, {})
+    }
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    const run = async () => {
+      await user.click(screen.getByRole('button', { name: operation === 'restore' ? 'Восстановить выбранное' : 'Удалить выбранное' }))
+      if (operation === 'permanent') await user.click(screen.getByRole('button', { name: 'Удалить выбранное навсегда' }))
+    }
+    await user.click(await screen.findByRole('checkbox', { name: 'Выбрать всё в корзине' }))
+    await run()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/: 1.*Не удалось: 1.*Без попытки: 1/)
+    expect(screen.queryByText('one.txt')).not.toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: 'Выбрать two.txt' })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Выбрать three.txt' })).toBeChecked()
+    expect(calls).toEqual([`/files/4/${operation}`, `/files/5/${operation}`])
+    denied = false
+    await run()
+    await screen.findByText('Корзина пуста')
+    expect(calls.slice(2)).toEqual([`/files/5/${operation}`, `/files/6/${operation}`])
+  })
+
   it('keeps items after a failed mutation and shows only a safe error', async () => {
     apiClient.defaults.adapter = async (config) => {
       if (config.url === '/files/trash') return ok(config, { files: [file(4, 'old.txt')], folders: [] })

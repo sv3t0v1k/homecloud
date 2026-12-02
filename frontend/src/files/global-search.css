@@ -12,12 +12,14 @@
 .search-form { margin-bottom: 34px; }
 .search-form > label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
 .search-input-row { display: flex; align-items: stretch; gap: 12px; }
-.search-input-wrap { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 0; padding: 0 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface-primary); transition: border-color var(--motion-fast); }
+.search-input-wrap { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 0; padding: 0 16px; border: 1px solid var(--border-control); border-radius: var(--radius-md); background: var(--surface-primary); transition: border-color var(--motion-fast); }
 .search-input-wrap > svg { color: var(--text-muted); }
 .search-input-wrap:focus-within { border-color: var(--border-focus); }
 .search-input { width: 100%; min-width: 0; min-height: 54px; padding: 12px 0; background: transparent; border: 0; color: var(--text-primary); font: 16px var(--font-ui); }
 .search-input::placeholder { color: var(--text-muted); }
-.search-input:focus-visible { outline: none; }
+@supports selector(:has(*)) {
+  .search-input:focus-visible { outline: none; }
+}
 .search-submit { min-width: 130px; border-radius: var(--radius-md); justify-content: space-between; padding-inline: 22px; font-size: 14px; }
 .search-help { margin: 10px 0 0; font-size: 12px; color: var(--text-muted); }
 .search-help.is-error { color: var(--danger); }

@@ -4,7 +4,8 @@ import { ApiError } from '../api/errors'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import type { FileItem } from '../types/files'
 import { getFilePreview, previewImageBlob, previewVideoBlob, type PreviewPayload } from './preview'
-import { BinaryPreviewTooLargeError, fetchFileBlob } from './download'
+import { BinaryPreviewTooLargeError, downloadOriginalFile, fetchFileBlob } from './download'
+import { safeOperationError } from './operationErrors'
 import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 
@@ -22,7 +23,7 @@ type PreviewState =
       binaryUrl?: string
       binaryKind?: 'pdf' | 'audio'
     }
-  | { status: 'error'; message: string }
+  | { status: 'error'; message: string; action?: 'retry' | 'download' }
 
 const MIN_ZOOM = 0.2
 const MAX_ZOOM = 5
@@ -39,6 +40,10 @@ export function PreviewModal({
   onClose(): void
 }) {
   const [state, setState] = useState<PreviewState>({ status: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+  const [downloadBusy, setDownloadBusy] = useState(false)
+  const [downloadError, setDownloadError] = useState('')
+  const downloadRequest = useRef<AbortController | null>(null)
   const [currentId, setCurrentId] = useState(file.id)
   const [zoom, setZoom] = useState<number | null>(null)
   const [naturalWidth, setNaturalWidth] = useState<number>()
@@ -63,7 +68,7 @@ export function PreviewModal({
   const waitingForVideo =
     state.status === 'ready' &&
     state.preview.type === 'video' &&
-    Boolean(state.videoUrl)
+    Boolean(state.videoUrl) && !state.imageLoaded
   const closingAnimation = useRef<Animation | null>(null)
   const dialogRef = useDialogFocus(close, closeButtonRef)
 
@@ -76,6 +81,7 @@ export function PreviewModal({
   }, [currentId])
 
   function close() {
+    downloadRequest.current?.abort()
     if (closingAnimation.current) return
 
     const overlay = dialogRef.current
@@ -118,7 +124,28 @@ export function PreviewModal({
   function navigate(step: number) {
     if (!siblings || index < 0) return
     const target = siblings[index + step]
-    if (target) setCurrentId(target.id)
+    if (target) {
+      downloadRequest.current?.abort()
+      setCurrentId(target.id)
+    }
+  }
+
+  async function download() {
+    if (downloadRequest.current) return
+    const controller = new AbortController()
+    downloadRequest.current = controller
+    setDownloadBusy(true)
+    setDownloadError('')
+    try {
+      await downloadOriginalFile({ ...current, size: current.size ?? 0 }, controller.signal)
+    } catch (error) {
+      if (!controller.signal.aborted) setDownloadError(safeOperationError(error, 'Не удалось скачать оригинал. Попробуйте ещё раз.'))
+    } finally {
+      if (!controller.signal.aborted) {
+        setDownloadBusy(false)
+        downloadRequest.current = null
+      }
+    }
   }
 
   function adjustZoom(direction: 1 | -1) {
@@ -172,6 +199,8 @@ export function PreviewModal({
     const controller = new AbortController()
     let objectUrl: string | undefined
     setState({ status: 'loading' })
+    setDownloadBusy(false)
+    setDownloadError('')
     setZoom(null)
     setNaturalWidth(undefined)
 
@@ -194,13 +223,7 @@ export function PreviewModal({
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted) return
-          setState({
-            status: 'error',
-            message:
-              error instanceof BinaryPreviewTooLargeError
-                ? 'Файл слишком большой для предпросмотра.'
-                : previewErrorMessage(error),
-          })
+          setState(previewFailure(error))
         })
     } else {
       getFilePreview(current.id, controller.signal)
@@ -220,17 +243,19 @@ export function PreviewModal({
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted) return
-          setState({ status: 'error', message: previewErrorMessage(error) })
+          setState(previewFailure(error))
         })
     }
 
     return () => {
       controller.abort()
+      downloadRequest.current?.abort()
+      downloadRequest.current = null
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
     // Зависимости — примитивные поля current: сам объект собирается заново каждый рендер.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current.id, current.mimeType, current.name, current.size])
+  }, [current.id, current.mimeType, current.name, current.size, attempt])
 
   return (
     <div
@@ -291,7 +316,7 @@ export function PreviewModal({
             title="Закрыть просмотр"
           />
         </div>
-        <div className="dialog-body preview-content">
+        <div className="dialog-body preview-content" data-recovery={state.status === 'error' || (state.status === 'ready' && state.preview.type === 'unsupported' && !state.binaryUrl) ? 'true' : undefined}>
         {state.status === 'loading' || waitingForImage || waitingForVideo ? (
           <div className="preview-loader" role="status">
             <span className="preview-loader-orbit" aria-hidden="true">
@@ -303,6 +328,7 @@ export function PreviewModal({
           </div>
         ) : null}
         {state.status === 'error' ? <p className="alert alert--danger" role="alert">{state.message}</p> : null}
+        {state.status === 'error' && state.action === 'retry' ? <button className="button button--primary" type="button" onClick={() => { closeButtonRef.current?.focus(); setAttempt((value) => value + 1) }}>Повторить просмотр</button> : null}
         {showZoomToolbar ? (
           <div className="preview-zoom-toolbar" role="group" aria-label="Масштаб изображения">
             <button
@@ -361,6 +387,7 @@ export function PreviewModal({
                 current.imageUrl === state.imageUrl
                   ? {
                       status: 'error',
+                      action: 'download',
                       message: 'Не удалось отобразить изображение.',
                     }
                   : current,
@@ -390,6 +417,7 @@ export function PreviewModal({
                 current.videoUrl === state.videoUrl
                   ? {
                       status: 'error',
+                      action: 'download',
                       message: 'Не удалось отобразить предпросмотр видео.',
                     }
                   : current,
@@ -408,7 +436,9 @@ export function PreviewModal({
         {state.status === 'ready' && state.binaryKind === 'audio' && state.binaryUrl ? (
           <div className="preview-audio-wrap">
             <Icon name="file" width={48} height={48} />
-            <audio className="preview-audio" controls key={state.binaryUrl} src={state.binaryUrl}>
+            <audio className="preview-audio" controls key={state.binaryUrl} src={state.binaryUrl}
+              onError={() => setState((latest) => latest.status === 'ready' && latest.binaryUrl === state.binaryUrl
+                ? { status: 'error', message: 'Не удалось воспроизвести аудио.', action: 'download' } : latest)}>
               Ваш браузер не поддерживает воспроизведение аудио.
             </audio>
           </div>
@@ -416,6 +446,13 @@ export function PreviewModal({
         {state.status === 'ready' && state.preview.type === 'unsupported' && !state.binaryUrl ? (
           <p className="empty-state preview-unsupported" role="status">Предпросмотр недоступен для этого типа файлов.</p>
         ) : null}
+        {(state.status === 'ready' && state.preview.type === 'unsupported' && !state.binaryUrl) ||
+          (state.status === 'error' && state.action === 'download') ? (
+          <button className="button button--primary" type="button" disabled={downloadBusy} onClick={() => void download()}>
+            {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+          </button>
+        ) : null}
+        {downloadError ? <p className="alert alert--danger" role="alert">{downloadError}</p> : null}
         </div>
       </div>
     </div>
@@ -429,6 +466,13 @@ function detectBinaryKind(file: PreviewFile): 'pdf' | 'audio' | null {
   return null
 }
 
+function previewFailure(error: unknown): PreviewState {
+  if (error instanceof BinaryPreviewTooLargeError) return { status: 'error', message: 'Файл слишком большой для предпросмотра.', action: 'download' }
+  const status = error instanceof ApiError ? error.status : undefined
+  const unavailable = status === 401 || status === 403 || status === 404 || status === 410
+  return { status: 'error', message: previewErrorMessage(error), action: unavailable ? undefined : status === 400 || status === 413 || status === 415 ? 'download' : 'retry' }
+}
+
 function previewErrorMessage(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Не удалось загрузить предпросмотр. Попробуйте ещё раз.'
   const message = error.message.toLowerCase()
@@ -436,6 +480,8 @@ function previewErrorMessage(error: unknown): string {
   if (error.kind === 'authentication') return 'Сеанс завершён. Войдите снова.'
   if (error.kind === 'authorization') return 'У вас нет разрешения на просмотр этого файла.'
   if (error.status === 404) return 'Этот файл больше недоступен.'
+  if (error.status === 413) return 'Файл слишком большой для предпросмотра.'
+  if (error.status === 415) return 'Предпросмотр этого файла недоступен.'
   if (error.status === 400 && (message.includes('maximum preview size') || message.includes('exceeds'))) {
     return 'Файл слишком большой для предпросмотра.'
   }

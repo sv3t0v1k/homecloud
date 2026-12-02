@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext } from 'react-router-dom'
 
 import { safeOperationError } from './files/operationErrors'
 import { useDialogFocus } from './accessibility/useDialogFocus'
 import { LoginPage } from './auth/LoginPage'
 import { useSession } from './auth/SessionContext'
-import { FileBrowserPage, UploadQueueProvider } from './files/FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './files/FileBrowserPage'
 import { TrashPage } from './files/TrashPage'
 import { ProtectedRoute } from './routing/ProtectedRoute'
 import { Icon } from './ui/Icon'
+import { WorkspaceDockProvider } from './ui/WorkspaceDock'
 import { LiquidCloseButton } from './ui/LiquidCloseButton'
 import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
@@ -83,10 +84,22 @@ function FileBrowserLayout() {
   const [trashOpen, setTrashOpen] = useState(trash)
   const [revision, setRevision] = useState(0)
   const backgroundRef = useRef<HTMLDivElement>(null)
+  const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
   useEffect(() => { if (trash) setTrashOpen(true) }, [trash])
+  const modalOpen = accountOpen || trashOpen
+  // Engage inert after the dialog captures its opener. Release it in the
+  // layout phase, before the focus trap's passive cleanup restores focus.
+  useEffect(() => {
+    if (modalOpen && backgroundRef.current) backgroundRef.current.inert = true
+  }, [modalOpen])
+  useLayoutEffect(() => {
+    const frame = backgroundRef.current
+    return () => { if (frame && modalOpen) frame.inert = false }
+  }, [modalOpen])
+
   function closeTrash() { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }
-  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><UploadQueueProvider ownerId={session.user?.id ?? 0}>
+  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider>
     <div className="app-shell ux-v2">
       {offline ? (
         <div className="offline-banner" role="status">
@@ -98,25 +111,25 @@ function FileBrowserLayout() {
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
         <Navbar onOpenAccount={() => setAccountOpen(true)} />
         <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision }} /></main>
-        <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
+        <div className="workspace-dock" ref={setDockHost}>
+          <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
+        </div>
       </div>
-      {trashOpen ? <TrashDialog background={backgroundRef.current} onClose={closeTrash} /> : null}
+      {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} /> : null}
       <HolidayDecorAuto />
     </div>
-  </UploadQueueProvider></SearchSessionProvider>
+  </FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
 }
 
-function TrashDialog({ background, onClose }: { background: HTMLElement | null; onClose(): void }) {
+function TrashDialog({ onClose }: { onClose(): void }) {
   const [confirming, setConfirming] = useState(false)
   const ref = useDialogFocus(onClose, undefined, !confirming)
   useEffect(() => {
     const overflow = document.body.style.overflow
-    const inert = background?.inert ?? false
-    if (background) background.inert = true
     document.body.style.overflow = 'hidden'
-    return () => { if (background) background.inert = inert; document.body.style.overflow = overflow }
-  }, [background])
+    return () => { document.body.style.overflow = overflow }
+  }, [])
   return <div className="dialog-overlay"><div aria-label="Корзина" aria-modal="true" className="dialog-surface trash-dialog" ref={ref} role="dialog" tabIndex={-1}>
     <div className="dialog-header"><h2 id="trash-dialog-heading">Корзина</h2><LiquidCloseButton aria-label="Закрыть корзину" onClick={onClose} /></div>
     <TrashPage embedded onConfirmationChange={setConfirming} />
@@ -132,11 +145,18 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
   const [searchOpen, setSearchOpen] = useState(false)
   const searchLauncher = useRef<HTMLButtonElement>(null)
   const searchPanel = useRef<HTMLDivElement>(null)
+  const searchReturnFocus = useRef<HTMLElement | null>(null)
 
-  function closeSearch(restoreFocus = true) {
+  const closeSearch = useCallback(() => {
     setSearchOpen(false)
-    if (restoreFocus) searchLauncher.current?.focus()
-  }
+    const previous = searchReturnFocus.current
+    searchReturnFocus.current = null
+    if (previous?.isConnected && !previous.matches(':disabled') && !previous.closest('[inert], [hidden]')) {
+      previous.focus({ preventScroll: true })
+      if (document.activeElement === previous) return
+    }
+    searchLauncher.current?.focus()
+  }, [])
 
   function openSearch() {
     // Preserve compatibility with existing saved search URLs.
@@ -144,10 +164,12 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
       document.getElementById('global-search-query')?.focus()
       return
     }
+    searchReturnFocus.current = searchLauncher.current
     setSearchOpen(true)
   }
 
   useEffect(() => {
+    searchReturnFocus.current = null
     setSearchOpen(false)
   }, [location.key])
 
@@ -165,14 +187,18 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
 
       if (location.pathname === '/files/search') {
         document.getElementById('global-search-query')?.focus()
-      } else {
+      } else if (!searchOpen) {
+        const active = document.activeElement
+        searchReturnFocus.current = target instanceof HTMLElement && active instanceof HTMLElement && active === target
+          ? active
+          : searchLauncher.current
         setSearchOpen(true)
       }
     }
 
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
-  }, [location.pathname])
+  }, [location.pathname, searchOpen])
 
   useEffect(() => {
     if (!searchOpen) return
@@ -183,6 +209,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
 
       if (!searchPanel.current?.contains(event.target) &&
           !searchLauncher.current?.contains(event.target)) {
+        searchReturnFocus.current = null
         setSearchOpen(false)
       }
     }
@@ -192,8 +219,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
           document.querySelector('[aria-modal="true"]')) return
 
       event.preventDefault()
-      setSearchOpen(false)
-      searchLauncher.current?.focus()
+      closeSearch()
     }
 
     document.addEventListener('pointerdown', outside)
@@ -203,7 +229,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
       document.removeEventListener('pointerdown', outside)
       window.removeEventListener('keydown', escape)
     }
-  }, [searchOpen])
+  }, [closeSearch, searchOpen])
 
   async function handleLogout() {
     if (loggingOut) return
@@ -240,7 +266,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
-        {session.status === 'authenticated' ? <QuotaBadge /> : null}
+        {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button
             aria-label={`Открыть аккаунт: ${session.user.name}`}
@@ -279,7 +305,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         id="homecloud-spotlight"
         ref={searchPanel}
       >
-        <GlobalSearchPage onClose={() => closeSearch()} />
+        <GlobalSearchPage onClose={closeSearch} />
       </div>
     ) : null}
     </>

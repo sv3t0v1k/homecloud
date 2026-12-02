@@ -45,7 +45,11 @@ describe('UsersSection', () => {
       params: { page: 1, pageSize: 25, search: '' },
     }))
     expect(screen.getByText('Алексей')).toBeInTheDocument()
-    expect(screen.getByText('alex@example.invalid')).toBeInTheDocument()
+    expect(screen.getByRole('rowheader', { name: /Алексей/ })).toHaveTextContent('alex@example.invalid')
+    const details = screen.getByText('Подробнее').closest('details')!
+    expect(details).not.toHaveAttribute('open')
+    await userEvent.click(screen.getByText('Подробнее'))
+    expect(details).toHaveAttribute('open')
     expect(screen.getByText('Администратор')).toBeInTheDocument()
     expect(screen.getByText((_, element) => element?.textContent === formatBytes(admin.storageUsed))).toBeInTheDocument()
     expect(screen.getByText((_, element) => element?.textContent === formatBytes(admin.storageQuota))).toBeInTheDocument()

@@ -18,7 +18,9 @@ export function ShareDialog({ target, onClose }: {
   onClose(): void
 }) {
   const [shares, setShares] = useState<OwnerShare[]>([])
-  const [loading, setLoading] = useState(true)
+  const [createdId, setCreatedId] = useState<number | null>(null)
+  const copyRef = useRef<HTMLButtonElement>(null)
+  const [listStatus, setListStatus] = useState<'loading' | 'ready' | { error: string }>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -28,30 +30,40 @@ export function ShareDialog({ target, onClose }: {
   const [maxDownloads, setMaxDownloads] = useState('')
   const [qrShareId, setQrShareId] = useState<number | null>(null)
   const mutationLock = useRef(false)
+  const listRequest = useRef<AbortController | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
   const dialogRef = useDialogFocus(onClose, closeButtonRef)
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    const all = await listShares(signal)
-    setShares(all.filter((share) => share.fileId === target.fileId))
+  const refresh = useCallback(async () => {
+    listRequest.current?.abort()
+    const controller = new AbortController()
+    listRequest.current = controller
+    setListStatus('loading')
+    try {
+      const all = await listShares(controller.signal)
+      if (controller.signal.aborted) return
+      setShares(all.filter((share) => share.fileId === target.fileId))
+      setListStatus('ready')
+    } catch (cause) {
+      if (controller.signal.aborted) return
+      const detail = cause instanceof ApiError && cause.kind === 'authentication' ? ` ${shareErrorMessage(cause)}` : ''
+      setListStatus({ error: `Не удалось загрузить список ссылок.${detail}` })
+    }
   }, [target.fileId])
 
   useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true)
-    refresh(controller.signal)
-      .catch((cause: unknown) => {
-        if (!controller.signal.aborted) setError(shareErrorMessage(cause))
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false)
-      })
-    return () => controller.abort()
+    void refresh()
+    return () => {
+      listRequest.current?.abort()
+      listRequest.current = null
+    }
   }, [refresh])
 
   useEffect(() => {
     if (busy) closeButtonRef.current?.focus()
   }, [busy, dialogRef])
+
+  useEffect(() => { if (createdId !== null) copyRef.current?.focus() }, [createdId])
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
@@ -71,7 +83,7 @@ export function ShareDialog({ target, onClose }: {
     setError(null)
     setNotice(null)
     try {
-      await createShare({
+      const created = await createShare({
         fileId: target.fileId,
         isFolder: target.isFolder,
         ...(target.isFolder ? { allowUpload } : {}),
@@ -79,10 +91,12 @@ export function ShareDialog({ target, onClose }: {
         ...(password ? { password } : {}),
         ...(limit === undefined ? {} : { maxDownloads: limit }),
       })
+      setShares((current) => [created, ...current.filter((share) => share.id !== created.id)])
+      setCreatedId(created.id)
       setPassword('')
-      await refresh()
       setAllowUpload(false)
       setNotice('Ссылка создана.')
+      if (listRequest.current) void refresh()
     } catch (cause) {
       setPassword('')
       setError(shareErrorMessage(cause))
@@ -114,8 +128,10 @@ export function ShareDialog({ target, onClose }: {
     setNotice(null)
     try {
       await revokeShare(share.id)
-      await refresh()
+      setShares((current) => current.map((item) => item.id === share.id ? { ...item, isActive: false } : item))
+      if (share.id === createdId) setCreatedId(null)
       setNotice('Доступ по ссылке закрыт.')
+      if (listRequest.current) void refresh()
     } catch (cause) {
       setError(shareErrorMessage(cause))
     } finally {
@@ -145,6 +161,25 @@ export function ShareDialog({ target, onClose }: {
             : target.mimeType?.startsWith('audio/')
               ? 'Аудио'
               : 'Файл'
+
+  const created = shares.find((share) => share.id === createdId && share.isActive)
+  const otherShares = shares.filter((share) => share !== created)
+
+  function shareCard(share: OwnerShare, featured: boolean) {
+    const url = publicShareUrl(share.token)
+    return <li className="share-card" key={share.id}>
+      <p className="share-status">{shareStatus(share)}</p><p className="muted">{share.allowUpload ? 'Загрузка разрешена' : 'Только просмотр и скачивание'}</p>
+      <input aria-label={`Публичная ссылка: ${target.name}`} className="input mono" readOnly value={url} />
+      <p className="muted mono">Скачиваний: {String(share.downloadCount)}{share.maxDownloads === null ? '' : ` из ${String(share.maxDownloads)}`}</p>
+      <div className="share-actions"><button ref={featured ? copyRef : undefined} className={featured ? 'button button--primary' : 'button button--ghost'} onClick={() => void copy(share)} type="button">Копировать ссылку</button><button aria-expanded={qrShareId === share.id} className="button button--ghost" onClick={() => setQrShareId((current) => (current === share.id ? null : share.id))} type="button"><Icon name="qr" />QR-код</button><button className="button button--ghost" onClick={() => open(share)} type="button">Открыть</button><button className="button button--danger" disabled={busy || !share.isActive} onClick={() => void revoke(share)} type="button">Закрыть доступ</button></div>
+      {qrShareId === share.id ? (
+        <div className="share-qr">
+          <QrCodeImage label={`QR-код со ссылкой: ${target.name}`} value={url} />
+          <p className="muted">Наведите камеру телефона, чтобы открыть ссылку.</p>
+        </div>
+      ) : null}
+    </li>
+  }
 
   return (
     <div aria-labelledby="share-title share-target-name" aria-modal="true" className="dialog-overlay liquid-settings-overlay" ref={dialogRef} role="dialog" tabIndex={-1}>
@@ -195,6 +230,10 @@ export function ShareDialog({ target, onClose }: {
             </div>
           </div>
 
+          {created ? <section className="share-links" aria-label="Новая ссылка">
+            <h4>Новая ссылка</h4>
+            <ul className="share-list">{shareCard(created, true)}</ul>
+          </section> : null}
           <p className="share-policy-description">
             Настройте срок действия ссылки и ограничения скачивания.
           </p>
@@ -204,30 +243,22 @@ export function ShareDialog({ target, onClose }: {
             <label className="field">Лимит скачиваний (необязательно)<input className="input mono" min={1} onChange={(event) => setMaxDownloads(event.target.value)} placeholder="Без ограничений" type="number" value={maxDownloads} /></label>
             <label className="field">Пароль (необязательно)<input autoComplete="new-password" className="input" maxLength={1024} onChange={(event) => setPassword(event.target.value)} type="password" value={password} /></label>
             {target.isFolder ? <label className="field"><span><input type="checkbox" checked={allowUpload} disabled={busy} onChange={(event) => setAllowUpload(event.target.checked)} /> Разрешить загрузку</span><small>Все обладатели ссылки смогут создавать папки и загружать файлы за счёт вашей квоты. Для изменения прав отзовите ссылку и создайте новую.</small></label> : null}
-            <button className="button button--primary share-create" disabled={busy} type="submit">{busy ? 'Сохраняем…' : 'Создать ссылку'}</button>
+            <button className={`button ${created ? 'button--ghost' : 'button--primary'} share-create`} disabled={busy} type="submit">{busy ? 'Сохраняем…' : 'Создать ссылку'}</button>
           </form>
           {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
           {notice ? <p className="alert alert--success" role="status">{notice}</p> : null}
           <section aria-labelledby="current-shares" className="share-links">
-            <div className="section-heading"><h4 id="current-shares">Ссылки на этот объект</h4><span className="muted mono">{shares.length}</span></div>
-            {loading ? <p className="loading-state" role="status">Загружаем ссылки…</p> : null}
-            {!loading && shares.length === 0 ? <p className="empty-state">Для этого объекта пока нет ссылок.</p> : null}
+            <div className="section-heading"><h4 id="current-shares">{created ? 'Другие ссылки' : 'Ссылки на этот объект'}</h4>{listStatus === 'ready' ? <span className="muted mono">{otherShares.length}</span> : null}</div>
+            {listStatus === 'loading' ? <p className="loading-state" role="status">Загружаем ссылки…</p> : null}
+            {typeof listStatus === 'object' ? (
+              <div className="alert alert--danger">
+                <p role="alert">{listStatus.error}</p>
+                <button className="button button--ghost" onClick={() => void refresh()} type="button">Повторить загрузку ссылок</button>
+              </div>
+            ) : null}
+            {listStatus === 'ready' && shares.length === 0 ? <p className="empty-state">Для этого объекта пока нет ссылок.</p> : null}
             <ul className="share-list">
-              {shares.map((share) => {
-                const url = publicShareUrl(share.token)
-                return <li className="share-card" key={share.id}>
-                  <p className="share-status">{shareStatus(share)}</p><p className="muted">{share.allowUpload ? 'Загрузка разрешена' : 'Только просмотр и скачивание'}</p>
-                  <input aria-label={`Публичная ссылка: ${target.name}`} className="input mono" readOnly value={url} />
-                  <p className="muted mono">Скачиваний: {String(share.downloadCount)}{share.maxDownloads === null ? '' : ` из ${String(share.maxDownloads)}`}</p>
-                  <div className="share-actions"><button className="button button--ghost" onClick={() => void copy(share)} type="button">Копировать ссылку</button><button aria-expanded={qrShareId === share.id} className="button button--ghost" onClick={() => setQrShareId((current) => (current === share.id ? null : share.id))} type="button"><Icon name="qr" />QR-код</button><button className="button button--ghost" onClick={() => open(share)} type="button">Открыть</button><button className="button button--danger" disabled={busy || !share.isActive} onClick={() => void revoke(share)} type="button">Закрыть доступ</button></div>
-                  {qrShareId === share.id ? (
-                    <div className="share-qr">
-                      <QrCodeImage label={`QR-код со ссылкой: ${target.name}`} value={url} />
-                      <p className="muted">Наведите камеру телефона, чтобы открыть ссылку.</p>
-                    </div>
-                  ) : null}
-                </li>
-              })}
+              {otherShares.map((share) => shareCard(share, false))}
             </ul>
           </section>
         </div>

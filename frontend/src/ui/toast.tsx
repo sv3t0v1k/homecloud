@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
+import { WorkspaceDockItem } from './WorkspaceDock'
 import { Icon } from './Icon'
 import { ToastContext, type ToastItem, type ToastOptions } from './toastContext'
 
@@ -66,7 +67,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={{ notify, dismiss, dismissKey }}>
       {children}
-      <div className="toast-stack" aria-label="Уведомления">
+      <WorkspaceDockItem><div className="toast-stack" aria-label="Уведомления">
         {toasts.map((toast) => (
           <div
             className="toast"
@@ -97,7 +98,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             </button>
           </div>
         ))}
-      </div>
+      </div></WorkspaceDockItem>
     </ToastContext.Provider>
   )
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ActionMenu } from '../ui/ActionMenu'
 import { ApiError } from '../api/errors'
-import { UploadQueue } from '../files/uploadQueue'
+import { UploadQueue, uploadStateLabels } from '../files/uploadQueue'
 import { withChunkRetry, type RetryBudget } from '../files/upload'
 import { PublicUploadTransport, publicUploadError } from './publicUploadTransport'
 import { droppedEntries, inputEntries, manifest, pickDirectory, type TreeEntry } from './publicTree'
@@ -117,7 +117,7 @@ export function PublicUploadPanel({ token, password, parentId, targetName, onCom
 
   if (!runtime) return null
   return <Workspace runtime={runtime} capability={capability} error={error} batch={batch} running={running}
-    parentId={parentId} folderName={folderName} setFolderName={setFolderName} filesInput={filesInput} folderInput={folderInput}
+    parentId={parentId} targetName={targetName} folderName={folderName} setFolderName={setFolderName} filesInput={filesInput} folderInput={folderInput}
     refresh={() => { if (!batch) setAttempt((value) => value + 1) }}
     start={(entries) => void start(entries)} retry={() => batch && void execute(batch)}
     selectFolder={() => void selectFolder()} reportError={setError} onCommit={onCommit}
@@ -125,10 +125,10 @@ export function PublicUploadPanel({ token, password, parentId, targetName, onCom
     discardPrompt={discardPrompt} askDiscard={() => setDiscardPrompt(true)} />
 }
 
-function Workspace({ runtime, capability, error, batch, running, parentId, folderName, setFolderName, filesInput, folderInput,
+function Workspace({ runtime, capability, error, batch, running, parentId, targetName, folderName, setFolderName, filesInput, folderInput,
   refresh, start, retry, selectFolder, reportError, clear, onCommit, discardPrompt, askDiscard }: {
   runtime: Runtime; capability: string; error?: string; batch?: Batch; running: boolean; parentId?: number
-  folderName: string; setFolderName(value: string): void
+  targetName: string; folderName: string; setFolderName(value: string): void
   filesInput: React.RefObject<HTMLInputElement>; folderInput: React.RefObject<HTMLInputElement>
   refresh(): void; start(entries: TreeEntry[]): void; retry(): void; selectFolder(): void
   reportError(message: string): void; clear(): void; onCommit(): void; discardPrompt: boolean; askDiscard(): void
@@ -156,6 +156,7 @@ function Workspace({ runtime, capability, error, batch, running, parentId, folde
       void droppedEntries(event.dataTransfer.items, event.dataTransfer.files).then(start).catch((cause: unknown) => reportError(publicUploadError(cause)))
     }}>
     <h2>Добавить в папку</h2>
+    <p className="muted">Куда загрузить: {targetName}</p>
     <p className="muted">Можно перетащить файлы и папки сюда. Дерево загружается по частям: при ошибке уже созданные объекты сохраняются. Повтор продолжает прежние операции без дубликатов.</p>
     <p className="muted">Пустые файлы не поддерживаются. Выбор папки через список файлов может пропустить пустые каталоги; используйте перетаскивание папки или создайте их вручную. Лимиты размера и квоты проверяет сервер.</p>
     <ActionMenu label="Добавить" triggerLabel="Добавить" disabled={disabled} items={[
@@ -182,7 +183,7 @@ function Workspace({ runtime, capability, error, batch, running, parentId, folde
       <p className="muted">Повтор доступен в этой вкладке. Закрытие или обновление страницы теряет очередь; файлы и папки у владельца сохранятся. Неполные сессии очистит сервер по сроку хранения.</p>
       <ul className="public-share-items">{batch.nodes.map((node) => {
         const item = items.find((entry) => entry.id === node.fileJob)
-        return <li key={node.key} className="public-upload-result"><span>{node.path}</span><span>{node.kind === 'folder' ? node.actualName ? `Создана: ${node.actualName}` : 'Папка' : item?.completedFile ? `Сохранён: ${item.completedFile.name}` : item?.state === 'hashing' ? 'Проверяем SHA-256' : item?.state === 'error' ? 'Ошибка' : 'Ожидает или загружается'}</span>
+        return <li key={node.key} className="public-upload-result"><span>{node.path}</span><span>{node.kind === 'folder' ? node.actualName ? `Создана: ${node.actualName}` : 'Папка' : item?.state === 'completed' && item.completedFile ? `Сохранён: ${item.completedFile.name}` : item ? uploadStateLabels[item.state] : 'Ожидает запуска'}</span>
           {item ? <progress aria-label={`Прогресс ${node.path}`} value={item.state === 'hashing' ? item.hashPercent : item.percent} max={100} /> : null}
           {node.error || item?.error ? <p role="alert">{node.error ?? item?.error} {item?.error ? 'Доступ, квота или ограничения могли измениться. Повтор использует прежнюю сессию.' : ''}</p> : null}
         </li>

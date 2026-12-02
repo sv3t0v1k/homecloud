@@ -1,12 +1,13 @@
 import { Icon } from '../ui/Icon'
 import { InitialsAvatar } from '../ui/InitialsAvatar'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
-import { formatBytes, storagePercent } from '../ui/formatBytes'
+import { formatBytes, remainingBytes, storagePercent } from '../ui/formatBytes'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { useSession } from '../auth/SessionContext'
 import { ApiError } from '../api/errors'
 import { safeOperationError } from '../files/operationErrors'
+import { observeStorageChanges } from './storageChanges'
 import { changePassword, getStorageInfo, updateProfile, type StorageInfo } from './api'
 import { UpdatesSection } from './UpdatesSection'
 import { UsersSection } from './UsersSection'
@@ -49,6 +50,11 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
     })
     return () => controller.abort()
   }, [refresh])
+  useEffect(() => observeStorageChanges(() => setRefresh((value) => value + 1)), [])
+  function setMutationBusy(value: boolean) {
+    lock.current = value
+    setBusy(value)
+  }
   async function save(event: FormEvent, password: boolean) {
     event.preventDefault()
     if (lock.current) return
@@ -56,8 +62,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
     setNotice(null)
     if (password && newPassword !== confirmation) { setError('Новые пароли не совпадают.'); return }
     if (!password && !name.trim()) { setError('Введите имя.'); return }
-    lock.current = true
-    setBusy(true)
+    setMutationBusy(true)
     try {
       if (password) {
         await changePassword(oldPassword, newPassword)
@@ -70,7 +75,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
       }
     } catch (cause) {
       setError(cause instanceof ApiError && password && cause.message.toLowerCase().includes('current password is incorrect') ? 'Текущий пароль неверен.' : cause instanceof ApiError && cause.status === 400 ? 'Проверьте введённые значения.' : safeOperationError(cause, password ? 'Не удалось изменить пароль. Проверьте текущий пароль и повторите попытку.' : 'Не удалось сохранить профиль.'))
-    } finally { lock.current = false; setBusy(false) }
+    } finally { setMutationBusy(false) }
   }
   function selectSection(next: SettingsSection) {
     if (lock.current || next === activeSection) return
@@ -159,13 +164,15 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
         </section>
         ) : null}
         {activeSection === 'storage' ? (
-        <section aria-label="Хранилище" className="account-section"><h3>Хранилище</h3>{storage ? <><p>Использовано {formatBytes(storage.storageUsed)} из {formatBytes(storage.storageQuota)}. Файлов: {storage.fileCount}. Папок: {storage.folderCount}.</p>{showReserved ? <p>Ещё {formatBytes(storage.storageReserved)} зарезервировано активными загрузками и копированиями.</p> : null}{percent !== null ? <progress aria-label="Использование хранилища" className="upload-progress-bar" max={100} value={percent} /> : null}</> : !storageError ? <p role="status">Получаем информацию о хранилище…</p> : null}{storageError ? <><p role="alert">{storageError}</p><button className="button button--ghost" onClick={() => setRefresh((value) => value + 1)} type="button">Повторить загрузку квоты</button></> : null}</section>
+        <section aria-label="Хранилище" className="account-section"><h3>Хранилище</h3>{storage ? <><p>Свободно {formatBytes(storage.storageAvailable ?? remainingBytes(storage.storageQuota, storage.storageUsed, storage.storageReserved))}. Использовано {formatBytes(storage.storageUsed)} из {formatBytes(storage.storageQuota)}. Файлов: {storage.fileCount}. Папок: {storage.folderCount}.</p>{showReserved ? <p>Ещё {formatBytes(storage.storageReserved)} зарезервировано активными загрузками и копированиями.</p> : null}{percent !== null ? <progress aria-label="Использование хранилища" className="upload-progress-bar" max={100} value={percent} /> : null}</> : !storageError ? <p role="status">Получаем информацию о хранилище…</p> : null}{storageError ? <><p role="alert">{storageError}</p><button className="button button--ghost" onClick={() => setRefresh((value) => value + 1)} type="button">Повторить загрузку квоты</button></> : null}</section>
         ) : null}
         <UpdatesSection
           visible={activeSection === 'updates'}
           onAccessChange={setCanUpdate}
+          showAccessError={isAdmin}
         />
         {activeSection === 'users' && isAdmin ? <UsersSection
+          onMutationBusyChange={setMutationBusy}
           currentUserId={session.user?.id}
           onCurrentUserSessionRevoked={session.endSession}
           onCurrentUserUpdated={(updated) => {
@@ -175,7 +182,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
         /> : null}
 
         {activeSection === 'security' ? (
-        <form className="account-section" aria-labelledby="account-security-title" onSubmit={(event) => void save(event, true)}><h3 id="account-security-title">Безопасность</h3><p className="account-hint">После смены пароля вы выйдете из этого аккаунта. На других устройствах повторный вход потребуется после истечения текущего сеанса.</p><label className="field">Текущий пароль<input autoComplete="current-password" className="input" disabled={busy} onChange={(event) => setOldPassword(event.target.value)} required type="password" value={oldPassword} /></label><label className="field">Новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setNewPassword(event.target.value)} required type="password" value={newPassword} /></label><label className="field">Повторите новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label><button className="button button--primary" disabled={busy} type="submit">Изменить пароль</button></form>
+        <form className="account-section" aria-labelledby="account-security-title" onSubmit={(event) => void save(event, true)}><h3 id="account-security-title">Безопасность</h3><p className="account-hint">Смена пароля завершит все сеансы аккаунта. Вам потребуется войти заново на каждом устройстве.</p><label className="field">Текущий пароль<input autoComplete="current-password" className="input" disabled={busy} onChange={(event) => setOldPassword(event.target.value)} required type="password" value={oldPassword} /></label><label className="field">Новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setNewPassword(event.target.value)} required type="password" value={newPassword} /></label><label className="field">Повторите новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label><button className="button button--primary" disabled={busy} type="submit">Изменить пароль</button></form>
         ) : null}
         {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}{notice ? <p role="status">{notice}</p> : null}
         </div>

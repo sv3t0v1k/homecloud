@@ -187,8 +187,12 @@
 }
 
 .liquid-auth-content .input:focus {
-  border-color: var(--accent);
+  border-color: var(--border-focus);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.liquid-auth-content :focus-visible {
+  outline-offset: 2px;
 }
 
 .liquid-auth-content .auth-form > .button {
@@ -265,6 +269,10 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
+  .liquid-auth-page::before {
+    display: none;
+  }
+
   .liquid-auth-card {
     background: var(--surface-primary);
   }
@@ -282,57 +290,15 @@
 }
 
 
-/* UI-02.2: successful login — fold back into the brand. */
-
+/* Workspace contents are visible and interactive from the first frame. */
 @media (prefers-reduced-motion: no-preference) {
-  .liquid-auth-card[data-mode="closing"] {
-    pointer-events: none;
-    animation:
-      liquid-auth-card-out 170ms ease 680ms both;
-  }
-
-  .liquid-auth-card[data-mode="closing"]
-  .liquid-auth-reveal {
-    animation:
-      liquid-auth-fold 680ms
-      cubic-bezier(.4, 0, .3, 1) both;
-  }
-
-  .liquid-auth-card[data-mode="closing"]
-  .liquid-auth-content {
-    animation:
-      liquid-auth-content-out 250ms ease both;
-  }
-
-  .liquid-auth-card[data-mode="closing"]
-  .liquid-auth-brand {
-    animation: none;
-  }
-
   .app-shell.ux-v2 {
-    animation:
-      liquid-workspace-enter 500ms
-      cubic-bezier(.2, .65, .3, 1);
-  }
-
-  @keyframes liquid-auth-fold {
-    from { grid-template-rows: 1fr; }
-    to { grid-template-rows: 0fr; }
-  }
-
-  @keyframes liquid-auth-content-out {
-    from { opacity: 1; }
-    to { opacity: 0; }
-  }
-
-  @keyframes liquid-auth-card-out {
-    from { opacity: 1; }
-    to { opacity: 0; }
+    animation: liquid-workspace-enter var(--motion-normal) ease-out;
   }
 
   @keyframes liquid-workspace-enter {
-    from { opacity: 0; }
-    to { opacity: 1; }
+    from { background-color: var(--surface-primary); }
+    to { background-color: var(--bg-app); }
   }
 }
 
@@ -348,18 +314,8 @@
     animation: liquid-auth-error-in 240ms ease both;
   }
 
-  .liquid-auth-page[data-mode="closing"]::before {
-    animation:
-      liquid-auth-glow-out 320ms ease 530ms both;
-  }
-
   @keyframes liquid-auth-error-in {
     from { opacity: 0; }
     to { opacity: 1; }
-  }
-
-  @keyframes liquid-auth-glow-out {
-    from { opacity: 1; }
-    to { opacity: 0; }
   }
 }
