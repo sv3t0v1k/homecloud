@@ -57,8 +57,8 @@ class LauncherTests(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-if args[:2] == ['-B', 'scripts/ci/sec02-provenance.py']:
-    lock = json.loads(Path('scripts/ci/sec02-provenance.lock.json').read_text())
+if args[:2] == ['-B', 'scripts/ci/sec03-provenance.py']:
+    lock = json.loads(Path('scripts/ci/sec03-provenance.lock.json').read_text())
     expected = ['--role', 'compose', '--reference', lock['images']['compose']['reference']]
     if args[2:] != expected:
         sys.exit('unexpected Compose provenance arguments')

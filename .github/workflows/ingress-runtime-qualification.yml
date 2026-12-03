@@ -5,6 +5,8 @@ on:
 
 permissions:
   contents: read
+  packages: read
+  attestations: read
 
 concurrency:
   group: ingress-runtime-${{ github.ref }}
@@ -32,12 +34,12 @@ jobs:
           set -euo pipefail
           ln -s "$RUNNER_TEMP/ingress-runtime-evidence" evidence
           test "$(git rev-parse HEAD)" = '${{ github.sha }}'
-          git diff --quiet HEAD -- docker-compose.production.yml deploy/ingress scripts/ci/production-images.lock.json
+          git diff --quiet HEAD -- docker-compose.production.yml deploy/ingress scripts/ci/production-images.lock.json scripts/ci/sec03-provenance.py scripts/ci/sec03-provenance.lock.json scripts/ci/sec03-build-evidence.py scripts/ci/sec03-recipes.lock.json
           python3 - <<'PY'
           import json, re
           from pathlib import Path
           image = json.loads(Path('scripts/ci/production-images.lock.json').read_text())['ingress']
-          assert re.fullmatch(r'docker\.io/library/nginx:1\.30\.7-alpine3\.24-slim@sha256:[a-f0-9]{64}', image)
+          assert re.fullmatch(r'ghcr\.io/sv3t0v1k/homecloud-sec03-ingress@sha256:[a-f0-9]{64}', image)
           compose = Path('docker-compose.production.yml').read_text()
           assert re.search(r'(?m)^  ingress:\n    image: ' + re.escape(image) + r'\n    platform: linux/amd64\n', compose)
           Path('evidence/production-pin.txt').write_text(image + '\n')
@@ -46,15 +48,26 @@ jobs:
           python3 -c 'import json,os; print("image="+json.load(open("scripts/ci/production-images.lock.json"))["ingress"], file=open(os.environ["GITHUB_OUTPUT"],"a"))'
           git rev-parse HEAD > evidence/source-sha.txt
 
+      - name: Проверить подпись ingress до обращения к образу
+        id: provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.source.outputs.image }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/sec03-provenance.py --role ingress --reference "$IMAGE" | tee evidence/provenance.txt
+
       - name: Export locked linux/amd64 OCI without publishing
         id: export
+        if: success() && steps.provenance.outcome == 'success'
         env:
           IMAGE: ${{ steps.source.outputs.image }}
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-ingress-runtime"
-          SOURCE=$(python3 -c 'import os; name,digest=os.environ["IMAGE"].split("@"); print(name.rsplit(":",1)[0]+"@"+digest)')
+          SOURCE="$IMAGE"
           skopeo inspect --raw "docker://$SOURCE" > evidence/registry-manifest.json
           python3 - <<'PY'
           import hashlib, json, os
@@ -70,6 +83,7 @@ jobs:
 
       - name: Pull exact locked digest and verify installed versions
         id: versions
+        if: success() && steps.provenance.outcome == 'success' && steps.export.outcome == 'success'
         shell: bash
         env:
           IMAGE: ${{ steps.source.outputs.image }}
@@ -87,7 +101,7 @@ jobs:
           digest, manifest, config = binding.identity(os.environ['RUNNER_TEMP'] + '/ingress.oci.tar')
           image = json.load(open('evidence/loaded.inspect.json'))[0]
           assert digest == os.environ['IMAGE'].split('@')[1]
-          assert any(ref.endswith('nginx@' + digest) for ref in image['RepoDigests'])
+          assert os.environ['IMAGE'] in image['RepoDigests']
           assert image['RootFS']['Layers'] == config['rootfs']['diff_ids']
           assert (image['Os'], image['Architecture']) == ('linux', 'amd64')
           PY
@@ -155,14 +169,15 @@ jobs:
         if: always()
         run: |
           set -eu
-          for outcome in '${{ steps.source.outcome }}' '${{ steps.export.outcome }}' '${{ steps.versions.outcome }}' \
+          for outcome in '${{ steps.source.outcome }}' '${{ steps.provenance.outcome }}' '${{ steps.export.outcome }}' '${{ steps.versions.outcome }}' \
                          '${{ steps.nginx.outcome }}' '${{ steps.scanner.outcome }}' '${{ steps.scan.outcome }}' \
                          '${{ steps.binding.outcome }}'; do test "$outcome" = success; done
-          for file in evidence/production-pin.txt evidence/source-sha.txt evidence/registry-manifest.json \
+          for file in evidence/provenance.txt evidence/production-pin.txt evidence/source-sha.txt evidence/registry-manifest.json \
                       evidence/loaded.inspect.json evidence/runtime-versions.txt evidence/nginx-test.txt \
                       evidence/image-ingress.json evidence/image-ingress.evidence.json evidence/ingress.binding.json; do
             test -s "$file"
           done
+          grep -Fx "SEC03_SIGNED_OCI_PASS ingress $(cat evidence/production-pin.txt)" evidence/provenance.txt
           python3 scripts/ci/scan-policy.py evidence/image-ingress.json > evidence/final-policy.json
           python3 - <<'PY'
           import json

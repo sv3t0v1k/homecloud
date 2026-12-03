@@ -22,7 +22,7 @@ case "$1" in
     test "$2" = '--platform'
     test "$3" = 'linux/amd64'
     case "$4" in
-      ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb|ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:64e8e5efeca24fa1d0549897dbf9665517e6377eddfe6b7dc58f3de97c898b53|ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:399a05c256f66ab2ede72efa54b2d57a24ba6a6e9977bcd72ebfc637cc37430a)
+      ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb|ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539|ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474)
         ;;
       *) exit 77 ;;
     esac
@@ -90,8 +90,8 @@ class InstallerTests(unittest.TestCase):
 
             image_digests = {
                 "trivy": "8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb",
-                "gitleaks": "64e8e5efeca24fa1d0549897dbf9665517e6377eddfe6b7dc58f3de97c898b53",
-                "compose": "399a05c256f66ab2ede72efa54b2d57a24ba6a6e9977bcd72ebfc637cc37430a",
+                "gitleaks": "4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539",
+                "compose": "dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474",
             }
 
             binary_digests = {
@@ -104,10 +104,12 @@ class InstallerTests(unittest.TestCase):
                 source = source.replace(binary_digests[tool], expected)
 
             if wrong_digest:
+                self.assertEqual(source.count(image_digests[tool]), 1)
                 source = source.replace(image_digests[tool], "0" * 64)
+                self.assertNotIn(image_digests[tool], source)
 
             script.write_text(source)
-            verifier = root / "sec02-provenance.py"
+            verifier = root / "sec03-provenance.py"
             verifier.write_text(
                 "import os, sys\n"
                 "if sys.argv[1:3] not in ([\"--role\", \"gitleaks\"], [\"--role\", \"compose\"]): sys.exit(70)\n"

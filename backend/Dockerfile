@@ -3,10 +3,20 @@ FROM ${NODE_IMAGE} AS base
 
 # Signed Alpine security fixes apply to deps, builder and production runner.
 RUN apk add --no-cache --upgrade \
+    busybox=1.37.0-r32 \
+    busybox-binsh=1.37.0-r32 \
+    ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 \
+    libssl3=3.5.10-r0 \
     musl=1.2.6-r3 \
     musl-utils=1.2.6-r3 \
     zlib=1.4-r0 \
     ffmpeg \
+ && apk info -v | grep -Fx 'busybox-1.37.0-r32' \
+ && apk info -v | grep -Fx 'busybox-binsh-1.37.0-r32' \
+ && apk info -v | grep -Fx 'ssl_client-1.37.0-r32' \
+ && apk info -v | grep -Fx 'libcrypto3-3.5.10-r0' \
+ && apk info -v | grep -Fx 'libssl3-3.5.10-r0' \
  && apk info -v | grep -Fx 'musl-1.2.6-r3' \
  && apk info -v | grep -Fx 'musl-utils-1.2.6-r3' \
  && apk info -v | grep -Fx 'zlib-1.4-r0' \

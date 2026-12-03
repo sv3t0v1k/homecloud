@@ -12,12 +12,12 @@ case "$tool" in
     expected_sha256=''
     ;;
   gitleaks)
-    image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:64e8e5efeca24fa1d0549897dbf9665517e6377eddfe6b7dc58f3de97c898b53'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539'
     binary='/usr/bin/gitleaks'
     expected_sha256='b37d4b1499ebfa3281183e357c21dd8e1f678d9760ff1508a6cab9e1585668ea'
     ;;
   compose)
-    image='ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:399a05c256f66ab2ede72efa54b2d57a24ba6a6e9977bcd72ebfc637cc37430a'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474'
     binary='/docker-compose'
     expected_sha256='a9e710eba0ded73a609b47c9c9383711686778acf8aed71407850c14a627287d'
     ;;
@@ -32,7 +32,7 @@ mkdir -p "$(dirname "$target")"
 
 case "$tool" in
   gitleaks|compose)
-    python3 -B "$(dirname "$0")/sec02-provenance.py" --role "$tool" --reference "$image"
+    python3 -B "$(dirname "$0")/sec03-provenance.py" --role "$tool" --reference "$image"
     ;;
 esac
 

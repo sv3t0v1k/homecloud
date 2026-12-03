@@ -9,7 +9,7 @@
 name: ${COMPOSE_PROJECT_NAME:?Укажите отдельный production Compose project}
 services:
   db:
-    image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:3659c10de5af987e0b07ef65759c4d78cdaaf8c8b9118fd119617d792fa8929e
+    image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:4a1bd431c00b35835f90460ca4769717fad5840dee58f40060bc3f78097c9fc1
     platform: linux/amd64
     entrypoint: [sh, /run/homecloud/startup-gate.sh, db]
     command: [postgres]
@@ -116,7 +116,7 @@ services:
         ipv4_address: ${FRONTEND_PROXY_IP:?Укажите exact frontend peer IP}
       ingress_frontend:
   ingress:
-    image: docker.io/library/nginx:1.30.7-alpine3.24-slim@sha256:e2fc266695cef82e3a686c7ed628d1f09c2a7bb5ffb2a718ae7f7c821f5583c1
+    image: ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:418d49c5ab67537f3ba278841f6b89e1a214f9df9ec29d1470d4dd0ed2eec80d
     platform: linux/amd64
     environment:
       PUBLIC_HOST: ${PUBLIC_HOST:?Укажите публичное DNS имя}
