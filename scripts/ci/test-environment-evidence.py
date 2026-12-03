@@ -355,10 +355,179 @@ class EvidenceTests(unittest.TestCase):
         r.pop('global-npm')
         r.pop('component')
 
+        provider_root = (
+            'opt/runner-cache/externals/node24/lib/node_modules/'
+        )
+
+        node_result = next(
+            result for result in r['rootfs']['Results']
+            if result.get('Type') == 'node-pkg'
+        )
+
+        node_result['Packages'] = [
+            dict(
+                Name='npm',
+                Version='11.19.1',
+                FilePath=provider_root + 'npm/package.json',
+            ),
+            dict(
+                Name='corepack',
+                Version='0.36.0',
+                FilePath=provider_root + 'corepack/package.json',
+            ),
+            dict(
+                Name='tar',
+                Version='7.5.22',
+                FilePath=provider_root
+                    + 'npm/node_modules/tar/package.json',
+            ),
+            dict(
+                Name='typescript',
+                Version='7.0.2',
+                FilePath='opt/hostedtoolcache/CodeQL/example/'
+                    'node_modules/typescript/package.json',
+            ),
+        ]
+
         return e, r
 
     def test_static_publication_without_npm(self):
         e, r = self.publication_fixture()
+        module.validate(e, r, self.db, self.now)
+
+    def publication_node_packages(self, reports):
+        return next(
+            result['Packages']
+            for result in reports['rootfs']['Results']
+            if result.get('Type') == 'node-pkg'
+        )
+
+    def test_static_publication_rejects_remaining_global_packages(self):
+        for name, path in (
+            (
+                'npm',
+                'usr/local/lib/node_modules/npm/package.json',
+            ),
+            (
+                'typescript',
+                'usr/local/lib/node_modules/typescript/package.json',
+            ),
+            (
+                'tar',
+                'opt/hostedtoolcache/node/24.21.0/x64/lib/'
+                'node_modules/npm/node_modules/tar/package.json',
+            ),
+            (
+                'npm',
+                'usr/local/n/versions/node/22.23.5/lib/'
+                'node_modules/npm/package.json',
+            ),
+            (
+                'npm',
+                'usr/lib/node_modules/npm/package.json',
+            ),
+            (
+                'npm',
+                'home/runner/.nvm/versions/node/v24.22.3/'
+                'lib/node_modules/npm/package.json',
+            ),
+            (
+                'corepack',
+                'opt/unexpected/corepack/package.json',
+            ),
+            (
+                'npx',
+                'opt/unexpected/npx/package.json',
+            ),
+        ):
+            e, r = self.publication_fixture()
+
+            self.publication_node_packages(r).append(dict(
+                Name=name,
+                Version='1.0.0',
+                FilePath=path,
+            ))
+
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_rejects_missing_provider_npm(self):
+        e, r = self.publication_fixture()
+
+        packages = self.publication_node_packages(r)
+        packages[:] = [
+            package for package in packages
+            if package['Name'] != 'npm'
+        ]
+
+        with self.assertRaises(ValueError):
+            module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_rejects_missing_node_inventory(self):
+        e, r = self.publication_fixture()
+
+        r['rootfs']['Results'] = [
+            result for result in r['rootfs']['Results']
+            if result.get('Type') != 'node-pkg'
+        ]
+
+        with self.assertRaises(ValueError):
+            module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_rejects_unknown_provider_npm(self):
+        e, r = self.publication_fixture()
+
+        self.publication_node_packages(r).append(dict(
+            Name='npm',
+            Version='10.8.2',
+            FilePath='opt/runner-cache/externals/node20/lib/'
+                     'node_modules/npm/package.json',
+        ))
+
+        with self.assertRaises(ValueError):
+            module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_rejects_duplicate_provider_npm(self):
+        e, r = self.publication_fixture()
+
+        packages = self.publication_node_packages(r)
+        npm = next(
+            package for package in packages
+            if package['Name'] == 'npm'
+        )
+
+        packages.append(copy.deepcopy(npm))
+
+        with self.assertRaises(ValueError):
+            module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_rejects_invalid_package_paths(self):
+        for path in (
+            None,
+            '',
+            '../npm/package.json',
+            'opt/runner-cache/../npm/package.json',
+            '//opt/runner-cache/npm/package.json',
+        ):
+            e, r = self.publication_fixture()
+
+            self.publication_node_packages(r).append(dict(
+                Name='fixture',
+                Version='1.0.0',
+                FilePath=path,
+            ))
+
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_accepts_absolute_report_paths(self):
+        e, r = self.publication_fixture()
+
+        for package in self.publication_node_packages(r):
+            package['FilePath'] = '/' + package['FilePath']
+
         module.validate(e, r, self.db, self.now)
 
     def test_static_publication_requires_bound_removal(self):

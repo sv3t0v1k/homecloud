@@ -397,6 +397,114 @@ def publication_module():
     return module
 
 
+def validate_publication_node_inventory(record, report):
+    minimization = publication_module()
+
+    expected_npm = {
+        Path(path)
+        for path in record['provider_npm_manifests']
+    }
+
+    provider_roots = {
+        path.parent.parent
+        for path in expected_npm
+    }
+
+    removed_roots = {
+        Path(path)
+        for path in record['removed_roots']
+    }
+
+    observed_npm = set()
+
+    results = report.get('Results')
+
+    if not isinstance(results, list):
+        raise ValueError('Missing publication rootfs results')
+
+    for result in results:
+        if result.get('Type') != 'node-pkg':
+            continue
+
+        packages = result.get('Packages')
+
+        if not isinstance(packages, list):
+            raise ValueError('Missing rootfs Node inventory')
+
+        for package in packages:
+            name = package.get('Name')
+            version = package.get('Version')
+            raw = package.get('FilePath')
+
+            if not all(
+                isinstance(value, str) and value
+                for value in (name, version, raw)
+            ):
+                raise ValueError(
+                    'Incomplete rootfs Node package identity'
+                )
+
+            relative = raw.removeprefix('/')
+
+            if any(
+                part in ('', '.', '..')
+                for part in relative.split('/')
+            ):
+                raise ValueError(
+                    'Invalid rootfs Node package path: ' + raw
+                )
+
+            path = Path('/') / relative
+
+            if (
+                any(
+                    root == path or root in path.parents
+                    for root in removed_roots
+                )
+                or any(
+                    minimization.allowed_root(str(parent))
+                    for parent in path.parents
+                )
+                or Path('/usr/lib/node_modules') in path.parents
+            ):
+                raise ValueError(
+                    'Global Node package remains after removal: '
+                    + str(path)
+                )
+
+            if name == 'npm':
+                if path not in expected_npm:
+                    raise ValueError(
+                        'Unexpected npm outside retained provider runtime: '
+                        + str(path)
+                    )
+
+                if path in observed_npm:
+                    raise ValueError(
+                        'Duplicate provider npm inventory: '
+                        + str(path)
+                    )
+
+                observed_npm.add(path)
+
+            if name in ('corepack', 'npx'):
+                allowed = {
+                    root / name / 'package.json'
+                    for root in provider_roots
+                }
+
+                if path not in allowed:
+                    raise ValueError(
+                        'Unexpected Node package manager: '
+                        + str(path)
+                    )
+
+    if observed_npm != expected_npm:
+        raise ValueError(
+            'Provider npm inventory differs from minimization evidence'
+        )
+
+
 def validate_static_publication(evidence, reports):
     if evidence.get('environment_id') != PUBLICATION_ENVIRONMENT:
         raise ValueError('Invalid publication environment')
@@ -425,6 +533,10 @@ def validate_static_publication(evidence, reports):
 
     if set(reports) != {'rootfs', 'tools'}:
         raise ValueError('Unexpected publication report set')
+
+    validate_publication_node_inventory(
+        record, reports['rootfs']
+    )
 
     tools = evidence.get('executed_tools', [])
 

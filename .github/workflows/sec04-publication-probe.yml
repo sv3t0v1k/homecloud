@@ -6,6 +6,8 @@ on:
       - безопасность-окружения-публикации
     paths:
       - .github/workflows/sec04-publication-probe.yml
+      - scripts/ci/environment-evidence.py
+      - scripts/ci/test-environment-evidence.py
 
 permissions:
   contents: read
