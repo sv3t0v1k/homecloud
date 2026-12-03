@@ -503,5 +503,181 @@ class SignedBundleTests(unittest.TestCase):
 
 
 
+    def worker_module(self):
+        return runpy.run_path(str(
+            MODULE['ROOT'] / 'deploy/user/update-worker.py'
+        ))
+
+    def test_worker_accepts_test_only_in_test_channel(self):
+        worker = self.worker_module()
+
+        worker['validate_lock'](
+            self.value, channel='test',
+        )
+
+        with self.assertRaises(worker['Refusal']):
+            worker['validate_lock'](
+                self.value, channel='release',
+            )
+
+    def test_worker_validator_matches_catalogue_validator(self):
+        import ast
+
+        root = MODULE['ROOT']
+        bodies = []
+
+        for name in ('release-catalog.py', 'update-worker.py'):
+            path = root / 'deploy/user' / name
+
+            node = next(
+                item for item in ast.parse(path.read_text()).body
+                if isinstance(item, ast.FunctionDef)
+                and item.name == 'validate_test_bundle'
+            )
+
+            bodies.append(ast.dump(node))
+
+        self.assertEqual(*bodies)
+
+    def test_worker_selects_test_without_semantic_version(self):
+        worker = self.worker_module()
+
+        entry = {
+            'tag': 'test-' + 'b' * 40,
+            'manifestSha256': 'c' * 64,
+        }
+
+        catalog = {
+            'channel': 'test',
+            'entries': [entry],
+        }
+
+        self.assertEqual(
+            worker['highest_release'](catalog, self.value),
+            entry,
+        )
+
+        catalog['entries'] = []
+        self.assertIsNone(
+            worker['highest_release'](catalog, self.value)
+        )
+
+        catalog['channel'] = 'release'
+
+        with self.assertRaises(worker['Refusal']):
+            worker['highest_release'](catalog, self.value)
+
+    def test_worker_refuses_old_test_publication(self):
+        import copy
+
+        worker = self.worker_module()
+        candidate = copy.deepcopy(self.value)
+
+        candidate['commit'] = 'b' * 40
+        candidate['tag'] = 'test-' + candidate['commit']
+
+        candidate['ci']['run_id'] = '11'
+
+        worker['check_candidate_order'](
+            self.value, candidate, 'test',
+        )
+
+        candidate['ci']['run_id'] = '9'
+
+        with self.assertRaises(worker['Refusal']):
+            worker['check_candidate_order'](
+                self.value, candidate, 'test',
+            )
+
+    def test_test_compose_binds_all_four_runtime_references(self):
+        compatibility = runpy.run_path(str(
+            MODULE['ROOT'] / 'deploy/user/update-compatibility.py'
+        ))
+
+        refs = {
+            role: self.value['runtime'][artifact]['reference']
+            for role, artifact in (
+                ('db', 'postgres'),
+                ('backend', 'backend'),
+                ('frontend', 'frontend'),
+                ('ingress', 'ingress'),
+            )
+        }
+
+        compatibility['check_qualified_refs'](
+            refs, refs, self.value,
+        )
+
+        changed = dict(refs)
+        changed['db'] = (
+            'ghcr.io/sv3t0v1k/foreign@sha256:' + '9' * 64
+        )
+
+        with self.assertRaises(compatibility['Incompatible']):
+            compatibility['check_qualified_refs'](
+                refs, changed, self.value,
+            )
+
+
+
+    def test_missing_test_trust_anchor_fails_closed(self):
+        module = runpy.run_path(str(
+            MODULE['ROOT'] / 'deploy/user/test_bootstrap.py'
+        ))
+        bootstrap = module['bootstrap']
+
+        with patch.object(
+            bootstrap, 'TRUSTED_TEST_PUBLIC_B64', '',
+        ):
+            with self.assertRaises(bootstrap.Failure):
+                bootstrap.trusted_test_public_key()
+
+    def test_cli_routes_test_to_test_verifier(self):
+        bootstrap, public_der, routes, _ = (
+            self.bootstrap_fixture()
+        )
+
+        entry = {
+            'tag': self.value['tag'],
+            'manifestSha256': self.value['manifest_sha256'],
+        }
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(
+                    bootstrap, 'TRUSTED_TEST_PUBLIC_B64',
+                    base64.b64encode(public_der).decode(),
+                ), patch.object(
+                    bootstrap, 'catalogue_entry',
+                    return_value=entry,
+                ) as select, patch.object(
+                    bootstrap, 'real_fetch',
+                    side_effect=routes.__getitem__,
+                ), patch.object(
+                    bootstrap, 'assert_trusted_release_destination',
+                ):
+
+            directory = str(Path(directory).resolve())
+
+            self.assertEqual(bootstrap.main([
+                'fetch', '--latest-test', '--dest', directory,
+            ]), 0)
+
+            self.assertEqual(
+                select.call_args.kwargs['test_public_der'],
+                public_der,
+            )
+
+            self.assertEqual(bootstrap.main([
+                'verify-local', '--repo-dir', directory,
+                '--channel', 'test',
+            ]), 0)
+
+            self.assertNotEqual(bootstrap.main([
+                'verify-local', '--repo-dir', directory,
+                '--channel', 'release',
+            ]), 0)
+
+
+
 if __name__ == '__main__':
     unittest.main()

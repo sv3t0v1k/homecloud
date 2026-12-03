@@ -992,11 +992,25 @@ def verify_user_recovery_identity(environment):
             "Invalid installed release manifest"
         ) from None
 
+    is_test = values["UPDATE_CHANNEL"] == "test"
+
+    expected_format = (
+        "homecloud-test-bundle-v1" if is_test
+        else "homecloud-ci-candidate-v1"
+    )
+
     backup_require(
         type(lock) is dict
-        and lock.get("format")
-            == "homecloud-ci-candidate-v1",
-        "Invalid installed release manifest",
+        and lock.get("format") == expected_format
+        and (
+            not is_test
+            or (
+                "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment
+                and lock.get("channel") == "test"
+                and lock.get("platform") == "linux/amd64"
+            )
+        ),
+        "Invalid installed signed manifest",
     )
 
     body = dict(lock)
@@ -1036,7 +1050,11 @@ def verify_user_recovery_identity(environment):
                 r"sha256:[a-f0-9]{64}",
                 image["digest"],
             )
-            and image.get("platform") == "linux/amd64",
+            and (
+                lock.get("platform") == "linux/amd64"
+                if is_test
+                else image.get("platform") == "linux/amd64"
+            ),
             "Invalid installed recovery image",
         )
 

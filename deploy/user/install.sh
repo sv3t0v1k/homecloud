@@ -222,7 +222,7 @@ else
     [ -z "$IMAGES" ] || fail '--images разрешён только для неподписанного тестового запуска'
 
     py "$installer_dir/bootstrap.py" verify-local \
-      --repo-dir "$project_root" > "$work/release-info.json" \
+      --repo-dir "$project_root" --channel "$CHANNEL" > "$work/release-info.json" \
       || fail 'подписанное доказательство RELEASE не подтверждено'
 
     backend_image=$(py -c 'import json,sys

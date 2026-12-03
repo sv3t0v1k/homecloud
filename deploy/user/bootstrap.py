@@ -418,6 +418,29 @@ def extract_archive(archive, members, destination):
         os.chmod(target, info.mode & 0o777)
 
 
+TRUSTED_TEST_PUBLIC_B64 = 'MCowBQYDK2VwAyEAWrkXKck4NTu5K6+M5ugH+UMlNvFFq3qNWJmo874d5mU='
+
+
+def trusted_test_public_key():
+    try:
+        key = base64.b64decode(
+            TRUSTED_TEST_PUBLIC_B64, validate=True,
+        )
+    except (ValueError, TypeError) as error:
+        raise Failure('Некорректный доверенный ключ TEST') from error
+
+    if (
+        len(key) != 44
+        or not key.startswith(
+            bytes.fromhex('302a300506032b6570032100')
+        )
+        or key == trusted_public_key()
+    ):
+        raise Failure('Доверенный ключ TEST не настроен')
+
+    return key
+
+
 def trusted_public_key():
     return base64.b64decode(
         TRUSTED_RELEASE_PUBLIC_B64, validate=True)
@@ -926,6 +949,10 @@ def main(argv=None):
     verify_parser = sub.add_parser(
         'verify-local', help='проверить сохранённое доказательство RELEASE')
     verify_parser.add_argument('--repo-dir', required=True)
+    verify_parser.add_argument(
+        '--channel', choices=('release', 'test'),
+        default='release',
+    )
     migration_parser = sub.add_parser('migrate', help='перейти со старого подписанного развёртывания')
     migration_parser.add_argument('--tag', required=True, help='утверждённый тег переходной поставки')
 
@@ -933,7 +960,13 @@ def main(argv=None):
 
     try:
         if args.command == 'verify-local':
-            result = verify_local_release(args.repo_dir)
+            if args.channel == 'test':
+                result = verify_local_release(
+                    args.repo_dir,
+                    test_public_der=trusted_test_public_key(),
+                )
+            else:
+                result = verify_local_release(args.repo_dir)
             print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.command == 'migrate':
@@ -946,11 +979,27 @@ def main(argv=None):
         if args.latest_release or args.latest_test:
             channel = 'test' if args.latest_test else 'release'
             try:
-                entry = catalogue_entry(fetch=real_fetch, channel=channel)
+                test_key = (
+                    trusted_test_public_key()
+                    if channel == 'test' else None
+                )
+                entry = catalogue_entry(
+                    fetch=real_fetch, channel=channel,
+                    test_public_der=test_key,
+                )
             except Exception as error:
                 raise Failure('подписанный каталог недоступен или не прошёл проверку') from error
-            result = fetch_signed(entry['tag'], destination, fetch=real_fetch,
-                                  expected_identity=entry['manifestSha256'])
+            if channel == 'test':
+                result = fetch_signed_test(
+                    entry['tag'], destination, test_key,
+                    fetch=real_fetch,
+                    expected_identity=entry['manifestSha256'],
+                )
+            else:
+                result = fetch_signed(
+                    entry['tag'], destination, fetch=real_fetch,
+                    expected_identity=entry['manifestSha256'],
+                )
         elif args.tag:
             assert_trusted_release_destination(destination)
             result = fetch_signed(args.tag, destination)

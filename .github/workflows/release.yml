@@ -471,6 +471,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   draft:
+    environment: homecloud-release-signing
     needs: [validate, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

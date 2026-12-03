@@ -128,6 +128,19 @@ def check_qualified_refs(previous, candidate, lock):
         image = images.get(role, {})
         require(candidate[role] == f"{image.get('repository')}@{image.get('digest')}", code)
 
+    if lock.get('format') == 'homecloud-test-bundle-v1':
+        runtime = lock['runtime']
+
+        for role in ROLES:
+            artifact = 'postgres' if role == 'db' else role
+
+            require(
+                candidate[role] == runtime[artifact]['reference'],
+                code,
+            )
+
+        return
+
     runtime = lock.get('production_qualification', {}).get('runtime', {})
     for role, artifact in SUPPORT_ROLES.items():
         if previous[role] != candidate[role]:

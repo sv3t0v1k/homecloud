@@ -219,12 +219,45 @@ describe("updates discovery", () => {
   }
 
   const installed = lock(oldSha, "v0.9.0-beta.5");
+  const testImages = Object.fromEntries(
+    ["backend", "frontend"].map((role) => [role, {
+      repository: `ghcr.io/sv3t0v1k/homecloud/${role}`,
+      digest,
+      platform_digest: digest,
+      statement_digest: digest,
+      revision: oldSha,
+      version: `test-${oldSha}`,
+    }])
+  );
+
   const signedTest = rehash({
-    ...lockV3(oldSha, "v0.9.0-beta.5", "sv3t0v1k/homecloud"),
+    format: "homecloud-test-bundle-v1",
+    channel: "test",
+    repository: "sv3t0v1k/homecloud",
+    tag: `test-${oldSha}`,
+    commit: oldSha,
+    platform: "linux/amd64",
+    deployment_status: "NOT_DEPLOYED",
+    ci: { run_id: "123", attempt: "1", workflow: "ci-v2-fast.yml" },
+    schema_migrations: ["MigrationOne1746825000000"],
+    test_manifest_sha256: "e".repeat(64),
+    manifest_sha256: "",
+    images: testImages,
+    runtime: Object.fromEntries(
+      ["backend", "frontend", "postgres", "ingress"].map((role) => [
+        role, {
+          reference: `ghcr.io/sv3t0v1k/homecloud/${role}@${digest}`,
+          platform_digest: digest,
+          config_digest: digest,
+        },
+      ])
+    ),
     source_files: {
       "deploy/user/release-catalog.py": "a".repeat(64),
       "deploy/user/update-compatibility.py": "b".repeat(64),
       "deploy/user/update-backup.py": "c".repeat(64),
+      "deploy/user/update-db-checkpoint.py": "d".repeat(64),
+      "backend/src/migrations/1746825000000-MigrationOne.ts": "f".repeat(64),
     },
   });
   const release = lock(newSha, "v0.9.0", "sv3t0v1k/homecloud");
@@ -293,7 +326,7 @@ describe("updates discovery", () => {
   it("uses the matching signed TEST host hint without making network calls", async () => {
     await writeFile(join(directory, "installed-lock.json"), JSON.stringify(signedTest));
     const service = releaseService("test");
-    const testCandidate = { ...available, version: "v0.9.0-beta.6" };
+    const testCandidate = { ...available, version: `test-${newSha}` };
     mockReceipt({
       ...receipt(), channel: "test", installedManifestSha256: signedTest.manifest_sha256,
       available: testCandidate,
@@ -303,6 +336,73 @@ describe("updates discovery", () => {
       status: "available", available: testCandidate,
     });
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects RELEASE versions offered to a signed TEST installation", async () => {
+    await writeFile(
+      join(directory, "installed-lock.json"),
+      JSON.stringify(signedTest),
+    );
+
+    const service = releaseService("test");
+
+    mockReceipt({
+      ...receipt(),
+      channel: "test",
+      installedManifestSha256: signedTest.manifest_sha256,
+      available,
+    });
+
+    expect(await service.check()).toMatchObject({
+      channel: "test",
+      status: "check_unavailable",
+      available: null,
+    });
+
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a TEST manifest in a RELEASE installation", async () => {
+    await writeFile(
+      join(directory, "installed-lock.json"),
+      JSON.stringify(signedTest),
+    );
+
+    const service = releaseService("release");
+
+    expect(await service.check()).toMatchObject({
+      channel: "release",
+      status: "installed_unknown",
+      available: null,
+    });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a TEST candidate whose version is not bound to its commit", async () => {
+    await writeFile(
+      join(directory, "installed-lock.json"),
+      JSON.stringify(signedTest),
+    );
+
+    const service = releaseService("test");
+
+    mockReceipt({
+      ...receipt(),
+      channel: "test",
+      installedManifestSha256: signedTest.manifest_sha256,
+      available: {
+        ...available,
+        version: `test-${"f".repeat(40)}`,
+      },
+    });
+
+    expect(await service.check()).toMatchObject({
+      channel: "test",
+      status: "check_unavailable",
+      available: null,
+    });
   });
 
   it("keeps the signed TEST channel when the host receipt is missing or belongs to RELEASE", async () => {
@@ -324,7 +424,7 @@ describe("updates discovery", () => {
     const service = releaseService("test");
     mockReceipt({ ...receipt(), channel: "test" });
     expect(await service.check()).toMatchObject({
-      channel: "test", status: "check_unavailable", available: null,
+      channel: "test", status: "installed_unknown", available: null,
     });
     expect(open).not.toHaveBeenCalled();
     expect(global.fetch).not.toHaveBeenCalled();

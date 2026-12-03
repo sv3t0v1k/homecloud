@@ -441,10 +441,34 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
 
 
+def configured_channel(config):
+    channel = config.get('channel', 'release')
+    require(channel in ('release', 'test'), 'invalid trusted channel')
+    return channel
+
+
 def load_public_key():
     text = PUBLIC_KEY_PATH.read_text().strip()
     require(bool(BASE64.fullmatch(text)), 'invalid release public key')
-    return base64.b64decode(text, validate=True)
+    release_key = base64.b64decode(text, validate=True)
+
+    if configured_channel(load_config()) == 'release':
+        return release_key
+
+    path = PUBLIC_KEY_PATH.with_name('test-public.b64')
+    raw = read_deployment_file(path, 0o644)
+    test_key = base64.b64decode(raw.strip(), validate=True)
+
+    require(
+        len(test_key) == 44
+        and test_key.startswith(
+            bytes.fromhex('302a300506032b6570032100')
+        )
+        and test_key != release_key,
+        'invalid separate TEST trust anchor',
+    )
+
+    return test_key
 
 
 def verify_signature(payload, signature_b64, public_der, deps):
@@ -629,7 +653,199 @@ def qualification_v3(value, commit, run_id=None, attempt=None):
     return value
 
 
-def validate_lock(lock):
+def validate_test_bundle(value, *, required_sources=()):
+    """Validate TEST evidence without claiming RELEASE qualification."""
+
+    require(
+        type(value) is dict and set(value) == {
+            'format', 'channel', 'tag', 'commit',
+            'repository', 'platform', 'images', 'runtime',
+            'source_files', 'schema_migrations', 'ci',
+            'test_manifest_sha256', 'deployment_status',
+            'manifest_sha256',
+        },
+        'invalid TEST bundle fields',
+    )
+
+    commit = value['commit']
+
+    require(
+        value['format'] == 'homecloud-test-bundle-v1'
+        and value['channel'] == 'test'
+        and type(commit) is str
+        and re.fullmatch(r'[a-f0-9]{40}', commit)
+        and value['tag'] == 'test-' + commit
+        and value['repository'] == 'sv3t0v1k/homecloud'
+        and value['platform'] == 'linux/amd64'
+        and value['deployment_status'] == 'NOT_DEPLOYED',
+        'invalid TEST bundle identity',
+    )
+
+    ci = value['ci']
+
+    require(
+        type(ci) is dict
+        and set(ci) == {'run_id', 'attempt', 'workflow'}
+        and ci['workflow'] == 'ci-v2-fast.yml'
+        and all(
+            type(ci[key]) is str
+            and re.fullmatch(r'[1-9][0-9]*', ci[key])
+            for key in ('run_id', 'attempt')
+        ),
+        'invalid TEST publication identity',
+    )
+
+    sources = value['source_files']
+
+    require(
+        type(sources) is dict
+        and bool(sources)
+        and set(required_sources).issubset(sources)
+        and all(
+            type(path) is str
+            and '\\' not in path
+            and all(part not in ('', '.', '..')
+                    for part in path.split('/'))
+            and type(checksum) is str
+            and HASH.fullmatch(checksum)
+            for path, checksum in sources.items()
+        ),
+        'invalid TEST source contract',
+    )
+
+    prefix = 'backend/src/migrations/'
+    history = []
+
+    for path in sorted(sources):
+        if not path.startswith(prefix):
+            continue
+
+        match = re.fullmatch(
+            r'([1-9][0-9]{12})-([A-Za-z][A-Za-z0-9]*)[.]ts',
+            path[len(prefix):],
+        )
+
+        require(match is not None, 'invalid TEST migration source')
+
+        stamp, name = match.groups()
+        history.append((stamp, name + stamp))
+
+    require(
+        bool(history)
+        and len({row[0] for row in history}) == len(history)
+        and value['schema_migrations'] == [
+            row[1] for row in history
+        ],
+        'invalid TEST migration history',
+    )
+
+    digest = re.compile(r'sha256:[a-f0-9]{64}')
+    reference = re.compile(
+        r'ghcr[.]io/sv3t0v1k/[a-z0-9/_-]+@sha256:[a-f0-9]{64}'
+    )
+
+    images = value['images']
+    runtime = value['runtime']
+
+    require(
+        type(images) is dict
+        and set(images) == {'backend', 'frontend'}
+        and type(runtime) is dict
+        and set(runtime) == {
+            'backend', 'frontend', 'postgres', 'ingress'
+        },
+        'incomplete TEST runtime',
+    )
+
+    for role, artifact in runtime.items():
+        require(
+            type(artifact) is dict
+            and set(artifact) == {
+                'reference', 'platform_digest', 'config_digest'
+            }
+            and type(artifact['reference']) is str
+            and reference.fullmatch(artifact['reference'])
+            and all(
+                type(artifact[key]) is str
+                and digest.fullmatch(artifact[key])
+                for key in ('platform_digest', 'config_digest')
+            ),
+            'invalid TEST runtime artifact',
+        )
+
+        if role in ('postgres', 'ingress'):
+            require(
+                artifact['reference'].rsplit('@', 1)[1]
+                == artifact['platform_digest'],
+                'TEST support image is not platform pinned',
+            )
+
+    for role, image in images.items():
+        repository = 'ghcr.io/' + value['repository'] + '/' + role
+
+        require(
+            type(image) is dict
+            and set(image) == {
+                'repository', 'digest', 'platform_digest',
+                'statement_digest', 'revision', 'version',
+            }
+            and image['repository'] == repository
+            and image['revision'] == commit
+            and image['version'] == value['tag']
+            and all(
+                type(image[key]) is str
+                and digest.fullmatch(image[key])
+                for key in (
+                    'digest', 'platform_digest', 'statement_digest'
+                )
+            ),
+            'invalid TEST application image',
+        )
+
+        require(
+            runtime[role]['reference']
+            == repository + '@' + image['digest']
+            and runtime[role]['platform_digest']
+            == image['platform_digest'],
+            'TEST image evidence mismatch',
+        )
+
+    require(
+        type(value['test_manifest_sha256']) is str
+        and HASH.fullmatch(value['test_manifest_sha256']),
+        'missing original TEST manifest identity',
+    )
+
+    body = {
+        key: item for key, item in value.items()
+        if key != 'manifest_sha256'
+    }
+
+    identity = hashlib.sha256(
+        json.dumps(
+            body, sort_keys=True, separators=(',', ':')
+        ).encode()
+    ).hexdigest()
+
+    require(
+        value['manifest_sha256'] == identity,
+        'TEST bundle checksum mismatch',
+    )
+
+    return value
+
+
+def validate_lock(lock, *, channel='release'):
+    require(channel in ('release', 'test'), 'invalid lock channel')
+
+    if channel == 'test':
+        validate_test_bundle(
+            lock,
+            required_sources=USER_DEPLOYMENT_PATHS + UPGRADE_PATHS,
+        )
+        return
+
+
     require(
         type(lock) is dict
         and lock.get('format') == 'homecloud-ci-candidate-v1'
@@ -814,7 +1030,10 @@ def read_installed_lock():
     require(len(payload) <= MAX_BODY, 'installed lock too large')
 
     installed = json.loads(payload)
-    validate_lock(installed)
+    validate_lock(
+        installed,
+        channel=configured_channel(load_config()),
+    )
 
     return installed, payload
 
@@ -995,7 +1214,10 @@ def verify_local_deployment(config, deps, public_der):
         lock = json.loads(payload)
 
         require(type(lock) is dict, 'invalid deployment lock')
-        validate_lock(lock)
+        validate_lock(
+            lock,
+            channel=configured_channel(config),
+        )
 
         identity = dict(lock)
         claimed = identity.pop('manifest_sha256', None)
@@ -1024,6 +1246,10 @@ def verify_local_deployment(config, deps, public_der):
 
 def check_deployment_compatibility(original, candidate):
     """This worker can update images, not the host deployment itself."""
+    require(
+        original.get('format') == candidate.get('format'),
+        'deployment channel contract changed',
+    )
     current = deployment_hashes(original)
     proposed = deployment_hashes(candidate)
 
@@ -1410,6 +1636,36 @@ def write_private_file(path, payload, mode=0o600, gid=0):
 
 
 def highest_release(catalog, installed):
+    if catalog.get('channel', 'release') == 'test':
+        require(
+            installed.get('format') == 'homecloud-test-bundle-v1',
+            'installed bundle is not TEST',
+        )
+
+        entries = catalog['entries']
+
+        require(len(entries) <= 1, 'ambiguous TEST catalogue')
+
+        if not entries:
+            return None
+
+        entry = entries[0]
+
+        require(
+            re.fullmatch(r'test-[a-f0-9]{40}', entry['tag']),
+            'invalid TEST candidate',
+        )
+
+        if entry['tag'] == installed['tag']:
+            return None
+
+        return entry
+
+    require(
+        installed.get('format') != 'homecloud-test-bundle-v1',
+        'TEST installation cannot select RELEASE',
+    )
+
     newer = [entry for entry in catalog['entries']
              if version_key(entry['tag']) > version_key(installed['tag'])]
     return max(newer, key=lambda entry: version_key(entry['tag']), default=None)
@@ -1418,6 +1674,10 @@ def highest_release(catalog, installed):
 def active_channel(config):
     channel = read_runtime_values(config).get('UPDATE_CHANNEL', 'release')
     require(channel in CATALOG_ASSETS, 'invalid installed update channel')
+    require(
+        channel == configured_channel(config),
+        'runtime channel differs from trusted configuration',
+    )
     return channel
 
 
@@ -1427,9 +1687,45 @@ def render_release(config, deps):
         config, 'config', '--format', 'json')))
 
 
+def check_candidate_order(installed, candidate, channel):
+    require(
+        installed['format'] == candidate['format'],
+        'candidate channel changed',
+    )
+
+    require(
+        candidate['commit'] != installed['commit'],
+        'candidate commit already installed',
+    )
+
+    if channel == 'test':
+        require(
+            int(candidate['ci']['run_id'])
+            > int(installed['ci']['run_id']),
+            'TEST publication is not newer',
+        )
+    else:
+        require(
+            version_key(candidate['tag'])
+            > version_key(installed['tag']),
+            'candidate is not newer',
+        )
+
+
 def stage_release(config, deps, public_der, deployment, installed, entry):
     expected = entry['manifestSha256']
-    require(HASH.fullmatch(expected) and TAG.fullmatch(entry['tag']), 'invalid release descriptor')
+    channel = active_channel(config)
+
+    valid_tag = (
+        re.fullmatch(r'test-[a-f0-9]{40}', entry['tag'])
+        if channel == 'test'
+        else TAG.fullmatch(entry['tag'])
+    )
+
+    require(
+        HASH.fullmatch(expected) and valid_tag,
+        'invalid signed bundle descriptor',
+    )
     work = update_work_dir(config)
     stage = work / expected
     stage.mkdir(mode=0o700, exist_ok=True)
@@ -1444,7 +1740,16 @@ def stage_release(config, deps, public_der, deployment, installed, entry):
         bootstrap = load_signed_module(config, deployment, 'bootstrap.py')
         with tempfile.TemporaryDirectory(prefix='.download-', dir=stage) as download:
             target = Path(download) / 'repo'
-            bootstrap['fetch_signed'](entry['tag'], str(target), expected_identity=expected)
+            if channel == 'test':
+                bootstrap['fetch_signed_test'](
+                    entry['tag'], str(target), public_der,
+                    expected_identity=expected,
+                )
+            else:
+                bootstrap['fetch_signed'](
+                    entry['tag'], str(target),
+                    expected_identity=expected,
+                )
             for directory, _, _ in os.walk(target, topdown=False):
                 fsync_dir(directory)
             os.replace(target, staged_root)
@@ -1453,7 +1758,7 @@ def stage_release(config, deps, public_der, deployment, installed, entry):
     require(candidate['tag'] == entry['tag'] and candidate['manifest_sha256'] == expected
             and candidate['repository'] == REPOSITORY and candidate['commit'] != installed['commit'],
             'candidate release differs from catalogue')
-    require(version_key(candidate['tag']) > version_key(installed['tag']), 'candidate is not newer')
+    check_candidate_order(installed, candidate, channel)
     require(all(path in candidate['source_files'] for path in UPGRADE_PATHS),
             'candidate cannot continue the signed update protocol')
 
@@ -1512,9 +1817,21 @@ def check_image_qualification(image, artifact):
 
 
 def qualify_staged_images(config, deps, lock, staged, refs):
-    runtime = lock['production_qualification'].get('runtime', {})
+    is_test = lock.get('format') == 'homecloud-test-bundle-v1'
+
+    runtime = (
+        lock['runtime'] if is_test
+        else lock['production_qualification'].get('runtime', {})
+    )
+
     for role, reference in refs.items():
         artifact = 'postgres' if role == 'db' else role
+
+        if is_test:
+            require(
+                runtime[artifact]['reference'] == reference,
+                'TEST runtime reference differs from signed bundle',
+            )
         try:
             observed = inspect_candidate_image(config, deps, reference)
         except Refusal:

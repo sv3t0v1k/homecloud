@@ -167,7 +167,116 @@ export function verifiedLock(value: unknown): Lock | null {
   } catch { return null; }
 }
 
-function supportsSignedUpdates(lock: Lock): boolean {
+type InstalledLock = Pick<
+  Lock,
+  "format" | "repository" | "tag" | "commit" |
+  "manifest_sha256" | "schema_migrations" | "source_files"
+>;
+
+function verifiedTestLock(value: unknown): InstalledLock | null {
+  if (!record(value) || !exactKeys(value, [
+    "format", "channel", "tag", "commit", "repository",
+    "platform", "images", "runtime", "source_files",
+    "schema_migrations", "ci", "test_manifest_sha256",
+    "deployment_status", "manifest_sha256",
+  ])) return null;
+
+  if (
+    value.format !== "homecloud-test-bundle-v1" ||
+    value.channel !== "test" ||
+    value.repository !== "sv3t0v1k/homecloud" ||
+    value.platform !== "linux/amd64" ||
+    value.deployment_status !== "NOT_DEPLOYED" ||
+    typeof value.commit !== "string" ||
+    !SHA.test(value.commit) ||
+    value.tag !== `test-${value.commit}` ||
+    typeof value.manifest_sha256 !== "string" ||
+    !HASH.test(value.manifest_sha256) ||
+    typeof value.test_manifest_sha256 !== "string" ||
+    !HASH.test(value.test_manifest_sha256) ||
+    !Array.isArray(value.schema_migrations) ||
+    value.schema_migrations.length === 0 ||
+    new Set(value.schema_migrations).size !== value.schema_migrations.length ||
+    value.schema_migrations.some(
+      (name) => typeof name !== "string" || !/^[A-Za-z0-9]+$/.test(name)
+    )
+  ) return null;
+
+  if (!record(value.ci) ||
+      !exactKeys(value.ci, ["run_id", "attempt", "workflow"]) ||
+      value.ci.workflow !== "ci-v2-fast.yml" ||
+      !["run_id", "attempt"].every(
+        (key) => typeof value.ci === "object" &&
+          value.ci !== null &&
+          typeof (value.ci as Record<string, unknown>)[key] === "string" &&
+          /^[1-9][0-9]*$/.test(
+            String((value.ci as Record<string, unknown>)[key])
+          )
+      )) return null;
+
+  if (!record(value.source_files) ||
+      !Object.values(value.source_files).every(
+        (hash) => typeof hash === "string" && HASH.test(hash)
+      )) return null;
+
+  const sources = value.source_files;
+
+  if (![...SIGNED_UPDATE_FILES, "deploy/user/update-db-checkpoint.py"]
+      .every((path) => typeof sources[path] === "string" &&
+        HASH.test(sources[path] as string))) return null;
+
+  if (!record(value.images) ||
+      !exactKeys(value.images, ["backend", "frontend"]) ||
+      !record(value.runtime) ||
+      !exactKeys(value.runtime, [
+        "backend", "frontend", "postgres", "ingress",
+      ])) return null;
+
+  for (const role of ["backend", "frontend"] as const) {
+    const image = value.images[role];
+    const artifact = value.runtime[role];
+
+    if (!record(image) || !record(artifact) ||
+        image.repository !== `ghcr.io/${value.repository}/${role}` ||
+        image.revision !== value.commit ||
+        image.version !== value.tag ||
+        !validDigest(image.digest) ||
+        !validDigest(image.platform_digest) ||
+        !validDigest(image.statement_digest) ||
+        artifact.reference !== `${image.repository}@${image.digest}` ||
+        artifact.platform_digest !== image.platform_digest ||
+        !validDigest(artifact.config_digest)) return null;
+  }
+
+  for (const role of ["postgres", "ingress"] as const) {
+    const artifact = value.runtime[role];
+
+    if (!record(artifact) ||
+        !validDigest(artifact.platform_digest) ||
+        !validDigest(artifact.config_digest) ||
+        typeof artifact.reference !== "string" ||
+        !/^ghcr\.io\/sv3t0v1k\/[a-z0-9/_-]+@sha256:[a-f0-9]{64}$/
+          .test(artifact.reference) ||
+        !artifact.reference.endsWith(`@${artifact.platform_digest}`)) return null;
+  }
+
+  const { manifest_sha256, ...body } = value;
+
+  if (manifest_sha256 !== createHash("sha256")
+      .update(canonical(body)).digest("hex")) return null;
+
+  return {
+    format: value.format,
+    repository: value.repository,
+    tag: value.tag as string,
+    commit: value.commit,
+    manifest_sha256,
+    schema_migrations: value.schema_migrations as string[],
+    source_files: value.source_files,
+  };
+}
+
+function supportsSignedUpdates(lock: InstalledLock): boolean {
   const files = lock.source_files;
   return record(files) && SIGNED_UPDATE_FILES.every((path) => {
     const digest = files[path];
@@ -175,7 +284,7 @@ function supportsSignedUpdates(lock: Lock): boolean {
   });
 }
 
-function parseSignedCandidate(receipt: unknown, installed: Lock, channel: UpdateChannel): SignedCheck {
+function parseSignedCandidate(receipt: unknown, installed: InstalledLock, channel: UpdateChannel): SignedCheck {
   if (!record(receipt) || !exactKeys(receipt, [
     "format", "channel", "installedManifestSha256", "expiresAt", "status", "available",
   ]) || receipt.format !== "homecloud-release-candidate-v1" || receipt.channel !== channel ||
@@ -193,7 +302,10 @@ function parseSignedCandidate(receipt: unknown, installed: Lock, channel: Update
   if (receipt.status !== "available" || !record(item) || !exactKeys(item, [
     "version", "gitSha", "manifestSha256", "backendDigest", "frontendDigest", "compatibility", "changes",
   ]) ||
-      typeof item.version !== "string" || !isNewerVersion(item.version, installed.tag) ||
+      typeof item.version !== "string" ||
+      (channel === "test"
+        ? item.version !== `test-${item.gitSha}`
+        : !isNewerVersion(item.version, installed.tag)) ||
       typeof item.gitSha !== "string" || !SHA.test(item.gitSha) || item.gitSha === installed.commit ||
       typeof item.manifestSha256 !== "string" || !HASH.test(item.manifestSha256) ||
       item.manifestSha256 === installed.manifest_sha256 ||
@@ -209,7 +321,7 @@ function parseSignedCandidate(receipt: unknown, installed: Lock, channel: Update
   } };
 }
 
-async function readSignedCandidate(installedPath: string, installed: Lock, channel: UpdateChannel): Promise<SignedCheck> {
+async function readSignedCandidate(installedPath: string, installed: InstalledLock, channel: UpdateChannel): Promise<SignedCheck> {
   if (!isAbsolute(installedPath)) throw new Error("Invalid installed lock path");
   const path = join(dirname(installedPath), "release-candidate.json");
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -240,9 +352,17 @@ export class UpdatesService {
   async check() {
     const path = this.config.get<string>("UPDATE_INSTALLED_LOCK_PATH");
     let installed: Installed | null = null;
-    let installedLock: Lock | null = null;
+    const channel: UpdateChannel =
+      this.config.get<string>("UPDATE_CHANNEL") === "test"
+        ? "test" : "release";
+
+    let installedLock: InstalledLock | null = null;
+
     try {
-      const lock = path && verifiedLock(JSON.parse(await readFile(path, "utf8")));
+      const raw = path ? JSON.parse(await readFile(path, "utf8")) : null;
+      const lock = channel === "test"
+        ? verifiedTestLock(raw)
+        : verifiedLock(raw);
       if (lock) {
         installedLock = lock;
         installed = { version: lock.tag, gitSha: lock.commit, schemaMigrations: lock.schema_migrations };
@@ -250,7 +370,7 @@ export class UpdatesService {
     } catch { /* Missing deployment evidence remains unknown. */ }
     try {
       const metadataPath = this.config.get<string>("UPDATE_INSTALLED_METADATA_PATH");
-      if (!installed && metadataPath) {
+      if (!installed && !path && metadataPath) {
         const value = JSON.parse(await readFile(metadataPath, "utf8")) as Record<string, unknown>;
         if (value.format === "homecloud-installed-test-v1" && typeof value.gitSha === "string" && SHA.test(value.gitSha) &&
             value.version === value.gitSha.slice(0, 7) && Array.isArray(value.schemaMigrations) && value.schemaMigrations.length > 0 &&
@@ -260,7 +380,6 @@ export class UpdatesService {
         }
       }
     } catch { /* Missing deployment evidence remains unknown. */ }
-    const channel: UpdateChannel = this.config.get<string>("UPDATE_CHANNEL") === "test" ? "test" : "release";
     const base = { channel, installed: installed ? { version: installed.version, gitSha: installed.gitSha } : null };
     if (!installed) return { ...base, available: null, status: "installed_unknown" };
     try {

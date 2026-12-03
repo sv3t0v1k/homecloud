@@ -126,6 +126,10 @@ if [ -n "$REF" ]; then
     || fail '--ref требует явного --channel test'
 fi
 
+if [ "$CHANNEL" = test ] && [ -n "$TAG" ]; then
+  fail '--tag предназначен только для RELEASE'
+fi
+
 # Signed images come exclusively from the signed release-lock.
 if [ -z "$REF" ] && [ "$IMAGES_GIVEN" = 1 ]; then
   fail '--images разрешён только для явного неподписанного --ref'
