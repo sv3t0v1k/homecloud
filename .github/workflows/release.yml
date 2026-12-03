@@ -94,6 +94,21 @@ jobs:
           persist-credentials: false
       - name: Remove unused hosted .NET SDK before release workload; retain evidence
         run: python3 scripts/ci/minimize-runner.py
+      - name: Minimize standalone publication environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS,ImageVersion,RUNNER_OS,RUNNER_ARCH,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_JOB,GITHUB_SHA,GITHUB_WORKSPACE,RUNNER_TEMP \
+            /usr/bin/python3 -I -S \
+            scripts/ci/minimize-publication.py remove \
+            > "$RUNNER_TEMP/sec04-minimization.json"
+
+          /usr/bin/python3 -I -S \
+            scripts/ci/minimize-publication.py verify
+
+          cat "$RUNNER_TEMP/sec04-minimization.json"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: production-qualification-${{ github.run_attempt }}
@@ -173,10 +188,6 @@ jobs:
             fi
             python3 -B scripts/ci/sec03-provenance.py --role "$role" --reference "$image"
           done
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '24.21.0'
-
       - name: Install checksum-pinned publication tools
         run: |
           set -euo pipefail
@@ -185,7 +196,7 @@ jobs:
           test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-          python3 scripts/ci/install-npm.py
+          export PATH=/usr/bin:/bin
 
           work="$RUNNER_TEMP/homecloud-publication"
           mkdir -p "$work/bin" release-environment
@@ -302,6 +313,7 @@ jobs:
       - name: Qualify actual static publication environment
         run: |
           set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
           mkdir -p release-environment
 
           for tool in docker skopeo; do
@@ -382,10 +394,17 @@ jobs:
           path: release-environment
           if-no-files-found: error
           retention-days: 90
+      - name: Recheck qualified publication environment before registry access
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
+          python3 scripts/ci/environment-evidence.py publication-check release-environment
       - name: Recheck tag immediately before registry writes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
           python3 scripts/ci/release.py verify-tag --tag "$TAG" --commit "$COMMIT"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
           test "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT"
@@ -400,6 +419,9 @@ jobs:
           REPOSITORY: ${{ steps.names.outputs.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
+          python3 scripts/ci/environment-evidence.py publication-check release-environment
           printf '%s' "$GH_TOKEN" | skopeo login --authfile "$RUNNER_TEMP/registry-auth.json" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           for role in backend frontend; do
             destination="ghcr.io/$REPOSITORY/$role:$TAG-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -414,9 +436,13 @@ jobs:
           FRONTEND_DIGEST: ${{ steps.publish.outputs.frontend }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
           python3 scripts/ci/release.py create --tag "$TAG" --commit "$COMMIT" --repository "$REPOSITORY" --backend "$BACKEND_DIGEST" --frontend "$FRONTEND_DIGEST" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --qualification qualified/production-qualification.json --output release-lock.json
       - name: Revalidate original scan evidence and exact registry manifests
         run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
           python3 scripts/ci/policy-coverage.py --directory release-scan-evidence --source "$COMMIT" --profile release --contract v3 --output "$RUNNER_TEMP/rechecked-qualification.json"
           python3 - <<'PY'
           import json, os, sys

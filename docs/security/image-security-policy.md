@@ -337,3 +337,28 @@ production manifest согласованы. Recovery runner использует
 Compose 5.8.1 с отдельными SHA256 для AMD64 и ARM64.
 Изменены только pins, без изменения маршрутизации CI
 или правил severity gate.
+
+## SEC-04 — минимизация окружения публикации
+
+Владелец одобрил устранение ненужной зависимости
+publication job от глобального npm.
+
+Исключительно профиль `release-images-static` допускает
+отсутствие global npm scan при подтверждённом фактическом
+удалении самостоятельных глобальных Node.js-пакетов,
+проверке минимального PATH и evidence, привязанном
+к source commit, runner, job, run и attempt.
+
+Внутренние runtime GitHub Actions не модифицируются.
+Они остаются в существующей provider-managed границе.
+Полный rootfs report сохраняется без новых исключений
+каталогов. Контрольные суммы наблюдаемых npm-манифестов
+runtime провайдера сохраняются в evidence.
+
+Точный набор Docker, Skopeo, GitHub CLI и Trivy
+сохраняет строгий HIGH/CRITICAL gate, контроль фактических
+бинарников и повторную проверку до GHCR writes.
+
+Проверки global npm и application dependencies
+в остальных окружениях не меняются.
+Индивидуальные CVE-исключения отсутствуют.
