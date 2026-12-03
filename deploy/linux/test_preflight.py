@@ -187,6 +187,164 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(
             config['networks']['backend_proxy']['internal'])
 
+    def signed_installer_config(self, channel):
+        import runpy
+
+        fixtures = runpy.run_path(str(
+            ROOT / 'deploy/user/test_generate.py'
+        ))
+
+        generate = fixtures['generate']
+        answers = fixtures['answers'](
+            update_channel=channel,
+        )
+
+        # Only the presence of signed TEST evidence is simulated.
+        # The real generator, pinned keys, runtime.env and Compose
+        # files are used. No host configuration is installed.
+        with patch.object(
+            generate, 'signed_test_installation',
+            return_value=channel == 'test',
+        ):
+            plan = generate.build(answers)
+
+        files = plan['files']
+
+        values = dict(
+            line.split('=', 1)
+            for line in files[
+                '/etc/homecloud/runtime.env'
+            ]['content'].splitlines()
+        )
+
+        inventory = json.loads(files[
+            '/etc/homecloud/host-disks.json'
+        ]['content'])
+
+        key_path = (
+            '/etc/homecloud/test-public.b64'
+            if channel == 'test'
+            else '/etc/homecloud/release-public.b64'
+        )
+
+        self.assertEqual(
+            values['UPDATE_RELEASE_PUBLIC_KEY'],
+            files[key_path]['content'].strip(),
+        )
+
+        if channel == 'test':
+            self.assertNotEqual(
+                values['UPDATE_RELEASE_PUBLIC_KEY'],
+                files[
+                    '/etc/homecloud/release-public.b64'
+                ]['content'].strip(),
+            )
+
+        config = self.compose_merge(
+            values,
+            ROOT / 'docker-compose.production-updates.yml',
+        )
+
+        return config, inventory
+
+    def test_signed_installer_release_actual_compose(self):
+        config, inventory = self.signed_installer_config(
+            'release'
+        )
+        p.check_config(config, inventory)
+
+    def test_signed_installer_test_actual_compose(self):
+        config, inventory = self.signed_installer_config(
+            'test'
+        )
+
+        env = config['services']['backend']['environment']
+
+        self.assertEqual(env['UPDATE_CHANNEL'], 'test')
+        self.assertEqual(
+            env['UPDATE_INSTALL_BRIDGE_ENABLED'], 'true',
+        )
+        self.assertEqual(
+            env['UPDATE_INSTALLED_LOCK_PATH'],
+            '/run/homecloud-update/status/installed-lock.json',
+        )
+
+        p.check_config(config, inventory)
+
+    def test_signed_profiles_reject_missing_or_mixed_evidence(self):
+        for channel in ('release', 'test'):
+            config, inventory = self.signed_installer_config(
+                channel
+            )
+
+            for key, value in (
+                ('UPDATE_INSTALLED_LOCK_PATH', None),
+                ('UPDATE_INSTALLED_LOCK_PATH', '/wrong.json'),
+                ('UPDATE_RELEASE_PUBLIC_KEY', ''),
+                ('UPDATE_INSTALLED_METADATA_PATH',
+                 '/run/homecloud-update/status/installed.json'),
+                ('UPDATE_TEST_CANDIDATE_PATH',
+                 '/run/homecloud-update/status/available.json'),
+                ('UPDATE_GITHUB_TOKEN', 'fixture-token'),
+                ('UPDATE_GITHUB_USER', 'fixture-user'),
+            ):
+                with self.subTest(channel=channel, key=key):
+                    changed = copy.deepcopy(config)
+                    env = changed[
+                        'services'
+                    ]['backend']['environment']
+
+                    if value is None:
+                        env.pop(key, None)
+                    else:
+                        env[key] = value
+
+                    with self.assertRaises(p.Refusal):
+                        p.check_config(changed, inventory)
+
+    def test_legacy_test_actual_compose_preserved(self):
+        config = self.compose_merge(
+            dict(self.ENV_VALUES, PUBLIC_BIND_IP='192.0.2.10'),
+            ROOT / 'docker-compose.project-test.yml',
+            ROOT / 'docker-compose.project-test-updates.yml',
+        )
+
+        inventory = copy.deepcopy(self.inventory)
+        inventory['project_root'] = str(ROOT)
+
+        env = config['services']['backend']['environment']
+
+        self.assertEqual(env['UPDATE_CHANNEL'], 'test')
+        self.assertEqual(
+            env['UPDATE_TEST_CANDIDATE_PATH'],
+            '/run/homecloud-update/status/available.json',
+        )
+        self.assertNotIn('UPDATE_INSTALLED_LOCK_PATH', env)
+
+        # Host directory ownership is tested independently.
+        with patch.object(
+            p, 'check_inventory_layout',
+            return_value=str(ROOT / '.runtime'),
+        ):
+            p.check_config(config, inventory)
+
+            for key, value in (
+                ('UPDATE_INSTALLED_LOCK_PATH',
+                 '/run/homecloud-update/status/installed-lock.json'),
+                ('UPDATE_INSTALLED_METADATA_PATH', ''),
+                ('UPDATE_TEST_CANDIDATE_PATH', ''),
+                ('UPDATE_GITHUB_TOKEN', 'fixture-token'),
+                ('UPDATE_GITHUB_USER', 'fixture-user'),
+            ):
+                with self.subTest(key=key):
+                    changed = copy.deepcopy(config)
+                    changed['services']['backend'][
+                        'environment'
+                    ][key] = value
+
+                    with self.assertRaises(p.Refusal):
+                        p.check_config(changed, inventory)
+
     def test_release_bridge_compose_merge_accepted(self):
         values = dict(self.ENV_VALUES, UPDATE_CHANNEL='release',
                       UPDATE_RELEASE_PUBLIC_KEY='MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')

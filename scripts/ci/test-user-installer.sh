@@ -68,6 +68,8 @@ run_tests() {
 sh -n deploy/user/bootstrap.sh
 sh -n deploy/user/install.sh
 
+ruby scripts/ci/test-signing-workflows.rb
+
 run_tests deploy/user/test_update_worker.py
 run_tests deploy/user/test_release_catalog.py
 run_tests deploy/user/test_update_compatibility.py

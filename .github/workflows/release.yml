@@ -471,6 +471,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   draft:
+    if: ${{ github.repository == 'sv3t0v1k/homecloud' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected }}
     environment: homecloud-release-signing
     needs: [validate, images]
     runs-on: ubuntu-24.04
