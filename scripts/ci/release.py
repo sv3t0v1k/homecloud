@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """D5.1 candidate provenance; separate from qualified homecloud-release-v1/D1."""
 import argparse
+import ast
 import base64
 from datetime import date, datetime
 import hashlib
@@ -380,7 +381,167 @@ def verify_lock_sig(args):
     print('PASS: подпись release-lock соответствует репозиторному ключу')
 
 
+def historical_source_paths(value, checkout):
+    """Read the exact contract from a trusted, locally available release tag.
+
+    Historical Python source is parsed, never imported or executed.
+    No network operations are performed by this offline validator.
+    """
+    require(
+        bool(TAG.fullmatch(value['tag'])
+             and SHA.fullmatch(value['commit'])
+             and SHA.fullmatch(value['tag_object'])),
+        'invalid historical release identity',
+    )
+
+    def trusted_git(*args):
+        return subprocess.check_output(
+            [
+                'git', '--no-replace-objects',
+                '-C', str(checkout), *args,
+            ],
+            stderr=subprocess.PIPE,
+            env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'},
+        )
+
+    ref = 'refs/tags/' + value['tag']
+
+    require(
+        trusted_git('cat-file', '-t', ref).strip() == b'tag',
+        'historical annotated tag required',
+    )
+
+    require(
+        trusted_git(
+            'rev-parse', '--verify', ref + '^{tag}'
+        ).decode().strip() == value['tag_object'],
+        'historical tag object mismatch',
+    )
+
+    require(
+        trusted_git(
+            'rev-parse', '--verify', ref + '^{commit}'
+        ).decode().strip() == value['commit'],
+        'historical tag commit mismatch',
+    )
+
+    # Trust the locally fetched protected MAIN history.
+    # Missing history or an unrelated commit must fail closed.
+    trusted_git(
+        'merge-base', '--is-ancestor',
+        value['commit'], 'refs/remotes/origin/main',
+    )
+
+    source = trusted_git(
+        'show',
+        value['commit'] + ':scripts/ci/release.py',
+    )
+
+    require(
+        hashlib.sha256(source).hexdigest()
+        == value['source_files'].get('scripts/ci/release.py'),
+        'historical source contract hash mismatch',
+    )
+
+    try:
+        tree = ast.parse(source)
+
+        def assignment(name):
+            matches = [
+                node.value for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name)
+                    and target.id == name
+                    for target in node.targets
+                )
+            ]
+
+            require(
+                len(matches) == 1,
+                'unsupported historical contract: ' + name,
+            )
+
+            return matches[0]
+
+        def literal_paths(node):
+            value = ast.literal_eval(node)
+
+            require(
+                isinstance(value, tuple)
+                and bool(value)
+                and all(
+                    isinstance(path, str)
+                    and bool(path)
+                    for path in value
+                ),
+                'invalid historical source paths',
+            )
+
+            return value
+
+        deployment = literal_paths(
+            assignment('USER_DEPLOYMENT_PATHS')
+        )
+
+        expression = assignment('SOURCE_PATHS')
+
+        require(
+            isinstance(expression, ast.BinOp)
+            and isinstance(expression.op, ast.Add)
+            and isinstance(expression.right, ast.Name)
+            and expression.right.id == 'USER_DEPLOYMENT_PATHS',
+            'unsupported historical source contract',
+        )
+
+        paths = literal_paths(expression.left) + deployment
+
+    except (SyntaxError, TypeError) as error:
+        raise ValueError(
+            'invalid historical source contract'
+        ) from error
+
+    require(
+        len(paths) == len(set(paths)),
+        'duplicate historical source paths',
+    )
+
+    require(
+        all(
+            not path.startswith('/')
+            and all(
+                part not in ('', '.', '..')
+                for part in path.split('/')
+            )
+            for path in paths
+        ),
+        'unsafe historical source path',
+    )
+
+    require(
+        set(USER_DEPLOYMENT_PATHS).issubset(paths),
+        'incomplete historical user deployment contract',
+    )
+
+    require(
+        'scripts/ci/release.py' in paths,
+        'missing historical validator binding',
+    )
+
+    return paths
+
+
+def historical_shape(value, checkout):
+    paths = historical_source_paths(value, checkout)
+    _shape(value, paths)
+
+
 def shape(value):
+    """Strict current publication contract."""
+    _shape(value, SOURCE_PATHS)
+
+
+def _shape(value, source_paths):
     require(value.get('format') == 'homecloud-ci-candidate-v1', 'not a CI candidate')
     require(bool(TAG.fullmatch(value['tag']) and SHA.fullmatch(value['commit'])), 'invalid source')
     require(bool(SHA.fullmatch(value['tag_object'])), 'missing annotated tag identity')
@@ -393,7 +554,7 @@ def shape(value):
     require(bool(value['source_files']) and all(re.fullmatch(r'[a-f0-9]{64}', x) for x in value['source_files'].values()), 'invalid source hashes')
     require(set(USER_DEPLOYMENT_PATHS).issubset(value['source_files']),
             'incomplete user deployment contract')
-    require(set(SOURCE_PATHS).issubset(value['source_files']), 'incomplete source contract')
+    require(set(source_paths).issubset(value['source_files']), 'incomplete source contract')
     require(any(x.startswith('backend/src/migrations/') for x in value['source_files']), 'missing migration source hashes')
     require(set(value['base_images']) == {'node', 'nginx', 'postgres'}, 'incomplete base lock')
     for role, ref in value['base_images'].items():
@@ -529,7 +690,10 @@ def reconcile(args):
             refs['drift'].append('Mac / GitHub commit differs')
     if args.manifest:
         candidate = json.loads(Path(args.manifest).read_text())
-        shape(candidate)
+        if set(SOURCE_PATHS).issubset(candidate['source_files']):
+            shape(candidate)
+        else:
+            historical_shape(candidate, mac_root)
         refs['release'] = dict(tag=candidate['tag'], commit=candidate['commit'], images=candidate['images'])
         if args.github_sha and candidate['commit'] != args.github_sha:
             refs['drift'].append('GitHub / release commit differs')
