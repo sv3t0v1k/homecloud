@@ -1,0 +1,118 @@
+name: SEC-04 — диагностика окружения публикации
+
+on:
+  push:
+    branches:
+      - безопасность-окружения-публикации
+    paths:
+      - .github/workflows/sec04-publication-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Inventory original runner
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/sec04-inventory.py" <<'PY'
+          import json
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          names = (
+              "node", "npm", "npx", "corepack",
+              "python3", "docker", "gh", "skopeo",
+              "curl", "git", "openssl", "tar",
+              "readelf", "sha256sum",
+          )
+
+          def inspect_path(path):
+              return {
+                  "path": str(path),
+                  "real_path": str(path.resolve()),
+                  "symlink": path.is_symlink(),
+                  "executable": os.access(path, os.X_OK),
+              }
+
+          result = {
+              "stage": sys.argv[1],
+              "runner": os.environ.get("RUNNER_ENVIRONMENT"),
+              "image_os": os.environ.get("ImageOS"),
+              "image_version": os.environ.get("ImageVersion"),
+              "path": os.environ["PATH"].split(os.pathsep),
+              "commands": {},
+              "global_packages": [],
+          }
+
+          for name in names:
+              copies = []
+
+              for directory in result["path"]:
+                  candidate = Path(directory) / name
+
+                  if os.path.lexists(candidate):
+                      copies.append(inspect_path(candidate))
+
+              result["commands"][name] = {
+                  "selected": shutil.which(name),
+                  "copies": copies,
+              }
+
+          roots = {
+              Path("/usr/local/lib/node_modules"),
+              Path("/usr/lib/node_modules"),
+          }
+
+          for pattern in (
+              "/opt/hostedtoolcache/node/*/x64/lib/node_modules",
+              "/usr/local/n/versions/node/*/lib/node_modules",
+              "/opt/runner-cache/externals/node*/lib/node_modules",
+          ):
+              roots.update(Path("/").glob(pattern.lstrip("/")))
+
+          for root in sorted(roots):
+              if not root.is_dir():
+                  continue
+
+              for manifest in sorted(root.glob("*/package.json")):
+                  package = json.loads(manifest.read_text())
+
+                  result["global_packages"].append({
+                      "root": str(root),
+                      "name": package.get("name"),
+                      "version": package.get("version"),
+                      "manifest": str(manifest),
+                  })
+
+          print(json.dumps(result, indent=2))
+          PY
+
+          python3 "$RUNNER_TEMP/sec04-inventory.py" original
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.21.0'
+
+      - name: Inventory selected Node distribution
+        run: |
+          python3 "$RUNNER_TEMP/sec04-inventory.py" selected-node
+
+      - name: Evaluate minimal publication PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          env PATH=/usr/bin:/bin \
+            /usr/bin/python3 \
+            "$RUNNER_TEMP/sec04-inventory.py" minimal-path
+
+          echo SEC04_2_PUBLICATION_SCOPE_PROBE_PASS
