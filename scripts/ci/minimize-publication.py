@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,6 +38,164 @@ def ordinary_directory(path):
             and not item.is_symlink(),
             "Unexpected directory boundary: " + str(item),
         )
+
+
+FORMAT = "homecloud-publication-minimization-v1"
+
+IDENTITY = {
+    "run_id": "GITHUB_RUN_ID",
+    "run_attempt": "GITHUB_RUN_ATTEMPT",
+    "sha": "GITHUB_SHA",
+    "job": "GITHUB_JOB",
+    "runner_environment": "RUNNER_ENVIRONMENT",
+    "runner_os": "RUNNER_OS",
+    "runner_arch": "RUNNER_ARCH",
+    "image_os": "ImageOS",
+    "image_version": "ImageVersion",
+}
+
+
+def allowed_root(path):
+    return (
+        path == "/usr/local/lib/node_modules"
+        or re.fullmatch(
+            r"/opt/hostedtoolcache/node/[0-9]+[.][0-9]+[.][0-9]+/x64/lib/node_modules",
+            path,
+        ) is not None
+        or re.fullmatch(
+            r"/usr/local/n/versions/node/[0-9]+[.][0-9]+[.][0-9]+/lib/node_modules",
+            path,
+        ) is not None
+    )
+
+
+def identity():
+    result = {
+        key: os.environ.get(value)
+        for key, value in IDENTITY.items()
+    }
+
+    require(all(result.values()), "Missing runner identity")
+
+    require(
+        result["runner_environment"] == "github-hosted"
+        and result["runner_os"] == "Linux"
+        and result["runner_arch"] == "X64"
+        and result["image_os"] == "ubuntu24",
+        "Unexpected runner identity",
+    )
+
+    workspace = Path(os.environ["GITHUB_WORKSPACE"])
+    temporary = Path(os.environ["RUNNER_TEMP"])
+
+    for path in (workspace, temporary):
+        require(
+            str(path).startswith("/home/runner/work/")
+            and path.resolve() == path
+            and path.is_dir(),
+            "Unexpected runner filesystem",
+        )
+
+    require(
+        not Path("/.dockerenv").exists(),
+        "Container execution is not permitted",
+    )
+
+    source = subprocess.check_output(
+        [
+            "/usr/bin/git",
+            "-c", "safe.directory=" + str(workspace),
+            "-C", str(workspace),
+            "rev-parse", "HEAD",
+        ],
+        text=True,
+    ).strip()
+
+    require(
+        re.fullmatch(r"[a-f0-9]{40}", source)
+        and source == result["sha"],
+        "Source identity mismatch",
+    )
+
+    return source, result
+
+
+def require_unmanaged(path):
+    result = subprocess.run(
+        ["/usr/bin/dpkg-query", "-S", str(path)],
+        text=True,
+        capture_output=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+
+    require(
+        result.returncode == 1
+        and not result.stdout.strip()
+        and "no path found matching pattern" in result.stderr,
+        "Package ownership check refused: " + str(path),
+    )
+
+
+def validate_record(record, source, github):
+    require(
+        record.get("format") == FORMAT
+        and record.get("source_commit") == source
+        and record.get("github") == github
+        and record.get("status") == "REMOVED_BEFORE_WORKLOAD"
+        and record.get("absent_after") is True
+        and record.get("rootfs_scope_changed") is False
+        and record.get("provider_runtime_changed") is False,
+        "Invalid minimization evidence",
+    )
+
+    roots = record.get("removed_roots")
+
+    require(
+        isinstance(roots, list)
+        and bool(roots)
+        and all(isinstance(p, str) and allowed_root(p) for p in roots)
+        and len(roots) == len(set(roots)),
+        "Invalid removed roots",
+    )
+
+    providers = record.get("provider_npm_manifests")
+
+    require(
+        isinstance(providers, dict)
+        and bool(providers)
+        and all(
+            re.fullmatch(
+                r"/opt/runner-cache/externals/node[0-9]+/lib/node_modules/npm/package.json",
+                path,
+            )
+            and isinstance(digest, str)
+            and re.fullmatch(r"[a-f0-9]{64}", digest)
+            for path, digest in providers.items()
+        ),
+        "Invalid provider manifest evidence",
+    )
+
+
+def verify_record(record):
+    guard()
+
+    source, github = identity()
+    validate_record(record, source, github)
+
+    verify()
+
+    require(
+        provider_inventory() == record["provider_npm_manifests"],
+        "Provider manifest inventory changed",
+    )
+
+    for path in record["removed_links"]:
+        require(
+            not os.path.lexists(path),
+            "Removed link reappeared: " + path,
+        )
+
+    print("PUBLICATION_MINIMIZATION_EVIDENCE_PASS")
 
 
 def package_roots():
@@ -159,11 +318,23 @@ def verify():
 def remove():
     require(os.geteuid() == 0, "Root required")
 
+    source, github = identity()
     roots, links, packages = plan()
 
     require(roots, "Expected runner package inventory missing")
 
     provider_before = provider_inventory()
+
+    require(provider_before, "Provider inventory missing")
+
+    # Complete ownership checks before the first deletion.
+    for root in roots:
+        require(allowed_root(str(root)), "Unexpected removal target")
+        require_unmanaged(root)
+        require_unmanaged(str(root) + "/*")
+
+    for path in links:
+        require_unmanaged(path)
 
     for path in links:
         path.unlink()
@@ -181,13 +352,23 @@ def remove():
         "Global package removal incomplete",
     )
 
-    print(json.dumps({
+    record = {
+        "format": FORMAT,
+        "source_commit": source,
+        "github": github,
+        "status": "REMOVED_BEFORE_WORKLOAD",
+        "absent_after": True,
+        "rootfs_scope_changed": False,
         "removed_roots": [str(p) for p in roots],
         "removed_links": [str(p) for p in links],
         "packages_before": packages,
         "provider_npm_manifests": provider_before,
         "provider_runtime_changed": False,
-    }, indent=2))
+    }
+
+    validate_record(record, source, github)
+
+    print(json.dumps(record, indent=2))
 
     print("PUBLICATION_MINIMIZATION_PASS", file=sys.stderr)
 

@@ -131,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS \
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS,ImageVersion,RUNNER_OS,RUNNER_ARCH,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_JOB,GITHUB_SHA,GITHUB_WORKSPACE,RUNNER_TEMP \
             /usr/bin/python3 -I -S \
             scripts/ci/minimize-publication.py remove \
             > "$RUNNER_TEMP/sec04-minimization.json"
@@ -170,7 +170,32 @@ jobs:
           git --version
           openssl version
 
-          echo SEC04_3A_MINIMAL_PUBLICATION_RUNTIME_PASS
+          /usr/bin/python3 -I -S - <<'PY'
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("scripts/ci/minimize-publication.py")
+
+          spec = importlib.util.spec_from_file_location(
+              "minimize_publication", path
+          )
+
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+
+          record = json.loads(
+              Path(
+                  os.environ["RUNNER_TEMP"],
+                  "sec04-minimization.json",
+              ).read_text()
+          )
+
+          module.verify_record(record)
+          PY
+
+          echo SEC04_3B_BOUND_MINIMIZATION_PASS
 
       - name: Verify provider artifact runtime after minimization
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
