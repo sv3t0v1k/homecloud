@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -17,7 +18,7 @@ HASH = re.compile(r'[a-f0-9]{64}\Z')
 CONTROL_FILE = 'checkpoint.json'
 FORMAT = 'homecloud-update-checkpoint-v1'
 CAPTURE_FILE = 'capture.json'
-CAPTURE_FORMAT = 'homecloud-update-capture-v1'
+CAPTURE_FORMAT = 'homecloud-update-capture-v2'
 
 
 class CheckpointError(ValueError):
@@ -110,7 +111,14 @@ def parse_control(data, installed_manifest, *, allow_incomplete=False):
         type(result) is dict and set(result) == {'format', 'installed_manifest_sha256', 'backup_id', 'marker_identity'}
         and result.get('format') == FORMAT and result.get('installed_manifest_sha256') == installed_manifest
         and type(installed_manifest) is str and HASH.fullmatch(installed_manifest)
-        and valid_marker(result.get('marker_identity')),
+        and (
+            valid_marker(result.get('marker_identity'))
+            or (
+                allow_incomplete
+                and result.get('backup_id') is None
+                and result.get('marker_identity') is None
+            )
+        ),
         'checkpoint control identity mismatch',
     )
     if not allow_incomplete or result['backup_id'] is not None:
@@ -124,13 +132,19 @@ def parse_capture(data, environment):
         type(record) is dict and set(record) == {
             'format', 'installed_manifest_sha256', 'runtime_sha256', 'marker_identity',
             'storage_identity', 'service_identities',
+            'operation_id',
         }
         and record.get('format') == CAPTURE_FORMAT
         and record.get('installed_manifest_sha256') == environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
         and record.get('runtime_sha256') == environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256']
         and all(type(record[key]) is str and HASH.fullmatch(record[key])
                 for key in ('installed_manifest_sha256', 'runtime_sha256'))
-        and valid_marker(record.get('marker_identity'))
+        and type(record.get('operation_id')) is str
+        and HASH.fullmatch(record['operation_id'])
+        and (
+            record.get('marker_identity') is None
+            or valid_marker(record['marker_identity'])
+        )
         and valid_marker(record.get('storage_identity')),
         'checkpoint capture identity mismatch',
     )
@@ -180,9 +194,12 @@ def completed_backup(output):
 def capture_active(storage, root, inherited_fds, environment, directory):
     require(not any(directory.iterdir()), 'checkpoint destination must be empty')
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
+    operation_id = secrets.token_hex(32)
+
     def record_capture(marker, snapshot, services):
         record = {
             'format': CAPTURE_FORMAT,
+            'operation_id': operation_id,
             'installed_manifest_sha256': identity,
             'runtime_sha256': environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
             'marker_identity': marker,
@@ -191,7 +208,11 @@ def capture_active(storage, root, inherited_fds, environment, directory):
         }
         write_control(directory, record, CAPTURE_FILE)
 
-    with storage.release_backup_window(restart=False, before_stop=record_capture) as window:
+    with storage.release_backup_window(
+        restart=False,
+        before_stop=record_capture,
+        checkpoint_operation=operation_id,
+    ) as window:
         operation_fd = window['operation_fd']
         marker_identity = window['marker_identity']
         require(operation_fd in inherited_fds and valid_marker(marker_identity), 'invalid checkpoint fence')
@@ -228,40 +249,36 @@ def recover_active(storage, environment, directory):
         else:
             verify_backup(directory, receipt['backup_id'], identity)
 
-        try:
-            capture = parse_capture(read_small(directory / CAPTURE_FILE, 4096), environment)
-        except FileNotFoundError:
-            if receipt is None:
-                raise
-            capture = None
+        # Never clear a marker using backup receipt alone.
+        capture = parse_capture(
+            read_small(directory / CAPTURE_FILE, 4096),
+            environment,
+        )
 
         snapshot = storage.resolve_storage()
-        if capture is not None:
-            marker_identity = capture['marker_identity']
-            require(snapshot['bind_identity'] == capture['storage_identity']
-                    and (receipt is None or receipt['marker_identity'] == marker_identity),
-                    'checkpoint capture storage or inhibitor changed')
-            storage.abort_release_backup(snapshot, operation_fd, marker_identity, capture['service_identities'])
-            return receipt or {
-                'format': FORMAT, 'installed_manifest_sha256': identity,
-                'backup_id': None, 'marker_identity': marker_identity,
-            }
+        marker_identity = capture['marker_identity']
 
-        marker = storage.RELEASE_MAINTENANCE_ROOT / storage.MAINTENANCE_MARKER
-        storage.qualified_state_path(marker.parent)
-        try:
-            marker.lstat()
-        except FileNotFoundError:
-            require(
-                not any(item.name == 'restore.pending.json' or item.name.startswith('restore-migration.')
-                        for item in marker.parent.iterdir()),
-                'unfinished restore prevents checkpoint recovery',
-            )
-        else:
-            storage.verify_backup_capture(snapshot, operation_fd, receipt['marker_identity'])
-            storage.finish_backup_maintenance(snapshot, receipt['marker_identity'])
-        storage.restart_existing_services(snapshot)
-    return receipt
+        require(
+            snapshot['bind_identity'] == capture['storage_identity']
+            and (
+                receipt is None
+                or receipt['marker_identity'] == marker_identity
+            ),
+            'checkpoint capture storage or inhibitor changed',
+        )
+
+        storage.abort_release_backup(
+            snapshot, operation_fd, marker_identity,
+            capture['service_identities'],
+            operation_id=capture['operation_id'],
+        )
+
+        return receipt or {
+            'format': FORMAT,
+            'installed_manifest_sha256': identity,
+            'backup_id': None,
+            'marker_identity': marker_identity,
+        }
 
 
 def run_helper(action, config, inherited_fds, environment, directory):

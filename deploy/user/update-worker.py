@@ -3702,6 +3702,25 @@ def main(argv=None, deps=None):
                 return
 
             entry = read_bundle_journal()
+
+            if entry is None and not journal_exists():
+                assert_no_foreign_operation()
+
+                receipt = BASE_DIR / 'status' / 'current.json'
+
+                if receipt.exists():
+                    status = read_json_root(
+                        receipt, 0o640, GID, 4096,
+                    )
+
+                    if (
+                        status.get('status') == 'STOP'
+                        and status.get('phase') == 'ROLLBACK'
+                        and status.get('reasonCode') == 'BACKUP_FAILED'
+                    ):
+                        print('CHECKPOINT_ALREADY_RECOVERED')
+                        return
+
             require(entry is not None, 'no signed bundle cutover to resume')
             assert_no_foreign_operation()
             publish_status(entry['candidate'], 'RUNNING', 'RECOVER', deps)

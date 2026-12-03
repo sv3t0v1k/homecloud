@@ -3053,6 +3053,26 @@ class CheckpointResumeTests(WorkerCase):
             self.previous['manifest_sha256'],
         )
 
+    def test_repeat_resume_after_success_is_noop(self):
+        with mock.patch.object(
+                worker, 'checkpoint_call',
+                return_value={
+                    'backup_id': '20261203_102000_01234567',
+                },
+        ) as recover:
+            worker.main(['resume'], deps=self.deps)
+
+            status = self.read_status()
+            installed = worker.read_installed_lock()[1]
+
+            worker.main(['resume'], deps=self.deps)
+
+        recover.assert_called_once()
+        self.assertEqual(self.read_status(), status)
+        self.assertEqual(worker.read_installed_lock()[1], installed)
+        self.assertFalse(worker.checkpoint_intent().exists())
+        self.assertFalse(worker.journal_exists())
+
     def test_foreign_receipt_cannot_resume_checkpoint(self):
         self.write_receipt(
             status='MANUAL_RECOVERY_REQUIRED',

@@ -73,8 +73,14 @@ class CheckpointTest(unittest.TestCase):
         }
 
         @contextmanager
-        def fenced_window(*, restart, before_stop):
+        def fenced_window(*, restart, before_stop, checkpoint_operation):
             self.assertFalse(restart)
+            before_stop(None, {'bind_identity': [1, 3]}, SERVICES)
+            initial = json.loads(
+                (self.directory / 'capture.json').read_bytes()
+            )
+            self.assertEqual(initial['operation_id'], checkpoint_operation)
+            self.assertIsNone(initial['marker_identity'])
             before_stop([1, 2], {'bind_identity': [1, 3]}, SERVICES)
             self.assertTrue((self.directory / 'capture.json').is_file())
             yield {'operation_fd': 10, 'marker_identity': [1, 2]}
@@ -135,7 +141,13 @@ class CheckpointTest(unittest.TestCase):
 
         self.assertIsNone(result['backup_id'])
         self.assertEqual(result['marker_identity'], [1, 2])
-        self.storage.abort_release_backup.assert_called_once_with({'bind_identity': [1, 3]}, 10, [1, 2], SERVICES)
+        capture = json.loads(
+            (self.directory / 'capture.json').read_bytes()
+        )
+        self.storage.abort_release_backup.assert_called_once_with(
+            {'bind_identity': [1, 3]}, 10, [1, 2], SERVICES,
+            operation_id=capture['operation_id'],
+        )
 
         with self.assertRaises(backup.CheckpointError):
             backup.recover_active(self.storage,
@@ -163,6 +175,7 @@ class CheckpointTest(unittest.TestCase):
             'checked_storage': events.check_storage,
             'release_service_inventory': mock.Mock(return_value=inventory),
             'release_backend_admission': events.check_backend,
+            'reconcile_checkpoint_marker': mock.Mock(return_value=True),
             'verify_backup_inhibitor': events.check_inhibitor,
             'release_compose': events.compose,
             'verify_backup_capture': events.check_stopped,
@@ -172,13 +185,19 @@ class CheckpointTest(unittest.TestCase):
         with mock.patch.multiple(recovery_storage, RELEASE_MAINTENANCE_ROOT=self.directory, **calls):
             events.check_inhibitor.side_effect = recovery_storage.StorageError('different owner')
             with self.assertRaisesRegex(recovery_storage.StorageError, 'different owner'):
-                recovery_storage.abort_release_backup(snapshot, 10, marker_identity, SERVICES)
+                recovery_storage.abort_release_backup(
+                    snapshot, 10, marker_identity, SERVICES,
+                    operation_id='d' * 64,
+                )
             events.compose.assert_not_called()
             events.restart.assert_not_called()
 
             events.check_inhibitor.side_effect = None
             events.reset_mock()
-            recovery_storage.abort_release_backup(snapshot, 10, marker_identity, SERVICES)
+            recovery_storage.abort_release_backup(
+                    snapshot, 10, marker_identity, SERVICES,
+                    operation_id='d' * 64,
+                )
             self.assertEqual(events.mock_calls[-5:], [
                 mock.call.check_inhibitor(snapshot, inventory['backend'], expected_identity=marker_identity),
                 mock.call.compose('stop', '--timeout', '60', 'ingress', 'frontend', 'backend'),
@@ -190,7 +209,10 @@ class CheckpointTest(unittest.TestCase):
             put(self.directory, 'restore.pending.json', b'{}')
             events.reset_mock()
             with self.assertRaisesRegex(recovery_storage.StorageError, 'Unfinished restore'):
-                recovery_storage.abort_release_backup(snapshot, 10, marker_identity, SERVICES)
+                recovery_storage.abort_release_backup(
+                    snapshot, 10, marker_identity, SERVICES,
+                    operation_id='d' * 64,
+                )
             events.compose.assert_not_called()
             events.restart.assert_not_called()
 
@@ -202,42 +224,25 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaises(backup.CheckpointError):
             backup.verify_backup(self.directory, BACKUP_ID, IDENTITY)
 
-    def test_recovers_old_services_only_after_completing_the_recorded_marker(self):
+    def test_backup_receipt_alone_cannot_authorize_marker_removal(self):
         write_backup(self.directory)
         receipt = {
-            'format': backup.FORMAT, 'installed_manifest_sha256': IDENTITY,
-            'backup_id': BACKUP_ID, 'marker_identity': [1, 2],
+            'format': backup.FORMAT,
+            'installed_manifest_sha256': IDENTITY,
+            'backup_id': BACKUP_ID,
+            'marker_identity': [1, 2],
         }
+
         backup.write_control(self.directory, receipt)
-        self.storage.RELEASE_MAINTENANCE_ROOT = self.directory / 'maintenance'
-        self.storage.RELEASE_MAINTENANCE_ROOT.mkdir()
-        self.storage.MAINTENANCE_MARKER = 'maintenance.inhibit'
-        put(self.storage.RELEASE_MAINTENANCE_ROOT, self.storage.MAINTENANCE_MARKER, b'inhibit')
         self.storage.release_backup_operation_lock.return_value = nullcontext(10)
-        self.storage.assert_no_release_foreign_transaction = mock.Mock()
-        snapshot = {'project': 'homecloud-user'}
-        self.storage.resolve_storage.return_value = snapshot
-        environment = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': IDENTITY}
 
-        self.storage.finish_backup_maintenance.side_effect = ValueError('marker identity changed')
-        with self.assertRaises(ValueError):
-            backup.recover_active(self.storage, environment, self.directory)
-        self.storage.restart_existing_services.assert_not_called()
+        with self.assertRaises(FileNotFoundError):
+            backup.recover_active(
+                self.storage, self.environment, self.directory,
+            )
 
-        self.storage.finish_backup_maintenance.side_effect = None
-        self.assertEqual(backup.recover_active(self.storage, environment, self.directory), receipt)
-        self.assertEqual(self.storage.method_calls[-3:], [
-            mock.call.verify_backup_capture(snapshot, 10, [1, 2]),
-            mock.call.finish_backup_maintenance(snapshot, [1, 2]),
-            mock.call.restart_existing_services(snapshot),
-        ])
-
-        marker = self.storage.RELEASE_MAINTENANCE_ROOT / self.storage.MAINTENANCE_MARKER
-        marker.unlink()
-        put(marker.parent, 'restore.pending.json', b'{}')
-        self.storage.restart_existing_services.reset_mock()
-        with self.assertRaises(backup.CheckpointError):
-            backup.recover_active(self.storage, environment, self.directory)
+        self.storage.abort_release_backup.assert_not_called()
+        self.storage.finish_backup_maintenance.assert_not_called()
         self.storage.restart_existing_services.assert_not_called()
 
     def test_runs_signed_legacy_helper_with_active_runtime_authority(self):
@@ -297,6 +302,317 @@ class CheckpointTest(unittest.TestCase):
             stage.chmod(0o755)
             with self.assertRaises(recovery_storage.StorageError):
                 recovery_storage.user_recovery_runtime_root(environment)
+
+
+
+class CheckpointInterruptionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+
+        self.root = Path(temporary.name).resolve()
+        self.directory = self.root / 'capture'
+        self.state = self.root / 'maintenance'
+        self.data = self.root / 'data'
+
+        for path, mode in (
+            (self.directory, 0o700),
+            (self.state, 0o711),
+            (self.data, 0o700),
+        ):
+            path.mkdir(mode=mode)
+            path.chmod(mode)
+
+        self.marker = self.state / 'maintenance.inhibit'
+        self.environment = {
+            'HOMECLOUD_RECOVERY_MANIFEST_SHA256': IDENTITY,
+            'HOMECLOUD_RECOVERY_RUNTIME_SHA256': RUNTIME_IDENTITY,
+            'BACKUP_DIR': str(self.directory),
+        }
+
+        self.snapshot = {
+            'project': 'homecloud-user',
+            'type': 'bind',
+            'target': '/storage',
+            'source': str(self.data),
+            'bind_identity': list(
+                recovery_storage.inode_identity(self.data.stat())
+            ),
+        }
+
+        self.inventory = {
+            name: {'Id': pair[0], 'Image': pair[1]}
+            for name, pair in SERVICES.items()
+        }
+
+        self.inventory['backend']['Mounts'] = [{
+            'Destination': '/run/homecloud/maintenance',
+            'Type': 'bind',
+            'Source': str(self.state),
+            'RW': False,
+        }]
+
+        checkout = Path(__file__).resolve().parents[2]
+
+        self.stop = mock.Mock()
+        self.restart = mock.Mock()
+
+        def apply(patch):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+        apply(mock.patch.dict(os.environ, {
+            'HOMECLOUD_UPDATE_CHECKPOINT_DIR': str(self.directory),
+        }))
+
+        apply(mock.patch.multiple(
+            recovery_storage,
+            RELEASE_MAINTENANCE_ROOT=self.state,
+            BACKUP_STATE_UID=os.getuid(),
+            BACKUP_STATE_GID=os.getgid(),
+            BACKUP_STORAGE_UID=os.getuid(),
+            qualified_state_path=mock.Mock(),
+            backup_local_daemon=mock.Mock(),
+            verified_user_recovery_root=mock.Mock(return_value=checkout),
+            release_recovery_root=mock.Mock(return_value=checkout),
+            release_backup_operation_lock=mock.Mock(
+                side_effect=lambda *a: nullcontext(10),
+            ),
+            assert_no_release_foreign_transaction=mock.Mock(),
+            verify_inherited_operation_lock=mock.Mock(),
+            test_channel=mock.Mock(return_value=False),
+            resolve_storage=mock.Mock(return_value=self.snapshot),
+            release_service_inventory=mock.Mock(return_value=self.inventory),
+            release_backend_admission=mock.Mock(),
+            checked_storage=mock.Mock(),
+            verify_backup_writers=mock.Mock(
+                return_value=self.inventory['backend'],
+            ),
+            backup_fence=mock.Mock(),
+            verify_backup_completion_data=mock.Mock(),
+            release_compose=self.stop,
+            restart_existing_services=self.restart,
+        ))
+
+        # macOS Python lacks Linux xattr functions.
+        # The fixture preserves inode semantics across hardlinks.
+        # Linux executes the actual xattr operations.
+        if not hasattr(os, 'setxattr') or not hasattr(os, 'getxattr'):
+            attrs = {}
+
+            def attr_key(fd, name):
+                info = os.fstat(fd)
+                return (info.st_dev, info.st_ino, name)
+
+            def set_attr(fd, name, value):
+                attrs[attr_key(fd, name)] = value
+
+            def get_attr(fd, name):
+                key = attr_key(fd, name)
+                if key not in attrs:
+                    raise OSError('attribute absent')
+                return attrs[key]
+
+            apply(mock.patch.object(
+                os, 'setxattr', set_attr, create=True,
+            ))
+            apply(mock.patch.object(
+                os, 'getxattr', get_attr, create=True,
+            ))
+
+    def capture(self):
+        return backup.capture_active(
+            recovery_storage, self.root,
+            (10, 11), self.environment, self.directory,
+        )
+
+    def resume(self):
+        return backup.recover_active(
+            recovery_storage, self.environment, self.directory,
+        )
+
+    def record(self):
+        return json.loads(
+            (self.directory / 'capture.json').read_bytes()
+        )
+
+    def prepared(self):
+        return self.state / (
+            '.checkpoint-inhibit-' + self.record()['operation_id']
+        )
+
+    def fake_backup(self, *args, **kwargs):
+        return subprocess.CompletedProcess(
+            args, 0,
+            json.dumps(write_backup(self.directory)).encode(),
+        )
+
+    def assert_recovered(self):
+        result = self.resume()
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.prepared().exists())
+        self.assertEqual(self.restart.call_count, 1)
+        return result
+
+    def test_crash_before_prepared_marker_creation(self):
+        with mock.patch.object(
+            recovery_storage, 'prepare_checkpoint_marker',
+            side_effect=SystemExit('interrupted before preparation'),
+        ):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        self.assertIsNone(self.record()['marker_identity'])
+        self.assertFalse(self.marker.exists())
+        self.stop.assert_not_called()
+        self.assertIsNone(self.assert_recovered()['backup_id'])
+
+    def test_crash_during_prepared_marker_creation(self):
+        with mock.patch.object(
+            os, 'setxattr',
+            side_effect=SystemExit('interrupted before token write'),
+        ):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        self.assertIsNone(self.record()['marker_identity'])
+        self.assertTrue(self.prepared().exists())
+        self.assertFalse(self.marker.exists())
+        self.assert_recovered()
+
+    def test_crash_before_public_marker_link(self):
+        with mock.patch.object(
+            os, 'link', side_effect=SystemExit('before publication'),
+        ):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        self.assertIsNotNone(self.record()['marker_identity'])
+        self.assertTrue(self.prepared().exists())
+        self.assertFalse(self.marker.exists())
+        self.stop.assert_not_called()
+        self.assert_recovered()
+
+    def test_crash_after_public_marker_before_unlink(self):
+        actual_unlink = os.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if str(path).startswith('.checkpoint-inhibit-'):
+                raise SystemExit('after publication')
+            return actual_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'unlink', side_effect=interrupt):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        self.assertTrue(self.marker.exists())
+        self.assertTrue(self.prepared().exists())
+        self.assertEqual(self.marker.stat().st_nlink, 2)
+        self.stop.assert_not_called()
+        self.assert_recovered()
+
+    def test_crash_after_service_stop(self):
+        self.stop.side_effect = SystemExit('after service stop')
+
+        with self.assertRaises(SystemExit):
+            self.capture()
+
+        self.stop.side_effect = None
+
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.prepared().exists())
+        self.assert_recovered()
+
+    def test_crash_after_backup_files_before_receipt(self):
+        def interrupt(*args, **kwargs):
+            write_backup(self.directory)
+            raise SystemExit('backup files already written')
+
+        with mock.patch.object(
+            backup.subprocess, 'run', side_effect=interrupt,
+        ):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        self.assertFalse(
+            (self.directory / 'checkpoint.json').exists()
+        )
+        self.assertIsNone(self.assert_recovered()['backup_id'])
+
+        self.assertTrue(
+            (self.directory / f'homecloud_{BACKUP_ID}.meta').exists()
+        )
+
+    def test_crash_after_durable_backup_receipt_and_repeat_resume(self):
+        write_control = backup.write_control
+
+        def interrupt(directory, receipt, name=backup.CONTROL_FILE):
+            write_control(directory, receipt, name)
+
+            if name == backup.CONTROL_FILE:
+                raise SystemExit('after durable checkpoint receipt')
+
+        with mock.patch.object(
+            backup.subprocess, 'run', side_effect=self.fake_backup,
+        ), mock.patch.object(
+            backup, 'write_control', side_effect=interrupt,
+        ):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        result = self.assert_recovered()
+        self.assertEqual(result['backup_id'], BACKUP_ID)
+
+        stop_count = self.stop.call_count
+
+        self.assertEqual(self.resume(), result)
+        self.assertEqual(self.stop.call_count, stop_count)
+        self.assertFalse(self.marker.exists())
+
+    def test_foreign_marker_before_publication_is_never_removed(self):
+        with mock.patch.object(
+            os, 'link', side_effect=SystemExit('before publication'),
+        ):
+            with self.assertRaises(SystemExit):
+                self.capture()
+
+        put(self.state, 'maintenance.inhibit',
+            recovery_storage.MAINTENANCE_PAYLOAD)
+
+        original = self.marker.stat()
+
+        with self.assertRaises(recovery_storage.StorageError):
+            self.resume()
+
+        self.assertEqual(self.marker.stat().st_ino, original.st_ino)
+        self.assertTrue(self.prepared().exists())
+        self.stop.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_wrong_operation_token_refused_even_with_correct_inode(self):
+        self.stop.side_effect = SystemExit('after stop')
+
+        with self.assertRaises(SystemExit):
+            self.capture()
+
+        self.stop.side_effect = None
+        self.stop.reset_mock()
+
+        # Keep the actual marker inode, substitute only its owner.
+        with self.marker.open('rb') as stream:
+            os.setxattr(
+                stream.fileno(),
+                recovery_storage.CHECKPOINT_OPERATION_ATTR,
+                b'e' * 64,
+            )
+
+        with self.assertRaises(recovery_storage.StorageError):
+            self.resume()
+
+        self.assertTrue(self.marker.exists())
+        self.stop.assert_not_called()
+        self.restart.assert_not_called()
+
 
 
 if __name__ == '__main__':
