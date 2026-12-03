@@ -70,6 +70,8 @@ class CheckpointTest(unittest.TestCase):
             'HOMECLOUD_RECOVERY_MANIFEST_SHA256': IDENTITY,
             'HOMECLOUD_RECOVERY_RUNTIME_SHA256': RUNTIME_IDENTITY,
             'BACKUP_DIR': str(self.directory),
+            'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT': '900',
+            'HOMECLOUD_UPDATE_HELPER_TIMEOUT': '1800',
         }
 
         @contextmanager
@@ -252,13 +254,15 @@ class CheckpointTest(unittest.TestCase):
         environment = {
             'HOMECLOUD_RECOVERY_ROOT': str(root),
             'HOMECLOUD_RECOVERY_MANIFEST_SHA256': IDENTITY,
+            'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT': '900',
+            'HOMECLOUD_UPDATE_HELPER_TIMEOUT': '1800',
         }
         receipt = {
             'format': backup.FORMAT, 'installed_manifest_sha256': IDENTITY,
             'backup_id': BACKUP_ID, 'marker_identity': [1, 2],
         }
         result = subprocess.CompletedProcess([], 0, json.dumps(receipt).encode())
-        with mock.patch.object(backup.subprocess, 'run', return_value=result) as process:
+        with mock.patch.object(backup, 'run_helper_process', return_value=result) as process:
             self.assertEqual(backup.capture({
                 'compose_project_dir': str(root), 'checkpoint_helper_root': str(helper_root),
             }, (10, 11), environment, directory), receipt)
@@ -328,6 +332,8 @@ class CheckpointInterruptionTests(unittest.TestCase):
             'HOMECLOUD_RECOVERY_MANIFEST_SHA256': IDENTITY,
             'HOMECLOUD_RECOVERY_RUNTIME_SHA256': RUNTIME_IDENTITY,
             'BACKUP_DIR': str(self.directory),
+            'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT': '900',
+            'HOMECLOUD_UPDATE_HELPER_TIMEOUT': '1800',
         }
 
         self.snapshot = {
@@ -613,6 +619,54 @@ class CheckpointInterruptionTests(unittest.TestCase):
         self.stop.assert_not_called()
         self.restart.assert_not_called()
 
+
+
+
+class ResourceDeadlineTests(unittest.TestCase):
+    def test_expired_helper_terminates_process_group(self):
+        process = mock.Mock()
+        process.pid = 123456
+
+        process.communicate.side_effect = subprocess.TimeoutExpired(
+            ['fixture'], 1,
+        )
+
+        with mock.patch.object(
+            backup.subprocess, 'Popen', return_value=process,
+        ), mock.patch.object(os, 'killpg') as terminate:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                backup.run_helper_process(
+                    ['fixture'], timeout=1,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+
+        terminate.assert_called_once_with(
+            process.pid, backup.signal.SIGKILL,
+        )
+        process.wait.assert_called_once_with(timeout=30)
+
+    def test_recovery_budget_grows_with_actual_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            initial = backup.recovery_timeout(root)
+
+            file = root / ('homecloud_db_' + BACKUP_ID + '.sql.gz')
+            with file.open('wb') as stream:
+                stream.truncate(128 * 1024**2)
+            file.chmod(0o600)
+
+            self.assertGreater(
+                backup.recovery_timeout(root), initial,
+            )
+
+    def test_missing_time_budget_refused(self):
+        with self.assertRaises(backup.CheckpointError):
+            backup.configured_timeout(
+                {}, 'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT',
+                backup.MAX_WORK_SECONDS,
+            )
 
 
 if __name__ == '__main__':

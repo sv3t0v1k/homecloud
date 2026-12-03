@@ -31,6 +31,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import inspect
 import urllib.request
 import urllib.error
 import ssl
@@ -58,6 +60,8 @@ REASON_CODES = frozenset({
     'DEPLOYMENT_INTEGRITY', 'INCOMPATIBLE_DEPLOYMENT',
     'INCOMPATIBLE_MIGRATIONS', 'BACKUP_FAILED', 'HEALTH_CHECK_FAILED',
     'RECOVERY_REQUIRED', 'UPDATE_FAILED',
+    'INSUFFICIENT_DISK_SPACE', 'RESOURCE_CHECK_FAILED',
+    'RESOURCE_TIME_BUDGET_EXCEEDED',
 })
 STALE_MINUTES = 30
 MAX_BODY = 2 * 1024 * 1024
@@ -1735,6 +1739,9 @@ def stage_release(config, deps, public_der, deployment, installed, entry):
     staged = dict(config, compose_project_dir=str(staged_root), runtime_env=str(staged_env))
 
     if not staged_root.exists():
+        check_capacity([
+            ('deployment-download', stage, 256 * MIB, 20000),
+        ])
         # Authenticate the transport-independent bundle with the same installer
         # verifier. Never execute a file taken directly from the archive.
         bootstrap = load_signed_module(config, deployment, 'bootstrap.py')
@@ -1949,7 +1956,6 @@ def activate_bundle(config, deps, public_der, entry):
     advance_bundle(entry, 'COMPLETE')
     write_installed_lock(payload)
     publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
-    clear_journal()
 
 
 def retain_rolled_back_checkpoint(entry):
@@ -2132,7 +2138,11 @@ def recover_bundle(config, deps):
             installed, _ = read_installed_lock()
             require(installed['manifest_sha256'] == entry['candidate'] and entry['step'] == 'COMPLETE',
                     'terminal bundle receipt differs from installed release')
-            clear_journal()
+
+            finish_completed_bundle(
+                config, deps, load_public_key(), entry,
+            )
+
             return True
     try:
         if entry['step'] == 'ROLLBACK_DEPLOY':
@@ -2163,6 +2173,12 @@ def recover_bundle(config, deps):
                 print('UPDATE_STOP INGRESS_STOP_FAILED', file=sys.stderr)
         publish_status(entry['candidate'], 'MANUAL_RECOVERY_REQUIRED', 'RECOVER', deps, 'RECOVERY_REQUIRED')
         raise RecoveryRequired('signed bundle interrupted, checkpoint retained') from None
+
+    if entry['step'] == 'COMPLETE':
+        finish_completed_bundle(
+            config, deps, load_public_key(), entry,
+        )
+
     return True
 
 
@@ -2179,7 +2195,8 @@ def checkpoint_directory(identity):
     return directory
 
 
-def checkpoint_call(config, public_der, deployment, installed, descriptors, identity, action):
+def checkpoint_call(config, public_der, deployment, installed,
+                    descriptors, identity, action, *, plan=None):
     directory = checkpoint_directory(identity)
     project, fingerprint = verify_recovery_runtime(config, public_der, signed_updates=True)
     helper_config = config
@@ -2198,6 +2215,14 @@ def checkpoint_call(config, public_der, deployment, installed, descriptors, iden
             'project': project,
             'manifest_sha256': installed['manifest_sha256'],
         }, fingerprint, inherited)
+        if plan is not None:
+            environment.update({
+                'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT':
+                    str(plan['capture_seconds']),
+                'HOMECLOUD_UPDATE_HELPER_TIMEOUT':
+                    str(plan['helper_seconds']),
+            })
+
         return backup[action](config, inherited, environment, directory)
 
 
@@ -2296,6 +2321,9 @@ def install_signed_bundle(config, deps, descriptors, identity, installed):
             reason = 'INCOMPATIBLE_MIGRATIONS'
         if type(error).__name__ == 'CatalogUnavailable':
             reason = 'DISCOVERY_UNAVAILABLE'
+        if isinstance(error, ResourceRefusal):
+            reason = error.code
+            print(str(error), file=sys.stderr)
         publish_status(identity, 'STOP', 'PREPARATION', deps, reason)
         print('UPDATE_STOP ' + reason, file=sys.stderr)
         raise Refusal('signed update preparation refused') from None
@@ -2303,40 +2331,1078 @@ def install_signed_bundle(config, deps, descriptors, identity, installed):
     capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs)
 
 
-def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
-    identity = candidate['manifest_sha256']
-    publish_status(identity, 'RUNNING', 'BACKUP', deps)
-    previous = installed['manifest_sha256']
-    write_private_file(checkpoint_intent(), canonical({'candidate': identity, 'previous': previous}).encode())
-    try:
-        backup = checkpoint_call(config, key, deployment, installed, descriptors, identity, 'capture')
-        dump = checkpoint_directory(identity) / ('homecloud_db_' + backup['backup_id'] + '.sql.gz')
-        validate_db = load_signed_module(staged, candidate, 'update-db-checkpoint.py')['validate']
-        check_history = load_signed_module(staged, candidate, 'update-compatibility.py')['check_applied_migrations']
-        database_size = check_output(
-            config, deps, compose_command(
-                config, 'exec', '-T', 'db', 'sh', '-ec',
-                'psql -X -v ON_ERROR_STOP=1 -At '
-                '-U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-                '-c "SELECT pg_database_size(current_database())"',
+
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+RESOURCE_MAX_SECONDS = 30 * 86400
+RESOURCE_RESERVE_BYTES = GIB
+RESOURCE_RESERVE_INODES = 1024
+
+
+class ResourceRefusal(Refusal):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def disk_sample(path):
+    path = Path(path).resolve(strict=True)
+    require(path.is_dir(), 'resource path is not a directory')
+
+    info = path.stat()
+    capacity = os.statvfs(path)
+
+    require(
+        capacity.f_frsize > 0
+        and capacity.f_bavail >= 0
+        and capacity.f_files > 0
+        and capacity.f_favail >= 0,
+        'filesystem capacity unavailable',
+    )
+
+    return (
+        info.st_dev,
+        capacity.f_bavail * capacity.f_frsize,
+        capacity.f_favail,
+    )
+
+
+def check_capacity(requirements):
+    """Count free capacity once per filesystem, including bind mounts."""
+
+    groups = {}
+
+    for label, path, required_bytes, required_inodes in requirements:
+        require(
+            type(required_bytes) is int and required_bytes >= 0
+            and type(required_inodes) is int and required_inodes >= 0,
+            'invalid filesystem requirement',
+        )
+
+        device, available_bytes, available_inodes = disk_sample(path)
+
+        group = groups.setdefault(device, {
+            'roles': [],
+            'required_bytes': RESOURCE_RESERVE_BYTES,
+            'required_inodes': RESOURCE_RESERVE_INODES,
+            'available_bytes': available_bytes,
+            'available_inodes': available_inodes,
+        })
+
+        group['roles'].append(label)
+        group['required_bytes'] += required_bytes
+        group['required_inodes'] += required_inodes
+
+        group['available_bytes'] = min(
+            group['available_bytes'], available_bytes,
+        )
+
+        group['available_inodes'] = min(
+            group['available_inodes'], available_inodes,
+        )
+
+    for group in groups.values():
+        if (
+            group['required_bytes'] > group['available_bytes']
+            or group['required_inodes'] > group['available_inodes']
+        ):
+            raise ResourceRefusal(
+                'INSUFFICIENT_DISK_SPACE',
+                'roles={roles} required_bytes={required_bytes} '
+                'available_bytes={available_bytes} '
+                'required_inodes={required_inodes} '
+                'available_inodes={available_inodes}'.format(
+                    **{**group, 'roles': ','.join(group['roles'])},
+                ),
+            )
+
+    return groups
+
+
+def resource_duration(size, default_rate, previous=None):
+    """Finite budget based on bytes and observed successful throughput."""
+
+    require(
+        type(size) is int and size >= 0
+        and type(default_rate) is int and default_rate > 0,
+        'invalid resource duration inputs',
+    )
+
+    rate = default_rate
+
+    if previous is not None:
+        old_bytes, elapsed_ms = previous
+
+        require(
+            type(old_bytes) is int and old_bytes > 0
+            and type(elapsed_ms) is int and elapsed_ms > 0,
+            'invalid measured resource history',
+        )
+
+        # At most half the previously observed throughput.
+        # Never accelerate beyond the conservative initial estimate.
+        measured_rate = max(1, old_bytes * 500 // elapsed_ms)
+        rate = min(default_rate, measured_rate)
+
+    seconds = 600 + (size + rate - 1) // rate
+
+    if seconds > RESOURCE_MAX_SECONDS:
+        raise ResourceRefusal(
+            'RESOURCE_TIME_BUDGET_EXCEEDED',
+            'estimated_seconds={} maximum_seconds={}'.format(
+                seconds, RESOURCE_MAX_SECONDS,
             ),
         )
-        require(database_size.isdigit(), 'source database size unavailable')
+
+    return seconds
+
+
+def resource_history_path():
+    return BASE_DIR / 'status' / 'resource-history.json'
+
+
+def read_resource_history():
+    path = resource_history_path()
+
+    if not path.exists():
+        return None
+
+    value = read_json_root(path, 0o600, ROOT_GID, 4096)
+
+    require(
+        set(value) == {
+            'backup_bytes', 'backup_ms',
+            'database_bytes', 'restore_ms',
+        }
+        and all(type(item) is int and item > 0
+                for item in value.values()),
+        'invalid update resource history',
+    )
+
+    return value
+
+
+def positive_size(value):
+    require(
+        isinstance(value, str) and value.isdigit()
+        and int(value) > 0,
+        'invalid measured resource size',
+    )
+    return int(value)
+
+
+def database_size(config, deps):
+    return positive_size(check_output(
+        config, deps, compose_command(
+            config, 'exec', '-T', 'db', 'sh', '-ec',
+            'psql -X -v ON_ERROR_STOP=1 -At '
+            '-U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+            '-c "SELECT pg_database_size(current_database())"',
+        ),
+    ))
+
+
+def directory_size(config, deps, path, *, inodes=False):
+    path = Path(path).resolve(strict=True)
+    require(path.is_dir(), 'invalid resource data directory')
+
+    args = ['du', '--summarize', '--one-file-system']
+
+    if inodes:
+        args += ['--inodes', '--count-links']
+    else:
+        args += ['--apparent-size', '--block-size=1']
+
+    output = check_output(
+        config, deps, args + ['--', str(path)],
+        timeout=1800,
+    )
+
+    return positive_size(output.split()[0])
+
+
+def plan_update_resources(config, deps, identity, staged):
+    """Run after staging and pulling, before checkpoint maintenance."""
+
+    values = read_runtime_values(config)
+
+    storage = Path(values['HDD_STORAGE_DIR']).resolve(strict=True)
+    database = Path(values['SSD_DB_DIR']).resolve(strict=True)
+
+    deployment = Path(config['compose_project_dir'])
+    stage = Path(staged['compose_project_dir']).parent
+
+    require(
+        deployment.stat().st_dev == stage.stat().st_dev,
+        'deployment cutover requires the same filesystem',
+    )
+
+    docker_root = Path(check_output(
+        config, deps, docker_prefix(config)
+        + ['info', '--format', '{{.DockerRootDir}}'],
+    ))
+
+    require(docker_root.is_absolute(), 'invalid Docker storage root')
+
+    docker_root = docker_root.resolve(strict=True)
+    volume_root = (docker_root / 'volumes').resolve(strict=True)
+
+    require(volume_root.is_dir(), 'Docker local volume root unavailable')
+
+    checkpoint = checkpoint_directory(identity)
+
+    require(
+        not any(checkpoint.iterdir()),
+        'checkpoint destination must be empty',
+    )
+
+    db_bytes = database_size(config, deps)
+    storage_bytes = directory_size(config, deps, storage)
+    storage_entries = directory_size(
+        config, deps, storage, inodes=True,
+    )
+
+    db_entries = directory_size(
+        config, deps, database, inodes=True,
+    )
+
+    # Include metadata/header overhead for very small files.
+    workload = db_bytes + storage_bytes + 2048 * storage_entries
+
+    # No assumed compression savings.
+    backup_bytes = 2 * workload + 256 * MIB
+    probe_bytes = 4 * db_bytes + 256 * MIB
+
+    groups = check_capacity([
+        ('checkpoint', checkpoint, backup_bytes, 32),
+        ('postgres-probe', volume_root, probe_bytes,
+         2 * db_entries + 1024),
+        ('database-migrations', database, db_bytes + 256 * MIB,
+         db_entries + 1024),
+        ('docker-runtime', docker_root, 512 * MIB, 1024),
+        ('deployment', stage, 256 * MIB, 20000),
+        ('user-storage', storage, 0, 0),
+    ])
+
+    history = read_resource_history()
+
+    backup_previous = None
+    restore_previous = None
+
+    if history is not None:
+        backup_previous = (
+            history['backup_bytes'], history['backup_ms'],
+        )
+        restore_previous = (
+            history['database_bytes'], history['restore_ms'],
+        )
+
+    capture_seconds = resource_duration(
+        workload, MIB, backup_previous,
+    )
+
+    verification_seconds = resource_duration(
+        backup_bytes, MIB, backup_previous,
+    )
+
+    restore_seconds = resource_duration(
+        db_bytes, 256 * 1024, restore_previous,
+    )
+
+    print(
+        'UPDATE_RESOURCE_PLAN '
+        'database_bytes={} storage_bytes={} storage_entries={} '
+        'capture_seconds={} restore_seconds={} filesystems={}'.format(
+            db_bytes, storage_bytes, storage_entries,
+            capture_seconds, restore_seconds, len(groups),
+        ),
+        file=sys.stderr,
+    )
+
+    return {
+        'database_bytes': db_bytes,
+        'backup_bytes': workload,
+        'capture_seconds': capture_seconds,
+        'helper_seconds': capture_seconds + verification_seconds,
+        'restore_seconds': restore_seconds,
+    }
+
+
+
+ROLLBACK_PROOF = 'verified-rollback.json'
+ROLLBACK_RUNTIME = 'rollback-runtime.env'
+RETENTION_FORMAT = 'homecloud-update-retention-v1'
+
+
+def retention_registry_path():
+    return BASE_DIR / 'status' / 'rollback-retention.json'
+
+
+def rollback_names(backup_id):
+    require(
+        type(backup_id) is str
+        and re.fullmatch(
+            r'[0-9]{8}_[0-9]{6}_[a-f0-9]{8}',
+            backup_id,
+        ),
+        'invalid retained backup identity',
+    )
+
+    meta = 'homecloud_' + backup_id + '.meta'
+
+    return {
+        'db_dump': 'homecloud_db_' + backup_id + '.sql.gz',
+        'storage_archive':
+            'homecloud_storage_' + backup_id + '.tar.gz',
+        'meta': meta,
+        'meta_sha256': meta + '.sha256',
+    }
+
+
+
+def verify_rollback_artifact(path, expected_size, expected_digest):
+    deadline = time.monotonic() + resource_duration(
+        expected_size, MIB,
+    )
+
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW
+        | os.O_NONBLOCK | os.O_CLOEXEC,
+    )
+
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+
+        require(
+            stat.S_ISREG(before.st_mode)
+            and before.st_uid == ROOT_UID
+            and before.st_nlink == 1
+            and stat.S_IMODE(before.st_mode) == 0o600
+            and before.st_size == expected_size,
+            'unsafe retained backup artifact',
+        )
+
+        digest = hashlib.sha256()
+        total = 0
+
+        while True:
+            require(
+                time.monotonic() <= deadline,
+                'retained backup verification time exceeded',
+            )
+
+            block = stream.read(MIB)
+
+            if not block:
+                break
+
+            total += len(block)
+
+            require(
+                total <= expected_size,
+                'retained backup size changed',
+            )
+
+            digest.update(block)
+
+        after = os.fstat(stream.fileno())
+        visible = path.lstat()
+
+        def fingerprint(info):
+            return (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+                info.st_uid,
+                info.st_mode,
+                info.st_nlink,
+            )
+
+        require(
+            fingerprint(before) == fingerprint(after)
+            and fingerprint(after) == fingerprint(visible)
+            and total == expected_size
+            and digest.hexdigest() == expected_digest,
+            'retained backup content integrity mismatch',
+        )
+
+
+def rollback_metadata(
+    directory, previous, backup_id, *, verify_bytes=False,
+):
+    names = rollback_names(backup_id)
+
+    receipt = read_json_root(
+        directory / 'checkpoint.json',
+        0o600, ROOT_GID, 4096,
+    )
+
+    require(
+        receipt.get('format') == 'homecloud-update-checkpoint-v1'
+        and receipt.get('installed_manifest_sha256') == previous
+        and receipt.get('backup_id') == backup_id,
+        'retained backup receipt identity mismatch',
+    )
+
+    payload = read_deployment_file(
+        directory / names['meta'], 0o600,
+    )
+
+    digest = hashlib.sha256(payload).hexdigest()
+
+    sidecar = read_deployment_file(
+        directory / names['meta_sha256'], 0o600,
+    )
+
+    require(
+        sidecar == (
+            digest + '  ' + names['meta'] + '\n'
+        ).encode(),
+        'retained backup metadata checksum mismatch',
+    )
+
+    metadata = json.loads(payload)
+
+    require(
+        metadata.get('backup_id') == backup_id
+        and metadata.get('format_version') == '1'
+        and metadata.get('app_version') == 'manifest:' + previous,
+        'retained backup manifest mismatch',
+    )
+
+    for role in ('db_dump', 'storage_archive'):
+        path = directory / names[role]
+        info = path.lstat()
+
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == ROOT_UID
+            and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_size > 0
+            and metadata.get(role) == names[role]
+            and metadata.get(role + '_size') == info.st_size
+            and type(metadata.get(role + '_sha256')) is str
+            and HASH.fullmatch(metadata[role + '_sha256']),
+            'retained backup artifact changed',
+        )
+
+        if verify_bytes:
+            verify_rollback_artifact(
+                path,
+                metadata[role + '_size'],
+                metadata[role + '_sha256'],
+            )
+
+    return digest
+
+
+def record_verified_rollback(config, identity, previous, backup_id):
+    """Called only after full backup and isolated SQL verification."""
+
+    require(
+        HASH.fullmatch(identity)
+        and HASH.fullmatch(previous)
+        and identity != previous,
+        'invalid rollback manifest pair',
+    )
+
+    directory = checkpoint_directory(identity)
+    stage = update_work_dir(config) / identity
+
+    verify_deployment_directory(stage, evidence=True)
+
+    original_runtime = read_deployment_file(
+        env_path(config), 0o600,
+    )
+
+    write_private_file(
+        stage / ROLLBACK_RUNTIME,
+        original_runtime,
+    )
+
+    proof = {
+        'candidate': identity,
+        'previous': previous,
+        'backup_id': backup_id,
+        'metadata_sha256': rollback_metadata(
+            directory, previous, backup_id,
+        ),
+        'runtime_sha256': hashlib.sha256(
+            original_runtime
+        ).hexdigest(),
+    }
+
+    write_private_file(
+        directory / ROLLBACK_PROOF,
+        canonical(proof).encode(),
+    )
+
+
+def retention_roots(config, identity):
+    require(
+        type(identity) is str and HASH.fullmatch(identity),
+        'invalid retention identity',
+    )
+
+    checkpoints = BASE_DIR / 'checkpoints'
+
+    verify_deployment_directory(
+        checkpoints, evidence=True,
+    )
+
+    return {
+        'checkpoint': checkpoints / identity,
+        'deployment': update_work_dir(config) / identity,
+    }
+
+
+def retention_tree(root):
+    """Exact owned tree, without symlinks or nested filesystems."""
+
+    root = Path(root)
+
+    verify_deployment_directory(root, evidence=True)
+
+    require(
+        root.resolve(strict=True) == root,
+        'noncanonical retained tree',
+    )
+
+    root_info = root.lstat()
+
+    # st_dev alone cannot detect a same-device bind mount.
+    if sys.platform == 'linux':
+        for line in Path('/proc/self/mountinfo').read_text().splitlines():
+            raw = line.split()[4]
+
+            mount = Path(re.sub(
+                r'\\([0-7]{3})',
+                lambda match: chr(int(match.group(1), 8)),
+                raw,
+            ))
+
+            require(
+                mount != root and root not in mount.parents,
+                'mount inside retained tree',
+            )
+
+    result = {}
+    pending = [root]
+
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        relative = str(path.relative_to(root))
+
+        require(
+            info.st_dev == root_info.st_dev
+            and info.st_uid == ROOT_UID
+            and not info.st_mode & 0o7022,
+            'unsafe retained filesystem object',
+        )
+
+        if stat.S_ISDIR(info.st_mode):
+            require(
+                not os.path.ismount(path),
+                'mounted retained directory',
+            )
+
+            kind = 'directory'
+            pending.extend(path.iterdir())
+
+        elif stat.S_ISREG(info.st_mode):
+            require(
+                info.st_nlink == 1,
+                'linked retained file',
+            )
+
+            kind = 'file'
+
+        else:
+            raise Refusal('unexpected retained filesystem object')
+
+        result[relative] = [
+            info.st_dev, info.st_ino, kind,
+        ]
+
+    return result
+
+
+def verify_rollback_kit(
+    config, deps, public_der, entry, *, verify_bytes=False,
+):
+    roots = retention_roots(config, entry['candidate'])
+
+    directory = roots['checkpoint']
+    stage = roots['deployment']
+
+    verify_deployment_directory(directory, evidence=True)
+    verify_deployment_directory(stage, evidence=True)
+
+    proof = read_json_root(
+        directory / ROLLBACK_PROOF,
+        0o600, ROOT_GID, 4096,
+    )
+
+    require(
+        set(proof) == {
+            'candidate', 'previous', 'backup_id',
+            'metadata_sha256', 'runtime_sha256',
+        }
+        and all(
+            proof[key] == entry[key]
+            for key in ('candidate', 'previous', 'backup_id')
+        )
+        and all(
+            type(proof[key]) is str and HASH.fullmatch(proof[key])
+            for key in ('metadata_sha256', 'runtime_sha256')
+        ),
+        'rollback proof identity mismatch',
+    )
+
+    require(
+        rollback_metadata(
+            directory, entry['previous'], entry['backup_id'],
+            verify_bytes=verify_bytes,
+        ) == proof['metadata_sha256'],
+        'rollback proof metadata changed',
+    )
+
+    runtime = read_deployment_file(
+        stage / ROLLBACK_RUNTIME, 0o600,
+    )
+
+    require(
+        hashlib.sha256(runtime).hexdigest()
+        == proof['runtime_sha256'],
+        'previous runtime identity changed',
+    )
+
+    previous, _ = verify_local_deployment(
+        dict(
+            config,
+            compose_project_dir=str(stage / 'previous'),
+            runtime_env=str(stage / ROLLBACK_RUNTIME),
+        ),
+        deps, public_der,
+    )
+
+    require(
+        previous['manifest_sha256'] == entry['previous'],
+        'retained deployment manifest mismatch',
+    )
+
+    allowed_checkpoint = (
+        set(rollback_names(entry['backup_id']).values())
+        | {
+            'checkpoint.json',
+            'capture.json',
+            ROLLBACK_PROOF,
+            '.last-success',
+            '.last-failure',
+        }
+    )
+
+    require(
+        {path.name for path in directory.iterdir()}
+        <= allowed_checkpoint,
+        'unexpected file in completed checkpoint',
+    )
+
+    require(
+        {path.name for path in stage.iterdir()}
+        <= {'previous', 'runtime.env', ROLLBACK_RUNTIME},
+        'unexpected file in completed deployment stage',
+    )
+
+    return {
+        'candidate': entry['candidate'],
+        'previous': entry['previous'],
+        'backup_id': entry['backup_id'],
+        'trees': {
+            role: retention_tree(root)
+            for role, root in roots.items()
+        },
+    }
+
+
+def read_retention_registry():
+    path = retention_registry_path()
+
+    if not path.exists():
+        require(not path.is_symlink(), 'unsafe retention registry')
+        return None
+
+    value = read_json_root(
+        path, 0o600, ROOT_GID, MAX_BODY,
+    )
+
+    require(
+        set(value) == {'format', 'current', 'obsolete'}
+        and value['format'] == RETENTION_FORMAT
+        and type(value['obsolete']) is list
+        and len(value['obsolete']) <= 1,
+        'invalid rollback retention registry',
+    )
+
+    entries = [value['current']] + value['obsolete']
+
+    for entry in entries:
+        require(
+            type(entry) is dict
+            and set(entry) == {
+                'candidate', 'previous', 'backup_id', 'trees',
+            }
+            and all(
+                type(entry[key]) is str and HASH.fullmatch(entry[key])
+                for key in ('candidate', 'previous')
+            )
+            and entry['candidate'] != entry['previous']
+            and type(entry['trees']) is dict
+            and set(entry['trees']) == {
+                'checkpoint', 'deployment',
+            },
+            'invalid retained kit descriptor',
+        )
+
+        rollback_names(entry['backup_id'])
+
+        for tree in entry['trees'].values():
+            require(
+                type(tree) is dict and '.' in tree,
+                'invalid retained tree inventory',
+            )
+
+    require(
+        len({entry['candidate'] for entry in entries})
+        == len(entries),
+        'duplicate rollback retention identity',
+    )
+
+    return value
+
+
+def write_retention_registry(value):
+    write_private_file(
+        retention_registry_path(),
+        canonical(value).encode(),
+    )
+
+
+def remove_registered_tree(root, expected):
+    """Crash-resumable removal of a previously registered tree."""
+
+    root = Path(root)
+    quarantine = root.with_name('.prune-' + root.name)
+
+    verify_deployment_directory(root.parent, evidence=True)
+
+    require(
+        not root.is_symlink()
+        and not quarantine.is_symlink(),
+        'unsafe retained cleanup path',
+    )
+
+    if root.exists():
+        require(
+            not quarantine.exists(),
+            'ambiguous retained cleanup state',
+        )
+
+        require(
+            retention_tree(root) == expected,
+            'completed rollback tree changed before cleanup',
+        )
+
+        os.rename(root, quarantine)
+        fsync_dir(root.parent)
+
+    if not quarantine.exists():
+        # A previous invocation may already have completed removal.
+        return
+
+    remaining = retention_tree(quarantine)
+
+    require(
+        remaining.get('.') == expected.get('.')
+        and all(
+            name in expected and expected[name] == identity
+            for name, identity in remaining.items()
+        ),
+        'cleanup contains unregistered filesystem objects',
+    )
+
+    require(
+        shutil.rmtree.avoids_symlink_attacks,
+        'safe recursive removal unavailable',
+    )
+
+    shutil.rmtree(quarantine)
+    fsync_dir(root.parent)
+
+
+def cleanup_retention(config, deps, public_der):
+    """Called only while holding both normal operation locks."""
+
+    registry = read_retention_registry()
+
+    if registry is None or not registry['obsolete']:
+        return
+
+    require(
+        not journal_exists()
+        and not checkpoint_intent().exists(),
+        'active update prevents rollback cleanup',
+    )
+
+    assert_no_foreign_operation()
+
+    current = registry['current']
+    installed, _ = read_installed_lock()
+
+    require(
+        installed['manifest_sha256'] == current['candidate'],
+        'current installed manifest differs from retention registry',
+    )
+
+    # Validate the protected newer kit before deleting anything.
+    require(
+        verify_rollback_kit(
+            config, deps, public_der, current,
+            verify_bytes=True,
+        ) == current,
+        'last verified rollback kit changed',
+    )
+
+    obsolete = registry['obsolete'][0]
+
+    for role, root in retention_roots(
+        config, obsolete['candidate'],
+    ).items():
+        remove_registered_tree(
+            root, obsolete['trees'][role],
+        )
+
+    write_retention_registry({
+        **registry,
+        'obsolete': [],
+    })
+
+    print('UPDATE_RETENTION_CLEANUP_COMPLETE')
+
+
+def retry_retention_cleanup(config, deps, public_der):
+    try:
+        cleanup_retention(config, deps, public_der)
+    except Exception:
+        # Cleanup failure must not stop a healthy installed stack.
+        # The registry retains the exact retry authority.
+        print(
+            'UPDATE_RETENTION_CLEANUP_PENDING',
+            file=sys.stderr,
+        )
+
+
+def finish_completed_bundle(config, deps, public_der, entry):
+    require(
+        entry['step'] == 'COMPLETE',
+        'incomplete bundle cannot commit retention',
+    )
+
+    directory = checkpoint_directory(entry['candidate'])
+
+    proof = directory / ROLLBACK_PROOF
+
+    if not proof.exists():
+        require(not proof.is_symlink(), 'unsafe rollback proof')
+
+        # Legacy transactions predate retention evidence.
+        # Never guess ownership or delete their backups.
+        clear_journal()
+        return
+
+    installed, _ = read_installed_lock()
+
+    require(
+        installed['manifest_sha256'] == entry['candidate'],
+        'completed retention differs from installed bundle',
+    )
+
+    status = read_json_root(
+        BASE_DIR / 'status' / 'current.json',
+        0o640, GID, 4096,
+    )
+
+    require(
+        status.get('status') == 'INSTALLED'
+        and status.get('phase') == 'COMPLETE'
+        and status.get('manifestSha256') == entry['candidate'],
+        'successful update receipt required for retention',
+    )
+
+    new_kit = verify_rollback_kit(
+        config, deps, public_der, entry,
+    )
+
+    registry = read_retention_registry()
+
+    if registry is not None and (
+        registry['current']['candidate'] == entry['candidate']
+    ):
+        # Crash after registry publication but before journal clear.
+        require(
+            registry['current'] == new_kit,
+            'published rollback kit changed',
+        )
+
+    else:
+        require(
+            registry is None or not registry['obsolete'],
+            'previous retention cleanup incomplete',
+        )
+
+        write_retention_registry({
+            'format': RETENTION_FORMAT,
+            'current': new_kit,
+            'obsolete': (
+                [] if registry is None
+                else [registry['current']]
+            ),
+        })
+
+    # The new complete kit is durable before retiring the transaction.
+    clear_journal()
+
+    retry_retention_cleanup(
+        config, deps, public_der,
+    )
+
+
+def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
+    identity = candidate['manifest_sha256']
+    previous = installed['manifest_sha256']
+
+    try:
+        # Load the exact signed validation implementation before
+        # maintenance. A missing resource contract cannot stop writers.
+        validate_db = load_signed_module(
+            staged, candidate, 'update-db-checkpoint.py',
+        )['validate']
+
+        require(
+            'restore_timeout' in inspect.signature(
+                validate_db
+            ).parameters,
+            'candidate lacks bounded restore contract',
+        )
+
+        check_history = load_signed_module(
+            staged, candidate, 'update-compatibility.py',
+        )['check_applied_migrations']
+
+        cleanup_retention(config, deps, key)
+
+        plan = plan_update_resources(
+            config, deps, identity, staged,
+        )
+
+    except Exception as error:
+        reason = (
+            error.code if isinstance(error, ResourceRefusal)
+            else 'RESOURCE_CHECK_FAILED'
+        )
+
+        publish_status(
+            identity, 'STOP', 'PREPARATION', deps, reason,
+        )
+
+        if isinstance(error, ResourceRefusal):
+            print(str(error), file=sys.stderr)
+
+        print('UPDATE_STOP ' + reason, file=sys.stderr)
+        raise Refusal('update resource admission refused') from None
+
+    publish_status(identity, 'RUNNING', 'BACKUP', deps)
+
+    write_private_file(
+        checkpoint_intent(),
+        canonical({
+            'candidate': identity, 'previous': previous,
+        }).encode(),
+    )
+
+    try:
+        started = time.monotonic()
+
+        backup = checkpoint_call(
+            config, key, deployment, installed,
+            descriptors, identity, 'capture', plan=plan,
+        )
+
+        backup_ms = max(
+            1, int((time.monotonic() - started) * 1000),
+        )
+
+        dump = checkpoint_directory(identity) / (
+            'homecloud_db_' + backup['backup_id'] + '.sql.gz'
+        )
+
+        # Re-measure after the writers have stopped.
+        db_bytes = database_size(config, deps)
+
+        started = time.monotonic()
+
         validate_db(
             docker_prefix(config), refs['db'], dump,
             lambda rows: check_history(installed, rows),
-            database_bytes=int(database_size),
+            database_bytes=db_bytes,
+            restore_timeout=plan['restore_seconds'],
         )
+
+        restore_ms = max(
+            1, int((time.monotonic() - started) * 1000),
+        )
+
+        record_verified_rollback(
+            config, identity, previous, backup['backup_id'],
+        )
+
+        measurement = {
+            'backup_bytes': plan['backup_bytes'],
+            'backup_ms': backup_ms,
+            'database_bytes': db_bytes,
+            'restore_ms': restore_ms,
+        }
+
+        # Timing history is advisory, never recovery authority.
+        try:
+            write_private_file(
+                resource_history_path(),
+                canonical(measurement).encode(),
+            )
+        except OSError:
+            print(
+                'UPDATE_RESOURCE_HISTORY_NOT_SAVED',
+                file=sys.stderr,
+            )
+
     except Exception:
         recover_checkpoint(config, deps, descriptors)
         raise Refusal('update backup refused') from None
 
-    journal = {'format': 'homecloud-update-bundle-v1', 'candidate': identity,
-               'previous': previous, 'backup_id': backup['backup_id']}
+    journal = {
+        'format': 'homecloud-update-bundle-v1',
+        'candidate': identity,
+        'previous': previous,
+        'backup_id': backup['backup_id'],
+    }
+
     advance_bundle(journal, 'DEPLOY')
     clear_checkpoint_intent()
-    # From here recover the verified candidate in place. Restoring old bytes
-    # automatically after opening the database could discard committed writes.
     recover_bundle(config, deps)
 
 
@@ -2371,6 +3437,9 @@ def migrate_legacy_bundle(deps, source):
         path.mkdir(mode=0o700, exist_ok=True)
         verify_deployment_directory(path, evidence=True)
         if not (path / 'repo').exists():
+            check_capacity([
+                ('legacy-deployment-stage', path, 256 * MIB, 20000),
+            ])
             with tempfile.TemporaryDirectory(prefix='.migration-', dir=path) as directory:
                 target = Path(directory) / 'repo'
                 shutil.copytree(source, target)
@@ -2610,9 +3679,9 @@ def assert_runtime_identity(config, lock):
             'runtime image references differ from installed lock')
 
 
-def check_output(config, deps, args):
+def check_output(config, deps, args, *, timeout=60):
     result = deps.run(
-        args, env=compose_env(config), timeout=60)
+        args, env=compose_env(config), timeout=timeout)
 
     require(result.returncode == 0,
             'runtime verification command failed')
@@ -2774,6 +3843,11 @@ def archive(deps):
             if not recover_bundle(config, deps):
                 recover_transaction(config, deps)
             return
+
+        if retention_registry_path().exists():
+            retry_retention_cleanup(
+                load_config(), deps, load_public_key(),
+            )
 
         if status_path.exists():
             current = read_json_root(

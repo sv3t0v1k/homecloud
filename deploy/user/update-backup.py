@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -191,10 +192,96 @@ def completed_backup(output):
     return backup_id
 
 
+
+MAX_WORK_SECONDS = 30 * 86400
+
+
+def configured_timeout(environment, name, maximum):
+    value = environment.get(name, '')
+
+    require(
+        type(value) is str and value.isdigit()
+        and 600 <= int(value) <= maximum,
+        'invalid checkpoint time budget',
+    )
+
+    return int(value)
+
+
+def recovery_timeout(directory):
+    # Recovering a completed capture re-reads both backup artifacts.
+    # Measure existing bytes instead of using a fixed one-hour limit.
+    total = 0
+
+    for path in directory.iterdir():
+        if re.fullmatch(
+            r'homecloud_(db|storage)_[0-9]{8}_[0-9]{6}_[a-f0-9]{8}'
+            r'\.(sql|tar)\.gz',
+            path.name,
+        ):
+            info = path.lstat()
+
+            require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and info.st_nlink == 1,
+                'unsafe checkpoint recovery artifact',
+            )
+
+            total += info.st_size
+
+    # Conservative verification throughput: 1 MiB/s,
+    # four passes plus fixed orchestration overhead.
+    return min(
+        2 * MAX_WORK_SECONDS,
+        900 + (4 * total + 1048575) // 1048576,
+    )
+
+
+def run_helper_process(args, *, timeout, **kwargs):
+    """Bound the helper and its host-side subprocess group."""
+
+    process = subprocess.Popen(
+        args, start_new_session=True, **kwargs,
+    )
+
+    def terminate_group():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    try:
+        output, errors = process.communicate(timeout=timeout)
+
+        if process.returncode:
+            terminate_group()
+
+        return subprocess.CompletedProcess(
+            args, process.returncode, output, errors,
+        )
+
+    except BaseException:
+        terminate_group()
+        process.wait(timeout=30)
+        raise
+
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+
+
 def capture_active(storage, root, inherited_fds, environment, directory):
     require(not any(directory.iterdir()), 'checkpoint destination must be empty')
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
     operation_id = secrets.token_hex(32)
+
+    capture_timeout = configured_timeout(
+        environment, 'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT',
+        MAX_WORK_SECONDS,
+    )
 
     def record_capture(marker, snapshot, services):
         record = {
@@ -225,7 +312,7 @@ def capture_active(storage, root, inherited_fds, environment, directory):
             ['/bin/bash', str(root / 'scripts/backup.sh'), '--yes'],
             cwd=root, env=backup_environment, pass_fds=inherited_fds,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=3600, check=False,
+            timeout=capture_timeout, check=False,
         )
         require(process.returncode == 0, 'checkpoint backup failed')
         backup_id = completed_backup(process.stdout)
@@ -290,11 +377,29 @@ def run_helper(action, config, inherited_fds, environment, directory):
         expected = root.parent / '.homecloud-updater' / Path(directory).name / 'repo'
         require(code == expected, 'invalid staged checkpoint helper location')
         child_env['HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT'] = str(code)
-    process = subprocess.run(
+    if action == 'capture':
+        capture_timeout = configured_timeout(
+            environment, 'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT',
+            MAX_WORK_SECONDS,
+        )
+
+        helper_timeout = configured_timeout(
+            environment, 'HOMECLOUD_UPDATE_HELPER_TIMEOUT',
+            2 * MAX_WORK_SECONDS,
+        )
+
+        require(
+            helper_timeout > capture_timeout,
+            'checkpoint verification time is not reserved',
+        )
+    else:
+        helper_timeout = recovery_timeout(directory)
+
+    process = run_helper_process(
         ['/usr/bin/python3', '-I', '-B', '-S', str(code / 'deploy/user/update-backup.py'), action],
         cwd=root, env=child_env,
         pass_fds=tuple(inherited_fds), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=4200, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=helper_timeout,
     )
     require(process.returncode == 0 and len(process.stdout) <= 4096, 'checkpoint helper failed')
     return parse_control(process.stdout, environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'],

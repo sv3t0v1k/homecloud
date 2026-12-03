@@ -2982,6 +2982,572 @@ class BundleActivationTests(WorkerCase):
 
 
 
+
+class ResourcePlanTests(WorkerCase):
+    def test_common_filesystem_combines_requirements(self):
+        gib = worker.GIB
+
+        with mock.patch.object(
+            worker, 'disk_sample',
+            return_value=(7, 10 * gib, 100000),
+        ):
+            groups = worker.check_capacity([
+                ('backup', '/backup', 3 * gib, 100),
+                ('probe', '/probe', 4 * gib, 100),
+            ])
+
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(
+                groups[7]['required_bytes'], 8 * gib,
+            )
+
+            with self.assertRaises(worker.ResourceRefusal):
+                worker.check_capacity([
+                    ('backup', '/backup', 5 * gib, 100),
+                    ('probe', '/probe', 5 * gib, 100),
+                ])
+
+    def test_distinct_filesystems_are_independent(self):
+        gib = worker.GIB
+
+        with mock.patch.object(
+            worker, 'disk_sample',
+            side_effect=[
+                (1, 6 * gib, 100000),
+                (2, 6 * gib, 100000),
+            ],
+        ):
+            groups = worker.check_capacity([
+                ('backup', '/backup', 4 * gib, 100),
+                ('probe', '/probe', 4 * gib, 100),
+            ])
+
+        self.assertEqual(len(groups), 2)
+
+    def test_inode_capacity_is_checked(self):
+        with mock.patch.object(
+            worker, 'disk_sample',
+            return_value=(1, 20 * worker.GIB, 1025),
+        ):
+            with self.assertRaises(worker.ResourceRefusal):
+                worker.check_capacity([
+                    ('probe', '/probe', worker.MIB, 100),
+                ])
+
+    def test_real_filesystem_identity(self):
+        left = self.base / 'left'
+        right = self.base / 'right'
+
+        left.mkdir()
+        right.mkdir()
+
+        self.assertEqual(
+            worker.disk_sample(left)[0],
+            worker.disk_sample(right)[0],
+        )
+
+    def test_duration_uses_size_and_measured_history(self):
+        mib = worker.MIB
+
+        first = worker.resource_duration(100 * mib, mib)
+
+        larger = worker.resource_duration(1000 * mib, mib)
+
+        slow = worker.resource_duration(
+            100 * mib, mib, (100 * mib, 1000000),
+        )
+
+        self.assertGreater(larger, first)
+        self.assertGreater(slow, first)
+
+    def test_unbounded_duration_refused(self):
+        with self.assertRaises(worker.ResourceRefusal) as error:
+            worker.resource_duration(
+                10**18, 1024,
+            )
+
+        self.assertEqual(
+            error.exception.code,
+            'RESOURCE_TIME_BUDGET_EXCEEDED',
+        )
+
+    def test_insufficient_capacity_refused_before_checkpoint(self):
+        self.write_env()
+        self.write_installed_lock()
+
+        config = worker.load_config()
+        previous, _ = worker.read_installed_lock()
+        candidate, _ = make_lock(tag='v1.2.0')
+
+        def validate(docker, ref, dump, history, *,
+                     database_bytes, restore_timeout=None):
+            raise AssertionError('restore must not start')
+
+        with mock.patch.object(
+            worker, 'load_signed_module',
+            return_value={
+                'validate': validate,
+                'check_applied_migrations': mock.Mock(),
+            },
+        ), mock.patch.object(
+            worker, 'plan_update_resources',
+            side_effect=worker.ResourceRefusal(
+                'INSUFFICIENT_DISK_SPACE',
+                'fixture capacity refused',
+            ),
+        ), mock.patch.object(
+            worker, 'checkpoint_call',
+        ) as capture, mock.patch.object(
+            worker, 'compose',
+        ) as compose:
+            with self.assertRaises(worker.Refusal):
+                worker.capture_and_activate(
+                    config, FakeDeps(), (),
+                    previous, previous, b'fixture',
+                    candidate, config, {},
+                )
+
+        capture.assert_not_called()
+        compose.assert_not_called()
+
+        self.assertFalse(worker.checkpoint_intent().exists())
+
+        self.assertEqual(
+            self.read_status()['reasonCode'],
+            'INSUFFICIENT_DISK_SPACE',
+        )
+
+
+
+class RollbackRetentionTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+
+        self.write_env()
+        self.write_installed_lock()
+
+        self.config = worker.load_config()
+        self.deps = FakeDeps()
+        self.key = worker.load_public_key()
+
+    def completed_bundle(self, previous_tag, candidate_tag):
+        previous, previous_payload = make_lock(tag=previous_tag)
+        candidate, candidate_payload = make_lock(tag=candidate_tag)
+
+        identity = candidate['manifest_sha256']
+        before = previous['manifest_sha256']
+        backup_id = '20261203_102000_01234567'
+
+        stage = worker.update_work_dir(self.config) / identity
+        stage.mkdir(mode=0o700)
+
+        previous_root = stage / 'previous'
+
+        shutil.copytree(self.project, previous_root)
+
+        evidence = previous_root / worker.RELEASE_EVIDENCE_DIR
+
+        (evidence / 'release-lock.json').write_bytes(
+            previous_payload,
+        )
+
+        (evidence / 'release-lock.json.sig').write_text(
+            openssl_sign(previous_payload),
+        )
+
+        worker.write_private_file(
+            stage / 'runtime.env',
+            self.env_path.read_bytes(),
+        )
+
+        directory = worker.checkpoint_directory(identity)
+        names = worker.rollback_names(backup_id)
+
+        metadata = {
+            'format_version': '1',
+            'backup_id': backup_id,
+            'app_version': 'manifest:' + before,
+        }
+
+        for role in ('db_dump', 'storage_archive'):
+            data = (role + ':' + identity).encode()
+
+            worker.write_private_file(
+                directory / names[role], data,
+            )
+
+            metadata.update({
+                role: names[role],
+                role + '_size': len(data),
+                role + '_sha256': hashlib.sha256(data).hexdigest(),
+            })
+
+        payload = json.dumps(metadata).encode()
+
+        worker.write_private_file(
+            directory / names['meta'], payload,
+        )
+
+        worker.write_private_file(
+            directory / names['meta_sha256'],
+            (
+                hashlib.sha256(payload).hexdigest()
+                + '  ' + names['meta'] + '\n'
+            ).encode(),
+        )
+
+        worker.write_private_file(
+            directory / 'checkpoint.json',
+            json.dumps({
+                'format': 'homecloud-update-checkpoint-v1',
+                'installed_manifest_sha256': before,
+                'backup_id': backup_id,
+                'marker_identity': [1, 2],
+            }).encode(),
+        )
+
+        worker.record_verified_rollback(
+            self.config, identity, before, backup_id,
+        )
+
+        worker.write_installed_lock(candidate_payload)
+
+        active_evidence = (
+            self.project / worker.RELEASE_EVIDENCE_DIR
+        )
+
+        (active_evidence / 'release-lock.json').write_bytes(
+            candidate_payload,
+        )
+
+        (active_evidence / 'release-lock.json.sig').write_text(
+            openssl_sign(candidate_payload),
+        )
+
+        entry = {
+            'format': 'homecloud-update-bundle-v1',
+            'candidate': identity,
+            'previous': before,
+            'step': 'COMPLETE',
+            'backup_id': backup_id,
+        }
+
+        worker.advance_bundle(entry, 'COMPLETE')
+
+        worker.publish_status(
+            identity, 'INSTALLED', 'COMPLETE', self.deps,
+        )
+
+        return entry, directory, stage
+
+    def finish(self, entry):
+        worker.finish_completed_bundle(
+            self.config, self.deps, self.key, entry,
+        )
+
+    def cleanup(self):
+        worker.cleanup_retention(
+            self.config, self.deps, self.key,
+        )
+
+    def test_three_updates_keep_last_complete_rollback_kit(self):
+        ordinary = self.base / 'ordinary-backups'
+        ordinary.mkdir()
+        (ordinary / 'personal-backup').write_bytes(b'keep')
+
+        first, first_backup, first_stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+        self.finish(first)
+
+        self.assertTrue(first_backup.exists())
+        self.assertTrue((first_stage / 'previous').exists())
+
+        second, second_backup, second_stage = self.completed_bundle(
+            'v1.2.0', 'v1.3.0',
+        )
+
+        self.assertTrue(first_backup.exists())
+        self.finish(second)
+
+        self.assertFalse(first_backup.exists())
+        self.assertFalse(first_stage.exists())
+
+        third, third_backup, third_stage = self.completed_bundle(
+            'v1.3.0', 'v1.4.0',
+        )
+        self.finish(third)
+
+        self.assertFalse(second_backup.exists())
+        self.assertFalse(second_stage.exists())
+
+        self.assertTrue(third_backup.exists())
+        self.assertTrue((third_stage / 'previous').exists())
+        self.assertTrue((third_stage / worker.ROLLBACK_RUNTIME).exists())
+
+        registry = worker.read_retention_registry()
+
+        self.assertEqual(
+            registry['current']['candidate'],
+            third['candidate'],
+        )
+
+        self.assertEqual(registry['obsolete'], [])
+
+        self.assertEqual(
+            (ordinary / 'personal-backup').read_bytes(),
+            b'keep',
+        )
+
+    def test_interrupted_cleanup_resumes_without_losing_latest_kit(self):
+        first, first_backup, first_stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+        self.finish(first)
+
+        second, second_backup, second_stage = self.completed_bundle(
+            'v1.2.0', 'v1.3.0',
+        )
+
+        actual_rmtree = shutil.rmtree
+
+        target = first_backup.with_name(
+            '.prune-' + first_backup.name
+        )
+
+        def interrupted(path, *args, **kwargs):
+            path = Path(path)
+
+            # Do not intercept temporary directories used by
+            # OpenSSL or other unrelated filesystem operations.
+            if path != target:
+                return actual_rmtree(path, *args, **kwargs)
+
+            # Interrupt only the registered obsolete checkpoint.
+            victim = path / 'checkpoint.json'
+            victim.unlink()
+
+            raise SystemExit('interrupted during cleanup')
+
+        interrupted.avoids_symlink_attacks = True
+
+        with mock.patch.object(
+            shutil, 'rmtree', interrupted,
+        ):
+            with self.assertRaises(SystemExit):
+                self.finish(second)
+
+        registry = worker.read_retention_registry()
+
+        self.assertEqual(
+            registry['current']['candidate'],
+            second['candidate'],
+        )
+
+        self.assertEqual(
+            registry['obsolete'][0]['candidate'],
+            first['candidate'],
+        )
+
+        self.assertFalse(worker.journal_exists())
+
+        self.assertTrue(second_backup.exists())
+        self.assertTrue((second_stage / 'previous').exists())
+
+        self.assertTrue(first_backup.with_name(
+            '.prune-' + first_backup.name
+        ).exists())
+
+        self.cleanup()
+        self.cleanup()
+
+        self.assertFalse(first_backup.exists())
+        self.assertFalse(first_stage.exists())
+        self.assertTrue(second_backup.exists())
+        self.assertEqual(
+            worker.read_retention_registry()['obsolete'], [],
+        )
+
+    def test_crash_after_registry_commit_is_idempotent(self):
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+
+        with mock.patch.object(
+            worker, 'clear_journal',
+            side_effect=SystemExit('after registry commit'),
+        ):
+            with self.assertRaises(SystemExit):
+                self.finish(entry)
+
+        self.assertTrue(worker.journal_exists())
+
+        self.finish(entry)
+
+        self.assertFalse(worker.journal_exists())
+        self.assertTrue(directory.exists())
+        self.assertTrue((stage / 'previous').exists())
+        self.assertEqual(
+            worker.read_retention_registry()['obsolete'], [],
+        )
+
+    def test_foreign_file_blocks_cleanup(self):
+        first, old_backup, old_stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+        self.finish(first)
+
+        second, new_backup, new_stage = self.completed_bundle(
+            'v1.2.0', 'v1.3.0',
+        )
+
+        with mock.patch.object(
+            worker, 'retry_retention_cleanup',
+        ):
+            self.finish(second)
+
+        foreign = old_backup / 'unknown-backup'
+        foreign.write_bytes(b'foreign')
+
+        with self.assertRaises(worker.Refusal):
+            self.cleanup()
+
+        self.assertEqual(foreign.read_bytes(), b'foreign')
+        self.assertTrue(new_backup.exists())
+        self.assertTrue((new_stage / 'previous').exists())
+
+    def test_same_size_corruption_preserves_old_rollback_kit(self):
+        for role in ('db_dump', 'storage_archive'):
+            with self.subTest(role=role):
+                first, old_backup, old_stage = self.completed_bundle(
+                    'v1.1.0', 'v1.2.0',
+                )
+                self.finish(first)
+
+                second, new_backup, new_stage = self.completed_bundle(
+                    'v1.2.0', 'v1.3.0',
+                )
+
+                with mock.patch.object(
+                    worker, 'retry_retention_cleanup',
+                ):
+                    self.finish(second)
+
+                artifact = new_backup / worker.rollback_names(
+                    second['backup_id']
+                )[role]
+
+                original = artifact.read_bytes()
+
+                corrupted = bytes([original[0] ^ 1]) + original[1:]
+
+                artifact.write_bytes(corrupted)
+
+                self.assertEqual(
+                    artifact.stat().st_size, len(original),
+                )
+
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'content integrity mismatch',
+                ):
+                    self.cleanup()
+
+                self.assertTrue(old_backup.exists())
+                self.assertTrue(old_stage.exists())
+                self.assertTrue(new_backup.exists())
+                self.assertTrue(new_stage.exists())
+
+                registry = worker.read_retention_registry()
+
+                self.assertEqual(
+                    registry['current']['candidate'],
+                    second['candidate'],
+                )
+
+                self.assertEqual(
+                    registry['obsolete'][0]['candidate'],
+                    first['candidate'],
+                )
+
+                # Restore fixture contents and remove only the
+                # fixture-owned registry and trees before next case.
+                artifact.write_bytes(original)
+
+                self.cleanup()
+
+                worker.retention_registry_path().unlink()
+
+                shutil.rmtree(new_backup)
+                shutil.rmtree(new_stage)
+
+    def test_missing_latest_backup_prevents_old_cleanup(self):
+        first, old_backup, old_stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+        self.finish(first)
+
+        second, new_backup, new_stage = self.completed_bundle(
+            'v1.2.0', 'v1.3.0',
+        )
+
+        with mock.patch.object(
+            worker, 'retry_retention_cleanup',
+        ):
+            self.finish(second)
+
+        (new_backup / 'checkpoint.json').unlink()
+
+        with self.assertRaises((worker.Refusal, OSError)):
+            self.cleanup()
+
+        self.assertTrue(old_backup.exists())
+        self.assertTrue((old_stage / 'previous').exists())
+
+    def test_active_transaction_prevents_cleanup(self):
+        first, old_backup, old_stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+        self.finish(first)
+
+        second, new_backup, new_stage = self.completed_bundle(
+            'v1.2.0', 'v1.3.0',
+        )
+
+        with mock.patch.object(
+            worker, 'retry_retention_cleanup',
+        ):
+            self.finish(second)
+
+        worker.advance_bundle(second, 'DEPLOY')
+
+        with self.assertRaises(worker.Refusal):
+            self.cleanup()
+
+        self.assertTrue(old_backup.exists())
+        self.assertTrue(new_backup.exists())
+
+    def test_unknown_legacy_checkpoints_are_not_adopted(self):
+        legacy = worker.checkpoint_directory('f' * 64)
+
+        (legacy / 'legacy-backup').write_bytes(b'keep')
+
+        first, _, _ = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+        )
+        self.finish(first)
+
+        second, _, _ = self.completed_bundle(
+            'v1.2.0', 'v1.3.0',
+        )
+        self.finish(second)
+
+        self.assertEqual(
+            (legacy / 'legacy-backup').read_bytes(), b'keep',
+        )
+
+
+
 class CheckpointResumeTests(WorkerCase):
     def setUp(self):
         super().setUp()

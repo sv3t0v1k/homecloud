@@ -24,12 +24,23 @@ class ValidationTest(unittest.TestCase):
         self.dump = Path(self.directory.name) / 'checkpoint.sql.gz'
         self.dump.write_bytes(gzip.compress(b'SELECT 1;'))
         self.dump.chmod(0o600)
+
+        self.volume_root = (
+            Path(self.directory.name).resolve() / 'volumes'
+        )
+        self.volume_root.mkdir()
+        self.volume_data = self.volume_root / 'fixture' / '_data'
+        self.volume_data.mkdir(parents=True)
+
+        self.restore_timeout = None
+        self.restore_expires = False
         self.commands = []
         self.restore_fails = False
 
         def fake_disk_usage(location):
-            self.assertEqual(
-                Path(location), Path(self.directory.name)
+            self.assertIn(
+                Path(location),
+                (self.volume_root, self.volume_data),
             )
             return SimpleNamespace(free=8 * 1024**3)
 
@@ -49,7 +60,22 @@ class ValidationTest(unittest.TestCase):
             output = DIGEST.encode() + b'\n' + self.volumes
         elif command[0] == 'info':
             output = self.directory.name.encode() + bytes([10])
+        elif command[0] == 'inspect':
+            output = __import__('json').dumps([{
+                'Type': 'volume',
+                'Driver': 'local',
+                'Destination': '/var/lib/postgresql/data',
+                'Source': str(self.volume_data),
+            }]).encode()
+
         elif command[0] == 'exec' and command[1] == '-i':
+            self.restore_timeout = kwargs['timeout']
+
+            if self.restore_expires:
+                raise subprocess.TimeoutExpired(
+                    args, kwargs['timeout'],
+                )
+
             self.assertEqual(kwargs['stdin'].read(), self.dump.read_bytes())
             if self.restore_fails:
                 return subprocess.CompletedProcess(args, 1, b'', b'private dump output')
@@ -114,6 +140,38 @@ class ValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(self.module['ValidationError'], 'unexpected PostgreSQL image volumes'):
                 self.validate(DOCKER, IMAGE, self.dump, print, database_bytes=1048576)
         self.assertEqual(len(self.commands), 1)
+
+    def test_restore_budget_is_size_dependent(self):
+        budget = self.module['bounded_restore_timeout']
+
+        small = budget(1024**2, 1024**2)
+        large = budget(10 * 1024**3, 1024**2)
+
+        self.assertGreater(large, small)
+        self.assertGreater(small, 300)
+
+        self.assertEqual(
+            budget(1024**2, 1024**2, 3600), 3600,
+        )
+
+    def test_restore_timeout_preserves_cleanup(self):
+        self.restore_expires = True
+
+        with patch.object(
+            subprocess, 'run', side_effect=self.run_docker,
+        ):
+            with self.assertRaisesRegex(
+                self.module['ValidationError'],
+                'exceeded time budget',
+            ):
+                self.validate(
+                    DOCKER, IMAGE, self.dump, print,
+                    database_bytes=2 * 1024**3,
+                    restore_timeout=7200,
+                )
+
+        self.assertGreater(self.restore_timeout, 300)
+        self.assertEqual(self.commands[-1][0], 'rm')
 
     def test_unpinned_reference_refused_without_docker(self):
         with patch.object(subprocess, 'run') as command:

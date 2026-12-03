@@ -50,6 +50,9 @@ describe("UpdateInstallService — admission-only", () => {
 
   it.each([
     ["recognized code", "INCOMPATIBLE_DEPLOYMENT", "INCOMPATIBLE_DEPLOYMENT"],
+    ["insufficient capacity", "INSUFFICIENT_DISK_SPACE", "INSUFFICIENT_DISK_SPACE"],
+    ["resource measurement failure", "RESOURCE_CHECK_FAILED", "RESOURCE_CHECK_FAILED"],
+    ["resource time limit", "RESOURCE_TIME_BUDGET_EXCEEDED", "RESOURCE_TIME_BUDGET_EXCEEDED"],
     ["unrecognized diagnostic", "https://example.test/asset?token=private", undefined],
     ["legacy receipt", undefined, undefined],
   ])("exposes only a recognized reason code for a host refusal (%s)", async (_, reasonCode, exposed) => {
