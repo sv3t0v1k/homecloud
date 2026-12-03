@@ -116,3 +116,66 @@ jobs:
             "$RUNNER_TEMP/sec04-inventory.py" minimal-path
 
           echo SEC04_2_PUBLICATION_SCOPE_PROBE_PASS
+
+  minimization:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      - name: Remove unused standalone Node packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS \
+            /usr/bin/python3 -I -S \
+            scripts/ci/minimize-publication.py remove \
+            > "$RUNNER_TEMP/sec04-minimization.json"
+
+          cat "$RUNNER_TEMP/sec04-minimization.json"
+
+      - name: Verify absence on original and minimal PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          /usr/bin/python3 -I -S \
+            scripts/ci/minimize-publication.py verify
+
+          export PATH=/usr/bin:/bin
+
+          /usr/bin/python3 -I -S \
+            scripts/ci/minimize-publication.py verify
+
+          for tool in node npm npx corepack; do
+            if command -v "$tool"; then
+              echo "STOP: unexpected Node tool $tool"
+              exit 1
+            fi
+          done
+
+          for tool in python3 docker gh skopeo curl git \
+                      openssl tar readelf sha256sum; do
+            command -v "$tool"
+          done
+
+          python3 --version
+          docker --version
+          gh --version
+          skopeo --version
+          git --version
+          openssl version
+
+          echo SEC04_3A_MINIMAL_PUBLICATION_RUNTIME_PASS
+
+      - name: Verify provider artifact runtime after minimization
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sec04-minimization-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sec04-minimization.json
+          if-no-files-found: error
+          retention-days: 7
