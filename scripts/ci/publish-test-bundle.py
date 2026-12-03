@@ -349,12 +349,108 @@ def publish(manifest, signature):
     )
 
 
+def renewed_catalog(previous, now):
+    if previous is None:
+        return None
+
+    if previous['expiresAt'] > now + 7 * 86400:
+        return None
+
+    return {
+        **previous,
+        'sequence': max(now, previous['sequence'] + 1),
+        'issuedAt': now,
+        'expiresAt': now + 21 * 86400,
+    }
+
+
+def renew():
+    env = os.environ
+
+    authority = {
+        'commit': env['GITHUB_SHA'],
+        'ci': {
+            'run_id': env['GITHUB_RUN_ID'],
+            'attempt': env['GITHUB_RUN_ATTEMPT'],
+        },
+    }
+
+    verify_source_authority(authority)
+
+    public_der = BOOTSTRAP['trusted_test_public_key']()
+
+    def verify(raw, sig):
+        BOOTSTRAP['verify_signature'](
+            raw, sig, public_der,
+        )
+
+    head, tree, files = branch_state()
+
+    if 'test.json' not in files:
+        print('TEST_CATALOG_NOT_INITIALIZED')
+        return
+
+    previous, _ = CATALOG['parse_catalog'](
+        read_blob(files['test.json']),
+        verify, channel='test',
+        require_fresh=False,
+    )
+
+    now = int(time.time())
+    body = renewed_catalog(previous, now)
+
+    if body is None:
+        print('TEST_CATALOG_STILL_FRESH')
+        return
+
+    for entry in previous['entries']:
+        prefix = 'test/' + entry['tag'][5:] + '/'
+
+        lock, _ = BOOTSTRAP['verify_test_lock'](
+            read_blob(files[prefix + 'test-bundle.json']),
+            read_blob(files[prefix + 'test-bundle.json.sig']),
+            public_der,
+            entry['tag'],
+        )
+
+        require(
+            lock['manifest_sha256'] == entry['manifestSha256'],
+            'TEST renewal identity mismatch',
+        )
+
+    with tempfile.TemporaryDirectory() as directory:
+        public = Path(directory) / 'test-public.b64'
+        public.write_text(
+            base64.b64encode(public_der).decode() + '\n'
+        )
+
+        envelope = sign_catalog(body, public)
+
+        CATALOG['parse_catalog'](
+            envelope, verify, channel='test', now=now,
+        )
+
+    verify_source_authority(authority)
+
+    publish_files(head, tree, {'test.json': envelope})
+
+    print('HOMECLOUD_TEST_CATALOG_RENEWED', body['sequence'])
+
+
 if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--manifest', required=True, type=Path)
-    parser.add_argument('--signature', required=True, type=Path)
+    parser.add_argument('--manifest', type=Path)
+    parser.add_argument('--signature', type=Path)
+    parser.add_argument('--renew', action='store_true')
     args = parser.parse_args()
 
-    publish(args.manifest, args.signature)
+    if args.renew:
+        if args.manifest or args.signature:
+            parser.error('--renew cannot publish a new bundle')
+        renew()
+    else:
+        if not args.manifest or not args.signature:
+            parser.error('manifest and signature are required')
+        publish(args.manifest, args.signature)

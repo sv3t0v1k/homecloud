@@ -21,6 +21,7 @@ concurrency:
 
 jobs:
   publish:
+    if: ${{ github.ref == 'refs/heads/main' }}
     environment: homecloud-release-signing
     if: github.repository == 'sv3t0v1k/homecloud' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
@@ -38,3 +39,38 @@ jobs:
           RELEASE_SIGNING_PRIVATE_KEY_B64: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_B64 }}
           PUBLISH_TAG: ${{ github.event.release.tag_name || inputs.tag || '' }}
         run: python3 -B scripts/ci/publish-release-catalog.py
+
+  dispatch-test-renewal:
+    if: ${{ github.repository == 'sv3t0v1k/homecloud' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Request TEST catalogue renewal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --method POST \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/update-catalog.yml/dispatches" \
+            -f ref=test
+
+  renew-test:
+    if: ${{ github.repository == 'sv3t0v1k/homecloud' && github.ref == 'refs/heads/test' && github.ref_protected && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: homecloud-test-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Renew existing signed TEST catalogue only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_SIGNING_PRIVATE_KEY_B64: ${{ secrets.TEST_SIGNING_PRIVATE_KEY_B64 }}
+        run: python3 -B scripts/ci/publish-test-bundle.py --renew
