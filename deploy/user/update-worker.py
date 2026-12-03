@@ -1823,28 +1823,473 @@ def check_image_qualification(image, artifact):
             'candidate image identity differs from qualification')
 
 
-def qualify_staged_images(config, deps, lock, staged, refs):
-    is_test = lock.get('format') == 'homecloud-test-bundle-v1'
+OCI_MANIFEST_TYPES = (
+    'application/vnd.oci.image.manifest.v1+json',
+    'application/vnd.docker.distribution.manifest.v2+json',
+)
 
-    runtime = (
-        lock['runtime'] if is_test
-        else lock['production_qualification'].get('runtime', {})
+OCI_INDEX_TYPES = (
+    'application/vnd.oci.image.index.v1+json',
+    'application/vnd.docker.distribution.manifest.list.v2+json',
+)
+
+
+def runtime_qualification(lock):
+    if lock.get('format') == 'homecloud-test-bundle-v1':
+        return lock['runtime']
+
+    return lock['production_qualification']['runtime']
+
+
+def registry_document(deps, repository, digest, token):
+    require(
+        DIGEST.fullmatch(digest),
+        'invalid OCI manifest digest',
     )
 
-    for role, reference in refs.items():
-        artifact = 'postgres' if role == 'db' else role
+    status, _, payload = deps.http_get(
+        'https://ghcr.io/v2/' + repository
+        + '/manifests/' + digest,
+        {
+            'Authorization': 'Bearer ' + token,
+            'Accept': ', '.join(
+                OCI_MANIFEST_TYPES + OCI_INDEX_TYPES
+            ),
+        },
+    )
 
-        if is_test:
+    require(
+        status == 200 and 0 < len(payload) <= MAX_BODY
+        and 'sha256:' + hashlib.sha256(payload).hexdigest()
+            == digest,
+        'OCI manifest content digest mismatch',
+    )
+
+    document = json.loads(payload)
+
+    require(
+        type(document) is dict
+        and document.get('schemaVersion') == 2,
+        'invalid OCI manifest',
+    )
+
+    return document
+
+
+def registry_image_bytes(deps, reference, artifact):
+    repository, separator, digest = reference.partition('@')
+
+    require(
+        separator == '@'
+        and re.fullmatch(
+            r'ghcr\.io/[a-z0-9._/-]+', repository,
+        )
+        and DIGEST.fullmatch(digest),
+        'invalid qualified registry reference',
+    )
+
+    repository = repository[len('ghcr.io/'):]
+
+    platform = artifact['platform_digest']
+    configuration = artifact['config_digest']
+
+    require(
+        DIGEST.fullmatch(platform)
+        and DIGEST.fullmatch(configuration),
+        'invalid signed image qualification',
+    )
+
+    status, _, payload = deps.http_get(
+        'https://ghcr.io/token?service=ghcr.io&scope='
+        + urllib.request.quote(
+            'repository:' + repository + ':pull'
+        ),
+    )
+
+    require(
+        status == 200 and 0 < len(payload) <= MAX_BODY,
+        'registry authorization unavailable',
+    )
+
+    token = json.loads(payload)['token']
+
+    require(
+        type(token) is str and 0 < len(token) <= 65536,
+        'invalid registry authorization',
+    )
+
+    document = registry_document(
+        deps, repository, digest, token,
+    )
+
+    if document.get('mediaType') in OCI_INDEX_TYPES:
+        matches = [
+            item for item in document['manifests']
+            if item.get('platform', {}).get('os') == 'linux'
+            and item.get('platform', {}).get('architecture')
+                == 'amd64'
+        ]
+
+        require(
+            len(matches) == 1
+            and matches[0]['digest'] == platform,
+            'OCI platform differs from signed qualification',
+        )
+
+        document = registry_document(
+            deps, repository, platform, token,
+        )
+    else:
+        require(
+            digest == platform,
+            'OCI manifest differs from signed platform',
+        )
+
+    require(
+        document.get('mediaType') in OCI_MANIFEST_TYPES
+        and document['config']['digest'] == configuration,
+        'OCI configuration differs from signed qualification',
+    )
+
+    layers = document['layers']
+
+    require(
+        type(layers) is list and 0 < len(layers) <= 1024,
+        'invalid OCI layer inventory',
+    )
+
+    total = 0
+
+    for item in [document['config']] + layers:
+        require(
+            DIGEST.fullmatch(item['digest'])
+            and type(item['size']) is int
+            and item['size'] > 0
+            and not item.get('urls'),
+            'invalid OCI resource descriptor',
+        )
+
+        total += item['size']
+
+    return total
+
+
+def qualified_host_directory(path):
+    path = Path(path)
+
+    require(
+        path.is_absolute(),
+        'nonabsolute image storage path',
+    )
+
+    path = path.resolve(strict=True)
+
+    info = path.stat()
+
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == ROOT_UID
+        and not info.st_mode & 0o022,
+        'unqualified image storage directory',
+    )
+
+    return path
+
+
+def daemon_processes(name):
+    require(
+        sys.platform == 'linux',
+        'image storage qualification requires Linux',
+    )
+
+    result = []
+
+    for path in Path('/proc').iterdir():
+        if not path.name.isdigit():
+            continue
+
+        try:
+            if (
+                path.stat().st_uid == 0
+                and (path / 'comm').read_text().strip() == name
+            ):
+                result.append(path)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+    return result
+
+
+def containerd_storage_paths():
+    """Identify live metadata and overlayfs snapshotter stores.
+
+    Unknown/custom snapshotter topologies fail closed.
+    Do not guess /var/lib/containerd when the store is relocated.
+    """
+
+    stores = []
+
+    for process in daemon_processes('containerd'):
+        metadata = set()
+        snapshots = set()
+
+        for fd in (process / 'fd').iterdir():
+            try:
+                target = Path(os.readlink(fd))
+
+                if not target.is_absolute():
+                    continue
+
+                if (
+                    target.name == 'meta.db'
+                    and target.parent.name
+                        == 'io.containerd.metadata.v1.bolt'
+                ):
+                    collection = metadata
+
+                elif (
+                    target.name == 'metadata.db'
+                    and target.parent.name
+                        == 'io.containerd.snapshotter.v1.overlayfs'
+                ):
+                    collection = snapshots
+
+                else:
+                    continue
+
+                actual = target.stat()
+                opened = fd.stat()
+
+                require(
+                    (actual.st_dev, actual.st_ino)
+                        == (opened.st_dev, opened.st_ino),
+                    'containerd storage identity changed',
+                )
+
+                collection.add(
+                    qualified_host_directory(target.parent)
+                )
+
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+
+        if metadata or snapshots:
             require(
-                runtime[artifact]['reference'] == reference,
+                len(metadata) == 1 and len(snapshots) == 1,
+                'containerd storage topology is ambiguous',
+            )
+
+            metadata_root = next(iter(metadata))
+            snapshot_root = next(iter(snapshots))
+
+            content_root = qualified_host_directory(
+                metadata_root.parent
+                / 'io.containerd.content.v1.content'
+            )
+
+            stores.append((
+                content_root,
+                snapshot_root,
+                metadata_root,
+            ))
+
+    require(
+        len(stores) == 1,
+        'cannot uniquely confirm containerd image storage',
+    )
+
+    return stores[0]
+
+
+def docker_pull_storage(config, deps):
+    info = json.loads(check_output(
+        config, deps,
+        docker_prefix(config) + [
+            'info', '--format', '{{json .}}',
+        ],
+    ))
+
+    root = qualified_host_directory(info['DockerRootDir'])
+
+    require(
+        info.get('OSType') == 'linux',
+        'unsupported Docker host',
+    )
+
+    daemons = daemon_processes('dockerd')
+
+    require(
+        len(daemons) == 1,
+        'cannot uniquely confirm Docker daemon',
+    )
+
+    environment = (daemons[0] / 'environ').read_bytes()
+
+    overrides = [
+        item.split(b'=', 1)[1]
+        for item in environment.split(b'\0')
+        if item.startswith(b'DOCKER_TMPDIR=')
+    ]
+
+    require(
+        len(overrides) <= 1,
+        'ambiguous Docker temporary storage',
+    )
+
+    temporary = qualified_host_directory(
+        os.fsdecode(overrides[0])
+        if overrides and overrides[0]
+        else root / 'tmp'
+    )
+
+    driver = info.get('Driver')
+
+    if driver == 'overlay2':
+        return {
+            'temporary': temporary,
+            'unpacked': qualified_host_directory(
+                root / 'overlay2'
+            ),
+            'metadata': root,
+        }
+
+    driver_status = dict(info.get('DriverStatus') or [])
+
+    require(
+        driver == 'overlayfs'
+        and driver_status.get('driver-type')
+            == 'io.containerd.snapshotter.v1',
+        'unsupported Docker image storage driver',
+    )
+
+    content, snapshots, metadata = containerd_storage_paths()
+
+    return {
+        'temporary': temporary,
+        'content': content,
+        'unpacked': snapshots,
+        'metadata': metadata,
+        'docker': root,
+    }
+
+
+def check_pull_capacity(config, deps, image_sizes):
+    if not image_sizes:
+        return
+
+    try:
+        paths = docker_pull_storage(config, deps)
+
+        compressed = sum(image_sizes)
+
+        require(
+            compressed > 0,
+            'invalid OCI capacity estimate',
+        )
+
+        # Registry descriptors describe compressed bytes.
+        # Budget full downloads (even shared layers), plus a
+        # conservative unpacking allowance, never cache savings.
+        unpacked = max(
+            8 * compressed,
+            len(image_sizes) * GIB,
+        )
+
+        requirements = [
+            ('docker-download', paths['temporary'],
+             compressed, 4096),
+            ('docker-unpack', paths['unpacked'],
+             unpacked, 100000 * len(image_sizes)),
+            ('docker-metadata', paths['metadata'],
+             256 * MIB, 4096),
+        ]
+
+        if 'content' in paths:
+            requirements.append((
+                'containerd-content', paths['content'],
+                compressed, 4096,
+            ))
+
+        if 'docker' in paths:
+            requirements.append((
+                'docker-runtime', paths['docker'],
+                256 * MIB, 4096,
+            ))
+
+        check_capacity(requirements)
+
+    except ResourceRefusal:
+        raise
+
+    except Exception:
+        raise ResourceRefusal(
+            'RESOURCE_CHECK_FAILED',
+            'Docker/containerd image capacity not confirmed',
+        ) from None
+
+
+def qualify_staged_images(config, deps, lock, staged, refs):
+    """Installation only: qualify all downloads before first pull."""
+
+    runtime = runtime_qualification(lock)
+    pending = []
+
+    for role, reference in refs.items():
+        artifact = runtime[
+            'postgres' if role == 'db' else role
+        ]
+
+        if lock.get('format') == 'homecloud-test-bundle-v1':
+            require(
+                artifact['reference'] == reference,
                 'TEST runtime reference differs from signed bundle',
             )
+
         try:
-            observed = inspect_candidate_image(config, deps, reference)
+            observed = inspect_candidate_image(
+                config, deps, reference,
+            )
         except Refusal:
-            compose(staged, deps, 'pull', role)
-            observed = inspect_candidate_image(config, deps, reference)
-        check_image_qualification(observed, runtime.get(artifact, {}))
+            try:
+                size = registry_image_bytes(
+                    deps, reference, artifact,
+                )
+            except Exception:
+                raise ResourceRefusal(
+                    'RESOURCE_CHECK_FAILED',
+                    'signed OCI capacity evidence unavailable',
+                ) from None
+
+            pending.append((
+                role, reference, artifact, size,
+            ))
+        else:
+            check_image_qualification(observed, artifact)
+
+    # Refusal here must precede any pull.
+    check_pull_capacity(
+        config, deps, [item[3] for item in pending],
+    )
+
+    for index, item in enumerate(pending):
+        role, reference, artifact, _ = item
+
+        if index:
+            # Account for actual storage consumption by prior pulls.
+            check_pull_capacity(
+                config, deps,
+                [item[3] for item in pending[index:]],
+            )
+
+        compose(staged, deps, 'pull', role)
+
+        observed = inspect_candidate_image(
+            config, deps, reference,
+        )
+
+        # Preserve the signed digest/configuration verification.
+        check_image_qualification(observed, artifact)
+
 
 
 def check_staged_postgres(config, deps, compatibility, refs):
@@ -1958,41 +2403,340 @@ def activate_bundle(config, deps, public_der, entry):
     publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
 
 
-def retain_rolled_back_checkpoint(entry):
-    """Preserve rollback evidence without blocking a new attempt."""
-    identity = entry['candidate']
+
+FAILED_RETENTION_FORMAT = 'homecloud-failed-retention-v1'
+
+
+def failed_retention_path():
+    return BASE_DIR / 'status' / 'failed-retention.json'
+
+
+def read_failed_retention():
+    path = failed_retention_path()
+
+    if not path.exists():
+        require(
+            not path.is_symlink(),
+            'unsafe failed retention registry',
+        )
+
+        return {
+            'format': FAILED_RETENTION_FORMAT,
+            'pending': None,
+            'kept': [],
+            'obsolete': [],
+        }
+
+    registry = read_json_root(
+        path, 0o600, ROOT_GID, MAX_BODY,
+    )
+
+    require(
+        set(registry) == {
+            'format', 'pending', 'kept', 'obsolete',
+        }
+        and registry['format'] == FAILED_RETENTION_FORMAT
+        and type(registry['kept']) is list
+        and len(registry['kept']) <= 3
+        and type(registry['obsolete']) is list
+        and len(registry['obsolete']) <= 3,
+        'invalid failed retention registry',
+    )
+
+    records = registry['kept'] + registry['obsolete']
+
+    if registry['pending'] is not None:
+        records = records + [registry['pending']]
+
+    for record in records:
+        require(
+            type(record) is dict
+            and set(record) == {
+                'candidate', 'previous', 'kind', 'name',
+                'backup_id', 'verified', 'tree',
+            }
+            and all(
+                type(record[key]) is str
+                and HASH.fullmatch(record[key])
+                for key in ('candidate', 'previous')
+            )
+            and record['candidate'] != record['previous']
+            and record['kind'] in ('capture', 'rollback')
+            and type(record['verified']) is bool
+            and type(record['name']) is str
+            and re.fullmatch(
+                r'\.retained-' + record['candidate']
+                + r'-(?:[a-f0-9]{16}|'
+                  r'[0-9]{8}_[0-9]{6}_[a-f0-9]{8})',
+                record['name'],
+            )
+            and type(record['tree']) is dict
+            and '.' in record['tree'],
+            'invalid failed checkpoint record',
+        )
+
+        if record['backup_id'] is not None:
+            rollback_names(record['backup_id'])
+
+            require(
+                record['name'] ==
+                    '.retained-' + record['candidate']
+                    + '-' + record['backup_id'],
+                'failed backup identity differs from path',
+            )
+        else:
+            require(
+                not record['verified'],
+                'incomplete backup cannot be verified',
+            )
+
+    require(
+        len({record['name'] for record in records})
+            == len(records),
+        'duplicate failed retention record',
+    )
+
+    return registry
+
+
+def write_failed_retention(registry):
+    write_private_file(
+        failed_retention_path(),
+        canonical(registry).encode(),
+    )
+
+
+def pending_failed_checkpoint(entry, kind):
+    record = read_failed_retention()['pending']
+
+    if record is None:
+        return None
+
+    require(
+        record['candidate'] == entry['candidate']
+        and record['previous'] == entry['previous']
+        and record['kind'] == kind,
+        'foreign pending failed checkpoint',
+    )
+
+    return record
+
+
+def retain_failed_checkpoint(entry, backup_id, kind):
+    """Durably register exact ownership BEFORE directory rename."""
+
+    registry = read_failed_retention()
+
     root = BASE_DIR / 'checkpoints'
 
     verify_deployment_directory(root, evidence=True)
 
-    source = root / identity
-    retained = root / (
-        '.retained-' + identity + '-' + entry['backup_id']
-    )
+    source = root / entry['candidate']
+
+    record = pending_failed_checkpoint(entry, kind)
+
+    if record is None:
+        require(
+            not registry['obsolete'],
+            'previous failed checkpoint cleanup incomplete',
+        )
+
+        if backup_id is not None:
+            rollback_names(backup_id)
+
+        sequence = backup_id or os.urandom(8).hex()
+
+        name = '.retained-' + entry['candidate'] + '-' + sequence
+
+        target = root / name
+
+        require(
+            not target.exists() and not target.is_symlink(),
+            'failed checkpoint retention conflict',
+        )
+
+        verified = False
+
+        proof = source / ROLLBACK_PROOF
+
+        if proof.exists():
+            evidence = read_json_root(
+                proof, 0o600, ROOT_GID, 4096,
+            )
+
+            require(
+                backup_id is not None
+                and evidence['candidate'] == entry['candidate']
+                and evidence['previous'] == entry['previous']
+                and evidence['backup_id'] == backup_id,
+                'failed checkpoint verification proof differs',
+            )
+
+            verified = True
+
+        record = {
+            'candidate': entry['candidate'],
+            'previous': entry['previous'],
+            'kind': kind,
+            'backup_id': backup_id,
+            'name': name,
+            'verified': verified,
+            'tree': retention_tree(source),
+        }
+
+        # The operation journal still exists. Do not remove any
+        # retained data while this registration is pending.
+        registry['pending'] = record
+
+        write_failed_retention(registry)
+
+    else:
+        require(
+            record['backup_id'] == backup_id,
+            'pending failed backup identity changed',
+        )
+
+    target = root / record['name']
 
     require(
-        not source.is_symlink() and not retained.is_symlink(),
-        'unsafe checkpoint retention path',
+        not source.is_symlink() and not target.is_symlink(),
+        'unsafe failed checkpoint path',
     )
 
     if source.exists():
-        verify_deployment_directory(source, evidence=True)
-
         require(
-            not retained.exists(),
-            'checkpoint retention conflict',
+            not target.exists()
+            and retention_tree(source) == record['tree'],
+            'failed checkpoint source changed',
         )
 
-        os.rename(source, retained)
+        os.rename(source, target)
         fsync_dir(root)
+
     else:
-        # Resume after interruption following the durable rename.
         require(
-            retained.exists(),
-            'rollback checkpoint unavailable',
+            target.exists(),
+            'registered failed checkpoint missing',
         )
 
-    verify_deployment_directory(retained, evidence=True)
+    require(
+        retention_tree(target) == record['tree'],
+        'retained failed checkpoint changed',
+    )
+
+
+def cleanup_failed_retention():
+    """Only under the normal shared and local operation locks."""
+
+    registry = read_failed_retention()
+
+    if registry['pending'] is None and not registry['obsolete']:
+        return
+
+    require(
+        not journal_exists()
+        and not checkpoint_intent().exists(),
+        'active operation prevents failed retention cleanup',
+    )
+
+    assert_no_foreign_operation()
+
+    root = BASE_DIR / 'checkpoints'
+
+    verify_deployment_directory(root, evidence=True)
+
+    pending = registry['pending']
+
+    if pending is not None:
+        require(
+            not registry['obsolete'],
+            'ambiguous failed retention cleanup',
+        )
+
+        require(
+            retention_tree(root / pending['name'])
+                == pending['tree'],
+            'pending retained checkpoint changed',
+        )
+
+        records = registry['kept'] + [pending]
+
+        protected = {records[-1]['name']}
+
+        complete = [
+            record for record in records
+            if record['backup_id'] is not None
+        ]
+
+        verified = [
+            record for record in records
+            if record['verified']
+        ]
+
+        if complete:
+            protected.add(complete[-1]['name'])
+
+        if verified:
+            protected.add(verified[-1]['name'])
+
+        registry['kept'] = [
+            record for record in records
+            if record['name'] in protected
+        ]
+
+        registry['obsolete'] = [
+            record for record in records
+            if record['name'] not in protected
+        ]
+
+        registry['pending'] = None
+
+        # Publish new protected set before any deletion.
+        write_failed_retention(registry)
+
+    for record in registry['kept']:
+        directory = root / record['name']
+
+        require(
+            retention_tree(directory) == record['tree'],
+            'protected failed checkpoint changed',
+        )
+
+        if record['verified']:
+            rollback_metadata(
+                directory,
+                record['previous'],
+                record['backup_id'],
+                verify_bytes=True,
+            )
+
+    for record in registry['obsolete']:
+        remove_registered_tree(
+            root / record['name'], record['tree'],
+        )
+
+    registry['obsolete'] = []
+
+    write_failed_retention(registry)
+
+    print('FAILED_RETENTION_CLEANUP_COMPLETE')
+
+
+def retry_failed_retention_cleanup():
+    try:
+        cleanup_failed_retention()
+    except Exception:
+        print(
+            'FAILED_RETENTION_CLEANUP_PENDING',
+            file=sys.stderr,
+        )
+
+
+def retain_rolled_back_checkpoint(entry):
+    retain_failed_checkpoint(
+        entry, entry['backup_id'], 'rollback',
+    )
+
 
 
 def rollback_unstarted_bundle(config, deps, public_der, entry):
@@ -2096,6 +2840,7 @@ def rollback_unstarted_bundle(config, deps, public_der, entry):
     )
 
     clear_journal()
+    retry_failed_retention_cleanup()
 
 
 def recover_bundle(config, deps):
@@ -2132,6 +2877,7 @@ def recover_bundle(config, deps):
             assert_runtime_identity(config, installed)
             retain_rolled_back_checkpoint(entry)
             clear_journal()
+            retry_failed_retention_cleanup()
             return True
 
         if status.get('status') == 'INSTALLED' and status.get('manifestSha256') == entry['candidate']:
@@ -2271,18 +3017,34 @@ def recover_checkpoint(
     installed, _ = read_installed_lock()
     deployment, _ = verify_local_deployment(config, deps, key)
     require(installed['manifest_sha256'] == entry['previous'], 'checkpoint installed identity changed')
-    directory = checkpoint_directory(identity)
     try:
-        if (directory / 'checkpoint.json').exists() or (directory / 'capture.json').exists():
-            receipt = checkpoint_call(config, key, deployment, installed, descriptors, identity, 'recover')
-            sequence = receipt['backup_id'] or os.urandom(8).hex()
-            retained = directory.with_name('.retained-' + identity + '-' + sequence)
-            require(not retained.exists(), 'checkpoint retention conflict')
-            os.rename(directory, retained)
-            fsync_dir(directory.parent)
-        else:
+        registered = pending_failed_checkpoint(entry, 'capture')
+
+        if registered is not None:
+            # Recovery had already succeeded before registration.
+            # Finish the same rename, never create a second record.
             assert_no_foreign_operation()
+            retain_failed_checkpoint(
+                entry, registered['backup_id'], 'capture',
+            )
             smoke(config, deps, installed)
+
+        else:
+            directory = checkpoint_directory(identity)
+
+            if ((directory / 'checkpoint.json').exists()
+                    or (directory / 'capture.json').exists()):
+                receipt = checkpoint_call(
+                    config, key, deployment, installed,
+                    descriptors, identity, 'recover',
+                )
+
+                retain_failed_checkpoint(
+                    entry, receipt['backup_id'], 'capture',
+                )
+            else:
+                assert_no_foreign_operation()
+                smoke(config, deps, installed)
         publish_status(
             identity, 'STOP', 'ROLLBACK',
             deps, 'BACKUP_FAILED',
@@ -2291,6 +3053,8 @@ def recover_checkpoint(
     except Exception:
         publish_status(identity, 'MANUAL_RECOVERY_REQUIRED', 'RECOVER', deps, 'RECOVERY_REQUIRED')
         raise RecoveryRequired('checkpoint capture interrupted') from None
+
+    retry_failed_retention_cleanup()
     return True
 
 
@@ -2314,6 +3078,7 @@ def install_signed_bundle(config, deps, descriptors, identity, installed):
         reason = 'INCOMPATIBLE_DEPLOYMENT'
         publish_status(identity, 'RUNNING', 'STAGE_DEPLOYMENT', deps)
         candidate, _, _, staged, refs, _ = stage_release(config, deps, key, deployment, installed, entry)
+        cleanup_failed_retention()
         qualify_staged_images(config, deps, candidate, staged, refs)
         check_staged_postgres(config, deps, compatibility, refs)
     except Exception as error:
@@ -3305,6 +4070,7 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
         )['check_applied_migrations']
 
         cleanup_retention(config, deps, key)
+        cleanup_failed_retention()
 
         plan = plan_update_resources(
             config, deps, identity, staged,
@@ -3457,6 +4223,7 @@ def migrate_legacy_bundle(deps, source):
         })
         compatibility = load_signed_module(staged, candidate, 'update-compatibility.py')
         check_applied_history(config, deps, compatibility, installed)
+        cleanup_failed_retention()
         qualify_staged_images(config, deps, candidate, staged, refs)
         check_staged_postgres(config, deps, compatibility, refs)
 
@@ -3508,8 +4275,9 @@ def refresh_release_candidate(deps):
             else:
                 lock, _, _, staged, refs, appended = stage_release(
                     config, deps, key, deployment, installed, entry)
-                qualify_staged_images(config, deps, lock, staged, refs)
-                check_staged_postgres(config, deps, compatibility, refs)
+                # Discovery verifies signed deployment metadata.
+                # OCI download and PostgreSQL runtime qualification
+                # require an explicit installation request.
                 receipt['status'] = 'available'
                 receipt['available'] = {
                     'version': lock['tag'], 'gitSha': lock['commit'],
@@ -3843,6 +4611,9 @@ def archive(deps):
             if not recover_bundle(config, deps):
                 recover_transaction(config, deps)
             return
+
+        if failed_retention_path().exists():
+            retry_failed_retention_cleanup()
 
         if retention_registry_path().exists():
             retry_retention_cleanup(

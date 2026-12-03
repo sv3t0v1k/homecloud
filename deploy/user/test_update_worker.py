@@ -3548,6 +3548,388 @@ class RollbackRetentionTests(WorkerCase):
 
 
 
+
+class H041ImageTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+
+        self.write_env()
+        self.write_installed_lock()
+
+        self.config = worker.load_config()
+        self.deps = FakeDeps()
+        self.candidate, _ = make_lock(tag='v1.2.0')
+
+        self.artifact = {
+            'platform_digest': 'sha256:' + 'a' * 64,
+            'config_digest': 'sha256:' + 'b' * 64,
+        }
+
+        self.refs = {
+            'backend': OLD_BACKEND,
+            'frontend': OLD_FRONTEND,
+        }
+
+    def test_background_refresh_never_qualifies_or_pulls_images(self):
+        previous, _ = worker.read_installed_lock()
+
+        previous = {
+            **previous,
+            'source_files': {
+                path: 'a' * 64
+                for path in worker.UPGRADE_PATHS
+            },
+        }
+
+        entry = {
+            'tag': self.candidate['tag'],
+            'manifestSha256': self.candidate['manifest_sha256'],
+        }
+
+        with mock.patch.multiple(
+            worker,
+            read_installed_lock=mock.Mock(
+                return_value=(previous, b'fixture'),
+            ),
+            verify_local_deployment=mock.Mock(
+                return_value=(previous, b'fixture'),
+            ),
+            active_channel=mock.Mock(return_value='release'),
+            verify_recovery_runtime=mock.Mock(
+                return_value=('fixture', 'a' * 64),
+            ),
+            verify_recovery_services=mock.Mock(),
+            check_deployment_compatibility=mock.Mock(),
+            load_signed_module=mock.Mock(return_value={}),
+            check_applied_history=mock.Mock(),
+            load_release_catalog=mock.Mock(return_value={
+                'expiresAt': int(NOW.timestamp()) + 300,
+            }),
+            highest_release=mock.Mock(return_value=entry),
+            stage_release=mock.Mock(return_value=(
+                self.candidate, b'fixture', self.project,
+                self.config, self.refs, [],
+            )),
+            qualify_staged_images=mock.Mock(),
+            check_staged_postgres=mock.Mock(),
+            compose=mock.Mock(),
+        ):
+            worker.refresh_release_candidate(self.deps)
+
+            worker.qualify_staged_images.assert_not_called()
+            worker.check_staged_postgres.assert_not_called()
+            worker.compose.assert_not_called()
+
+        receipt = json.loads(
+            (self.base / 'status' / 'release-candidate.json')
+            .read_bytes()
+        )
+
+        self.assertEqual(receipt['status'], 'available')
+
+    def test_capacity_refusal_precedes_first_pull(self):
+        for code in (
+            'INSUFFICIENT_DISK_SPACE',
+            'RESOURCE_CHECK_FAILED',
+        ):
+            with self.subTest(code=code):
+                with mock.patch.multiple(
+                    worker,
+                    runtime_qualification=mock.Mock(
+                        return_value={
+                            role: self.artifact
+                            for role in self.refs
+                        },
+                    ),
+                    inspect_candidate_image=mock.Mock(
+                        side_effect=worker.Refusal('not present'),
+                    ),
+                    registry_image_bytes=mock.Mock(
+                        return_value=worker.MIB,
+                    ),
+                    check_pull_capacity=mock.Mock(
+                        side_effect=worker.ResourceRefusal(
+                            code, 'fixture refusal',
+                        ),
+                    ),
+                    compose=mock.Mock(),
+                ):
+                    with self.assertRaises(worker.ResourceRefusal):
+                        worker.qualify_staged_images(
+                            self.config, self.deps,
+                            self.candidate, self.config,
+                            self.refs,
+                        )
+
+                    worker.compose.assert_not_called()
+
+                    worker.check_pull_capacity.assert_called_once_with(
+                        self.config, self.deps,
+                        [worker.MIB, worker.MIB],
+                    )
+
+    def test_pull_preserves_signed_image_identity_check(self):
+        observed = {
+            'Os': 'linux',
+            'Architecture': 'amd64',
+            'Id': 'sha256:' + 'f' * 64,
+        }
+
+        with mock.patch.multiple(
+            worker,
+            runtime_qualification=mock.Mock(
+                return_value={'backend': self.artifact},
+            ),
+            inspect_candidate_image=mock.Mock(
+                side_effect=[
+                    worker.Refusal('not present'), observed,
+                ],
+            ),
+            registry_image_bytes=mock.Mock(
+                return_value=worker.MIB,
+            ),
+            check_pull_capacity=mock.Mock(),
+            compose=mock.Mock(),
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'image identity differs',
+            ):
+                worker.qualify_staged_images(
+                    self.config, self.deps,
+                    self.candidate, self.config,
+                    {'backend': OLD_BACKEND},
+                )
+
+            worker.compose.assert_called_once_with(
+                self.config, self.deps, 'pull', 'backend',
+            )
+
+    def test_unknown_storage_topology_fails_closed(self):
+        with mock.patch.object(
+            worker, 'docker_pull_storage',
+            side_effect=worker.Refusal('ambiguous storage'),
+        ):
+            with self.assertRaises(worker.ResourceRefusal) as error:
+                worker.check_pull_capacity(
+                    self.config, self.deps, [worker.MIB],
+                )
+
+        self.assertEqual(
+            error.exception.code, 'RESOURCE_CHECK_FAILED',
+        )
+
+    def test_containerd_and_download_space_combined(self):
+        with mock.patch.object(
+            worker, 'docker_pull_storage',
+            return_value={
+                'temporary': '/docker/tmp',
+                'content': '/containerd/content',
+                'unpacked': '/containerd/snapshots',
+                'metadata': '/containerd/metadata',
+                'docker': '/docker',
+            },
+        ), mock.patch.object(
+            worker, 'disk_sample',
+            return_value=(1, 10 * worker.GIB, 1000000),
+        ):
+            with self.assertRaises(worker.ResourceRefusal) as error:
+                worker.check_pull_capacity(
+                    self.config, self.deps, [worker.GIB],
+                )
+
+        self.assertEqual(
+            error.exception.code, 'INSUFFICIENT_DISK_SPACE',
+        )
+
+
+class H041FailedRetentionTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+        self.write_env()
+        self.write_installed_lock()
+
+        self.entry = {
+            'candidate': 'a' * 64,
+            'previous': 'b' * 64,
+        }
+
+    def attempt(self, payload):
+        directory = worker.checkpoint_directory(
+            self.entry['candidate'],
+        )
+
+        worker.write_private_file(
+            directory / 'capture.json', payload,
+        )
+
+        worker.write_private_file(
+            worker.checkpoint_intent(),
+            worker.canonical(self.entry).encode(),
+        )
+
+        worker.retain_failed_checkpoint(
+            self.entry, None, 'capture',
+        )
+
+        registry = worker.read_failed_retention()
+
+        retained = (
+            directory.parent / registry['pending']['name']
+        )
+
+        worker.clear_checkpoint_intent()
+
+        return retained
+
+    def test_repeated_failures_are_bounded(self):
+        unknown = worker.checkpoint_directory(
+            'f' * 64,
+        ).with_name('.retained-unknown')
+
+        unknown.mkdir(mode=0o700)
+
+        (unknown / 'unrelated').write_bytes(b'keep')
+
+        ordinary = self.base / 'backups'
+        ordinary.mkdir()
+
+        (ordinary / 'personal').write_bytes(b'keep')
+
+        protected = worker.checkpoint_directory('c' * 64)
+
+        (protected / 'successful-backup').write_bytes(b'keep')
+
+        previous = None
+
+        for index in range(5):
+            current = self.attempt(str(index).encode())
+
+            worker.cleanup_failed_retention()
+
+            if previous is not None:
+                self.assertFalse(previous.exists())
+
+            self.assertTrue(current.exists())
+            previous = current
+
+        registry = worker.read_failed_retention()
+
+        self.assertEqual(len(registry['kept']), 1)
+        self.assertEqual(registry['obsolete'], [])
+
+        self.assertTrue(protected.exists())
+        self.assertEqual(
+            (unknown / 'unrelated').read_bytes(), b'keep',
+        )
+        self.assertEqual(
+            (ordinary / 'personal').read_bytes(), b'keep',
+        )
+
+    def test_active_intent_blocks_cleanup(self):
+        retained = self.attempt(b'fixture')
+
+        worker.write_private_file(
+            worker.checkpoint_intent(),
+            worker.canonical(self.entry).encode(),
+        )
+
+        with self.assertRaises(worker.Refusal):
+            worker.cleanup_failed_retention()
+
+        self.assertTrue(retained.exists())
+
+    def test_interrupted_cleanup_resumes(self):
+        first = self.attempt(b'first')
+
+        worker.cleanup_failed_retention()
+
+        second = self.attempt(b'second')
+
+        quarantine = first.with_name(
+            '.prune-' + first.name,
+        )
+
+        original_rmtree = shutil.rmtree
+
+        def interrupted(path, *args, **kwargs):
+            if Path(path) != quarantine:
+                return original_rmtree(path, *args, **kwargs)
+
+            (quarantine / 'capture.json').unlink()
+
+            raise SystemExit('interrupted failed cleanup')
+
+        interrupted.avoids_symlink_attacks = True
+
+        with mock.patch.object(
+            shutil, 'rmtree', interrupted,
+        ):
+            with self.assertRaises(SystemExit):
+                worker.cleanup_failed_retention()
+
+        self.assertTrue(second.exists())
+        self.assertTrue(quarantine.exists())
+
+        worker.cleanup_failed_retention()
+        worker.cleanup_failed_retention()
+
+        self.assertFalse(quarantine.exists())
+        self.assertTrue(second.exists())
+
+        self.assertEqual(
+            worker.read_failed_retention()['obsolete'], [],
+        )
+
+    def test_registered_rename_resumes_idempotently(self):
+        directory = worker.checkpoint_directory(
+            self.entry['candidate'],
+        )
+
+        worker.write_private_file(
+            directory / 'capture.json', b'fixture',
+        )
+
+        worker.write_private_file(
+            worker.checkpoint_intent(),
+            worker.canonical(self.entry).encode(),
+        )
+
+        with mock.patch.object(
+            os, 'rename',
+            side_effect=SystemExit('before rename'),
+        ):
+            with self.assertRaises(SystemExit):
+                worker.retain_failed_checkpoint(
+                    self.entry, None, 'capture',
+                )
+
+        registered = worker.read_failed_retention()['pending']
+
+        self.assertTrue(directory.exists())
+
+        worker.retain_failed_checkpoint(
+            self.entry, None, 'capture',
+        )
+
+        worker.retain_failed_checkpoint(
+            self.entry, None, 'capture',
+        )
+
+        self.assertEqual(
+            worker.read_failed_retention()['pending'],
+            registered,
+        )
+
+        worker.clear_checkpoint_intent()
+        worker.cleanup_failed_retention()
+
+        self.assertEqual(
+            len(worker.read_failed_retention()['kept']), 1,
+        )
+
+
+
 class CheckpointResumeTests(WorkerCase):
     def setUp(self):
         super().setUp()
