@@ -146,16 +146,43 @@ def deployment_paths(lock):
     return USER_DEPLOYMENT_PATHS + upgrade
 
 
-def catalogue_entry(fetch=real_fetch, channel='release'):
+def catalogue_entry(
+    fetch=real_fetch, channel='release', *,
+    test_public_der=None,
+):
     catalog = runpy.run_path(str(Path(__file__).with_name('release-catalog.py')))
     asset = CATALOG_ASSET if channel == 'release' else CATALOG_BASE + 'test.json'
+    if channel == 'test':
+        if (
+            not isinstance(test_public_der, bytes)
+            or len(test_public_der) != 44
+            or not test_public_der.startswith(
+                bytes.fromhex('302a300506032b6570032100')
+            )
+            or test_public_der == trusted_public_key()
+        ):
+            raise Failure('TEST требует отдельный доверенный ключ')
+
+        public_der = test_public_der
+
+    elif channel == 'release':
+        public_der = trusted_public_key()
+
+    else:
+        raise Failure('недопустимый канал поставки')
+
     document, _ = catalog['parse_catalog'](
         fetch(asset),
-        lambda raw, signature: verify_signature(raw, signature, trusted_public_key()),
+        lambda raw, signature: verify_signature(
+            raw, signature, public_der,
+        ),
         channel=channel, now=int(time.time()),
     )
     if not document['entries']:
         raise Failure('нет опубликованной подписанной поставки')
+    if channel == 'test':
+        return document['entries'][0]
+
     def version(entry):
         match = TAG_RE.fullmatch(entry['tag'])
         if match is None:
@@ -644,7 +671,61 @@ def read_evidence_file(directory_fd, name, limit, mode=0o600):
         return content
 
 
-def verify_local_release(destination):
+def verify_test_lock(
+    payload, signature, public_der, expected_tag=None,
+):
+    if not payload or len(payload) > MAX_LOCK_BYTES:
+        raise Failure('TEST: недопустимый размер манифеста')
+
+    if not signature or len(signature) > 4096:
+        raise Failure('TEST: недопустимый размер подписи')
+
+    if (
+        not isinstance(public_der, bytes)
+        or len(public_der) != 44
+        or not public_der.startswith(
+            bytes.fromhex('302a300506032b6570032100')
+        )
+        or public_der == trusted_public_key()
+    ):
+        raise Failure('TEST требует отдельный доверенный ключ')
+
+    verify_signature(
+        payload, signature.decode('ascii'), public_der,
+    )
+
+    catalog = runpy.run_path(
+        str(Path(__file__).with_name('release-catalog.py'))
+    )
+
+    try:
+        lock = json.loads(
+            payload.decode('utf-8'),
+            object_pairs_hook=catalog['json_object'],
+        )
+
+        catalog['validate_test_bundle'](
+            lock,
+            required_sources=(
+                USER_DEPLOYMENT_PATHS + UPGRADE_PATHS
+            ),
+        )
+
+    except (ValueError, KeyError, TypeError,
+            catalog['CatalogInvalid']) as error:
+        raise Failure(
+            'TEST: подписанный манифест отклонён'
+        ) from error
+
+    if expected_tag is not None and lock['tag'] != expected_tag:
+        raise Failure('TEST: манифест относится к другой поставке')
+
+    return lock, images_from_lock(lock)
+
+
+def verify_local_release(
+    destination, *, test_public_der=None,
+):
     directory = os.path.join(destination, EVIDENCE_DIR)
 
     try:
@@ -664,8 +745,18 @@ def verify_local_release(destination):
         finally:
             os.close(descriptor)
 
-        lock, images = verify_release_lock(payload, signature)
-        verify_local_layout(destination, deployment_paths(lock))
+        if test_public_der is None:
+            lock, images = verify_release_lock(
+                payload, signature,
+            )
+        else:
+            lock, images = verify_test_lock(
+                payload, signature, test_public_der,
+            )
+
+        verify_local_layout(
+            destination, deployment_paths(lock),
+        )
         verify_local_deployment_hashes(destination, lock)
 
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
@@ -706,6 +797,71 @@ def fetch_signed(tag, destination, fetch=real_fetch, *, expected_identity=None, 
 
     if verified != {'tag': tag, 'images': images}:
         raise Failure('локальное доказательство RELEASE изменилось')
+
+    return verified
+
+
+def fetch_signed_test(
+    tag, destination, public_der, *,
+    expected_identity, fetch=real_fetch,
+):
+    """Fetch exact TEST evidence from an immutable commit path."""
+
+    assert_trusted_release_destination(destination)
+
+    if not re.fullmatch(r'test-[a-f0-9]{40}', tag):
+        raise Failure('TEST: неверный идентификатор поставки')
+
+    if not HEX64_RE.fullmatch(expected_identity):
+        raise Failure('TEST: неверная идентичность каталога')
+
+    commit = tag[5:]
+    base = CATALOG_BASE + 'test/' + commit + '/'
+
+    payload = fetch(base + 'test-bundle.json')
+    signature = fetch(base + 'test-bundle.json.sig')
+
+    lock, images = verify_test_lock(
+        payload, signature, public_der, tag,
+    )
+
+    if lock['manifest_sha256'] != expected_identity:
+        raise Failure('TEST: каталог и манифест различаются')
+
+    paths = deployment_paths(lock)
+
+    if not all(path in paths for path in UPGRADE_PATHS):
+        raise Failure('TEST: неполный механизм обновления')
+
+    # Never resolve TEST source from a mutable branch.
+    tarball = fetch(CODELOAD + commit)
+
+    with tarfile.open(
+        fileobj=io.BytesIO(tarball), mode='r:gz'
+    ) as archive:
+        members = release_member_map(archive)
+
+        # The TEST signing key does not replace RELEASE trust.
+        verify_archive_public_key(
+            archive, members, trusted_public_key(),
+        )
+
+        verify_source_tree(archive, members, lock)
+
+        extract_release(
+            archive, members, destination, paths,
+        )
+
+    save_release_evidence(
+        destination, payload, signature,
+    )
+
+    verified = verify_local_release(
+        destination, test_public_der=public_der,
+    )
+
+    if verified != {'tag': tag, 'images': images}:
+        raise Failure('TEST: локальное доказательство изменилось')
 
     return verified
 

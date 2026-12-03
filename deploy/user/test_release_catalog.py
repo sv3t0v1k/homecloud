@@ -122,6 +122,35 @@ class CatalogTests(unittest.TestCase):
             self.load(test)
         self.assertEqual(self.load(test, channel='test')['entries'], [TEST])
 
+    def test_release_tag_is_rejected_in_test_catalogue(self):
+        with self.assertRaises(catalog.CatalogInvalid):
+            self.load(
+                signed_catalog(channel='test', entries=[RELEASE]),
+                channel='test',
+            )
+
+    def test_test_catalogue_refuses_ambiguous_candidates(self):
+        another = {
+            'tag': 'test-' + 'e' * 40,
+            'manifestSha256': 'f' * 64,
+        }
+
+        with self.assertRaises(catalog.CatalogInvalid):
+            self.load(
+                signed_catalog(
+                    channel='test',
+                    entries=[TEST, another],
+                ),
+                channel='test',
+            )
+
+    def test_empty_test_catalogue_supports_revocation(self):
+        result = self.load(
+            signed_catalog(channel='test', entries=[]),
+            channel='test',
+        )
+        self.assertEqual(result['entries'], [])
+
     def test_catalogue_rejects_bad_signed_values(self):
         for values in ({'sequence': True}, {'sequence': 2**53},
                        {'issuedAt': NOW + 301}, {'expiresAt': NOW + 31 * 86400},

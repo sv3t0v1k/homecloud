@@ -7,6 +7,7 @@ Each channel has a separate cache path under a trusted local directory.
 import base64
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -106,6 +107,13 @@ def parse_catalog(envelope_bytes, verify, *, channel, now=None, require_fresh=Tr
     entries = catalog['entries']
     require(type(entries) is list and len(entries) <= MAX_ENTRIES,
             'catalogue entries are invalid')
+    # TEST publishes one current commit, not a version history.
+    require(
+        channel != 'test' or len(entries) <= 1,
+        'TEST catalogue must identify one current commit',
+    )
+    tag_pattern = RELEASE_TAG if channel == 'release' else TEST_TAG
+
     tags = set()
     identities = set()
     for entry in entries:
@@ -113,7 +121,7 @@ def parse_catalog(envelope_bytes, verify, *, channel, now=None, require_fresh=Tr
                 'catalogue entry fields are invalid')
         tag, identity = entry['tag'], entry['manifestSha256']
         require(type(tag) is str and len(tag) <= 64
-                and (RELEASE_TAG.fullmatch(tag) or (channel == 'test' and TEST_TAG.fullmatch(tag))),
+                and tag_pattern.fullmatch(tag),
                 'catalogue entry tag is invalid')
         require(type(identity) is str and HASH.fullmatch(identity),
                 'catalogue entry identity is invalid')
@@ -212,3 +220,185 @@ def load_catalog(fetch, verify, cache_path, *, channel, now):
             return catalog
     except OSError as error:
         raise CatalogInvalid('catalogue cache cannot be accessed safely') from error
+
+
+def validate_test_bundle(value, *, required_sources=()):
+    """Validate TEST evidence without claiming RELEASE qualification."""
+
+    require(
+        type(value) is dict and set(value) == {
+            'format', 'channel', 'tag', 'commit',
+            'repository', 'platform', 'images', 'runtime',
+            'source_files', 'schema_migrations', 'ci',
+            'test_manifest_sha256', 'deployment_status',
+            'manifest_sha256',
+        },
+        'invalid TEST bundle fields',
+    )
+
+    commit = value['commit']
+
+    require(
+        value['format'] == 'homecloud-test-bundle-v1'
+        and value['channel'] == 'test'
+        and type(commit) is str
+        and re.fullmatch(r'[a-f0-9]{40}', commit)
+        and value['tag'] == 'test-' + commit
+        and value['repository'] == 'sv3t0v1k/homecloud'
+        and value['platform'] == 'linux/amd64'
+        and value['deployment_status'] == 'NOT_DEPLOYED',
+        'invalid TEST bundle identity',
+    )
+
+    ci = value['ci']
+
+    require(
+        type(ci) is dict
+        and set(ci) == {'run_id', 'attempt', 'workflow'}
+        and ci['workflow'] == 'ci-v2-fast.yml'
+        and all(
+            type(ci[key]) is str
+            and re.fullmatch(r'[1-9][0-9]*', ci[key])
+            for key in ('run_id', 'attempt')
+        ),
+        'invalid TEST publication identity',
+    )
+
+    sources = value['source_files']
+
+    require(
+        type(sources) is dict
+        and bool(sources)
+        and set(required_sources).issubset(sources)
+        and all(
+            type(path) is str
+            and '\\' not in path
+            and all(part not in ('', '.', '..')
+                    for part in path.split('/'))
+            and type(checksum) is str
+            and HASH.fullmatch(checksum)
+            for path, checksum in sources.items()
+        ),
+        'invalid TEST source contract',
+    )
+
+    prefix = 'backend/src/migrations/'
+    history = []
+
+    for path in sorted(sources):
+        if not path.startswith(prefix):
+            continue
+
+        match = re.fullmatch(
+            r'([1-9][0-9]{12})-([A-Za-z][A-Za-z0-9]*)[.]ts',
+            path[len(prefix):],
+        )
+
+        require(match is not None, 'invalid TEST migration source')
+
+        stamp, name = match.groups()
+        history.append((stamp, name + stamp))
+
+    require(
+        bool(history)
+        and len({row[0] for row in history}) == len(history)
+        and value['schema_migrations'] == [
+            row[1] for row in history
+        ],
+        'invalid TEST migration history',
+    )
+
+    digest = re.compile(r'sha256:[a-f0-9]{64}')
+    reference = re.compile(
+        r'ghcr[.]io/sv3t0v1k/[a-z0-9/_-]+@sha256:[a-f0-9]{64}'
+    )
+
+    images = value['images']
+    runtime = value['runtime']
+
+    require(
+        type(images) is dict
+        and set(images) == {'backend', 'frontend'}
+        and type(runtime) is dict
+        and set(runtime) == {
+            'backend', 'frontend', 'postgres', 'ingress'
+        },
+        'incomplete TEST runtime',
+    )
+
+    for role, artifact in runtime.items():
+        require(
+            type(artifact) is dict
+            and set(artifact) == {
+                'reference', 'platform_digest', 'config_digest'
+            }
+            and type(artifact['reference']) is str
+            and reference.fullmatch(artifact['reference'])
+            and all(
+                type(artifact[key]) is str
+                and digest.fullmatch(artifact[key])
+                for key in ('platform_digest', 'config_digest')
+            ),
+            'invalid TEST runtime artifact',
+        )
+
+        if role in ('postgres', 'ingress'):
+            require(
+                artifact['reference'].rsplit('@', 1)[1]
+                == artifact['platform_digest'],
+                'TEST support image is not platform pinned',
+            )
+
+    for role, image in images.items():
+        repository = 'ghcr.io/' + value['repository'] + '/' + role
+
+        require(
+            type(image) is dict
+            and set(image) == {
+                'repository', 'digest', 'platform_digest',
+                'statement_digest', 'revision', 'version',
+            }
+            and image['repository'] == repository
+            and image['revision'] == commit
+            and image['version'] == value['tag']
+            and all(
+                type(image[key]) is str
+                and digest.fullmatch(image[key])
+                for key in (
+                    'digest', 'platform_digest', 'statement_digest'
+                )
+            ),
+            'invalid TEST application image',
+        )
+
+        require(
+            runtime[role]['reference']
+            == repository + '@' + image['digest']
+            and runtime[role]['platform_digest']
+            == image['platform_digest'],
+            'TEST image evidence mismatch',
+        )
+
+    require(
+        type(value['test_manifest_sha256']) is str
+        and HASH.fullmatch(value['test_manifest_sha256']),
+        'missing original TEST manifest identity',
+    )
+
+    body = {
+        key: item for key, item in value.items()
+        if key != 'manifest_sha256'
+    }
+
+    identity = hashlib.sha256(
+        json.dumps(
+            body, sort_keys=True, separators=(',', ':')
+        ).encode()
+    ).hexdigest()
+
+    require(
+        value['manifest_sha256'] == identity,
+        'TEST bundle checksum mismatch',
+    )
+
+    return value

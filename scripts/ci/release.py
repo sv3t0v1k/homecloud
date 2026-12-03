@@ -336,18 +336,27 @@ def read_key_b64(path, label):
     return base64.b64decode(text, validate=True)
 
 
-def sign_lock(args):
+def sign_lock(
+    args, *, private_env='RELEASE_SIGNING_PRIVATE_KEY_B64'
+):
     """Подписывает release-lock приватным ключом из окружения и сразу
     проверяет подпись репозиторным публичным ключом: несовпадение пары
     или отсутствие секрета блокирует публикацию (fail-closed)."""
     lock = Path(args.lock).resolve()
     require(lock.is_file(), 'release-lock не найден: ' + str(lock))
     public_der = read_key_b64(args.public_key, 'публичный ключ релизов')
-    private_b64 = os.environ.get('RELEASE_SIGNING_PRIVATE_KEY_B64', '').strip()
+    require(
+        private_env in (
+            'RELEASE_SIGNING_PRIVATE_KEY_B64',
+            'TEST_SIGNING_PRIVATE_KEY_B64',
+        ),
+        'Неизвестный контекст подписи',
+    )
+    private_b64 = os.environ.get(private_env, '').strip()
     require(bool(private_b64),
-            'RELEASE_SIGNING_PRIVATE_KEY_B64 не задан: без подписи релиз не публикуется')
+            private_env + ' не задан: без подписи поставка не публикуется')
     require(bool(re.fullmatch(r'[A-Za-z0-9+/=]+', private_b64)),
-            'RELEASE_SIGNING_PRIVATE_KEY_B64: неверный формат base64')
+            private_env + ': неверный формат base64')
     private_der = base64.b64decode(private_b64, validate=True)
     openssl = openssl_binary()
     with tempfile.TemporaryDirectory() as directory:
