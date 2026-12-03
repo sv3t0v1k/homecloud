@@ -17,6 +17,7 @@ function mockUpdateLifecycle() {
     version: 'test-new',
     status: 'NO_JOB',
     phase: null as string | null,
+    reasonCode: undefined as string | undefined,
     statusUnavailable: false,
   }
 
@@ -53,6 +54,7 @@ function mockUpdateLifecycle() {
         manifestSha256:
           state.status === 'NO_JOB' ? null : state.manifest,
         phase: state.phase,
+        reasonCode: state.reasonCode,
         updatedAt: 'now',
       }
     }
@@ -458,6 +460,38 @@ describe('UpdatesSection', () => {
     expect(screen.getByRole('button', {
       name: 'Установить test-new',
     })).toBeInTheDocument()
+  })
+
+  it('explains host preparation and refusal using safe receipt codes', async () => {
+    vi.useFakeTimers()
+    const state = mockUpdateLifecycle()
+    state.status = 'RUNNING'
+    state.phase = 'STAGE_DEPLOYMENT'
+
+    render(<UpdatesSection />)
+    await advancePolling(0)
+    expect(screen.getByText('Выполняется: Подготовка файлов поставки.')).toBeInTheDocument()
+
+    state.status = 'STOP'
+    state.phase = 'PREPARATION'
+    state.reasonCode = 'INCOMPATIBLE_DEPLOYMENT'
+    await advancePolling(3000)
+    expect(screen.getByText(/Поставка несовместима с конфигурацией этого хоста/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Установить test-new' })).not.toBeInTheDocument()
+
+    state.reasonCode = 'https://example.test/asset?token=private'
+    await advancePolling(3000)
+    expect(screen.queryByText(/token=private/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Поставка несовместима/)).not.toBeInTheDocument()
+  })
+
+  it('reports restoration after installation has been rolled back', async () => {
+    const state = mockUpdateLifecycle()
+    state.status = 'STOP'
+    state.phase = 'ROLLBACK'
+    render(<UpdatesSection />)
+    expect(await screen.findByText(/Хост восстановил предыдущую версию/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Установить test-new' })).not.toBeInTheDocument()
   })
 
   it('does not offer installation while the host status needs review', async () => {

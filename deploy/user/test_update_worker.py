@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2163,6 +2164,7 @@ class InstallTests(WorkerCase):
         self.assertEqual(self.read_env(), before)
         self.assertEqual(deps.compose_calls, [])
         self.assertEqual(self.read_status()['status'], 'STOP')
+        self.assertEqual(self.read_status()['reasonCode'], 'DEPLOYMENT_INTEGRITY')
 
     def test_extra_deployment_file_blocks_update(self):
         self.write_env()
@@ -2202,6 +2204,7 @@ class InstallTests(WorkerCase):
         self.assertEqual(self.read_env(), before)
         self.assertEqual(deps.compose_calls, [])
         self.assertEqual(self.read_status()['status'], 'STOP')
+        self.assertEqual(self.read_status()['reasonCode'], 'INCOMPATIBLE_DEPLOYMENT')
 
     def test_installer_only_changes_allow_image_update(self):
         self.write_env()
@@ -2705,6 +2708,397 @@ class InstallTests(WorkerCase):
         with self.assertRaises(worker.Refusal):
             worker.install(FakeDeps())
         self.assertFalse((self.base / 'status' / 'current.json').exists())
+
+
+class ImageQualificationTests(unittest.TestCase):
+    def setUp(self):
+        self.artifact = {'config_digest': 'sha256:' + 'c' * 64,
+                         'platform_digest': 'sha256:' + 'd' * 64}
+        self.image = {'Id': self.artifact['config_digest'], 'Os': 'linux', 'Architecture': 'amd64'}
+
+    def test_classic_store_uses_config_digest(self):
+        worker.check_image_qualification(self.image, self.artifact)
+
+    def test_containerd_store_uses_exact_signed_platform_manifest(self):
+        self.image['Id'] = self.artifact['platform_digest']
+        self.image['Descriptor'] = {'digest': self.image['Id'], 'mediaType': 'application/vnd.oci.image.manifest.v1+json'}
+        worker.check_image_qualification(self.image, self.artifact)
+
+        self.image['Descriptor']['digest'] = 'sha256:' + 'e' * 64
+        with self.assertRaises(worker.Refusal):
+            worker.check_image_qualification(self.image, self.artifact)
+
+    def test_rejects_other_platform_even_with_qualified_digest(self):
+        self.image['Architecture'] = 'arm64'
+        with self.assertRaises(worker.Refusal):
+            worker.check_image_qualification(self.image, self.artifact)
+
+
+class BundleActivationTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+        self.write_env()
+        with self.env_path.open('a') as stream:
+            stream.write('COMPOSE_PROJECT_NAME=homecloud-user\n')
+        self.write_installed_lock()
+        self.config = worker.load_config()
+        self.old, _ = worker.read_installed_lock()
+        self.candidate, self.payload = make_lock(tag='v1.2.0')
+        identity = self.candidate['manifest_sha256']
+        self.stage = worker.update_work_dir(self.config) / identity
+        self.stage.mkdir(mode=0o700)
+        self.pending = self.stage / 'repo'
+        shutil.copytree(self.project, self.pending)
+        evidence = self.pending / worker.RELEASE_EVIDENCE_DIR
+        (evidence / 'release-lock.json').write_bytes(self.payload)
+        (evidence / 'release-lock.json.sig').write_text(openssl_sign(self.payload))
+        self.journal = {
+            'format': 'homecloud-update-bundle-v1',
+            'candidate': identity,
+            'previous': self.old['manifest_sha256'],
+            'backup_id': '20261203_102000_01234567',
+        }
+        worker.advance_bundle(self.journal, 'DEPLOY')
+        self.checkpoint = worker.checkpoint_directory(identity)
+        (self.checkpoint / 'checkpoint.json').write_text('{}')
+        self.deps = FakeDeps()
+
+    def test_interruption_after_moving_previous_bundle_resumes_signed_candidate(self):
+        actual_rename = os.rename
+
+        def stop_after_previous_is_retained(source, target):
+            actual_rename(source, target)
+            raise SystemExit('simulated interruption after rename')
+
+        with mock.patch.object(worker, 'compose'), mock.patch('os.rename', stop_after_previous_is_retained):
+            with self.assertRaises(SystemExit):
+                worker.recover_bundle(self.config, self.deps)
+
+        self.assertFalse(self.project.exists())
+        self.assertTrue((self.stage / 'previous').is_dir())
+        self.assertTrue(self.pending.is_dir())
+
+        with mock.patch.object(worker, 'compose') as compose, \
+                mock.patch.object(worker, 'verify_recovery_services'), \
+                mock.patch.object(worker, 'load_signed_module'), \
+                mock.patch.object(worker, 'check_applied_history'), \
+                mock.patch.object(worker, 'smoke'):
+            self.assertTrue(worker.recover_bundle(self.config, self.deps))
+
+        self.assertEqual([call.args[-1] for call in compose.call_args_list], ['db', 'frontend', 'ingress'])
+        self.assertEqual(worker.read_installed_lock()[1], self.payload)
+        self.assertEqual(self.read_status()['status'], 'INSTALLED')
+        self.assertFalse(worker.journal_exists())
+        self.assertIn('OTHER_KEY=keep', self.read_env())
+
+    def test_core_verification_failure_never_starts_ingress_or_commits_lock(self):
+        def verify(config, deps, installed, project, roles=()):
+            if roles == ('db', 'backend', 'frontend'):
+                raise worker.Refusal('test failure while checking core services')
+
+        with mock.patch.object(worker, 'compose') as compose, \
+                mock.patch.object(worker, 'verify_recovery_services', side_effect=verify), \
+                mock.patch.object(worker, 'load_signed_module'), \
+                mock.patch.object(worker, 'check_applied_history'):
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+        self.assertFalse(any(call.args[2] == 'up' and call.args[-1] == 'ingress'
+                             for call in compose.call_args_list))
+        self.assertEqual(worker.read_installed_lock()[0]['manifest_sha256'], self.old['manifest_sha256'])
+        self.assertEqual(self.read_status()['status'], 'MANUAL_RECOVERY_REQUIRED')
+        self.assertEqual(worker.read_bundle_journal()['step'], 'INGRESS')
+
+
+    def test_final_health_failure_preserves_previous_installed_lock(self):
+        with mock.patch.object(worker, 'compose'), \
+                mock.patch.object(worker, 'verify_recovery_services'), \
+                mock.patch.object(worker, 'load_signed_module'), \
+                mock.patch.object(worker, 'check_applied_history'), \
+                mock.patch.object(
+                    worker, 'smoke',
+                    side_effect=worker.Refusal('final health failure')
+                ):
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+        installed, _ = worker.read_installed_lock()
+        self.assertEqual(
+            installed['manifest_sha256'],
+            self.old['manifest_sha256']
+        )
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED'
+        )
+        self.assertTrue(worker.journal_exists())
+
+
+
+    def test_pre_database_failure_restores_previous_deployment(self):
+        actual_switch = worker.switch_images
+
+        def fail_candidate_switch(config, lock):
+            result = actual_switch(config, lock)
+            if lock['manifest_sha256'] == self.candidate['manifest_sha256']:
+                raise worker.Refusal('failure before candidate database')
+            return result
+
+        with mock.patch.object(
+                worker, 'switch_images',
+                side_effect=fail_candidate_switch,
+        ), mock.patch.object(worker, 'compose') as compose, \
+                mock.patch.object(worker, 'verify_recovery_services'), \
+                mock.patch.object(worker, 'smoke'):
+
+            self.assertTrue(
+                worker.recover_bundle(self.config, self.deps)
+            )
+
+        self.assertTrue(self.project.is_dir())
+        self.assertFalse((self.stage / 'previous').exists())
+
+        installed, _ = worker.read_installed_lock()
+        self.assertEqual(
+            installed['manifest_sha256'],
+            self.old['manifest_sha256'],
+        )
+
+        worker.assert_runtime_identity(self.config, self.old)
+
+        self.assertEqual(self.read_status()['status'], 'STOP')
+        self.assertEqual(self.read_status()['phase'], 'ROLLBACK')
+        self.assertFalse(worker.journal_exists())
+
+        self.assertFalse(any(
+            call.args[2] == 'up' and call.args[-1] == 'db'
+            for call in compose.call_args_list
+        ))
+
+    def test_rollback_retains_checkpoint_and_allows_new_capture(self):
+        actual_switch = worker.switch_images
+
+        def fail_candidate(config, lock):
+            result = actual_switch(config, lock)
+
+            if lock['manifest_sha256'] == self.candidate['manifest_sha256']:
+                raise worker.Refusal('candidate activation failed')
+
+            return result
+
+        with mock.patch.object(
+                worker, 'switch_images', side_effect=fail_candidate,
+        ), mock.patch.object(worker, 'compose'), \
+                mock.patch.object(worker, 'verify_recovery_services'), \
+                mock.patch.object(worker, 'smoke'):
+
+            self.assertTrue(
+                worker.recover_bundle(self.config, self.deps)
+            )
+
+        self.assertFalse(self.checkpoint.exists())
+
+        retained = self.checkpoint.with_name(
+            '.retained-' + self.journal['candidate']
+            + '-' + self.journal['backup_id']
+        )
+
+        self.assertTrue((retained / 'checkpoint.json').is_file())
+
+        fresh = worker.checkpoint_directory(
+            self.journal['candidate']
+        )
+
+        self.assertEqual(list(fresh.iterdir()), [])
+        self.assertTrue((retained / 'checkpoint.json').is_file())
+
+    def test_terminal_rollback_is_not_executed_twice(self):
+        worker.advance_bundle(self.journal, 'ROLLBACK_DEPLOY')
+
+        with mock.patch.object(worker, 'compose'), \
+                mock.patch.object(worker, 'verify_recovery_services'), \
+                mock.patch.object(worker, 'smoke'), \
+                mock.patch.object(
+                    worker, 'clear_journal',
+                    side_effect=SystemExit('interrupted after receipt'),
+                ):
+
+            with self.assertRaises(SystemExit):
+                worker.recover_bundle(self.config, self.deps)
+
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(self.read_status()['status'], 'STOP')
+
+        with mock.patch.object(worker, 'compose') as compose:
+            self.assertTrue(
+                worker.recover_bundle(self.config, self.deps)
+            )
+
+        compose.assert_not_called()
+        self.assertFalse(worker.journal_exists())
+
+    def test_pre_database_rollback_failure_retains_journal(self):
+        with mock.patch.object(
+                worker, 'switch_images',
+                side_effect=worker.Refusal('runtime write failed'),
+        ), mock.patch.object(worker, 'compose'), \
+                mock.patch.object(worker, 'verify_recovery_services'), \
+                mock.patch.object(worker, 'smoke'):
+
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+        self.assertEqual(
+            worker.read_bundle_journal()['step'],
+            'ROLLBACK_DEPLOY',
+        )
+
+        self.assertTrue(worker.journal_exists())
+
+    def test_database_boundary_never_automatically_restores_old_bundle(self):
+        worker.advance_bundle(self.journal, 'DATABASE')
+
+        with mock.patch.object(
+                worker, 'activate_bundle',
+                side_effect=worker.Refusal('database startup failed'),
+        ), mock.patch.object(
+                worker, 'rollback_unstarted_bundle',
+        ) as rollback:
+
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+        rollback.assert_not_called()
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+
+
+class CheckpointResumeTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+        self.write_env()
+        self.write_installed_lock()
+        self.config = worker.load_config()
+        self.previous, _ = worker.read_installed_lock()
+        self.candidate, _ = make_lock(tag='v1.2.0')
+        self.identity = self.candidate['manifest_sha256']
+        self.deps = FakeDeps()
+
+        worker.write_private_file(
+            worker.checkpoint_intent(),
+            worker.canonical({
+                'candidate': self.identity,
+                'previous': self.previous['manifest_sha256'],
+            }).encode(),
+        )
+
+        self.directory = worker.checkpoint_directory(
+            self.identity
+        )
+
+        (self.directory / 'capture.json').write_text('{}')
+
+        self.write_receipt(
+            status='MANUAL_RECOVERY_REQUIRED',
+            phase='RECOVER',
+            identity=self.identity,
+        )
+
+    def test_timer_does_not_repeat_failed_checkpoint_recovery(self):
+        with mock.patch.object(
+                worker, 'checkpoint_call',
+        ) as recover:
+
+            self.assertTrue(
+                worker.recover_checkpoint(
+                    self.config, self.deps, (),
+                )
+            )
+
+        recover.assert_not_called()
+        self.assertTrue(worker.checkpoint_intent().exists())
+
+    def test_resume_recovers_checkpoint_without_bundle_journal(self):
+        self.assertFalse(worker.journal_exists())
+
+        with mock.patch.object(
+                worker, 'checkpoint_call',
+                return_value={
+                    'backup_id': '20261203_102000_01234567',
+                },
+        ) as recover:
+
+            worker.main(['resume'], deps=self.deps)
+
+        recover.assert_called_once()
+        self.assertEqual(recover.call_args.args[-1], 'recover')
+
+        self.assertFalse(worker.checkpoint_intent().exists())
+        self.assertFalse(worker.journal_exists())
+
+        self.assertEqual(self.read_status()['status'], 'STOP')
+        self.assertEqual(self.read_status()['phase'], 'ROLLBACK')
+
+        self.assertEqual(
+            worker.read_installed_lock()[0]['manifest_sha256'],
+            self.previous['manifest_sha256'],
+        )
+
+    def test_foreign_receipt_cannot_resume_checkpoint(self):
+        self.write_receipt(
+            status='MANUAL_RECOVERY_REQUIRED',
+            phase='RECOVER',
+            identity='f' * 64,
+        )
+
+        with mock.patch.object(
+                worker, 'checkpoint_call',
+        ) as recover:
+
+            with self.assertRaises(worker.Refusal):
+                worker.main(['resume'], deps=self.deps)
+
+        recover.assert_not_called()
+        self.assertTrue(worker.checkpoint_intent().exists())
+
+    def test_interruption_after_terminal_receipt_preserves_intent(self):
+        with mock.patch.object(
+                worker, 'checkpoint_call',
+                return_value={
+                    'backup_id': '20261203_102000_01234567',
+                },
+        ), mock.patch.object(
+                worker, 'clear_checkpoint_intent',
+                side_effect=SystemExit('simulated interruption'),
+        ):
+
+            with self.assertRaises(SystemExit):
+                worker.main(['resume'], deps=self.deps)
+
+        self.assertEqual(self.read_status()['status'], 'STOP')
+        self.assertTrue(worker.checkpoint_intent().exists())
+
+        with mock.patch.object(worker, 'smoke'), \
+                mock.patch.object(worker, 'checkpoint_call') as recover:
+
+            self.assertTrue(
+                worker.recover_checkpoint(
+                    self.config, self.deps, (),
+                )
+            )
+
+        recover.assert_not_called()
+        self.assertFalse(worker.checkpoint_intent().exists())
+
 
 
 class BootstrapTests(WorkerCase):

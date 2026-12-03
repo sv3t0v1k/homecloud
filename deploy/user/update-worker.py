@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -39,6 +40,7 @@ from datetime import datetime, timezone, timedelta
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
 PUBLIC_KEY_PATH = Path('/etc/homecloud/release-public.b64')
 TOKEN_PATH = Path('/etc/homecloud/github-token')
+WORKER_PATH = Path('/usr/local/sbin/homecloud-user-update')
 BASE_DIR = Path('/var/lib/homecloud-update')
 ROOT_UID = 0
 ROOT_GID = 0
@@ -51,9 +53,26 @@ TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.(
 BASE64 = re.compile(r'[A-Za-z0-9+/=]+\Z')
 STATUS_FORMAT = 'homecloud-update-status-v1'
 REQUEST_FORMAT = 'homecloud-update-request-v1'
+REASON_CODES = frozenset({
+    'DISCOVERY_UNAVAILABLE', 'CATALOG_INVALID', 'CANDIDATE_CHANGED',
+    'DEPLOYMENT_INTEGRITY', 'INCOMPATIBLE_DEPLOYMENT',
+    'INCOMPATIBLE_MIGRATIONS', 'BACKUP_FAILED', 'HEALTH_CHECK_FAILED',
+    'RECOVERY_REQUIRED', 'UPDATE_FAILED',
+})
 STALE_MINUTES = 30
 MAX_BODY = 2 * 1024 * 1024
 ASSET_HOSTS = ('release-assets.githubusercontent.com', 'objects.githubusercontent.com')
+REPOSITORY = 'sv3t0v1k/homecloud'
+RELEASE_ASSETS = 'https://github.com/' + REPOSITORY + '/releases/download/'
+CATALOG_ASSETS = {
+    channel: 'https://raw.githubusercontent.com/' + REPOSITORY
+    + '/homecloud-update-catalog/' + channel + '.json'
+    for channel in ('release', 'test')
+}
+UPGRADE_PATHS = (
+    'deploy/user/release-catalog.py', 'deploy/user/update-compatibility.py',
+    'deploy/user/update-backup.py', 'deploy/user/update-db-checkpoint.py',
+)
 
 
 USER_DEPLOYMENT_PATHS = (
@@ -167,9 +186,12 @@ def fsync_dir(path):
         os.close(descriptor)
 
 
-def publish_status(identity, status, phase, deps):
+def publish_status(identity, status, phase, deps, reason_code=None):
     value = {'format': STATUS_FORMAT, 'status': status, 'manifestSha256': identity,
              'phase': phase, 'updatedAt': deps.now().isoformat()}
+    if reason_code is not None:
+        require(reason_code in REASON_CODES, 'invalid update reason code')
+        value['reasonCode'] = reason_code
     descriptor, tmp = tempfile.mkstemp(prefix='.status-', dir=str(BASE_DIR / 'status'))
     try:
         with os.fdopen(descriptor, 'w') as stream:
@@ -221,18 +243,21 @@ def load_config():
     require(type(repositories) is list and repositories and
             all(type(item) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*', item)
                 for item in repositories), 'invalid worker config: repositories')
-    token = ''
+    return config
+
+
+def load_legacy_token():
     if TOKEN_PATH.exists() and not TOKEN_PATH.is_symlink():
         info = TOKEN_PATH.stat()
         require(info.st_uid == ROOT_UID and stat.S_IMODE(info.st_mode) == 0o600,
                 'unsafe github token file')
         token = TOKEN_PATH.read_text().strip()
         require(len(token) <= 256 and '\n' not in token, 'invalid github token file')
-    config['github_token'] = token
-    return config
+        return token
+    return ''
 
 
-def read_request():
+def read_request(channel='release'):
     path = BASE_DIR / 'inbox' / 'request.json'
     descriptor = os.open(
         path,
@@ -247,7 +272,7 @@ def read_request():
     finally:
         os.close(descriptor)
     require(type(item) is dict and set(item) == {'format', 'channel', 'manifestSha256'} and
-            item['format'] == REQUEST_FORMAT and item['channel'] == 'release' and
+            item['format'] == REQUEST_FORMAT and item['channel'] == channel and
             type(item['manifestSha256']) is str and HASH.fullmatch(item['manifestSha256']),
             'invalid release request')
     return item['manifestSha256']
@@ -383,7 +408,9 @@ def assert_no_foreign_operation():
 
 def github_headers(config, accept):
     headers = {'Accept': accept, 'X-GitHub-Api-Version': '2022-11-28'}
-    token = config.get('github_token', '')
+    token = config.get('github_token')
+    if token is None:
+        token = load_legacy_token()
     if token:
         headers['Authorization'] = 'Bearer ' + token
     return headers
@@ -878,7 +905,9 @@ def deployment_hashes(lock):
 
     result = {}
 
-    for name in USER_DEPLOYMENT_PATHS:
+    upgrade = tuple(path for path in UPGRADE_PATHS if path in sources)
+    require(not upgrade or upgrade == UPGRADE_PATHS, 'incomplete signed update implementation')
+    for name in USER_DEPLOYMENT_PATHS + upgrade:
         digest = sources.get(name)
 
         require(
@@ -908,7 +937,7 @@ def verify_local_deployment(config, deps, public_der):
 
         files = {
             name: 0o755 if name.endswith('.sh') else 0o644
-            for name in USER_DEPLOYMENT_PATHS
+            for name in USER_DEPLOYMENT_PATHS + UPGRADE_PATHS
         }
 
         lock_name = RELEASE_EVIDENCE_DIR + '/release-lock.json'
@@ -949,7 +978,8 @@ def verify_local_deployment(config, deps, public_der):
                     raise Refusal(
                         'unexpected deployment path: ' + name)
 
-        require(set(found) == set(files)
+        present = set(found) - set(UPGRADE_PATHS)
+        require(present == set(files) - set(UPGRADE_PATHS)
                 and found_dirs == directories,
                 'incomplete local deployment')
 
@@ -976,7 +1006,10 @@ def verify_local_deployment(config, deps, public_der):
             'invalid deployment manifest identity',
         )
 
-        for name, digest in deployment_hashes(lock).items():
+        expected = deployment_hashes(lock)
+        require(set(found) == set(expected) | {lock_name, sig_name},
+                'unexpected signed update implementation layout')
+        for name, digest in expected.items():
             require(
                 hashlib.sha256(found[name]).hexdigest() == digest,
                 'local deployment hash mismatch: ' + name,
@@ -994,10 +1027,10 @@ def check_deployment_compatibility(original, candidate):
     current = deployment_hashes(original)
     proposed = deployment_hashes(candidate)
 
-    for name in USER_DEPLOYMENT_PATHS:
+    for name in dict.fromkeys((*current, *proposed)):
         if name not in INSTALLER_ONLY_PATHS:
             require(
-                current[name] == proposed[name],
+                current.get(name) == proposed.get(name),
                 'manual deployment update required: ' + name,
             )
 
@@ -1306,14 +1339,817 @@ def recover_transaction(config, deps):
     return True
 
 
+def load_signed_module(config, lock, name):
+    relative = 'deploy/user/' + name
+    path = Path(config['compose_project_dir']) / relative
+    digest = lock['source_files'].get(relative)
+    require(digest is not None, 'release does not provide the signed update module')
+    content = read_deployment_file(path, 0o644)
+    require(hashlib.sha256(content).hexdigest() == digest,
+            'signed update module changed')
+    module = {'__file__': str(path), '__name__': name[:-3]}
+    exec(compile(content, str(path), 'exec'), module)
+    return module
+
+
+def load_release_catalog(config, deps, public_der, deployment):
+    catalog = load_signed_module(config, deployment, 'release-catalog.py')
+    channel = active_channel(config)
+
+    def fetch():
+        try:
+            return direct_asset(deps, CATALOG_ASSETS[channel])
+        except (OSError, urllib.error.URLError):
+            raise catalog['CatalogUnavailable']('catalogue transport unavailable') from None
+
+    return catalog['load_catalog'](
+        fetch, lambda raw, sig: verify_signature(raw, sig, public_der, deps),
+        BASE_DIR / (channel + '-catalog.json'), channel=channel,
+        now=lambda: int(deps.now().timestamp()),
+    )
+
+
+def direct_asset(deps, url):
+    status, headers, body = deps.http_get(url)
+    if status == 302:
+        location = headers.get('Location') or headers.get('location') or ''
+        target = urllib.request.urlparse(location)
+        require(target.scheme == 'https' and target.hostname in ASSET_HOSTS
+                and target.username is None and target.password is None
+                and target.port in (None, 443), 'unexpected release asset redirect')
+        status, _, body = deps.http_get(location)
+    if status in (408, 429, 500, 502, 503, 504):
+        raise OSError('release asset host temporarily unavailable')
+    require(status == 200 and len(body) <= MAX_BODY, 'release asset unavailable')
+    return body
+
+
+def update_work_dir(config):
+    root = Path(config['compose_project_dir'])
+    directory = root.parent / '.homecloud-updater'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    verify_deployment_directory(directory, evidence=True)
+    fsync_dir(directory.parent)
+    return directory
+
+
+def write_private_file(path, payload, mode=0o600, gid=0):
+    descriptor, temporary = tempfile.mkstemp(prefix='.write-', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            os.fchown(stream.fileno(), ROOT_UID, gid)
+            os.fchmod(stream.fileno(), mode)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        fsync_dir(path.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def highest_release(catalog, installed):
+    newer = [entry for entry in catalog['entries']
+             if version_key(entry['tag']) > version_key(installed['tag'])]
+    return max(newer, key=lambda entry: version_key(entry['tag']), default=None)
+
+
+def active_channel(config):
+    channel = read_runtime_values(config).get('UPDATE_CHANNEL', 'release')
+    require(channel in CATALOG_ASSETS, 'invalid installed update channel')
+    return channel
+
+
+def render_release(config, deps):
+    # Rendered Compose carries secrets. Keep it in memory only.
+    return json.loads(check_output(config, deps, compose_command(
+        config, 'config', '--format', 'json')))
+
+
+def stage_release(config, deps, public_der, deployment, installed, entry):
+    expected = entry['manifestSha256']
+    require(HASH.fullmatch(expected) and TAG.fullmatch(entry['tag']), 'invalid release descriptor')
+    work = update_work_dir(config)
+    stage = work / expected
+    stage.mkdir(mode=0o700, exist_ok=True)
+    verify_deployment_directory(stage, evidence=True)
+    staged_root = stage / 'repo'
+    staged_env = stage / 'runtime.env'
+    staged = dict(config, compose_project_dir=str(staged_root), runtime_env=str(staged_env))
+
+    if not staged_root.exists():
+        # Authenticate the transport-independent bundle with the same installer
+        # verifier. Never execute a file taken directly from the archive.
+        bootstrap = load_signed_module(config, deployment, 'bootstrap.py')
+        with tempfile.TemporaryDirectory(prefix='.download-', dir=stage) as download:
+            target = Path(download) / 'repo'
+            bootstrap['fetch_signed'](entry['tag'], str(target), expected_identity=expected)
+            for directory, _, _ in os.walk(target, topdown=False):
+                fsync_dir(directory)
+            os.replace(target, staged_root)
+            fsync_dir(stage)
+    candidate, payload = verify_local_deployment(staged, deps, public_der)
+    require(candidate['tag'] == entry['tag'] and candidate['manifest_sha256'] == expected
+            and candidate['repository'] == REPOSITORY and candidate['commit'] != installed['commit'],
+            'candidate release differs from catalogue')
+    require(version_key(candidate['tag']) > version_key(installed['tag']), 'candidate is not newer')
+    require(all(path in candidate['source_files'] for path in UPGRADE_PATHS),
+            'candidate cannot continue the signed update protocol')
+
+    for path in USER_DEPLOYMENT_PATHS:
+        if path.startswith('deploy/user/systemd/'):
+            require(candidate['source_files'][path] == deployment['source_files'][path],
+                    'candidate requires a systemd unit migration')
+    compatibility = load_signed_module(staged, candidate, 'update-compatibility.py')
+    appended = compatibility['check_migrations'](installed, candidate)
+    write_private_file(staged_env, read_deployment_file(env_path(config), 0o600))
+    switch_images(staged, candidate)
+    rendered = render_release(config, deps)
+    refs = compatibility['check_compose'](
+        rendered, render_release(staged, deps), installed_root=config['compose_project_dir'],
+        candidate_root=staged['compose_project_dir'], installed_lock=deployment,
+        candidate_lock=candidate,
+    )
+    return candidate, payload, stage, staged, refs, appended
+
+
+def docker_prefix(config):
+    base = compose_command(config)
+    return base[:base.index('compose')]
+
+
+def inspect_candidate_image(config, deps, reference):
+    args = docker_prefix(config) + ['image', 'inspect']
+    output = ['--format', '{{json .}}', reference]
+    try:
+        value = check_output(config, deps, args + ['--platform', 'linux/amd64'] + output)
+    except Refusal:
+        # Older Docker versions do not support --platform for inspect.
+        value = check_output(config, deps, args + output)
+    return json.loads(value)
+
+
+def check_image_qualification(image, artifact):
+    configuration = artifact.get('config_digest')
+    platform = artifact.get('platform_digest')
+    require(all(type(value) is str and DIGEST.fullmatch(value)
+                for value in (configuration, platform)), 'missing runtime image qualification')
+    require(type(image) is dict and image.get('Os') == 'linux' and image.get('Architecture') == 'amd64',
+            'candidate runtime platform differs from qualification')
+
+    # Classic Docker reports the configuration hash as Id. The containerd
+    # store can identify the selected image by its signed manifest descriptor.
+    descriptor = image.get('Descriptor')
+    if descriptor is not None:
+        require(type(descriptor) is dict and descriptor.get('digest') == platform
+                and descriptor.get('mediaType') in (
+                    'application/vnd.oci.image.manifest.v1+json',
+                    'application/vnd.docker.distribution.manifest.v2+json',
+                ), 'candidate runtime manifest differs from qualification')
+    require(image.get('Id') == configuration or (descriptor is not None and image.get('Id') == platform),
+            'candidate image identity differs from qualification')
+
+
+def qualify_staged_images(config, deps, lock, staged, refs):
+    runtime = lock['production_qualification'].get('runtime', {})
+    for role, reference in refs.items():
+        artifact = 'postgres' if role == 'db' else role
+        try:
+            observed = inspect_candidate_image(config, deps, reference)
+        except Refusal:
+            compose(staged, deps, 'pull', role)
+            observed = inspect_candidate_image(config, deps, reference)
+        check_image_qualification(observed, runtime.get(artifact, {}))
+
+
+def check_staged_postgres(config, deps, compatibility, refs):
+    current = render_release(config, deps)['services']['db']['image']
+    if current == refs['db']:
+        return
+    old = compose_command(config, 'exec', '-T', 'db')
+    marker = check_output(config, deps, old + ['sh', '-ec', 'cat "$PGDATA/PG_VERSION"'])
+    version = check_output(config, deps, old + ['postgres', '--version'])
+    candidate = check_output(config, deps, docker_prefix(config) + [
+        'run', '--rm', '--pull=never', '--network=none', '--read-only',
+        '--entrypoint', 'postgres', refs['db'], '--version',
+    ])
+    compatibility['check_postgres_compatibility'](marker, version, candidate)
+
+
+def check_applied_history(config, deps, compatibility, lock):
+    output = check_output(config, deps, compose_command(
+        config, 'exec', '-T', 'db', 'sh', '-ec',
+        'psql -X -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+        '-c \'SELECT "timestamp", name FROM public.migrations ORDER BY id\'',
+    ))
+    compatibility['check_applied_migrations'](lock, [line.split('|') for line in output.splitlines()])
+
+
+def read_bundle_journal():
+    if not journal_exists():
+        return None
+    entry = read_json_root(journal_path(), 0o600, ROOT_GID, limit=3 * MAX_BODY)
+    if entry.get('format') != 'homecloud-update-bundle-v1':
+        return None
+    require(set(entry) == {'format', 'candidate', 'previous', 'step', 'backup_id'}
+            and all(type(entry[key]) is str and HASH.fullmatch(entry[key])
+                    for key in ('candidate', 'previous'))
+            and entry['step'] in (
+                'DEPLOY', 'DATABASE', 'APPLICATION',
+                'INGRESS', 'COMPLETE', 'ROLLBACK_DEPLOY',
+            )
+            and type(entry['backup_id']) is str
+            and re.fullmatch(r'[0-9]{8}_[0-9]{6}_[a-f0-9]+', entry['backup_id']),
+            'invalid bundle transaction')
+    return entry
+
+
+def advance_bundle(entry, step):
+    entry['step'] = step
+    write_private_file(journal_path(), canonical(entry).encode())
+
+
+def activate_bundle(config, deps, public_der, entry):
+    """Resume only the recorded candidate after the durable cutover boundary."""
+    identity = entry['candidate']
+    stage = update_work_dir(config) / identity
+    verify_deployment_directory(stage, evidence=True)
+    root = Path(config['compose_project_dir'])
+    prior = stage / 'previous'
+    pending = stage / 'repo'
+    staged = dict(config, compose_project_dir=str(pending), runtime_env=str(stage / 'runtime.env'))
+
+    if entry['step'] == 'DEPLOY':
+        publish_status(identity, 'RUNNING', 'APPLY_DEPLOYMENT', deps)
+        if pending.exists():
+            candidate, _ = verify_local_deployment(staged, deps, public_der)
+            require(candidate['manifest_sha256'] == identity, 'staged release identity changed')
+            if not prior.exists():
+                installed, _ = read_installed_lock()
+                require(installed['manifest_sha256'] == entry['previous'], 'installed release changed')
+                verify_local_deployment(config, deps, public_der)
+                compose(config, deps, 'stop', '--timeout', '60', 'ingress', 'frontend', 'backend', 'db')
+                os.rename(root, prior)
+                fsync_dir(root.parent)
+                fsync_dir(stage)
+            require(not root.exists(), 'ambiguous deployment cutover')
+            os.rename(pending, root)
+            fsync_dir(root.parent)
+            fsync_dir(stage)
+
+        candidate, _ = verify_local_deployment(config, deps, public_der)
+        require(candidate['manifest_sha256'] == identity, 'active deployment identity changed')
+        # Preserve current runtime settings. Only the two application image pins
+        # live in runtime.env, the other two are in the signed deployment.
+        switch_images(config, candidate)
+        advance_bundle(entry, 'DATABASE')
+
+    candidate, payload = verify_local_deployment(config, deps, public_der)
+    require(candidate['manifest_sha256'] == identity, 'active deployment identity changed')
+    if entry['step'] == 'DATABASE':
+        compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
+                '--force-recreate', '--wait', '--wait-timeout', '300', 'db')
+        project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
+        verify_recovery_services(config, deps, candidate, project, roles=('db',))
+        advance_bundle(entry, 'APPLICATION')
+    if entry['step'] == 'APPLICATION':
+        publish_status(identity, 'RUNNING', 'APPLY_MIGRATIONS', deps)
+        compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
+                '--force-recreate', '--wait', '--wait-timeout', '300', 'backend', 'frontend')
+        check_applied_history(config, deps, load_signed_module(config, candidate, 'update-compatibility.py'), candidate)
+        advance_bundle(entry, 'INGRESS')
+    if entry['step'] in ('INGRESS', 'COMPLETE'):
+        project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
+        verify_recovery_services(config, deps, candidate, project, roles=('db', 'backend', 'frontend'))
+        compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
+                '--wait', '--wait-timeout', '300', 'ingress')
+
+    publish_status(identity, 'RUNNING', 'VERIFY_HEALTH', deps)
+    project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
+    verify_recovery_services(config, deps, candidate, project)
+    smoke(config, deps, candidate)
+    advance_bundle(entry, 'COMPLETE')
+    write_installed_lock(payload)
+    publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
+    clear_journal()
+
+
+def retain_rolled_back_checkpoint(entry):
+    """Preserve rollback evidence without blocking a new attempt."""
+    identity = entry['candidate']
+    root = BASE_DIR / 'checkpoints'
+
+    verify_deployment_directory(root, evidence=True)
+
+    source = root / identity
+    retained = root / (
+        '.retained-' + identity + '-' + entry['backup_id']
+    )
+
+    require(
+        not source.is_symlink() and not retained.is_symlink(),
+        'unsafe checkpoint retention path',
+    )
+
+    if source.exists():
+        verify_deployment_directory(source, evidence=True)
+
+        require(
+            not retained.exists(),
+            'checkpoint retention conflict',
+        )
+
+        os.rename(source, retained)
+        fsync_dir(root)
+    else:
+        # Resume after interruption following the durable rename.
+        require(
+            retained.exists(),
+            'rollback checkpoint unavailable',
+        )
+
+    verify_deployment_directory(retained, evidence=True)
+
+
+def rollback_unstarted_bundle(config, deps, public_der, entry):
+    """Restore the signed previous deployment without restoring user data.
+
+    This path is permitted only before starting candidate PostgreSQL.
+    The durable rollback step makes directory moves restartable.
+    """
+    require(
+        entry['step'] in ('DEPLOY', 'ROLLBACK_DEPLOY'),
+        'unsafe automatic rollback boundary',
+    )
+
+    identity = entry['candidate']
+    stage = update_work_dir(config) / identity
+    verify_deployment_directory(stage, evidence=True)
+
+    root = Path(config['compose_project_dir'])
+    prior = stage / 'previous'
+    pending = stage / 'repo'
+
+    installed, _ = read_installed_lock()
+    require(
+        installed['manifest_sha256'] == entry['previous'],
+        'previous installed identity changed',
+    )
+
+    previous_root = prior if prior.exists() else root
+
+    previous, payload = verify_local_deployment(
+        dict(config, compose_project_dir=str(previous_root)),
+        deps, public_der,
+    )
+
+    require(
+        previous['manifest_sha256'] == entry['previous'],
+        'previous deployment identity changed',
+    )
+
+    advance_bundle(entry, 'ROLLBACK_DEPLOY')
+    publish_status(identity, 'RUNNING', 'ROLLBACK', deps)
+
+    if prior.exists():
+        if root.exists():
+            require(
+                not pending.exists(),
+                'ambiguous rollback deployment layout',
+            )
+
+            candidate, _ = verify_local_deployment(
+                config, deps, public_der,
+            )
+
+            require(
+                candidate['manifest_sha256'] == identity,
+                'unexpected active rollback deployment',
+            )
+
+            os.rename(root, pending)
+            fsync_dir(root.parent)
+            fsync_dir(stage)
+
+        require(
+            not root.exists(),
+            'rollback destination already exists',
+        )
+
+        os.rename(prior, root)
+        fsync_dir(root.parent)
+        fsync_dir(stage)
+
+    previous, payload = verify_local_deployment(
+        config, deps, public_der,
+    )
+
+    require(
+        previous['manifest_sha256'] == entry['previous'],
+        'restored deployment identity changed',
+    )
+
+    switch_images(config, previous)
+    assert_runtime_identity(config, previous)
+
+    compose(
+        config, deps, 'up', '-d',
+        '--no-build', '--pull', 'never',
+        '--wait', '--wait-timeout', '300',
+    )
+
+    project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
+    verify_recovery_services(config, deps, previous, project)
+    smoke(config, deps, previous)
+
+    write_installed_lock(payload)
+
+    retain_rolled_back_checkpoint(entry)
+
+    publish_status(
+        identity, 'STOP', 'ROLLBACK',
+        deps, 'UPDATE_FAILED',
+    )
+
+    clear_journal()
+
+
+def recover_bundle(config, deps):
+    entry = read_bundle_journal()
+    if entry is None:
+        return False
+    receipt = BASE_DIR / 'status' / 'current.json'
+    if receipt.exists():
+        status = read_json_root(receipt, 0o640, GID, 4096)
+        if status.get('status') == 'MANUAL_RECOVERY_REQUIRED':
+            return True
+        if (
+            status.get('status') == 'STOP'
+            and status.get('phase') == 'ROLLBACK'
+            and status.get('manifestSha256') == entry['candidate']
+            and entry['step'] == 'ROLLBACK_DEPLOY'
+        ):
+            installed, _ = read_installed_lock()
+
+            require(
+                installed['manifest_sha256'] == entry['previous'],
+                'rollback receipt differs from installed release',
+            )
+
+            deployment, _ = verify_local_deployment(
+                config, deps, load_public_key(),
+            )
+
+            require(
+                deployment['manifest_sha256'] == entry['previous'],
+                'rollback deployment identity changed',
+            )
+
+            assert_runtime_identity(config, installed)
+            retain_rolled_back_checkpoint(entry)
+            clear_journal()
+            return True
+
+        if status.get('status') == 'INSTALLED' and status.get('manifestSha256') == entry['candidate']:
+            installed, _ = read_installed_lock()
+            require(installed['manifest_sha256'] == entry['candidate'] and entry['step'] == 'COMPLETE',
+                    'terminal bundle receipt differs from installed release')
+            clear_journal()
+            return True
+    try:
+        if entry['step'] == 'ROLLBACK_DEPLOY':
+            rollback_unstarted_bundle(
+                config, deps, load_public_key(), entry,
+            )
+        else:
+            activate_bundle(
+                config, deps, load_public_key(), entry,
+            )
+    except Exception:
+        if entry['step'] == 'DEPLOY':
+            try:
+                rollback_unstarted_bundle(
+                    config, deps, load_public_key(), entry,
+                )
+                return True
+            except Exception:
+                print(
+                    'UPDATE_STOP DEPLOYMENT_ROLLBACK_FAILED',
+                    file=sys.stderr,
+                )
+
+        if entry['step'] in ('INGRESS', 'COMPLETE'):
+            try:
+                compose(config, deps, 'stop', '--timeout', '60', 'ingress')
+            except Refusal:
+                print('UPDATE_STOP INGRESS_STOP_FAILED', file=sys.stderr)
+        publish_status(entry['candidate'], 'MANUAL_RECOVERY_REQUIRED', 'RECOVER', deps, 'RECOVERY_REQUIRED')
+        raise RecoveryRequired('signed bundle interrupted, checkpoint retained') from None
+    return True
+
+
+def checkpoint_directory(identity):
+    require(HASH.fullmatch(identity), 'invalid checkpoint identity')
+    root = BASE_DIR / 'checkpoints'
+    root.mkdir(mode=0o700, exist_ok=True)
+    verify_deployment_directory(root, evidence=True)
+    fsync_dir(BASE_DIR)
+    directory = root / identity
+    directory.mkdir(mode=0o700, exist_ok=True)
+    verify_deployment_directory(directory, evidence=True)
+    fsync_dir(root)
+    return directory
+
+
+def checkpoint_call(config, public_der, deployment, installed, descriptors, identity, action):
+    directory = checkpoint_directory(identity)
+    project, fingerprint = verify_recovery_runtime(config, public_der, signed_updates=True)
+    helper_config = config
+    helper_lock = deployment
+    if 'deploy/user/update-backup.py' not in deployment['source_files']:
+        # The legacy installation remains the Docker and storage authority.
+        # The one-time bridge runs only independently signed helper code.
+        root = update_work_dir(config) / identity / 'repo'
+        helper_config = dict(config, compose_project_dir=str(root))
+        helper_lock, _ = verify_local_deployment(helper_config, Deps(), public_der)
+        require(helper_lock['manifest_sha256'] == identity, 'checkpoint helper identity changed')
+        config = dict(config, checkpoint_helper_root=str(root))
+    backup = load_signed_module(helper_config, helper_lock, 'update-backup.py')
+    with recovery_handoff_descriptors(descriptors) as inherited:
+        environment = recovery_child_environment(config, {
+            'project': project,
+            'manifest_sha256': installed['manifest_sha256'],
+        }, fingerprint, inherited)
+        return backup[action](config, inherited, environment, directory)
+
+
+def checkpoint_intent():
+    return BASE_DIR / 'status' / 'checkpoint-intent.json'
+
+
+def clear_checkpoint_intent():
+    checkpoint_intent().unlink(missing_ok=True)
+    fsync_dir(checkpoint_intent().parent)
+
+
+def recover_checkpoint(
+    config, deps, descriptors, *, resume=False
+):
+    if not checkpoint_intent().exists():
+        return False
+    entry = read_json_root(checkpoint_intent(), 0o600, ROOT_GID, 4096)
+    require(set(entry) == {'candidate', 'previous'} and all(
+        type(item) is str and HASH.fullmatch(item) for item in entry.values()),
+        'invalid checkpoint intent')
+    identity = entry['candidate']
+    pending = read_bundle_journal()
+    if pending is not None:
+        require(pending['candidate'] == identity and pending['previous'] == entry['previous'],
+                'checkpoint and transaction differ')
+        clear_checkpoint_intent()
+        return False
+    status_path = BASE_DIR / 'status' / 'current.json'
+    if status_path.exists():
+        status = read_json_root(status_path, 0o640, GID, 4096)
+
+        require(
+            status.get('manifestSha256') == identity,
+            'checkpoint receipt identity changed',
+        )
+
+        if status.get('status') == 'MANUAL_RECOVERY_REQUIRED':
+            if not resume:
+                return True
+
+            publish_status(
+                identity, 'RUNNING', 'RECOVER', deps,
+            )
+    key = load_public_key()
+    installed, _ = read_installed_lock()
+    deployment, _ = verify_local_deployment(config, deps, key)
+    require(installed['manifest_sha256'] == entry['previous'], 'checkpoint installed identity changed')
+    directory = checkpoint_directory(identity)
+    try:
+        if (directory / 'checkpoint.json').exists() or (directory / 'capture.json').exists():
+            receipt = checkpoint_call(config, key, deployment, installed, descriptors, identity, 'recover')
+            sequence = receipt['backup_id'] or os.urandom(8).hex()
+            retained = directory.with_name('.retained-' + identity + '-' + sequence)
+            require(not retained.exists(), 'checkpoint retention conflict')
+            os.rename(directory, retained)
+            fsync_dir(directory.parent)
+        else:
+            assert_no_foreign_operation()
+            smoke(config, deps, installed)
+        publish_status(
+            identity, 'STOP', 'ROLLBACK',
+            deps, 'BACKUP_FAILED',
+        )
+        clear_checkpoint_intent()
+    except Exception:
+        publish_status(identity, 'MANUAL_RECOVERY_REQUIRED', 'RECOVER', deps, 'RECOVERY_REQUIRED')
+        raise RecoveryRequired('checkpoint capture interrupted') from None
+    return True
+
+
+def install_signed_bundle(config, deps, descriptors, identity, installed):
+    reason = 'DEPLOYMENT_INTEGRITY'
+    try:
+        key = load_public_key()
+        deployment, _ = verify_local_deployment(config, deps, key)
+        check_deployment_compatibility(deployment, installed)
+        project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+        verify_recovery_services(config, deps, installed, project)
+        compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
+        check_applied_history(config, deps, compatibility, installed)
+
+        reason = 'CATALOG_INVALID'
+        publish_status(identity, 'RUNNING', 'FETCH_MANIFEST', deps)
+        entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
+        reason = 'CANDIDATE_CHANGED'
+        require(entry is not None and entry['manifestSha256'] == identity, 'requested release is no longer offered')
+
+        reason = 'INCOMPATIBLE_DEPLOYMENT'
+        publish_status(identity, 'RUNNING', 'STAGE_DEPLOYMENT', deps)
+        candidate, _, _, staged, refs, _ = stage_release(config, deps, key, deployment, installed, entry)
+        qualify_staged_images(config, deps, candidate, staged, refs)
+        check_staged_postgres(config, deps, compatibility, refs)
+    except Exception as error:
+        if getattr(error, 'code', '') in ('INVALID_MIGRATION_HISTORY', 'MIGRATION_HISTORY_CHANGED'):
+            reason = 'INCOMPATIBLE_MIGRATIONS'
+        if type(error).__name__ == 'CatalogUnavailable':
+            reason = 'DISCOVERY_UNAVAILABLE'
+        publish_status(identity, 'STOP', 'PREPARATION', deps, reason)
+        print('UPDATE_STOP ' + reason, file=sys.stderr)
+        raise Refusal('signed update preparation refused') from None
+
+    capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs)
+
+
+def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
+    identity = candidate['manifest_sha256']
+    publish_status(identity, 'RUNNING', 'BACKUP', deps)
+    previous = installed['manifest_sha256']
+    write_private_file(checkpoint_intent(), canonical({'candidate': identity, 'previous': previous}).encode())
+    try:
+        backup = checkpoint_call(config, key, deployment, installed, descriptors, identity, 'capture')
+        dump = checkpoint_directory(identity) / ('homecloud_db_' + backup['backup_id'] + '.sql.gz')
+        validate_db = load_signed_module(staged, candidate, 'update-db-checkpoint.py')['validate']
+        check_history = load_signed_module(staged, candidate, 'update-compatibility.py')['check_applied_migrations']
+        database_size = check_output(
+            config, deps, compose_command(
+                config, 'exec', '-T', 'db', 'sh', '-ec',
+                'psql -X -v ON_ERROR_STOP=1 -At '
+                '-U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+                '-c "SELECT pg_database_size(current_database())"',
+            ),
+        )
+        require(database_size.isdigit(), 'source database size unavailable')
+        validate_db(
+            docker_prefix(config), refs['db'], dump,
+            lambda rows: check_history(installed, rows),
+            database_bytes=int(database_size),
+        )
+    except Exception:
+        recover_checkpoint(config, deps, descriptors)
+        raise Refusal('update backup refused') from None
+
+    journal = {'format': 'homecloud-update-bundle-v1', 'candidate': identity,
+               'previous': previous, 'backup_id': backup['backup_id']}
+    advance_bundle(journal, 'DEPLOY')
+    clear_checkpoint_intent()
+    # From here recover the verified candidate in place. Restoring old bytes
+    # automatically after opening the database could discard committed writes.
+    recover_bundle(config, deps)
+
+
+def migrate_legacy_bundle(deps, source):
+    """One-time transition from a signed deployment that predates bundles."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'migration requires root Linux host')
+    config = load_config()
+    descriptors = acquire_operation_locks()
+    try:
+        assert_no_foreign_operation()
+        require(not journal_exists() and not checkpoint_intent().exists()
+                and not (BASE_DIR / 'inbox' / 'request.json').exists()
+                and not (BASE_DIR / 'status' / 'current.json').exists()
+                and not (BASE_DIR / 'status' / 'archiving.json').exists(),
+                'another update is awaiting reconciliation')
+        key = load_public_key()
+        installed, _ = read_installed_lock()
+        deployment, _ = verify_local_deployment(config, deps, key)
+        require(not any(path in installed['source_files'] for path in UPGRADE_PATHS),
+                'the installed release already supports signed bundles')
+        check_deployment_compatibility(deployment, installed)
+        project, _ = verify_recovery_runtime(config, key)
+        verify_recovery_services(config, deps, installed, project)
+
+        supplied = dict(config, compose_project_dir=source)
+        incoming, _ = verify_local_deployment(supplied, deps, key)
+        identity = incoming['manifest_sha256']
+        require(incoming['repository'] == REPOSITORY and version_key(incoming['tag']) > version_key(installed['tag'])
+                and all(path in incoming['source_files'] for path in UPGRADE_PATHS),
+                'bundle does not support this migration')
+        path = update_work_dir(config) / identity
+        path.mkdir(mode=0o700, exist_ok=True)
+        verify_deployment_directory(path, evidence=True)
+        if not (path / 'repo').exists():
+            with tempfile.TemporaryDirectory(prefix='.migration-', dir=path) as directory:
+                target = Path(directory) / 'repo'
+                shutil.copytree(source, target)
+                verify_local_deployment(dict(config, compose_project_dir=str(target)), deps, key)
+                for directory, _, names in os.walk(target, topdown=False):
+                    for name in names:
+                        with (Path(directory) / name).open('rb') as stream:
+                            os.fsync(stream.fileno())
+                    fsync_dir(directory)
+                os.rename(target, path / 'repo')
+                fsync_dir(path)
+
+        candidate, _, _, staged, refs, _ = stage_release(config, deps, key, deployment, installed, {
+            'tag': incoming['tag'], 'manifestSha256': identity,
+        })
+        compatibility = load_signed_module(staged, candidate, 'update-compatibility.py')
+        check_applied_history(config, deps, compatibility, installed)
+        qualify_staged_images(config, deps, candidate, staged, refs)
+        check_staged_postgres(config, deps, compatibility, refs)
+
+        # The legacy unit can now resume the new journal after a host restart.
+        # Its launcher remains installed while payload workers follow the bundle.
+        worker = read_deployment_file(Path(staged['compose_project_dir']) / 'deploy/user/update-worker.py', 0o644)
+        require(hashlib.sha256(worker).hexdigest() == candidate['source_files']['deploy/user/update-worker.py'],
+                'migration launcher changed')
+        verify_deployment_parents(WORKER_PATH.parent)
+        write_private_file(WORKER_PATH, worker, 0o700)
+        capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs)
+    finally:
+        release_operation_locks(descriptors)
+
+
+def refresh_release_candidate(deps):
+    config = load_config()
+    descriptors = acquire_operation_locks()
+    try:
+        installed, _ = read_installed_lock()
+        if not all(path in installed['source_files'] for path in UPGRADE_PATHS):
+            return
+        receipt = {
+            'format': 'homecloud-release-candidate-v1', 'channel': active_channel(config),
+            'installedManifestSha256': installed['manifest_sha256'],
+            'expiresAt': int(deps.now().timestamp()) + 120,
+            'status': 'check_unavailable', 'available': None,
+        }
+        try:
+            assert_no_foreign_operation()
+            require(not journal_exists(), 'unfinished bundle cutover')
+            require(not checkpoint_intent().exists(), 'unfinished checkpoint capture')
+            installed_receipt = BASE_DIR / 'status' / 'current.json'
+            if installed_receipt.exists():
+                status = read_json_root(installed_receipt, 0o640, GID, 4096)
+                require(status.get('status') in ('INSTALLED', 'STOP'), 'update requires reconciliation')
+            key = load_public_key()
+            deployment, _ = verify_local_deployment(config, deps, key)
+            check_deployment_compatibility(deployment, installed)
+            project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+            verify_recovery_services(config, deps, installed, project)
+            compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
+            check_applied_history(config, deps, compatibility, installed)
+            catalog = load_release_catalog(config, deps, key, deployment)
+            receipt['expiresAt'] = min(catalog['expiresAt'], int(deps.now().timestamp()) + 300)
+            entry = highest_release(catalog, installed)
+            if entry is None:
+                receipt['status'] = 'current'
+            else:
+                lock, _, _, staged, refs, appended = stage_release(
+                    config, deps, key, deployment, installed, entry)
+                qualify_staged_images(config, deps, lock, staged, refs)
+                check_staged_postgres(config, deps, compatibility, refs)
+                receipt['status'] = 'available'
+                receipt['available'] = {
+                    'version': lock['tag'], 'gitSha': lock['commit'],
+                    'manifestSha256': lock['manifest_sha256'],
+                    'backendDigest': lock['images']['backend']['digest'],
+                    'frontendDigest': lock['images']['frontend']['digest'],
+                    'compatibility': 'append-only-migrations' if appended else 'exact-migrations',
+                    'changes': 'Подписанная поставка HomeCloud ' + lock['tag'] + '.',
+                }
+        finally:
+            write_private_file(BASE_DIR / 'status' / 'release-candidate.json',
+                               canonical(receipt).encode(), 0o640, GID)
+    finally:
+        release_operation_locks(descriptors)
+
+
 def install(deps):
     require(os.geteuid() == 0, 'requires root')
     config = load_config()
     lock_fds = acquire_operation_locks()
     try:
+        if recover_checkpoint(config, deps, lock_fds):
+            return
         assert_no_foreign_operation()
 
-        if recover_transaction(config, deps):
+        if recover_bundle(config, deps) or recover_transaction(config, deps):
             return
 
         status_path = BASE_DIR / 'status' / 'current.json'
@@ -1333,31 +2169,44 @@ def install(deps):
             return
         if not request_path.exists():
             return
-        identity = read_request()
+        identity = read_request(active_channel(config))
         publish_status(identity, 'VALIDATION_REQUIRED', None, deps)
         os.unlink(request_path)
         fsync_dir(BASE_DIR / 'inbox')
+        installed_path = installed_lock_path()
+        if installed_path.exists():
+            installed, _ = read_installed_lock()
+            if all(path in installed['source_files'] for path in UPGRADE_PATHS):
+                return install_signed_bundle(config, deps, lock_fds, identity, installed)
+        reason = 'DEPLOYMENT_INTEGRITY'
         try:
             public_der = load_public_key()
             publish_status(identity, 'RUNNING', 'VERIFY_TRUST', deps)
+            reason = 'DISCOVERY_UNAVAILABLE'
             publish_status(identity, 'RUNNING', 'FETCH_MANIFEST', deps)
             lock, lock_bytes = discover_lock(identity, config, deps, public_der)
+            reason = 'INCOMPATIBLE_MIGRATIONS'
             installed, previous_payload = check_installed(lock)
 
+            reason = 'DEPLOYMENT_INTEGRITY'
             deployment_lock, _ = verify_local_deployment(
                 config, deps, public_der)
 
             check_deployment_compatibility(deployment_lock, installed)
+            reason = 'INCOMPATIBLE_DEPLOYMENT'
             check_deployment_compatibility(deployment_lock, lock)
 
+            reason = 'DEPLOYMENT_INTEGRITY'
             verify_running_images(config, deps, installed)
             verify_database_migrations(config, deps, installed)
 
+            reason = 'DISCOVERY_UNAVAILABLE'
             publish_status(identity, 'RUNNING', 'VERIFY_IMAGES', deps)
             verify_registry(lock, config, deps)
 
         except Exception as error:
-            publish_status(identity, 'STOP', 'PREPARATION', deps)
+            publish_status(identity, 'STOP', 'PREPARATION', deps, reason)
+            print('UPDATE_STOP ' + reason, file=sys.stderr)
 
             if isinstance(error, Refusal):
                 raise
@@ -1598,10 +2447,15 @@ def archive(deps):
     archive_dir = status_dir / 'archive'
     lock_fds = acquire_operation_locks()
     try:
+        if checkpoint_intent().exists():
+            if recover_checkpoint(load_config(), deps, lock_fds):
+                return
         assert_no_foreign_operation()
 
         if journal_exists():
-            recover_transaction(load_config(), deps)
+            config = load_config()
+            if not recover_bundle(config, deps):
+                recover_transaction(config, deps)
             return
 
         if status_path.exists():
@@ -1645,7 +2499,9 @@ def archive(deps):
             fsync_dir(status_dir)
             return
         receipt = read_json_root(status_path, 0o640, GID, 4096, (1, 2))
-        require(set(receipt) == {'format', 'status', 'manifestSha256', 'phase', 'updatedAt'} and
+        require(set(receipt) - {'reasonCode'} == {'format', 'status', 'manifestSha256', 'phase', 'updatedAt'} and
+                ('reasonCode' not in receipt or
+                 (type(receipt['reasonCode']) is str and receipt['reasonCode'] in REASON_CODES)) and
                 receipt['format'] == STATUS_FORMAT and
                 receipt['status'] in ('INSTALLED', 'STOP') and
                 type(receipt['manifestSha256']) is str and HASH.fullmatch(receipt['manifestSha256']) and
@@ -1709,7 +2565,7 @@ RECOVERY_RUNTIME_KEYS = frozenset((
 ))
 
 
-def verify_recovery_runtime(config, public_der):
+def verify_recovery_runtime(config, public_der, *, signed_updates=False):
     """Admit only the explicit user-installer runtime contract."""
     etc = CONFIG_PATH.parent
 
@@ -1760,7 +2616,8 @@ def verify_recovery_runtime(config, public_der):
     )
 
     require(
-        values['UPDATE_CHANNEL'] == 'release',
+        values['UPDATE_CHANNEL'] == 'release' or
+        (signed_updates and values['UPDATE_CHANNEL'] == 'test'),
         'Recovery requires RELEASE channel',
     )
 
@@ -1965,11 +2822,10 @@ def verify_recovery_mounts(
     )
 
 
-def verify_recovery_services(config, deps, installed, project):
+def verify_recovery_services(config, deps, installed, project, roles=('db', 'backend', 'frontend', 'ingress')):
     """Bind recovery admission to the actual four-service deployment."""
     assert_runtime_identity(config, installed)
 
-    roles = ('db', 'backend', 'frontend', 'ingress')
     runtime = read_runtime_values(config)
 
     rendered = json.loads(check_output(
@@ -2487,9 +3343,15 @@ def recovery_admission(deps):
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
+    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'migrate', 'resume',
+                                        'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
+
+    if args.mode == 'migrate':
+        require(args.generation is not None, 'migration requires a verified bundle directory')
+        migrate_legacy_bundle(deps, args.generation)
+        return
 
     if args.mode in (
         'recovery-backup',
@@ -2512,13 +3374,68 @@ def main(argv=None, deps=None):
         result = recovery_admission(deps)
         print(json.dumps(result, sort_keys=True))
         print('RECOVERY_IDENTITY_PREFLIGHT_PASS')
+    elif args.mode == 'resume':
+        require(os.geteuid() == 0, 'requires root')
+        config = load_config()
+        descriptors = acquire_operation_locks()
+        try:
+            if recover_checkpoint(
+                config, deps, descriptors, resume=True
+            ):
+                return
+
+            entry = read_bundle_journal()
+            require(entry is not None, 'no signed bundle cutover to resume')
+            assert_no_foreign_operation()
+            publish_status(entry['candidate'], 'RUNNING', 'RECOVER', deps)
+            recover_bundle(config, deps)
+        finally:
+            release_operation_locks(descriptors)
     else:
         archive(deps)
+        try:
+            refresh_release_candidate(deps)
+        except Exception:
+            print('UPDATE_CHECK_UNAVAILABLE', file=sys.stderr)
+
+
+def dispatch_signed_worker(argv):
+    """The installed launcher is stable, the active worker is bundle-owned."""
+    if Path(__file__) != WORKER_PATH:
+        return False
+    descriptors = acquire_operation_locks()
+    try:
+        config = load_config()
+        entry = read_bundle_journal()
+        if entry is not None:
+            previous = update_work_dir(config) / entry['candidate'] / 'previous'
+            if previous.exists():
+                config = dict(config, compose_project_dir=str(previous))
+        deployment, _ = verify_local_deployment(config, Deps(), load_public_key())
+        if not all(path in deployment['source_files'] for path in UPGRADE_PATHS):
+            # The first bridge runs from the installed signed launcher until
+            # the legacy deployment has committed its first bundle.
+            return False
+        if entry is not None:
+            require(deployment['manifest_sha256'] == entry['previous'],
+                    'transaction recovery worker does not match previous release')
+        relative = 'deploy/user/update-worker.py'
+        path = Path(config['compose_project_dir']) / relative
+        worker = read_deployment_file(path, 0o644)
+        require(hashlib.sha256(worker).hexdigest() == deployment['source_files'][relative],
+                'active worker bytes changed')
+    finally:
+        release_operation_locks(descriptors)
+    module = {'__file__': str(path), '__name__': 'homecloud_active_worker'}
+    exec(compile(worker, str(path), 'exec'), module)
+    module['main'](argv)
+    return True
 
 
 if __name__ == '__main__':
     try:
-        main()
+        if not dispatch_signed_worker(sys.argv[1:]):
+            main()
     except RecoveryRequired:
         sys.exit('STOP: update needs manual operator review')
     except Exception:

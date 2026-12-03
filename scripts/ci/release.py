@@ -86,7 +86,11 @@ SOURCE_PATHS = ('docker-compose.project-test.yml',
                 'scripts/ci/minimize-publication.py',
                 'backend/native/build.sh',
                 'docs/image-security-policy.md',
-                'docs/security/image-security-policy.md') + USER_DEPLOYMENT_PATHS
+                'docs/security/image-security-policy.md',
+                'deploy/user/release-catalog.py',
+                'deploy/user/update-compatibility.py',
+                'deploy/user/update-backup.py',
+                'deploy/user/update-db-checkpoint.py') + USER_DEPLOYMENT_PATHS
 RUNTIME = {'backend', 'frontend', 'postgres', 'ingress'}
 BUILD = {'backend-deps', 'backend-builder', 'frontend-deps', 'frontend-builder', 'buildkit'}
 ENVIRONMENTS = {'backend', 'pr-fast-backend', 'frontend', 'configuration', 'image-build-backend', 'image-build-frontend',

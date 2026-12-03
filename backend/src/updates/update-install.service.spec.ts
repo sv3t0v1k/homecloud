@@ -48,6 +48,26 @@ describe("UpdateInstallService — admission-only", () => {
     expect(readFile).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["recognized code", "INCOMPATIBLE_DEPLOYMENT", "INCOMPATIBLE_DEPLOYMENT"],
+    ["unrecognized diagnostic", "https://example.test/asset?token=private", undefined],
+    ["legacy receipt", undefined, undefined],
+  ])("exposes only a recognized reason code for a host refusal (%s)", async (_, reasonCode, exposed) => {
+    const service = new UpdateInstallService({ get: configured } as unknown as ConfigService, {} as UpdatesService);
+    jest.spyOn(fs, "open").mockResolvedValue({
+      stat: jest.fn().mockResolvedValue({ isFile: () => true, uid: 0, gid: 65533, mode: 0o640, size: 240 }),
+      readFile: jest.fn().mockResolvedValue(JSON.stringify({
+        format: "homecloud-update-status-v1", status: "STOP", manifestSha256: hash,
+        phase: "PREPARATION", updatedAt: "2026-12-03T00:00:00Z", reasonCode,
+      })),
+      close: jest.fn(),
+    } as never);
+    await expect(service.status()).resolves.toStrictEqual({
+      status: "STOP", phase: "PREPARATION", manifestSha256: hash,
+      updatedAt: "2026-12-03T00:00:00Z", ...(exposed && { reasonCode: exposed }),
+    });
+  });
+
   it("blocks a new request while archival is incomplete", async () => {
     const service = new UpdateInstallService({ get: configured } as unknown as ConfigService, {} as UpdatesService);
     jest.spyOn(fs, "open").mockRejectedValue({ code: "ENOENT" });

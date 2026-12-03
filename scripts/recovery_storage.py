@@ -181,7 +181,7 @@ def test_channel(project, checkout=None):
         admitted_root = verified_user_recovery_root()
 
         backup_require(
-            root == admitted_root
+            (root == admitted_root or str(root) == os.environ.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT'))
             and project == os.environ.get("HOMECLOUD_RECOVERY_PROJECT"),
             "User recovery channel identity mismatch",
         )
@@ -776,6 +776,36 @@ USER_RECOVERY_STATUS_GID = 65533
 USER_RECOVERY_MAX_LOCK = 2 * 1024 * 1024
 
 
+def user_recovery_runtime_root(environment):
+    """Resolve the installed Compose root from a private staged helper only for a checkpoint."""
+    helper_raw = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT')
+    if helper_raw is None:
+        return USER_RECOVERY_ROOT
+
+    root_raw = environment.get('HOMECLOUD_RECOVERY_ROOT', '')
+    root = Path(root_raw)
+    directory_raw = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR', '')
+    directory = Path(directory_raw)
+    staged = root.parent / '.homecloud-updater' / directory.name / 'repo'
+    backup_require(
+        environment.get('HOMECLOUD_CONFIG_MODE') == 'user-recovery-v1'
+        and root.is_absolute() and root != Path('/') and str(root) == root_raw and root != staged
+        and str(directory) == directory_raw and directory.parent == RELEASE_UPDATER_ROOT / 'checkpoints'
+        and bool(re.fullmatch(r'[a-f0-9]{64}', directory.name))
+        and environment.get('BACKUP_DIR') == directory_raw
+        and helper_raw == str(staged) and staged == USER_RECOVERY_ROOT,
+        'Staged update checkpoint helper identity mismatch',
+    )
+    qualified_state_path(root)
+    qualified_state_path(staged)
+    for path in (staged.parent, staged.parent.parent):
+        backup_require(
+            stat.S_IMODE(path.lstat().st_mode) == 0o700,
+            'Staged update checkpoint helper ancestry is not private',
+        )
+    return root
+
+
 def read_user_recovery_file(path, mode, gid, limit):
     """Read a bounded trusted file without following symlinks."""
     qualified_state_path(path.parent)
@@ -839,7 +869,7 @@ def verify_user_recovery_identity(environment):
     """
     verify_user_recovery_locks(environment)
 
-    root = USER_RECOVERY_ROOT
+    root = user_recovery_runtime_root(environment)
 
     backup_require(
         environment.get("HOMECLOUD_RECOVERY_ROOT") == str(root)
@@ -920,7 +950,8 @@ def verify_user_recovery_identity(environment):
     )
 
     backup_require(
-        values["UPDATE_CHANNEL"] == "release",
+        values["UPDATE_CHANNEL"] == "release" or
+        (values["UPDATE_CHANNEL"] == "test" and "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment),
         "User recovery requires RELEASE channel",
     )
 
@@ -1091,16 +1122,20 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity):
             else state / RELEASE_OPERATION_LOCK)
     verify_inherited_operation_lock(lock, operation_fd)
     qualified_state_path(state)
-    backup_require(
-        not any(name == "restore.pending.json" or name.startswith("restore-migration.")
-                for name in os.listdir(state)),
-        "Unfinished restore prevents backup capture",
-    )
+    assert_no_restore_in_progress(state)
     if test_channel(snapshot["project"]):
         backup_require(read_test_backup_checkpoint(None, capturing=True) == marker_identity,
                        "Capture differs from TEST backup checkpoint")
     backend = verify_backup_writers(snapshot)
     verify_backup_inhibitor(snapshot, backend, expected_identity=marker_identity)
+
+
+def assert_no_restore_in_progress(state):
+    backup_require(
+        not any(name == "restore.pending.json" or name.startswith("restore-migration.")
+                for name in os.listdir(state)),
+        "Unfinished restore prevents backup capture",
+    )
 
 
 def verify_backup_completion_data(snapshot, allow_retained_swap=False):
@@ -1543,6 +1578,41 @@ def restart_existing_services(snapshot, before=None):
     return wait_release_services(snapshot, before)
 
 
+def abort_release_backup(snapshot, operation_fd, marker_identity, expected_services):
+    """Reopen the original services after an interrupted, uncommitted capture."""
+    state = RELEASE_MAINTENANCE_ROOT
+    backup_require(
+        not test_channel(snapshot.get('project'))
+        and snapshot.get('type') == 'bind' and snapshot.get('target') == '/storage',
+        'Update checkpoint recovery requires qualified bind storage',
+    )
+    verify_inherited_operation_lock(state / RELEASE_OPERATION_LOCK, operation_fd)
+    assert_no_release_foreign_transaction()
+    assert_no_restore_in_progress(state)
+    checked_storage(snapshot)
+    before = release_service_inventory(snapshot, require_ready=False)
+    backup_require(
+        {name: list(pair) for name, pair in release_service_identities(before).items()} == expected_services,
+        'Original services changed during checkpoint capture',
+    )
+    release_backend_admission(snapshot, before['backend'])
+
+    try:
+        (state / MAINTENANCE_MARKER).lstat()
+    except FileNotFoundError:
+        # A previous invocation may have completed the fence but not restarted.
+        pass
+    else:
+        verify_backup_inhibitor(snapshot, before['backend'], expected_identity=marker_identity)
+        # An interruption may have landed during stop, so finish the same stop
+        # under the revalidated fence before checking for writers.
+        release_compose('stop', '--timeout', '60', 'ingress', 'frontend', 'backend')
+        verify_backup_capture(snapshot, operation_fd, marker_identity)
+        finish_backup_maintenance(snapshot, marker_identity)
+
+    restart_existing_services(snapshot, before)
+
+
 @contextmanager
 def release_backup_operation_lock(environment=None):
     """Acquire a legacy lock or borrow a verified user recovery lock."""
@@ -1565,22 +1635,28 @@ def release_backup_operation_lock(environment=None):
 
 
 @contextmanager
-def release_backup_window():
+def release_backup_window(*, restart=True, before_stop=None):
     """Capture one immutable backup; never clear another operation's marker."""
     backup_local_daemon()
 
+    runtime_root = release_recovery_root()
+    code_root = Path(__file__).resolve().parent.parent
     backup_require(
-        Path(__file__).resolve().parent.parent
-        == release_recovery_root(),
-        "Wrong RELEASE checkout",
+        code_root == runtime_root
+        or (not restart and str(code_root) == os.environ.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT')),
+        'Wrong RELEASE checkout',
     )
 
-    qualified_state_path(release_recovery_root())
+    qualified_state_path(runtime_root)
 
     environment = (
         os.environ
         if verified_user_recovery_root() is not None
         else None
+    )
+    backup_require(
+        restart or (environment is not None and environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR')),
+        'Leaving RELEASE writers stopped requires an update checkpoint',
     )
 
     with release_backup_operation_lock(environment) as operation_fd:
@@ -1627,8 +1703,11 @@ def release_backup_window():
         )
 
         verify_backup_inhibitor(
-            snapshot, before["backend"]
+            snapshot, before["backend"], expected_identity=marker_identity
         )
+
+        if before_stop is not None:
+            before_stop(marker_identity, snapshot, release_service_identities(before))
 
         # PostgreSQL remains running for pg_dump.
         release_compose(
@@ -1650,8 +1729,9 @@ def release_backup_window():
             snapshot, marker_identity
         )
 
-        # Start existing containers only, with explicit readiness.
-        restart_existing_services(snapshot, before)
+        # The updater owns the next service launch when it retains the window.
+        if restart:
+            restart_existing_services(snapshot, before)
 
 
 def main():

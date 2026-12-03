@@ -13,12 +13,18 @@ const HASH = /^[a-f0-9]{64}$/;
 const STATUS_FORMAT = "homecloud-update-status-v1";
 const REQUEST_FORMAT = "homecloud-update-request-v1";
 const STATES = new Set(["QUEUED", "RUNNING", "INSTALLED", "STOP", "MANUAL_RECOVERY_REQUIRED", "VALIDATION_REQUIRED"]);
+const REASON_CODES = new Set([
+  "DISCOVERY_UNAVAILABLE", "CATALOG_INVALID", "CANDIDATE_CHANGED",
+  "DEPLOYMENT_INTEGRITY", "INCOMPATIBLE_DEPLOYMENT", "INCOMPATIBLE_MIGRATIONS",
+  "BACKUP_FAILED", "HEALTH_CHECK_FAILED", "RECOVERY_REQUIRED", "UPDATE_FAILED",
+]);
 
 export type InstallStatus = {
   status: string;
   manifestSha256: string | null;
   phase: string | null;
   updatedAt: string | null;
+  reasonCode?: string;
 };
 
 @Injectable()
@@ -55,8 +61,11 @@ export class UpdateInstallService {
           (v.phase !== null && (typeof v.phase !== "string" || v.phase.length > 64))) {
         throw new Error("Invalid status");
       }
-      return { status: v.status as string, manifestSha256: v.manifestSha256,
+      const result = { status: v.status as string, manifestSha256: v.manifestSha256,
         phase: v.phase as string | null, updatedAt: v.updatedAt };
+      return typeof v.reasonCode === "string" && REASON_CODES.has(v.reasonCode)
+        ? { ...result, reasonCode: v.reasonCode }
+        : result;
     } catch (error) {
       if ((error as { code?: string }).code === "ENOENT") {
         try {

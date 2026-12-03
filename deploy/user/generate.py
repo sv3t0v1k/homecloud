@@ -38,8 +38,7 @@ WORKER_TARGET = '/usr/local/sbin/homecloud-user-update'
 SYSTEMD_TARGET = '/etc/systemd/system'
 SYSTEMD_UNITS = ('homecloud-user-update.path', 'homecloud-user-update.service',
                  'homecloud-user-update-archive.service', 'homecloud-user-update-archive.timer')
-# Те же репозитории, что REPOSITORIES в backend/src/updates/updates.service.ts.
-UPDATE_REPOSITORIES = ('sv3t0v1k/homecloud', 'sv3t0v1k/https---github.com-sv3t0v1k-homecloud')
+UPDATE_REPOSITORIES = ('sv3t0v1k/homecloud',)
 ENV_KEYS = (
     'COMPOSE_PROJECT_NAME', 'DB_PASSWORD', 'JWT_SECRET', 'JWT_REFRESH_SECRET',
     'REDIS_PASSWORD', 'PUBLIC_HOST', 'PUBLIC_BIND_IP', 'PUBLIC_HTTP_PORT',
@@ -371,7 +370,8 @@ def assert_install_identity(answers, repository_root):
 
     require(channel in CHANNELS, 'invalid installation channel')
 
-    if channel == 'test':
+    evidence_path = root / '.homecloud-release'
+    if channel == 'test' and not evidence_path.exists() and not evidence_path.is_symlink():
         return
 
     bootstrap = load_release_bootstrap()

@@ -23,6 +23,9 @@ def load_config():
             raise ConfigError('conflicting recovery configuration')
 
         try:
+            if ('HOMECLOUD_UPDATE_CHECKPOINT_DIR' in env or
+                    'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT' in env):
+                return load_user_update_checkpoint_config(env)
             values = load_user_backup_config(env)
 
             if 'BACKUP_DIR' in env:
@@ -51,10 +54,8 @@ def load_config():
                 'user recovery configuration refused'
             ) from None
 
-    if any(
-        key.startswith('HOMECLOUD_RECOVERY_')
-        for key in env
-    ):
+    if ('HOMECLOUD_UPDATE_CHECKPOINT_DIR' in env or 'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT' in env or
+            any(key.startswith('HOMECLOUD_RECOVERY_') for key in env)):
         raise ConfigError('inconsistent user recovery handoff')
 
     if mode not in ('file', 'environment'):
@@ -136,10 +137,9 @@ def verified_user_recovery_root(environment=None):
     )
 
     if mode != 'user-recovery-v1':
-        if any(
-            key.startswith('HOMECLOUD_RECOVERY_')
-            for key in environment
-        ):
+        if ('HOMECLOUD_UPDATE_CHECKPOINT_DIR' in environment or
+                'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT' in environment or
+                any(key.startswith('HOMECLOUD_RECOVERY_') for key in environment)):
             raise ConfigError(
                 'inconsistent user recovery handoff'
             )
@@ -157,7 +157,7 @@ def verified_user_recovery_root(environment=None):
             'user recovery Docker authority refused'
         ) from None
 
-    return storage.USER_RECOVERY_ROOT
+    return storage.user_recovery_runtime_root(environment)
 
 
 def docker_command(*args):
@@ -439,9 +439,49 @@ def load_user_backup_config(environment):
                 'backup key overlaps protected data'
             )
 
-    # These SQL identities are fixed defaults of the
-    # signed user-installer Compose contract.
-    result = {
+    result = user_recovery_runtime_config(runtime, root)
+    result.update(policy)
+
+    # Refuse if either inherited lock disappeared.
+    storage.verify_user_recovery_locks(environment)
+
+    # Internal use only; do not print this mapping.
+    return result
+
+
+def load_user_update_checkpoint_config(environment):
+    """Resolve local capture only under both verified worker locks."""
+    import recovery_storage as storage
+
+    runtime = storage.verify_user_recovery_identity(environment)
+    root = storage.user_recovery_runtime_root(environment)
+    user_compose_command(root)
+
+    raw = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR', '')
+    path = Path(raw)
+    parent = storage.RELEASE_UPDATER_ROOT / 'checkpoints'
+    if (str(path) != raw or path.parent != parent or not re.fullmatch(r'[a-f0-9]{64}', path.name)
+            or environment.get('BACKUP_DIR') != raw):
+        raise ConfigError('invalid update checkpoint destination')
+
+    for candidate in (parent, path):
+        storage.qualified_state_path(candidate)
+        if stat.S_IMODE(candidate.lstat().st_mode) != 0o700:
+            raise ConfigError('update checkpoint destination is not private')
+
+    for protected in (root, Path(runtime['SSD_DB_DIR']), Path(runtime['HDD_STORAGE_DIR'])):
+        if protected == path or protected in path.parents or path in protected.parents:
+            raise ConfigError('update checkpoint overlaps protected deployment data')
+
+    values = user_recovery_runtime_config(runtime, root)
+    values['BACKUP_DIR'] = raw
+    storage.verify_user_recovery_locks(environment)
+    return values
+
+
+def user_recovery_runtime_config(runtime, root):
+    # Fixed SQL identities of the signed user-installer Compose contract.
+    return {
         'DB_NAME': 'homecloud',
         'DB_USER': 'homecloud',
         'DB_PASSWORD': runtime['DB_PASSWORD'],
@@ -464,14 +504,6 @@ def load_user_backup_config(environment):
         'HDD_STORAGE_DIR': runtime['HDD_STORAGE_DIR'],
         'STORAGE_PATH': '/storage',
     }
-
-    result.update(policy)
-
-    # Refuse if either inherited lock disappeared.
-    storage.verify_user_recovery_locks(environment)
-
-    # Internal use only; do not print this mapping.
-    return result
 
 
 def shell_docker_command(args):

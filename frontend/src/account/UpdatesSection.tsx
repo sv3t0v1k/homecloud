@@ -14,33 +14,62 @@ type InstallStatus = {
   manifestSha256: string | null
   phase: string | null
   updatedAt: string | null
+  reasonCode?: string
 }
 
-const phases: Record<string, string> = {
+const phases = new Map(Object.entries({
   VERIFY_TRUST: 'Проверка сборки', FETCH_MANIFEST: 'Получение манифеста',
   PREPARATION: 'Подготовка установки',
   INSTALLER: 'Запуск установщика', CHECKOUT: 'Проверка исходного кода',
   VERIFY_IMAGES: 'Проверка образов', PREBACKUP: 'Проверка резервной копии',
+  CHECK_COMPATIBILITY: 'Проверка совместимости',
+  STAGE_DEPLOYMENT: 'Подготовка файлов поставки',
   STOP_SERVICES: 'Остановка сервисов', BACKUP: 'Резервное копирование',
+  APPLY_DEPLOYMENT: 'Применение новой поставки',
+  APPLY_MIGRATIONS: 'Обновление схемы базы данных',
+  MIGRATION_APPLY: 'Обновление схемы базы данных',
   WRITE_REFS: 'Переключение образов', START_SERVICES: 'Запуск сервисов',
+  VERIFY_HEALTH: 'Проверка работоспособности системы',
   SMOKE: 'Проверка HTTPS и сервисов', COMMIT_STATE: 'Фиксация результата',
   COMPLETE: 'Проверка результата', ROLLBACK: 'Откат к предыдущей версии',
+  RECOVER: 'Восстановление после прерывания',
   STALE_RUN: 'Проверка прерванной установки', BOOTSTRAP: 'Первичная регистрация релиза',
-}
+}))
+
+const reasons = new Map(Object.entries({
+  DISCOVERY_UNAVAILABLE: 'Каталог обновлений недоступен. Повторите проверку позже.',
+  CATALOG_INVALID: 'Не удалось подтвердить подпись, формат или актуальность каталога.',
+  CANDIDATE_CHANGED: 'Выбранная поставка изменилась. Проверьте обновления снова.',
+  DEPLOYMENT_INTEGRITY: 'Не удалось подтвердить целостность установленной поставки.',
+  INCOMPATIBLE_DEPLOYMENT: 'Поставка несовместима с конфигурацией этого хоста.',
+  INCOMPATIBLE_MIGRATIONS: 'Изменения схемы базы данных несовместимы с установленной версией.',
+  BACKUP_FAILED: 'Не удалось подготовить проверенную резервную копию.',
+  HEALTH_CHECK_FAILED: 'После запуска проверка работоспособности системы завершилась ошибкой.',
+  RECOVERY_REQUIRED: 'Хост приостановил обновления до завершения восстановления.',
+  UPDATE_FAILED: 'Хост не смог применить поставку.',
+}))
 
 function statusText(job: InstallStatus): string {
-  const stage = job.phase && phases[job.phase] ? ` Этап: ${phases[job.phase]}.` : ''
+  const phase = job.phase ? phases.get(job.phase) : undefined
+  const stage = phase ? ` Этап: ${phase}.` : ''
+  const reason = job.reasonCode ? reasons.get(job.reasonCode) : undefined
+  const diagnostic = reason ? ` ${reason}` : ''
   switch (job.status) {
     case 'DISABLED': return 'Установка через интерфейс на этом стенде выключена.'
     case 'NO_JOB': return 'Установка не запущена.'
     case 'QUEUED': return 'Заявка передана хосту; установка начнётся автоматически.'
     case 'VALIDATION_REQUIRED': return 'Заявка принята; ожидается проверка хостом.'
-    case 'RUNNING': return `Выполняется: ${job.phase && phases[job.phase] ? phases[job.phase] : 'проверка состояния'}.`
+    case 'RUNNING': return `Выполняется: ${phase ?? 'проверка состояния'}.`
     case 'INSTALLED': return 'Хост подтвердил успешную установку.'
-    case 'STOP': return job.phase === 'PREPARATION'
-      ? 'Подготовка остановлена до внесения изменений. После устранения причины установку можно повторить.'
-      : `Хост отклонил заявку до установки. Нужна проверка оператором.${stage}`
-    case 'MANUAL_RECOVERY_REQUIRED': return `Результат установки не подтверждён. Нужна ручная проверка; повторный запуск запрещён.${stage}`
+    case 'STOP':
+      if (job.phase === 'ROLLBACK') return `Хост восстановил предыдущую версию.${diagnostic}`
+      if (job.phase === 'PREPARATION') {
+        return reason
+          ? `Подготовка остановлена до внесения изменений.${diagnostic}`
+          : 'Подготовка остановлена до внесения изменений. После устранения причины установку можно повторить.'
+      }
+      return `Хост отклонил заявку до установки. Нужна проверка оператором.${stage}${diagnostic}`
+    case 'MANUAL_RECOVERY_REQUIRED': return `Результат установки не подтверждён. Нужна ручная проверка; повторный запуск запрещён.${stage}${diagnostic}`
     case 'UNKNOWN_REQUIRES_REVIEW': return 'Статус хоста недостоверен. Нужна проверка оператором.'
   }
 }

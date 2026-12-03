@@ -23,6 +23,11 @@ CHANNEL_GIVEN=0
 START=1
 ANSWERS_OVERRIDE=''
 IMAGES=''
+SIGNED=0
+
+signed_installation() {
+  [ "$CHANNEL" = release ] || [ -e "$project_root/.homecloud-release" ] || [ -L "$project_root/.homecloud-release" ]
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -180,8 +185,8 @@ print(channel)
 
   CHANNEL=$answers_channel
 
-  if [ "$CHANNEL" = release ] && [ -n "$IMAGES" ]; then
-    fail '--images разрешён только для test-канала'
+  if signed_installation && [ -n "$IMAGES" ]; then
+    fail '--images разрешён только для неподписанного тестового запуска'
   fi
 else
   say '==> Параметры установки (Enter — принять предложенное)'
@@ -213,8 +218,8 @@ else
     layout_mode=system-root
   fi
   storage_serial=$(mount_serial "$storage_mount")
-  if [ "$CHANNEL" = release ]; then
-    [ -z "$IMAGES" ] || fail '--images разрешён только для test-канала'
+  if signed_installation; then
+    [ -z "$IMAGES" ] || fail '--images разрешён только для неподписанного тестового запуска'
 
     py "$installer_dir/bootstrap.py" verify-local \
       --repo-dir "$project_root" > "$work/release-info.json" \
@@ -305,6 +310,7 @@ if not (len(email) <= 255
 fi
 
 # --- Фаза 3: генерация -------------------------------------------------------
+if signed_installation; then SIGNED=1; fi
 say '==> Генерирую конфигурацию (секреты, /etc/homecloud, worker обновлений, TLS)'
 py "$installer_dir/generate.py" --answers "$work/answers.json" --mode apply || fail 'генерация отклонена'
 
@@ -317,7 +323,7 @@ compose() {
 }
 
 compose_release() {
-  if [ "$CHANNEL" = release ]; then
+  if [ "$SIGNED" = 1 ]; then
     compose -f "$project_root/docker-compose.yml" \
             -f "$project_root/docker-compose.production.yml" \
             -f "$project_root/docker-compose.production-updates.yml" "$@"
@@ -333,7 +339,7 @@ compose_release pull || fail 'не удалось скачать образы'
 
 # --- Фаза 5: preflight (тот же конвейер, что и в runbook) ---------------------
 say '==> Выполняю preflight'
-if [ "$CHANNEL" = release ]; then
+if [ "$SIGNED" = 1 ]; then
   (cd "$project_root" && py deploy/linux/preflight.py --user-installer \
     --inventory /etc/homecloud/host-disks.json \
     --env-file /etc/homecloud/runtime.env \
@@ -393,7 +399,7 @@ if [ "$START" = 1 ]; then
 fi
 
 # --- Фаза 7: bootstrap обновлений и systemd (только release-канал) ------------
-if [ "$START" = 1 ] && [ "$CHANNEL" = release ]; then
+if [ "$START" = 1 ] && [ "$SIGNED" = 1 ]; then
   say '==> Привязываю установленный релиз (bootstrap обновлений)'
   if py /usr/local/sbin/homecloud-user-update bootstrap; then
     say '    installed-lock привязан к текущему релизу'
@@ -429,7 +435,7 @@ if [ "$START" = 1 ]; then
   say "  Первый вход:    $admin_email"
   say '  Используйте пароль, заданный при создании администратора.'
   say '  Доступ к разделу обновлений настроен для владельца.'
-  if [ "$CHANNEL" = test ]; then
-    say '  TEST: host-side самообновление требует отдельной квалификации.'
+  if [ "$SIGNED" = 0 ]; then
+    say '  Для неподписанной установки самообновление отключено.'
   fi
 fi

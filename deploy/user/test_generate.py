@@ -785,8 +785,7 @@ py() {
         args = self.successful_args(result)
         self.assertEqual(
             self.fetch_args(result),
-            ["fetch", "--tag", "v1.2.0",
-             "--dest", "/opt/homecloud/repo"],
+            ["fetch", "--latest-release", "--dest", "/opt/homecloud/repo"],
         )
         self.assertIn("--channel", args)
         self.assertEqual(args[args.index("--channel") + 1], "release")
@@ -815,12 +814,17 @@ py() {
         self.assertEqual(args[args.index("--channel") + 1], "test")
         self.assertNotIn("--images", args)
 
+    def test_signed_test_uses_its_own_catalogue(self):
+        result = self.run_bootstrap("--channel", "test", "--defaults")
+        args = self.successful_args(result)
+        self.assertEqual(self.fetch_args(result), ["fetch", "--latest-test", "--dest", "/opt/homecloud/repo"])
+        self.assertEqual(args[args.index("--channel") + 1], "test")
+
     def test_unsafe_channel_combinations_refused_before_fetch(self):
         cases = [
             ["--ref", "test"],
             ["--ref", "test", "--channel", "release"],
-            ["--channel", "test"],
-            ["--tag", "v1.2.0", "--channel", "test"],
+            ["--channel", "test", "--images", "foreign/backend,foreign/frontend"],
             ["--tag", "v1.2.0", "--ref", "test"],
             ["--channel", "nightly"],
             ["--channel", "release", "--channel", "test"],
