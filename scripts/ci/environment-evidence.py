@@ -383,20 +383,276 @@ def validate_skopeo_closure_artifacts(evidence, output):
                 closure_summary_sha256=hashlib.sha256(summary_path.read_bytes()).hexdigest())
 
 
+PUBLICATION_ENVIRONMENT = 'release-images-static'
+PUBLICATION_TOOLS = {'docker', 'gh', 'skopeo', 'trivy'}
+
+
+def publication_module():
+    spec = importlib.util.spec_from_file_location(
+        'minimize_publication',
+        Path(__file__).with_name('minimize-publication.py'),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def validate_publication_node_inventory(record, report):
+    minimization = publication_module()
+
+    expected_npm = {
+        Path(path)
+        for path in record['provider_npm_manifests']
+    }
+
+    provider_roots = {
+        path.parent.parent
+        for path in expected_npm
+    }
+
+    removed_roots = {
+        Path(path)
+        for path in record['removed_roots']
+    }
+
+    observed_npm = set()
+
+    results = report.get('Results')
+
+    if not isinstance(results, list):
+        raise ValueError('Missing publication rootfs results')
+
+    for result in results:
+        if result.get('Type') != 'node-pkg':
+            continue
+
+        packages = result.get('Packages')
+
+        if not isinstance(packages, list):
+            raise ValueError('Missing rootfs Node inventory')
+
+        for package in packages:
+            name = package.get('Name')
+            version = package.get('Version')
+            raw = package.get('FilePath')
+
+            if not all(
+                isinstance(value, str) and value
+                for value in (name, version, raw)
+            ):
+                raise ValueError(
+                    'Incomplete rootfs Node package identity'
+                )
+
+            relative = raw.removeprefix('/')
+
+            if any(
+                part in ('', '.', '..')
+                for part in relative.split('/')
+            ):
+                raise ValueError(
+                    'Invalid rootfs Node package path: ' + raw
+                )
+
+            path = Path('/') / relative
+
+            if (
+                any(
+                    root == path or root in path.parents
+                    for root in removed_roots
+                )
+                or any(
+                    minimization.allowed_root(str(parent))
+                    for parent in path.parents
+                )
+                or Path('/usr/lib/node_modules') in path.parents
+            ):
+                raise ValueError(
+                    'Global Node package remains after removal: '
+                    + str(path)
+                )
+
+            if name == 'npm':
+                if path not in expected_npm:
+                    raise ValueError(
+                        'Unexpected npm outside retained provider runtime: '
+                        + str(path)
+                    )
+
+                if path in observed_npm:
+                    raise ValueError(
+                        'Duplicate provider npm inventory: '
+                        + str(path)
+                    )
+
+                observed_npm.add(path)
+
+            if name in ('corepack', 'npx'):
+                allowed = {
+                    root / name / 'package.json'
+                    for root in provider_roots
+                }
+
+                if path not in allowed:
+                    raise ValueError(
+                        'Unexpected Node package manager: '
+                        + str(path)
+                    )
+
+    if observed_npm != expected_npm:
+        raise ValueError(
+            'Provider npm inventory differs from minimization evidence'
+        )
+
+
+def validate_static_publication(evidence, reports):
+    if evidence.get('environment_id') != PUBLICATION_ENVIRONMENT:
+        raise ValueError('Invalid publication environment')
+
+    if (evidence.get('component') != 'none'
+            or evidence.get('component_target') is not None
+            or evidence.get('tools') != {}):
+        raise ValueError('Unexpected publication component or npm tools')
+
+    if any(key in evidence for key in (
+            'global_npm_root', 'global_npm_inventory',
+            'global_npm_manifests')):
+        raise ValueError('Conflicting global npm evidence')
+
+    record = evidence.get('publication_minimization')
+
+    if not isinstance(record, dict):
+        raise ValueError('Missing publication minimization evidence')
+
+    publication_module().validate_record(
+        record, evidence['source_commit'], evidence['github']
+    )
+
+    if evidence['source_commit'] != evidence['github']['sha']:
+        raise ValueError('Publication source mismatch')
+
+    if set(reports) != {'rootfs', 'tools'}:
+        raise ValueError('Unexpected publication report set')
+
+    validate_publication_node_inventory(
+        record, reports['rootfs']
+    )
+
+    tools = evidence.get('executed_tools', [])
+
+    if (len(tools) != 4
+            or {tool.get('id') for tool in tools}
+            != PUBLICATION_TOOLS):
+        raise ValueError('Incomplete publication tool set')
+
+    protected = [
+        Path(path) for path in record['removed_roots']
+    ] + [
+        Path('/opt/runner-cache/externals')
+    ]
+
+    for item in evidence['rootfs_excluded_dirs']:
+        excluded = Path(item)
+
+        if not excluded.is_absolute():
+            raise ValueError('Invalid rootfs exclusion')
+
+        for path in protected:
+            if (excluded == path
+                    or excluded in path.parents
+                    or path in excluded.parents):
+                raise ValueError(
+                    'Publication rootfs coverage weakened: '
+                    + str(excluded)
+                )
+
+
+def verify_publication_ready(output):
+    output = Path(output)
+
+    evidence = json.loads(
+        (output / 'environment.json').read_text()
+    )
+
+    if evidence.get('evidence_status') != 'PASS':
+        raise ValueError('Publication environment not qualified')
+
+    record = publication_module().verify_bound()
+
+    if record != evidence.get('publication_minimization'):
+        raise ValueError('Publication minimization evidence changed')
+
+    reports = {}
+
+    for name in ('rootfs', 'tools'):
+        data = (output / (name + '.json')).read_bytes()
+
+        if hashlib.sha256(data).hexdigest() != evidence[
+                'report_sha256'][name]:
+            raise ValueError('Publication report changed: ' + name)
+
+        reports[name] = json.loads(data)
+
+    validate_static_publication(evidence, reports)
+
+    spec = importlib.util.spec_from_file_location(
+        'scan_policy',
+        Path(__file__).with_name('scan-policy.py'),
+    )
+    policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(policy)
+
+    if policy.evaluate_environment(
+            reports['tools'], component=True)['gate'] != 'PASS':
+        raise ValueError('Publication tool security gate blocked')
+
+    for tool in evidence['executed_tools']:
+        actual = Path(tool['real_path'])
+        staged = Path(tool['scanned_path'])
+
+        digest = hashlib.sha256(actual.read_bytes()).hexdigest()
+
+        if (digest != tool['sha256']
+                or digest != tool['postscan_real_sha256']
+                or digest != tool['postscan_staged_sha256']
+                or digest != hashlib.sha256(
+                    staged.read_bytes()).hexdigest()):
+            raise ValueError(
+                'Publication binary changed: ' + tool['id']
+            )
+
+        if tool['id'] != 'trivy':
+            selected = shutil.which(tool['id'])
+
+            if not selected or Path(selected).resolve() != actual:
+                raise ValueError(
+                    'Publication executable changed: ' + tool['id']
+                )
+
+    print('PUBLICATION_READY_FOR_REGISTRY_PASS')
+
+
 def capture(environment_id, component, workspace, output, skip_dirs, scanner, registry=None, closure_path=None):
     root, selected = scopes(workspace, component)
     excluded = skip_dirs.split(',')
     if str(root) not in excluded:
         raise ValueError('Rootfs must exclude the entire checkout before traversal')
-    tools = {name: command([name, '--version']) for name in ('node', 'npm')}
-    tools['node']['path'] = command(['node', '-p', 'process.execPath'])
-    node_path = Path(tools['node']['path']['stdout'].strip()).resolve()
-    tools['node']['sha256'] = hashlib.sha256(node_path.read_bytes()).hexdigest()
-    tools['npm']['cli_path'] = str(Path(subprocess.check_output(['which', 'npm'], text=True).strip()).resolve())
-    global_root_record = command(['npm', 'root', '--global'])
-    if global_root_record['exit_code'] != 0:
-        raise ValueError('Cannot identify actual global npm root')
-    global_root = str(Path(global_root_record['stdout'].strip()).resolve())
+    publication = environment_id == PUBLICATION_ENVIRONMENT
+    tools = {}
+    if publication:
+        if component != 'none':
+            raise ValueError('Invalid publication component')
+        publication_record = publication_module().verify_bound()
+    else:
+        tools = {name: command([name, '--version']) for name in ('node', 'npm')}
+        tools['node']['path'] = command(['node', '-p', 'process.execPath'])
+        node_path = Path(tools['node']['path']['stdout'].strip()).resolve()
+        tools['node']['sha256'] = hashlib.sha256(node_path.read_bytes()).hexdigest()
+        tools['npm']['cli_path'] = str(Path(subprocess.check_output(['which', 'npm'], text=True).strip()).resolve())
+        global_root_record = command(['npm', 'root', '--global'])
+        if global_root_record['exit_code'] != 0:
+            raise ValueError('Cannot identify actual global npm root')
+        global_root = str(Path(global_root_record['stdout'].strip()).resolve())
     evidence = dict(format='homecloud-environment-scan-evidence-v1', source_kind='actual-job-filesystem',
                     observed_at=datetime.now(timezone.utc).isoformat(), environment_id=environment_id,
                     platform=f'{platform.system().lower()}/{platform.machine()}', component=component,
@@ -418,9 +674,12 @@ def capture(environment_id, component, workspace, output, skip_dirs, scanner, re
         raise ValueError('Unused SDK reappeared before environment scan')
     validate_minimization(evidence)
     validate_host_platform_identity(evidence)
-    evidence['global_npm_inventory'] = command(['npm', 'list', '--global', '--all', '--json'])
-    evidence['global_npm_root'] = global_root_record
-    evidence['global_npm_manifests'] = installed_manifests(global_root, root)
+    if publication:
+        evidence['publication_minimization'] = publication_record
+    else:
+        evidence['global_npm_inventory'] = command(['npm', 'list', '--global', '--all', '--json'])
+        evidence['global_npm_root'] = global_root_record
+        evidence['global_npm_manifests'] = installed_manifests(global_root, root)
     evidence['os_package_inventory'] = command(OS_INVENTORY_ARGV)
     if environment_id in BACKEND_HOST_ENVIRONMENTS:
         evidence['backend_os_baseline'] = json.loads(
@@ -479,19 +738,28 @@ def validate(evidence, reports, metadata, now, java_metadata=None):
         raise ValueError('Checkout was not excluded')
     if evidence['os_package_inventory']['exit_code'] != 0 or not evidence['os_package_inventory']['stdout'].strip():
         raise ValueError('Missing actual OS package inventory')
-    for name in ('node', 'npm'):
-        if evidence['tools'][name]['exit_code'] != 0:
-            raise ValueError('Missing actual tool version')
+    publication = (
+        evidence.get('environment_id') == PUBLICATION_ENVIRONMENT
+    )
+    if publication:
+        validate_static_publication(evidence, reports)
+    else:
+        for name in ('node', 'npm'):
+            if evidence['tools'][name]['exit_code'] != 0:
+                raise ValueError('Missing actual tool version')
     if not evidence.get('source_commit') or len(evidence['source_commit']) != 40:
         raise ValueError('Missing actual source commit')
     validate_os_inventory(reports['rootfs'], evidence['os_package_inventory'])
-    validate_installed(reports['rootfs'], evidence['global_npm_manifests'], evidence['global_npm_inventory'], '/')
-    global_npm_root = evidence['global_npm_root']['stdout'].strip()
-    if not global_npm_root.startswith('/'):
-        raise ValueError('Global npm root must be an absolute path')
-    validate_installed(reports['global-npm'], evidence['global_npm_manifests'],
-                       evidence['global_npm_inventory'], global_npm_root)
-    expected = {'rootfs': '/', 'global-npm': global_npm_root}
+    if publication:
+        expected = {'rootfs': '/'}
+    else:
+        validate_installed(reports['rootfs'], evidence['global_npm_manifests'], evidence['global_npm_inventory'], '/')
+        global_npm_root = evidence['global_npm_root']['stdout'].strip()
+        if not global_npm_root.startswith('/'):
+            raise ValueError('Global npm root must be an absolute path')
+        validate_installed(reports['global-npm'], evidence['global_npm_manifests'],
+                           evidence['global_npm_inventory'], global_npm_root)
+        expected = {'rootfs': '/', 'global-npm': global_npm_root}
     if evidence.get('component_target'):
         expected['component'] = evidence['component_target']
         validate_installed(reports['component'], evidence['component_npm_manifests'], evidence['component_npm_inventory'], evidence['component_target'])
@@ -523,6 +791,9 @@ def validate(evidence, reports, metadata, now, java_metadata=None):
 
 
 def main():
+    if sys.argv[1] == 'publication-check':
+        verify_publication_ready(sys.argv[2])
+        return
     if sys.argv[1] == 'baseline':
         capture_backend_baseline()
         return
@@ -541,7 +812,22 @@ def main():
     try:
         db = json.loads(db_path.read_text())
         evidence['vulnerability_db'] = db
-        reports = {name: json.loads((output / f'{name}.json').read_text()) for name in ('rootfs', 'global-npm', 'tools')}
+        publication = (
+            evidence.get('environment_id') == PUBLICATION_ENVIRONMENT
+        )
+        names = ('rootfs', 'tools') if publication else (
+            'rootfs', 'global-npm', 'tools'
+        )
+        reports = {
+            name: json.loads((output / f'{name}.json').read_text())
+            for name in names
+        }
+        if publication:
+            record = publication_module().verify_bound()
+            if record != evidence.get('publication_minimization'):
+                raise ValueError(
+                    'Publication minimization changed during scan'
+                )
         if evidence.get('component_target'):
             reports['component'] = json.loads((output / 'component.json').read_text())
         java_path = db_path.parent.parent / 'java-db' / 'metadata.json'

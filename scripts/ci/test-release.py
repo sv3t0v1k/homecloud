@@ -461,7 +461,9 @@ class ReleaseTests(unittest.TestCase):
         r.shape(self.manifest())
 
     def test_release_rejects_missing_security_tool_source_hash(self):
-        for name in ('scripts/ci/qualify-apt-tool.sh', 'scripts/ci/install-oci-scanner.sh'):
+        for name in ('scripts/ci/qualify-apt-tool.sh',
+                     'scripts/ci/install-oci-scanner.sh',
+                     'scripts/ci/minimize-publication.py'):
             with self.subTest(missing=name):
                 candidate = self.manifest()
                 self.assertIn(name, candidate['source_files'])
@@ -469,6 +471,223 @@ class ReleaseTests(unittest.TestCase):
                 candidate['manifest_sha256'] = r.identity(candidate)
                 with self.assertRaisesRegex(ValueError, 'incomplete source contract'):
                     r.shape(candidate)
+
+    def historical_manifest(self, v3=False, current=False):
+        excluded = {
+            'scripts/ci/minimize-publication.py',
+            'scripts/ci/sec03-provenance.py',
+            'scripts/ci/sec03-provenance.lock.json',
+            'scripts/ci/sec03-build-evidence.py',
+            'scripts/ci/sec03-recipes.lock.json',
+            '.github/workflows/sec03-oci-provenance.yml',
+            '.github/workflows/sec03-oci-transfer.yml',
+            'scripts/ci/ingress/Dockerfile',
+        }
+
+        paths = tuple(
+            path for path in r.SOURCE_PATHS
+            if current or path not in excluded
+        )
+
+        publication = tuple(
+            path for path in paths
+            if path not in r.USER_DEPLOYMENT_PATHS
+        )
+
+        historical = self.root / 'scripts/ci/release.py'
+        historical.parent.mkdir(parents=True, exist_ok=True)
+
+        # This source must never be executed by the validator.
+        historical.write_text(
+            'USER_DEPLOYMENT_PATHS = '
+            + repr(r.USER_DEPLOYMENT_PATHS)
+            + '\nSOURCE_PATHS = '
+            + repr(publication)
+            + ' + USER_DEPLOYMENT_PATHS\n'
+            + 'raise AssertionError("Historical source executed")\n'
+        )
+
+        self.git('add', 'scripts/ci/release.py')
+        self.git('commit', '-qm', 'Исторический тестовый контракт')
+        self.commit = self.git('rev-parse', 'HEAD')
+
+        tag = 'v0.9.1-beta.2'
+
+        self.git('tag', '-a', tag, '-m', 'Историческая аннотация')
+        self.git(
+            'update-ref', 'refs/remotes/origin/main', self.commit
+        )
+
+        value = self.manifest()
+
+        value['tag'] = tag
+        value['tag_object'] = self.git(
+            'rev-parse', 'refs/tags/' + tag
+        )
+
+        value['source_files'] = {
+            path: digest
+            for path, digest in value['source_files'].items()
+            if path in paths
+            or path.startswith('backend/src/migrations/')
+        }
+
+        value['source_files']['scripts/ci/release.py'] = (
+            r.hashlib.sha256(historical.read_bytes()).hexdigest()
+        )
+
+        for image in value['images'].values():
+            image['version'] = tag
+            image['provenance_verification']['version'] = tag
+
+        if v3:
+            q = value['production_qualification']
+
+            q.update(
+                format=r.QUALIFICATION_V3_FORMAT,
+                policy=r.QUALIFICATION_V3_POLICY,
+            )
+
+            q.pop('environments')
+            q.pop('raw_bases')
+
+            q['build'] = {'buildkit': q['build']['buildkit']}
+
+            for group in ('runtime', 'build'):
+                for artifact in q[group].values():
+                    artifact.update(
+                        format='homecloud-qualified-artifact-v1',
+                        production='NO_GO',
+                    )
+
+        value['manifest_sha256'] = r.identity(value)
+
+        return value
+
+    def test_historical_v2_source_contract(self):
+        value = self.historical_manifest()
+
+        with self.assertRaisesRegex(
+            ValueError, 'incomplete source contract'
+        ):
+            r.shape(value)
+
+        r.historical_shape(value, self.root)
+
+    def test_historical_v3_source_contract(self):
+        value = self.historical_manifest(v3=True)
+        r.historical_shape(value, self.root)
+
+    def test_historical_reconcile(self):
+        value = self.historical_manifest(v3=True)
+
+        manifest = self.root / 'historical.json'
+        manifest.write_text(json.dumps(value))
+
+        args = type('Args', (), dict(
+            github_sha=self.commit,
+            manifest=str(manifest),
+            deployment=None,
+        ))()
+
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(r.reconcile(args), 2)
+
+        result = json.loads(output.getvalue())
+
+        self.assertEqual(
+            result['release']['commit'], value['commit']
+        )
+
+    def test_historical_missing_mandatory_source_blocked(self):
+        value = self.historical_manifest(v3=True)
+
+        value['source_files'].pop('scripts/ci/images.lock.json')
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'incomplete source contract'
+        ):
+            r.historical_shape(value, self.root)
+
+    def test_historical_wrong_tag_object_blocked(self):
+        value = self.historical_manifest()
+
+        value['tag_object'] = 'f' * 40
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'historical tag object mismatch'
+        ):
+            r.historical_shape(value, self.root)
+
+    def test_historical_wrong_commit_blocked(self):
+        value = self.historical_manifest()
+
+        value['commit'] = self.git('rev-parse', 'HEAD^')
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'historical tag commit mismatch'
+        ):
+            r.historical_shape(value, self.root)
+
+    def test_historical_untrusted_main_history_blocked(self):
+        value = self.historical_manifest()
+
+        self.git(
+            'update-ref', 'refs/remotes/origin/main',
+            self.git('rev-parse', 'HEAD^'),
+        )
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            r.historical_shape(value, self.root)
+
+    def test_historical_source_hash_mismatch_blocked(self):
+        value = self.historical_manifest()
+
+        value['source_files']['scripts/ci/release.py'] = 'f' * 64
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'historical source contract hash mismatch'
+        ):
+            r.historical_shape(value, self.root)
+
+    def test_current_contract_cannot_use_historical_fallback(self):
+        value = self.historical_manifest(v3=True, current=True)
+
+        value['source_files'].pop(
+            'scripts/ci/minimize-publication.py'
+        )
+
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'incomplete source contract'
+        ):
+            r.shape(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'incomplete source contract'
+        ):
+            r.historical_shape(value, self.root)
+
+    def test_historical_deployment_contract_remains_mandatory(self):
+        value = self.historical_manifest(v3=True)
+
+        value['source_files'].pop(
+            'deploy/user/update-worker.py'
+        )
+
+        value['manifest_sha256'] = r.identity(value)
+
+        with self.assertRaisesRegex(
+            ValueError, 'incomplete user deployment contract'
+        ):
+            r.historical_shape(value, self.root)
 
     def test_broken_identity(self):
         value = self.manifest()
