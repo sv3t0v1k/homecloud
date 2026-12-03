@@ -295,6 +295,151 @@ class EvidenceTests(unittest.TestCase):
         call = release[release.index('  ci:'):release.index('  images:')]
         self.assertIn('qualification_profile: release', call)
 
+    def publication_fixture(self):
+        e = copy.deepcopy(self.evidence)
+        r = copy.deepcopy(self.reports)
+
+        e['environment_id'] = 'release-images-static'
+        e['component'] = 'none'
+        e['component_target'] = None
+        e['tools'] = {}
+
+        e['github']['sha'] = e['source_commit']
+        e['github']['job'] = 'images'
+
+        e['runner_minimization']['github'] = copy.deepcopy(
+            e['github']
+        )
+
+        for key in (
+                'global_npm_root',
+                'global_npm_inventory',
+                'global_npm_manifests'):
+            e.pop(key)
+
+        e.pop('backend_os_baseline', None)
+
+        e['publication_minimization'] = {
+            'format': module.publication_module().FORMAT,
+            'source_commit': e['source_commit'],
+            'github': copy.deepcopy(e['github']),
+            'status': 'REMOVED_BEFORE_WORKLOAD',
+            'absent_after': True,
+            'rootfs_scope_changed': False,
+            'provider_runtime_changed': False,
+            'removed_roots': [
+                '/usr/local/lib/node_modules',
+            ],
+            'provider_npm_manifests': {
+                '/opt/runner-cache/externals/node24/lib/node_modules/npm/package.json':
+                    'a' * 64
+            },
+        }
+
+        e['executed_tools'] = []
+        r['tools']['Results'] = []
+
+        for name in ('docker', 'gh', 'skopeo', 'trivy'):
+            e['executed_tools'].append(dict(
+                id=name,
+                version=dict(exit_code=0, stdout='fixture'),
+            ))
+
+            r['tools']['Results'].append(dict(
+                Class='lang-pkgs',
+                Type='gobinary',
+                Target=name,
+                Packages=[dict(Name='fixture', Version='1.0')],
+            ))
+
+        r.pop('global-npm')
+        r.pop('component')
+
+        return e, r
+
+    def test_static_publication_without_npm(self):
+        e, r = self.publication_fixture()
+        module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_requires_bound_removal(self):
+        mutations = [
+            lambda e: e.pop('publication_minimization'),
+            lambda e: e['publication_minimization'].update(
+                absent_after=False
+            ),
+            lambda e: e['publication_minimization'].update(
+                source_commit='f' * 40
+            ),
+            lambda e: e['publication_minimization']['github'].update(
+                run_attempt='2'
+            ),
+            lambda e: e.update(
+                component='backend'
+            ),
+            lambda e: e.update(
+                global_npm_root={'stdout': '/unexpected'}
+            ),
+            lambda e: e['executed_tools'].pop(),
+        ]
+
+        for mutate in mutations:
+            e, r = self.publication_fixture()
+            mutate(e)
+
+            with self.assertRaises(ValueError):
+                module.validate(e, r, self.db, self.now)
+
+    def test_static_publication_cannot_hide_rootfs(self):
+        for path in (
+                '/usr',
+                '/usr/local/lib/node_modules',
+                '/opt',
+                '/opt/runner-cache/externals',
+                '/opt/runner-cache/externals/node24'):
+            e, r = self.publication_fixture()
+            e['rootfs_excluded_dirs'].append(path)
+
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    module.validate(e, r, self.db, self.now)
+
+    def test_other_environments_still_require_npm(self):
+        self.evidence.pop('global_npm_inventory')
+
+        with self.assertRaises((ValueError, KeyError)):
+            self.check()
+
+    def test_static_publication_rejects_extra_reports(self):
+        e, r = self.publication_fixture()
+        r['global-npm'] = self.reports['global-npm']
+
+        with self.assertRaises(ValueError):
+            module.validate(e, r, self.db, self.now)
+
+    def test_release_uses_minimized_publication_contract(self):
+        root = Path(__file__).parents[2]
+
+        release = (
+            root / '.github/workflows/release.yml'
+        ).read_text()
+
+        images = release.split(
+            '  images:', 1
+        )[1].split('  draft:', 1)[0]
+
+        self.assertNotIn('install-npm.py', images)
+        self.assertNotIn('actions/setup-node', images)
+
+        self.assertLess(
+            images.index('minimize-publication.py remove'),
+            images.index('scan-environment.sh'),
+        )
+
+        self.assertLess(
+            images.index('publication-check release-environment'),
+            images.index('docker/login-action'),
+        )
+
     def test_checkout_exclusion_mandatory(self):
         self.evidence['rootfs_excluded_dirs'] = ['/proc']
         with self.assertRaisesRegex(ValueError, 'Checkout'):

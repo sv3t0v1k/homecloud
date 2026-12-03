@@ -82,6 +82,7 @@ SOURCE_PATHS = ('docker-compose.project-test.yml',
                 'scripts/ci/test-user-installer.sh',
                 'scripts/ci/run-backend-unprivileged.sh',
                 'scripts/ci/minimize-runner.py',
+                'scripts/ci/minimize-publication.py',
                 'backend/native/build.sh',
                 'docs/image-security-policy.md',
                 'docs/security/image-security-policy.md') + USER_DEPLOYMENT_PATHS

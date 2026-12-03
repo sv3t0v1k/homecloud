@@ -461,7 +461,9 @@ class ReleaseTests(unittest.TestCase):
         r.shape(self.manifest())
 
     def test_release_rejects_missing_security_tool_source_hash(self):
-        for name in ('scripts/ci/qualify-apt-tool.sh', 'scripts/ci/install-oci-scanner.sh'):
+        for name in ('scripts/ci/qualify-apt-tool.sh',
+                     'scripts/ci/install-oci-scanner.sh',
+                     'scripts/ci/minimize-publication.py'):
             with self.subTest(missing=name):
                 candidate = self.manifest()
                 self.assertIn(name, candidate['source_files'])

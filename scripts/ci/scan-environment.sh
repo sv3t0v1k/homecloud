@@ -51,11 +51,13 @@ if [ "$environment_id" = release-images ] || [ "$environment_id" = skopeo-qualif
     --attempt "${GITHUB_RUN_ATTEMPT:-}" --image-os "${ImageOS:-}" --image-version "${ImageVersion:-}" \
     --output "$output/skopeo-closure-summary.json" || status=1
 fi
-global_npm_root=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["global_npm_root"]["stdout"].strip())' "$output/environment.json")
-"$scanner" --cache-dir "$cache_dir" rootfs --config /dev/null \
-  --scanners vuln --ignore-unfixed=false --ignorefile /dev/null \
-  --list-all-pkgs --parallel 0 --timeout 15m --no-progress --format json \
-  --output "$output/global-npm.json" "$global_npm_root" > "$output/global-npm.log" 2>&1 || status=1
+if [ "$environment_id" != release-images-static ]; then
+  global_npm_root=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["global_npm_root"]["stdout"].strip())' "$output/environment.json")
+  "$scanner" --cache-dir "$cache_dir" rootfs --config /dev/null \
+    --scanners vuln --ignore-unfixed=false --ignorefile /dev/null \
+    --list-all-pkgs --parallel 0 --timeout 15m --no-progress --format json \
+    --output "$output/global-npm.json" "$global_npm_root" > "$output/global-npm.log" 2>&1 || status=1
+fi
 if [ "$component" != none ]; then
   "$scanner" --cache-dir "$cache_dir" rootfs --config /dev/null \
     --scanners vuln --ignore-unfixed=false --ignorefile /dev/null \
@@ -70,7 +72,9 @@ fi
 python3 "$script_dir/environment-evidence.py" validate "$output" "$cache_dir/db/metadata.json" || status=1
 python3 "$script_dir/scan-policy.py" "$output/rootfs.json" --platform-host-evidence "$output/environment.json" || status=1
 python3 "$script_dir/scan-policy.py" "$output/tools.json" --component || status=1
-python3 "$script_dir/scan-policy.py" "$output/global-npm.json" --component || status=1
+if [ "$environment_id" != release-images-static ]; then
+  python3 "$script_dir/scan-policy.py" "$output/global-npm.json" --component || status=1
+fi
 if [ "$component" != none ]; then
   python3 "$script_dir/scan-policy.py" "$output/component.json" --component || status=1
 fi

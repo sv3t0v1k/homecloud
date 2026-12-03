@@ -198,6 +198,39 @@ def verify_record(record):
     print("PUBLICATION_MINIMIZATION_EVIDENCE_PASS")
 
 
+def verify_bound():
+    expected_path = (
+        str(Path(os.environ["RUNNER_TEMP"],
+                 "homecloud-publication", "bin"))
+        + ":/usr/bin:/bin"
+    )
+
+    require(
+        os.environ.get("PATH") == expected_path,
+        "Unexpected publication PATH",
+    )
+
+    for name in ("node", "npm", "npx", "corepack"):
+        require(
+            shutil.which(name) is None,
+            "Unexpected publication command: " + name,
+        )
+
+    path = Path(
+        os.environ["RUNNER_TEMP"],
+        "sec04-minimization.json",
+    )
+
+    require(
+        path.is_file() and not path.is_symlink(),
+        "Missing minimization evidence",
+    )
+
+    record = json.loads(path.read_text())
+    verify_record(record)
+    return record
+
+
 def package_roots():
     roots = set()
 
