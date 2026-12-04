@@ -991,5 +991,64 @@ class SignedDeliveryPublicEvidenceTests(unittest.TestCase):
         )
 
 
+
+    def test_mixed_findings_preserve_verification_results(self):
+        from itertools import permutations
+
+        name = "TEST_SIGNING_" + "PRIVATE_KEY_B64"
+        name_line = "test_" + "secret = 'secrets." + name + "'"
+
+        public_name = self.finding(
+            "scripts/ci/test-signing-workflows.rb",
+            name_line, 1
+        )
+
+        ref_line = '  "url": "' + URL + '",'
+        start = ref_line.index(SHA)
+
+        reference = dict(
+            RuleID="sourcegraph-access-token",
+            Commit="b" * 40,
+            File="fixture.json",
+            StartLine=1,
+            EndLine=1,
+            StartColumn=start + 2,
+            EndColumn=start + 42,
+            Secret="REDACTED",
+            Fingerprint="git-reference",
+        )
+
+        unknown = dict(
+            self.finding("unknown.txt", "unknown", 1),
+            Fingerprint="unknown-finding",
+        )
+
+        cases = [
+            ([public_name, reference], "PASS", 0),
+            ([public_name, reference, unknown], "BLOCKED", 1),
+        ]
+
+        for findings, expected, blocked in cases:
+            for ordered in permutations(findings):
+                with self.subTest(order=[
+                    x["Fingerprint"] for x in ordered
+                ]):
+                    with patch.object(
+                        s, "_checkpoint_blob",
+                        return_value=name_line.encode(),
+                    ):
+                        result = s.qualify(
+                            list(ordered), 42, REPORT_SHA,
+                            read_line=lambda _: ref_line,
+                            verify_upstream=lambda *_: True,
+                            check_context=lambda *_: True,
+                        )
+
+                    self.assertEqual(result["status"], expected)
+                    self.assertEqual(result["unresolved_findings"], blocked)
+                    self.assertEqual(result["verified_public_references"], 1)
+                    self.assertEqual(result["verified_public_names"], 1)
+
+
 if __name__=='__main__':
     unittest.main()
