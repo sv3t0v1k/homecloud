@@ -409,8 +409,16 @@ test('RELEASE rejects invalid dispatch instead of skipping publication', () => {
     'validate', 'ci', 'images', 'draft'
   ]);
 
-  for (const job of Object.values(jobs)) {
-    assert.equal(job.if, undefined);
+  for (const [name, job] of Object.entries(jobs)) {
+    if (name === 'draft') {
+      assert.equal(
+        job.if,
+        "${{ github.repository == 'sv3t0v1k/homecloud' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected }}"
+      );
+      assert.equal(job.environment, 'homecloud-release-signing');
+    } else {
+      assert.equal(job.if, undefined);
+    }
     assert.equal(job['continue-on-error'], undefined);
   }
 
