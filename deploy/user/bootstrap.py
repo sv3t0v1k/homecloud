@@ -4,7 +4,8 @@
 
 Режимы:
   verify-local --repo-dir DIR  — повторная offline-проверка подписи RELEASE.
-  latest-tag                    — тег последнего GitHub-релиза (проверка формата).
+  fetch --latest-release        — выбрать поставку из подписанного каталога.
+  migrate --tag TAG             — передать подписанную поставку worker перехода.
   fetch --tag TAG --dest DIR    — скачать релиз TAG, проверить подпись Ed25519
                                   release-lock.json.sig и хэши source_files,
                                   распаковать в DIR (который должен отсутствовать
@@ -26,16 +27,17 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 REPOSITORY = 'sv3t0v1k/homecloud'
-API = 'https://api.github.com/repos/' + REPOSITORY
 CODELOAD = 'https://codeload.github.com/' + REPOSITORY + '/tar.gz/'
 RELEASES = 'https://github.com/' + REPOSITORY + '/releases/download/'
 USER_AGENT = 'homecloud-user-bootstrap'
@@ -48,6 +50,20 @@ EVIDENCE_DIR = '.homecloud-release'
 EVIDENCE_LOCK = 'release-lock.json'
 EVIDENCE_SIGNATURE = 'release-lock.json.sig'
 MAX_LOCK_BYTES = 8 * 1024 * 1024
+MAX_TARBALL_BYTES = 64 * 1024 * 1024
+MAX_TAR_CONTENT_BYTES = 128 * 1024 * 1024
+MAX_TAR_MEMBERS = 20000
+INSTALLED_KEY_DIR = Path('/etc/homecloud')
+MIGRATION_STAGING_DIR = Path('/var/lib/homecloud-update')
+CATALOG_BASE = (
+    'https://raw.githubusercontent.com/' + REPOSITORY
+    + '/homecloud-update-catalog/'
+)
+CATALOG_ASSET = CATALOG_BASE + 'release.json'
+UPGRADE_PATHS = (
+    'deploy/user/release-catalog.py', 'deploy/user/update-compatibility.py',
+    'deploy/user/update-backup.py', 'deploy/user/update-db-checkpoint.py',
+)
 
 # Trust anchor belongs to the trusted bootstrap, not the downloaded release.
 # Changing this key requires an explicit key rotation procedure.
@@ -111,26 +127,70 @@ def sha256_hex(data):
 
 
 def real_fetch(url):
-    accept = ('application/vnd.github+json' if 'api.github.com' in url
-              else 'application/octet-stream')
-    request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT,
-                                                   'Accept': accept})
+    limit = (MAX_TARBALL_BYTES if url.startswith(CODELOAD) else MAX_LOCK_BYTES)
+    request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
     with urllib.request.urlopen(request, timeout=60) as response:
-        return response.read()
+        value = response.read(limit + 1)
+    if len(value) > limit:
+        raise Failure('скачанный файл превышает допустимый размер')
+    return value
 
 
-def latest_release_tag(fetch=real_fetch):
-    try:
-        data = json.loads(fetch(API + '/releases/latest').decode('utf-8'))
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            raise Failure('нет опубликованного стабильного релиза; '
-                          'для beta укажите тег явно: --tag vX.Y.Z-beta.N')
-        raise
-    tag = data.get('tag_name')
-    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
-        raise Failure('неожиданный тег последнего релиза: %r' % (tag,))
-    return tag
+def deployment_paths(lock):
+    sources = lock.get('source_files')
+    if not isinstance(sources, dict):
+        raise Failure('в lock отсутствует source_files')
+    upgrade = tuple(path for path in UPGRADE_PATHS if path in sources)
+    if upgrade and upgrade != UPGRADE_PATHS:
+        raise Failure('неполный комплект обновления RELEASE')
+    return USER_DEPLOYMENT_PATHS + upgrade
+
+
+def catalogue_entry(
+    fetch=real_fetch, channel='release', *,
+    test_public_der=None,
+):
+    catalog = runpy.run_path(str(Path(__file__).with_name('release-catalog.py')))
+    asset = CATALOG_ASSET if channel == 'release' else CATALOG_BASE + 'test.json'
+    if channel == 'test':
+        if (
+            not isinstance(test_public_der, bytes)
+            or len(test_public_der) != 44
+            or not test_public_der.startswith(
+                bytes.fromhex('302a300506032b6570032100')
+            )
+            or test_public_der == trusted_public_key()
+        ):
+            raise Failure('TEST требует отдельный доверенный ключ')
+
+        public_der = test_public_der
+
+    elif channel == 'release':
+        public_der = trusted_public_key()
+
+    else:
+        raise Failure('недопустимый канал поставки')
+
+    document, _ = catalog['parse_catalog'](
+        fetch(asset),
+        lambda raw, signature: verify_signature(
+            raw, signature, public_der,
+        ),
+        channel=channel, now=int(time.time()),
+    )
+    if not document['entries']:
+        raise Failure('нет опубликованной подписанной поставки')
+    if channel == 'test':
+        return document['entries'][0]
+
+    def version(entry):
+        match = TAG_RE.fullmatch(entry['tag'])
+        if match is None:
+            raise Failure('каталог содержит тег без формата версии')
+        base, _, beta = entry['tag'].partition('-beta.')
+        return tuple(map(int, base[1:].split('.'))) + (not beta, int(beta or 0))
+
+    return max(document['entries'], key=version)
 
 
 def verify_signature(payload, signature_b64, public_der):
@@ -182,7 +242,7 @@ def verify_source_tree(archive, members, lock):
     source_files = lock.get('source_files')
     if not isinstance(source_files, dict):
         raise Failure('в lock отсутствует source_files')
-    missing_required = [path for path in USER_DEPLOYMENT_PATHS if path not in source_files]
+    missing_required = [path for path in deployment_paths(lock) if path not in source_files]
     if missing_required:
         raise Failure('lock не покрывает файлы установщика: %s' % ', '.join(missing_required))
     problems = []
@@ -213,7 +273,11 @@ def release_member_map(archive):
     seen = set()
     top = None
 
-    for info in archive.getmembers():
+    total = 0
+    for index, info in enumerate(archive):
+        total += info.size
+        if index >= MAX_TAR_MEMBERS or total > MAX_TAR_CONTENT_BYTES:
+            raise Failure('архив превышает допустимый объём')
         name = info.name.rstrip('/') if info.isdir() else info.name
         parts = name.split('/')
 
@@ -285,7 +349,7 @@ def create_release_directories(path):
             raise Failure('некорректный каталог deployment')
 
 
-def extract_release(archive, members, destination):
+def extract_release(archive, members, destination, paths=USER_DEPLOYMENT_PATHS):
     """Write only the authenticated allowlist, never archive metadata."""
     root = Path(destination)
 
@@ -297,7 +361,7 @@ def extract_release(archive, members, destination):
         raise Failure('целевой каталог RELEASE не пуст')
 
     # Validate every required member before the first write.
-    for name in USER_DEPLOYMENT_PATHS:
+    for name in paths:
         info = members.get(name)
 
         if info is None or not info.isfile():
@@ -313,7 +377,7 @@ def extract_release(archive, members, destination):
 
     create_release_directories(root)
 
-    for name in USER_DEPLOYMENT_PATHS:
+    for name in paths:
         target = root / name
         create_release_directories(target.parent)
 
@@ -352,6 +416,29 @@ def extract_archive(archive, members, destination):
         with open(target, 'wb') as handle:
             shutil.copyfileobj(source, handle)
         os.chmod(target, info.mode & 0o777)
+
+
+TRUSTED_TEST_PUBLIC_B64 = 'MCowBQYDK2VwAyEAWrkXKck4NTu5K6+M5ugH+UMlNvFFq3qNWJmo874d5mU='
+
+
+def trusted_test_public_key():
+    try:
+        key = base64.b64decode(
+            TRUSTED_TEST_PUBLIC_B64, validate=True,
+        )
+    except (ValueError, TypeError) as error:
+        raise Failure('Некорректный доверенный ключ TEST') from error
+
+    if (
+        len(key) != 44
+        or not key.startswith(
+            bytes.fromhex('302a300506032b6570032100')
+        )
+        or key == trusted_public_key()
+    ):
+        raise Failure('Доверенный ключ TEST не настроен')
+
+    return key
 
 
 def trusted_public_key():
@@ -491,10 +578,10 @@ def check_local_directory(path, evidence=False):
     check_local_acl(path)
 
 
-def local_deployment_files():
+def local_deployment_files(paths):
     files = {
         name: 0o755 if name.endswith('.sh') else 0o644
-        for name in USER_DEPLOYMENT_PATHS
+        for name in paths
     }
 
     files[EVIDENCE_DIR + '/' + EVIDENCE_LOCK] = 0o600
@@ -503,9 +590,9 @@ def local_deployment_files():
     return files
 
 
-def verify_local_layout(destination):
+def verify_local_layout(destination, paths=USER_DEPLOYMENT_PATHS):
     root = Path(destination)
-    expected_files = local_deployment_files()
+    expected_files = local_deployment_files(paths)
 
     expected_dirs = {
         str(parent)
@@ -562,7 +649,7 @@ def verify_local_deployment_hashes(destination, lock):
     )
 
     try:
-        for name in USER_DEPLOYMENT_PATHS:
+        for name in deployment_paths(lock):
             expected = source_files.get(name)
 
             if (not isinstance(expected, str)
@@ -607,12 +694,66 @@ def read_evidence_file(directory_fd, name, limit, mode=0o600):
         return content
 
 
-def verify_local_release(destination):
+def verify_test_lock(
+    payload, signature, public_der, expected_tag=None,
+):
+    if not payload or len(payload) > MAX_LOCK_BYTES:
+        raise Failure('TEST: недопустимый размер манифеста')
+
+    if not signature or len(signature) > 4096:
+        raise Failure('TEST: недопустимый размер подписи')
+
+    if (
+        not isinstance(public_der, bytes)
+        or len(public_der) != 44
+        or not public_der.startswith(
+            bytes.fromhex('302a300506032b6570032100')
+        )
+        or public_der == trusted_public_key()
+    ):
+        raise Failure('TEST требует отдельный доверенный ключ')
+
+    verify_signature(
+        payload, signature.decode('ascii'), public_der,
+    )
+
+    catalog = runpy.run_path(
+        str(Path(__file__).with_name('release-catalog.py'))
+    )
+
+    try:
+        lock = json.loads(
+            payload.decode('utf-8'),
+            object_pairs_hook=catalog['json_object'],
+        )
+
+        catalog['validate_test_bundle'](
+            lock,
+            required_sources=(
+                USER_DEPLOYMENT_PATHS + UPGRADE_PATHS
+            ),
+        )
+
+    except (ValueError, KeyError, TypeError,
+            catalog['CatalogInvalid']) as error:
+        raise Failure(
+            'TEST: подписанный манифест отклонён'
+        ) from error
+
+    if expected_tag is not None and lock['tag'] != expected_tag:
+        raise Failure('TEST: манифест относится к другой поставке')
+
+    return lock, images_from_lock(lock)
+
+
+def verify_local_release(
+    destination, *, test_public_der=None,
+):
     directory = os.path.join(destination, EVIDENCE_DIR)
 
     try:
         assert_trusted_release_destination(destination)
-        verify_local_layout(destination)
+        check_local_directory(Path(directory), evidence=True)
 
         descriptor = os.open(
             directory,
@@ -627,7 +768,18 @@ def verify_local_release(destination):
         finally:
             os.close(descriptor)
 
-        lock, images = verify_release_lock(payload, signature)
+        if test_public_der is None:
+            lock, images = verify_release_lock(
+                payload, signature,
+            )
+        else:
+            lock, images = verify_test_lock(
+                payload, signature, test_public_der,
+            )
+
+        verify_local_layout(
+            destination, deployment_paths(lock),
+        )
         verify_local_deployment_hashes(destination, lock)
 
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
@@ -636,7 +788,7 @@ def verify_local_release(destination):
     return {'tag': lock['tag'], 'images': images}
 
 
-def fetch_signed(tag, destination, fetch=real_fetch):
+def fetch_signed(tag, destination, fetch=real_fetch, *, expected_identity=None, require_upgrade=False):
     assert_trusted_release_destination(destination)
 
     log('скачиваю release-lock.json и подпись для %s' % tag)
@@ -645,6 +797,11 @@ def fetch_signed(tag, destination, fetch=real_fetch):
     public_der = trusted_public_key()
     log('проверяю подпись Ed25519 доверенным ключом bootstrap')
     lock, images = verify_release_lock(lock_payload, signature, tag)
+    if expected_identity is not None and lock.get('manifest_sha256') != expected_identity:
+        raise Failure('каталог и release-lock указывают на разные поставки')
+    paths = deployment_paths(lock)
+    if require_upgrade and not all(path in paths for path in UPGRADE_PATHS):
+        raise Failure('поставка не поддерживает переход на обновление комплектом')
 
     log('скачиваю архив репозитория (%s)' % tag)
     tarball = fetch(CODELOAD + tag)
@@ -655,7 +812,7 @@ def fetch_signed(tag, destination, fetch=real_fetch):
         log('проверяю хэши исходников по подписанному lock (%d файлов)' % len(lock.get('source_files', {})))
         verify_source_tree(archive, members, lock)
         log('распаковываю в %s' % destination)
-        extract_release(archive, members, destination)
+        extract_release(archive, members, destination, paths)
 
     save_release_evidence(destination, lock_payload, signature)
 
@@ -665,6 +822,102 @@ def fetch_signed(tag, destination, fetch=real_fetch):
         raise Failure('локальное доказательство RELEASE изменилось')
 
     return verified
+
+
+def fetch_signed_test(
+    tag, destination, public_der, *,
+    expected_identity, fetch=real_fetch,
+):
+    """Fetch exact TEST evidence from an immutable commit path."""
+
+    assert_trusted_release_destination(destination)
+
+    if not re.fullmatch(r'test-[a-f0-9]{40}', tag):
+        raise Failure('TEST: неверный идентификатор поставки')
+
+    if not HEX64_RE.fullmatch(expected_identity):
+        raise Failure('TEST: неверная идентичность каталога')
+
+    commit = tag[5:]
+    base = CATALOG_BASE + 'test/' + commit + '/'
+
+    payload = fetch(base + 'test-bundle.json')
+    signature = fetch(base + 'test-bundle.json.sig')
+
+    lock, images = verify_test_lock(
+        payload, signature, public_der, tag,
+    )
+
+    if lock['manifest_sha256'] != expected_identity:
+        raise Failure('TEST: каталог и манифест различаются')
+
+    paths = deployment_paths(lock)
+
+    if not all(path in paths for path in UPGRADE_PATHS):
+        raise Failure('TEST: неполный механизм обновления')
+
+    # Never resolve TEST source from a mutable branch.
+    tarball = fetch(CODELOAD + commit)
+
+    with tarfile.open(
+        fileobj=io.BytesIO(tarball), mode='r:gz'
+    ) as archive:
+        members = release_member_map(archive)
+
+        # The TEST signing key does not replace RELEASE trust.
+        verify_archive_public_key(
+            archive, members, trusted_public_key(),
+        )
+
+        verify_source_tree(archive, members, lock)
+
+        extract_release(
+            archive, members, destination, paths,
+        )
+
+    save_release_evidence(
+        destination, payload, signature,
+    )
+
+    verified = verify_local_release(
+        destination, test_public_der=public_der,
+    )
+
+    if verified != {'tag': tag, 'images': images}:
+        raise Failure('TEST: локальное доказательство изменилось')
+
+    return verified
+
+
+def migration_stage_base():
+    if os.geteuid() != 0 or sys.platform != 'linux':
+        raise Failure('переход требует root на установленном сервере Linux')
+
+    assert_trusted_release_destination(str(INSTALLED_KEY_DIR))
+    directory = os.open(INSTALLED_KEY_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        anchor = read_evidence_file(directory, 'release-public.b64', 4096, mode=0o644)
+    finally:
+        os.close(directory)
+    if base64.b64decode(anchor.strip(), validate=True) != trusted_public_key():
+        raise Failure('ключ bootstrap отличается от установленного ключа релизов')
+
+    assert_trusted_release_destination(str(MIGRATION_STAGING_DIR))
+    check_local_directory(MIGRATION_STAGING_DIR)
+    return MIGRATION_STAGING_DIR
+
+
+def migrate_signed(tag, fetch=real_fetch):
+    if not TAG_RE.fullmatch(tag):
+        raise Failure('неверный тег поставки для перехода')
+    with tempfile.TemporaryDirectory(prefix='.migration-', dir=migration_stage_base()) as directory:
+        staged = Path(directory) / 'repo'
+        fetch_signed(tag, str(staged), fetch=fetch, require_upgrade=True)
+        worker = staged / 'deploy/user/update-worker.py'
+        subprocess.run(
+            ['/usr/bin/python3', '-I', '-B', '-S', str(worker), 'migrate', str(staged)],
+            env={'HOME': '/root', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'}, check=True,
+        )
 
 
 def fetch_unsigned(ref, destination, fetch=real_fetch):
@@ -684,31 +937,70 @@ def fetch_unsigned(ref, destination, fetch=real_fetch):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest='command', required=True)
-    sub.add_parser('latest-tag', help='тег последнего стабильного GitHub-релиза')
     fetch_parser = sub.add_parser('fetch', help='скачать и распаковать репозиторий')
     source = fetch_parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--tag', help='подписанный релизный тег')
+    source.add_argument('--latest-release', action='store_true',
+                        help='выбрать поставку из подписанного каталога RELEASE')
+    source.add_argument('--latest-test', action='store_true',
+                        help='выбрать поставку из подписанного каталога TEST')
     source.add_argument('--ref', help='ветка/коммит без проверки подписи (test)')
     fetch_parser.add_argument('--dest', required=True, help='целевой каталог (пустой или новый)')
     verify_parser = sub.add_parser(
         'verify-local', help='проверить сохранённое доказательство RELEASE')
     verify_parser.add_argument('--repo-dir', required=True)
+    verify_parser.add_argument(
+        '--channel', choices=('release', 'test'),
+        default='release',
+    )
+    migration_parser = sub.add_parser('migrate', help='перейти со старого подписанного развёртывания')
+    migration_parser.add_argument('--tag', required=True, help='утверждённый тег переходной поставки')
 
     args = parser.parse_args(argv)
 
     try:
-        if args.command == 'latest-tag':
-            print(latest_release_tag())
-            return 0
         if args.command == 'verify-local':
-            result = verify_local_release(args.repo_dir)
+            if args.channel == 'test':
+                result = verify_local_release(
+                    args.repo_dir,
+                    test_public_der=trusted_test_public_key(),
+                )
+            else:
+                result = verify_local_release(args.repo_dir)
             print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.command == 'migrate':
+            migrate_signed(args.tag, fetch=real_fetch)
             return 0
 
         destination = args.dest
         if os.path.exists(destination) and os.listdir(destination):
             raise Failure('целевой каталог не пуст: %s' % destination)
-        if args.tag:
+        if args.latest_release or args.latest_test:
+            channel = 'test' if args.latest_test else 'release'
+            try:
+                test_key = (
+                    trusted_test_public_key()
+                    if channel == 'test' else None
+                )
+                entry = catalogue_entry(
+                    fetch=real_fetch, channel=channel,
+                    test_public_der=test_key,
+                )
+            except Exception as error:
+                raise Failure('подписанный каталог недоступен или не прошёл проверку') from error
+            if channel == 'test':
+                result = fetch_signed_test(
+                    entry['tag'], destination, test_key,
+                    fetch=real_fetch,
+                    expected_identity=entry['manifestSha256'],
+                )
+            else:
+                result = fetch_signed(
+                    entry['tag'], destination, fetch=real_fetch,
+                    expected_identity=entry['manifestSha256'],
+                )
+        elif args.tag:
             assert_trusted_release_destination(destination)
             result = fetch_signed(args.tag, destination)
         else:

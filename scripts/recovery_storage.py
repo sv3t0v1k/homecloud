@@ -181,7 +181,7 @@ def test_channel(project, checkout=None):
         admitted_root = verified_user_recovery_root()
 
         backup_require(
-            root == admitted_root
+            (root == admitted_root or str(root) == os.environ.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT'))
             and project == os.environ.get("HOMECLOUD_RECOVERY_PROJECT"),
             "User recovery channel identity mismatch",
         )
@@ -776,6 +776,36 @@ USER_RECOVERY_STATUS_GID = 65533
 USER_RECOVERY_MAX_LOCK = 2 * 1024 * 1024
 
 
+def user_recovery_runtime_root(environment):
+    """Resolve the installed Compose root from a private staged helper only for a checkpoint."""
+    helper_raw = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT')
+    if helper_raw is None:
+        return USER_RECOVERY_ROOT
+
+    root_raw = environment.get('HOMECLOUD_RECOVERY_ROOT', '')
+    root = Path(root_raw)
+    directory_raw = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR', '')
+    directory = Path(directory_raw)
+    staged = root.parent / '.homecloud-updater' / directory.name / 'repo'
+    backup_require(
+        environment.get('HOMECLOUD_CONFIG_MODE') == 'user-recovery-v1'
+        and root.is_absolute() and root != Path('/') and str(root) == root_raw and root != staged
+        and str(directory) == directory_raw and directory.parent == RELEASE_UPDATER_ROOT / 'checkpoints'
+        and bool(re.fullmatch(r'[a-f0-9]{64}', directory.name))
+        and environment.get('BACKUP_DIR') == directory_raw
+        and helper_raw == str(staged) and staged == USER_RECOVERY_ROOT,
+        'Staged update checkpoint helper identity mismatch',
+    )
+    qualified_state_path(root)
+    qualified_state_path(staged)
+    for path in (staged.parent, staged.parent.parent):
+        backup_require(
+            stat.S_IMODE(path.lstat().st_mode) == 0o700,
+            'Staged update checkpoint helper ancestry is not private',
+        )
+    return root
+
+
 def read_user_recovery_file(path, mode, gid, limit):
     """Read a bounded trusted file without following symlinks."""
     qualified_state_path(path.parent)
@@ -839,7 +869,7 @@ def verify_user_recovery_identity(environment):
     """
     verify_user_recovery_locks(environment)
 
-    root = USER_RECOVERY_ROOT
+    root = user_recovery_runtime_root(environment)
 
     backup_require(
         environment.get("HOMECLOUD_RECOVERY_ROOT") == str(root)
@@ -920,7 +950,8 @@ def verify_user_recovery_identity(environment):
     )
 
     backup_require(
-        values["UPDATE_CHANNEL"] == "release",
+        values["UPDATE_CHANNEL"] == "release" or
+        (values["UPDATE_CHANNEL"] == "test" and "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment),
         "User recovery requires RELEASE channel",
     )
 
@@ -961,11 +992,25 @@ def verify_user_recovery_identity(environment):
             "Invalid installed release manifest"
         ) from None
 
+    is_test = values["UPDATE_CHANNEL"] == "test"
+
+    expected_format = (
+        "homecloud-test-bundle-v1" if is_test
+        else "homecloud-ci-candidate-v1"
+    )
+
     backup_require(
         type(lock) is dict
-        and lock.get("format")
-            == "homecloud-ci-candidate-v1",
-        "Invalid installed release manifest",
+        and lock.get("format") == expected_format
+        and (
+            not is_test
+            or (
+                "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment
+                and lock.get("channel") == "test"
+                and lock.get("platform") == "linux/amd64"
+            )
+        ),
+        "Invalid installed signed manifest",
     )
 
     body = dict(lock)
@@ -1005,7 +1050,11 @@ def verify_user_recovery_identity(environment):
                 r"sha256:[a-f0-9]{64}",
                 image["digest"],
             )
-            and image.get("platform") == "linux/amd64",
+            and (
+                lock.get("platform") == "linux/amd64"
+                if is_test
+                else image.get("platform") == "linux/amd64"
+            ),
             "Invalid installed recovery image",
         )
 
@@ -1091,16 +1140,20 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity):
             else state / RELEASE_OPERATION_LOCK)
     verify_inherited_operation_lock(lock, operation_fd)
     qualified_state_path(state)
-    backup_require(
-        not any(name == "restore.pending.json" or name.startswith("restore-migration.")
-                for name in os.listdir(state)),
-        "Unfinished restore prevents backup capture",
-    )
+    assert_no_restore_in_progress(state)
     if test_channel(snapshot["project"]):
         backup_require(read_test_backup_checkpoint(None, capturing=True) == marker_identity,
                        "Capture differs from TEST backup checkpoint")
     backend = verify_backup_writers(snapshot)
     verify_backup_inhibitor(snapshot, backend, expected_identity=marker_identity)
+
+
+def assert_no_restore_in_progress(state):
+    backup_require(
+        not any(name == "restore.pending.json" or name.startswith("restore-migration.")
+                for name in os.listdir(state)),
+        "Unfinished restore prevents backup capture",
+    )
 
 
 def verify_backup_completion_data(snapshot, allow_retained_swap=False):
@@ -1543,6 +1596,270 @@ def restart_existing_services(snapshot, before=None):
     return wait_release_services(snapshot, before)
 
 
+
+CHECKPOINT_OPERATION_ATTR = 'user.homecloud.update-operation'
+
+
+def checkpoint_marker_name(operation_id):
+    backup_require(
+        type(operation_id) is str
+        and re.fullmatch(r'[a-f0-9]{64}', operation_id),
+        'Invalid checkpoint operation identity',
+    )
+    return '.checkpoint-inhibit-' + operation_id
+
+
+@contextmanager
+def checkpoint_marker_directory():
+    root = RELEASE_MAINTENANCE_ROOT
+    qualified_state_path(root)
+
+    fd = os.open(
+        root,
+        os.O_RDONLY | os.O_DIRECTORY
+        | os.O_NOFOLLOW | os.O_CLOEXEC,
+    )
+
+    try:
+        info = os.fstat(fd)
+
+        backup_require(
+            inode_identity(info) == inode_identity(root.lstat())
+            and info.st_uid == BACKUP_STATE_UID
+            and info.st_gid == BACKUP_STATE_GID
+            and stat.S_IMODE(info.st_mode) == 0o711,
+            'Unsafe checkpoint maintenance directory',
+        )
+
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def checkpoint_marker_stat(directory, name):
+    try:
+        return os.stat(
+            name, dir_fd=directory, follow_symlinks=False,
+        )
+    except FileNotFoundError:
+        return None
+
+
+def verify_checkpoint_marker(
+    directory, name, operation_id, identity, links,
+):
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_NOFOLLOW
+        | os.O_NONBLOCK | os.O_CLOEXEC,
+        dir_fd=directory,
+    )
+
+    try:
+        info = os.fstat(fd)
+
+        backup_require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == BACKUP_STATE_UID
+            and info.st_gid == BACKUP_STATE_GID
+            and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_nlink == links
+            and list(inode_identity(info)) == identity,
+            'Checkpoint marker identity mismatch',
+        )
+
+        try:
+            token = os.getxattr(
+                fd, CHECKPOINT_OPERATION_ATTR,
+            )
+        except OSError:
+            raise StorageError(
+                'Checkpoint marker has no verified owner'
+            ) from None
+
+        backup_require(
+            token == operation_id.encode('ascii')
+            and os.read(fd, len(MAINTENANCE_PAYLOAD) + 1)
+                == MAINTENANCE_PAYLOAD,
+            'Checkpoint marker belongs to another operation',
+        )
+
+        visible = checkpoint_marker_stat(directory, name)
+
+        backup_require(
+            visible is not None
+            and inode_identity(visible) == inode_identity(info),
+            'Checkpoint marker changed during verification',
+        )
+    finally:
+        os.close(fd)
+
+
+def prepare_checkpoint_marker(operation_id, persist_identity):
+    """Publish only after durable operation and inode evidence."""
+
+    pending = checkpoint_marker_name(operation_id)
+
+    with checkpoint_marker_directory() as directory:
+        backup_require(
+            checkpoint_marker_stat(
+                directory, MAINTENANCE_MARKER
+            ) is None,
+            'Foreign maintenance marker already exists',
+        )
+
+        fd = os.open(
+            pending,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+
+            os.setxattr(
+                stream.fileno(),
+                CHECKPOINT_OPERATION_ATTR,
+                operation_id.encode('ascii'),
+            )
+
+            stream.write(MAINTENANCE_PAYLOAD)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+            identity = list(
+                inode_identity(os.fstat(stream.fileno()))
+            )
+
+        os.fsync(directory)
+
+        verify_checkpoint_marker(
+            directory, pending, operation_id, identity, 1,
+        )
+
+        # Journal must be durable before the public marker exists.
+        persist_identity(identity)
+
+        # Atomic no-replace publication on the same filesystem.
+        os.link(
+            pending, MAINTENANCE_MARKER,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+            follow_symlinks=False,
+        )
+
+        os.fsync(directory)
+
+        os.unlink(pending, dir_fd=directory)
+        os.fsync(directory)
+
+        verify_checkpoint_marker(
+            directory, MAINTENANCE_MARKER,
+            operation_id, identity, 1,
+        )
+
+        return identity
+
+
+def reconcile_checkpoint_marker(operation_id, identity):
+    """Recover publication without adopting foreign maintenance."""
+
+    pending = checkpoint_marker_name(operation_id)
+
+    with checkpoint_marker_directory() as directory:
+        public = checkpoint_marker_stat(
+            directory, MAINTENANCE_MARKER,
+        )
+        staged = checkpoint_marker_stat(directory, pending)
+
+        if public is not None:
+            backup_require(
+                identity is not None,
+                'Unrecorded maintenance marker cannot be adopted',
+            )
+
+            links = 2 if staged is not None else 1
+
+            verify_checkpoint_marker(
+                directory, MAINTENANCE_MARKER,
+                operation_id, identity, links,
+            )
+
+            if staged is not None:
+                verify_checkpoint_marker(
+                    directory, pending,
+                    operation_id, identity, 2,
+                )
+
+                # Complete the interrupted publication.
+                os.unlink(pending, dir_fd=directory)
+                os.fsync(directory)
+
+            verify_checkpoint_marker(
+                directory, MAINTENANCE_MARKER,
+                operation_id, identity, 1,
+            )
+
+            return True
+
+        if staged is not None:
+            if identity is None:
+                # The initial durable intent reserves this random
+                # private name before creating the prepared file.
+                # A crash may precede writing its payload or xattr.
+                backup_require(
+                    stat.S_ISREG(staged.st_mode)
+                    and staged.st_uid == BACKUP_STATE_UID
+                    and staged.st_gid == BACKUP_STATE_GID
+                    and stat.S_IMODE(staged.st_mode) == 0o600
+                    and staged.st_nlink == 1,
+                    'Unsafe unpublished checkpoint marker',
+                )
+            else:
+                verify_checkpoint_marker(
+                    directory, pending,
+                    operation_id, identity, 1,
+                )
+
+            os.unlink(pending, dir_fd=directory)
+            os.fsync(directory)
+
+        # No published maintenance marker belonging to this operation.
+        return False
+
+
+def abort_release_backup(snapshot, operation_fd, marker_identity, expected_services, *, operation_id):
+    """Reopen the original services after an interrupted, uncommitted capture."""
+    state = RELEASE_MAINTENANCE_ROOT
+    backup_require(
+        not test_channel(snapshot.get('project'))
+        and snapshot.get('type') == 'bind' and snapshot.get('target') == '/storage',
+        'Update checkpoint recovery requires qualified bind storage',
+    )
+    verify_inherited_operation_lock(state / RELEASE_OPERATION_LOCK, operation_fd)
+    assert_no_release_foreign_transaction()
+    assert_no_restore_in_progress(state)
+    checked_storage(snapshot)
+    before = release_service_inventory(snapshot, require_ready=False)
+    backup_require(
+        {name: list(pair) for name, pair in release_service_identities(before).items()} == expected_services,
+        'Original services changed during checkpoint capture',
+    )
+    release_backend_admission(snapshot, before['backend'])
+
+    if reconcile_checkpoint_marker(operation_id, marker_identity):
+        verify_backup_inhibitor(snapshot, before['backend'], expected_identity=marker_identity)
+        # An interruption may have landed during stop, so finish the same stop
+        # under the revalidated fence before checking for writers.
+        release_compose('stop', '--timeout', '60', 'ingress', 'frontend', 'backend')
+        verify_backup_capture(snapshot, operation_fd, marker_identity)
+        finish_backup_maintenance(snapshot, marker_identity)
+
+    restart_existing_services(snapshot, before)
+
+
 @contextmanager
 def release_backup_operation_lock(environment=None):
     """Acquire a legacy lock or borrow a verified user recovery lock."""
@@ -1565,22 +1882,30 @@ def release_backup_operation_lock(environment=None):
 
 
 @contextmanager
-def release_backup_window():
+def release_backup_window(
+    *, restart=True, before_stop=None, checkpoint_operation=None,
+):
     """Capture one immutable backup; never clear another operation's marker."""
     backup_local_daemon()
 
+    runtime_root = release_recovery_root()
+    code_root = Path(__file__).resolve().parent.parent
     backup_require(
-        Path(__file__).resolve().parent.parent
-        == release_recovery_root(),
-        "Wrong RELEASE checkout",
+        code_root == runtime_root
+        or (not restart and str(code_root) == os.environ.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT')),
+        'Wrong RELEASE checkout',
     )
 
-    qualified_state_path(release_recovery_root())
+    qualified_state_path(runtime_root)
 
     environment = (
         os.environ
         if verified_user_recovery_root() is not None
         else None
+    )
+    backup_require(
+        restart or (environment is not None and environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR')),
+        'Leaving RELEASE writers stopped requires an update checkpoint',
     )
 
     with release_backup_operation_lock(environment) as operation_fd:
@@ -1615,19 +1940,50 @@ def release_backup_window():
             snapshot, before["backend"]
         )
 
-        # O_EXCL: an existing, incomplete maintenance
-        # operation must never be taken over.
-        create_release_inhibit()
+        if not restart:
+            backup_require(
+                checkpoint_operation is not None
+                and before_stop is not None,
+                'Update checkpoint requires durable operation identity',
+            )
 
-        marker = RELEASE_MAINTENANCE_ROOT / MAINTENANCE_MARKER
-        marker_info = marker.lstat()
+            checkpoint_marker_name(checkpoint_operation)
+            assert_no_restore_in_progress(RELEASE_MAINTENANCE_ROOT)
+            services = release_service_identities(before)
 
-        marker_identity = list(
-            inode_identity(marker_info)
-        )
+            # Phase 1: intent is durable before creating any marker.
+            before_stop(None, snapshot, services)
+
+            # Phase 2: persist prepared inode before publication.
+            marker_identity = prepare_checkpoint_marker(
+                checkpoint_operation,
+                lambda identity: before_stop(
+                    identity, snapshot, services,
+                ),
+            )
+        else:
+            backup_require(
+                checkpoint_operation is None,
+                'Unexpected update checkpoint operation',
+            )
+
+            # Preserve the existing standalone Backup/Restore path.
+            create_release_inhibit()
+
+            marker = RELEASE_MAINTENANCE_ROOT / MAINTENANCE_MARKER
+            marker_identity = list(
+                inode_identity(marker.lstat())
+            )
+
+            if before_stop is not None:
+                before_stop(
+                    marker_identity, snapshot,
+                    release_service_identities(before),
+                )
 
         verify_backup_inhibitor(
-            snapshot, before["backend"]
+            snapshot, before["backend"],
+            expected_identity=marker_identity,
         )
 
         # PostgreSQL remains running for pg_dump.
@@ -1646,12 +2002,21 @@ def release_backup_window():
         # Only the successful path reaches this completion.
         # It reacquires the root flock, verifies the journal,
         # checks writer absence, then clears this exact marker.
+        if not restart:
+            backup_require(
+                reconcile_checkpoint_marker(
+                    checkpoint_operation, marker_identity,
+                ),
+                'Owned checkpoint marker disappeared',
+            )
+
         finish_backup_maintenance(
             snapshot, marker_identity
         )
 
-        # Start existing containers only, with explicit readiness.
-        restart_existing_services(snapshot, before)
+        # The updater owns the next service launch when it retains the window.
+        if restart:
+            restart_existing_services(snapshot, before)
 
 
 def main():

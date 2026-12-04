@@ -201,6 +201,48 @@ class GenerateContractTests(unittest.TestCase):
         test_env = self.build(update_channel='test')['files']['/etc/homecloud/runtime.env']['content']
         self.assertIn('UPDATE_CHANNEL=test\n', test_env)
 
+    def test_signed_test_plan_persists_separate_trust(self):
+        import base64
+
+        key = bytes.fromhex(
+            '302a300506032b6570032100'
+        ) + bytes([17]) * 32
+
+        with mock.patch.object(
+            generate, 'signed_test_installation',
+            return_value=True,
+        ), mock.patch.object(
+            generate, 'load_release_bootstrap',
+        ) as verifier:
+
+            verifier.return_value.trusted_test_public_key.return_value = key
+
+            plan = self.build(update_channel='test')
+
+        files = plan['files']
+        encoded = base64.b64encode(key).decode()
+
+        self.assertEqual(
+            files['/etc/homecloud/test-public.b64']['content'],
+            encoded + '\n',
+        )
+
+        self.assertEqual(
+            files['/etc/homecloud/release-public.b64']['content'].strip(),
+            generate.load_release_public_key(),
+        )
+
+        self.assertIn(
+            'UPDATE_RELEASE_PUBLIC_KEY=' + encoded + '\n',
+            files['/etc/homecloud/runtime.env']['content'],
+        )
+
+        config = json.loads(
+            files['/etc/homecloud/update-worker.json']['content']
+        )
+
+        self.assertEqual(config['channel'], 'test')
+
     def test_release_public_key_file(self):
         plan = self.build()
         entry = plan['files']['/etc/homecloud/release-public.b64']
@@ -785,8 +827,7 @@ py() {
         args = self.successful_args(result)
         self.assertEqual(
             self.fetch_args(result),
-            ["fetch", "--tag", "v1.2.0",
-             "--dest", "/opt/homecloud/repo"],
+            ["fetch", "--latest-release", "--dest", "/opt/homecloud/repo"],
         )
         self.assertIn("--channel", args)
         self.assertEqual(args[args.index("--channel") + 1], "release")
@@ -815,13 +856,19 @@ py() {
         self.assertEqual(args[args.index("--channel") + 1], "test")
         self.assertNotIn("--images", args)
 
+    def test_signed_test_uses_its_own_catalogue(self):
+        result = self.run_bootstrap("--channel", "test", "--defaults")
+        args = self.successful_args(result)
+        self.assertEqual(self.fetch_args(result), ["fetch", "--latest-test", "--dest", "/opt/homecloud/repo"])
+        self.assertEqual(args[args.index("--channel") + 1], "test")
+
     def test_unsafe_channel_combinations_refused_before_fetch(self):
         cases = [
             ["--ref", "test"],
             ["--ref", "test", "--channel", "release"],
-            ["--channel", "test"],
-            ["--tag", "v1.2.0", "--channel", "test"],
+            ["--channel", "test", "--images", "foreign/backend,foreign/frontend"],
             ["--tag", "v1.2.0", "--ref", "test"],
+            ["--tag", "v1.2.0", "--channel", "test"],
             ["--channel", "nightly"],
             ["--channel", "release", "--channel", "test"],
         ]

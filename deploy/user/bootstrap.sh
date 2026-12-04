@@ -20,8 +20,7 @@
 #
 # Собственные параметры:
 #   --tag <тег>      конкретный подписанный релиз
-#                    без тега — последний стабильный RELEASE
-#                    для beta обязательно: --tag vX.Y.Z-beta.N
+#                    без тега — новейшая поставка из подписанного каталога канала
 #   --ref <ветка>    ветка/коммит БЕЗ проверки подписи (только test-канал)
 #   --repo-dir <d>   каталог для копии репозитория (умолчание <root>/repo)
 #   --local-bootstrap  явно доверенный локальный checkout
@@ -127,14 +126,13 @@ if [ -n "$REF" ]; then
     || fail '--ref требует явного --channel test'
 fi
 
-if [ "$CHANNEL" = test ]; then
-  [ -n "$REF" ] || fail 'test-канал требует --ref'
-  [ -z "$TAG" ] || fail '--tag предназначен для release'
+if [ "$CHANNEL" = test ] && [ -n "$TAG" ]; then
+  fail '--tag предназначен только для RELEASE'
 fi
 
-# RELEASE images come exclusively from the signed release-lock.
-if [ "$CHANNEL" = release ] && [ "$IMAGES_GIVEN" = 1 ]; then
-  fail '--images разрешён только для test-канала'
+# Signed images come exclusively from the signed release-lock.
+if [ -z "$REF" ] && [ "$IMAGES_GIVEN" = 1 ]; then
+  fail '--images разрешён только для явного неподписанного --ref'
 fi
 
 # Install.sh не должен повторно спрашивать канал.
@@ -171,12 +169,10 @@ else
   trap 'rm -rf "$tmp"' EXIT
   say "==> Скачиваю bootstrap-ядро ($base)"
   curl -fsSL "$base/deploy/user/bootstrap.py" -o "$tmp/bootstrap.py" || fail 'не удалось скачать bootstrap.py'
+  if [ -z "$TAG" ] && [ -z "$REF" ]; then
+    curl -fsSL "$base/deploy/user/release-catalog.py" -o "$tmp/release-catalog.py" || fail 'не удалось скачать проверку каталога'
+  fi
   BOOTSTRAP_PY="$tmp/bootstrap.py"
-fi
-
-if [ -z "$TAG" ] && [ -z "$REF" ]; then
-  say '==> Определяю последний стабильный релиз HomeCloud'
-  TAG=$(py "$BOOTSTRAP_PY" latest-tag) || fail 'не удалось определить стабильный релиз; для beta укажите --tag vX.Y.Z-beta.N'
 fi
 
 REPO_DIR=${REPO_DIR:-"$INSTALL_ROOT/repo"}
@@ -184,21 +180,26 @@ case "$REPO_DIR" in /*) ;; *) fail '--repo-dir: абсолютный путь';;
 
 if [ -n "$REF" ]; then
   say "==> ВНИМАНИЕ: ref $REF скачивается БЕЗ проверки подписи (только для test-канала)"
-else
+elif [ -n "$TAG" ]; then
   say "==> Скачиваю релиз $TAG с проверкой подписи"
+else
+  say "==> Проверяю подписанный каталог $CHANNEL"
 fi
 
 if [ -n "$TAG" ]; then
   info=$(py "$BOOTSTRAP_PY" fetch --tag "$TAG" --dest "$REPO_DIR") \
     || fail 'не удалось скачать и проверить репозиторий'
-else
+elif [ -n "$REF" ]; then
   info=$(py "$BOOTSTRAP_PY" fetch --ref "$REF" --dest "$REPO_DIR") \
     || fail 'не удалось скачать репозиторий'
+else
+  info=$(py "$BOOTSTRAP_PY" fetch "--latest-$CHANNEL" --dest "$REPO_DIR") \
+    || fail 'не удалось скачать и проверить поставку из подписанного каталога'
 fi
 
 # RELEASE: use only the image pair validated by bootstrap.py.
 # TEST: explicit images or installer input remain available.
-if [ "$CHANNEL" = release ]; then
+if [ -z "$REF" ]; then
   pair=$(printf '%s' "$info" | py -c 'import json,sys
 value = json.load(sys.stdin)
 images = value.get("images")
@@ -220,7 +221,7 @@ print(backend + "," + frontend)') \
 fi
 
 if [ -n "$tmp" ]; then
-  rm -f -- "$tmp/bootstrap.py"
+  rm -f -- "$tmp/bootstrap.py" "$tmp/release-catalog.py"
   rmdir -- "$tmp"
   trap - EXIT
 fi

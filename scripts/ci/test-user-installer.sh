@@ -68,7 +68,13 @@ run_tests() {
 sh -n deploy/user/bootstrap.sh
 sh -n deploy/user/install.sh
 
+ruby scripts/ci/test-signing-workflows.rb
+
 run_tests deploy/user/test_update_worker.py
+run_tests deploy/user/test_release_catalog.py
+run_tests deploy/user/test_update_compatibility.py
+run_tests deploy/user/test_update_backup.py
+run_tests deploy/user/test_update_db_checkpoint.py
 run_tests deploy/user/test_bootstrap.py
 run_tests deploy/user/test_generate.py
 run_tests deploy/user/test_probe.py
@@ -83,5 +89,6 @@ fi
 run_tests deploy/linux/test_preflight.py
 run_tests scripts/ci/test-release.py
 run_tests scripts/ci/test-release-sign.py
+run_tests scripts/ci/test-sign-update-catalog.py
 
 printf 'USER_INSTALLER_REGRESSION_PASS: %s tests\n' "$TOTAL"

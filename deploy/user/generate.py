@@ -15,6 +15,7 @@ import argparse
 import importlib.util
 import platform
 import json
+import base64
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -38,8 +39,7 @@ WORKER_TARGET = '/usr/local/sbin/homecloud-user-update'
 SYSTEMD_TARGET = '/etc/systemd/system'
 SYSTEMD_UNITS = ('homecloud-user-update.path', 'homecloud-user-update.service',
                  'homecloud-user-update-archive.service', 'homecloud-user-update-archive.timer')
-# Те же репозитории, что REPOSITORIES в backend/src/updates/updates.service.ts.
-UPDATE_REPOSITORIES = ('sv3t0v1k/homecloud', 'sv3t0v1k/https---github.com-sv3t0v1k-homecloud')
+UPDATE_REPOSITORIES = ('sv3t0v1k/homecloud',)
 ENV_KEYS = (
     'COMPOSE_PROJECT_NAME', 'DB_PASSWORD', 'JWT_SECRET', 'JWT_REFRESH_SECRET',
     'REDIS_PASSWORD', 'PUBLIC_HOST', 'PUBLIC_BIND_IP', 'PUBLIC_HTTP_PORT',
@@ -195,7 +195,17 @@ def gate_lines(answers):
             'startup-backend.gate': backend + '\n'}
 
 
-def worker_config(answers):
+def signed_test_installation(answers):
+    evidence = (
+        Path(answers['project_root']) / '.homecloud-release'
+    )
+    return (
+        answers['update_channel'] == 'test'
+        and (evidence.exists() or evidence.is_symlink())
+    )
+
+
+def worker_config(answers, *, signed_test=False):
     """Конфиг root-воркера обновлений (контракт deploy/user/update-worker.py)."""
     return json.dumps({
         'format': 'homecloud-user-update-worker-v1',
@@ -205,6 +215,7 @@ def worker_config(answers):
         'public_host': answers['public_host'],
         'https_port': answers['https_port'],
         'repositories': list(UPDATE_REPOSITORIES),
+        **({'channel': 'test'} if signed_test else {}),
     }, indent=2, sort_keys=True) + '\n'
 
 
@@ -262,8 +273,33 @@ def build(answers):
     be = (answers['backend_uid'], answers['backend_gid'])
 
     files = {}
+
+    signed_test = signed_test_installation(answers)
+    release_key = load_release_public_key()
+    active_key = release_key
+
+    if signed_test:
+        verifier = load_release_bootstrap()
+        try:
+            active_key = base64.b64encode(
+                verifier.trusted_test_public_key()
+            ).decode('ascii')
+        except verifier.Failure as error:
+            raise Refusal('TEST trust anchor unavailable') from error
+
+        require(
+            active_key != release_key,
+            'TEST and RELEASE keys must differ',
+        )
+
+        files[ETC + '/test-public.b64'] = {
+            'content': active_key + '\n',
+            'mode': 0o644,
+            'owner': (0, 0),
+        }
+
     files[ETC + '/runtime.env'] = {
-        'content': runtime_env(answers, generated, load_release_public_key()),
+        'content': runtime_env(answers, generated, active_key),
         'mode': 0o600, 'owner': (0, 0),
         'secret_keys': sorted(generated)}
     files[ETC + '/host-disks.json'] = {
@@ -274,7 +310,10 @@ def build(answers):
     files[ETC + '/release-public.b64'] = {
         'content': load_release_public_key() + '\n', 'mode': 0o644, 'owner': (0, 0)}
     files[ETC + '/update-worker.json'] = {
-        'content': worker_config(answers), 'mode': 0o600, 'owner': (0, 0)}
+        'content': worker_config(
+            answers, signed_test=signed_test,
+        ),
+        'mode': 0o600, 'owner': (0, 0)}
     for unit in SYSTEMD_UNITS:
         files[SYSTEMD_TARGET + '/' + unit] = {
             'content': repo_file('systemd', unit), 'mode': 0o644, 'owner': (0, 0)}
@@ -371,13 +410,20 @@ def assert_install_identity(answers, repository_root):
 
     require(channel in CHANNELS, 'invalid installation channel')
 
-    if channel == 'test':
+    evidence_path = root / '.homecloud-release'
+    if channel == 'test' and not evidence_path.exists() and not evidence_path.is_symlink():
         return
 
     bootstrap = load_release_bootstrap()
 
     try:
-        evidence = bootstrap.verify_local_release(str(root))
+        if channel == 'test':
+            evidence = bootstrap.verify_local_release(
+                str(root),
+                test_public_der=bootstrap.trusted_test_public_key(),
+            )
+        else:
+            evidence = bootstrap.verify_local_release(str(root))
     except (bootstrap.Failure, OSError, ValueError,
             subprocess.SubprocessError) as error:
         raise Refusal('signed RELEASE evidence rejected: ' + str(error))
