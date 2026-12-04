@@ -3616,6 +3616,309 @@ class H042StorageTests(WorkerCase):
 
 
 
+
+class FinalReviewGenerationTests(WorkerCase):
+    def write_generation(self, root, tag, body):
+        for name in worker.UPGRADE_PATHS:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'fixture')
+            path.chmod(0o644)
+
+        path = root / 'deploy/user/update-worker.py'
+        path.write_bytes(body)
+        path.chmod(0o644)
+
+        hashes = {
+            name: hashlib.sha256(
+                (root / name).read_bytes()
+            ).hexdigest()
+            for name in (
+                worker.USER_DEPLOYMENT_PATHS
+                + worker.UPGRADE_PATHS
+            )
+        }
+
+        lock, payload = make_lock(
+            tag=tag, source_files=hashes,
+        )
+
+        evidence = root / worker.RELEASE_EVIDENCE_DIR
+        (evidence / 'release-lock.json').write_bytes(payload)
+        (evidence / 'release-lock.json.sig').write_text(
+            openssl_sign(payload)
+        )
+
+        return lock, payload
+
+    def exercise_dispatch(self, switch_after, expected_operations):
+        import types
+
+        body = b"""
+from homecloud_dispatch_fixture import (
+    acquire_operation_locks,
+    release_operation_locks,
+    operations,
+)
+
+def main(argv):
+    for operation in argv:
+        descriptors = acquire_operation_locks()
+        try:
+            operations.append(operation)
+        finally:
+            release_operation_locks(descriptors)
+"""
+
+        old, payload = self.write_generation(
+            self.project, 'v1.1.0', body,
+        )
+
+        installed = self.base / 'status/installed-lock.json'
+        installed.write_bytes(payload)
+        installed.chmod(0o640)
+
+        incoming = self.project.parent / 'incoming'
+        previous = self.project.parent / 'previous'
+
+        shutil.copytree(self.project, incoming)
+
+        new, _ = self.write_generation(
+            incoming, 'v1.2.0',
+            body + b'\n# next worker generation\n',
+        )
+
+        actual_release = worker.release_operation_locks
+        releases = 0
+
+        def release_and_switch(descriptors):
+            nonlocal releases
+
+            actual_release(descriptors)
+            releases += 1
+
+            if releases != switch_after:
+                return
+
+            subprocess.run([
+                sys.executable, '-c', """
+import fcntl
+import os
+import sys
+from pathlib import Path
+
+shared, local, project, incoming, previous, installed, evidence = sys.argv[1:]
+
+fds = []
+
+try:
+    for name in (shared, local):
+        fd = os.open(name, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fds.append(fd)
+
+    os.rename(project, previous)
+    os.rename(incoming, project)
+
+    Path(installed).write_bytes(
+        (Path(project) / evidence / 'release-lock.json').read_bytes()
+    )
+
+finally:
+    for fd in reversed(fds):
+        os.close(fd)
+""",
+                str(self.maintenance / 'release-operation.lock'),
+                str(self.base / 'status/install.lock'),
+                str(self.project),
+                str(incoming),
+                str(previous),
+                str(installed),
+                worker.RELEASE_EVIDENCE_DIR,
+            ], check=True)
+
+        bridge = types.ModuleType('homecloud_dispatch_fixture')
+        bridge.acquire_operation_locks = worker.acquire_operation_locks
+        bridge.release_operation_locks = release_and_switch
+        bridge.operations = []
+
+        with mock.patch.dict(
+            sys.modules,
+            {'homecloud_dispatch_fixture': bridge},
+        ), mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH),
+        ), mock.patch.object(
+            worker,
+            'release_operation_locks',
+            side_effect=release_and_switch,
+        ):
+            if switch_after is None:
+                self.assertTrue(
+                    worker.dispatch_signed_worker(
+                        ['archive', 'refresh']
+                    )
+                )
+            else:
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'worker generation changed',
+                ):
+                    worker.dispatch_signed_worker(
+                        ['archive', 'refresh']
+                    )
+
+        self.assertEqual(
+            bridge.operations, expected_operations,
+        )
+
+        # A stale worker must not leave either lock held.
+        descriptors = worker.acquire_operation_locks()
+
+        try:
+            current, _, _ = worker.select_signed_worker()
+
+            self.assertEqual(
+                current[0],
+                (
+                    old if switch_after is None else new
+                )['manifest_sha256'],
+            )
+        finally:
+            worker.release_operation_locks(descriptors)
+
+    def test_switch_after_dispatch_release_before_exec(self):
+        self.exercise_dispatch(1, [])
+
+    def test_switch_between_archive_and_refresh(self):
+        self.exercise_dispatch(2, ['archive'])
+
+    def test_unchanged_generation_executes_normally(self):
+        self.exercise_dispatch(None, ['archive', 'refresh'])
+
+
+class FinalReviewMetadataTests(H042StorageTests):
+    def prepare_topology(self):
+        metadata = self.base / 'io.containerd.metadata.v1.bolt'
+        metadata.mkdir(mode=0o700)
+
+        for root, children in (
+            (self.content, ('blobs', 'blobs/sha256', 'ingest')),
+            (self.snapshot, ('snapshots',)),
+        ):
+            for child in children:
+                (root / child).mkdir(mode=0o700)
+
+        bolt = metadata / 'meta.db'
+        overlay = self.snapshot / 'metadata.db'
+
+        for path in (bolt, overlay):
+            path.write_bytes(b'metadata')
+            path.chmod(0o600)
+
+        process = self.base / 'proc'
+        process.mkdir()
+        (process / 'fd').mkdir()
+
+        (process / 'root').symlink_to(
+            '/', target_is_directory=True,
+        )
+
+        (process / 'fd/7').symlink_to(bolt)
+
+        return process, metadata, bolt, overlay
+
+    def test_metadata_files_on_qualified_filesystem(self):
+        process, metadata, _, _ = self.prepare_topology()
+
+        with mock.patch.multiple(
+            worker,
+            containerd_endpoint=mock.Mock(
+                return_value=Path('/run/containerd/containerd.sock'),
+            ),
+            containerd_peer=mock.Mock(return_value=process),
+            check_output=mock.Mock(return_value=self.output),
+        ):
+            result = worker.containerd_storage_paths(
+                {}, FakeDeps(), process,
+            )
+
+        self.assertEqual(
+            result,
+            (self.content, self.snapshot, metadata),
+        )
+
+    def assert_metadata_refusal(self, target_kind):
+        process, _, bolt, overlay = self.prepare_topology()
+
+        target = bolt if target_kind == 'bolt' else overlay
+        visible = process / 'root' / str(target).lstrip('/')
+
+        actual_lstat = Path.lstat
+
+        def separate_filesystem(path):
+            result = actual_lstat(path)
+
+            if path in (target, visible):
+                values = list(result)
+                values[2] = result.st_dev + 1
+                return os.stat_result(values)
+
+            return result
+
+        candidate, _ = make_lock()
+        artifact = {
+            'platform_digest': 'sha256:' + 'a' * 64,
+            'config_digest': 'sha256:' + 'b' * 64,
+        }
+
+        config = worker.load_config()
+        deps = FakeDeps()
+
+        with mock.patch.object(
+            Path, 'lstat', separate_filesystem,
+        ), mock.patch.multiple(
+            worker,
+            containerd_endpoint=mock.Mock(
+                return_value=Path('/run/containerd/containerd.sock'),
+            ),
+            containerd_peer=mock.Mock(return_value=process),
+            check_output=mock.Mock(return_value=self.output),
+            docker_pull_storage=mock.Mock(
+                side_effect=lambda config, deps:
+                    worker.containerd_storage_paths(
+                        config, deps, process,
+                    ),
+            ),
+            runtime_qualification=mock.Mock(
+                return_value={'backend': artifact},
+            ),
+            inspect_candidate_image=mock.Mock(
+                side_effect=worker.Refusal('not present'),
+            ),
+            registry_image_bytes=mock.Mock(
+                return_value=worker.MIB,
+            ),
+            compose=mock.Mock(),
+        ):
+            with self.assertRaises(worker.ResourceRefusal) as error:
+                worker.qualify_staged_images(
+                    config, deps, candidate, config,
+                    {'backend': OLD_BACKEND},
+                )
+
+            self.assertEqual(
+                error.exception.code, 'RESOURCE_CHECK_FAILED',
+            )
+
+            worker.compose.assert_not_called()
+
+    def test_bolt_metadata_separate_filesystem_refused_before_pull(self):
+        self.assert_metadata_refusal('bolt')
+
+    def test_overlay_metadata_separate_filesystem_refused_before_pull(self):
+        self.assert_metadata_refusal('overlay')
+
+
 class H041ImageTests(WorkerCase):
     def setUp(self):
         super().setUp()

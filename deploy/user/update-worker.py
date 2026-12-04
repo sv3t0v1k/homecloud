@@ -2167,6 +2167,39 @@ def verify_process_storage(process, path):
     return path
 
 
+
+def verify_process_metadata_file(process, path):
+    root = verify_process_storage(process, path.parent)
+    path = root / path.name
+
+    actual = path.lstat()
+
+    visible = (
+        process / 'root' / str(path).lstrip('/')
+    ).lstat()
+
+    require(
+        stat.S_ISREG(actual.st_mode)
+        and actual.st_uid == ROOT_UID
+        and actual.st_nlink == 1
+        and not actual.st_mode & 0o022,
+        'unsafe containerd metadata database',
+    )
+
+    require(
+        (actual.st_dev, actual.st_ino)
+        == (visible.st_dev, visible.st_ino),
+        'containerd metadata namespace identity mismatch',
+    )
+
+    require(
+        actual.st_dev == root.stat().st_dev,
+        'containerd metadata database on separate filesystem',
+    )
+
+    return actual
+
+
 def containerd_storage_paths(config, deps, dockerd):
     endpoint = containerd_endpoint(dockerd)
     process = containerd_peer(endpoint)
@@ -2184,7 +2217,9 @@ def containerd_storage_paths(config, deps, dockerd):
             ):
                 continue
 
-            actual = target.stat()
+            actual = verify_process_metadata_file(
+                process, target,
+            )
             opened = fd.stat()
 
             require(
@@ -2229,15 +2264,8 @@ def containerd_storage_paths(config, deps, dockerd):
                 'nested containerd storage filesystem',
             )
 
-    snapshot_db = snapshot / 'metadata.db'
-    info = snapshot_db.lstat()
-
-    require(
-        stat.S_ISREG(info.st_mode)
-        and info.st_uid == ROOT_UID
-        and info.st_nlink == 1
-        and not info.st_mode & 0o022,
-        'unsafe overlayfs metadata database',
+    verify_process_metadata_file(
+        process, snapshot / 'metadata.db',
     )
 
     # Confirm that the API still belongs to the same daemon.
@@ -5729,36 +5757,119 @@ def main(argv=None, deps=None):
             print('UPDATE_CHECK_UNAVAILABLE', file=sys.stderr)
 
 
+
+def select_signed_worker():
+    """Select the authenticated generation under both operation locks."""
+    config = load_config()
+    entry = read_bundle_journal()
+
+    if entry is not None:
+        previous = (
+            update_work_dir(config)
+            / entry['candidate']
+            / 'previous'
+        )
+
+        if previous.exists():
+            config = dict(
+                config,
+                compose_project_dir=str(previous),
+            )
+
+    deployment, _ = verify_local_deployment(
+        config, Deps(), load_public_key(),
+    )
+
+    identity = deployment['manifest_sha256']
+
+    if entry is not None:
+        require(
+            identity == entry['previous'],
+            'transaction recovery worker does not match previous release',
+        )
+
+    if not all(
+        path in deployment['source_files']
+        for path in UPGRADE_PATHS
+    ):
+        # The signed migration launcher remains authoritative
+        # while the original legacy deployment is installed.
+        return (identity, None), None, None
+
+    relative = 'deploy/user/update-worker.py'
+    path = Path(config['compose_project_dir']) / relative
+    payload = read_deployment_file(path, 0o644)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    require(
+        digest == deployment['source_files'][relative],
+        'active worker bytes changed',
+    )
+
+    return (identity, digest), path, payload
+
+
+def guarded_worker_locks(generation, acquire, release):
+    """Reject stale worker code before it can mutate state."""
+
+    def guarded():
+        descriptors = acquire()
+
+        try:
+            current, _, _ = select_signed_worker()
+
+            require(
+                current == generation,
+                'signed worker generation changed; retry operation',
+            )
+
+        except BaseException:
+            release(descriptors)
+            raise
+
+        return descriptors
+
+    return guarded
+
+
 def dispatch_signed_worker(argv):
-    """The installed launcher is stable, the active worker is bundle-owned."""
+    """The stable launcher binds every operation to its generation."""
     if Path(__file__) != WORKER_PATH:
         return False
+
     descriptors = acquire_operation_locks()
+
     try:
-        config = load_config()
-        entry = read_bundle_journal()
-        if entry is not None:
-            previous = update_work_dir(config) / entry['candidate'] / 'previous'
-            if previous.exists():
-                config = dict(config, compose_project_dir=str(previous))
-        deployment, _ = verify_local_deployment(config, Deps(), load_public_key())
-        if not all(path in deployment['source_files'] for path in UPGRADE_PATHS):
-            # The first bridge runs from the installed signed launcher until
-            # the legacy deployment has committed its first bundle.
-            return False
-        if entry is not None:
-            require(deployment['manifest_sha256'] == entry['previous'],
-                    'transaction recovery worker does not match previous release')
-        relative = 'deploy/user/update-worker.py'
-        path = Path(config['compose_project_dir']) / relative
-        worker = read_deployment_file(path, 0o644)
-        require(hashlib.sha256(worker).hexdigest() == deployment['source_files'][relative],
-                'active worker bytes changed')
+        generation, path, payload = select_signed_worker()
     finally:
         release_operation_locks(descriptors)
-    module = {'__file__': str(path), '__name__': 'homecloud_active_worker'}
-    exec(compile(worker, str(path), 'exec'), module)
-    module['main'](argv)
+
+    if path is None:
+        module = globals()
+    else:
+        module = {
+            '__file__': str(path),
+            '__name__': 'homecloud_active_worker',
+        }
+
+        exec(
+            compile(payload, str(path), 'exec'),
+            module,
+        )
+
+    acquire = module['acquire_operation_locks']
+
+    module['acquire_operation_locks'] = guarded_worker_locks(
+        generation,
+        acquire,
+        module['release_operation_locks'],
+    )
+
+    try:
+        module['main'](argv)
+    finally:
+        module['acquire_operation_locks'] = acquire
+
     return True
 
 
