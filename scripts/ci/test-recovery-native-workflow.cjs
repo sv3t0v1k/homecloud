@@ -626,7 +626,13 @@ test('TEST publication terminal is manual-only and checks the entire chain', () 
     ['test-image', 'test-pair']
   );
 
-  assert.deepEqual(gate.permissions, { contents: 'read', actions: 'read' });
+  assert.deepEqual(gate.permissions, {
+    contents: 'write',
+    actions: 'read',
+    packages: 'read',
+    attestations: 'read',
+  });
+  assert.equal(gate.environment, 'homecloud-test-signing');
   assert.equal(gate['continue-on-error'], undefined);
 
   const step = gate.steps[0];
@@ -753,13 +759,48 @@ test('manual TEST publication validates protected HEAD before OCI writes', () =>
 test('TEST terminal revalidates the actual publication before PASS', () => {
   const gate = read('ci-v2-fast.yml').jobs['test-publication-gate'];
 
-  assert.equal(gate.steps.length, 4);
+  assert.equal(gate.steps.length, 7);
   assert.equal(gate.steps[1].with.ref, '${{ github.sha }}');
   assert.equal(gate.steps[1].with['persist-credentials'], false);
 
   const download = gate.steps[2];
   assert.equal(download.with.name, 'test-channel-${{ github.run_attempt }}');
   assert.equal(download.with.path, 'terminal-evidence');
+
+  const bundle = gate.steps[4];
+  const sign = gate.steps[5];
+  const publish = gate.steps[6];
+
+  assert.equal(bundle.name, 'Verify support images and create exact TEST bundle');
+  assert.match(bundle.run, /sec03-provenance\.py/);
+  assert.match(bundle.run, /test-bundle\.py/);
+  assert.match(bundle.run, /trusted_test_public_key/);
+
+  assert.equal(sign.name, 'Sign TEST deployment bundle');
+  assert.match(sign.run, /sign_test_bundle/);
+
+  assert.equal(publish.name, 'Publish signed TEST catalogue and bundle atomically');
+  assert.match(publish.run, /publish-test-bundle\.py/);
+  assert.match(publish.run, /--signature/);
+
+  for (const step of [bundle, sign, publish]) {
+    assert.equal(step.if, undefined);
+    assert.equal(step['continue-on-error'], undefined);
+  }
+
+  for (const step of [sign, publish]) {
+    assert.equal(
+      step.env.TEST_SIGNING_PRIVATE_KEY_B64,
+      '${{ secrets.TEST_SIGNING_PRIVATE_KEY_B64 }}'
+    );
+  }
+
+  for (const step of gate.steps) {
+    assert.doesNotMatch(
+      JSON.stringify(step),
+      /RELEASE_SIGNING_PRIVATE_KEY_B64/
+    );
+  }
 
   const final = gate.steps[3];
 

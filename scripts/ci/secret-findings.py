@@ -365,6 +365,26 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
                     proof=proof,
                 )
 
+        if record["classification"] == "BLOCKED_UNCLASSIFIED_FINDING":
+            verified = _delivery_public_proof(finding)
+
+            if verified is not None:
+                classification, reason, proof = verified
+
+                proof.update(
+                    finding_fingerprint=finding["Fingerprint"],
+                    raw_report_sha256=raw_report_sha256,
+                    source_columns=[
+                        finding["StartColumn"], finding["EndColumn"],
+                    ],
+                )
+
+                record.update(
+                    classification=classification,
+                    reason=reason,
+                    proof=proof,
+                )
+
         records.append(record)
     public_count = sum(
         r["classification"] == "VERIFIED_PUBLIC_GIT_REFERENCE"
@@ -376,7 +396,15 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
     )
 
 
-    blocked = len(findings) - public_count - source_count
+    public_name_count = sum(
+        r["classification"] == "VERIFIED_PUBLIC_SECRET_NAME"
+        for r in records
+    )
+
+    blocked = (
+        len(findings) - public_count
+        - source_count - public_name_count
+    )
 
     if blocked < 0:
         raise ValueError("Inconsistent classification totals")
@@ -387,6 +415,7 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
         raw_findings=len(findings),
         verified_public_references=public_count,
         verified_source_hashes=source_count,
+        verified_public_names=public_name_count,
         unresolved_findings=blocked,
         findings=records,
         status="BLOCKED" if blocked else "PASS",
@@ -634,6 +663,125 @@ def _checkpoint_source_hash_proof(finding):
     ):
         return None
 
+
+
+
+def _delivery_public_proof(finding):
+    """Recognize exact public names and independently proved source hashes."""
+    try:
+        if (
+            finding["RuleID"] != "generic-api-key"
+            or finding["Secret"] != "REDACTED"
+            or finding["StartLine"] != finding["EndLine"]
+        ):
+            return None
+
+        file = finding["File"]
+        commit = finding["Commit"]
+
+        bundle = re.fullmatch(
+            r"test/([a-f0-9]{40})/test-bundle\.json", file
+        )
+
+        if file != "scripts/ci/test-signing-workflows.rb" and not bundle:
+            return None
+
+        raw = _checkpoint_blob(commit, file)
+        lines = raw.decode("utf-8").splitlines()
+
+        number = finding["StartLine"]
+
+        if not 1 <= number <= len(lines):
+            return None
+
+        line = lines[number - 1]
+        start = finding["StartColumn"]
+        end = finding["EndColumn"]
+
+        if not 2 <= start <= end <= len(line) + 1:
+            return None
+
+        if bundle is None:
+            for channel in ("test", "release"):
+                name = channel.upper() + "_SIGNING_" + "PRIVATE_KEY_B64"
+                expected = (
+                    channel + "_secret = 'secrets." + name + "'"
+                )
+
+                if (
+                    line == expected
+                    and start == 2
+                    and end == len(line) + 1
+                ):
+                    return (
+                        "VERIFIED_PUBLIC_SECRET_NAME",
+                        "EXACT_PUBLIC_SYMBOLIC_NAME",
+                        {
+                            "kind": "github_actions_secret_name",
+                            "verification": "EXACT_GIT_SOURCE_LITERAL",
+                            "source_commit": commit,
+                            "source_path": file,
+                            "source_line_number": number,
+                        },
+                    )
+
+            return None
+
+        match = re.fullmatch(
+            r'\s*"([^"\\]+)"\s*:\s*"([a-f0-9]{64})",?\s*',
+            line,
+        )
+
+        if match is None:
+            return None
+
+        if not (
+            start - 2 <= match.start(2)
+            and match.end(2) <= end - 1
+        ):
+            return None
+
+        source_path, digest = match.groups()
+        source_commit = bundle.group(1)
+        document = strict_json(raw)
+
+        if (
+            document.get("format") != "homecloud-test-bundle-v1"
+            or document.get("channel") != "test"
+            or document.get("repository") != "sv3t0v1k/homecloud"
+            or document.get("commit") != source_commit
+            or document.get("tag") != "test-" + source_commit
+            or document["source_files"].get(source_path) != digest
+            or lines.count(line) != 1
+        ):
+            return None
+
+        actual = hashlib.sha256(
+            _checkpoint_blob(source_commit, source_path)
+        ).hexdigest()
+
+        if actual != digest:
+            return None
+
+        return (
+            "VERIFIED_SOURCE_SHA256",
+            "EXACT_TEST_BUNDLE_SOURCE_HASH",
+            {
+                "kind": "test_bundle_source_sha256",
+                "verification": "EXACT_GIT_OBJECT_CHAIN_AND_SOURCE_SHA256",
+                "source_commit": source_commit,
+                "source_path": source_path,
+                "bundle_commit": commit,
+                "bundle_path": file,
+                "source_line_number": number,
+            },
+        )
+
+    except (
+        OSError, ValueError, TypeError, KeyError, AttributeError,
+        IndexError, UnicodeError, subprocess.SubprocessError,
+    ):
+        return None
 
 
 def main():
