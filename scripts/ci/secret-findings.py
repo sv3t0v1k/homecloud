@@ -366,10 +366,10 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
                 )
 
         if record["classification"] == "BLOCKED_UNCLASSIFIED_FINDING":
-            verified = _delivery_public_proof(finding)
+            delivery_proof = _delivery_public_proof(finding)
 
-            if verified is not None:
-                classification, reason, proof = verified
+            if delivery_proof is not None:
+                classification, reason, proof = delivery_proof
 
                 proof.update(
                     finding_fingerprint=finding["Fingerprint"],
