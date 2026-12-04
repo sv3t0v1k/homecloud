@@ -897,5 +897,99 @@ class HistoricalGitObjectTests(unittest.TestCase):
 
 
 
+
+class SignedDeliveryPublicEvidenceTests(unittest.TestCase):
+    def finding(self, file, line, number):
+        return {
+            "RuleID": "generic-api-key",
+            "Commit": "a" * 40,
+            "File": file,
+            "Secret": "REDACTED",
+            "Fingerprint": "delivery-fixture",
+            "StartLine": number,
+            "EndLine": number,
+            "StartColumn": 2,
+            "EndColumn": len(line) + 1,
+        }
+
+    def test_exact_public_symbolic_name(self):
+        name = "TEST_SIGNING_" + "PRIVATE_KEY_B64"
+        line = "test_" + "secret = 'secrets." + name + "'"
+
+        finding = self.finding(
+            "scripts/ci/test-signing-workflows.rb", line, 1
+        )
+
+        with patch.object(s, "_checkpoint_blob",
+                          return_value=line.encode()):
+            result = s.qualify([finding], 42, REPORT_SHA)
+
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["verified_public_names"], 1)
+
+        with patch.object(s, "_checkpoint_blob",
+                          return_value=(line + " # changed").encode()):
+            result = s.qualify([finding], 42, REPORT_SHA)
+
+        self.assertEqual(result["status"], "BLOCKED")
+
+    def test_source_hash_requires_exact_git_content(self):
+        commit = "b" * 40
+        path = "scripts/ci/fixture.py"
+        content = b"public source fixture\n"
+        digest = hashlib.sha256(content).hexdigest()
+
+        document = {
+            "format": "homecloud-test-bundle-v1",
+            "channel": "test",
+            "repository": "sv3t0v1k/homecloud",
+            "commit": commit,
+            "tag": "test-" + commit,
+            "source_files": {path: digest},
+        }
+
+        raw = json.dumps(document, indent=2).encode()
+        number, line = next(
+            (n, line)
+            for n, line in enumerate(raw.decode().splitlines(), 1)
+            if digest in line
+        )
+
+        file = "test/" + commit + "/test-bundle.json"
+        finding = self.finding(file, line, number)
+
+        def classify(payload, candidate):
+            objects = {
+                ("a" * 40, file): raw,
+                (commit, path): payload,
+            }
+
+            with patch.object(
+                s, "_checkpoint_blob",
+                side_effect=lambda c, p: objects[(c, p)],
+            ):
+                return s.qualify([candidate], 42, REPORT_SHA)
+
+        accepted = classify(content, finding)
+
+        self.assertEqual(accepted["status"], "PASS")
+        self.assertEqual(accepted["verified_source_hashes"], 1)
+
+        self.assertEqual(
+            classify(b"wrong source", finding)["status"],
+            "BLOCKED",
+        )
+
+        self.assertEqual(
+            classify(content, dict(finding, File="other.json"))["status"],
+            "BLOCKED",
+        )
+
+        self.assertEqual(
+            classify(content, dict(finding, EndColumn=10))["status"],
+            "BLOCKED",
+        )
+
+
 if __name__=='__main__':
     unittest.main()
