@@ -9,6 +9,11 @@
 Параметры --ref и --images не используются.
 После установки обновления запускаются из UI.
 
+Команда установки на Linux (подставьте SHA опубликованного TEST):
+
+    RAW=https://raw.githubusercontent.com/sv3t0v1k/homecloud/SHA
+    curl -fsSL "$RAW/deploy/user/bootstrap.sh" | sudo env HOMECLOUD_RAW="$RAW" sh -s -- --channel test --interactive
+
 ## Переход старой установки
 
 Используйте утверждённый тег переходной поставки с файлами `upgrade-bootstrap.py` и `upgrade-bootstrap.py.sig`. Команда ниже рассчитана на уже установленный RELEASE worker. Подставьте утверждённый тег. Она проверяет подпись bootstrap установленным ключом до запуска скачанных байтов.
