@@ -1,0 +1,499 @@
+import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
+import * as bcrypt from "bcryptjs";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { DataSource, DeepPartial, QueryRunner } from "typeorm";
+import { FileEntity } from "../entities/file.entity";
+import { FolderEntity } from "../entities/folder.entity";
+import { RefreshTokenEntity } from "../entities/refresh-token.entity";
+import { ShareLinkEntity } from "../entities/share-link.entity";
+import { StorageLocationEntity } from "../entities/storage-location.entity";
+import { UserEntity } from "../entities/user.entity";
+import { StorageService } from "../storage/storage.service";
+import { SharingService } from "./sharing.service";
+
+// A fresh schema in the explicitly designated test database is the only target.
+const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const describePostgres = databaseUrl ? describe : describe.skip;
+
+type AdmissionInput = {
+  token: string;
+  password?: string;
+  fileId?: number;
+  rangeHeader?: string;
+  signal?: AbortSignal;
+};
+
+type Admission =
+  | { kind: "file"; file: FileEntity; fd: number; size: number; range: unknown }
+  | import("./public-download-admission").PublicArchiveAdmission
+  | { kind: "unsatisfiable"; size: number };
+
+describePostgres("SharingService public admission with PostgreSQL", () => {
+  const schema = `public_admission_${randomUUID().replace(/-/g, "")}`;
+  const ownerId = 1;
+  const otherOwnerId = 2;
+  const outerId = 10;
+  const sharedRootId = 11;
+  const nestedId = 12;
+  const siblingId = 13;
+  const sharedRootMirrorId = 21;
+  const nestedMirrorId = 22;
+  const memberId = 31;
+  const siblingFileId = 32;
+  const otherFileId = 33;
+  const storageId = "f2f5c4b0-8d57-4c49-9f8c-1d095b344601";
+  const token = "public-admission-fixture";
+  const original = Buffer.from([0x00, 0x7f, 0xfe, 0xff, 0x01, 0x02]);
+  let db: DataSource;
+  let service: SharingService;
+  let schemaCreated = false;
+  let temporaryRoot: string;
+  let memberPath: string;
+  let oldHash: string;
+  let newHash: string;
+  const openFile = jest.fn((filePath: string) => {
+    // The test exercises FD ownership. Linux openat2 is qualified separately.
+    if (!filePath.startsWith(`${temporaryRoot}${path.sep}`)) {
+      throw new Error("Unexpected fixture path");
+    }
+    return fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  });
+
+  beforeAll(async () => {
+    db = new DataSource({
+      type: "postgres",
+      url: databaseUrl,
+      schema,
+      entities: [
+        FileEntity,
+        FolderEntity,
+        RefreshTokenEntity,
+        ShareLinkEntity,
+        StorageLocationEntity,
+        UserEntity,
+      ],
+      extra: {
+        max: 10,
+        application_name: schema,
+        options: `-c search_path=${schema} -c timezone=UTC`,
+      },
+    });
+    await db.initialize();
+    await db.query(`CREATE SCHEMA "${schema}"`);
+    schemaCreated = true;
+    await db.synchronize();
+    temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hc-public-admission-")));
+    memberPath = path.join(temporaryRoot, "member.bin");
+    [oldHash, newHash] = await Promise.all([
+      bcrypt.hash("original-fixture-password", 4),
+      bcrypt.hash("replacement-fixture-password", 4),
+    ]);
+    const config = new ConfigService({
+      PUBLIC_SHARE_MIME_POLICY: "allowlist",
+      ALLOWED_SHARE_MIME_TYPES: "application/octet-stream,text/plain",
+      MAX_SHARE_SIZE: "100000",
+    });
+    service = new SharingService(
+      db.getRepository(ShareLinkEntity),
+      db.getRepository(FileEntity),
+      db.getRepository(UserEntity),
+      config,
+      {
+        resolveFilePath: (file: FileEntity) => file.storagePath,
+        ensureWithinStorageRoot: (filePath: string) => filePath,
+        openReadOnlyFileSecure: openFile,
+      } as unknown as StorageService,
+    );
+  }, 30_000);
+
+  afterAll(async () => {
+    try {
+      if (schemaCreated) await db.query(`DROP SCHEMA "${schema}" CASCADE`);
+    } finally {
+      if (db?.isInitialized) await db.destroy();
+      if (temporaryRoot) fs.rmSync(temporaryRoot, { recursive: true, force: true });
+    }
+  });
+
+  beforeEach(async () => {
+    openFile.mockClear();
+    await db.query(`TRUNCATE share_links, refresh_tokens, files, folders, users, storage_locations RESTART IDENTITY`);
+    await db.getRepository(StorageLocationEntity).insert({
+      id: storageId,
+      machineKey: "fixture",
+      mountKey: "fixture",
+      displayName: "Fixture",
+    });
+    await db.getRepository(UserEntity).insert([
+      { id: ownerId, email: "owner@example.test", password: "unused" },
+      { id: otherOwnerId, email: "other@example.test", password: "unused" },
+    ]);
+    await db.query(
+      `INSERT INTO folders (id, name, "userId", "parentId")
+       VALUES ($1,'Outer',$5,NULL), ($2,'Shared',$5,$1), ($3,'Nested',$5,$2), ($4,'Sibling',$5,$1)`,
+      [outerId, sharedRootId, nestedId, siblingId, ownerId],
+    );
+    const mirror = (id: number, folderId: number, name: string, parentId?: number) => ({
+      id, userId: ownerId, folderId, name, parentId, isFolder: true, mimeType: "application/zip",
+    });
+    const file = (id: number, userId: number, name: string, parentId?: number) => {
+      const storagePath = path.join(temporaryRoot, name);
+      fs.writeFileSync(storagePath, original);
+      return {
+        id, userId, name, parentId, storagePath, storageLocationId: storageId,
+        relativeObjectKey: name, mimeType: "application/octet-stream",
+        size: original.length,
+      };
+    };
+    const rows = [
+      { ...mirror(20, outerId, "Outer"), size: 0 },
+      { ...mirror(sharedRootMirrorId, sharedRootId, "Shared", outerId), size: 0 },
+      { ...mirror(nestedMirrorId, nestedId, "Nested", sharedRootId), size: 0 },
+      { ...mirror(23, siblingId, "Sibling", outerId), size: 0 },
+      file(memberId, ownerId, "member.bin", nestedId),
+      file(siblingFileId, ownerId, "sibling.bin", siblingId),
+      file(otherFileId, otherOwnerId, "other.bin"),
+    ];
+    for (const row of rows) {
+      await db.query(
+        `INSERT INTO files (id,name,"userId","parentId","folderId","isFolder","mimeType","storagePath",
+          "storageLocationId","relativeObjectKey",size)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [
+          row.id, row.name, row.userId, row.parentId ?? null,
+          "folderId" in row ? row.folderId : null, "isFolder" in row,
+          row.mimeType, "storagePath" in row ? row.storagePath : null,
+          "storageLocationId" in row ? row.storageLocationId : null,
+          "relativeObjectKey" in row ? row.relativeObjectKey : null, row.size,
+        ],
+      );
+    }
+  });
+
+  async function insertShare(overrides: DeepPartial<ShareLinkEntity> = {}) {
+    await db.getRepository(ShareLinkEntity).save({
+      token, userId: ownerId, fileId: memberId, maxDownloads: 3, ...overrides,
+    });
+  }
+
+  function admit(input: Partial<AdmissionInput> = {}): Promise<Admission> {
+    // Keep the new contract callable for the pre-implementation RED run.
+    return Promise.resolve().then(() => (
+      service as unknown as { admitPublicDownload: (value: AdmissionInput) => Promise<Admission> }
+    ).admitPublicDownload({ token, ...input }));
+  }
+
+  async function getShare() {
+    return db.getRepository(ShareLinkEntity).findOneByOrFail({ token });
+  }
+
+  async function count() {
+    return Number((await getShare()).downloadCount);
+  }
+
+  async function withWriteTransaction(run: (runner: QueryRunner) => Promise<void>) {
+    const runner = db.createQueryRunner();
+    await runner.startTransaction();
+    try {
+      await run(runner);
+    } finally {
+      try {
+        if (runner.isTransactionActive) await runner.rollbackTransaction();
+      } finally {
+        await runner.release();
+      }
+    }
+  }
+
+  async function blockerPid(runner: QueryRunner): Promise<number> {
+    const [row] = await runner.query("SELECT pg_backend_pid() AS pid");
+    return row.pid;
+  }
+
+  async function waitForBlockedTransaction(blocker: number): Promise<number> {
+    const deadline = performance.now() + 1_000;
+    do {
+      const [row] = await db.query(
+        `SELECT pid FROM pg_stat_activity
+          WHERE application_name = $2 AND $1::integer = ANY(pg_blocking_pids(pid))`,
+        [blocker, schema],
+      );
+      if (row) return row.pid;
+      await delay(10);
+    } while (performance.now() < deadline);
+    throw new Error(`No fixture transaction blocked by PostgreSQL backend ${blocker}`);
+  }
+
+  function closeAdmission(result: Admission) {
+    if (result.kind === "file") fs.closeSync(result.fd);
+  }
+
+  function observeAdmission(operation: Promise<Admission>) {
+    return operation.then(
+      (result) => ({ result }),
+      (error: unknown) => ({ error }),
+    );
+  }
+
+  async function expectDenied(operation: Promise<Admission>, exception: typeof NotFoundException | typeof ForbiddenException) {
+    const outcome = await observeAdmission(operation);
+    if ("result" in outcome) {
+      closeAdmission(outcome.result);
+      throw new Error(`Unexpected admission: ${outcome.result.kind}`);
+    }
+    expect(outcome.error).toBeInstanceOf(exception);
+  }
+
+  it("keeps the original descriptor readable and returns an authoritative partial range", async () => {
+    await insertShare();
+    await db.getRepository(FileEntity).update(memberId, { size: original.length + 10 });
+    const admission = await admit({ rangeHeader: "bytes=1-3" });
+    try {
+      expect(admission).toMatchObject({
+        kind: "file", file: { id: memberId }, size: original.length, range: { start: 1, end: 3 },
+      });
+      expect(admission.kind === "file" && fs.readFileSync(admission.fd)).toEqual(original);
+      expect(await count()).toBe(1);
+    } finally {
+      closeAdmission(admission);
+    }
+  });
+
+  it("rejects an unsatisfiable range and a missing physical file without consuming a slot", async () => {
+    await insertShare();
+    const admission = await admit({ rangeHeader: "bytes=6-" });
+    try {
+      expect(admission).toMatchObject({ kind: "unsatisfiable", size: original.length });
+      expect(await count()).toBe(0);
+    } finally {
+      closeAdmission(admission);
+    }
+    fs.unlinkSync(memberPath);
+    await expectDenied(admit(), NotFoundException);
+    expect(await count()).toBe(0);
+  });
+
+  it("allows exactly one concurrent admission for the last slot", async () => {
+    await insertShare({ maxDownloads: 1 });
+    const outcomes = await Promise.allSettled([
+      admit({ rangeHeader: "bytes=0-0" }),
+      admit({ rangeHeader: "bytes=1-1" }),
+      admit(),
+    ]);
+    const successes = outcomes.filter((outcome): outcome is PromiseFulfilledResult<Admission> => outcome.status === "fulfilled");
+    try {
+      expect(successes).toHaveLength(1);
+      expect(successes[0].value.kind).toBe("file");
+      const failures = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+      expect(failures.map(({ reason }) => reason)).toEqual([
+        expect.any(NotFoundException), expect.any(NotFoundException),
+      ]);
+      expect(await count()).toBe(1);
+    } finally {
+      successes.forEach(({ value }) => closeAdmission(value));
+    }
+  });
+
+  it("does not expose size via an invalid Range on an exhausted share", async () => {
+    await insertShare({ maxDownloads: 1, downloadCount: 1 });
+    await expectDenied(admit({ rangeHeader: "bytes=99-" }), NotFoundException);
+    expect(await count()).toBe(1);
+  });
+
+  it("keeps the ZIP plan stable and refuses a member moved outside the root after COMMIT", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true, maxDownloads: 1 });
+    const admission = await admit();
+    if (admission.kind !== "archive") throw new Error("Missing archive plan");
+    const member = admission.members.find((entry) => entry.fileId === memberId);
+    if (!member) throw new Error("Missing expected archive member");
+    expect(member.logicalPath).toBe("Nested/member.bin");
+    expect(await count()).toBe(1);
+    await withWriteTransaction(async (writer) => {
+      await writer.query('SELECT id FROM users WHERE id=$1 FOR UPDATE NOWAIT', [ownerId]);
+      await writer.query('UPDATE files SET "parentId"=$1 WHERE id=$2', [siblingId, memberId]);
+      await writer.commitTransaction();
+    });
+    await expect(admission.openFile(member)).rejects.toBeInstanceOf(NotFoundException);
+    expect(await count()).toBe(1);
+  });
+
+  it("does not debit a ZIP whose planned member is missing on disk", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true });
+    fs.unlinkSync(memberPath);
+    await expectDenied(admit(), NotFoundException);
+    expect(await count()).toBe(0);
+  });
+
+  it("admits only a same-owner file within the shared folder tree", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true });
+    for (const fileId of [siblingFileId, otherFileId, nestedMirrorId]) {
+      await expectDenied(admit({ fileId }), NotFoundException);
+    }
+    expect(await count()).toBe(0);
+    expect(openFile).not.toHaveBeenCalled();
+    const admission = await admit({ fileId: memberId });
+    try {
+      expect(admission).toMatchObject({ kind: "file", file: { id: memberId } });
+      expect(await count()).toBe(1);
+    } finally {
+      closeAdmission(admission);
+    }
+  });
+
+  it.each([
+    ["deactivated owner", `UPDATE users SET "isActive" = false WHERE id = ${ownerId}`],
+    ["trashed file", `UPDATE files SET "isDeleted" = true WHERE id = ${memberId}`],
+    ["trashed ancestor", `UPDATE folders SET "isDeleted" = true WHERE id = ${outerId}`],
+    ["inconsistent ancestor mirror", `UPDATE files SET "parentId" = NULL WHERE id = ${nestedMirrorId}`],
+  ])("rejects a direct share behind a %s", async (_scenario, sql) => {
+    await insertShare();
+    await db.query(sql);
+    await expectDenied(admit(), NotFoundException);
+    expect(await count()).toBe(0);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("checks folder scope after a competing move commits", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true });
+    await withWriteTransaction(async (writer) => {
+      await writer.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [ownerId]);
+      const ownerWriterPid = await blockerPid(writer);
+      await writer.query('UPDATE files SET "parentId" = $1 WHERE id = $2', [siblingId, memberId]);
+      const outcome = observeAdmission(admit({ fileId: memberId }));
+      try {
+        await waitForBlockedTransaction(ownerWriterPid);
+        await writer.commitTransaction();
+      } finally {
+        if (writer.isTransactionActive) await writer.rollbackTransaction();
+        const result = await outcome;
+        if ("result" in result) closeAdmission(result.result);
+        expect(result).toEqual({ error: expect.any(NotFoundException) });
+      }
+    });
+    expect(await count()).toBe(0);
+  });
+
+  it.each([
+    "revocation", "deactivation", "trash", "hidden ancestor",
+  ])("rejects a pending admission after concurrent %s commits", async (mutation) => {
+    await insertShare();
+    await withWriteTransaction(async (writer) => {
+      if (mutation !== "revocation") {
+        await writer.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerId]);
+      }
+      switch (mutation) {
+        case "revocation":
+          await writer.query('UPDATE share_links SET "isActive"=false WHERE token=$1', [token]);
+          break;
+        case "deactivation":
+          await writer.query('UPDATE users SET "isActive"=false WHERE id=$1', [ownerId]);
+          break;
+        case "trash":
+          await writer.query('UPDATE files SET "isDeleted"=true WHERE id=$1', [memberId]);
+          break;
+        default:
+          await writer.query('UPDATE folders SET "isDeleted"=true WHERE id=$1', [outerId]);
+      }
+      const pid = await blockerPid(writer);
+      const pending = observeAdmission(admit());
+      try {
+        await waitForBlockedTransaction(pid);
+        await writer.commitTransaction();
+      } finally {
+        if (writer.isTransactionActive) await writer.rollbackTransaction();
+        const result = await pending;
+        if ("result" in result) closeAdmission(result.result);
+        expect(result).toEqual({ error: expect.any(NotFoundException) });
+      }
+    });
+    expect(await count()).toBe(0);
+  });
+
+  it.each([undefined, "bytes=999-"])("rechecks actual database time after a share row wait (Range %s)", async (rangeHeader) => {
+    await insertShare();
+    await db.query(`UPDATE share_links SET "expiresAt" = clock_timestamp() + interval '750 milliseconds' WHERE token = $1`, [token]);
+    await withWriteTransaction(async (writer) => {
+      await writer.query("SELECT id FROM share_links WHERE token = $1 FOR UPDATE", [token]);
+      const shareWriterPid = await blockerPid(writer);
+      const outcome = observeAdmission(admit({ rangeHeader }));
+      try {
+        await waitForBlockedTransaction(shareWriterPid);
+        const [before] = await db.query(`SELECT "expiresAt" > clock_timestamp() AS fresh FROM share_links WHERE token = $1`, [token]);
+        expect(before.fresh).toBe(true);
+        await db.query(
+          `SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM ("expiresAt" - clock_timestamp()))) + 0.02)
+           FROM share_links WHERE token = $1`, [token],
+        );
+        await writer.commitTransaction();
+      } finally {
+        if (writer.isTransactionActive) await writer.rollbackTransaction();
+        const result = await outcome;
+        if ("result" in result) closeAdmission(result.result);
+        expect(result).toEqual({ error: expect.any(NotFoundException) });
+      }
+    });
+    expect(await count()).toBe(0);
+  });
+
+  it("does not admit an old password after a committed hash change while the row is locked", async () => {
+    await insertShare({ password: oldHash });
+    await withWriteTransaction(async (writer) => {
+      await writer.query("UPDATE share_links SET password = $1 WHERE token = $2", [newHash, token]);
+      const shareWriterPid = await blockerPid(writer);
+      const outcome = observeAdmission(admit({ password: "original-fixture-password" }));
+      try {
+        await waitForBlockedTransaction(shareWriterPid);
+        await writer.commitTransaction();
+      } finally {
+        if (writer.isTransactionActive) await writer.rollbackTransaction();
+        const result = await outcome;
+        if ("result" in result) closeAdmission(result.result);
+        expect("error" in result && (result.error instanceof NotFoundException ||
+          result.error instanceof ForbiddenException)).toBe(true);
+      }
+    });
+    expect(await count()).toBe(0);
+    const admission = await admit({ password: "replacement-fixture-password" });
+    try {
+      expect(admission.kind).toBe("file");
+      expect(await count()).toBe(1);
+    } finally {
+      closeAdmission(admission);
+    }
+  });
+
+  it("rejects a correct password during a database lockout without consuming a slot", async () => {
+    await insertShare({ password: oldHash, failedAttempts: 5 });
+    await db.query(`UPDATE share_links SET "lockedUntil" = clock_timestamp() + interval '1 minute' WHERE token = $1`, [token]);
+    await expectDenied(admit({ password: "original-fixture-password" }), ForbiddenException);
+    expect(await count()).toBe(0);
+    expect((await getShare()).failedAttempts).toBe(5);
+  });
+
+  it("allows a post-COMMIT replacement and revocation without changing the admitted descriptor", async () => {
+    await insertShare();
+    const admission = await admit();
+    try {
+      expect(admission.kind).toBe("file");
+      await withWriteTransaction(async (writer) => {
+        await writer.query('SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT', [ownerId]);
+        await writer.query('SELECT id FROM share_links WHERE token = $1 FOR UPDATE NOWAIT', [token]);
+        await writer.query('UPDATE share_links SET "isActive" = false WHERE token = $1', [token]);
+        await writer.commitTransaction();
+      });
+      const replacement = path.join(temporaryRoot, "replacement.bin");
+      fs.writeFileSync(replacement, "replacement");
+      fs.renameSync(replacement, memberPath);
+      expect(admission.kind === "file" && fs.readFileSync(admission.fd)).toEqual(original);
+      await expectDenied(admit(), NotFoundException);
+      expect(await count()).toBe(1);
+    } finally {
+      closeAdmission(admission);
+    }
+  });
+});

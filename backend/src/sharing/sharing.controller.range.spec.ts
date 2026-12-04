@@ -1,3 +1,4 @@
+import { controllerDownloadFixture } from "./sharing-controller-fixture";
 import { StorageRegistry, LEGACY_STORAGE_ID } from "../storage/storage-placement";
 import { Test } from "@nestjs/testing";
 import { INestApplication, ValidationPipe } from "@nestjs/common";
@@ -66,7 +67,7 @@ describe("SharingController download — HTTP Range (integration)", () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [SharingController],
       providers: [
-        { provide: SharingService, useValue: mockService },
+        { provide: SharingService, useValue: controllerDownloadFixture(mockService, mockStorage.resolveFilePath) },
         { provide: StorageService, useValue: mockStorage },
       ],
     })

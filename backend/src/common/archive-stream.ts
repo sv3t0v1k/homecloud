@@ -22,13 +22,15 @@ export async function streamArchiveMembers(
     pathFor(member: ArchiveMember): string;
     beforeEntry?(member: ArchiveMember): Promise<void>;
     afterOpen?(member: ArchiveMember): Promise<void>;
+    openFile?(member: ArchiveMember): Promise<{ fd: number; stat: fs.Stats }>;
+    forceZip64?: boolean;
     maxFileBytes?: number;
     maxTotalBytes?: number;
     enforceMetadataSize?: boolean;
   },
 ): Promise<void> {
   if (destination.destroyed || destination.writableEnded) return;
-  const archive = archiver("zip", { zlib: { level: 0 } });
+  const archive = archiver("zip", { zlib: { level: 0 }, forceZip64: options.forceZip64 });
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     let cancelled = false;
@@ -89,12 +91,21 @@ export async function streamArchiveMembers(
             continue;
           }
           if (!member.storagePath) throw new BadRequestException("Archive member has no storage path");
-          const safePath = storage.resolveFilePath(member);
-          const realPath = storage.ensureWithinStorageRoot(fs.realpathSync(safePath));
-          const fd = fs.openSync(realPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-          pendingFd = fd;
+          let streamPath = "";
+          let opened: { fd: number; stat: fs.Stats } | undefined;
+          if (options.openFile) {
+            opened = await options.openFile(member);
+            pendingFd = opened.fd;
+          } else {
+            const safePath = storage.resolveFilePath(member);
+            streamPath = storage.ensureWithinStorageRoot(fs.realpathSync(safePath));
+            pendingFd = fs.openSync(streamPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+          }
+          const fd = pendingFd;
           try {
-            const stat = fs.fstatSync(fd);
+            // The async opener transfers an FD even if the request closed while it was waiting.
+            if (cancelled || settled) break;
+            const stat = opened?.stat ?? fs.fstatSync(fd);
             if (!stat.isFile()) throw new NotFoundException("File not found on storage");
             if (options.enforceMetadataSize && stat.size !== member.size)
               throw new NotFoundException("Archive file changed");
@@ -111,22 +122,35 @@ export async function streamArchiveMembers(
               await appendEntry(Buffer.alloc(0), { name: entryName, stats: stat });
               continue;
             }
-            activeStream = fs.createReadStream(realPath, { fd, autoClose: true, start: 0, end: stat.size - 1 });
+            const pinned = opened && fs.fstatSync(fd, { bigint: true });
+            activeStream = fs.createReadStream(streamPath, {
+              fd, autoClose: !pinned, start: 0, end: stat.size - 1,
+            });
             pendingFd = undefined;
             const stream = activeStream;
-            activeStream.once("error", (err) => archive.emit("error", err));
-            const closed = new Promise<void>((done) => activeStream!.once("close", done));
-            await appendEntry(activeStream, { name: entryName, stats: stat });
+            stream.once("error", (err) => archive.emit("error", err));
+            const closed = new Promise<void>((done) => stream.once("close", done));
+            await appendEntry(stream, { name: entryName, stats: stat });
+            if (cancelled || settled) break;
+            if (pinned) {
+              const finished = fs.fstatSync(fd, { bigint: true });
+              if (pinned.dev !== finished.dev || pinned.ino !== finished.ino ||
+                  pinned.size !== finished.size || pinned.ctimeNs !== finished.ctimeNs ||
+                  pinned.mtimeNs !== finished.mtimeNs)
+                throw new NotFoundException("Archive file changed during download");
+              stream.destroy();
+            }
             await closed;
             if (stream.bytesRead !== stat.size) throw new NotFoundException("Archive file changed during download");
             activeStream = undefined;
-          } catch (err) {
+          } catch (error) {
             activeStream?.destroy();
+            throw error;
+          } finally {
             if (pendingFd !== undefined) {
-              try { fs.closeSync(pendingFd); } catch { /* already closed */ }
+              fs.closeSync(pendingFd);
               pendingFd = undefined;
             }
-            throw err;
           }
         }
         if (!cancelled && !settled) await archive.finalize();

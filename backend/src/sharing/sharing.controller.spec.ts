@@ -1,3 +1,4 @@
+import { controllerDownloadFixture } from "./sharing-controller-fixture";
 import { NotFoundException, BadRequestException } from "@nestjs/common";
 import { SharingController } from "./sharing.controller";
 import * as fs from "fs";
@@ -46,10 +47,7 @@ describe("SharingController - streaming code verification", () => {
     res.status = jest.fn().mockReturnThis();
     res.headersSent = false;
 
-    const controller = new SharingController(
-      mockService as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(mockService) as any);
     await controller.downloadShare("tok", { password: "" }, res as any);
 
     expect(mockService.listArchiveMembers).toHaveBeenCalled();
@@ -103,10 +101,7 @@ describe("SharingController - streaming code verification", () => {
     });
     mockService.incrementDownloadCount.mockResolvedValue({});
 
-    const controller = new SharingController(
-      mockService as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(mockService) as any);
     const promise = controller.downloadShare("tok", { password: "" }, mockRes);
 
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -119,6 +114,8 @@ describe("SharingController - streaming code verification", () => {
         `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`,
       "Accept-Ranges": "bytes",
       "Content-Length": "8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     });
     expect(writeCalls.length).toBeGreaterThan(0);
     expect(Buffer.concat(writeCalls).toString()).toBe("PDF data");
@@ -138,7 +135,7 @@ describe("SharingController - streaming code verification", () => {
         maxDownloads: 3,
       }),
     };
-    const controller = new SharingController(mockService as any, {} as any);
+    const controller = new SharingController(mockService as any);
 
     const result = await controller.createShareLink(
       { user: { userId: 1 } } as any,
@@ -170,7 +167,7 @@ describe("SharingController - streaming code verification", () => {
         file: { id: 12, name: "safe.png", isFolder: false, folderId: null, storagePath: "/secret" },
       }]),
     };
-    const controller = new SharingController(mockService as any, {} as any);
+    const controller = new SharingController(mockService as any);
 
     const result = await controller.listShares({ user: { userId: 1 } } as any);
 
@@ -185,19 +182,19 @@ describe("SharingController - streaming code verification", () => {
 describe("Public display metadata boundary", () => {
   const share = (password: string | null = null, isFolder = false) => ({ token: "tok", fileId: 1, isFolder, password, file: { name: "safe.pdf", size: "12698", mimeType: "application/pdf", storagePath: "/secret", checksum: "private" }, user: { email: "private" } });
   it("projects only name, persisted size and MIME for unprotected files", async () => {
-    const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share()) } as any, {} as any);
+    const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share()) } as any);
     const result = await controller.getPublicShare("tok");
     expect(result.resource).toEqual({ name: "safe.pdf", size: "12698", mimeType: "application/pdf" });
     expect(result).not.toHaveProperty("user");
     expect(result).not.toHaveProperty("password");
   });
   it("does not disclose metadata before password verification", async () => {
-    const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share("hash")) } as any, {} as any);
+    const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share("hash")) } as any);
     expect(await controller.getPublicShare("tok")).not.toHaveProperty("resource");
   });
   it("rechecks availability after verification and projects protected metadata", async () => {
     const service = { verifySharePassword: jest.fn().mockResolvedValue(true), findShareByToken: jest.fn().mockResolvedValue(share("hash")) };
-    const controller = new SharingController(service as any, {} as any);
+    const controller = new SharingController(service as any);
     expect(await controller.verifyPassword("tok", { password: "fixture" })).toEqual({ success: true, resource: { name: "safe.pdf", size: "12698", mimeType: "application/pdf" } });
     expect(service.findShareByToken).toHaveBeenCalledWith("tok");
     service.findShareByToken.mockRejectedValueOnce(new NotFoundException());
@@ -205,12 +202,12 @@ describe("Public display metadata boundary", () => {
   });
   it("does not project metadata after wrong password", async () => {
     const service = { verifySharePassword: jest.fn().mockRejectedValue(new BadRequestException()), findShareByToken: jest.fn() };
-    const controller = new SharingController(service as any, {} as any);
+    const controller = new SharingController(service as any);
     await expect(controller.verifyPassword("tok", { password: "wrong" })).rejects.toBeInstanceOf(BadRequestException);
     expect(service.findShareByToken).not.toHaveBeenCalled();
   });
   it("never presents folder mirror size or MIME as aggregate metadata", async () => {
-    const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share(null, true)) } as any, {} as any);
+    const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share(null, true)) } as any);
     expect((await controller.getPublicShare("tok")).resource).toEqual({ name: "safe.pdf", size: null, mimeType: null });
   });
 });

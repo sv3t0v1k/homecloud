@@ -335,7 +335,9 @@ describe("SharingService - Authorization Boundary", () => {
 
       await expect(service.verifySharePassword("tok", "secret")).resolves.toBe(true);
 
-      expect(mockShareLinkRepository.update).toHaveBeenCalledWith(share.id, {
+      expect(mockShareLinkRepository.update).toHaveBeenCalledWith(
+        expect.objectContaining({ id: share.id, password: share.password, failedAttempts: 3 }),
+        {
         failedAttempts: 0,
         lockedUntil: null,
       });
