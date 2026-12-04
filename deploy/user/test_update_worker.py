@@ -3549,6 +3549,73 @@ class RollbackRetentionTests(WorkerCase):
 
 
 
+
+class H042StorageTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+
+        self.content = self.base / 'content'
+        self.snapshot = self.base / 'relocated-overlayfs'
+
+        for path in (self.content, self.snapshot):
+            path.mkdir(mode=0o700)
+
+        self.output = (
+            'Type: io.containerd.content.v1\n'
+            'ID: content\n'
+            'Exports:\n'
+            '    root    ' + str(self.content) + '\n'
+            'Type: io.containerd.snapshotter.v1\n'
+            'ID: overlayfs\n'
+            'Platforms: linux/amd64\n'
+            'Exports:\n'
+            '    root    ' + str(self.snapshot) + '\n'
+            'Capabilities: remap-ids\n'
+        )
+
+    def test_live_plugin_roots_without_snapshot_db_fd(self):
+        roots = worker.containerd_plugin_roots(self.output)
+
+        self.assertEqual(roots['content'], self.content)
+        self.assertEqual(roots['snapshot'], self.snapshot)
+
+    def test_missing_live_root_refused(self):
+        output = self.output.replace(
+            '    root    ' + str(self.snapshot) + '\n', '',
+        )
+
+        with self.assertRaises(worker.Refusal):
+            worker.containerd_plugin_roots(output)
+
+    def test_duplicate_root_refused(self):
+        output = self.output + (
+            'Type: io.containerd.snapshotter.v1\n'
+            'ID: overlayfs\n'
+            'Exports:\n'
+            '    root    ' + str(self.snapshot) + '\n'
+        )
+
+        with self.assertRaises(worker.Refusal):
+            worker.containerd_plugin_roots(output)
+
+    def test_failed_plugin_refused(self):
+        output = self.output + (
+            'Error:\n'
+            '    Code: Unknown\n'
+            '    Message: unavailable\n'
+        )
+
+        with self.assertRaises(worker.Refusal):
+            worker.containerd_plugin_roots(output)
+
+    def test_unsafe_exported_root_refused(self):
+        self.snapshot.chmod(0o777)
+
+        with self.assertRaises(worker.Refusal):
+            worker.containerd_plugin_roots(self.output)
+
+
+
 class H041ImageTests(WorkerCase):
     def setUp(self):
         super().setUp()

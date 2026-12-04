@@ -2020,85 +2020,232 @@ def daemon_processes(name):
     return result
 
 
-def containerd_storage_paths():
-    """Identify live metadata and overlayfs snapshotter stores.
 
-    Unknown/custom snapshotter topologies fail closed.
-    Do not guess /var/lib/containerd when the store is relocated.
-    """
+def containerd_endpoint(dockerd):
+    arguments = [
+        os.fsdecode(value)
+        for value in (dockerd / 'cmdline').read_bytes().split(b'\0')
+        if value
+    ]
 
-    stores = []
+    endpoints = []
 
-    for process in daemon_processes('containerd'):
-        metadata = set()
-        snapshots = set()
+    for index, value in enumerate(arguments):
+        if value.startswith('--containerd='):
+            endpoints.append(value.split('=', 1)[1])
+        elif value == '--containerd':
+            require(index + 1 < len(arguments),
+                    'missing containerd endpoint')
+            endpoints.append(arguments[index + 1])
 
-        for fd in (process / 'fd').iterdir():
-            try:
-                target = Path(os.readlink(fd))
+    require(len(endpoints) == 1,
+            'Docker containerd endpoint unavailable or ambiguous')
 
-                if not target.is_absolute():
-                    continue
+    endpoint = endpoints[0]
+    if endpoint.startswith('unix://'):
+        endpoint = endpoint[7:]
 
-                if (
-                    target.name == 'meta.db'
-                    and target.parent.name
-                        == 'io.containerd.metadata.v1.bolt'
-                ):
-                    collection = metadata
+    path = Path(endpoint)
 
-                elif (
-                    target.name == 'metadata.db'
-                    and target.parent.name
-                        == 'io.containerd.snapshotter.v1.overlayfs'
-                ):
-                    collection = snapshots
+    require(path.is_absolute(),
+            'nonlocal containerd endpoint')
 
-                else:
-                    continue
+    path = path.resolve(strict=True)
+    info = path.stat()
 
-                actual = target.stat()
-                opened = fd.stat()
+    require(stat.S_ISSOCK(info.st_mode)
+            and info.st_uid == ROOT_UID,
+            'untrusted containerd socket')
 
-                require(
-                    (actual.st_dev, actual.st_ino)
-                        == (opened.st_dev, opened.st_ino),
-                    'containerd storage identity changed',
-                )
+    return path
 
-                collection.add(
-                    qualified_host_directory(target.parent)
-                )
 
-            except (FileNotFoundError, ProcessLookupError):
-                continue
+def containerd_peer(endpoint):
+    import socket
+    import struct
 
-        if metadata or snapshots:
-            require(
-                len(metadata) == 1 and len(snapshots) == 1,
-                'containerd storage topology is ambiguous',
-            )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(10)
+        peer.connect(str(endpoint))
 
-            metadata_root = next(iter(metadata))
-            snapshot_root = next(iter(snapshots))
+        credentials = peer.getsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_PEERCRED,
+            struct.calcsize('3i'),
+        )
 
-            content_root = qualified_host_directory(
-                metadata_root.parent
-                / 'io.containerd.content.v1.content'
-            )
+        pid, uid, _ = struct.unpack('3i', credentials)
 
-            stores.append((
-                content_root,
-                snapshot_root,
-                metadata_root,
-            ))
+    process = Path('/proc') / str(pid)
+
+    require(uid == ROOT_UID
+            and process in daemon_processes('containerd'),
+            'containerd socket peer identity mismatch')
+
+    return process
+
+
+def containerd_plugin_roots(output):
+    """Use live introspection exports, not open snapshot DB handles."""
+
+    plugins = {}
+    current = None
+    exporting = False
+
+    for line in output.splitlines():
+        value = line.strip()
+
+        if value.startswith('Type:'):
+            current = {
+                'type': value.split(':', 1)[1].strip(),
+                'id': None,
+                'roots': [],
+                'error': False,
+            }
+            exporting = False
+
+        elif current is None:
+            continue
+
+        elif value.startswith('ID:'):
+            current['id'] = value.split(':', 1)[1].strip()
+
+            identity = (current['type'], current['id'])
+
+            require(identity not in plugins,
+                    'duplicate containerd plugin identity')
+
+            plugins[identity] = current
+            exporting = False
+
+        elif value == 'Exports:':
+            exporting = True
+
+        elif value.endswith(':') or value.startswith('Error:'):
+            if value.startswith('Error:'):
+                current['error'] = True
+            exporting = False
+
+        elif exporting:
+            fields = value.split(None, 1)
+
+            if len(fields) == 2 and fields[0] == 'root':
+                current['roots'].append(fields[1])
+
+    result = {}
+
+    for role, identity in (
+        ('content', ('io.containerd.content.v1', 'content')),
+        ('snapshot', ('io.containerd.snapshotter.v1', 'overlayfs')),
+    ):
+        plugin = plugins.get(identity)
+
+        require(plugin is not None
+                and not plugin['error']
+                and len(plugin['roots']) == 1,
+                'containerd plugin storage export unavailable: ' + role)
+
+        result[role] = qualified_host_directory(plugin['roots'][0])
+
+    return result
+
+
+def verify_process_storage(process, path):
+    path = qualified_host_directory(path)
+
+    host = path.stat()
+    visible = (
+        process / 'root' / str(path).lstrip('/')
+    ).stat()
 
     require(
-        len(stores) == 1,
-        'cannot uniquely confirm containerd image storage',
+        (host.st_dev, host.st_ino)
+        == (visible.st_dev, visible.st_ino),
+        'containerd filesystem identity mismatch',
     )
 
-    return stores[0]
+    return path
+
+
+def containerd_storage_paths(config, deps, dockerd):
+    endpoint = containerd_endpoint(dockerd)
+    process = containerd_peer(endpoint)
+
+    metadata = set()
+
+    for fd in (process / 'fd').iterdir():
+        try:
+            target = Path(os.readlink(fd))
+
+            if (
+                target.name != 'meta.db'
+                or target.parent.name
+                   != 'io.containerd.metadata.v1.bolt'
+            ):
+                continue
+
+            actual = target.stat()
+            opened = fd.stat()
+
+            require(
+                (actual.st_dev, actual.st_ino)
+                == (opened.st_dev, opened.st_ino),
+                'containerd metadata identity changed',
+            )
+
+            metadata.add(
+                verify_process_storage(process, target.parent)
+            )
+
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+    require(len(metadata) == 1,
+            'containerd live metadata storage unavailable')
+
+    output = check_output(
+        config, deps,
+        ['/usr/bin/ctr', '--address', str(endpoint),
+         'plugins', 'ls', '--detailed'],
+    )
+
+    roots = containerd_plugin_roots(output)
+
+    content = verify_process_storage(process, roots['content'])
+    snapshot = verify_process_storage(process, roots['snapshot'])
+    metadata_root = next(iter(metadata))
+
+    # Confirm the real writable subdirectories. Unsupported
+    # split plugin storage must fail closed rather than guess.
+    for root, children in (
+        (content, ('blobs', 'blobs/sha256', 'ingest')),
+        (snapshot, ('snapshots',)),
+    ):
+        for child in children:
+            path = verify_process_storage(process, root / child)
+
+            require(
+                path.stat().st_dev == root.stat().st_dev,
+                'nested containerd storage filesystem',
+            )
+
+    snapshot_db = snapshot / 'metadata.db'
+    info = snapshot_db.lstat()
+
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == ROOT_UID
+        and info.st_nlink == 1
+        and not info.st_mode & 0o022,
+        'unsafe overlayfs metadata database',
+    )
+
+    # Confirm that the API still belongs to the same daemon.
+    require(containerd_peer(endpoint) == process,
+            'containerd daemon changed during qualification')
+
+    return content, snapshot, metadata_root
+
 
 
 def docker_pull_storage(config, deps):
@@ -2162,7 +2309,9 @@ def docker_pull_storage(config, deps):
         'unsupported Docker image storage driver',
     )
 
-    content, snapshots, metadata = containerd_storage_paths()
+    content, snapshots, metadata = containerd_storage_paths(
+        config, deps, daemons[0],
+    )
 
     return {
         'temporary': temporary,
