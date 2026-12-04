@@ -1,5 +1,6 @@
-import { createHash, generateKeyPairSync, sign } from "crypto";
-import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { createHash } from "crypto";
+import { constants } from "fs";
+import { mkdtemp, open, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ConfigService } from "@nestjs/config";
@@ -11,13 +12,11 @@ const oldSha = "a".repeat(40);
 const newSha = "b".repeat(40);
 const digest = `sha256:${"c".repeat(64)}`;
 
-// Фикстурная пара ключей релизов: backend доверяет только валидной подписи.
-const releaseKeys = generateKeyPairSync("ed25519");
-const publicKeyB64 = releaseKeys.publicKey.export({ format: "der", type: "spki" }).toString("base64");
-
-function signLock(text: string): string {
-  return sign(null, Buffer.from(text, "utf8"), releaseKeys.privateKey).toString("base64");
-}
+jest.mock("fs/promises", () => ({
+  ...jest.requireActual("fs/promises"),
+  __esModule: true,
+  open: jest.fn(),
+}));
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -25,12 +24,12 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function lock(commit: string, tag: string) {
-  const image = (role: string) => ({ repository: `ghcr.io/${repo}/${role}`, digest, revision: commit, version: tag,
+function lock(commit: string, tag: string, repository = repo) {
+  const image = (role: string) => ({ repository: `ghcr.io/${repository}/${role}`, digest, revision: commit, version: tag,
     platform: "linux/amd64", provenance_verification: { index_digest: digest, verified: "DIGEST_SUBJECT_VCS_DOCKERFILE_ARGS_BASE_MATERIALS" } });
-  const body = { format: "homecloud-ci-candidate-v1", repository: repo, tag, tag_object: "d".repeat(40), commit,
+  const body = { format: "homecloud-ci-candidate-v1", repository, tag, tag_object: "d".repeat(40), commit,
     deployment_status: "NOT_DEPLOYED", schema_migrations: ["MigrationOne"],
-    ci: { status: "success", run_id: "123", attempt: "1", url: `https://github.com/${repo}/actions/runs/123` },
+    ci: { status: "success", run_id: "123", attempt: "1", url: `https://github.com/${repository}/actions/runs/123` },
     production_qualification: { format: "homecloud-production-qualification-v2", status: "PASS", coverage: "COVERED",
       qualification_profile: "release", source_commit: commit, ci: { run_id: "123", attempt: "1" } },
     images: { backend: image("backend"), frontend: image("frontend") } };
@@ -46,8 +45,8 @@ function rehash<T extends { manifest_sha256: string }>(value: T): T {
   return value;
 }
 
-function lockV3(commit: string, tag: string) {
-  const original = lock(commit, tag);
+function lockV3(commit: string, tag: string, repository = repo) {
+  const original = lock(commit, tag, repository);
 
   const artifact = (role: string) => ({
     format: "homecloud-qualified-artifact-v1",
@@ -104,6 +103,7 @@ describe("RELEASE qualification compatibility", () => {
   it("accepts retained v2 and complete v3 contracts", () => {
     expect(verifiedLock(lock(newSha, "v0.9.1-beta.1"))).not.toBeNull();
     expect(verifiedLock(lockV3(newSha, "v0.9.1-beta.1"))).not.toBeNull();
+    expect(verifiedLock(lock(newSha, "v0.9.1", "sv3t0v1k/homecloud"))).not.toBeNull();
   });
 
   const mutations: Array<[string, (value: ReturnType<typeof lockV3>) => void]> = [
@@ -146,7 +146,11 @@ describe("RELEASE qualification compatibility", () => {
 describe("updates discovery", () => {
   let directory: string;
   let originalFetch: typeof fetch;
-  beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), "homecloud-updates-")); originalFetch = global.fetch; });
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "homecloud-updates-"));
+    originalFetch = global.fetch;
+    jest.mocked(open).mockReset();
+  });
   afterEach(async () => { jest.restoreAllMocks(); global.fetch = originalFetch; await rm(directory, { recursive: true, force: true }); });
 
   it("rejects a changed digest and incomplete qualification", () => {
@@ -158,16 +162,16 @@ describe("updates discovery", () => {
     expect(verifiedLock(weak)).toBeNull();
   });
 
-  it("shows a configured operator snapshot for a pre-beta test installation", async () => {
+  it("shows an operator snapshot without claiming RELEASE eligibility", async () => {
     await writeFile(join(directory, "snapshot.json"), JSON.stringify({
       format: "homecloud-installed-test-v1", version: oldSha.slice(0, 7), gitSha: oldSha,
       schemaMigrations: ["MigrationOne"],
     }));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_METADATA_PATH" ? join(directory, "snapshot.json") :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
+    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_METADATA_PATH" ? join(directory, "snapshot.json") : "" } as ConfigService);
     global.fetch = jest.fn(async () => Response.json([])) as typeof fetch;
     expect(await service.check()).toMatchObject({
-      installed: { version: oldSha.slice(0, 7), gitSha: oldSha }, status: "current", available: null,
+      channel: "release", installed: { version: oldSha.slice(0, 7), gitSha: oldSha },
+      status: "check_unavailable", available: null,
     });
   });
 
@@ -205,171 +209,261 @@ describe("updates discovery", () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it("hides releases that are drafts or lack current registry digests", async () => {
-    const installed = lock(oldSha, "v0.9.0-beta.1");
-    await writeFile(join(directory, "installed.json"), JSON.stringify(installed));
-    const config = { get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
-      key === "UPDATE_ADMIN_USER_ID" ? "7" :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService;
-    const service = new UpdatesService(config);
-    expect(service.isAdmin(7)).toBe(true);
-    expect(service.isAdmin(8)).toBe(false);
-    const candidateText = JSON.stringify(lock(newSha, "v0.9.1-beta.1"));
-    let draft = true;
-    global.fetch = jest.fn(async (url: string) => {
-      if (url.includes("/releases?")) return Response.json([{ draft, prerelease: true, tag_name: "v0.9.1-beta.1", body: "## Изменения\nИсправлена загрузка.", assets: [
-        { name: "release-lock.json", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/42` },
-        { name: "release-lock.json.sig", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/43` }] }]);
-      if (url.includes("/releases/assets/42")) return new Response(candidateText);
-      if (url.includes("/releases/assets/43")) return new Response(signLock(candidateText));
-      if (url.includes("/compare/")) return Response.json({ status: "ahead" });
-      if (url.includes("/actions/runs/123")) return Response.json({ conclusion: "success", head_sha: newSha, event: "workflow_dispatch", path: ".github/workflows/release.yml", run_attempt: 1 });
-      if (url.includes("/git/ref/tags/")) return Response.json({ object: { type: "tag", sha: "d".repeat(40) } });
-      if (url.includes("/git/tags/")) return Response.json({ object: { type: "commit", sha: newSha } });
-      if (url.includes("ghcr.io/token")) return Response.json({ token: "registry-token" });
-      if (url.includes("ghcr.io/v2/")) return new Response(null, { status: 404 });
-      throw new Error(`Unexpected URL ${url}`);
-    }) as typeof fetch;
-    expect((await service.check()).available).toBeNull();
-    draft = false;
-    expect((await service.check()).available).toBeNull();
-    expect((await service.check()).status).toBe("current");
+  function releaseService(channel = "release") {
+    global.fetch = jest.fn(async () => { throw new Error("backend has no egress"); }) as typeof fetch;
+    return new UpdatesService({ get: (key: string) => ({
+      UPDATE_INSTALLED_LOCK_PATH: join(directory, "installed-lock.json"),
+      UPDATE_ADMIN_USER_ID: "7",
+      UPDATE_CHANNEL: channel,
+    })[key] } as ConfigService);
+  }
+
+  const installed = lock(oldSha, "v0.9.0-beta.5");
+  const testImages = Object.fromEntries(
+    ["backend", "frontend"].map((role) => [role, {
+      repository: `ghcr.io/sv3t0v1k/homecloud/${role}`,
+      digest,
+      platform_digest: digest,
+      statement_digest: digest,
+      revision: oldSha,
+      version: `test-${oldSha}`,
+    }])
+  );
+
+  const signedTest = rehash({
+    format: "homecloud-test-bundle-v1",
+    channel: "test",
+    repository: "sv3t0v1k/homecloud",
+    tag: `test-${oldSha}`,
+    commit: oldSha,
+    platform: "linux/amd64",
+    deployment_status: "NOT_DEPLOYED",
+    ci: { run_id: "123", attempt: "1", workflow: "ci-v2-fast.yml" },
+    schema_migrations: ["MigrationOne1746825000000"],
+    test_manifest_sha256: "e".repeat(64),
+    manifest_sha256: "",
+    images: testImages,
+    runtime: Object.fromEntries(
+      ["backend", "frontend", "postgres", "ingress"].map((role) => [
+        role, {
+          reference: `ghcr.io/sv3t0v1k/homecloud/${role}@${digest}`,
+          platform_digest: digest,
+          config_digest: digest,
+        },
+      ])
+    ),
+    source_files: {
+      "deploy/user/release-catalog.py": "a".repeat(64),
+      "deploy/user/update-compatibility.py": "b".repeat(64),
+      "deploy/user/update-backup.py": "c".repeat(64),
+      "deploy/user/update-db-checkpoint.py": "d".repeat(64),
+      "backend/src/migrations/1746825000000-MigrationOne.ts": "f".repeat(64),
+    },
+  });
+  const release = lock(newSha, "v0.9.0", "sv3t0v1k/homecloud");
+  const available = {
+    version: release.tag, gitSha: release.commit, manifestSha256: release.manifest_sha256,
+    backendDigest: digest, frontendDigest: digest,
+    compatibility: "append-only-migrations", changes: "Подписанное обновление HomeCloud.",
+  };
+
+  function receipt() {
+    return {
+      format: "homecloud-release-candidate-v1", channel: "release",
+      installedManifestSha256: installed.manifest_sha256,
+      expiresAt: Math.floor(Date.now() / 1000) + 60,
+      status: "available", available,
+    };
+  }
+
+  function mockReceipt(value: unknown, ownership = { uid: 0, gid: 65533 }) {
+    const bytes = Buffer.from(JSON.stringify(value));
+    const close = jest.fn().mockResolvedValue(undefined);
+    jest.mocked(open).mockResolvedValue({
+      stat: jest.fn().mockResolvedValue({
+        isFile: () => true, ...ownership, mode: 0o640, nlink: 1, size: bytes.length,
+      }),
+      readFile: jest.fn().mockResolvedValue(bytes),
+      close,
+    } as never);
+    return close;
+  }
+
+  async function writeInstalled() {
+    await writeFile(join(directory, "installed-lock.json"), JSON.stringify(installed));
+  }
+
+  it.each(["exact-migrations", "append-only-migrations"])(
+    "offers a newer RELEASE with %s from the trusted host without making network calls",
+    async (compatibility) => {
+      await writeInstalled();
+      const service = releaseService();
+      const candidate = { ...available, compatibility };
+      const close = mockReceipt({ ...receipt(), available: candidate });
+      expect(service.isAdmin(7)).toBe(true);
+      expect(service.isAdmin(8)).toBe(false);
+      expect(await service.check()).toEqual({
+        channel: "release", installed: { version: installed.tag, gitSha: oldSha },
+        available: candidate, status: "available",
+      });
+      expect(open).toHaveBeenCalledWith(
+        join(directory, "release-candidate.json"),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(global.fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["current", "check_unavailable"])("preserves the host outcome %s", async (status) => {
+    await writeInstalled();
+    const service = releaseService();
+    mockReceipt({ ...receipt(), status, available: null });
+    expect(await service.check()).toMatchObject({ channel: "release", status, available: null });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("uses the matching signed TEST host hint without making network calls", async () => {
+    await writeFile(join(directory, "installed-lock.json"), JSON.stringify(signedTest));
+    const service = releaseService("test");
+    const testCandidate = { ...available, version: `test-${newSha}` };
+    mockReceipt({
+      ...receipt(), channel: "test", installedManifestSha256: signedTest.manifest_sha256,
+      available: testCandidate,
+    });
+    expect(await service.check()).toEqual({
+      channel: "test", installed: { version: signedTest.tag, gitSha: oldSha },
+      status: "available", available: testCandidate,
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects RELEASE versions offered to a signed TEST installation", async () => {
+    await writeFile(
+      join(directory, "installed-lock.json"),
+      JSON.stringify(signedTest),
+    );
+
+    const service = releaseService("test");
+
+    mockReceipt({
+      ...receipt(),
+      channel: "test",
+      installedManifestSha256: signedTest.manifest_sha256,
+      available,
+    });
+
+    expect(await service.check()).toMatchObject({
+      channel: "test",
+      status: "check_unavailable",
+      available: null,
+    });
+
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a TEST manifest in a RELEASE installation", async () => {
+    await writeFile(
+      join(directory, "installed-lock.json"),
+      JSON.stringify(signedTest),
+    );
+
+    const service = releaseService("release");
+
+    expect(await service.check()).toMatchObject({
+      channel: "release",
+      status: "installed_unknown",
+      available: null,
+    });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a TEST candidate whose version is not bound to its commit", async () => {
+    await writeFile(
+      join(directory, "installed-lock.json"),
+      JSON.stringify(signedTest),
+    );
+
+    const service = releaseService("test");
+
+    mockReceipt({
+      ...receipt(),
+      channel: "test",
+      installedManifestSha256: signedTest.manifest_sha256,
+      available: {
+        ...available,
+        version: `test-${"f".repeat(40)}`,
+      },
+    });
+
+    expect(await service.check()).toMatchObject({
+      channel: "test",
+      status: "check_unavailable",
+      available: null,
+    });
+  });
+
+  it("keeps the signed TEST channel when the host receipt is missing or belongs to RELEASE", async () => {
+    await writeFile(join(directory, "installed-lock.json"), JSON.stringify(signedTest));
+    const service = releaseService("test");
+    jest.mocked(open).mockRejectedValue({ code: "ENOENT" });
+    expect(await service.check()).toMatchObject({
+      channel: "test", status: "check_unavailable", available: null,
+    });
+    mockReceipt({ ...receipt(), installedManifestSha256: signedTest.manifest_sha256 });
+    expect(await service.check()).toMatchObject({
+      channel: "test", status: "check_unavailable", available: null,
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("does not offer signed TEST for a legacy RELEASE lock without the helper files", async () => {
+    await writeInstalled();
+    const service = releaseService("test");
+    mockReceipt({ ...receipt(), channel: "test" });
+    expect(await service.check()).toMatchObject({
+      channel: "test", status: "installed_unknown", available: null,
+    });
+    expect(open).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
   it.each([
-    { withChanges: true, v3: false },
-    { withChanges: false, v3: false },
-    { withChanges: true, v3: true },
-    { withChanges: false, v3: true },
-  ])("checks generated RELEASE notes: $withChanges, v3: $v3", async ({ withChanges, v3 }) => {
-    const workflow = await readFile(join(__dirname, "../../../.github/workflows/release.yml"), "utf8");
-    const lines = workflow.split(/\r?\n/);
-    const start = lines.findIndex((line) => line.trim() === 'cat > "$RUNNER_TEMP/notes.md" <<NOTES');
-    const end = lines.findIndex((line, index) => index > start && line.trim() === "NOTES");
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
-    const notes = lines.slice(start + 1, end)
-      .map((line) => line.trimStart()).join("\n")
-      .replaceAll("$TAG", "v0.9.1-beta.1")
-      .replaceAll("$COMMIT", newSha);
-    const body = withChanges ? notes : notes.replace("## Изменения", "## Сводка");
-    await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
-    const candidate = v3
-      ? lockV3(newSha, "v0.9.1-beta.1")
-      : lock(newSha, "v0.9.1-beta.1");
-    const candidateText = JSON.stringify(candidate);
-    global.fetch = jest.fn(async (url: string) => {
-      if (url.includes("/releases?")) return Response.json([{ draft: false, prerelease: true, tag_name: "v0.9.1-beta.1", body, assets: [
-        { name: "release-lock.json", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/42` },
-        { name: "release-lock.json.sig", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/43` }] }]);
-      if (url.includes("/releases/assets/42")) return new Response(candidateText);
-      if (url.includes("/releases/assets/43")) return new Response(signLock(candidateText));
-      if (url.includes("/compare/")) return Response.json({ status: "ahead" });
-      if (url.includes("/actions/runs/123")) return Response.json({ conclusion: "success", head_sha: newSha, event: "workflow_dispatch", path: ".github/workflows/release.yml", run_attempt: 1 });
-      if (url.includes("/git/ref/tags/")) return Response.json({ object: { type: "tag", sha: "d".repeat(40) } });
-      if (url.includes("/git/tags/")) return Response.json({ object: { type: "commit", sha: newSha } });
-      if (url.includes("ghcr.io/token")) return Response.json({ token: "registry-token" });
-      if (url.includes("ghcr.io/v2/")) return new Response(null, { status: 200, headers: { "docker-content-digest": digest } });
-      throw new Error(`Unexpected URL ${url}`);
-    }) as typeof fetch;
-    const result = await service.check();
-    const expectedStatus = withChanges ? "available" : "current";
-    const expectedAvailable = withChanges ? {
-      version: "v0.9.1-beta.1",
-      gitSha: newSha,
-      manifestSha256: candidate.manifest_sha256,
-      backendDigest: digest,
-      frontendDigest: digest,
-      compatibility: "exact-migrations",
-      changes: "Подготовлены подписанный манифест и проверенная пара образов HomeCloud v0.9.1-beta.1.",
-    } : null;
-
-    expect(result.status).toBe(expectedStatus);
-    expect(result.available).toEqual(expectedAvailable);
+    ["expired receipt", () => ({ ...receipt(), expiresAt: Math.floor(Date.now() / 1000) })],
+    ["invalid expiry type", () => ({ ...receipt(), expiresAt: String(receipt().expiresAt) })],
+    ["old installed identity", () => ({ ...receipt(), installedManifestSha256: "f".repeat(64) })],
+    ["TEST channel", () => ({ ...receipt(), channel: "test" })],
+    ["extra receipt key", () => ({ ...receipt(), signature: null })],
+    ["wrong status shape", () => ({ ...receipt(), status: "current" })],
+    ["unsupported compatibility", () => ({ ...receipt(), available: { ...available, compatibility: "incompatible" } })],
+    ["older version", () => ({ ...receipt(), available: { ...available, version: "v0.9.0-beta.4" } })],
+    ["same installed commit", () => ({ ...receipt(), available: { ...available, gitSha: oldSha } })],
+    ["same manifest identity", () => ({ ...receipt(), available: { ...available, manifestSha256: installed.manifest_sha256 } })],
+    ["malformed image digest", () => ({ ...receipt(), available: { ...available, backendDigest: "latest" } })],
+    ["extra asset URL", () => ({ ...receipt(), available: { ...available, url: "https://example.test/asset" } })],
+    ["overlong changes", () => ({ ...receipt(), available: { ...available, changes: "a".repeat(501) } })],
+  ])("rejects a host hint with %s", async (_, value) => {
+    await writeInstalled();
+    const service = releaseService();
+    mockReceipt(value());
+    expect(await service.check()).toMatchObject({
+      channel: "release", installed: { gitSha: oldSha }, status: "check_unavailable", available: null,
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it("accepts a signed final release without the prerelease flag", async () => {
-    await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
-    const candidateText = JSON.stringify(lock(newSha, "v0.9.1"));
-    global.fetch = jest.fn(async (url: string) => {
-      if (url.includes("/releases?")) return Response.json([{ draft: false, prerelease: false, tag_name: "v0.9.1", body: "## Изменения\nСтабильный выпуск.", assets: [
-        { name: "release-lock.json", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/42` },
-        { name: "release-lock.json.sig", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/43` }] }]);
-      if (url.includes("/releases/assets/42")) return new Response(candidateText);
-      if (url.includes("/releases/assets/43")) return new Response(signLock(candidateText));
-      if (url.includes("/compare/")) return Response.json({ status: "ahead" });
-      if (url.includes("/actions/runs/123")) return Response.json({ conclusion: "success", head_sha: newSha, event: "workflow_dispatch", path: ".github/workflows/release.yml", run_attempt: 1 });
-      if (url.includes("/git/ref/tags/")) return Response.json({ object: { type: "tag", sha: "d".repeat(40) } });
-      if (url.includes("/git/tags/")) return Response.json({ object: { type: "commit", sha: newSha } });
-      if (url.includes("ghcr.io/token")) return Response.json({ token: "registry-token" });
-      if (url.includes("ghcr.io/v2/")) return new Response(null, { status: 200, headers: { "docker-content-digest": digest } });
-      throw new Error(`Unexpected URL ${url}`);
-    }) as typeof fetch;
-    const result = await service.check();
-    expect(result.status).toBe("available");
-    expect(result.available).toMatchObject({ version: "v0.9.1", gitSha: newSha });
-  });
-
-  it("reports unavailable when a published lock signature does not verify", async () => {
-    await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
-    const candidateText = JSON.stringify(lock(newSha, "v0.9.1-beta.1"));
-    const foreignSignature = signLock(JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    global.fetch = jest.fn(async (url: string) => {
-      if (url.includes("/releases?")) return Response.json([{ draft: false, prerelease: true, tag_name: "v0.9.1-beta.1", body: "## Изменения\nИсправлена загрузка.", assets: [
-        { name: "release-lock.json", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/42` },
-        { name: "release-lock.json.sig", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/43` }] }]);
-      if (url.includes("/releases/assets/42")) return new Response(candidateText);
-      if (url.includes("/releases/assets/43")) return new Response(foreignSignature);
-      throw new Error(`Unexpected URL ${url}`);
-    }) as typeof fetch;
-    const result = await service.check();
-    expect(result.status).toBe("check_unavailable");
-    expect(result.available).toBeNull();
-  });
-
-  it("reports unavailable when a published release lacks its signature asset", async () => {
-    await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
-    const candidateText = JSON.stringify(lock(newSha, "v0.9.1-beta.1"));
-    global.fetch = jest.fn(async (url: string) => {
-      if (url.includes("/releases?")) return Response.json([{ draft: false, prerelease: true, tag_name: "v0.9.1-beta.1", body: "## Изменения\nИсправлена загрузка.", assets: [
-        { name: "release-lock.json", url: `https://api.github.com/repos/sv3t0v1k/https---github.com-sv3t0v1k-homecloud/releases/assets/42` }] }]);
-      if (url.includes("/releases/assets/42")) return new Response(candidateText);
-      throw new Error(`Unexpected URL ${url}`);
-    }) as typeof fetch;
-    const result = await service.check();
-    expect(result.status).toBe("check_unavailable");
-    expect(result.available).toBeNull();
-  });
-
-  it("reports unavailable for an older published version without signature evidence", async () => {
-    await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") :
-      key === "UPDATE_RELEASE_PUBLIC_KEY" ? publicKeyB64 : "" } as ConfigService);
-    global.fetch = jest.fn(async (url: string) => {
-      if (url.includes("/releases?")) return Response.json([{ draft: false, prerelease: true,
-        tag_name: "v0.8.9-beta.1", body: "## Изменения\nСтарый выпуск.", assets: [] }]);
-      throw new Error(`Unexpected URL ${url}`);
-    }) as typeof fetch;
-    const result = await service.check();
-    expect(result.status).toBe("check_unavailable");
-    expect(result.available).toBeNull();
-  });
-
-  it("fails closed when the release public key is not configured", async () => {
-    await writeFile(join(directory, "installed.json"), JSON.stringify(lock(oldSha, "v0.9.0-beta.1")));
-    const service = new UpdatesService({ get: (key: string) => key === "UPDATE_INSTALLED_LOCK_PATH" ? join(directory, "installed.json") : "" } as ConfigService);
-    global.fetch = jest.fn(async () => { throw new Error("fetch must not be called without the key"); }) as typeof fetch;
-    const result = await service.check();
-    expect(result.status).toBe("check_unavailable");
-    expect(result.available).toBeNull();
+  it("fails closed for missing or untrusted deployment evidence", async () => {
+    const service = releaseService();
+    const close = mockReceipt(receipt(), { uid: 1001, gid: 65533 });
+    expect(await service.check()).toMatchObject({ channel: "release", status: "installed_unknown", available: null });
+    expect(open).not.toHaveBeenCalled();
+    await writeInstalled();
+    expect(await service.check()).toMatchObject({ channel: "release", status: "check_unavailable", available: null });
+    expect(close).toHaveBeenCalledTimes(1);
+    jest.mocked(open).mockRejectedValue({ code: "ENOENT" });
+    expect(await service.check()).toMatchObject({ channel: "release", status: "check_unavailable", available: null });
     expect(global.fetch).not.toHaveBeenCalled();
   });
 });

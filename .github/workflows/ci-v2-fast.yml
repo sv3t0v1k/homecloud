@@ -140,10 +140,13 @@ jobs:
     if: ${{ always() }}
     needs: [test-image, test-pair]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
+    environment: homecloud-test-signing
     permissions:
-      contents: read
+      contents: write
       actions: read
+      packages: read
+      attestations: read
     steps:
       - name: Require completed TEST publication and manifest identity
         env:
@@ -246,3 +249,70 @@ jobs:
 
           print("PASS: complete TEST publication")
           PYTHON
+
+      - name: Verify support images and create exact TEST bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for role in postgres ingress; do
+            reference=$(python3 -c 'import json,sys; print(json.load(open("scripts/ci/production-images.lock.json"))[sys.argv[1]])' "$role")
+
+            python3 -B scripts/ci/sec03-provenance.py \
+              --role "$role" --reference "$reference"
+          done
+
+          python3 -B scripts/ci/test-bundle.py \
+            --manifest terminal-evidence/test-channel.json \
+            --output terminal-evidence/test-bundle.json
+
+          python3 -B - <<'PYTHON'
+          import base64
+          import os
+          import runpy
+          from pathlib import Path
+
+          bootstrap = runpy.run_path("deploy/user/bootstrap.py")
+          public = bootstrap["trusted_test_public_key"]()
+
+          path = Path(os.environ["RUNNER_TEMP"]) / "test-public.b64"
+          path.write_text(base64.b64encode(public).decode() + "\n")
+          PYTHON
+
+      - name: Sign TEST deployment bundle
+        env:
+          TEST_SIGNING_PRIVATE_KEY_B64: ${{ secrets.TEST_SIGNING_PRIVATE_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 -B - <<'PYTHON'
+          import os
+          import runpy
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts/ci").resolve()))
+
+          bundle = runpy.run_path("scripts/ci/test-bundle.py")
+
+          bundle["sign_test_bundle"](
+              Path("terminal-evidence/test-bundle.json"),
+              Path("terminal-evidence/test-bundle.json.sig"),
+              Path(os.environ["RUNNER_TEMP"]) / "test-public.b64",
+          )
+          PYTHON
+
+      - name: Publish signed TEST catalogue and bundle atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_SIGNING_PRIVATE_KEY_B64: ${{ secrets.TEST_SIGNING_PRIVATE_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 -B scripts/ci/publish-test-bundle.py \
+            --manifest terminal-evidence/test-bundle.json \
+            --signature terminal-evidence/test-bundle.json.sig

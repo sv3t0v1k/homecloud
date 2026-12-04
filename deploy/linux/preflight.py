@@ -212,21 +212,46 @@ def check_config(config, inventory):
     if test_channel:
         require(env.get('UPDATE_INSTALL_BRIDGE_ENABLED') in ('true', 'false'),
                 'Неверный TEST update flag')
-    if test_updates:
+    # Legacy project TEST uses the operator metadata/candidate
+    # protocol. User-installer TEST uses the signed lock protocol.
+    legacy_test = test_updates and 'project_root' in inventory
+    signed_updates = release_updates or (
+        test_updates and not legacy_test
+    )
+
+    if bridge:
         require(
-                env.get('UPDATE_REQUEST_INBOX') == '/run/homecloud-update/inbox' and
-                env.get('UPDATE_STATUS_FILE') == '/run/homecloud-update/status/current.json' and
-                env.get('UPDATE_INSTALLED_METADATA_PATH') == '/run/homecloud-update/status/installed.json' and
-                env.get('UPDATE_TEST_CANDIDATE_PATH') == '/run/homecloud-update/status/available.json' and
-                env.get('UPDATE_GITHUB_TOKEN') == '' and env.get('UPDATE_GITHUB_USER') == '',
-                'Неверная TEST update boundary')
-    if release_updates:
+            env.get('UPDATE_REQUEST_INBOX')
+                == '/run/homecloud-update/inbox' and
+            env.get('UPDATE_STATUS_FILE')
+                == '/run/homecloud-update/status/current.json',
+            'Неверная общая update boundary',
+        )
+
+    if legacy_test:
         require(
-                env.get('UPDATE_REQUEST_INBOX') == '/run/homecloud-update/inbox' and
-                env.get('UPDATE_STATUS_FILE') == '/run/homecloud-update/status/current.json' and
-                env.get('UPDATE_INSTALLED_LOCK_PATH') == '/run/homecloud-update/status/installed-lock.json' and
-                bool(env.get('UPDATE_RELEASE_PUBLIC_KEY')),
-                'Неверная RELEASE update boundary')
+            'UPDATE_INSTALLED_LOCK_PATH' not in env and
+            env.get('UPDATE_INSTALLED_METADATA_PATH')
+                == '/run/homecloud-update/status/installed.json' and
+            env.get('UPDATE_TEST_CANDIDATE_PATH')
+                == '/run/homecloud-update/status/available.json' and
+            env.get('UPDATE_GITHUB_TOKEN') == '' and
+            env.get('UPDATE_GITHUB_USER') == '',
+            'Неверная legacy TEST update boundary',
+        )
+
+    if signed_updates:
+        require(
+            env.get('UPDATE_INSTALLED_LOCK_PATH')
+                == '/run/homecloud-update/status/installed-lock.json' and
+            bool(env.get('UPDATE_RELEASE_PUBLIC_KEY')) and
+            'UPDATE_INSTALLED_METADATA_PATH' not in env and
+            'UPDATE_TEST_CANDIDATE_PATH' not in env and
+            env.get('UPDATE_GITHUB_TOKEN', '') == '' and
+            env.get('UPDATE_GITHUB_USER', '') == '',
+            'Неверная signed update boundary',
+        )
+
     for name, target, source in (
         ('backend', '/storage', inventory['hdd']['data']),
         ('db', '/var/lib/postgresql/data', inventory['ssd']['data']),

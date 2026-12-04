@@ -152,8 +152,6 @@ def release_routes(tag=TAG, files=None, signer=openssl_sign, prefix=None,
     tarball = make_tarball(files if files is not None else INSTALLER_FILES,
                            prefix or 'homecloud-' + tag + '/')
     return {
-        bootstrap.API + '/releases/latest':
-            json.dumps({'tag_name': tag}).encode(),
         bootstrap.RELEASES + tag + '/release-lock.json': payload,
         bootstrap.RELEASES + tag + '/release-lock.json.sig': signature.encode(),
         bootstrap.CODELOAD + tag: tarball,
@@ -165,31 +163,6 @@ class OpensslRequired(unittest.TestCase):
         result = subprocess.run([OPENSSL, 'version'], capture_output=True, text=True)
         if result.returncode != 0 or 'OpenSSL' not in result.stdout:
             self.skipTest('OpenSSL 3 недоступен: ' + OPENSSL)
-
-
-class LatestTagTests(OpensslRequired):
-    def test_happy(self):
-        fetch = canned_fetch({bootstrap.API + '/releases/latest':
-                              json.dumps({'tag_name': 'v0.4.2'}).encode()})
-        self.assertEqual(bootstrap.latest_release_tag(fetch), 'v0.4.2')
-
-    def test_beta_only_repository_requires_explicit_tag(self):
-        url = bootstrap.API + '/releases/latest'
-        fetch = mock.Mock(side_effect=urllib.error.HTTPError(
-            url, 404, 'Not Found', None, None))
-
-        with self.assertRaisesRegex(
-            bootstrap.Failure, r'для beta укажите тег явно'
-        ):
-            bootstrap.latest_release_tag(fetch)
-
-        fetch.assert_called_once_with(url)
-
-    def test_bad_format_rejected(self):
-        fetch = canned_fetch({bootstrap.API + '/releases/latest':
-                              json.dumps({'tag_name': 'main'}).encode()})
-        with self.assertRaises(bootstrap.Failure):
-            bootstrap.latest_release_tag(fetch)
 
 
 class FetchSignedTests(OpensslRequired):
@@ -209,6 +182,65 @@ class FetchSignedTests(OpensslRequired):
 
     def dest(self):
         return tempfile.TemporaryDirectory()
+
+    def test_migration_executes_only_the_verified_staged_worker(self):
+        files = {**INSTALLER_FILES, **{path: b'# upgrade module\n' for path in bootstrap.UPGRADE_PATHS}}
+        routes = release_routes(files=files)
+
+        def verify_invocation(argv, *, env, check):
+            self.assertEqual(argv[:4], ['/usr/bin/python3', '-I', '-B', '-S'])
+            self.assertEqual(argv[5], 'migrate')
+            staged = Path(argv[6])
+            worker = staged / 'deploy/user/update-worker.py'
+            self.assertEqual(Path(argv[4]), worker)
+            self.assertEqual(worker.read_bytes(), files['deploy/user/update-worker.py'])
+            self.assertEqual(bootstrap.verify_local_release(str(staged))['tag'], TAG)
+            self.assertEqual(env, {'HOME': '/root', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+            self.assertTrue(check)
+
+        with tempfile.TemporaryDirectory() as parent:
+            with mock.patch.object(bootstrap, 'migration_stage_base', return_value=Path(parent)):
+                # Save the real runner for signature checks within the staged fetch.
+                run = subprocess.run
+
+                def run_checked(argv, **kwargs):
+                    if argv[0] == '/usr/bin/python3':
+                        return verify_invocation(argv, **kwargs)
+                    return run(argv, **kwargs)
+
+                with mock.patch.object(bootstrap.subprocess, 'run', side_effect=run_checked) as runner:
+                    bootstrap.migrate_signed(TAG, fetch=canned_fetch(routes))
+                self.assertEqual(sum(call.args[0][0] == '/usr/bin/python3' for call in runner.call_args_list), 1)
+            self.assertEqual(list(Path(parent).iterdir()), [])
+
+    def test_migration_refuses_old_release_before_archive_download(self):
+        fetch = mock.Mock(side_effect=canned_fetch(release_routes()))
+        with tempfile.TemporaryDirectory() as parent:
+            with mock.patch.object(bootstrap, 'migration_stage_base', return_value=Path(parent)):
+                with self.assertRaisesRegex(bootstrap.Failure, 'переход'):
+                    bootstrap.migrate_signed(TAG, fetch=fetch)
+            self.assertEqual(list(Path(parent).iterdir()), [])
+        self.assertNotIn(mock.call(bootstrap.CODELOAD + TAG), fetch.call_args_list)
+
+    def test_latest_release_binds_catalogue_to_lock_before_archive(self):
+        routes = release_routes()
+        raw = json.dumps({
+            'format': 'homecloud-update-catalog-v1', 'channel': 'release',
+            'sequence': 1, 'issuedAt': 100, 'expiresAt': 200,
+            'entries': [{'tag': TAG, 'manifestSha256': '1' * 64}],
+        }).encode()
+        routes[bootstrap.CATALOG_ASSET] = json.dumps({
+            'payload': base64.b64encode(raw).decode(),
+            'signature': openssl_sign(raw),
+        }).encode()
+        fetch = mock.Mock(side_effect=canned_fetch(routes))
+        with self.dest() as directory, mock.patch.object(bootstrap.time, 'time', return_value=150):
+            entry = bootstrap.catalogue_entry(fetch)
+            with self.assertRaisesRegex(bootstrap.Failure, 'разные поставки'):
+                bootstrap.fetch_signed(entry['tag'], directory, fetch=fetch,
+                                       expected_identity=entry['manifestSha256'])
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertNotIn(mock.call(bootstrap.CODELOAD + TAG), fetch.call_args_list)
 
     def test_retained_release_evidence_verifies_offline(self):
         routes = release_routes()
@@ -628,7 +660,7 @@ class FetchSignedTests(OpensslRequired):
     def test_explicit_signed_beta_without_stable_release(self):
         tag = 'v1.2.0-beta.1'
         routes = release_routes(tag=tag)
-        url = bootstrap.API + '/releases/latest'
+        url = bootstrap.CATALOG_ASSET
         routes[url] = urllib.error.HTTPError(
             url, 404, 'Not Found', None, None)
 
