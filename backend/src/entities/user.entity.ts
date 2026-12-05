@@ -51,6 +51,9 @@ export class UserEntity {
   })
   sessionVersion!: string;
 
+  @Column({ type: "bigint", default: "0" })
+  previewVisibilityVersion!: string;
+
   @Column({ default: false, name: "isEmailVerified" })
   isEmailVerified!: boolean;
 

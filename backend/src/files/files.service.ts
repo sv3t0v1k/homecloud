@@ -11,6 +11,7 @@ import {
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, In, QueryRunner } from "typeorm";
 import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import { FileEntity } from "../entities/file.entity";
 import { FolderEntity } from "../entities/folder.entity";
 import { StorageService } from "../storage/storage.service";
@@ -1221,6 +1222,7 @@ export class FilesService {
         ...placement,
         size,
         mimeType: source.mimeType,
+        contentGeneration: randomUUID(),
         isFolder: false,
         parentId: targetParentId,
         userId,
