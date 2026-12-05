@@ -5280,5 +5280,98 @@ class SharePolicyDiscoveryTests(unittest.TestCase):
 
 
 
+
+class BoundRuntimeFailClosedTests(unittest.TestCase):
+
+    def entry(self):
+        return {
+            'candidate': 'a' * 64,
+            'previous': 'b' * 64,
+            'runtime_sha256': hashlib.sha256(b'old').hexdigest(),
+            'candidate_runtime_sha256':
+                hashlib.sha256(b'new').hexdigest(),
+        }
+
+    def test_missing_proof_cannot_fallback(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            side_effect=FileNotFoundError,
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'required cutover runtime proof',
+            ):
+                worker.apply_bound_cutover_runtime(
+                    {}, self.entry(),
+                )
+
+    def test_missing_binding_cannot_fallback(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            return_value={},
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'required cutover runtime binding',
+            ):
+                worker.apply_bound_cutover_runtime(
+                    {}, self.entry(),
+                )
+
+    def test_changed_proof_refused(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            return_value={'candidate_runtime_sha256': 'c' * 64},
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'differs from durable journal',
+            ):
+                worker.apply_bound_cutover_runtime(
+                    {}, self.entry(),
+                )
+
+    def test_terminal_runtime_binding(self):
+        for rollback, expected in ((False, b'new'), (True, b'old')):
+            with mock.patch.object(
+                worker, 'env_path', return_value=Path('/fixture/env'),
+            ), mock.patch.object(
+                worker, 'read_deployment_file',
+                return_value=expected,
+            ) as read:
+                worker.verify_bound_runtime_receipt(
+                    {}, self.entry(), rollback=rollback,
+                )
+
+                read.return_value = b'changed'
+
+                with self.assertRaisesRegex(
+                    worker.Refusal, 'terminal runtime differs',
+                ):
+                    worker.verify_bound_runtime_receipt(
+                        {}, self.entry(), rollback=rollback,
+                    )
+
+    def test_historical_transaction_still_supported(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            side_effect=FileNotFoundError,
+        ):
+            self.assertFalse(
+                worker.apply_bound_cutover_runtime(
+                    {}, {'candidate': 'a' * 64},
+                )
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

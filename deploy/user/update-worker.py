@@ -2822,7 +2822,14 @@ def read_bundle_journal():
     entry = read_json_root(journal_path(), 0o600, ROOT_GID, limit=3 * MAX_BODY)
     if entry.get('format') != 'homecloud-update-bundle-v1':
         return None
-    require(set(entry) == {'format', 'candidate', 'previous', 'step', 'backup_id'}
+    base_keys = {'format', 'candidate', 'previous', 'step', 'backup_id'}
+    runtime_keys = {'runtime_sha256', 'candidate_runtime_sha256'}
+
+    require(set(entry) in (base_keys, base_keys | runtime_keys)
+            and all(
+                type(entry[key]) is str and HASH.fullmatch(entry[key])
+                for key in runtime_keys if key in entry
+            )
             and all(type(entry[key]) is str and HASH.fullmatch(entry[key])
                     for key in ('candidate', 'previous'))
             and entry['step'] in (
@@ -2851,11 +2858,26 @@ def apply_bound_cutover_runtime(
             0o600, ROOT_GID, 4096,
         )
     except FileNotFoundError:
-        # Compatibility with transactions predating runtime binding.
+        require(
+            'candidate_runtime_sha256' not in entry,
+            'required cutover runtime proof missing',
+        )
         return False
 
     if 'candidate_runtime_sha256' not in proof:
+        require(
+            'candidate_runtime_sha256' not in entry,
+            'required cutover runtime binding missing',
+        )
         return False
+
+    if 'candidate_runtime_sha256' in entry:
+        require(
+            all(proof.get(key) == entry[key] for key in (
+                'runtime_sha256', 'candidate_runtime_sha256',
+            )),
+            'cutover proof differs from durable journal',
+        )
 
     require(
         set(proof) == {
@@ -3437,6 +3459,19 @@ def rollback_unstarted_bundle(config, deps, public_der, entry):
     retry_failed_retention_cleanup()
 
 
+
+def verify_bound_runtime_receipt(config, entry, *, rollback=False):
+    key = 'runtime_sha256' if rollback else 'candidate_runtime_sha256'
+
+    if key in entry:
+        require(
+            hashlib.sha256(
+                read_deployment_file(env_path(config), 0o600)
+            ).hexdigest() == entry[key],
+            'terminal runtime differs from durable journal',
+        )
+
+
 def recover_bundle(config, deps):
     entry = read_bundle_journal()
     if entry is None:
@@ -3469,6 +3504,9 @@ def recover_bundle(config, deps):
             )
 
             assert_runtime_identity(config, installed)
+            verify_bound_runtime_receipt(
+                config, entry, rollback=True,
+            )
             retain_rolled_back_checkpoint(entry)
             clear_journal()
             retry_failed_retention_cleanup()
@@ -4385,6 +4423,14 @@ def verify_rollback_kit(
         'rollback proof identity mismatch',
     )
 
+    if 'candidate_runtime_sha256' in entry:
+        require(
+            all(proof.get(key) == entry[key] for key in (
+                'runtime_sha256', 'candidate_runtime_sha256',
+            )),
+            'rollback proof differs from durable journal',
+        )
+
     runtime = read_deployment_file(
         stage / ROLLBACK_RUNTIME, 0o600,
     )
@@ -4645,11 +4691,17 @@ def finish_completed_bundle(config, deps, public_der, entry):
         'incomplete bundle cannot commit retention',
     )
 
+    verify_bound_runtime_receipt(config, entry)
+
     directory = checkpoint_directory(entry['candidate'])
 
     proof = directory / ROLLBACK_PROOF
 
     if not proof.exists():
+        require(
+            'candidate_runtime_sha256' not in entry,
+            'required completed runtime proof missing',
+        )
         require(not proof.is_symlink(), 'unsafe rollback proof')
 
         # Legacy transactions predate retention evidence.
@@ -4853,6 +4905,14 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
         'previous': previous,
         'backup_id': backup['backup_id'],
     }
+
+    if qualified_runtime is not None:
+        journal['runtime_sha256'] = hashlib.sha256(
+            original_runtime
+        ).hexdigest()
+        journal['candidate_runtime_sha256'] = hashlib.sha256(
+            qualified_runtime
+        ).hexdigest()
 
     advance_bundle(journal, 'DEPLOY')
     clear_checkpoint_intent()
