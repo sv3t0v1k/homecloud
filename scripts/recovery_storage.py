@@ -19,14 +19,22 @@ import shlex
 import subprocess
 import sys
 from recovery_config import (
+    SHARE_POLICY_KEYS,
+    SHARE_POLICY_LABEL,
+    check_share_policy_restore,
     compose_command,
     docker_command,
     load_config,
+    share_policy_values,
+    validate_share_policy,
+    validate_share_policy_snapshot,
     verified_user_recovery_root,
 )
 
 class StorageError(ValueError):
     pass
+
+MAX_POLICY_METADATA = 256 * 1024
 
 def query(args, json_result=False):
     try:
@@ -52,6 +60,59 @@ def clean_path(path):
         raise StorageError('invalid storage mount path')
     return path
 
+def backend_share_policy(service, container_config, image_config):
+    """Prove source, rendered defaults and installed environment agree."""
+    source = share_policy_values(os.environ)
+    environment = service.get('environment') or {}
+    if not isinstance(environment, dict):
+        raise StorageError('invalid Compose environment for share policy')
+    declared = {key: value for key, value in share_policy_values(environment).items() if value is not None}
+
+    entries = container_config.get('Env') or []
+    if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+        raise StorageError('invalid installed environment for share policy')
+    installed = {}
+    for entry in entries:
+        key, separator, value = entry.partition('=')
+        if key in SHARE_POLICY_KEYS:
+            if not separator or key in installed:
+                raise StorageError('ambiguous installed share policy')
+            installed[key] = value
+
+    if source != declared or source != installed:
+        raise StorageError('source, Compose and installed share policy differ')
+
+    labels = image_config.get('Labels') or {}
+    if not isinstance(labels, dict):
+        raise StorageError('invalid backend image capabilities')
+    capability = labels.get(SHARE_POLICY_LABEL)
+    if capability not in (None, '1'):
+        raise StorageError('unsupported backend share policy capability')
+    return validate_share_policy_snapshot({
+        'version': 1 if capability else 0,
+        'configuration': installed,
+    })
+
+
+def verify_restore_share_policy(path, expected_digest, snapshot):
+    """Revalidate the same hashed metadata against the installed target."""
+    checked_storage(snapshot)
+    with path.open('rb') as stream:
+        raw = stream.read(MAX_POLICY_METADATA + 1)
+    if len(raw) > MAX_POLICY_METADATA or hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise StorageError('backup share policy metadata changed')
+
+    def unique_keys(pairs):
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise StorageError('duplicate backup metadata key')
+            values[key] = value
+        return values
+
+    check_share_policy_restore(json.loads(raw, object_pairs_hook=unique_keys), snapshot['share_policy'])
+
+
 def resolve_storage():
     target = clean_path(os.environ.get('STORAGE_PATH', '/storage'))
     project = os.environ.get('COMPOSE_PROJECT_NAME')
@@ -60,12 +121,13 @@ def resolve_storage():
     config = query([*compose_command(), 'config', '--format', 'json'], True)
     if not isinstance(config, dict) or config.get('name') != project:
         raise StorageError('Compose project identity mismatch')
-    declared = only([m for m in config.get('services', {}).get('backend', {}).get('volumes', []) if isinstance(m, dict) and m.get('target') == target], 'declared backend storage mount')
+    backend_service = config.get('services', {}).get('backend', {})
+    declared = only([m for m in backend_service.get('volumes', []) if isinstance(m, dict) and m.get('target') == target], 'declared backend storage mount')
     mount_type = declared.get('type')
     if mount_type not in ('bind', 'volume') or not declared.get('source') or declared.get('read_only', False):
         raise StorageError('backend storage must be an explicit writable bind or named volume')
     # Nested mount shadows make the selected root insufficient for an archive.
-    for other in config.get('services', {}).get('backend', {}).get('volumes', []):
+    for other in backend_service.get('volumes', []):
         if isinstance(other, dict) and str(other.get('target', '')).startswith(target + '/'):
             raise StorageError('nested storage mounts are unsupported')
     ids = query([*compose_command(), 'ps', '--all', '-q', 'backend']).splitlines()
@@ -79,7 +141,7 @@ def resolve_storage():
     hashes = query([*compose_command(), 'config', '--hash', 'backend']).split()
     if len(hashes) != 2 or hashes[0] != 'backend' or not hashes[1] or labels.get('com.docker.compose.config-hash') != hashes[1]:
         raise StorageError('backend container does not match current Compose configuration')
-    backend_image = config.get('services', {}).get('backend', {}).get('image')
+    backend_image = backend_service.get('image')
     if not backend_image:
         raise StorageError('explicit local backend image is required')
     image_info = only(query([*docker_command(), 'image', 'inspect', backend_image], True), 'configured local backend image')
@@ -91,6 +153,9 @@ def resolve_storage():
     if mount.get('Type') != mount_type or mount.get('RW') is not True:
         raise StorageError('actual storage mount type/access mismatch')
     result = {'container_id': cid, 'image_id': container['Image'], 'project': project, 'config_hash': hashes[1], 'target': target, 'type': mount_type, 'source': mount.get('Source'), 'name': '', 'declared': declared}
+    result['share_policy'] = backend_share_policy(
+        backend_service, container['Config'], image_info.get('Config') or {},
+    )
     override = os.environ.get('STORAGE_VOLUME', '')
     if mount_type == 'volume':
         info = config.get('volumes', {}).get(declared['source'])
@@ -934,20 +999,24 @@ def verify_user_recovery_identity(environment):
 
         backup_require(
             separator == "="
-            and key in USER_RECOVERY_RUNTIME_KEYS
             and key not in values
-            and re.fullmatch(
-                r"[A-Za-z0-9_./:@=+,-]+", value
+            and (
+                key in SHARE_POLICY_KEYS
+                or key in USER_RECOVERY_RUNTIME_KEYS
+                and re.fullmatch(r"[A-Za-z0-9_./:@=+,-]+", value)
             ),
             "Invalid user recovery runtime entry",
         )
 
+        if key in SHARE_POLICY_KEYS and value.startswith("'") and value.endswith("'"):
+            value = value[1:-1]
         values[key] = value
 
     backup_require(
-        set(values) == USER_RECOVERY_RUNTIME_KEYS,
+        USER_RECOVERY_RUNTIME_KEYS.issubset(values),
         "Incomplete user recovery runtime",
     )
+    validate_share_policy(values)
 
     backup_require(
         values["UPDATE_CHANNEL"] == "release" or
@@ -2095,6 +2164,10 @@ def main():
                 acquire=(action == 'backup-fence-acquire'),
             )
             verify_backup_capture(snapshot, 8, marker_identity)
+        elif action == 'verify-restore-share-policy':
+            verify_restore_share_policy(
+                Path(sys.argv[2]), sys.argv[3], json.loads(os.environ['RECOVERY_STORAGE_SNAPSHOT']),
+            )
         elif action in ('check', 'run', 'image'):
             snapshot = json.loads(os.environ['RECOVERY_STORAGE_SNAPSHOT'])
             if action == 'check':
@@ -2112,7 +2185,10 @@ def main():
             raise StorageError('unsupported storage helper action')
         return 0
     except (StorageError, ValueError, KeyError, IndexError, OSError):
-        print('ERROR: recovery storage identity validation failed; no storage helper started', file=sys.stderr)
+        if action == 'verify-restore-share-policy':
+            print('ERROR: backup share policy is incompatible or unverified', file=sys.stderr)
+        else:
+            print('ERROR: recovery storage identity validation failed; no storage helper started', file=sys.stderr)
         return 1
 
 if __name__ == '__main__':

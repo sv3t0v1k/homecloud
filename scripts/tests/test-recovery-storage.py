@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """D1 storage identity fixtures. Docker is mocked; no daemon is accessed."""
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -89,6 +90,52 @@ class StorageFixtures(unittest.TestCase):
         self.config['services']['backend']['volumes'] = [{'type':'bind','source':self.path,'target':target}]
         self.container['Mounts'] = [{'Type':'bind','Source':self.path,'Destination':target,'RW':True}]
         os.environ['STORAGE_PATH'] = target
+    def test_share_policy_is_bound_to_source_compose_container_and_image(self):
+        self.image['Config']['Labels'] = {'io.homecloud.share-policy': '1'}
+        values = {
+            'SHARE_MIME_POLICY': 'allowlist', 'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            'MAX_SHARE_SIZE': '42', 'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+        }
+        backend = self.config['services']['backend']
+        backend['environment'] = dict(values)
+        self.container['Config']['Env'] = [key + '=' + value for key, value in values.items()]
+        with patch.dict(os.environ, values):
+            snapshot = storage.resolve_storage()
+            self.assertEqual(snapshot['share_policy'], {'version': 1, 'configuration': values})
+            for bad in (None, '', 'text/html'):
+                backend['environment']['ALLOWED_SHARE_MIME_TYPES'] = bad
+                with self.assertRaises(storage.StorageError):
+                    storage.checked_storage(snapshot)
+            backend['environment'] = dict(values)
+            self.container['Config']['Env'].append('MAX_SHARE_SIZE=42')
+            with self.assertRaises(storage.StorageError):
+                storage.checked_storage(snapshot)
+            self.container['Config']['Env'].pop()
+            self.image['Config']['Labels'].clear()
+            with self.assertRaises(ValueError):
+                storage.checked_storage(snapshot)
+
+    def test_restore_policy_checks_metadata_integrity_and_rechecks_installed_environment(self):
+        self.image['Config']['Labels'] = {'io.homecloud.share-policy': '1'}
+        backend = self.config['services']['backend']
+        backend['environment'] = {'MAX_SHARE_SIZE': None}
+        snapshot = storage.resolve_storage()
+        self.assertEqual(snapshot['share_policy'], {'version': 1, 'configuration': {}})
+        meta = Path(self.path) / 'archive.meta'
+        def write(raw):
+            meta.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+        digest = write(json.dumps({'format_version': '2', 'share_policy': snapshot['share_policy']}).encode())
+        storage.verify_restore_share_policy(meta, digest, snapshot)
+        with self.assertRaises(storage.StorageError):
+            storage.verify_restore_share_policy(meta, '0' * 64, snapshot)
+        duplicate = write(b'{"format_version":"1","format_version":"2","share_policy":{"version":1,"configuration":{}}}')
+        with self.assertRaises(storage.StorageError):
+            storage.verify_restore_share_policy(meta, duplicate, snapshot)
+        self.container['Config']['Env'] = ['SHARE_MIME_POLICY=allowlist']
+        with self.assertRaises(storage.StorageError):
+            storage.verify_restore_share_policy(meta, digest, snapshot)
+
     def test_external_volume_name_and_read_only_archive(self):
         snapshot = storage.resolve_storage()
         self.assertEqual(snapshot['name'], 'existing-external-storage')

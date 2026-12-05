@@ -37,7 +37,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 DEFAULT_RETENTION_DAYS=7
-BACKUP_FORMAT_VERSION="1"
+BACKUP_FORMAT_VERSION="2"
 MIN_BACKUPS=2
 
 # ---------------------------------------------------------------------------
@@ -678,7 +678,7 @@ echo "[4/6] Generating metadata..."
 python3 - "$STAGING_META" "$BACKUP_ID" "$TIMESTAMP" "$STAGING_DB" "$STAGING_STOR" \
   "$DB_NAME" "$STORAGE_PATH" "$PG_DUMP_SIZE" "$STORAGE_SIZE" \
   "$PG_DUMP_SHA256" "$STORAGE_SHA256" "$STORAGE_FILE_COUNT" \
-  "$RETENTION_DAYS" "$APP_VERSION" "$MIGRATION_COUNT" "$PG_VERSION" <<'PY'
+  "$RETENTION_DAYS" "$APP_VERSION" "$MIGRATION_COUNT" "$PG_VERSION" "$BACKUP_FORMAT_VERSION" <<'PY'
 import json, sys, os
 from datetime import datetime, timezone
 
@@ -686,13 +686,14 @@ try:
     (meta_path, backup_id, timestamp, db_dump_path, storage_archive_path,
      db_name, storage_path, db_dump_size, storage_archive_size,
      db_dump_sha256, storage_archive_sha256, storage_file_count,
-     retention_days, app_version, migration_count, pg_version) = sys.argv[1:]
+     retention_days, app_version, migration_count, pg_version, format_version) = sys.argv[1:]
 except ValueError:
     print("ERROR: Expected 17 arguments", file=sys.stderr)
     sys.exit(1)
 
 meta = {
-    "format_version": "1",
+    "format_version": format_version,
+    "share_policy": json.loads(os.environ["RECOVERY_STORAGE_SNAPSHOT"])["share_policy"],
     "backup_id": backup_id,
     "timestamp": timestamp,
     "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

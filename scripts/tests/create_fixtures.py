@@ -7,7 +7,7 @@ Creates backup sets with various properties in a target directory:
   -- malformed-meta     — .meta JSON is malformed
   -- missing-checksum   — .meta lacks checksum fields
   -- invalid-checksum   — .meta has wrong SHA256
-  -- unsupported-version— .meta has format_version "2"
+  -- unsupported-version— .meta has format_version "3"
   -- corrupted-archive  — tar.gz is truncated/corrupted
   -- corrupted-dump     — sql.gz is truncated/corrupted
   -- malicious-archive  — tar.gz with path traversal + device files
@@ -320,7 +320,7 @@ def create_all_fixtures(output_dir):
     d = f"{output_dir}/unsupported-version"
     os.makedirs(d, mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
-    make_fixture(d, "unsupported-version", format_version="2")
+    make_fixture(d, "unsupported-version", format_version="3")
     fixtures["unsupported-version"] = d
 
     # 6. Corrupted archive

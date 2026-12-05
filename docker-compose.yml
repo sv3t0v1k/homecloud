@@ -28,6 +28,11 @@ x-backend-environment: &backend-environment
   MAX_TOTAL_SIZE: ${MAX_TOTAL_SIZE:-2199023255552}
   MAX_UPLOAD_CHUNKS: ${MAX_UPLOAD_CHUNKS:-100000}
   MAX_CHUNK_SIZE: ${MAX_CHUNK_SIZE:-52428800}
+  # Без подстановки пустой строки: backend различает отсутствие ключа и ошибочное KEY=.
+  SHARE_MIME_POLICY:
+  ALLOWED_SHARE_MIME_TYPES:
+  MAX_SHARE_SIZE:
+  MAX_PUBLIC_ARCHIVE_BYTES:
   METRICS_TOKEN: ${METRICS_TOKEN:-}
 
 services:

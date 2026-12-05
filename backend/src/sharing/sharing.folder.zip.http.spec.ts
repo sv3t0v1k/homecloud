@@ -1,3 +1,4 @@
+import { controllerDownloadFixture } from "./sharing-controller-fixture";
 import { INestApplication, ValidationPipe } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import request from "supertest";
@@ -29,7 +30,7 @@ describe("SharingController - folder ZIP download", () => {
     const module = await Test.createTestingModule({
       controllers: [SharingController],
       providers: [
-        { provide: SharingService, useValue: sharing },
+        { provide: SharingService, useValue: controllerDownloadFixture(sharing) },
         {
           provide: StorageService,
           useValue: { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p },

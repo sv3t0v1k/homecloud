@@ -9,10 +9,153 @@ import sys
 
 KEYS = set("DB_NAME DB_USER DB_PASSWORD REDIS_PASSWORD JWT_SECRET JWT_REFRESH_SECRET METRICS_TOKEN PUBLIC_HOST TLS_CERT_DIR ACME_WEBROOT_DIR MAX_FILE_SIZE MAX_TOTAL_SIZE CHUNK_SIZE MAX_CHUNK_SIZE COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES RELEASE_BACKEND_IMAGE RELEASE_FRONTEND_IMAGE PREVIOUS_BACKEND_IMAGE PREVIOUS_FRONTEND_IMAGE BACKUP_DIR STORAGE_PATH STORAGE_VOLUME BACKEND_IMAGE RETENTION_DAYS BACKUP_PRODUCTION_DIR BACKUP_OFFSITE_DIR BACKUP_OFFSITE_CONFIRMED BACKUP_WRITE_BARRIER_CONFIRMED BACKUP_AGE_RECIPIENTS_FILE BACKUP_AGE_IDENTITY_FILE BACKUP_RETAIN_COUNT BACKUP_RETENTION_DAYS".split())
 KEYS.update("HTTP_PORT JWT_EXPIRES_IN JWT_REFRESH_EXPIRES_IN UPLOAD_SESSION_TTL_HOURS MAX_UPLOAD_CHUNKS SSD_DB_DIR HDD_STORAGE_DIR PUBLIC_HTTP_PORT PUBLIC_HTTPS_PORT PUBLIC_ORIGIN PUBLIC_BIND_IP BACKEND_PROXY_SUBNET FRONTEND_PROXY_IP INGRESS_SUBNET INGRESS_PROXY_IP".split())
+SHARE_POLICY_KEYS = (
+    'SHARE_MIME_POLICY', 'ALLOWED_SHARE_MIME_TYPES',
+    'MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES',
+)
+KEYS.update(SHARE_POLICY_KEYS)
+SHARE_POLICY_LABEL = 'io.homecloud.share-policy'
+SHARE_ARCHIVE_DEFAULT_BYTES = '53687091200'
+SHARE_MAX_SAFE_BYTES = '9007199254740991'
+_MIME_COMPONENT = r'[a-z0-9][a-z0-9!#$&^_.+-]{0,126}'
+_MIME = re.compile(_MIME_COMPONENT + '/' + _MIME_COMPONENT, re.ASCII | re.IGNORECASE)
 REPO = Path(__file__).resolve().parent.parent
 
 class ConfigError(ValueError):
     pass
+
+def share_policy_values(values):
+    return {key: values[key] for key in SHARE_POLICY_KEYS if key in values}
+
+
+def validate_share_policy(values):
+    """Validate the operator keys and return a canonical configuration."""
+    legacy_key = 'ALLOWED_SHARE_MIME_TYPES'
+    mode = values.get('SHARE_MIME_POLICY', 'allowlist' if legacy_key in values else 'all')
+    if mode not in ('all', 'allowlist'):
+        raise ConfigError('invalid SHARE_MIME_POLICY')
+
+    result = {'SHARE_MIME_POLICY': mode}
+    if legacy_key in values:
+        legacy = values[legacy_key]
+        if mode != 'allowlist' or not isinstance(legacy, str):
+            raise ConfigError('invalid or conflicting ALLOWED_SHARE_MIME_TYPES')
+        entries = [item.strip(' ') for item in legacy.split(',')]
+        if any(not _MIME.fullmatch(item) for item in entries):
+            raise ConfigError('invalid ALLOWED_SHARE_MIME_TYPES')
+        result[legacy_key] = ','.join(sorted({item.lower() for item in entries}))
+    elif mode == 'allowlist':
+        raise ConfigError('missing ALLOWED_SHARE_MIME_TYPES')
+
+    for key in ('MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES'):
+        if key not in values:
+            continue
+        value = values[key]
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]+', value):
+            raise ConfigError('invalid ' + key)
+        digits = value.lstrip('0')
+        if not digits or len(digits) > len(SHARE_MAX_SAFE_BYTES) or (
+            len(digits) == len(SHARE_MAX_SAFE_BYTES) and digits > SHARE_MAX_SAFE_BYTES
+        ):
+            raise ConfigError('invalid ' + key)
+        result[key] = digits
+    return result
+
+
+LEGACY_SHARE_MIME_TYPES = (
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+    'application/pdf',
+    'text/plain',
+    'application/json',
+    'application/zip',
+)
+
+
+def plan_legacy_share_policy(values, choice):
+    """Plan a transition without modifying the installed runtime."""
+    if type(values) is not dict or not set(values) <= {
+        'ALLOWED_SHARE_MIME_TYPES', 'MAX_SHARE_SIZE',
+    }:
+        raise ConfigError('invalid legacy share policy')
+
+    if choice not in ('preserve', 'all'):
+        raise ConfigError('explicit share policy migration choice required')
+
+    result = validate_share_policy(values)
+
+    if 'ALLOWED_SHARE_MIME_TYPES' in values:
+        original = {
+            item.strip(' ')
+            for item in values['ALLOWED_SHARE_MIME_TYPES'].split(',')
+        }
+        normalized = set(result['ALLOWED_SHARE_MIME_TYPES'].split(','))
+
+        if original != normalized:
+            raise ConfigError('legacy MIME normalization changes policy')
+
+        if choice == 'all':
+            raise ConfigError('explicit legacy MIME restrictions must be preserved')
+
+        return result
+
+    if choice == 'preserve':
+        result['SHARE_MIME_POLICY'] = 'allowlist'
+        result['ALLOWED_SHARE_MIME_TYPES'] = ','.join(
+            sorted(LEGACY_SHARE_MIME_TYPES)
+        )
+    else:
+        result['SHARE_MIME_POLICY'] = 'all'
+
+    return validate_share_policy(result)
+
+
+def validate_share_policy_snapshot(snapshot):
+    """Accept only the four operator keys captured from a pinned container."""
+    if (
+        not isinstance(snapshot, dict) or set(snapshot) != {'version', 'configuration'}
+        or type(snapshot['version']) is not int or snapshot['version'] not in (0, 1)
+        or not isinstance(snapshot['configuration'], dict)
+        or not set(snapshot['configuration']).issubset(SHARE_POLICY_KEYS)
+    ):
+        raise ConfigError('invalid backup share policy')
+    values = snapshot['configuration']
+    if snapshot['version'] == 0 and (
+        'SHARE_MIME_POLICY' in values or 'MAX_PUBLIC_ARCHIVE_BYTES' in values
+    ):
+        raise ConfigError('backend image does not support configured share policy')
+    validate_share_policy(values)
+    return snapshot
+
+
+def check_share_policy_restore(metadata, target):
+    """Compare the backup policy to separately configured target authority."""
+    validate_share_policy_snapshot(target)
+    if not isinstance(metadata, dict):
+        raise ConfigError('invalid backup metadata')
+    version = metadata.get('format_version')
+    if version == '1' and 'share_policy' not in metadata and target['version'] == 0:
+        return
+    if version != '2':
+        raise ConfigError('backup has no verified compatible share policy')
+    source = validate_share_policy_snapshot(metadata.get('share_policy'))
+    if source['version'] != target['version']:
+        raise ConfigError('backup share policy requires a compatible backend image')
+    if source['version'] == 0:
+        # Legacy values are case-sensitive. Preserve the observed configuration
+        # rather than normalizing it to the semantics of the new application.
+        if source['configuration'] != target['configuration']:
+            raise ConfigError('target share policy differs from the backup')
+        return
+    expected = validate_share_policy(source['configuration'])
+    current = validate_share_policy(target['configuration'])
+    for policy in (expected, current):
+        policy.setdefault('MAX_PUBLIC_ARCHIVE_BYTES', SHARE_ARCHIVE_DEFAULT_BYTES)
+    if expected != current:
+        raise ConfigError('target share policy differs from the backup')
+
 
 def load_config():
     env = os.environ.copy()
@@ -80,11 +223,13 @@ def load_config():
                     raise ConfigError('HOMECLOUD_ENV_FILE requires readable regular file mode 0400/0440/0600/0640')
                 values = {}
                 for number, line in enumerate(f, 1):
-                    line = line.strip()
-                    if not line or line.startswith('#'):
+                    line = line.removesuffix('\n')
+                    if not line.strip() or line.lstrip().startswith('#'):
                         continue
                     key, sep, value = line.partition('=')
-                    key = key.strip(); value = value.strip()
+                    key = key.strip()
+                    if key not in SHARE_POLICY_KEYS:
+                        value = value.strip()
                     if not sep or key not in KEYS or key in values:
                         raise ConfigError('invalid or duplicate config key at line %d' % number)
                     if value.startswith(('"', "'")):
@@ -96,8 +241,11 @@ def load_config():
                     values[key] = value
         except (OSError, UnicodeError):
             raise ConfigError('HOMECLOUD_ENV_FILE missing or unreadable') from None
+        if any(values.get(key) != value for key, value in share_policy_values(env).items()):
+            raise ConfigError('conflicting public share policy override')
         for key, value in values.items():
             env.setdefault(key, value)
+    validate_share_policy(env)
     for key in ('DB_NAME', 'DB_USER', 'DB_PASSWORD', 'COMPOSE_FILE', 'COMPOSE_PROJECT_NAME'):
         if not env.get(key):
             raise ConfigError('missing required variable: ' + key)
@@ -481,7 +629,9 @@ def load_user_update_checkpoint_config(environment):
 
 def user_recovery_runtime_config(runtime, root):
     # Fixed SQL identities of the signed user-installer Compose contract.
+    validate_share_policy(runtime)
     return {
+        **share_policy_values(runtime),
         'DB_NAME': 'homecloud',
         'DB_USER': 'homecloud',
         'DB_PASSWORD': runtime['DB_PASSWORD'],

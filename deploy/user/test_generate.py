@@ -64,6 +64,27 @@ class GenerateContractTests(unittest.TestCase):
         self.assertIn('PUBLIC_ORIGIN=https://192.168.1.10:443', env)
         self.assertEqual(plan['files']['/etc/homecloud/runtime.env']['mode'], 0o600)
 
+    def test_share_policy_defaults_to_all_and_preserves_absent_limits(self):
+        env = self.build()['files']['/etc/homecloud/runtime.env']['content']
+        self.assertIn('SHARE_MIME_POLICY=all\n', env)
+        for key in ('ALLOWED_SHARE_MIME_TYPES', 'MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES'):
+            self.assertNotIn(key + '=', env)
+
+    def test_share_policy_normalizes_and_validates_operator_answers(self):
+        env = self.build(share_policy={
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': ' application/pdf, Application/PDF, text/plain ',
+            'MAX_SHARE_SIZE': '00100',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '53687091200',
+        })['files']['/etc/homecloud/runtime.env']['content']
+        self.assertIn('ALLOWED_SHARE_MIME_TYPES=application/pdf,text/plain\n', env)
+        self.assertIn('MAX_SHARE_SIZE=100\n', env)
+        self.assertIn('MAX_PUBLIC_ARCHIVE_BYTES=53687091200\n', env)
+        for invalid in ({'MAX_SHARE_SIZE': ''}, {'SHARE_MIME_POLICY': 'allowlist'},
+                        {'SHARE_MIME_POLICY': 'all', 'ALLOWED_SHARE_MIME_TYPES': 'application/pdf'}):
+            with self.subTest(invalid=invalid), self.assertRaises(generate.Refusal):
+                self.build(share_policy=invalid)
+
     def test_secrets_unique_and_hex(self):
         plan = self.build()
         env = plan['files']['/etc/homecloud/runtime.env']['content']

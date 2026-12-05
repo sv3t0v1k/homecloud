@@ -13,6 +13,10 @@ MIGRATION_DIR = 'backend/src/migrations/'
 MIGRATION = re.compile(r'([1-9][0-9]{12})-([A-Za-z][A-Za-z0-9]*)[.]ts')
 PG_VERSION = re.compile(r'(?:postgres \(PostgreSQL\) )?([1-9][0-9]*)[.]([0-9]+)')
 REMOVABLE_ENV = ('UPDATE_GITHUB_TOKEN', 'UPDATE_GITHUB_USER')
+SHARE_POLICY_KEYS = frozenset((
+    'SHARE_MIME_POLICY', 'ALLOWED_SHARE_MIME_TYPES',
+    'MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES',
+))
 SERVICE_SETTINGS = frozenset(('image', 'volumes', 'mem_limit', 'mem_reservation'))
 HEALTH_TIMING = frozenset(('interval', 'timeout', 'retries', 'start_period', 'start_interval'))
 LOG_ROTATION = frozenset(('max-size', 'max-file'))
@@ -148,7 +152,12 @@ def check_qualified_refs(previous, candidate, lock):
                     == runtime.get(artifact, {}).get('platform_digest'), code)
 
 
-def check_compose(installed, candidate, *, installed_root, candidate_root, installed_lock, candidate_lock):
+def check_compose(
+    installed, candidate, *, installed_root, candidate_root,
+    installed_lock, candidate_lock, share_policy_verified=False,
+    share_policy_transition=None,
+    bound_rollback_admission=False,
+):
     """Admit the existing project and security contract with a new signed payload.
 
     The caller verifies the artifact signatures and source bytes, then uses
@@ -181,7 +190,33 @@ def check_compose(installed, candidate, *, installed_root, candidate_root, insta
         old_contract = service_contract(before, str(installed_root))
         new_contract = service_contract(after, str(candidate_root))
         old_environment = dict(old_contract.get('environment', {}))
-        new_environment = new_contract.get('environment', {})
+        new_environment = dict(new_contract.get('environment', {}))
+        if role == 'backend' and SHARE_POLICY_KEYS <= set(new_environment):
+            # This signed candidate function also runs in older workers.
+            # They lack the effective-runtime inspection and cutover scan.
+            require(share_policy_verified, 'SHARE_POLICY_WORKER_REQUIRED')
+            require(bound_rollback_admission is True,
+                    'BOUND_ROLLBACK_WORKER_REQUIRED')
+            old_policy = {}
+            new_policy = {}
+
+            for key in SHARE_POLICY_KEYS:
+                before = old_environment.pop(key, None)
+                after = new_environment.pop(key)
+
+                if before is not None:
+                    old_policy[key] = before
+                if after is not None:
+                    new_policy[key] = after
+
+            if share_policy_transition is None:
+                require(old_policy == new_policy,
+                        'SHARE_POLICY_RUNTIME_CHANGED')
+            else:
+                require(
+                    share_policy_transition == (old_policy, new_policy),
+                    'SHARE_POLICY_RUNTIME_CHANGED',
+                )
         for key in REMOVABLE_ENV:
             if key not in new_environment:
                 old_environment.pop(key, None)

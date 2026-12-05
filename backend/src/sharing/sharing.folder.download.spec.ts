@@ -1,3 +1,4 @@
+import { controllerDownloadFixture } from "./sharing-controller-fixture";
 import { NotFoundException, BadRequestException } from "@nestjs/common";
 import { SharingController } from "./sharing.controller";
 import * as fs from "fs";
@@ -74,10 +75,7 @@ describe("SharingController — scoped descendant download streaming", () => {
   it("streams a full 200 descendant file and consumes one slot", async () => {
     const { res, writeCalls, setMock } = makeRes();
     const service = makeService();
-    const controller = new SharingController(
-      service as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(service) as any);
 
     const promise = controller.downloadShare("tok", { password: "", fileId: 1300 }, res, undefined);
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -102,10 +100,7 @@ describe("SharingController — scoped descendant download streaming", () => {
   it("streams a 206 Range for a descendant file with correct headers", async () => {
     const { res, writeCalls, setMock } = makeRes();
     const service = makeService();
-    const controller = new SharingController(
-      service as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(service) as any);
 
     const promise = controller.downloadShare(
       "tok",
@@ -129,10 +124,7 @@ describe("SharingController — scoped descendant download streaming", () => {
   it("returns 416 for an unsatisfiable Range and consumes NO slot", async () => {
     const { res, setMock } = makeRes();
     const service = makeService();
-    const controller = new SharingController(
-      service as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(service) as any);
 
     await controller.downloadShare(
       "tok",
@@ -165,10 +157,7 @@ describe("SharingController — scoped descendant download streaming", () => {
         storagePath: "/nonexistent/path/ghost.txt",
       },
     });
-    const controller = new SharingController(
-      service as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(service) as any);
 
     await expect(
       controller.downloadShare("tok", { password: "", fileId: 1300 }, res, undefined),
@@ -182,10 +171,7 @@ describe("SharingController — scoped descendant download streaming", () => {
     const { res } = makeRes();
     const service = makeService();
     service.resolveSharedFolderFile = jest.fn().mockRejectedValue(new NotFoundException("Shared file not found"));
-    const controller = new SharingController(
-      service as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(service) as any);
 
     await expect(
       controller.downloadShare("tok", { password: "", fileId: 9999 }, res, undefined),
@@ -203,10 +189,7 @@ describe("SharingController — scoped descendant download streaming", () => {
     ]);
     service.incrementFolderArchiveDownloadCount.mockResolvedValue({ downloadCount: 1 });
     service.streamFolderArchive.mockResolvedValue(undefined);
-    const controller = new SharingController(
-      service as any,
-      { resolveFilePath: (file: any) => file.storagePath, ensureWithinStorageRoot: (p: string) => p } as any,
-    );
+    const controller = new SharingController(controllerDownloadFixture(service) as any);
 
     await controller.downloadShare("tok", { password: "" }, res, undefined);
 
