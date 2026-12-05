@@ -374,8 +374,8 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
 
     expect(await getShare()).toMatchObject({
       token: old.token,
-      downloadCount: 1,
-      maxDownloads: 1,
+      downloadCount: old.downloadCount,
+      maxDownloads: old.maxDownloads,
     });
   });
 
