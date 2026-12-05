@@ -5281,6 +5281,55 @@ class SharePolicyDiscoveryTests(unittest.TestCase):
 
 
 
+
+class ExplicitBridgeSourceTests(unittest.TestCase):
+
+    def qualified_release(self):
+        return {
+            'tag': 'v0.9.0-beta.11',
+            'commit': '621f0b249c259fd599e90f92883fb33b8eaedddd',
+            'source_files': {
+                path: 'a' * 64
+                for path in worker.UPGRADE_PATHS
+            },
+        }
+
+    def test_explicit_bridge_from_qualified_beta11(self):
+        self.assertTrue(
+            worker.explicit_bridge_source(
+                self.qualified_release(),
+            )
+        )
+
+    def test_explicit_bridge_refuses_other_bundled_releases(self):
+        for key, value in (
+            ('tag', 'v0.9.0-beta.10'),
+            ('commit', 'b' * 40),
+        ):
+            installed = self.qualified_release()
+            installed[key] = value
+
+            with self.assertRaises(worker.Refusal):
+                worker.explicit_bridge_source(installed)
+
+    def test_partial_bundle_refused(self):
+        installed = self.qualified_release()
+        installed['source_files'].pop(worker.UPGRADE_PATHS[0])
+
+        with self.assertRaises(worker.Refusal):
+            worker.explicit_bridge_source(installed)
+
+    def test_original_legacy_migration_preserved(self):
+        self.assertFalse(
+            worker.explicit_bridge_source(
+                {'source_files': {}},
+            )
+        )
+
+
+
+
+
 class BoundRuntimeFailClosedTests(unittest.TestCase):
 
     def entry(self):
@@ -5371,6 +5420,7 @@ class BoundRuntimeFailClosedTests(unittest.TestCase):
                     {}, {'candidate': 'a' * 64},
                 )
             )
+
 
 
 

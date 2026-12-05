@@ -4956,6 +4956,27 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
     recover_bundle(config, deps)
 
 
+
+def explicit_bridge_source(installed):
+    present = [
+        path in installed['source_files']
+        for path in UPGRADE_PATHS
+    ]
+
+    if not any(present):
+        return False
+
+    require(
+        all(present)
+        and installed.get('tag') == 'v0.9.0-beta.11'
+        and installed.get('commit')
+        == '621f0b249c259fd599e90f92883fb33b8eaedddd',
+        'explicit bridge requires the qualified beta.11 release',
+    )
+
+    return True
+
+
 def migrate_legacy_bundle(deps, source):
     """One-time transition from a signed deployment that predates bundles."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'migration requires root Linux host')
@@ -4971,8 +4992,7 @@ def migrate_legacy_bundle(deps, source):
         key = load_public_key()
         installed, _ = read_installed_lock()
         deployment, _ = verify_local_deployment(config, deps, key)
-        require(not any(path in installed['source_files'] for path in UPGRADE_PATHS),
-                'the installed release already supports signed bundles')
+        bundled_bridge = explicit_bridge_source(installed)
         check_deployment_compatibility(deployment, installed)
         project, _ = verify_recovery_runtime(config, key)
         verify_recovery_services(config, deps, installed, project)
@@ -5002,9 +5022,15 @@ def migrate_legacy_bundle(deps, source):
                 os.rename(target, path / 'repo')
                 fsync_dir(path)
 
-        candidate, _, _, staged, refs, _ = stage_release(config, deps, key, deployment, installed, {
+        candidate, _, _, staged, refs, appended = stage_release(config, deps, key, deployment, installed, {
             'tag': incoming['tag'], 'manifestSha256': identity,
         })
+        if bundled_bridge:
+            require(
+                not appended and 'share_policy_source' not in staged,
+                'explicit bridge must preserve schema and share policy',
+            )
+
         compatibility = load_signed_module(staged, candidate, 'update-compatibility.py')
         check_applied_history(config, deps, compatibility, installed)
         cleanup_failed_retention()
@@ -5016,8 +5042,9 @@ def migrate_legacy_bundle(deps, source):
         worker = read_deployment_file(Path(staged['compose_project_dir']) / 'deploy/user/update-worker.py', 0o644)
         require(hashlib.sha256(worker).hexdigest() == candidate['source_files']['deploy/user/update-worker.py'],
                 'migration launcher changed')
-        verify_deployment_parents(WORKER_PATH.parent)
-        write_private_file(WORKER_PATH, worker, 0o700)
+        if not bundled_bridge:
+            verify_deployment_parents(WORKER_PATH.parent)
+            write_private_file(WORKER_PATH, worker, 0o700)
         capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs)
     finally:
         release_operation_locks(descriptors)
