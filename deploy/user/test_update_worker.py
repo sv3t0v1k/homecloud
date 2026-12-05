@@ -3588,6 +3588,192 @@ class RollbackRetentionTests(WorkerCase):
             self.config, self.deps, self.key,
         )
 
+
+    def prepare_h01(self):
+        with self.env_path.open('a') as stream:
+            stream.write('COMPOSE_PROJECT_NAME=homecloud-user\n')
+
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+            bind_runtime=True,
+        )
+
+        proof = json.loads(
+            (directory / worker.ROLLBACK_PROOF).read_text()
+        )
+
+        for key in ('runtime_sha256', 'candidate_runtime_sha256'):
+            entry[key] = proof[key]
+
+        os.rename(self.project, stage / 'repo')
+        os.rename(stage / 'previous', self.project)
+
+        worker.write_installed_lock(
+            (self.project / worker.RELEASE_EVIDENCE_DIR
+             / 'release-lock.json').read_bytes()
+        )
+
+        worker.write_private_file(
+            self.env_path,
+            (stage / worker.ROLLBACK_RUNTIME).read_bytes(),
+        )
+
+        worker.advance_bundle(entry, 'DEPLOY')
+        worker.publish_status(
+            entry['candidate'], 'RUNNING', 'BACKUP', self.deps,
+        )
+
+        return entry, directory, stage
+
+    def corrupt_h01_proof(self, directory):
+        path = directory / worker.ROLLBACK_PROOF
+        proof = json.loads(path.read_text())
+        proof['metadata_sha256'] = '0' * 64
+        worker.write_private_file(path, json.dumps(proof).encode())
+
+    def assert_h01_refusal(self):
+        with mock.patch.object(worker, 'compose') as compose:
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+        self.assertFalse(any(
+            call.args[2] == 'up'
+            for call in compose.call_args_list
+        ))
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+    def test_h01_corrupted_proof_before_activation(self):
+        entry, directory, stage = self.prepare_h01()
+        self.corrupt_h01_proof(directory)
+
+        self.assert_h01_refusal()
+
+        self.assertTrue(self.project.is_dir())
+        self.assertFalse((stage / 'previous').exists())
+
+    def test_h01_missing_proof_before_activation(self):
+        entry, directory, stage = self.prepare_h01()
+        (directory / worker.ROLLBACK_PROOF).unlink()
+
+        self.assert_h01_refusal()
+        self.assertTrue(self.project.is_dir())
+
+    def interrupt_h01_cutover(self):
+        actual_rename = os.rename
+
+        def interrupted(source, target):
+            actual_rename(source, target)
+            raise SystemExit('interrupted after previous rename')
+
+        with mock.patch.object(worker, 'compose'), mock.patch(
+            'os.rename', side_effect=interrupted,
+        ):
+            with self.assertRaises(SystemExit):
+                worker.recover_bundle(self.config, self.deps)
+
+    def test_h01_resume_refuses_corrupted_backup_bytes(self):
+        entry, directory, stage = self.prepare_h01()
+        self.interrupt_h01_cutover()
+
+        names = worker.rollback_names(entry['backup_id'])
+        artifact = directory / names['storage_archive']
+        original = artifact.read_bytes()
+
+        worker.write_private_file(
+            artifact, bytes([original[0] ^ 1]) + original[1:],
+        )
+
+        self.assert_h01_refusal()
+        self.assertTrue((stage / 'previous').is_dir())
+
+    def test_h01_valid_interrupted_cutover(self):
+        entry, directory, stage = self.prepare_h01()
+        self.interrupt_h01_cutover()
+
+        with mock.patch.multiple(
+            worker,
+            compose=mock.Mock(),
+            verify_recovery_services=mock.Mock(),
+            load_signed_module=mock.Mock(),
+            check_applied_history=mock.Mock(),
+            smoke=mock.Mock(),
+        ):
+            self.assertTrue(
+                worker.recover_bundle(self.config, self.deps)
+            )
+
+        self.assertEqual(self.read_status()['status'], 'INSTALLED')
+        self.assertFalse(worker.journal_exists())
+
+    def test_h01_retention_failure_never_reports_success(self):
+        entry, directory, stage = self.prepare_h01()
+
+        with mock.patch.multiple(
+            worker,
+            compose=mock.Mock(),
+            verify_recovery_services=mock.Mock(),
+            load_signed_module=mock.Mock(),
+            check_applied_history=mock.Mock(),
+            smoke=mock.Mock(),
+            write_retention_registry=mock.Mock(
+                side_effect=worker.Refusal('retention refused'),
+            ),
+        ), mock.patch.object(
+            worker, 'publish_status', wraps=worker.publish_status,
+        ) as publish:
+
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+            self.assertFalse(any(
+                call.args[1] == 'INSTALLED'
+                for call in publish.call_args_list
+            ))
+
+            self.assertTrue(any(
+                call.args[2] == 'stop'
+                and call.args[-1] == 'ingress'
+                for call in worker.compose.call_args_list
+            ))
+
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+    def test_h01_late_proof_corruption_never_reports_success(self):
+        entry, directory, stage = self.prepare_h01()
+
+        with mock.patch.multiple(
+            worker,
+            compose=mock.Mock(),
+            verify_recovery_services=mock.Mock(),
+            load_signed_module=mock.Mock(),
+            check_applied_history=mock.Mock(),
+            smoke=mock.Mock(
+                side_effect=lambda *args: self.corrupt_h01_proof(directory),
+            ),
+        ):
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+            self.assertTrue(any(
+                call.args[2] == 'stop'
+                and call.args[-1] == 'ingress'
+                for call in worker.compose.call_args_list
+            ))
+
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
     def test_v2_rollback_kit(self):
         entry, directory, stage = self.completed_bundle(
             'v1.1.0', 'v1.2.0',
