@@ -1,0 +1,123 @@
+import copy
+import unittest
+from test_update_compatibility import compatibility, rendered, OLD_ROOT, NEW_ROOT
+
+
+def preview(project):
+    project['volumes'] = {'preview_ipc': {'name': 'homecloud_preview_ipc'}}
+    project['services']['backend']['volumes'].append({
+        'type': 'volume', 'source': 'preview_ipc', 'target': '/run/homecloud-preview',
+        'read_only': True, 'volume': {},
+    })
+    project['services']['backend']['depends_on'] = {
+        'preview-worker': {'condition': 'service_started', 'required': True},
+    }
+    project['services']['preview-worker'] = {
+        'image': project['services']['backend']['image'], 'platform': 'linux/amd64',
+        'entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'], 'command': [],
+        'user': '1001:65533', 'read_only': True, 'network_mode': 'none',
+        'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
+        'cpus': 1.0, 'mem_limit': 268435456, 'pids_limit': 32,
+        'tmpfs': ['/tmp:rw,noexec,nosuid,nodev,size=33554432,mode=700,uid=1001,gid=65533'],
+        'volumes': [{'type': 'volume', 'source': 'preview_ipc',
+                     'target': '/run/homecloud-preview', 'volume': {}}],
+        'restart': 'unless-stopped', 'init': True,
+        'healthcheck': {'test': compatibility.PREVIEW_HEALTH},
+    }
+
+
+class PreviewTransitionTests(unittest.TestCase):
+    def setUp(self):
+        self.old, self.old_lock, _ = rendered(OLD_ROOT, 'a')
+        self.new, self.new_lock, _ = rendered(NEW_ROOT, 'b')
+        preview(self.new)
+
+    def check(self, **kw):
+        return compatibility.check_compose(
+            self.old, self.new, installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
+            installed_lock=self.old_lock, candidate_lock=self.new_lock, **kw)
+
+    def test_legacy_caller_fails_closed(self):
+        with self.assertRaisesRegex(compatibility.Incompatible, 'PREVIEW_TRANSITION_WORKER_REQUIRED'):
+            self.check()
+
+    def test_explicit_transition_accepts_only_same_backend_digest(self):
+        refs = self.check(preview_transition_supported=True)
+        self.assertEqual(refs['preview-worker'], refs['backend'])
+        self.new['services']['preview-worker']['image'] = refs['frontend']
+        with self.assertRaises(compatibility.Incompatible):
+            self.check(preview_transition_supported=True)
+
+    def test_rejects_sandbox_and_secret_mutations(self):
+        original = copy.deepcopy(self.new)
+        mutations = {
+            'entrypoint': ['sh'], 'environment': {'JWT_SECRET': 'secret'},
+            'network_mode': 'host', 'read_only': False, 'user': '0:0',
+            'cap_add': ['SYS_ADMIN'], 'security_opt': ['seccomp:unconfined'],
+            'cpus': 2.0, 'mem_limit': 536870912, 'pids_limit': 64,
+            'volumes': [], 'tmpfs': ['/tmp:size=64m'], 'ports': ['1234:1234'],
+        }
+        for key, value in mutations.items():
+            with self.subTest(key=key):
+                self.new = copy.deepcopy(original)
+                self.new['services']['preview-worker'][key] = value
+                with self.assertRaises(compatibility.Incompatible):
+                    self.check(preview_transition_supported=True)
+
+    def test_rejects_extra_resource_and_backend_mount_mutation(self):
+        self.new['volumes']['evil'] = {}
+        with self.assertRaises(compatibility.Incompatible):
+            self.check(preview_transition_supported=True)
+        del self.new['volumes']['evil']
+        self.new['services']['backend']['volumes'][-1]['read_only'] = False
+        with self.assertRaises(compatibility.Incompatible):
+            self.check(preview_transition_supported=True)
+
+    def test_five_to_five_and_explicit_rollback(self):
+        preview(self.old)
+        self.check(preview_transition_supported=True)
+        del self.new['services']['preview-worker']
+        del self.new['services']['backend']['depends_on']
+        self.new['services']['backend']['volumes'].pop()
+        del self.new['volumes']
+        self.check(preview_transition_supported=True)
+
+class BackupTopologyTests(unittest.TestCase):
+    def test_capture_accepts_isolated_worker_identity(self):
+        import importlib.util
+        import json
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location('preview_backup', Path(__file__).with_name('update-backup.py'))
+        backup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backup)
+        env = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': 'a' * 64,
+               'HOMECLOUD_RECOVERY_RUNTIME_SHA256': 'b' * 64}
+        record = {
+            'format': backup.CAPTURE_FORMAT, 'installed_manifest_sha256': 'a' * 64,
+            'runtime_sha256': 'b' * 64, 'marker_identity': None, 'storage_identity': [1, 2],
+            'operation_id': 'c' * 64,
+            'service_identities': {role: ['d' * 64, 'sha256:' + 'e' * 64]
+                                   for role in (*compatibility.ROLES, 'preview-worker')},
+        }
+        self.assertEqual(backup.parse_capture(json.dumps(record), env), record)
+        record['service_identities']['evil'] = ['d' * 64, 'sha256:' + 'e' * 64]
+        with self.assertRaises(Exception):
+            backup.parse_capture(json.dumps(record), env)
+
+class LegacyCallerCompatibilityTests(unittest.TestCase):
+    def test_four_service_candidate_keeps_old_signature(self):
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location('preview_worker_host', Path(__file__).with_name('update-worker.py'))
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        old, _, _ = rendered(OLD_ROOT, 'a')
+        new, _, _ = rendered(NEW_ROOT, 'b')
+
+        def historical_check(installed, candidate, *, marker):
+            return marker
+
+        self.assertEqual(worker.admit_compose({'check_compose': historical_check}, old, new, marker='legacy'), 'legacy')
+        preview(new)
+        with self.assertRaises(TypeError):
+            worker.admit_compose({'check_compose': historical_check}, old, new, marker='legacy')

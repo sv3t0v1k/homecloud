@@ -260,6 +260,11 @@ class FakeDeps:
         index = max(i for i, item in enumerate(args) if item == '-f') + 2
         sub = args[index:]
 
+        if sub == ['config', '--format', 'json']:
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                'services': {role: {} for role in ('db', 'backend', 'frontend', 'ingress')}
+            }).encode())
+
         if sub[0] == 'ps':
             self.readonly_calls.append(sub)
             self.runtime_path = Path(

@@ -1694,6 +1694,14 @@ def active_channel(config):
     return channel
 
 
+def admit_compose(compatibility, installed, candidate, **options):
+    # Preserve the signature of historical four-service signed candidates.
+    # Five-service candidates require the upgraded caller capability explicitly.
+    if any('preview-worker' in project.get('services', {}) for project in (installed, candidate)):
+        options['preview_transition_supported'] = True
+    return compatibility['check_compose'](installed, candidate, **options)
+
+
 def render_release(config, deps):
     # Rendered Compose carries secrets. Keep it in memory only.
     return json.loads(check_output(config, deps, compose_command(
@@ -2106,8 +2114,8 @@ def stage_release(
                 staged['share_policy_source'],
                 staged['share_policy_target'],
             )
-    refs = compatibility['check_compose'](
-        rendered, next_render, installed_root=config['compose_project_dir'],
+    refs = admit_compose(
+        compatibility, rendered, next_render, installed_root=config['compose_project_dir'],
         candidate_root=staged['compose_project_dir'], installed_lock=deployment,
         candidate_lock=candidate,
         **policy_options,
@@ -2742,7 +2750,7 @@ def qualify_staged_images(config, deps, lock, staged, refs):
 
     for role, reference in refs.items():
         artifact = runtime[
-            'postgres' if role == 'db' else role
+            'postgres' if role == 'db' else 'backend' if role == 'preview-worker' else role
         ]
 
         if lock.get('format') == 'homecloud-test-bundle-v1':
@@ -2987,6 +2995,14 @@ def require_bound_rollback_kit(
         ) from error
 
 
+def runtime_roles(config, deps):
+    services = render_release(config, deps)['services']
+    roles = ('db', 'backend', 'frontend', 'ingress')
+    require(set(services) in (set(roles), set(roles) | {'preview-worker'}),
+            'unsupported runtime service topology')
+    return roles + (('preview-worker',) if 'preview-worker' in services else ())
+
+
 def activate_bundle(config, deps, public_der, entry):
     """Resume only the recorded candidate after the durable cutover boundary."""
     require_bound_rollback_kit(
@@ -3011,7 +3027,7 @@ def activate_bundle(config, deps, public_der, entry):
                 installed, _ = read_installed_lock()
                 require(installed['manifest_sha256'] == entry['previous'], 'installed release changed')
                 verify_local_deployment(config, deps, public_der)
-                compose(config, deps, 'stop', '--timeout', '60', 'ingress', 'frontend', 'backend', 'db')
+                compose(config, deps, 'stop', '--timeout', '60', *reversed(runtime_roles(config, deps)))
                 os.rename(root, prior)
                 fsync_dir(root.parent)
                 fsync_dir(stage)
@@ -3044,7 +3060,7 @@ def activate_bundle(config, deps, public_der, entry):
     if entry['step'] == 'APPLICATION':
         publish_status(identity, 'RUNNING', 'APPLY_MIGRATIONS', deps)
         compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
-                '--force-recreate', '--wait', '--wait-timeout', '300', 'backend', 'frontend')
+                '--force-recreate', '--wait', '--wait-timeout', '300', *[r for r in runtime_roles(config, deps) if r not in ('db', 'ingress')])
         check_applied_history(config, deps, load_signed_module(config, candidate, 'update-compatibility.py'), candidate)
         advance_bundle(entry, 'INGRESS')
     if entry['step'] in ('INGRESS', 'COMPLETE'):
@@ -3052,7 +3068,7 @@ def activate_bundle(config, deps, public_der, entry):
             config, deps, public_der, entry,
         )
         project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
-        verify_recovery_services(config, deps, candidate, project, roles=('db', 'backend', 'frontend'))
+        verify_recovery_services(config, deps, candidate, project, roles=tuple(r for r in runtime_roles(config, deps) if r != 'ingress'))
         compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
                 '--wait', '--wait-timeout', '300', 'ingress')
 
@@ -3495,7 +3511,7 @@ def rollback_unstarted_bundle(config, deps, public_der, entry):
 
     compose(
         config, deps, 'up', '-d',
-        '--no-build', '--pull', 'never',
+        '--no-build', '--pull', 'never', '--remove-orphans',
         '--wait', '--wait-timeout', '300',
     )
 
@@ -5859,13 +5875,20 @@ def verify_recovery_mounts(
     for mount in declared:
         require(
             type(mount) is dict
-            and mount.get('type') == 'bind'
+            and mount.get('type') in ('bind', 'volume')
             and type(mount.get('read_only', False)) is bool,
             'unsupported recovery mount: ' + role,
         )
 
         target = recovery_mount_path(mount.get('target'))
-        source = recovery_mount_path(mount.get('source'))
+        if mount.get('type') == 'volume':
+            require(role in ('backend', 'preview-worker') and target == '/run/homecloud-preview'
+                    and mount.get('source') == 'preview_ipc'
+                    and mount.get('read_only', False) == (role == 'backend'),
+                    'invalid recovery IPC volume')
+            source = 'volume:' + runtime['COMPOSE_PROJECT_NAME'] + '_preview_ipc'
+        else:
+            source = recovery_mount_path(mount.get('source'))
 
         require(
             target not in expected,
@@ -5955,7 +5978,11 @@ def verify_recovery_mounts(
     for mount in inspected:
         require(
             type(mount) is dict
-            and mount.get('Type') == 'bind'
+            and (mount.get('Type') == 'bind' or (
+                mount.get('Type') == 'volume'
+                and role in ('backend', 'preview-worker')
+                and mount.get('Destination') == '/run/homecloud-preview'
+            ))
             and type(mount.get('RW')) is bool,
             'unsupported actual recovery mount: ' + role,
         )
@@ -5964,9 +5991,8 @@ def verify_recovery_mounts(
             mount.get('Destination')
         )
 
-        source = recovery_mount_path(
-            mount.get('Source')
-        )
+        source = ('volume:' + mount.get('Name', '') if mount.get('Type') == 'volume'
+                  else recovery_mount_path(mount.get('Source')))
 
         require(
             target not in actual,
@@ -5981,8 +6007,10 @@ def verify_recovery_mounts(
     )
 
 
-def verify_recovery_services(config, deps, installed, project, roles=('db', 'backend', 'frontend', 'ingress')):
-    """Bind recovery admission to the actual four-service deployment."""
+def verify_recovery_services(config, deps, installed, project, roles=None):
+    """Bind recovery admission to the exact signed deployment topology."""
+    if roles is None:
+        roles = runtime_roles(config, deps)
     assert_runtime_identity(config, installed)
 
     runtime = read_runtime_values(config)
@@ -6011,6 +6039,11 @@ def verify_recovery_services(config, deps, installed, project, roles=('db', 'bac
         ('backend', 'frontend'),
         lock_image_refs(installed),
     ))
+
+    if 'preview-worker' in services:
+        app_refs['preview-worker'] = app_refs['backend']
+        compatibility = load_signed_module(config, installed, 'update-compatibility.py')
+        compatibility['without_preview'](rendered)
 
     base = compose_command(config)
     docker = base[:base.index('compose')]
