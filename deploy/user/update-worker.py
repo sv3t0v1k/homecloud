@@ -137,6 +137,10 @@ class Refusal(Exception):
         self.phase = phase
 
 
+class BoundRollbackRefusal(Refusal):
+    """Mandatory rollback evidence is unavailable or inconsistent."""
+
+
 class RecoveryRequired(Exception):
     """Post-mutation failure: manual operator review is required."""
 
@@ -2095,6 +2099,7 @@ def stage_release(
         )
 
         policy_options['share_policy_verified'] = True
+        policy_options['bound_rollback_admission'] = True
 
         if staged.get('share_policy_transition_required') is True:
             policy_options['share_policy_transition'] = (
@@ -2945,8 +2950,50 @@ def apply_bound_cutover_runtime(
     return True
 
 
+def require_bound_rollback_kit(
+    config, deps, public_der, entry, *, pre_activation=False,
+):
+    if 'candidate_runtime_sha256' not in entry:
+        return
+
+    try:
+        verify_rollback_kit(
+            config, deps, public_der, entry,
+            pre_activation=pre_activation,
+            verify_bytes=pre_activation,
+        )
+
+        current = hashlib.sha256(
+            read_deployment_file(env_path(config), 0o600)
+        ).hexdigest()
+
+        require(
+            current in (
+                entry['runtime_sha256'],
+                entry['candidate_runtime_sha256'],
+            ),
+            'active runtime differs from rollback evidence',
+        )
+
+        if entry['step'] != 'DEPLOY':
+            require(
+                current == entry['candidate_runtime_sha256'],
+                'candidate runtime differs from rollback evidence',
+            )
+
+    except Exception as error:
+        raise BoundRollbackRefusal(
+            'mandatory rollback evidence refused'
+        ) from error
+
+
 def activate_bundle(config, deps, public_der, entry):
     """Resume only the recorded candidate after the durable cutover boundary."""
+    require_bound_rollback_kit(
+        config, deps, public_der, entry,
+        pre_activation=True,
+    )
+
     identity = entry['candidate']
     stage = update_work_dir(config) / identity
     verify_deployment_directory(stage, evidence=True)
@@ -3001,6 +3048,9 @@ def activate_bundle(config, deps, public_der, entry):
         check_applied_history(config, deps, load_signed_module(config, candidate, 'update-compatibility.py'), candidate)
         advance_bundle(entry, 'INGRESS')
     if entry['step'] in ('INGRESS', 'COMPLETE'):
+        require_bound_rollback_kit(
+            config, deps, public_der, entry,
+        )
         project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
         verify_recovery_services(config, deps, candidate, project, roles=('db', 'backend', 'frontend'))
         compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
@@ -3010,9 +3060,16 @@ def activate_bundle(config, deps, public_der, entry):
     project = read_runtime_values(config)['COMPOSE_PROJECT_NAME']
     verify_recovery_services(config, deps, candidate, project)
     smoke(config, deps, candidate)
+
+    require_bound_rollback_kit(
+        config, deps, public_der, entry,
+    )
+
     advance_bundle(entry, 'COMPLETE')
     write_installed_lock(payload)
-    publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
+
+    if 'candidate_runtime_sha256' not in entry:
+        publish_status(identity, 'INSTALLED', 'COMPLETE', deps)
 
 
 
@@ -3472,6 +3529,30 @@ def verify_bound_runtime_receipt(config, entry, *, rollback=False):
         )
 
 
+def finish_bundle_safely(config, deps, public_der, entry):
+    try:
+        finish_completed_bundle(config, deps, public_der, entry)
+    except Exception:
+        if (
+            'candidate_runtime_sha256' not in entry
+            or not journal_exists()
+        ):
+            raise
+
+        try:
+            compose(config, deps, 'stop', '--timeout', '60', 'ingress')
+        except Exception:
+            print('UPDATE_STOP INGRESS_STOP_FAILED', file=sys.stderr)
+
+        publish_status(
+            entry['candidate'], 'MANUAL_RECOVERY_REQUIRED',
+            'RECOVER', deps, 'RECOVERY_REQUIRED',
+        )
+        raise RecoveryRequired(
+            'bound rollback qualification failed'
+        ) from None
+
+
 def recover_bundle(config, deps):
     entry = read_bundle_journal()
     if entry is None:
@@ -3517,7 +3598,7 @@ def recover_bundle(config, deps):
             require(installed['manifest_sha256'] == entry['candidate'] and entry['step'] == 'COMPLETE',
                     'terminal bundle receipt differs from installed release')
 
-            finish_completed_bundle(
+            finish_bundle_safely(
                 config, deps, load_public_key(), entry,
             )
 
@@ -3531,8 +3612,11 @@ def recover_bundle(config, deps):
             activate_bundle(
                 config, deps, load_public_key(), entry,
             )
-    except Exception:
-        if entry['step'] == 'DEPLOY':
+    except Exception as error:
+        if (
+            entry['step'] == 'DEPLOY'
+            and not isinstance(error, BoundRollbackRefusal)
+        ):
             try:
                 rollback_unstarted_bundle(
                     config, deps, load_public_key(), entry,
@@ -3544,7 +3628,13 @@ def recover_bundle(config, deps):
                     file=sys.stderr,
                 )
 
-        if entry['step'] in ('INGRESS', 'COMPLETE'):
+        if (
+            entry['step'] in ('INGRESS', 'COMPLETE')
+            or (
+                'candidate_runtime_sha256' in entry
+                and entry['step'] in ('DATABASE', 'APPLICATION')
+            )
+        ):
             try:
                 compose(config, deps, 'stop', '--timeout', '60', 'ingress')
             except Refusal:
@@ -3553,7 +3643,7 @@ def recover_bundle(config, deps):
         raise RecoveryRequired('signed bundle interrupted, checkpoint retained') from None
 
     if entry['step'] == 'COMPLETE':
-        finish_completed_bundle(
+        finish_bundle_safely(
             config, deps, load_public_key(), entry,
         )
 
@@ -4386,6 +4476,7 @@ def retention_tree(root):
 
 def verify_rollback_kit(
     config, deps, public_der, entry, *, verify_bytes=False,
+    pre_activation=False,
 ):
     roots = retention_roots(config, entry['candidate'])
 
@@ -4460,10 +4551,23 @@ def verify_rollback_kit(
             'retained candidate runtime changed',
         )
 
+    previous_root = stage / 'previous'
+
+    if (
+        pre_activation
+        and entry['step'] == 'DEPLOY'
+        and not previous_root.exists()
+    ):
+        require(
+            (stage / 'repo').is_dir(),
+            'missing staged candidate before cutover',
+        )
+        previous_root = Path(config['compose_project_dir'])
+
     previous, _ = verify_local_deployment(
         dict(
             config,
-            compose_project_dir=str(stage / 'previous'),
+            compose_project_dir=str(previous_root),
             runtime_env=str(stage / ROLLBACK_RUNTIME),
         ),
         deps, public_der,
@@ -4491,9 +4595,13 @@ def verify_rollback_kit(
         'unexpected file in completed checkpoint',
     )
 
+    allowed_stage = {'previous', 'runtime.env', ROLLBACK_RUNTIME}
+
+    if pre_activation and entry['step'] == 'DEPLOY':
+        allowed_stage.add('repo')
+
     require(
-        {path.name for path in stage.iterdir()}
-        <= {'previous', 'runtime.env', ROLLBACK_RUNTIME},
+        {path.name for path in stage.iterdir()} <= allowed_stage,
         'unexpected file in completed deployment stage',
     )
 
@@ -4721,11 +4829,17 @@ def finish_completed_bundle(config, deps, public_der, entry):
         0o640, GID, 4096,
     )
 
+    bound = 'candidate_runtime_sha256' in entry
+
+    allowed_status = {('INSTALLED', 'COMPLETE')}
+
+    if bound:
+        allowed_status.add(('RUNNING', 'VERIFY_HEALTH'))
+
     require(
-        status.get('status') == 'INSTALLED'
-        and status.get('phase') == 'COMPLETE'
+        (status.get('status'), status.get('phase')) in allowed_status
         and status.get('manifestSha256') == entry['candidate'],
-        'successful update receipt required for retention',
+        'valid update receipt required for retention',
     )
 
     new_kit = verify_rollback_kit(
@@ -4757,6 +4871,12 @@ def finish_completed_bundle(config, deps, public_der, entry):
                 else [registry['current']]
             ),
         })
+
+    # The rollback kit is durable before acknowledging a bound update.
+    if bound:
+        publish_status(
+            entry['candidate'], 'INSTALLED', 'COMPLETE', deps,
+        )
 
     # The new complete kit is durable before retiring the transaction.
     clear_journal()
