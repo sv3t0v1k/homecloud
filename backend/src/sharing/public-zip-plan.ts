@@ -12,6 +12,7 @@ const MAX_METADATA_BYTES = 16 * 1024 * 1024;
 const PAGE_SIZE = 128;
 
 export interface PublicZipMember extends ArchiveMember {
+  mimeType: string | null;
   parentId: number | null;
   folderId: number | null;
   fileId: number | null;
@@ -27,13 +28,14 @@ type PlanRow = {
   relativeObjectKey: string | null;
   boundedKey: boolean;
   size: string | null;
+  mimeType: string | null;
 };
 
 const CHILDREN_SQL = `
   SELECT * FROM (
     SELECT 0 AS kind, folder.id, folder."parentId", folder.name,
       NULL::text AS "storagePath", NULL::uuid AS "storageLocationId",
-      NULL::text AS "relativeObjectKey", true AS "boundedKey", NULL::bigint AS size
+      NULL::text AS "relativeObjectKey", true AS "boundedKey", NULL::bigint AS size, NULL::varchar AS "mimeType"
     FROM folders folder
     WHERE folder."parentId" = ANY($2::int[]) AND folder."userId" = $1 AND NOT folder."isDeleted"
       AND EXISTS (
@@ -45,7 +47,7 @@ const CHILDREN_SQL = `
     SELECT 1 AS kind, file.id, file."parentId", file.name,
       file."storagePath", file."storageLocationId",
       CASE WHEN octet_length(file."relativeObjectKey") <= 4096 THEN file."relativeObjectKey" END,
-      COALESCE(octet_length(file."relativeObjectKey") <= 4096, true), file.size
+      COALESCE(octet_length(file."relativeObjectKey") <= 4096, true), file.size, file."mimeType"
     FROM files file
     WHERE file."parentId" = ANY($2::int[]) AND file."userId" = $1
       AND NOT file."isDeleted" AND NOT file."isFolder"
@@ -84,7 +86,7 @@ export async function planPublicZip(
   // The caller has validated the root mirror and holds the owner read lock.
   const members: PublicZipMember[] = [{
     folderId: rootId, parentId: null, fileId: null, logicalPath: "", isFolder: true,
-    storagePath: null, storageLocationId: null, relativeObjectKey: null, size: 0,
+    storagePath: null, storageLocationId: null, relativeObjectKey: null, size: 0, mimeType: null,
   }];
   let frontier = new Map<number, string>([[rootId, ""]]);
   const seenFolders = new Set([rootId]);
@@ -135,7 +137,7 @@ export async function planPublicZip(
           folderId: isFolder ? row.id : null,
           fileId: isFolder ? null : row.id,
           parentId: row.parentId,
-          isFolder, logicalPath, size,
+          isFolder, logicalPath, size, mimeType: row.mimeType,
           storagePath: row.storagePath,
           storageLocationId: row.storageLocationId,
           relativeObjectKey: row.relativeObjectKey,

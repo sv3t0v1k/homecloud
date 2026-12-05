@@ -59,6 +59,7 @@ COPY . .
 RUN sh native/build.sh && npm run build
 
 FROM base AS runner
+LABEL io.homecloud.share-policy="1"
 ENV NODE_ENV=production
 WORKDIR /app
 

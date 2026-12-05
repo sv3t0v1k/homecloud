@@ -121,7 +121,9 @@ export async function validateDownloadRoot(
 }
 
 export async function assertVisibleShareTarget(
-  manager: EntityManager, root: FileEntity, lockRows = true,
+  manager: EntityManager,
+  root: Pick<FileEntity, "isFolder" | "folderId" | "userId" | "parentId">,
+  lockRows = true,
 ): Promise<void> {
   if (root.isFolder && !root.folderId) throw unavailable();
   if (root.isFolder) {

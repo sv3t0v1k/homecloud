@@ -49,14 +49,22 @@ import {
 } from "./public-zip-plan";
 
 
+import {
+  isPublicMimeAllowed,
+  isPublicSizeAllowed,
+  parsePublicSharePolicy,
+  publicArchiveIssue,
+  PublicSharePolicy,
+  SHARE_POLICY_KEYS,
+} from "./public-share-policy";
+
 const MAX_ACTIVE_PUBLIC_ARCHIVES = 2;
 
 @Injectable()
 export class SharingService {
   private readonly logger = new Logger(SharingService.name);
   private activePublicArchives = 0;
-  private readonly maxShareSize: number;
-  private readonly allowedShareMimeTypes: string[];
+  private readonly policy: PublicSharePolicy;
 
   constructor(
     @InjectRepository(ShareLinkEntity)
@@ -68,22 +76,9 @@ export class SharingService {
     private configService: ConfigService,
     private storageService: StorageService,
   ) {
-    const rawMaxSize = configService.get("MAX_SHARE_SIZE");
-    this.maxShareSize = rawMaxSize ? Number(rawMaxSize) : 100 * 1024 * 1024;
-
-    const rawAllowedTypes = configService.get("ALLOWED_SHARE_MIME_TYPES");
-    this.allowedShareMimeTypes = rawAllowedTypes
-      ? rawAllowedTypes.split(",").map((type: string) => type.trim())
-      : [
-          "image/png",
-          "image/jpeg",
-          "image/gif",
-          "image/webp",
-          "application/pdf",
-          "text/plain",
-          "application/json",
-          "application/zip",
-        ];
+    this.policy = parsePublicSharePolicy(Object.fromEntries(
+      SHARE_POLICY_KEYS.map((key) => [key, configService.get(key)]),
+    ));
   }
 
   async createShareLink(
@@ -110,9 +105,9 @@ export class SharingService {
           throw new BadRequestException("Cannot share file as folder");
         if (options.allowUpload && !file.isFolder)
           throw new BadRequestException("Only folders can allow public uploads");
-        if (!file.isFolder && file.size > this.maxShareSize)
+        if (!file.isFolder && !isPublicSizeAllowed(this.policy, Number(file.size)))
           throw new BadRequestException("File exceeds maximum shareable size");
-        if (!file.isFolder && !this.allowedShareMimeTypes.includes(file.mimeType))
+        if (!file.isFolder && !isPublicMimeAllowed(this.policy, file.mimeType))
           throw new BadRequestException("File type is not allowed for sharing");
 
         const user = await manager.withRepository(this.userRepository).findOne({ where: { id: userId } });
@@ -277,13 +272,16 @@ export class SharingService {
       if (expected.isFolder && fileId === undefined)
         releaseArchive = await this.acquirePublicArchiveSlot(expected.file);
       if (expected.password) {
-        if (!password) throw new BadRequestException("Password is required");
         const denied = await this.shareLinkRepository.manager.transaction(async (manager) => {
-          await manager.query("SET LOCAL lock_timeout = '1500ms'");
-          await manager.query("SET LOCAL statement_timeout = '5000ms'");
+          await lockDownloadOwner(manager, expected.userId);
+          const link = await lockDownloadLink(manager, expected, true, false);
+          if (link.password !== expected.password) throw unavailable();
+          const root = await validateDownloadRoot(manager, link);
+          await this.lockPublicOriginal(manager, link, root, fileId);
           assertDownloadConnected(signal);
+          if (!password) throw new BadRequestException("Password is required");
           try {
-            await this.checkSharePassword(expected, password, manager.getRepository(ShareLinkEntity));
+            await this.checkSharePassword(link, password, manager.getRepository(ShareLinkEntity));
             return null;
           } catch (error) {
             // Persist lockout increments even when password verification fails.
@@ -310,15 +308,8 @@ export class SharingService {
             return { ...archive, release: releaseArchive };
           }
 
-          let file = root;
-          if (root.isFolder) {
-            file = await lockDownloadTarget(manager, link.userId, fileId!);
-            if (file.isFolder) throw unavailable();
-            await lockVisibleDownloadPath(manager, link.userId, file.parentId, root.folderId!);
-          } else if (fileId !== undefined && fileId !== root.id) {
-            throw unavailable();
-          }
-
+          const file = await this.lockPublicOriginal(manager, link, root, fileId);
+          if (!isPublicMimeAllowed(this.policy, file.mimeType)) throw unavailable();
           let size: number;
           try {
             fd = this.storageService.openReadOnlyFileSecure(this.storageService.resolveFilePath(file));
@@ -329,6 +320,7 @@ export class SharingService {
           } catch {
             throw unavailable();
           }
+          if (!isPublicSizeAllowed(this.policy, size)) throw unavailable();
           const range = parseRangeHeader(rangeHeader, size);
           assertDownloadConnected(signal);
           if (range.type === "unsatisfiable") {
@@ -350,6 +342,20 @@ export class SharingService {
       releaseArchive?.();
       if (fd !== undefined) fs.closeSync(fd);
     }
+  }
+
+  private async lockPublicOriginal(
+    manager: EntityManager, link: ShareLinkEntity, root: FileEntity, fileId?: number,
+  ): Promise<FileEntity> {
+    if (fileId === undefined) return root;
+    if (!root.isFolder) {
+      if (fileId !== root.id) throw unavailable();
+      return root;
+    }
+    const file = await lockDownloadTarget(manager, link.userId, fileId);
+    if (file.isFolder) throw unavailable();
+    await lockVisibleDownloadPath(manager, link.userId, file.parentId, root.folderId!);
+    return file;
   }
 
   private async acquirePublicArchiveSlot(root: FileEntity): Promise<() => void> {
@@ -400,6 +406,9 @@ export class SharingService {
   ): Promise<Omit<PublicArchiveAdmission, "release">> {
     const deadline = performance.now() + PUBLIC_ZIP_TIMEOUT_MS;
     const members = await planPublicZip(manager, link.userId, root.folderId!, signal, deadline);
+    const policyIssue = publicArchiveIssue(this.policy, members);
+    if (policyIssue === "member") throw unavailable();
+    if (policyIssue === "total") throw new BadRequestException("Public archive size limit exceeded");
     const identities = new Map<PublicZipMember, PublicZipIdentity>();
     let openedMembers = 0;
     for (const member of members) {
@@ -445,7 +454,8 @@ export class SharingService {
         const file = await lockDownloadTarget(manager, link.userId, fileId);
         if (file.isFolder || file.parentId !== member.parentId ||
             file.storagePath !== member.storagePath || file.storageLocationId !== member.storageLocationId ||
-            file.relativeObjectKey !== member.relativeObjectKey || Number(file.size) !== member.size)
+            file.relativeObjectKey !== member.relativeObjectKey || Number(file.size) !== member.size ||
+            !isPublicMimeAllowed(this.policy, file.mimeType))
           throw unavailable();
         await lockVisibleDownloadPath(manager, link.userId, file.parentId, folderId);
         assertDownloadConnected(signal);

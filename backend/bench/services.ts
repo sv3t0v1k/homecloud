@@ -44,7 +44,7 @@ export interface BenchServices {
 export function buildServices(dataSource: DataSource): BenchServices {
   const configService = new ConfigService({
     STORAGE_PATH: benchStoragePath(),
-    MAX_SHARE_SIZE: 100 * 1024 * 1024,
+    MAX_SHARE_SIZE: String(100 * 1024 * 1024),
     MAX_FILE_SIZE: 0,
     MAX_TOTAL_SIZE: 10 * 1024 * 1024 * 1024,
     MAX_CHUNK_SIZE: 50 * 1024 * 1024,

@@ -12,7 +12,7 @@ import { openPublicZipMember, planPublicZip, PublicZipMember } from "./public-zi
 
 function row(id: number, parentId: number, name: string, kind = 1, key = `objects/${id}`) {
   return {
-    id, parentId, name, kind, boundedKey: true, size: "1",
+    id, parentId, name, kind, boundedKey: true, size: "1", mimeType: "text/plain",
     storagePath: "/storage/" + key, storageLocationId: null, relativeObjectKey: key,
   };
 }
@@ -107,6 +107,7 @@ it("does not query the database when cancelled or past the deadline", async () =
 
 function fixtureMember(filepath: string, size: number, name: string): PublicZipMember {
   return {
+    mimeType: "text/plain",
     folderId: null, fileId: 7, parentId: 1, logicalPath: name, isFolder: false,
     storagePath: filepath, storageLocationId: null, relativeObjectKey: null, size,
   };

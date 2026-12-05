@@ -100,10 +100,11 @@ class CompatibilityTests(unittest.TestCase):
         self.installed, self.installed_lock, _ = rendered(OLD_ROOT, 'a')
         self.candidate, self.candidate_lock, self.candidate_refs = rendered(NEW_ROOT, 'b')
 
-    def check_compose(self):
+    def check_compose(self, **kwargs):
         return compatibility.check_compose(
             self.installed, self.candidate, installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
             installed_lock=self.installed_lock, candidate_lock=self.candidate_lock,
+            **kwargs,
         )
 
     def test_append_only_history_binds_timestamp_name_and_content(self):
@@ -138,6 +139,44 @@ class CompatibilityTests(unittest.TestCase):
             NEW_ROOT + '/deploy/ingress/new-template.conf')
         self.candidate['services']['ingress']['mem_limit'] = '256m'
         self.assertEqual(self.check_compose(), self.candidate_refs)
+
+    def test_explicit_share_policy_transition(self):
+        environment = self.candidate['services']['backend']['environment']
+
+        environment.update({
+            'SHARE_MIME_POLICY': 'all',
+            'ALLOWED_SHARE_MIME_TYPES': None,
+            'MAX_SHARE_SIZE': None,
+            'MAX_PUBLIC_ARCHIVE_BYTES': None,
+        })
+
+        with self.assertRaisesRegex(
+            compatibility.Incompatible, 'SHARE_POLICY_WORKER_REQUIRED',
+        ):
+            self.check_compose()
+
+        with self.assertRaisesRegex(
+            compatibility.Incompatible, 'SHARE_POLICY_RUNTIME_CHANGED',
+        ):
+            self.check_compose(share_policy_verified=True)
+
+        options = {
+            'share_policy_verified': True,
+            'share_policy_transition': (
+                {}, {'SHARE_MIME_POLICY': 'all'},
+            ),
+        }
+
+        self.assertEqual(
+            self.check_compose(**options), self.candidate_refs,
+        )
+
+        environment['JWT_SECRET'] = 'foreign'
+
+        with self.assertRaisesRegex(
+            compatibility.Incompatible, 'COMPOSE_SERVICE_CONTRACT_CHANGED',
+        ):
+            self.check_compose(**options)
 
     def test_structural_changes_refused_before_any_host_operation(self):
         expected = {

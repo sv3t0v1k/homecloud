@@ -64,6 +64,11 @@ REASON_CODES = frozenset({
     'RESOURCE_TIME_BUDGET_EXCEEDED',
 })
 STALE_MINUTES = 30
+SHARE_POLICY_KEYS = (
+    'SHARE_MIME_POLICY', 'ALLOWED_SHARE_MIME_TYPES',
+    'MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES',
+)
+SHARE_POLICY_LABEL = 'io.homecloud.share-policy'
 MAX_BODY = 2 * 1024 * 1024
 ASSET_HOSTS = ('release-assets.githubusercontent.com', 'objects.githubusercontent.com')
 REPOSITORY = 'sv3t0v1k/homecloud'
@@ -1569,8 +1574,8 @@ def recover_transaction(config, deps):
     return True
 
 
-def load_signed_module(config, lock, name):
-    relative = 'deploy/user/' + name
+def load_signed_module(config, lock, name, directory='deploy/user'):
+    relative = directory + '/' + name
     path = Path(config['compose_project_dir']) / relative
     digest = lock['source_files'].get(relative)
     require(digest is not None, 'release does not provide the signed update module')
@@ -1691,6 +1696,303 @@ def render_release(config, deps):
         config, 'config', '--format', 'json')))
 
 
+def share_policy_values(values):
+    return {key: values[key] for key in SHARE_POLICY_KEYS
+            if key in values and values[key] is not None}
+
+
+def rendered_share_policy(project):
+    environment = project['services']['backend'].get('environment', {})
+    return share_policy_values(environment)
+
+
+def image_supports_share_policy(config, deps, reference):
+    observed = inspect_candidate_image(config, deps, reference)
+    labels = observed.get('Config', {}).get('Labels') or {}
+    version = labels.get(SHARE_POLICY_LABEL)
+    require(version in (None, '1'), 'unsupported public share policy image version')
+    return version == '1'
+
+
+def live_share_policy(config, deps):
+    container = check_output(config, deps, compose_command(config, 'ps', '-q', 'backend'))
+    require(re.fullmatch(r'[a-f0-9]{64}', container), 'expected one running backend')
+    # Keep the effective environment in memory. Report only public policy names.
+    output = check_output(config, deps, docker_prefix(config) + [
+        'inspect', '--format', '{{json .Config.Env}}', container,
+    ])
+    settings = {}
+    for item in json.loads(output):
+        require(type(item) is str, 'invalid backend runtime environment')
+        key, separator, value = item.partition('=')
+        if key in SHARE_POLICY_KEYS:
+            require(separator and key not in settings, 'duplicate backend share policy key')
+            settings[key] = value
+    return settings
+
+
+def read_share_policy_migration_choice(previous, candidate, raw):
+    require(
+        HASH.fullmatch(previous)
+        and HASH.fullmatch(candidate)
+        and previous != candidate,
+        'invalid share policy migration identity',
+    )
+
+    path = CONFIG_PATH.parent / 'share-policy-migration.json'
+
+    try:
+        approval = read_json_root(
+            path, 0o600, ROOT_GID, 4096,
+        )
+    except FileNotFoundError:
+        raise Refusal(
+            'explicit share policy migration approval required'
+        ) from None
+
+    require(
+        set(approval) == {
+            'format', 'previous', 'candidate',
+            'runtime_sha256', 'choice',
+        }
+        and approval['format'] == 'homecloud-share-policy-migration-v1'
+        and approval['previous'] == previous
+        and approval['candidate'] == candidate
+        and approval['runtime_sha256'] == hashlib.sha256(raw).hexdigest()
+        and approval['choice'] in ('preserve', 'all'),
+        'invalid or stale share policy migration approval',
+    )
+
+    return approval['choice']
+
+
+def build_share_policy_runtime(raw, expected, target):
+    require(
+        raw.endswith(b'\n')
+        and len(raw) <= 65536,
+        'invalid source runtime environment',
+    )
+
+    before = parse_runtime_values(raw)
+
+    require(
+        share_policy_values(before) == expected,
+        'source share policy changed',
+    )
+
+    require(
+        type(target) is dict
+        and set(target) <= set(SHARE_POLICY_KEYS)
+        and 'SHARE_MIME_POLICY' in target,
+        'invalid target share policy',
+    )
+
+    validate_runtime_share_policy(target)
+
+    keys = {key.encode() for key in SHARE_POLICY_KEYS}
+
+    output = [
+        line for line in raw.splitlines(keepends=True)
+        if line.partition(b'=')[0] not in keys
+    ]
+
+    for key, value in sorted(target.items()):
+        require(
+            type(value) is str,
+            'invalid target share policy value',
+        )
+
+        encoded = (
+            "'" + value + "'"
+            if '$' in value or value != value.strip()
+            else value
+        )
+
+        require(
+            decode_share_runtime_value(key, encoded) == value,
+            'invalid target runtime encoding',
+        )
+
+        output.append(
+            (key + '=' + encoded + '\n').encode()
+        )
+
+    result = b''.join(output)
+    after = parse_runtime_values(result)
+
+    require(
+        share_policy_values(after) == target,
+        'target share policy encoding mismatch',
+    )
+
+    require(
+        {k: v for k, v in before.items() if k not in SHARE_POLICY_KEYS}
+        ==
+        {k: v for k, v in after.items() if k not in SHARE_POLICY_KEYS},
+        'migration changed unrelated runtime settings',
+    )
+
+    return result
+
+
+def verify_staged_share_policy(
+    config, deps, staged, candidate, installed_render,
+    candidate_render, *, previous, discovery=False,
+):
+    raw = read_deployment_file(env_path(config), 0o600)
+    source = share_policy_values(parse_runtime_values(raw))
+
+    require(
+        source == rendered_share_policy(installed_render)
+        == live_share_policy(config, deps)
+        == rendered_share_policy(candidate_render),
+        'public share policy differs across source, running backend and staged Compose',
+    )
+
+    previous_reference = installed_render['services']['backend']['image']
+    legacy = not image_supports_share_policy(config, deps, previous_reference)
+
+    validator = load_signed_module(
+        staged, candidate, 'recovery_config.py', 'scripts',
+    )
+
+    target = source
+
+    if legacy:
+        identity = candidate['manifest_sha256']
+
+        if discovery:
+            choice = 'preserve'
+            staged['share_policy_discovery_only'] = True
+        else:
+            choice = read_share_policy_migration_choice(
+                previous, identity, raw,
+            )
+
+        staged['share_policy_transition_required'] = True
+
+        target = validator['plan_legacy_share_policy'](
+            source, choice,
+        )
+
+        staged_raw = read_deployment_file(env_path(staged), 0o600)
+
+        migrated = build_share_policy_runtime(
+            staged_raw, source, target,
+        )
+
+        write_private_file(
+            env_path(staged), migrated, 0o600, ROOT_GID,
+        )
+
+        candidate_render = render_release(staged, deps)
+
+        if not discovery:
+            staged['share_policy_approval'] = (
+                previous, identity, choice,
+            )
+    else:
+        validator['validate_share_policy'](source)
+
+    staged_raw = read_deployment_file(env_path(staged), 0o600)
+
+    require(
+        target == rendered_share_policy(candidate_render)
+        == share_policy_values(parse_runtime_values(staged_raw)),
+        'prepared public share policy differs from staged Compose',
+    )
+
+    require(
+        read_deployment_file(env_path(config), 0o600) == raw,
+        'source runtime changed during policy staging',
+    )
+
+    staged['share_policy_source'] = source
+    staged['share_policy_target'] = target
+    staged['share_policy_source_sha256'] = hashlib.sha256(raw).hexdigest()
+    staged['share_policy_target_sha256'] = hashlib.sha256(staged_raw).hexdigest()
+
+    return candidate_render
+
+
+def qualify_public_share_links(config, deps, staged, refs):
+    require(
+        not staged.get('share_policy_discovery_only'),
+        'discovery-only share policy cannot be activated',
+    )
+    source = staged.get('share_policy_source')
+    if source is None:
+        return
+
+    expected = staged['share_policy_target']
+
+    raw = read_deployment_file(env_path(config), 0o600)
+    staged_raw = read_deployment_file(env_path(staged), 0o600)
+
+    require(
+        hashlib.sha256(raw).hexdigest()
+        == staged['share_policy_source_sha256']
+        and hashlib.sha256(staged_raw).hexdigest()
+        == staged['share_policy_target_sha256'],
+        'public share runtime changed after staging',
+    )
+
+    approval = staged.get('share_policy_approval')
+
+    if approval is not None:
+        previous, candidate, choice = approval
+        require(
+            read_share_policy_migration_choice(
+                previous, candidate, raw,
+            ) == choice,
+            'public share migration approval changed',
+        )
+    reference = refs['backend']
+    require(image_supports_share_policy(config, deps, reference),
+            'candidate backend lacks the public share policy capability')
+    project = render_release(staged, deps)
+    service = project['services']['backend']
+    require(
+        source == share_policy_values(parse_runtime_values(raw))
+        and expected == share_policy_values(parse_runtime_values(staged_raw))
+        == rendered_share_policy(project) and service['image'] == reference,
+        'public share policy changed after staging',
+    )
+    network = project['networks']['app_network']['name']
+    require(network == project['name'] + '_app_network', 'unexpected public share preflight network')
+    database = service['environment']['DATABASE_URL']
+    url = urllib.parse.urlsplit(database)
+    require(url.scheme == 'postgres' and url.hostname == 'db' and url.port == 5432
+            and not url.query and not url.fragment, 'unexpected public share preflight database')
+    environment = {**compose_env(config), **expected, 'DATABASE_URL': database,
+                   'PGOPTIONS': '-c default_transaction_read_only=on'}
+    command = docker_prefix(config) + [
+        'run', '--rm', '--pull=never', '--platform=linux/amd64',
+        '--network=' + network, '--read-only', '--cap-drop=ALL',
+        '--security-opt=no-new-privileges', '--cpus=1', '--memory=256m',
+        '--user=1001:65533', '--entrypoint=node',
+    ]
+    for key in (*expected, 'DATABASE_URL', 'PGOPTIONS'):
+        command.extend(('--env', key))
+    result = deps.run(
+        command + [reference, 'dist/sharing/public-share-upgrade-preflight.js'],
+        env=environment, timeout=45,
+    )
+    require(len(result.stdout or b'') <= 65536, 'oversized public share preflight result')
+    report = json.loads(result.stdout)
+    require(type(report) is dict and set(report) == {'status', 'checked', 'affectedShareIds'}
+            and type(report['checked']) is int and report['checked'] >= 0
+            and type(report['affectedShareIds']) is list
+            and len(report['affectedShareIds']) <= 10000
+            and all(type(item) is int and 0 < item <= 2147483647
+                    for item in report['affectedShareIds'])
+            and {'compatible': 0, 'incompatible': 3, 'uncertain': 4}.get(report['status']) == result.returncode,
+            'invalid public share preflight result')
+    print('SHARE_POLICY_PREFLIGHT ' + canonical(report))
+    require(result.returncode == 0 and not report['affectedShareIds'],
+            'public share preflight refused existing links; confirm settings before retry')
+
+
 def check_candidate_order(installed, candidate, channel):
     require(
         installed['format'] == candidate['format'],
@@ -1716,7 +2018,10 @@ def check_candidate_order(installed, candidate, channel):
         )
 
 
-def stage_release(config, deps, public_der, deployment, installed, entry):
+def stage_release(
+    config, deps, public_der, deployment, installed, entry,
+    *, discovery=False,
+):
     expected = entry['manifestSha256']
     channel = active_channel(config)
 
@@ -1778,10 +2083,29 @@ def stage_release(config, deps, public_der, deployment, installed, entry):
     write_private_file(staged_env, read_deployment_file(env_path(config), 0o600))
     switch_images(staged, candidate)
     rendered = render_release(config, deps)
+    next_render = render_release(staged, deps)
+    policy_verified = set(SHARE_POLICY_KEYS) <= set(next_render['services']['backend'].get('environment', {}))
+    policy_options = {}
+
+    if policy_verified:
+        next_render = verify_staged_share_policy(
+            config, deps, staged, candidate, rendered, next_render,
+            previous=installed['manifest_sha256'],
+            discovery=discovery,
+        )
+
+        policy_options['share_policy_verified'] = True
+
+        if staged.get('share_policy_transition_required') is True:
+            policy_options['share_policy_transition'] = (
+                staged['share_policy_source'],
+                staged['share_policy_target'],
+            )
     refs = compatibility['check_compose'](
-        rendered, render_release(staged, deps), installed_root=config['compose_project_dir'],
+        rendered, next_render, installed_root=config['compose_project_dir'],
         candidate_root=staged['compose_project_dir'], installed_lock=deployment,
         candidate_lock=candidate,
+        **policy_options,
     )
     return candidate, payload, stage, staged, refs, appended
 
@@ -2516,6 +2840,89 @@ def advance_bundle(entry, step):
     write_private_file(journal_path(), canonical(entry).encode())
 
 
+def apply_bound_cutover_runtime(
+    config, entry, *, rollback=False, verify_only=False,
+):
+    directory = checkpoint_directory(entry['candidate'])
+
+    try:
+        proof = read_json_root(
+            directory / ROLLBACK_PROOF,
+            0o600, ROOT_GID, 4096,
+        )
+    except FileNotFoundError:
+        # Compatibility with transactions predating runtime binding.
+        return False
+
+    if 'candidate_runtime_sha256' not in proof:
+        return False
+
+    require(
+        set(proof) == {
+            'candidate', 'previous', 'backup_id',
+            'metadata_sha256', 'runtime_sha256',
+            'candidate_runtime_sha256',
+        }
+        and all(
+            proof[key] == entry[key]
+            for key in ('candidate', 'previous', 'backup_id')
+        )
+        and all(
+            type(proof[key]) is str and HASH.fullmatch(proof[key])
+            for key in (
+                'metadata_sha256', 'runtime_sha256',
+                'candidate_runtime_sha256',
+            )
+        ),
+        'invalid cutover runtime proof',
+    )
+
+    stage = update_work_dir(config) / entry['candidate']
+    verify_deployment_directory(stage, evidence=True)
+
+    original = read_deployment_file(
+        stage / ROLLBACK_RUNTIME, 0o600,
+    )
+
+    require(
+        hashlib.sha256(original).hexdigest() == proof['runtime_sha256'],
+        'original cutover runtime changed',
+    )
+
+    if rollback:
+        desired = original
+    else:
+        desired = read_deployment_file(
+            stage / 'runtime.env', 0o600,
+        )
+        require(
+            hashlib.sha256(desired).hexdigest()
+            == proof['candidate_runtime_sha256'],
+            'qualified candidate runtime changed',
+        )
+
+    parse_runtime_values(desired)
+
+    current = read_deployment_file(env_path(config), 0o600)
+
+    require(
+        hashlib.sha256(current).hexdigest() in (
+            proof['runtime_sha256'],
+            proof['candidate_runtime_sha256'],
+        ),
+        'active runtime changed outside cutover',
+    )
+
+    if verify_only:
+        require(current == desired, 'active runtime differs from cutover')
+    elif current != desired:
+        write_private_file(
+            env_path(config), desired, 0o600, ROOT_GID,
+        )
+
+    return True
+
+
 def activate_bundle(config, deps, public_der, entry):
     """Resume only the recorded candidate after the durable cutover boundary."""
     identity = entry['candidate']
@@ -2548,11 +2955,17 @@ def activate_bundle(config, deps, public_der, entry):
         require(candidate['manifest_sha256'] == identity, 'active deployment identity changed')
         # Preserve current runtime settings. Only the two application image pins
         # live in runtime.env, the other two are in the signed deployment.
-        switch_images(config, candidate)
+        if not apply_bound_cutover_runtime(config, entry):
+            switch_images(config, candidate)
+
         advance_bundle(entry, 'DATABASE')
 
     candidate, payload = verify_local_deployment(config, deps, public_der)
     require(candidate['manifest_sha256'] == identity, 'active deployment identity changed')
+    apply_bound_cutover_runtime(
+        config, entry, verify_only=True,
+    )
+
     if entry['step'] == 'DATABASE':
         compose(config, deps, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps',
                 '--force-recreate', '--wait', '--wait-timeout', '300', 'db')
@@ -2994,7 +3407,11 @@ def rollback_unstarted_bundle(config, deps, public_der, entry):
         'restored deployment identity changed',
     )
 
-    switch_images(config, previous)
+    if not apply_bound_cutover_runtime(
+        config, entry, rollback=True,
+    ):
+        switch_images(config, previous)
+
     assert_runtime_identity(config, previous)
 
     compose(
@@ -3674,6 +4091,7 @@ def verify_rollback_artifact(path, expected_size, expected_digest):
 
 def rollback_metadata(
     directory, previous, backup_id, *, verify_bytes=False,
+    runtime=None,
 ):
     names = rollback_names(backup_id)
 
@@ -3710,10 +4128,39 @@ def rollback_metadata(
 
     require(
         metadata.get('backup_id') == backup_id
-        and metadata.get('format_version') == '1'
+        and metadata.get('format_version') in ('1', '2')
         and metadata.get('app_version') == 'manifest:' + previous,
         'retained backup manifest mismatch',
     )
+
+    if metadata['format_version'] == '1':
+        require('share_policy' not in metadata,
+                'unexpected legacy rollback policy')
+    else:
+        policy = metadata.get('share_policy')
+        require(
+            type(policy) is dict
+            and set(policy) == {'version', 'configuration'}
+            and type(policy['version']) is int
+            and policy['version'] in (0, 1)
+            and type(policy['configuration']) is dict
+            and set(policy['configuration']) <= set(SHARE_POLICY_KEYS)
+            and all(type(value) is str
+                    for value in policy['configuration'].values()),
+            'invalid retained backup share policy',
+        )
+        require(
+            policy['version'] != 0
+            or not ({'SHARE_MIME_POLICY', 'MAX_PUBLIC_ARCHIVE_BYTES'}
+                    & set(policy['configuration'])),
+            'unsupported legacy rollback policy',
+        )
+        if runtime is not None:
+            require(
+                policy['configuration'] ==
+                share_policy_values(parse_runtime_values(runtime)),
+                'rollback runtime share policy mismatch',
+            )
 
     for role in ('db_dump', 'storage_archive'):
         path = directory / names[role]
@@ -3742,7 +4189,10 @@ def rollback_metadata(
     return digest
 
 
-def record_verified_rollback(config, identity, previous, backup_id):
+def record_verified_rollback(
+    config, identity, previous, backup_id, *,
+    candidate_runtime=None, expected_runtime=None,
+):
     """Called only after full backup and isolated SQL verification."""
 
     require(
@@ -3761,6 +4211,25 @@ def record_verified_rollback(config, identity, previous, backup_id):
         env_path(config), 0o600,
     )
 
+    if expected_runtime is not None:
+        require(
+            original_runtime == expected_runtime,
+            'source runtime changed after qualification',
+        )
+
+    if candidate_runtime is not None:
+        require(
+            read_deployment_file(stage / 'runtime.env', 0o600)
+            == candidate_runtime,
+            'candidate runtime changed after qualification',
+        )
+        parse_runtime_values(candidate_runtime)
+
+    metadata_digest = rollback_metadata(
+        directory, previous, backup_id,
+        runtime=original_runtime,
+    )
+
     write_private_file(
         stage / ROLLBACK_RUNTIME,
         original_runtime,
@@ -3770,13 +4239,16 @@ def record_verified_rollback(config, identity, previous, backup_id):
         'candidate': identity,
         'previous': previous,
         'backup_id': backup_id,
-        'metadata_sha256': rollback_metadata(
-            directory, previous, backup_id,
-        ),
+        'metadata_sha256': metadata_digest,
         'runtime_sha256': hashlib.sha256(
             original_runtime
         ).hexdigest(),
     }
+
+    if candidate_runtime is not None:
+        proof['candidate_runtime_sha256'] = hashlib.sha256(
+            candidate_runtime
+        ).hexdigest()
 
     write_private_file(
         directory / ROLLBACK_PROOF,
@@ -3891,10 +4363,17 @@ def verify_rollback_kit(
     )
 
     require(
-        set(proof) == {
-            'candidate', 'previous', 'backup_id',
-            'metadata_sha256', 'runtime_sha256',
-        }
+        set(proof) in (
+            {
+                'candidate', 'previous', 'backup_id',
+                'metadata_sha256', 'runtime_sha256',
+            },
+            {
+                'candidate', 'previous', 'backup_id',
+                'metadata_sha256', 'runtime_sha256',
+                'candidate_runtime_sha256',
+            },
+        )
         and all(
             proof[key] == entry[key]
             for key in ('candidate', 'previous', 'backup_id')
@@ -3906,16 +4385,17 @@ def verify_rollback_kit(
         'rollback proof identity mismatch',
     )
 
+    runtime = read_deployment_file(
+        stage / ROLLBACK_RUNTIME, 0o600,
+    )
+
     require(
         rollback_metadata(
             directory, entry['previous'], entry['backup_id'],
             verify_bytes=verify_bytes,
+            runtime=runtime,
         ) == proof['metadata_sha256'],
         'rollback proof metadata changed',
-    )
-
-    runtime = read_deployment_file(
-        stage / ROLLBACK_RUNTIME, 0o600,
     )
 
     require(
@@ -3923,6 +4403,16 @@ def verify_rollback_kit(
         == proof['runtime_sha256'],
         'previous runtime identity changed',
     )
+
+    if 'candidate_runtime_sha256' in proof:
+        require(
+            type(proof['candidate_runtime_sha256']) is str
+            and HASH.fullmatch(proof['candidate_runtime_sha256'])
+            and hashlib.sha256(
+                read_deployment_file(stage / 'runtime.env', 0o600)
+            ).hexdigest() == proof['candidate_runtime_sha256'],
+            'retained candidate runtime changed',
+        )
 
     previous, _ = verify_local_deployment(
         dict(
@@ -4225,6 +4715,10 @@ def finish_completed_bundle(config, deps, public_der, entry):
 
 
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
+    require(
+        not staged.get('share_policy_discovery_only'),
+        'discovery-only share policy cannot be activated',
+    )
     identity = candidate['manifest_sha256']
     previous = installed['manifest_sha256']
 
@@ -4294,6 +4788,20 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             'homecloud_db_' + backup['backup_id'] + '.sql.gz'
         )
 
+        qualified_runtime = None
+        original_runtime = None
+
+        if staged.get('share_policy_source') is not None:
+            original_runtime = read_deployment_file(
+                env_path(config), 0o600,
+            )
+            qualified_runtime = read_deployment_file(
+                env_path(staged), 0o600,
+            )
+
+        # Check existing public links while writers remain stopped.
+        qualify_public_share_links(config, deps, staged, refs)
+
         # Re-measure after the writers have stopped.
         db_bytes = database_size(config, deps)
 
@@ -4312,6 +4820,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
         record_verified_rollback(
             config, identity, previous, backup['backup_id'],
+            candidate_runtime=qualified_runtime,
+            expected_runtime=original_runtime,
         )
 
         measurement = {
@@ -4451,7 +4961,9 @@ def refresh_release_candidate(deps):
                 receipt['status'] = 'current'
             else:
                 lock, _, _, staged, refs, appended = stage_release(
-                    config, deps, key, deployment, installed, entry)
+                    config, deps, key, deployment, installed, entry,
+                    discovery=True,
+                )
                 # Discovery verifies signed deployment metadata.
                 # OCI download and PostgreSQL runtime qualification
                 # require an explicit installation request.
@@ -4575,8 +5087,60 @@ def install(deps):
         release_operation_locks(lock_fds)
 
 
+def decode_share_runtime_value(key, value):
+    quoted = value.startswith("'") and value.endswith("'")
+    if quoted:
+        value = value[1:-1]
+
+    require(
+        quoted or ('$' not in value and value == value.strip()),
+        'invalid recovery runtime environment: ' + key,
+    )
+
+    if key == 'SHARE_MIME_POLICY':
+        valid = value in ('all', 'allowlist')
+    elif key == 'ALLOWED_SHARE_MIME_TYPES':
+        component = r'[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}'
+        valid = all(
+            re.fullmatch(component + '/' + component, item.strip(' '))
+            is not None
+            for item in value.split(',')
+        )
+    else:
+        digits = value.lstrip('0')
+        maximum = '9007199254740991'
+        valid = bool(
+            re.fullmatch(r'[0-9]+', value)
+            and digits
+            and (
+                len(digits) < len(maximum)
+                or len(digits) == len(maximum) and digits <= maximum
+            )
+        )
+
+    require(valid, 'invalid recovery runtime environment: ' + key)
+    return value
+
+
+def validate_runtime_share_policy(values):
+    settings = share_policy_values(values)
+    mode = settings.get(
+        'SHARE_MIME_POLICY',
+        'allowlist' if 'ALLOWED_SHARE_MIME_TYPES' in settings else 'all',
+    )
+    require(
+        (mode == 'allowlist') == ('ALLOWED_SHARE_MIME_TYPES' in settings),
+        'invalid recovery runtime environment: conflicting share policy',
+    )
+
+
 def read_runtime_values(config):
-    raw = read_deployment_file(env_path(config), 0o600)
+    return parse_runtime_values(
+        read_deployment_file(env_path(config), 0o600)
+    )
+
+
+def parse_runtime_values(raw):
 
     require(len(raw) <= 65536, 'runtime.env too large')
 
@@ -4591,8 +5155,12 @@ def read_runtime_values(config):
         require(key not in values,
                 'duplicate runtime environment key: ' + key)
 
-        values[key] = value.strip()
+        values[key] = (
+            decode_share_runtime_value(key, value)
+            if key in SHARE_POLICY_KEYS else value.strip()
+        )
 
+    validate_runtime_share_policy(values)
     return values
 
 
@@ -4939,18 +5507,26 @@ def verify_recovery_runtime(config, public_der, *, signed_updates=False):
 
         require(
             sep == '='
-            and key in RECOVERY_RUNTIME_KEYS
             and key not in values
-            and re.fullmatch(
-                r'[A-Za-z0-9_./:@=+,-]+', value
-            ) is not None,
+            and (
+                key in SHARE_POLICY_KEYS
+                or key in RECOVERY_RUNTIME_KEYS
+                and re.fullmatch(
+                    r'[A-Za-z0-9_./:@=+,-]+', value
+                ) is not None
+            ),
             'invalid recovery runtime environment',
         )
 
-        values[key] = value
+        values[key] = (
+            decode_share_runtime_value(key, value)
+            if key in SHARE_POLICY_KEYS else value
+        )
+
+    validate_runtime_share_policy(values)
 
     require(
-        set(values) == RECOVERY_RUNTIME_KEYS,
+        RECOVERY_RUNTIME_KEYS.issubset(values),
         'incomplete recovery runtime environment',
     )
 
@@ -5679,13 +6255,111 @@ def recovery_admission(deps):
 
 
 
+
+def approve_share_policy_migration(deps, choice):
+    require(os.geteuid() == 0, 'requires root')
+    require(choice in ('preserve', 'all'),
+            'invalid share policy migration choice')
+
+    config = load_config()
+    descriptors = acquire_operation_locks()
+
+    try:
+        assert_no_foreign_operation()
+        require(
+            not journal_exists()
+            and not checkpoint_intent().exists()
+            and not (BASE_DIR / 'inbox' / 'request.json').exists(),
+            'another update is awaiting reconciliation',
+        )
+
+        receipt = BASE_DIR / 'status' / 'current.json'
+        if receipt.exists():
+            status = read_json_root(receipt, 0o640, GID, 4096)
+            require(
+                status.get('status') in ('INSTALLED', 'STOP'),
+                'update requires reconciliation',
+            )
+
+        key = load_public_key()
+        installed, _ = read_installed_lock()
+        deployment, _ = verify_local_deployment(config, deps, key)
+        check_deployment_compatibility(deployment, installed)
+
+        project, _ = verify_recovery_runtime(
+            config, key, signed_updates=True,
+        )
+        verify_recovery_services(config, deps, installed, project)
+
+        compatibility = load_signed_module(
+            config, deployment, 'update-compatibility.py',
+        )
+        check_applied_history(config, deps, compatibility, installed)
+
+        catalog = load_release_catalog(config, deps, key, deployment)
+        entry = highest_release(catalog, installed)
+        require(entry is not None, 'no signed update candidate')
+
+        candidate, _, _, staged, _, _ = stage_release(
+            config, deps, key, deployment, installed, entry,
+            discovery=True,
+        )
+
+        require(
+            staged.get('share_policy_discovery_only') is True,
+            'candidate does not require legacy policy migration',
+        )
+
+        validator = load_signed_module(
+            staged, candidate, 'recovery_config.py', 'scripts',
+        )
+
+        validator['plan_legacy_share_policy'](
+            staged['share_policy_source'], choice,
+        )
+
+        raw = read_deployment_file(env_path(config), 0o600)
+        digest = hashlib.sha256(raw).hexdigest()
+
+        require(
+            digest == staged['share_policy_source_sha256'],
+            'runtime changed during migration approval',
+        )
+
+        approval = {
+            'format': 'homecloud-share-policy-migration-v1',
+            'previous': installed['manifest_sha256'],
+            'candidate': candidate['manifest_sha256'],
+            'runtime_sha256': digest,
+            'choice': choice,
+        }
+
+        write_private_file(
+            CONFIG_PATH.parent / 'share-policy-migration.json',
+            canonical(approval).encode(),
+            0o600,
+            ROOT_GID,
+        )
+
+        print('SHARE_POLICY_MIGRATION_APPROVED '
+              + candidate['manifest_sha256'] + ' ' + choice)
+
+    finally:
+        release_operation_locks(descriptors)
+
+
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'migrate', 'resume',
+                                        'approve-share-policy',
                                         'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
+
+    if args.mode == 'approve-share-policy':
+        approve_share_policy_migration(deps, args.generation)
+        return
 
     if args.mode == 'migrate':
         require(args.generation is not None, 'migration requires a verified bundle directory')

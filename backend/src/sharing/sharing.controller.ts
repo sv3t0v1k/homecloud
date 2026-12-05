@@ -23,6 +23,7 @@ import { IsOptional, IsString, MaxLength } from "class-validator";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { attachmentContentDisposition } from "../common/content-disposition";
 import { SharingService } from "./sharing.service";
+import { publicAttachmentMime } from "./public-share-policy";
 import { browserDownloadErrorLocation } from "./browser-download-redirect";
 import { ShareLinkEntity } from "../entities/share-link.entity";
 import { CreateShareDto } from "./dtos/create-share.dto";
@@ -165,10 +166,8 @@ export class SharingController {
       }
 
       const { file, size } = admission;
-      const mime = file.mimeType;
       const baseHeaders = {
-        "Content-Type": mime && /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(mime)
-          ? mime : "application/octet-stream",
+        "Content-Type": publicAttachmentMime(file.mimeType),
         "Content-Disposition": attachmentContentDisposition(file.name),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",

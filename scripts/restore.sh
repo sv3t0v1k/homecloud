@@ -36,7 +36,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-SUPPORTED_FORMAT_VERSIONS="1"
+SUPPORTED_FORMAT_VERSIONS="1 2"
 CORE_TABLE_NAMES="users files folders share_links upload_sessions refresh_tokens migrations"
 
 # ---------------------------------------------------------------------------
@@ -785,6 +785,14 @@ fi
 # A14 — Resolve + validate Docker storage volume
 resolve_storage_volume || die "Could not resolve Docker storage volume"
 
+assert_restore_share_policy() {
+  python3 -B "$SCRIPT_DIR/recovery_storage.py" verify-restore-share-policy \
+    "$LATEST_META" "$EXPECTED_META_SHA256" || die "Restore share policy compatibility refused"
+}
+
+assert_restore_share_policy
+log "  Backup share policy compatibility: OK"
+
 # A15 — Verify backend image exists
 BACKEND_IMAGE=$(recovery_storage_image "$BACKEND_IMAGE") \
   || die "Backend image must be local and match the actual backend container"
@@ -1046,6 +1054,8 @@ validate_restored_database current
 
 echo "[6/6] Reconciling DB and storage..."
 
+# Revalidate policy before completion lifts the application write inhibitor.
+assert_restore_share_policy
 python3 -B "$RESTORE_MAINTENANCE" complete "$RESTORE_TOKEN" \
   || die "Restore verification failed; maintenance retained"
 

@@ -17,6 +17,8 @@ import { StorageLocationEntity } from "../entities/storage-location.entity";
 import { UserEntity } from "../entities/user.entity";
 import { StorageService } from "../storage/storage.service";
 import { SharingService } from "./sharing.service";
+import { parsePublicSharePolicy } from "./public-share-policy";
+import { inspectPublicShareUpgrade } from "./public-share-upgrade-preflight";
 
 // A fresh schema in the explicitly designated test database is the only target.
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -96,23 +98,22 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
       bcrypt.hash("original-fixture-password", 4),
       bcrypt.hash("replacement-fixture-password", 4),
     ]);
-    const config = new ConfigService({
-      PUBLIC_SHARE_MIME_POLICY: "allowlist",
-      ALLOWED_SHARE_MIME_TYPES: "application/octet-stream,text/plain",
-      MAX_SHARE_SIZE: "100000",
-    });
+    usePolicy({ ALLOWED_SHARE_MIME_TYPES: "application/octet-stream,text/plain", MAX_SHARE_SIZE: "100000" });
+  }, 30_000);
+
+  function usePolicy(config: Record<string, string>) {
     service = new SharingService(
       db.getRepository(ShareLinkEntity),
       db.getRepository(FileEntity),
       db.getRepository(UserEntity),
-      config,
+      new ConfigService(config),
       {
         resolveFilePath: (file: FileEntity) => file.storagePath,
         ensureWithinStorageRoot: (filePath: string) => filePath,
         openReadOnlyFileSecure: openFile,
       } as unknown as StorageService,
     );
-  }, 30_000);
+  }
 
   afterAll(async () => {
     try {
@@ -124,6 +125,7 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
   });
 
   beforeEach(async () => {
+    usePolicy({ ALLOWED_SHARE_MIME_TYPES: "application/octet-stream,text/plain", MAX_SHARE_SIZE: "100000" });
     openFile.mockClear();
     await db.query(`TRUNCATE share_links, refresh_tokens, files, folders, users, storage_locations RESTART IDENTITY`);
     await db.getRepository(StorageLocationEntity).insert({
@@ -279,6 +281,166 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
       expect((await getShare()).failedAttempts).toBe(0);
     },
   );
+
+  it.each([undefined, "all"])("uses the universal MIME default with mode %s", async (mode) => {
+    usePolicy(mode === undefined ? {} : { SHARE_MIME_POLICY: mode });
+    for (const mime of ["application/octet-stream", "video/mp4", "audio/mpeg",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/html",
+      "image/svg+xml", null, "invalid type"]) {
+      await db.query('UPDATE files SET "mimeType"=$1 WHERE id=$2', [mime, memberId]);
+      const link = await service.createShareLink(ownerId, memberId, {});
+      closeAdmission(await admit({ token: link.token }));
+    }
+    await db.query('UPDATE files SET size=104857601 WHERE id=$1', [memberId]);
+    await expect(service.createShareLink(ownerId, memberId, {})).resolves.toMatchObject({ fileId: memberId });
+  });
+
+  it("checks MIME on old links, including individual children and a mixed ZIP", async () => {
+    const folderToken = `${token}-folder`;
+    await insertShare();
+    await insertShare({ token: folderToken, isFolder: true, fileId: sharedRootMirrorId });
+    const nestedRelayPath = path.join(temporaryRoot, "allowed.txt");
+    fs.writeFileSync(nestedRelayPath, original);
+    await db.query(
+      `INSERT INTO files (id,name,"userId","parentId","mimeType","storagePath","storageLocationId","relativeObjectKey",size)
+       VALUES (40,'allowed.txt',$1,$2,'text/plain',$3,$4,'allowed.txt',$5)`,
+      [ownerId, nestedId, nestedRelayPath, storageId, original.length],
+    );
+    usePolicy({ SHARE_MIME_POLICY: "allowlist", ALLOWED_SHARE_MIME_TYPES: "text/plain" });
+    await expectDenied(admit(), NotFoundException);
+    await expectDenied(admit({ token: folderToken, fileId: memberId }), NotFoundException);
+    await expectDenied(admit({ token: folderToken }), NotFoundException);
+    expect(await count()).toBe(0);
+    expect(Number((await db.getRepository(ShareLinkEntity).findOneByOrFail({ token: folderToken })).downloadCount)).toBe(0);
+    closeAdmission(await admit({ token: folderToken, fileId: 40 }));
+  });
+
+  it("uses the original FD size even for a shorter Range and bounds ZIP totals independently", async () => {
+    const folderToken = `${token}-folder`;
+    await insertShare();
+    await insertShare({ token: folderToken, isFolder: true, fileId: sharedRootMirrorId });
+    usePolicy({ MAX_SHARE_SIZE: "6", MAX_PUBLIC_ARCHIVE_BYTES: "6" });
+    closeAdmission(await admit({ rangeHeader: "bytes=0-0" }));
+    closeAdmission(await admit({ token: folderToken }));
+    usePolicy({ MAX_SHARE_SIZE: "5", MAX_PUBLIC_ARCHIVE_BYTES: "6" });
+    await db.query('UPDATE files SET size=1 WHERE id=$1', [memberId]);
+    await expectDenied(admit({ rangeHeader: "bytes=0-0" }), NotFoundException);
+    expect(await count()).toBe(1);
+    await db.query('UPDATE files SET size=6 WHERE id=$1', [memberId]);
+    usePolicy({ MAX_PUBLIC_ARCHIVE_BYTES: "5" });
+    await expect(admit({ token: folderToken })).rejects.toMatchObject({ status: 400 });
+    expect(Number((await db.getRepository(ShareLinkEntity).findOneByOrFail({ token: folderToken })).downloadCount)).toBe(1);
+  });
+
+  it("reports impacted existing folder links before upgrade without touching their tokens or counters", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true, downloadCount: 1, password: oldHash });
+    const old = await getShare();
+    const inspect = (config: Record<string, string>) => db.manager.transaction("REPEATABLE READ", (manager) =>
+      inspectPublicShareUpgrade(manager, parsePublicSharePolicy(config)),
+    );
+    await expect(inspect({ MAX_PUBLIC_ARCHIVE_BYTES: "6" })).resolves.toEqual({
+      status: "compatible", checked: 1, affectedShareIds: [],
+    });
+    await expect(inspect({ MAX_PUBLIC_ARCHIVE_BYTES: "5" })).resolves.toEqual({
+      status: "incompatible", checked: 1, affectedShareIds: [old.id],
+    });
+    await expect(inspect({ ALLOWED_SHARE_MIME_TYPES: "text/plain" })).resolves.toEqual({
+      status: "incompatible", checked: 1, affectedShareIds: [old.id],
+    });
+    const current = await getShare();
+    expect(current).toMatchObject({ token: old.token, password: old.password, downloadCount: old.downloadCount });
+  });
+
+  it("reports affected direct links before policy migration without modifying them", async () => {
+    await insertShare({ password: oldHash, downloadCount: 1 });
+    const old = await getShare();
+
+    const inspect = (config: Record<string, string>) =>
+      db.manager.transaction("REPEATABLE READ", (manager) =>
+        inspectPublicShareUpgrade(manager, parsePublicSharePolicy(config)),
+      );
+
+    await expect(inspect({})).resolves.toEqual({
+      status: "compatible",
+      checked: 1,
+      affectedShareIds: [],
+    });
+
+    const restrictedPolicies: Record<string, string>[] = [
+      { ALLOWED_SHARE_MIME_TYPES: "text/plain" },
+      { MAX_SHARE_SIZE: "5" },
+    ];
+
+    for (const config of restrictedPolicies) {
+      await expect(inspect(config)).resolves.toEqual({
+        status: "incompatible",
+        checked: 1,
+        affectedShareIds: [old.id],
+      });
+    }
+
+    await expect(inspect({ MAX_SHARE_SIZE: "6" })).resolves.toEqual({
+      status: "compatible",
+      checked: 1,
+      affectedShareIds: [],
+    });
+
+    expect(await getShare()).toMatchObject({
+      token: old.token,
+      password: old.password,
+      downloadCount: old.downloadCount,
+    });
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("excludes already hidden or revoked direct links from the policy scan", async () => {
+    await insertShare();
+
+    const inspect = () =>
+      db.manager.transaction("REPEATABLE READ", (manager) =>
+        inspectPublicShareUpgrade(manager, parsePublicSharePolicy({
+          ALLOWED_SHARE_MIME_TYPES: "text/plain",
+        })),
+      );
+
+    await db.query(
+      'UPDATE folders SET "isDeleted" = true WHERE id=$1',
+      [outerId],
+    );
+
+    await expect(inspect()).resolves.toEqual({
+      status: "compatible",
+      checked: 0,
+      affectedShareIds: [],
+    });
+
+    await db.query(
+      'UPDATE folders SET "isDeleted" = false WHERE id=$1',
+      [outerId],
+    );
+
+    await db.getRepository(ShareLinkEntity).update(
+      { token }, { isActive: false },
+    );
+
+    await expect(inspect()).resolves.toEqual({
+      status: "compatible",
+      checked: 0,
+      affectedShareIds: [],
+    });
+  });
+
+  it("uses the same denial for a hidden protected link with every password state", async () => {
+    await insertShare({ password: oldHash });
+    await db.query('UPDATE folders SET "isDeleted" = true WHERE id=$1', [outerId]);
+    const denial = { status: 404, message: "Share link not found or expired" };
+    for (const password of [undefined, "incorrect", "original-fixture-password"]) {
+      await expect(admit({ password })).rejects.toMatchObject(denial);
+    }
+    expect((await getShare()).failedAttempts).toBe(0);
+    expect(await count()).toBe(0);
+    expect(openFile).not.toHaveBeenCalled();
+  });
 
   it("keeps the successful password reset on a folder scope denial", async () => {
     await insertShare({ fileId: sharedRootMirrorId, isFolder: true, password: oldHash, failedAttempts: 2 });
