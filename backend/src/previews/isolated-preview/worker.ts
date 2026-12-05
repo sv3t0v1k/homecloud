@@ -1,0 +1,209 @@
+import { createServer, Socket } from "node:net";
+import { chmod, lstat, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { assertPreviewSandbox } from "./sandbox";
+import {
+  assertPreviewPng, DEADLINE_MS, INPUT_LIMIT, OUTPUT_LIMIT,
+  PREVIEW_SOCKET, previewDemuxer, previewHeader, exactBytes,
+} from "./contract";
+
+const DECODERS = "png,mjpeg,webp,gif,h264,hevc,vp8,vp9,av1,libdav1d,mpeg4";
+
+// Только два фиксированных executable. stderr игнорируется: медиа может содержать секретоподобные строки.
+async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args: string[],
+  limit: number, signal: AbortSignal): Promise<Buffer> {
+  if (signal.aborted) throw new Error("Preview unavailable");
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, {
+      cwd: "/tmp", env: { PATH: "/usr/bin:/bin", LANG: "C", HOME: "/tmp" },
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let size = 0;
+    let failed = false;
+    const chunks: Buffer[] = [];
+    const stop = () => {
+      failed = true;
+      // FFmpeg не использует shell. Отдельная process group покрывает также его потомков.
+      if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } }
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+    child.stdout.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) stop();
+      else if (!failed) chunks.push(chunk);
+    });
+    child.on("error", () => { failed = true; });
+    // Слот не освобождается до закрытия процесса и всех его pipe.
+    child.on("close", code => {
+      signal.removeEventListener("abort", stop);
+      if (failed || code !== 0 || signal.aborted) reject(new Error("Preview unavailable"));
+      else resolve(Buffer.concat(chunks));
+    });
+  });
+}
+
+async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
+  const demuxer = previewDemuxer(data);
+  const directory = await mkdtemp("/tmp/hc-preview-");
+  try {
+    await chmod(directory, 0o700);
+    const input = `${directory}/input`;
+    await writeFile(input, data, { mode: 0o600, flag: "wx" });
+    const inputOptions = [
+      "-protocol_whitelist", "file", "-format_whitelist", demuxer,
+      "-codec_whitelist", DECODERS, "-probesize", "5242880", "-analyzeduration", "1000000",
+      "-max_alloc", "33554432", "-threads", "1", "-f", demuxer,
+    ];
+    const metadata = JSON.parse((await command("/usr/bin/ffprobe", [
+      "-v", "error", ...inputOptions, "-select_streams", "v:0",
+      "-show_entries", "stream=width,height,codec_name", "-of", "json", input,
+    ], 16 * 1024, signal)).toString("utf8")) as {
+      streams?: Array<{ width?: number; height?: number }>;
+    };
+    const stream = metadata.streams?.[0];
+    const width = stream?.width ?? 0;
+    const height = stream?.height ?? 0;
+    if (!Number.isInteger(width) || !Number.isInteger(height) ||
+      width < 1 || height < 1 || width > 4096 || height > 2304) {
+      throw new Error("Preview unavailable");
+    }
+    const output = await command("/usr/bin/ffmpeg", [
+      "-nostdin", "-hide_banner", "-v", "error", "-xerror", ...inputOptions,
+      "-max_pixels", "9437184", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
+      "-frames:v", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
+      "-vf", "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1",
+      "-threads", "1", "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
+    ], OUTPUT_LIMIT, signal);
+    assertPreviewPng(output);
+    return output;
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+type Job = { socket: Socket; controller: AbortController; timer: ReturnType<typeof setTimeout>; running: boolean };
+
+export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> {
+  await assertPreviewSandbox();
+  process.umask(0o077);
+  try {
+    const old = await lstat(PREVIEW_SOCKET);
+    if (!old.isSocket() || old.uid !== process.getuid?.()) throw new Error("Unsafe IPC socket");
+    await unlink(PREVIEW_SOCKET);
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error;
+  }
+  let active = 0;
+  let closing = false;
+  const pending: Job[] = [];
+  const jobs = new Set<Job>();
+  const running = new Set<Promise<void>>();
+  const schedule = () => {
+    while (!closing && active < 2 && pending.length) {
+      const job = pending.shift()!;
+      if (job.controller.signal.aborted) continue;
+      job.running = true;
+      active++;
+      const work = serve(job).finally(() => {
+        clearTimeout(job.timer);
+        jobs.delete(job);
+        active--;
+        running.delete(work);
+        schedule();
+      });
+      running.add(work);
+    }
+  };
+  const serve = async (job: Job): Promise<void> => {
+    const { socket, controller } = job;
+    try {
+      const data = await receive(socket, controller.signal);
+      const output = await render(data, controller.signal);
+      if (!controller.signal.aborted && !socket.destroyed) {
+        // Медленный получатель удерживает слот и полный deadline до закрытия IPC.
+        await new Promise<void>(resolve => {
+          socket.once("close", resolve);
+          socket.end(Buffer.concat([previewHeader("HCR1", output.length), output]));
+        });
+      }
+    } catch { socket.destroy(); }
+  };
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    socket.on("error", () => {});
+    socket.pause();
+    if (closing || jobs.size >= 10) { socket.destroy(); return; }
+    const controller = new AbortController();
+    const job: Job = {
+      socket, controller, running: false,
+      timer: setTimeout(() => { controller.abort(); socket.destroy(); }, DEADLINE_MS),
+    };
+    jobs.add(job);
+    socket.on("close", () => {
+      controller.abort();
+      if (!job.running) {
+        clearTimeout(job.timer);
+        const index = pending.indexOf(job);
+        if (index >= 0) pending.splice(index, 1);
+        jobs.delete(job);
+      }
+    });
+    pending.push(job);
+    schedule();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(PREVIEW_SOCKET, () => { server.off("error", reject); resolve(); });
+  });
+  await chmod(PREVIEW_SOCKET, 0o600);
+  return {
+    async close() {
+      closing = true;
+      for (const job of jobs) { job.controller.abort(); job.socket.destroy(); }
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await Promise.all(running);
+      // net.Server удаляет собственный Unix socket при закрытии listener.
+    },
+  };
+}
+
+function receive(socket: Socket, signal: AbortSignal): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let header = Buffer.alloc(0);
+    let data: Buffer | undefined;
+    let offset = 0;
+    const cleanup = () => {
+      socket.off("data", onData); socket.off("end", onEnd); socket.off("close", fail);
+      signal.removeEventListener("abort", fail);
+    };
+    const fail = () => { cleanup(); reject(new Error("Preview unavailable")); };
+    const onData = (chunk: Buffer) => {
+      if (header.length < 8) {
+        const needed = 8 - header.length;
+        header = Buffer.concat([header, chunk.subarray(0, needed)]);
+        chunk = chunk.subarray(needed);
+        if (header.length < 8) return;
+        const length = header.readUInt32BE(4);
+        if (!exactBytes(header, 0, "HCP1") || length < 1 || length > INPUT_LIMIT) return fail();
+        data = Buffer.alloc(length);
+      }
+      if (!data || offset + chunk.length > data.length) return fail();
+      chunk.copy(data, offset);
+      offset += chunk.length;
+    };
+    const onEnd = () => {
+      if (!data || offset !== data.length) return fail();
+      cleanup(); resolve(data);
+    };
+    socket.on("data", onData); socket.on("end", onEnd); socket.on("close", fail);
+    signal.addEventListener("abort", fail, { once: true });
+    if (signal.aborted || socket.destroyed) fail();
+    else socket.resume();
+  });
+}
+
+if (require.main === module) {
+  void startPreviewWorker().then(worker => {
+    const stop = () => { void worker.close().then(() => process.exit(0), () => process.exit(1)); };
+    process.once("SIGTERM", stop); process.once("SIGINT", stop);
+  }).catch(() => { console.error("Preview worker unavailable"); process.exit(1); });
+}
