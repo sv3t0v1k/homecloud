@@ -4766,6 +4766,40 @@ def finish_completed_bundle(config, deps, public_der, entry):
     )
 
 
+
+def refresh_bound_runtime_launcher(config, deployment):
+    relative = 'deploy/user/update-worker.py'
+    active = Path(config['compose_project_dir']) / relative
+
+    require(
+        Path(__file__) == active,
+        'runtime binding requires the active signed worker',
+    )
+
+    payload = read_deployment_file(active, 0o644)
+
+    require(
+        hashlib.sha256(payload).hexdigest()
+        == deployment['source_files'].get(relative),
+        'signed launcher source changed',
+    )
+
+    verify_deployment_parents(WORKER_PATH.parent)
+    verify_deployment_directory(WORKER_PATH.parent)
+
+    current = read_deployment_file(WORKER_PATH, 0o700)
+
+    if current != payload:
+        write_private_file(
+            WORKER_PATH, payload, 0o700, ROOT_GID,
+        )
+
+    require(
+        read_deployment_file(WORKER_PATH, 0o700) == payload,
+        'signed launcher refresh failed',
+    )
+
+
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
     require(
         not staged.get('share_policy_discovery_only'),
@@ -4775,6 +4809,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
     previous = installed['manifest_sha256']
 
     try:
+        if staged.get('share_policy_source') is not None:
+            refresh_bound_runtime_launcher(config, deployment)
+
         # Load the exact signed validation implementation before
         # maintenance. A missing resource contract cannot stop writers.
         validate_db = load_signed_module(
