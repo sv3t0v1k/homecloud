@@ -1,4 +1,4 @@
-import { NotFoundException } from "@nestjs/common";
+import { HttpException, NotFoundException } from "@nestjs/common";
 import { SharingController } from "./sharing.controller";
 
 it("returns 416 from the transaction result without reopening the file in the controller", async () => {
@@ -51,4 +51,35 @@ it("closes a descriptor returned after the HTTP client disconnected", async () =
   await controller.downloadShare("token", { password: "" }, response as never);
   expect(response.set).not.toHaveBeenCalled();
   expect(() => fs.fstatSync(fd)).toThrow(/EBADF/);
+});
+
+
+it("releases the public ZIP slot if the browser disconnects before streaming starts", async () => {
+  const { EventEmitter } = await import("node:events");
+  const release = jest.fn();
+  const response = Object.assign(new EventEmitter(), { set: jest.fn() });
+  const service = {
+    admitPublicDownload: jest.fn().mockImplementation(async () => {
+      response.emit("close");
+      return { kind: "archive", release };
+    }),
+    streamAdmittedPublicArchive: jest.fn(),
+  };
+  const controller = new SharingController(service as never);
+  await controller.downloadShare("token", { password: "" }, response as never);
+  expect(service.streamAdmittedPublicArchive).not.toHaveBeenCalled();
+  expect(release).toHaveBeenCalledTimes(1);
+});
+
+it("returns the ZIP saturation status to the native browser form", async () => {
+  const { EventEmitter } = await import("node:events");
+  const response = Object.assign(new EventEmitter(), { set: jest.fn(), redirect: jest.fn() });
+  const controller = new SharingController({
+    admitPublicDownload: jest.fn().mockRejectedValue(new HttpException("Archive server is busy", 429)),
+  } as never);
+  await expect(controller.downloadShare("token", { password: "", browserDownload: "1" }, response as never, {
+    is: () => "application/x-www-form-urlencoded",
+    headers: { accept: "text/html" },
+  } as never)).rejects.toMatchObject({ status: 429 });
+  expect(response.redirect).not.toHaveBeenCalled();
 });

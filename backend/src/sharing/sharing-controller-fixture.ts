@@ -45,6 +45,7 @@ export function controllerDownloadFixture<T extends FixtureService>(
         await service.incrementFolderArchiveDownloadCount!(token);
         const plan: PublicArchiveAdmission = {
           kind: "archive", name: `${share.file.name || "folder"}.zip`, members,
+          release() {},
           async openFile() { throw new Error("Unused transport fixture method"); },
         };
         archiveSources.set(plan, share);

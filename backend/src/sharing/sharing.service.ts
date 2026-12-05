@@ -1,4 +1,5 @@
 import { Writable } from "stream";
+import { finished } from "node:stream/promises";
 import * as fs from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import * as path from "path";
@@ -7,6 +8,8 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  HttpException,
+  HttpStatus,
   Logger,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
@@ -45,9 +48,12 @@ import {
 } from "./public-zip-plan";
 
 
+const MAX_ACTIVE_PUBLIC_ARCHIVES = 2;
+
 @Injectable()
 export class SharingService {
   private readonly logger = new Logger(SharingService.name);
+  private activePublicArchives = 0;
   private readonly maxShareSize: number;
   private readonly allowedShareMimeTypes: string[];
 
@@ -283,6 +289,7 @@ export class SharingService {
     assertDownloadConnected(signal);
 
     let fd: number | undefined;
+    let releaseArchive: (() => void) | undefined;
     try {
       const admission = await this.shareLinkRepository.manager.transaction(
         "READ COMMITTED", async (manager): Promise<AuthorizedDownload> => {
@@ -293,9 +300,11 @@ export class SharingService {
           assertDownloadConnected(signal);
 
           if (root.isFolder && fileId === undefined) {
+            await this.checkPublicDownloadPolicy(manager, link, signal, false);
+            releaseArchive = this.acquirePublicArchiveSlot();
             const archive = await this.preparePublicArchive(manager, link, root, signal);
             await this.checkPublicDownloadPolicy(manager, link, signal, true);
-            return archive;
+            return { ...archive, release: releaseArchive };
           }
 
           let file = root;
@@ -329,12 +338,26 @@ export class SharingService {
       );
       // Transfer ownership only after the transaction manager confirms COMMIT.
       if (admission.kind === "file") fd = undefined;
+      if (admission.kind === "archive") releaseArchive = undefined;
       return admission;
     } catch (error) {
       return throwDownloadError(error);
     } finally {
+      releaseArchive?.();
       if (fd !== undefined) fs.closeSync(fd);
     }
+  }
+
+  private acquirePublicArchiveSlot(): () => void {
+    if (this.activePublicArchives >= MAX_ACTIVE_PUBLIC_ARCHIVES)
+      throw new HttpException("Archive server is busy", HttpStatus.TOO_MANY_REQUESTS);
+    this.activePublicArchives++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activePublicArchives--;
+    };
   }
 
   private async checkPublicDownloadPolicy(
@@ -366,7 +389,7 @@ export class SharingService {
 
   private async preparePublicArchive(
     manager: EntityManager, link: ShareLinkEntity, root: FileEntity, signal?: AbortSignal,
-  ): Promise<PublicArchiveAdmission> {
+  ): Promise<Omit<PublicArchiveAdmission, "release">> {
     const deadline = performance.now() + PUBLIC_ZIP_TIMEOUT_MS;
     const members = await planPublicZip(manager, link.userId, root.folderId!, signal, deadline);
     const identities = new Map<PublicZipMember, PublicZipIdentity>();
@@ -460,7 +483,7 @@ export class SharingService {
   }
 
   async streamAdmittedPublicArchive(plan: PublicArchiveAdmission, destination: Writable): Promise<void> {
-    return streamArchiveMembers(plan.members, this.storageService, destination, {
+    await streamArchiveMembers(plan.members, this.storageService, destination, {
       pathFor: (member) => member.logicalPath || "./",
       beforeEntry: async (member) => {
         if (member.isFolder) await plan.beforeDirectory?.(member as PublicZipMember);
@@ -468,6 +491,7 @@ export class SharingService {
       openFile: (member) => plan.openFile(member as PublicZipMember),
       forceZip64: plan.members.reduce((bytes, member) => bytes + BigInt(member.size), 0n) >= 0xffffffffn,
     });
+    if (!destination.destroyed) await finished(destination, { cleanup: true, readable: false });
   }
 
   /**

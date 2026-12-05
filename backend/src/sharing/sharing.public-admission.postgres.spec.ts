@@ -1,12 +1,14 @@
-import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import { ForbiddenException, HttpException, NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { PassThrough } from "node:stream";
+import { setImmediate } from "node:timers/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { DataSource, DeepPartial, QueryRunner } from "typeorm";
+import { DataSource, DeepPartial, EntityManager, QueryRunner } from "typeorm";
 import { FileEntity } from "../entities/file.entity";
 import { FolderEntity } from "../entities/folder.entity";
 import { RefreshTokenEntity } from "../entities/refresh-token.entity";
@@ -231,6 +233,7 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
 
   function closeAdmission(result: Admission) {
     if (result.kind === "file") fs.closeSync(result.fd);
+    if (result.kind === "archive") result.release();
   }
 
   function observeAdmission(operation: Promise<Admission>) {
@@ -341,17 +344,112 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
     await insertShare({ fileId: sharedRootMirrorId, isFolder: true, maxDownloads: 1 });
     const admission = await admit();
     if (admission.kind !== "archive") throw new Error("Missing archive plan");
-    const member = admission.members.find((entry) => entry.fileId === memberId);
-    if (!member) throw new Error("Missing expected archive member");
-    expect(member.logicalPath).toBe("Nested/member.bin");
-    expect(await count()).toBe(1);
-    await withWriteTransaction(async (writer) => {
-      await writer.query('SELECT id FROM users WHERE id=$1 FOR UPDATE NOWAIT', [ownerId]);
-      await writer.query('UPDATE files SET "parentId"=$1 WHERE id=$2', [siblingId, memberId]);
-      await writer.commitTransaction();
+    try {
+      const member = admission.members.find((entry) => entry.fileId === memberId);
+      if (!member) throw new Error("Missing expected archive member");
+      expect(member.logicalPath).toBe("Nested/member.bin");
+      expect(await count()).toBe(1);
+      await withWriteTransaction(async (writer) => {
+        await writer.query('SELECT id FROM users WHERE id=$1 FOR UPDATE NOWAIT', [ownerId]);
+        await writer.query('UPDATE files SET "parentId"=$1 WHERE id=$2', [siblingId, memberId]);
+        await writer.commitTransaction();
+      });
+      await expect(admission.openFile(member)).rejects.toBeInstanceOf(NotFoundException);
+      expect(await count()).toBe(1);
+    } finally {
+      closeAdmission(admission);
+    }
+  });
+
+  function barrier() {
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    return { wait, release };
+  }
+
+  it("keeps a ZIP slot through planning rollback and rejects saturation before debit", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true, maxDownloads: null });
+    await insertShare({ token: `${token}-planning`, fileId: sharedRootMirrorId, isFolder: true });
+    const abort = new AbortController();
+    const entered = barrier();
+    const unblock = barrier();
+    const query = EntityManager.prototype.query;
+    const gate = jest.spyOn(EntityManager.prototype, "query").mockImplementation(async function (
+      this: EntityManager, sql: string, parameters?: unknown[],
+    ) {
+      if (sql.includes('"boundedKey"') && sql.includes("UNION ALL")) {
+        gate.mockRestore();
+        entered.release();
+        await unblock.wait;
+      }
+      return query.call(this, sql, parameters);
     });
-    await expect(admission.openFile(member)).rejects.toBeInstanceOf(NotFoundException);
-    expect(await count()).toBe(1);
+    const preparing = observeAdmission(admit({ token: `${token}-planning`, signal: abort.signal }));
+    let hold: Admission | undefined;
+    try {
+      await Promise.race([entered.wait, preparing.then(() => { throw new Error("Planning did not start"); })]);
+      hold = await admit();
+      expect(hold.kind).toBe("archive");
+      await expect(admit()).rejects.toMatchObject({ status: 429 });
+      expect(await count()).toBe(1);
+
+      abort.abort();
+      await expect(admit()).rejects.toMatchObject({ status: 429 });
+      expect(await count()).toBe(1);
+      unblock.release();
+      expect(await preparing).toMatchObject({ error: expect.any(HttpException) });
+      const stopped = await db.getRepository(ShareLinkEntity).findOneByOrFail({ token: `${token}-planning` });
+      expect(Number(stopped.downloadCount)).toBe(0);
+      closeAdmission(await admit());
+      expect(await count()).toBe(2);
+    } finally {
+      gate.mockRestore();
+      unblock.release();
+      const outcome = await preparing;
+      if ("result" in outcome) closeAdmission(outcome.result);
+      if (hold) closeAdmission(hold);
+    }
+  });
+
+  it("keeps the ZIP slot until a pending opener returns and its descriptor is closed", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true, maxDownloads: null });
+    const plan = await admit();
+    const second = await admit();
+    const entered = barrier();
+    const unblock = barrier();
+    const destination = new PassThrough();
+    destination.resume();
+    let fd: number | undefined;
+    let streaming: Promise<void> | undefined;
+    try {
+      if (plan.kind !== "archive") throw new Error("Expected archive");
+      const open = plan.openFile;
+      plan.openFile = async (member) => {
+        const opened = await open(member);
+        fd = opened.fd;
+        entered.release();
+        await unblock.wait;
+        return opened;
+      };
+      streaming = service.streamAdmittedPublicArchive(plan, destination).finally(() => plan.release());
+      await Promise.race([entered.wait, streaming.then(() => { throw new Error("File did not open"); })]);
+      destination.destroy();
+      await setImmediate();
+      expect(() => fs.fstatSync(fd!)).not.toThrow();
+      await expect(admit()).rejects.toMatchObject({ status: 429 });
+      expect(await count()).toBe(2);
+      unblock.release();
+      await streaming;
+      expect(() => fs.fstatSync(fd!)).toThrow(/EBADF/);
+      closeAdmission(await admit());
+      expect(await count()).toBe(3);
+    } finally {
+      destination.destroy();
+      unblock.release();
+      await streaming;
+      closeAdmission(plan);
+      closeAdmission(second);
+    }
   });
 
   it("does not debit a ZIP whose planned member is missing on disk", async () => {

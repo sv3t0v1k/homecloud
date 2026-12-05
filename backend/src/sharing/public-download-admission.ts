@@ -20,6 +20,7 @@ export type PublicArchiveAdmission = {
   kind: "archive";
   name: string;
   members: PublicZipMember[];
+  release(): void;
   beforeDirectory?(member: PublicZipMember): Promise<void>;
   openFile(member: PublicZipMember): Promise<{ fd: number; stat: import("node:fs").Stats }>;
 };

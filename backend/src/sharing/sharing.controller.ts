@@ -134,6 +134,7 @@ export class SharingController {
     res.on("close", onClose);
     req?.on?.("aborted", onClose);
     let descriptor: number | undefined;
+    let releaseArchive: (() => void) | undefined;
     try {
       if (req?.aborted || res.destroyed || res.writableEnded) onClose();
       const admission = await this.sharingService.admitPublicDownload({
@@ -144,6 +145,7 @@ export class SharingController {
         signal: disconnected.signal,
       });
       if (admission.kind === "file") descriptor = admission.fd;
+      if (admission.kind === "archive") releaseArchive = admission.release;
       if (disconnected.signal.aborted || res.destroyed || res.writableEnded) return;
 
       if (admission.kind === "archive") {
@@ -201,12 +203,16 @@ export class SharingController {
       descriptor = undefined;
     } catch (error) {
       if (disconnected.signal.aborted || res.destroyed || res.writableEnded) return;
+      if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
+        throw error;
+      }
       if (browserForm && !res.headersSent) {
         this.redirectBrowserDownloadError(res, token, error);
         return;
       }
       throw error;
     } finally {
+      releaseArchive?.();
       if (descriptor !== undefined) fs.closeSync(descriptor);
       req?.off?.("aborted", onClose);
       res.off?.("close", onClose);

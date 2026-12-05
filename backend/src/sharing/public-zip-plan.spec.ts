@@ -153,10 +153,13 @@ it("closes a descriptor returned after the destination aborted", async () => {
     });
     await started;
     output.destroy();
-    await archive;
+    const settled = jest.fn();
+    void archive.then(settled);
+    await new Promise<void>((resolve) => setImmediate(resolve));
     const opened = openPublicZipMember(fixtureStorage, member);
     finishOpen(opened);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    await archive;
     expect(() => fs.fstatSync(opened.fd)).toThrow(/EBADF/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

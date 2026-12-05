@@ -31,16 +31,21 @@ export async function streamArchiveMembers(
 ): Promise<void> {
   if (destination.destroyed || destination.writableEnded) return;
   const archive = archiver("zip", { zlib: { level: 0 }, forceZip64: options.forceZip64 });
-  return new Promise<void>((resolve, reject) => {
+  let cleanup: Promise<void> = Promise.resolve();
+  let stopFinalization!: () => void;
+  const stopped = new Promise<void>((resolve) => { stopFinalization = resolve; });
+  const completed = new Promise<void>((resolve, reject) => {
     let settled = false;
     let cancelled = false;
     let activeStream: fs.ReadStream | undefined;
+    let activeStreamClosed: Promise<void> | undefined;
     let pendingFd: number | undefined;
     let streamedBytes = 0;
     const finish = (err?: Error | null) => {
       if (settled) return;
       settled = true;
       if (err || cancelled) {
+        stopFinalization();
         activeStream?.destroy();
         if (pendingFd !== undefined) {
           try { fs.closeSync(pendingFd); } catch { /* already closed */ }
@@ -76,7 +81,7 @@ export async function streamArchiveMembers(
         destination.once("error", onError);
         archive.append(source, data);
       });
-    (async () => {
+    cleanup = (async () => {
       try {
         for (const member of members) {
           if (cancelled || settled) break;
@@ -129,7 +134,7 @@ export async function streamArchiveMembers(
             pendingFd = undefined;
             const stream = activeStream;
             stream.once("error", (err) => archive.emit("error", err));
-            const closed = new Promise<void>((done) => stream.once("close", done));
+            activeStreamClosed = new Promise<void>((done) => stream.once("close", done));
             await appendEntry(stream, { name: entryName, stats: stat });
             if (cancelled || settled) break;
             if (pinned) {
@@ -140,9 +145,10 @@ export async function streamArchiveMembers(
                 throw new NotFoundException("Archive file changed during download");
               stream.destroy();
             }
-            await closed;
+            await activeStreamClosed;
             if (stream.bytesRead !== stat.size) throw new NotFoundException("Archive file changed during download");
             activeStream = undefined;
+            activeStreamClosed = undefined;
           } catch (error) {
             activeStream?.destroy();
             throw error;
@@ -153,8 +159,21 @@ export async function streamArchiveMembers(
             }
           }
         }
-        if (!cancelled && !settled) await archive.finalize();
-      } catch (err) { finish(err as Error); }
+        if (!cancelled && !settled) await Promise.race([archive.finalize(), stopped]);
+      } catch (err) {
+        finish(err as Error);
+      } finally {
+        if (activeStream) {
+          activeStream.destroy();
+          await activeStreamClosed;
+        }
+      }
     })();
   });
+  // The destination may close while a secure opener still owns a transaction or FD.
+  try {
+    await completed;
+  } finally {
+    await cleanup;
+  }
 }
