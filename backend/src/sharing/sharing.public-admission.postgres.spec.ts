@@ -45,6 +45,7 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
   const siblingId = 13;
   const sharedRootMirrorId = 21;
   const nestedMirrorId = 22;
+  const siblingMirrorId = 23;
   const memberId = 31;
   const siblingFileId = 32;
   const otherFileId = 33;
@@ -156,7 +157,7 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
       { ...mirror(20, outerId, "Outer"), size: 0 },
       { ...mirror(sharedRootMirrorId, sharedRootId, "Shared", outerId), size: 0 },
       { ...mirror(nestedMirrorId, nestedId, "Nested", sharedRootId), size: 0 },
-      { ...mirror(23, siblingId, "Sibling", outerId), size: 0 },
+      { ...mirror(siblingMirrorId, siblingId, "Sibling", outerId), size: 0 },
       file(memberId, ownerId, "member.bin", nestedId),
       file(siblingFileId, ownerId, "sibling.bin", siblingId),
       file(otherFileId, otherOwnerId, "other.bin"),
@@ -267,8 +268,10 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
         await db.query('UPDATE files SET "isDeleted" = true WHERE "folderId" = $1', [outerId]);
       }
 
-      await expect(service.findShareByToken(token)).rejects.toBeInstanceOf(NotFoundException);
-      await expect(service.findShareByToken(direct.token)).rejects.toBeInstanceOf(NotFoundException);
+      const unavailable = { status: 404, message: "Share link not found or expired" };
+      await expect(service.findShareByToken("unknown")).rejects.toMatchObject(unavailable);
+      await expect(service.findShareByToken(token)).rejects.toMatchObject(unavailable);
+      await expect(service.findShareByToken(direct.token)).rejects.toMatchObject(unavailable);
       await expect(service.verifySharePassword(token, password)).rejects.toBeInstanceOf(NotFoundException);
       await expect(service.verifySharePassword(token, "incorrect")).rejects.toBeInstanceOf(NotFoundException);
       await expect(service.listSharedChildren(token, { parentId: nestedId, limit: 50, offset: 0 }, password)).rejects.toBeInstanceOf(NotFoundException);
@@ -276,6 +279,35 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
       expect((await getShare()).failedAttempts).toBe(0);
     },
   );
+
+  it("keeps the successful password reset on a folder scope denial", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true, password: oldHash, failedAttempts: 2 });
+    await expect(service.listSharedChildren(
+      token, { parentId: siblingId, limit: 50, offset: 0 }, "original-fixture-password",
+    )).rejects.toBeInstanceOf(NotFoundException);
+    expect((await getShare()).failedAttempts).toBe(0);
+  });
+
+  it("rechecks expiry before returning verified metadata and preserves the successful reset", async () => {
+    await insertShare({ password: oldHash, failedAttempts: 2 });
+    await db.query(`CREATE FUNCTION expire_on_password_reset() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW."expiresAt" := clock_timestamp() - interval '1 second';
+        RETURN NEW;
+      END
+    $$`);
+    await db.query(`CREATE TRIGGER expire_on_reset BEFORE UPDATE OF "failedAttempts" ON share_links
+      FOR EACH ROW WHEN (OLD."failedAttempts" > 0 AND NEW."failedAttempts" = 0)
+      EXECUTE FUNCTION expire_on_password_reset()`);
+    try {
+      await expect(service.verifyPublicShare(token, "original-fixture-password"))
+        .rejects.toBeInstanceOf(NotFoundException);
+      expect((await getShare()).failedAttempts).toBe(0);
+    } finally {
+      await db.query("DROP TRIGGER expire_on_reset ON share_links");
+      await db.query("DROP FUNCTION expire_on_password_reset()");
+    }
+  });
 
   it("omits a child folder whose mirror disagrees with the visible parent", async () => {
     await insertShare({ fileId: sharedRootMirrorId, isFolder: true });
@@ -370,6 +402,8 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
   it("keeps a ZIP slot through planning rollback and rejects saturation before debit", async () => {
     await insertShare({ fileId: sharedRootMirrorId, isFolder: true, maxDownloads: null });
     await insertShare({ token: `${token}-planning`, fileId: sharedRootMirrorId, isFolder: true });
+    await insertShare({ token: `${token}-hidden`, fileId: siblingMirrorId, isFolder: true });
+    await db.query('UPDATE folders SET "isDeleted" = true WHERE id = $1', [siblingId]);
     const abort = new AbortController();
     const entered = barrier();
     const unblock = barrier();
@@ -393,6 +427,8 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
       await expect(admit()).rejects.toMatchObject({ status: 429 });
       expect(await count()).toBe(1);
 
+      await expect(admit({ token: `${token}-planning` })).rejects.toMatchObject({ status: 429 });
+      await expect(admit({ token: `${token}-hidden` })).rejects.toBeInstanceOf(NotFoundException);
       abort.abort();
       await expect(admit()).rejects.toMatchObject({ status: 429 });
       expect(await count()).toBe(1);

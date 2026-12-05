@@ -409,10 +409,10 @@ describe("SharingService - Authorization Boundary", () => {
       const lockedUntilSql = norm(setArg.lockedUntil());
 
       expect(failedAttemptsSql).toContain(
-        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= NOW() THEN 1 ELSE "failedAttempts" + 1 END`,
+        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= statement_timestamp() THEN 1 ELSE "failedAttempts" + 1 END`,
       );
       expect(lockedUntilSql).toContain(
-        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= NOW() THEN NULL WHEN "failedAttempts" + 1 >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE "lockedUntil" END`,
+        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= statement_timestamp() THEN NULL WHEN "failedAttempts" + 1 >= 5 THEN statement_timestamp() + INTERVAL '15 minutes' ELSE "lockedUntil" END`,
       );
     });
 

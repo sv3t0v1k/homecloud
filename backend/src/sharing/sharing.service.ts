@@ -27,6 +27,7 @@ import { streamArchiveMembers } from "../common/archive-stream";
 import { parseRangeHeader } from "./public-download-range";
 import {
   assertDownloadConnected,
+  assertDownloadLinkPolicy,
   assertVisibleShareTarget,
   AuthorizedDownload,
   lockDownloadLink,
@@ -138,6 +139,7 @@ export class SharingService {
         return shareLink;
       });
     } catch (error) {
+      if (error instanceof NotFoundException) throw new NotFoundException("File not found");
       return throwDownloadError(error);
     }
   }
@@ -162,16 +164,20 @@ export class SharingService {
         share.file = await validateDownloadRoot(manager, share);
         share.user = expected.user;
         try {
-          return { value: await action(share, manager) };
+          const value = await action(share, manager);
+          await assertDownloadLinkPolicy(manager, share.id);
+          return { value };
         } catch (error) {
-          // Failed password attempts remain recorded even when the response is rejected.
-          if (verifyPassword && error instanceof ForbiddenException) return { error };
+          // Preserve both failure accounting and a successful password reset on a later policy rejection.
+          if (verifyPassword && (error instanceof ForbiddenException ||
+              error instanceof NotFoundException || error instanceof BadRequestException)) return { error };
           throw error;
         }
       });
       if ("error" in result) throw result.error;
       return result.value;
     } catch (error) {
+      if (error instanceof NotFoundException) throw unavailable();
       return throwDownloadError(error);
     }
   }
@@ -216,18 +222,18 @@ export class SharingService {
       .update()
       .set({
         failedAttempts: () =>
-          `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= NOW()
+          `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= statement_timestamp()
             THEN 1
             ELSE "failedAttempts" + 1 END`,
         lockedUntil: () =>
-          `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= NOW()
+          `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= statement_timestamp()
             THEN NULL
             WHEN "failedAttempts" + 1 >= ${LOCK_THRESHOLD}
-            THEN NOW() + INTERVAL '15 minutes'
+            THEN statement_timestamp() + INTERVAL '15 minutes'
             ELSE "lockedUntil" END`,
       })
       .where(`"id" = :id`, { id: share.id })
-      .andWhere(`"lockedUntil" IS NULL OR "lockedUntil" <= NOW()`)
+      .andWhere(`"lockedUntil" IS NULL OR "lockedUntil" <= statement_timestamp()`)
       .andWhere(`"password" = :checkedHash AND "isActive" = true`, {
         checkedHash: share.password,
       })
@@ -260,14 +266,18 @@ export class SharingService {
     assertDownloadConnected(signal);
     const expected = await this.shareLinkRepository.createQueryBuilder("link")
       .innerJoin("link.user", "owner", `owner."isActive" = true`)
-      .innerJoin("link.file", "target", `target."userId" = link."userId" AND NOT target."isDeleted"`)
+      .innerJoinAndSelect("link.file", "target", `target."userId" = link."userId" AND NOT target."isDeleted"`)
       .where(`link.token = :token AND link."isActive"`, { token })
       .andWhere(`(link."expiresAt" IS NULL OR link."expiresAt" > clock_timestamp())`)
       .getOne();
     if (!expected) throw unavailable();
-    if (expected.password) {
-      if (!password) throw new BadRequestException("Password is required");
-      try {
+    let fd: number | undefined;
+    let releaseArchive: (() => void) | undefined;
+    try {
+      if (expected.isFolder && fileId === undefined)
+        releaseArchive = await this.acquirePublicArchiveSlot(expected.file);
+      if (expected.password) {
+        if (!password) throw new BadRequestException("Password is required");
         const denied = await this.shareLinkRepository.manager.transaction(async (manager) => {
           await manager.query("SET LOCAL lock_timeout = '1500ms'");
           await manager.query("SET LOCAL statement_timeout = '5000ms'");
@@ -282,15 +292,9 @@ export class SharingService {
           }
         });
         if (denied) throw denied;
-      } catch (error) {
-        throwDownloadError(error);
       }
-    }
-    assertDownloadConnected(signal);
+      assertDownloadConnected(signal);
 
-    let fd: number | undefined;
-    let releaseArchive: (() => void) | undefined;
-    try {
       const admission = await this.shareLinkRepository.manager.transaction(
         "READ COMMITTED", async (manager): Promise<AuthorizedDownload> => {
           await lockDownloadOwner(manager, expected.userId);
@@ -299,9 +303,8 @@ export class SharingService {
           const root = await validateDownloadRoot(manager, link);
           assertDownloadConnected(signal);
 
-          if (root.isFolder && fileId === undefined) {
+          if (releaseArchive) {
             await this.checkPublicDownloadPolicy(manager, link, signal, false);
-            releaseArchive = this.acquirePublicArchiveSlot();
             const archive = await this.preparePublicArchive(manager, link, root, signal);
             await this.checkPublicDownloadPolicy(manager, link, signal, true);
             return { ...archive, release: releaseArchive };
@@ -341,6 +344,7 @@ export class SharingService {
       if (admission.kind === "archive") releaseArchive = undefined;
       return admission;
     } catch (error) {
+      if (error instanceof NotFoundException) throw unavailable();
       return throwDownloadError(error);
     } finally {
       releaseArchive?.();
@@ -348,9 +352,13 @@ export class SharingService {
     }
   }
 
-  private acquirePublicArchiveSlot(): () => void {
-    if (this.activePublicArchives >= MAX_ACTIVE_PUBLIC_ARCHIVES)
+  private async acquirePublicArchiveSlot(root: FileEntity): Promise<() => void> {
+    if (this.activePublicArchives >= MAX_ACTIVE_PUBLIC_ARCHIVES) {
+      // Snapshot visibility without waiting on the in-flight download's link lock.
+      if (!root.isFolder) throw unavailable();
+      await assertVisibleShareTarget(this.fileRepository.manager, root, false);
       throw new HttpException("Archive server is busy", HttpStatus.TOO_MANY_REQUESTS);
+    }
     this.activePublicArchives++;
     let released = false;
     return () => {

@@ -56,14 +56,20 @@ export async function lockDownloadLink(
   });
   if (!link || link.fileId !== expected.fileId || link.isFolder !== expected.isFolder)
     throw unavailable();
+  await assertDownloadLinkPolicy(manager, link.id, checkLockout);
+  return link;
+}
+
+export async function assertDownloadLinkPolicy(
+  manager: EntityManager, linkId: number, checkLockout = false,
+): Promise<void> {
   const [{ live, locked }] = await manager.query(
     `SELECT ("expiresAt" IS NULL OR "expiresAt" > clock_timestamp()) AS live,
        ("password" IS NOT NULL AND "lockedUntil" > clock_timestamp()) AS locked
-       FROM share_links WHERE id=$1`, [link.id],
+       FROM share_links WHERE id=$1`, [linkId],
   );
   if (!live) throw unavailable();
   if (checkLockout && locked) throw new ForbiddenException("Too many password attempts");
-  return link;
 }
 
 export async function lockDownloadTarget(
@@ -114,17 +120,21 @@ export async function validateDownloadRoot(
   return root;
 }
 
-export async function assertVisibleShareTarget(manager: EntityManager, root: FileEntity): Promise<void> {
+export async function assertVisibleShareTarget(
+  manager: EntityManager, root: FileEntity, lockRows = true,
+): Promise<void> {
   if (root.isFolder && !root.folderId) throw unavailable();
   if (root.isFolder) {
     const folders = await manager.query(
       `SELECT id FROM folders WHERE id=$1 AND "userId"=$2 AND NOT "isDeleted"
-       AND "parentId" IS NOT DISTINCT FROM $3::int FOR SHARE`,
+       AND "parentId" IS NOT DISTINCT FROM $3::int ${lockRows ? "FOR SHARE" : ""}`,
       [root.folderId, root.userId, root.parentId],
     );
     if (folders.length !== 1) throw unavailable();
   }
-  await lockVisibleDownloadPath(manager, root.userId, root.isFolder ? root.folderId : root.parentId);
+  const ancestor = root.isFolder ? root.folderId : root.parentId;
+  if (lockRows) await lockVisibleDownloadPath(manager, root.userId, ancestor);
+  else await assertVisibleAncestors(manager, root.userId, ancestor);
 }
 
 export function throwDownloadError(error: unknown): never {
