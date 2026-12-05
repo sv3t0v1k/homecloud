@@ -249,6 +249,38 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
     expect(outcome.error).toBeInstanceOf(exception);
   }
 
+  it.each(["deleted folder", "hidden folder mirror"])(
+    "suppresses public metadata behind a %s", async (visibility) => {
+      await insertShare({ fileId: sharedRootMirrorId, isFolder: true, password: oldHash });
+      const password = "original-fixture-password";
+      expect(await service.verifySharePassword(token, password)).toBe(true);
+      expect((await service.listSharedChildren(token, { limit: 50, offset: 0 }, password)).items).toHaveLength(1);
+      const direct = await service.createShareLink(ownerId, memberId, {});
+      expect((await service.findShareByToken(direct.token)).file.id).toBe(memberId);
+
+      if (visibility === "deleted folder") {
+        await db.query('UPDATE folders SET "isDeleted" = true WHERE id = $1', [outerId]);
+      } else {
+        await db.query('UPDATE files SET "isDeleted" = true WHERE "folderId" = $1', [outerId]);
+      }
+
+      await expect(service.findShareByToken(token)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.findShareByToken(direct.token)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.verifySharePassword(token, password)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.verifySharePassword(token, "incorrect")).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.listSharedChildren(token, { parentId: nestedId, limit: 50, offset: 0 }, password)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.createShareLink(ownerId, memberId, {})).rejects.toBeInstanceOf(NotFoundException);
+      expect((await getShare()).failedAttempts).toBe(0);
+    },
+  );
+
+  it("omits a child folder whose mirror disagrees with the visible parent", async () => {
+    await insertShare({ fileId: sharedRootMirrorId, isFolder: true });
+    await db.query('UPDATE files SET "parentId" = $1 WHERE id = $2', [siblingId, nestedMirrorId]);
+    expect((await service.listSharedChildren(token, { limit: 50, offset: 0 })).items).toEqual([]);
+    await expect(service.listSharedChildren(token, { parentId: nestedId, limit: 50, offset: 0 })).rejects.toBeInstanceOf(NotFoundException);
+  });
+
   it("keeps the original descriptor readable and returns an authoritative partial range", async () => {
     await insertShare();
     await db.getRepository(FileEntity).update(memberId, { size: original.length + 10 });

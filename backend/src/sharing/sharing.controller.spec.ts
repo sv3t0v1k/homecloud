@@ -192,19 +192,19 @@ describe("Public display metadata boundary", () => {
     const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share("hash")) } as any);
     expect(await controller.getPublicShare("tok")).not.toHaveProperty("resource");
   });
-  it("rechecks availability after verification and projects protected metadata", async () => {
-    const service = { verifySharePassword: jest.fn().mockResolvedValue(true), findShareByToken: jest.fn().mockResolvedValue(share("hash")) };
+  it("projects the metadata returned by the protected verification", async () => {
+    const service = { verifyPublicShare: jest.fn().mockResolvedValue(share("hash")) };
     const controller = new SharingController(service as any);
     expect(await controller.verifyPassword("tok", { password: "fixture" })).toEqual({ success: true, resource: { name: "safe.pdf", size: "12698", mimeType: "application/pdf" } });
-    expect(service.findShareByToken).toHaveBeenCalledWith("tok");
-    service.findShareByToken.mockRejectedValueOnce(new NotFoundException());
+    expect(service.verifyPublicShare).toHaveBeenCalledWith("tok", "fixture");
+    service.verifyPublicShare.mockRejectedValueOnce(new NotFoundException());
     await expect(controller.verifyPassword("tok", { password: "fixture" })).rejects.toBeInstanceOf(NotFoundException);
   });
   it("does not project metadata after wrong password", async () => {
-    const service = { verifySharePassword: jest.fn().mockRejectedValue(new BadRequestException()), findShareByToken: jest.fn() };
+    const service = { verifyPublicShare: jest.fn().mockRejectedValue(new BadRequestException()) };
     const controller = new SharingController(service as any);
     await expect(controller.verifyPassword("tok", { password: "wrong" })).rejects.toBeInstanceOf(BadRequestException);
-    expect(service.findShareByToken).not.toHaveBeenCalled();
+    expect(service.verifyPublicShare).toHaveBeenCalledWith("tok", "wrong");
   });
   it("never presents folder mirror size or MIME as aggregate metadata", async () => {
     const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share(null, true)) } as any);

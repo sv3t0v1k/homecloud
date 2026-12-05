@@ -47,7 +47,7 @@ export async function lockDownloadOwner(manager: EntityManager, ownerId: number)
 }
 
 export async function lockDownloadLink(
-  manager: EntityManager, expected: ShareLinkEntity, write: boolean,
+  manager: EntityManager, expected: ShareLinkEntity, write: boolean, checkLockout = write,
 ): Promise<ShareLinkEntity> {
   const link = await manager.findOne(ShareLinkEntity, {
     where: { id: expected.id, token: expected.token, userId: expected.userId, isActive: true },
@@ -61,7 +61,7 @@ export async function lockDownloadLink(
        FROM share_links WHERE id=$1`, [link.id],
   );
   if (!live) throw unavailable();
-  if (write && locked) throw new ForbiddenException("Too many password attempts");
+  if (checkLockout && locked) throw new ForbiddenException("Too many password attempts");
   return link;
 }
 
@@ -108,18 +108,22 @@ export async function validateDownloadRoot(
   manager: EntityManager, link: ShareLinkEntity,
 ): Promise<FileEntity> {
   const root = await lockDownloadTarget(manager, link.userId, link.fileId);
-  if (root.isFolder !== link.isFolder || (root.isFolder && !root.folderId))
-    throw unavailable();
+  if (root.isFolder !== link.isFolder) throw unavailable();
+  await assertVisibleShareTarget(manager, root);
+  return root;
+}
+
+export async function assertVisibleShareTarget(manager: EntityManager, root: FileEntity): Promise<void> {
+  if (root.isFolder && !root.folderId) throw unavailable();
   if (root.isFolder) {
     const folders = await manager.query(
       `SELECT id FROM folders WHERE id=$1 AND "userId"=$2 AND NOT "isDeleted"
        AND "parentId" IS NOT DISTINCT FROM $3::int FOR SHARE`,
-      [root.folderId, link.userId, root.parentId],
+      [root.folderId, root.userId, root.parentId],
     );
     if (folders.length !== 1) throw unavailable();
   }
-  await lockVisibleDownloadPath(manager, link.userId, root.isFolder ? root.folderId : root.parentId);
-  return root;
+  await lockVisibleDownloadPath(manager, root.userId, root.isFolder ? root.folderId : root.parentId);
 }
 
 export function throwDownloadError(error: unknown): never {

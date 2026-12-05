@@ -24,6 +24,7 @@ import { streamArchiveMembers } from "../common/archive-stream";
 import { parseRangeHeader } from "./public-download-range";
 import {
   assertDownloadConnected,
+  assertVisibleShareTarget,
   AuthorizedDownload,
   lockDownloadLink,
   lockDownloadOwner,
@@ -89,93 +90,100 @@ export class SharingService {
       allowUpload?: boolean;
     },
   ) {
-    const file = await this.fileRepository.findOne({
-      where: { id: fileId, userId },
-    });
-    if (!file || file.isDeleted !== false || file.userId !== userId) {
-      throw new NotFoundException("File not found");
+    const passwordHash = options.password ? await bcrypt.hash(options.password, 10) : undefined;
+    try {
+      return await this.shareLinkRepository.manager.transaction(async (manager) => {
+        await lockDownloadOwner(manager, userId);
+        const file = await lockDownloadTarget(manager, userId, fileId);
+        await assertVisibleShareTarget(manager, file);
+
+        if (file.isFolder && options.isFolder === false)
+          throw new BadRequestException("Cannot share folder as file");
+        if (!file.isFolder && options.isFolder === true)
+          throw new BadRequestException("Cannot share file as folder");
+        if (options.allowUpload && !file.isFolder)
+          throw new BadRequestException("Only folders can allow public uploads");
+        if (!file.isFolder && file.size > this.maxShareSize)
+          throw new BadRequestException("File exceeds maximum shareable size");
+        if (!file.isFolder && !this.allowedShareMimeTypes.includes(file.mimeType))
+          throw new BadRequestException("File type is not allowed for sharing");
+
+        const user = await manager.withRepository(this.userRepository).findOne({ where: { id: userId } });
+        if (!user || !user.isActive || user.id !== userId) throw unavailable();
+
+        const expiresAt = new Date();
+        expiresAt.setDate(expiresAt.getDate() + (options.expiresInDays ?? 7));
+        const repository = manager.getRepository(ShareLinkEntity);
+        const shareLink = repository.create({
+          token: uuidv4(),
+          password: passwordHash,
+          expiresAt,
+          isFolder: options.isFolder ?? file.isFolder,
+          allowUpload: options.allowUpload ?? false,
+          isActive: true,
+          downloadCount: 0,
+          maxDownloads: options.maxDownloads ?? null,
+          fileId,
+          userId,
+          user,
+          file,
+        });
+        await repository.save(shareLink);
+        return shareLink;
+      });
+    } catch (error) {
+      return throwDownloadError(error);
     }
-
-    if (file.isFolder && options.isFolder === false) {
-      throw new BadRequestException("Cannot share folder as file");
-    }
-
-    if (!file.isFolder && options.isFolder === true) {
-      throw new BadRequestException("Cannot share file as folder");
-    }
-    if (options.allowUpload && !file.isFolder) {
-      throw new BadRequestException("Only folders can allow public uploads");
-    }
-
-    if (!file.isFolder && file.size > this.maxShareSize) {
-      throw new BadRequestException("File exceeds maximum shareable size");
-    }
-
-    if (!file.isFolder && !this.allowedShareMimeTypes.includes(file.mimeType)) {
-      throw new BadRequestException("File type is not allowed for sharing");
-    }
-
-    const user = await this.userRepository.findOne({ where: { id: userId } });
-    if (!user || !user.isActive || user.id !== userId) {
-      throw new NotFoundException("User not found");
-    }
-
-    const token = uuidv4();
-    const expiresInDays = options.expiresInDays ?? 7;
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + expiresInDays);
-
-    let passwordHash: string | undefined;
-    if (options.password) {
-      passwordHash = await bcrypt.hash(options.password, 10);
-    }
-
-    const shareLink = this.shareLinkRepository.create({
-      token,
-      password: passwordHash,
-      expiresAt,
-      isFolder: options.isFolder ?? file.isFolder,
-      allowUpload: options.allowUpload ?? false,
-      isActive: true,
-      downloadCount: 0,
-      maxDownloads: options.maxDownloads ?? null,
-      fileId,
-      userId,
-      user,
-      file,
-    });
-
-    await this.shareLinkRepository.save(shareLink);
-
-    return shareLink;
   }
 
-  async findShareByToken(token: string) {
-    const share = await this.shareLinkRepository.findOne({
+  private async withVisibleShare<T>(
+    token: string,
+    verifyPassword: boolean,
+    action: (share: ShareLinkEntity, manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    const expected = await this.shareLinkRepository.findOne({
       where: { token, isActive: true },
       relations: ["file", "user"],
     });
+    if (!expected?.isActive || !expected.file || expected.file.isDeleted !== false ||
+        expected.file.id !== expected.fileId || expected.file.userId !== expected.userId ||
+        !expected.user?.isActive || expected.user.id !== expected.userId) throw unavailable();
 
-    if (
-      !share ||
-      !share.isActive ||
-      (share.expiresAt && share.expiresAt.getTime() <= Date.now()) ||
-      !share.file ||
-      share.file.isDeleted !== false ||
-      share.file.id !== share.fileId ||
-      share.file.userId !== share.userId ||
-      !share.user ||
-      !share.user.isActive ||
-      share.user.id !== share.userId
-    ) {
-      throw new NotFoundException("Share link not found or expired");
+    try {
+      const result = await this.shareLinkRepository.manager.transaction(async (manager) => {
+        await lockDownloadOwner(manager, expected.userId);
+        const share = await lockDownloadLink(manager, expected, verifyPassword, false);
+        share.file = await validateDownloadRoot(manager, share);
+        share.user = expected.user;
+        try {
+          return { value: await action(share, manager) };
+        } catch (error) {
+          // Failed password attempts remain recorded even when the response is rejected.
+          if (verifyPassword && error instanceof ForbiddenException) return { error };
+          throw error;
+        }
+      });
+      if ("error" in result) throw result.error;
+      return result.value;
+    } catch (error) {
+      return throwDownloadError(error);
     }
-
-    return share;
   }
 
-  async verifySharePassword(token: string, password: string) {
-    return this.checkSharePassword(await this.findShareByToken(token), password, this.shareLinkRepository);
+  async findShareByToken(token: string): Promise<ShareLinkEntity> {
+    return this.withVisibleShare(token, false, async (share) => share);
+  }
+
+  async verifyPublicShare(token: string, password: string): Promise<ShareLinkEntity> {
+    return this.withVisibleShare(token, true, async (share, manager) => {
+      await this.checkSharePassword(share, password, manager.getRepository(ShareLinkEntity));
+      return share;
+    });
+  }
+
+  async verifySharePassword(token: string, password: string): Promise<true> {
+    await this.verifyPublicShare(token, password);
+    return true;
   }
 
   private async checkSharePassword(
@@ -502,18 +510,6 @@ export class SharingService {
     return result.raw[0] as { downloadCount: number };
   }
 
-  private async verifyPublicPassword(
-    share: ShareLinkEntity,
-    token: string,
-    password?: string,
-  ): Promise<void> {
-    if (!share.password) return;
-    if (!password || password.length > 1024) {
-      throw new BadRequestException("Password is required or invalid");
-    }
-    await this.verifySharePassword(token, password);
-  }
-
   /**
    * Returns every live member of a shared folder subtree that would belong to a
    * folder archive, together with its logical archive path.
@@ -686,70 +682,44 @@ export class SharingService {
     query: SharedChildrenQueryDto,
     password?: string,
   ) {
-    const share = await this.findShareByToken(token);
-    await this.verifyPublicPassword(share, token, password);
-    if (!share.file.isFolder || !share.file.folderId) {
-      throw new BadRequestException("Share link does not reference a folder");
-    }
+    return this.withVisibleShare(token, true, async (share, manager) => {
+      if (share.password) {
+        if (!password || password.length > 1024)
+          throw new BadRequestException("Password is required or invalid");
+        await this.checkSharePassword(share, password, manager.getRepository(ShareLinkEntity));
+      }
+      if (!share.file.isFolder || !share.file.folderId)
+        throw new BadRequestException("Share link does not reference a folder");
 
-    const parentId = query.parentId ?? share.file.folderId;
-    const limit = query.limit ?? 50;
-    const offset = query.offset ?? 0;
-    const rows = await this.fileRepository.query(
-      `${this.folderSubtreeSql()}, live_share AS (
-        SELECT 1 FROM share_links share
-        JOIN users owner ON owner.id = share."userId" AND owner."isActive" = true
-        JOIN files root_mirror ON root_mirror.id = share."fileId"
-          AND root_mirror."folderId" = $1 AND root_mirror."userId" = $2
-          AND root_mirror."isFolder" = true AND root_mirror."isDeleted" = false
-        WHERE share.token = $6 AND share."userId" = $2 AND share."isActive" = true
-          AND (share."expiresAt" IS NULL OR share."expiresAt" > NOW())
-      ), allowed_parent AS (
-        SELECT id FROM subtree WHERE id = $3 AND EXISTS (SELECT 1 FROM live_share)
-      ), children AS (
-        SELECT folder.id, folder.name, 'folder'::text AS kind,
-          NULL::bigint AS size, NULL::varchar AS "mimeType", folder."createdAt"
-        FROM folders folder
-        JOIN allowed_parent parent ON folder."parentId" = parent.id
-        JOIN files mirror ON mirror."folderId" = folder.id
-          AND mirror."userId" = $2 AND mirror."isFolder" = true
-          AND mirror."isDeleted" = false
-        WHERE folder."userId" = $2 AND folder."isDeleted" = false
-        UNION ALL
-        SELECT file.id, file.name, 'file'::text AS kind,
-          file.size, file."mimeType", file."createdAt"
-        FROM files file
-        JOIN allowed_parent parent ON file."parentId" = parent.id
-        WHERE file."userId" = $2 AND file."isDeleted" = false
-          AND file."isFolder" = false
-      )
-      SELECT child.*, parent.id AS "__parentAllowed"
-      FROM allowed_parent parent
-      LEFT JOIN LATERAL (
-        SELECT * FROM children
+      const parentId = query.parentId ?? share.file.folderId;
+      await lockVisibleDownloadPath(manager, share.userId, parentId, share.file.folderId);
+      const limit = query.limit ?? 50;
+      const offset = query.offset ?? 0;
+      const rows = await manager.query(
+        `SELECT * FROM (
+          SELECT folder.id, folder.name, 'folder'::text AS kind,
+            NULL::bigint AS size, NULL::varchar AS "mimeType", folder."createdAt"
+          FROM folders folder
+          WHERE folder."parentId" = $1 AND folder."userId" = $2 AND NOT folder."isDeleted"
+            AND EXISTS (
+              SELECT 1 FROM files mirror WHERE mirror."folderId" = folder.id
+                AND mirror."userId" = $2 AND mirror."isFolder" AND NOT mirror."isDeleted"
+                AND mirror."parentId" = folder."parentId"
+            )
+          UNION ALL
+          SELECT file.id, file.name, 'file'::text AS kind,
+            file.size, file."mimeType", file."createdAt"
+          FROM files file
+          WHERE file."parentId" = $1 AND file."userId" = $2
+            AND NOT file."isDeleted" AND NOT file."isFolder"
+        ) AS children
         ORDER BY kind DESC, name ASC, id ASC
-        LIMIT $4 OFFSET $5
-      ) child ON true`,
-      [share.file.folderId, share.userId, parentId, limit + 1, offset, token],
-    );
-    if (!rows.length) {
-      throw new NotFoundException("Shared folder not found");
-    }
-    const items = rows
-      .filter((row: { id: number | null }) => row.id !== null)
-      .map((row: Record<string, unknown>) => {
-        const item = { ...row };
-        delete item.__parentAllowed;
-        return item;
-      });
+        LIMIT $3 OFFSET $4`,
+        [parentId, share.userId, limit + 1, offset],
+      );
 
-    return {
-      parentId,
-      items: items.slice(0, limit),
-      limit,
-      offset,
-      hasMore: items.length > limit,
-    };
+      return { parentId, items: rows.slice(0, limit), limit, offset, hasMore: rows.length > limit };
+    });
   }
 
   async resolveSharedFolderFile(

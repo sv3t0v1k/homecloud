@@ -110,12 +110,7 @@ export class SharingController {
     @Param("token") token: string,
     @Body() dto: VerifyPasswordDto,
   ) {
-    const result = await this.sharingService.verifySharePassword(
-      token,
-      dto.password,
-    );
-    if (!result) return { success: false };
-    const share = await this.sharingService.findShareByToken(token);
+    const share = await this.sharingService.verifyPublicShare(token, dto.password);
     return { success: true, resource: publicResource(share) };
   }
 
