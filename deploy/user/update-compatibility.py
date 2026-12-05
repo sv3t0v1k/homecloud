@@ -156,6 +156,7 @@ def check_compose(
     installed, candidate, *, installed_root, candidate_root,
     installed_lock, candidate_lock, share_policy_verified=False,
     share_policy_transition=None,
+    bound_rollback_admission=False,
 ):
     """Admit the existing project and security contract with a new signed payload.
 
@@ -194,6 +195,8 @@ def check_compose(
             # This signed candidate function also runs in older workers.
             # They lack the effective-runtime inspection and cutover scan.
             require(share_policy_verified, 'SHARE_POLICY_WORKER_REQUIRED')
+            require(bound_rollback_admission is True,
+                    'BOUND_ROLLBACK_WORKER_REQUIRED')
             old_policy = {}
             new_policy = {}
 

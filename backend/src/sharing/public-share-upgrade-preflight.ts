@@ -43,6 +43,8 @@ export async function inspectPublicShareUpgrade(
        AND root."isFolder" = share."isFolder" AND NOT root."isDeleted"
      WHERE share."isActive"
        AND (share."expiresAt" IS NULL OR share."expiresAt" > clock_timestamp())
+       AND (share."maxDownloads" IS NULL
+            OR share."downloadCount" < share."maxDownloads")
      ORDER BY share.id
      LIMIT $1`,
     [MAX_CHECKED_SHARE_LINKS + 1],

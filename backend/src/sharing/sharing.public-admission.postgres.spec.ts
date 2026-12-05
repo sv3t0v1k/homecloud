@@ -351,6 +351,34 @@ describePostgres("SharingService public admission with PostgreSQL", () => {
     expect(current).toMatchObject({ token: old.token, password: old.password, downloadCount: old.downloadCount });
   });
 
+  it("excludes exhausted folder links from the policy migration scan", async () => {
+    await insertShare({
+      fileId: sharedRootMirrorId,
+      isFolder: true,
+      maxDownloads: 1,
+      downloadCount: 1,
+    });
+    const old = await getShare();
+
+    await expect(
+      db.manager.transaction("REPEATABLE READ", (manager) =>
+        inspectPublicShareUpgrade(manager, parsePublicSharePolicy({
+          MAX_PUBLIC_ARCHIVE_BYTES: "5",
+        })),
+      ),
+    ).resolves.toEqual({
+      status: "compatible",
+      checked: 0,
+      affectedShareIds: [],
+    });
+
+    expect(await getShare()).toMatchObject({
+      token: old.token,
+      downloadCount: 1,
+      maxDownloads: 1,
+    });
+  });
+
   it("reports affected direct links before policy migration without modifying them", async () => {
     await insertShare({ password: oldHash, downloadCount: 1 });
     const old = await getShare();

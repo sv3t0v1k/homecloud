@@ -156,12 +156,21 @@ class CompatibilityTests(unittest.TestCase):
             self.check_compose()
 
         with self.assertRaisesRegex(
-            compatibility.Incompatible, 'SHARE_POLICY_RUNTIME_CHANGED',
+            compatibility.Incompatible, 'BOUND_ROLLBACK_WORKER_REQUIRED',
         ):
             self.check_compose(share_policy_verified=True)
 
+        with self.assertRaisesRegex(
+            compatibility.Incompatible, 'SHARE_POLICY_RUNTIME_CHANGED',
+        ):
+            self.check_compose(
+                share_policy_verified=True,
+                bound_rollback_admission=True,
+            )
+
         options = {
             'share_policy_verified': True,
+            'bound_rollback_admission': True,
             'share_policy_transition': (
                 {}, {'SHARE_MIME_POLICY': 'all'},
             ),
