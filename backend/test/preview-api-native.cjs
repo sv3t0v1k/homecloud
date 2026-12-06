@@ -195,9 +195,19 @@ for(const suffix of ['thumbnail','']){
           }),
         ]);
 
-        const [session]=await db.query(
-          'UPDATE users SET "sessionVersion"="sessionVersion"+1 WHERE id=$1 RETURNING "sessionVersion"',
+        await db.query(
+          'UPDATE users SET "sessionVersion"="sessionVersion"+1 WHERE id=$1',
           [owner.id],
+        );
+
+        const [session]=await db.query(
+          'SELECT "sessionVersion" FROM users WHERE id=$1',
+          [owner.id],
+        );
+
+        assert.equal(
+          BigInt(session.sessionVersion),
+          BigInt(jwt.decode(stale).sv)+1n,
         );
 
         token=jwt.sign({
