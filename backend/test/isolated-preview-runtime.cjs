@@ -441,15 +441,12 @@ test('ffprobe exit 0 при ошибке stderr не допускает выда
         height: stream?.height,
       });
 
-      // Qualify only a genuine exit-0 error with admissible metadata.
-      if (
-        probe.status !== 0 ||
-        probe.stderr.length === 0 ||
-        stream?.width !== 64 ||
-        stream?.height !== 48
-      ) {
-        return;
-      }
+      // Every pinned fixture must prove exit-0/stderr
+      // with admissible metadata.
+      assert.equal(probe.status, 0, probe.stderr.toString());
+      assert.ok(probe.stderr.length > 0);
+      assert.equal(stream?.width, 64);
+      assert.equal(stream?.height, 48);
 
       assert.match(
         probe.stderr.toString(),
@@ -471,10 +468,10 @@ test('ffprobe exit 0 при ошибке stderr не допускает выда
     JSON.stringify(diagnostics),
   );
 
-  // No suitable real fixture means failure, never skip.
-  assert.ok(
-    qualified > 0,
-    'No real exit-0 stderr fixture was qualified',
+  // All three deterministic fixtures are mandatory.
+  assert.equal(
+    qualified, 3,
+    'All three exit-0 stderr fixtures must qualify',
   );
 
   assert.deepEqual(

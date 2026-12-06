@@ -501,3 +501,163 @@ test("worker crash releases native leases and preserves parent authority", async
     await f.dispose();
   }
 });
+
+
+test("protocol failure retains authority until exit", async () => {
+  const f = fixture();
+
+  const baseline = rootDescriptors(f.root).sort();
+  const authority = f.storage.getPreviewIoAuthority();
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+
+  assert.ok(baseline.length > 0);
+
+  const worker = new Worker(`
+    const { parentPort, workerData } =
+      require("node:worker_threads");
+
+    const { SecureFilesystem } =
+      require(workerData.secureEntry);
+
+    const gate = new Int32Array(workerData.gate);
+
+    const root = new SecureFilesystem(
+      workerData.authority.root,
+      workerData.authority.identity,
+      workerData.authority.descriptor,
+    );
+
+    let lease;
+
+    parentPort.on("message", message => {
+      Atomics.add(gate, 0, 1);
+
+      lease = root.openReadLease(workerData.target);
+
+      parentPort.postMessage({
+        type: "result",
+        id: message.id + 1,
+        value: null,
+      });
+
+      // The worker remains alive with an open native lease.
+      // No successful result, no voluntary resource release.
+    });
+  `, {
+    eval: true,
+    execArgv: [],
+    workerData: {
+      authority,
+      secureEntry,
+      target: f.target,
+      gate: gate.buffer,
+    },
+  });
+
+  const terminate = worker.terminate.bind(worker);
+
+  let releaseTermination;
+
+  const terminationGate = new Promise(resolve => {
+    releaseTermination = resolve;
+  });
+
+  let terminationCalls = 0;
+
+  worker.terminate = async () => {
+    terminationCalls += 1;
+
+    await terminationGate;
+
+    return terminate();
+  };
+
+  const lane = new PreviewIoLane(worker, 5000);
+
+  // QA-only injection: exercise the actual StorageService lifecycle.
+  assert.equal(f.storage.previewIo, undefined);
+  f.storage.previewIo = lane;
+
+  let exited = false;
+
+  const exit = new Promise(resolve =>
+    worker.once("exit", () => {
+      exited = true;
+      resolve();
+    }),
+  );
+
+  try {
+    const input = previewIoInput(f.file, "media");
+
+    const active = lane.run(input).catch(error => error);
+    const queued = lane.run(input).catch(error => error);
+
+    assert.equal((await active).status, 503);
+    assert.equal((await queued).status, 503);
+
+    assert.equal(terminationCalls, 1);
+    assert.equal(Atomics.load(gate, 0), 1);
+
+    // Both worker-owned descriptors still exist.
+    assert.equal(
+      rootDescriptors(f.root).length,
+      baseline.length + 2,
+    );
+
+    await assert.rejects(
+      lane.run(input),
+      error => error.status === 503,
+    );
+
+    let closed = false;
+
+    const shutdown = Promise.resolve(
+      f.storage.onModuleDestroy(),
+    ).then(() => {
+      closed = true;
+    });
+
+    await sleep(50);
+
+    assert.equal(closed, false);
+    assert.equal(exited, false);
+
+    // Original parent authority is still valid.
+    const stat = fs.fstatSync(authority.descriptor);
+
+    assert.equal(stat.dev, authority.identity.dev);
+    assert.equal(stat.ino, authority.identity.ino);
+
+    assert.equal(
+      rootDescriptors(f.root).length,
+      baseline.length + 2,
+    );
+
+    releaseTermination();
+
+    await shutdown;
+    await exit;
+
+    assert.equal(exited, true);
+    assert.equal(closed, true);
+    assert.equal(terminationCalls, 1);
+
+    assert.deepEqual(rootDescriptors(f.root), []);
+
+    assert.equal(Atomics.load(gate, 0), 1);
+
+    await assert.rejects(
+      f.storage.readPreviewSnapshot(f.file, "media"),
+      error => error.status === 503,
+    );
+  } finally {
+    releaseTermination();
+
+    if (worker.threadId !== -1)
+      await terminate();
+
+    await exit;
+    await f.dispose();
+  }
+});

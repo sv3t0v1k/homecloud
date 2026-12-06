@@ -26,6 +26,7 @@ export class PreviewIoLane<I, O> {
   private closing = false;
   private exited = false;
   private closeSent = false;
+  private faulted = false;
 
   private readonly stopped: Promise<void>;
   private resolveStopped!: () => void;
@@ -40,9 +41,8 @@ export class PreviewIoLane<I, O> {
 
     worker.on("message", message => this.receive(message));
 
-    worker.on("error", () => {
-      this.stopAccepting();
-    });
+    worker.on("error", () => this.failProtocol());
+    worker.on("messageerror", () => this.failProtocol());
 
     worker.on("exit", () => {
       this.exited = true;
@@ -122,7 +122,7 @@ export class PreviewIoLane<I, O> {
   }
 
   private pump(): void {
-    if (this.active || this.exited) return;
+    if (this.active || this.exited || this.faulted) return;
 
     if (this.closing) {
       if (!this.closeSent) {
@@ -132,7 +132,7 @@ export class PreviewIoLane<I, O> {
         try {
           this.worker.postMessage({ type: "close" });
         } catch {
-          this.worker.unref();
+          this.failProtocol();
         }
       }
 
@@ -157,14 +157,13 @@ export class PreviewIoLane<I, O> {
         cancellation: job.cancellation.buffer,
       });
     } catch {
-      this.active = undefined;
-      this.cancel(job);
-      this.stopAccepting();
-      this.pump();
+      this.failProtocol();
     }
   }
 
   private receive(message: unknown): void {
+    if (this.faulted || this.exited) return;
+
     const job = this.active;
 
     if (
@@ -177,8 +176,7 @@ export class PreviewIoLane<I, O> {
       message.id !== job.id ||
       !("value" in message)
     ) {
-      // Ошибка протокола: не допускаем новые операции.
-      this.stopAccepting();
+      this.failProtocol();
       return;
     }
 
@@ -191,6 +189,25 @@ export class PreviewIoLane<I, O> {
     }
 
     this.pump();
+  }
+
+  private failProtocol(): void {
+    if (this.exited || this.faulted) return;
+
+    this.faulted = true;
+    this.stopAccepting();
+
+    // Не освобождаем active и не разрешаем stopped здесь.
+    // Единственное подтверждение завершения — событие exit.
+    this.worker.ref();
+
+    // terminate может ожидать непрерываемый kernel I/O.
+    // Отказ termination также не является подтверждением exit.
+    try {
+      void this.worker.terminate().catch(() => undefined);
+    } catch {
+      // Fail closed: сохраняем authority до фактического exit.
+    }
   }
 
   private stopAccepting(): void {
