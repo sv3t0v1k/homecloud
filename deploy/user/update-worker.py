@@ -4910,6 +4910,113 @@ BOUND_LAUNCHER_LEGACY_SHA256 = (
 BOUND_LAUNCHER_PROTOCOL = 'homecloud-bound-worker-v1'
 
 
+
+def repair_bound_runtime_launcher(deps, expected_manifest):
+    """Explicit operator recovery from the active signed deployment."""
+    require(
+        os.geteuid() == 0 and sys.platform == 'linux',
+        'launcher repair requires root Linux host',
+    )
+    require(
+        type(expected_manifest) is str
+        and HASH.fullmatch(expected_manifest),
+        'expected installed manifest identity is required',
+    )
+
+    config = load_config()
+    descriptors = acquire_operation_locks()
+
+    try:
+        assert_no_foreign_operation()
+
+        pending = (
+            journal_path(),
+            checkpoint_intent(),
+            BASE_DIR / 'inbox' / 'request.json',
+            BASE_DIR / 'status' / 'current.json',
+            BASE_DIR / 'status' / 'archiving.json',
+        )
+
+        for path in pending:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise Refusal('unfinished update requires reconciliation')
+
+        key = load_public_key()
+        installed, installed_bytes = read_installed_lock()
+        deployment, deployment_bytes = verify_local_deployment(
+            config, deps, key,
+        )
+
+        require(
+            installed['manifest_sha256'] == expected_manifest
+            and deployment['manifest_sha256'] == expected_manifest
+            and installed_bytes == deployment_bytes,
+            'installed and signed deployment identities differ',
+        )
+
+        check_deployment_compatibility(deployment, installed)
+
+        require(
+            all(name in deployment['source_files']
+                for name in UPGRADE_PATHS),
+            'launcher repair requires a bound signed deployment',
+        )
+
+        project, _ = verify_recovery_runtime(
+            config, key, signed_updates=True,
+        )
+        verify_recovery_services(
+            config, deps, installed, project,
+        )
+
+        relative = 'deploy/user/update-worker.py'
+        active = Path(config['compose_project_dir']) / relative
+        payload = read_deployment_file(active, 0o644)
+
+        digest = hashlib.sha256(payload).hexdigest()
+
+        require(
+            digest == deployment['source_files'].get(relative),
+            'signed worker source changed',
+        )
+
+        verify_deployment_parents(WORKER_PATH.parent)
+        verify_deployment_directory(WORKER_PATH.parent)
+
+        try:
+            WORKER_PATH.lstat()
+        except FileNotFoundError:
+            previous = None
+        else:
+            previous = read_deployment_file(WORKER_PATH, 0o700)
+            require(
+                WORKER_PATH.lstat().st_gid == ROOT_GID,
+                'unsafe launcher group',
+            )
+
+        if previous != payload:
+            write_private_file(
+                WORKER_PATH, payload, 0o700, ROOT_GID,
+            )
+
+        require(
+            read_deployment_file(WORKER_PATH, 0o700) == payload
+            and WORKER_PATH.lstat().st_gid == ROOT_GID,
+            'launcher repair verification failed',
+        )
+
+        fsync_dir(WORKER_PATH.parent)
+
+        print('LAUNCHER_REPAIR_PASS ' + expected_manifest + ' ' + digest)
+
+    finally:
+        release_operation_locks(descriptors)
+
+
+
 def require_bound_runtime_launcher(config, deployment):
     relative = 'deploy/user/update-worker.py'
     active = Path(config['compose_project_dir']) / relative
@@ -6645,10 +6752,14 @@ def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'migrate', 'resume',
-                                        'approve-share-policy',
+                                        'approve-share-policy', 'repair-launcher',
                                         'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
+
+    if args.mode == 'repair-launcher':
+        repair_bound_runtime_launcher(deps, args.generation)
+        return
 
     if args.mode == 'approve-share-policy':
         approve_share_policy_migration(deps, args.generation)
@@ -6844,7 +6955,10 @@ def dispatch_signed_worker(argv):
 
 if __name__ == '__main__':
     try:
-        if not dispatch_signed_worker(sys.argv[1:]):
+        if sys.argv[1:2] == ['repair-launcher']:
+            # Repair must not dispatch into an incompatible historical worker.
+            main()
+        elif not dispatch_signed_worker(sys.argv[1:]):
             main()
     except RecoveryRequired:
         sys.exit('STOP: update needs manual operator review')

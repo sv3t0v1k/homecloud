@@ -5699,5 +5699,433 @@ class BoundRuntimeLauncherTests(unittest.TestCase):
         )
 
 
+
+
+class LauncherRepairTests(unittest.TestCase):
+
+    def exercise(self, scenario):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / 'state'
+            base.mkdir()
+            (base / 'status').mkdir()
+            (base / 'inbox').mkdir()
+
+            active = root / 'repo/deploy/user/update-worker.py'
+            active.parent.mkdir(parents=True)
+
+            launcher = root / 'homecloud-user-update'
+            checkpoint = base / 'status/checkpoint.json'
+
+            payload = b'authenticated active worker'
+            original = b'previous launcher'
+
+            active.write_bytes(payload)
+            active.chmod(0o644)
+
+            if scenario != 'missing':
+                launcher.write_bytes(
+                    payload if scenario == 'idempotent' else original,
+                )
+                launcher.chmod(0o700)
+
+            digest = hashlib.sha256(payload).hexdigest()
+            identity = 'a' * 64
+
+            deployment = {
+                'manifest_sha256': identity,
+                'source_files': {
+                    name: 'b' * 64
+                    for name in worker.UPGRADE_PATHS
+                },
+            }
+
+            deployment['source_files']['deploy/user/update-worker.py'] = (
+                digest if scenario != 'hash' else 'c' * 64
+            )
+
+            installed = dict(deployment)
+            signed = b'signed lock bytes'
+            receipt = signed
+
+            if scenario == 'receipt':
+                receipt = b'different receipt'
+
+            if scenario == 'pending':
+                (base / 'inbox/request.json').write_text('{}')
+
+            if scenario == 'journal':
+                (base / 'status/transaction.json').write_text('{}')
+
+            if scenario == 'checkpoint':
+                checkpoint.write_text('{}')
+
+            if scenario == 'symlink':
+                launcher.unlink()
+                launcher.symlink_to(active)
+
+            descriptors = (101, 102)
+
+            with mock.patch.multiple(
+                worker,
+                BASE_DIR=base,
+                WORKER_PATH=launcher,
+                ROOT_UID=os.getuid(),
+                ROOT_GID=os.getgid(),
+                load_config=mock.Mock(return_value={
+                    'compose_project_dir': str(root / 'repo'),
+                }),
+                acquire_operation_locks=mock.Mock(
+                    return_value=descriptors,
+                ),
+                release_operation_locks=mock.Mock(),
+                assert_no_foreign_operation=mock.Mock(),
+                checkpoint_intent=mock.Mock(return_value=checkpoint),
+                load_public_key=mock.Mock(return_value=b'key'),
+                read_installed_lock=mock.Mock(
+                    return_value=(installed, receipt),
+                ),
+                verify_local_deployment=mock.Mock(
+                    return_value=(deployment, signed),
+                ),
+                check_deployment_compatibility=mock.Mock(),
+                verify_recovery_runtime=mock.Mock(
+                    return_value=('fixture-project', 'd' * 64),
+                ),
+                verify_recovery_services=mock.Mock(),
+                verify_deployment_parents=mock.Mock(),
+            ), mock.patch.object(
+                worker.os, 'geteuid', return_value=0,
+            ), mock.patch.object(
+                worker.sys, 'platform', 'linux',
+            ), mock.patch.object(
+                worker, 'write_private_file',
+                wraps=worker.write_private_file,
+            ) as write:
+
+                if scenario == 'signature':
+                    worker.verify_local_deployment.side_effect = (
+                        worker.Refusal('invalid signature')
+                    )
+
+                expected = (
+                    'e' * 64 if scenario == 'wrong_identity'
+                    else identity
+                )
+
+                if scenario in ('replace', 'missing', 'idempotent'):
+                    worker.repair_bound_runtime_launcher(
+                        worker.Deps(), expected,
+                    )
+
+                    self.assertEqual(launcher.read_bytes(), payload)
+                    self.assertEqual(
+                        launcher.stat().st_mode & 0o777,
+                        0o700,
+                    )
+
+                    if scenario == 'idempotent':
+                        write.assert_not_called()
+                    else:
+                        write.assert_called_once_with(
+                            launcher, payload, 0o700, os.getgid(),
+                        )
+                else:
+                    with self.assertRaises((worker.Refusal, OSError)):
+                        worker.repair_bound_runtime_launcher(
+                            worker.Deps(), expected,
+                        )
+
+                    write.assert_not_called()
+
+                    if scenario == 'symlink':
+                        self.assertTrue(launcher.is_symlink())
+                        self.assertEqual(active.read_bytes(), payload)
+                    else:
+                        self.assertEqual(
+                            launcher.read_bytes(), original,
+                        )
+
+                worker.release_operation_locks.assert_called_once_with(
+                    descriptors,
+                )
+
+    def test_replace_incompatible_launcher(self):
+        self.exercise('replace')
+
+    def test_repair_missing_launcher(self):
+        self.exercise('missing')
+
+    def test_idempotent_repair(self):
+        self.exercise('idempotent')
+
+    def test_refuse_wrong_manifest(self):
+        self.exercise('wrong_identity')
+
+    def test_refuse_mismatched_receipt(self):
+        self.exercise('receipt')
+
+    def test_refuse_invalid_signature(self):
+        self.exercise('signature')
+
+    def test_refuse_changed_signed_worker(self):
+        self.exercise('hash')
+
+    def test_refuse_pending_request(self):
+        self.exercise('pending')
+
+    def test_refuse_pending_journal(self):
+        self.exercise('journal')
+
+    def test_refuse_pending_checkpoint(self):
+        self.exercise('checkpoint')
+
+    def test_refuse_launcher_symlink(self):
+        self.exercise('symlink')
+
+
+
+
+
+class LauncherGenerationMatrixTests(WorkerCase):
+
+    def setUp(self):
+        super().setUp()
+
+        self.launcher = self.project.parent / 'homecloud-user-update'
+        self.active = self.project / 'deploy/user/update-worker.py'
+
+        self.modern = Path(worker.__file__).read_bytes()
+
+        self.historical = subprocess.check_output([
+            'git', 'show',
+            'ed0fad40fe8a23d1d0898cf866aab76ce46f7667:deploy/user/update-worker.py',
+        ], cwd=Path(worker.__file__).resolve().parents[2])
+
+        self.assertEqual(
+            hashlib.sha256(self.historical).hexdigest(),
+            worker.BOUND_LAUNCHER_LEGACY_SHA256,
+        )
+
+        patches = [
+            mock.patch.object(
+                worker, 'WORKER_PATH', self.launcher,
+            ),
+            mock.patch.object(
+                worker.sys, 'platform', 'linux',
+            ),
+            mock.patch.object(
+                worker, 'verify_recovery_runtime',
+                return_value=('fixture-project', 'd' * 64),
+            ),
+            mock.patch.object(
+                worker, 'verify_recovery_services',
+            ),
+        ]
+
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def activate(self, tag, body):
+        lock, payload = FinalReviewGenerationTests.write_generation(
+            self, self.project, tag, body,
+        )
+
+        installed = self.base / 'status/installed-lock.json'
+        installed.write_bytes(payload)
+        installed.chmod(0o640)
+
+        self.lock = lock
+
+    def install_launcher(self, body):
+        self.launcher.write_bytes(body)
+        self.launcher.chmod(0o700)
+
+    def repair(self):
+        worker.repair_bound_runtime_launcher(
+            worker.Deps(),
+            self.lock['manifest_sha256'],
+        )
+
+    def qualify_generation(self, body, protocol=None):
+        namespace = {
+            '__file__': str(self.active),
+            '__name__': 'homecloud_matrix_worker',
+        }
+
+        exec(
+            compile(body, str(self.active), 'exec'),
+            namespace,
+        )
+
+        namespace.update({
+            'WORKER_PATH': self.launcher,
+            'ROOT_UID': worker.ROOT_UID,
+            'ROOT_GID': worker.ROOT_GID,
+            'read_deployment_file': worker.read_deployment_file,
+            'verify_deployment_parents':
+                worker.verify_deployment_parents,
+            'verify_deployment_directory':
+                worker.verify_deployment_directory,
+            'write_private_file': mock.Mock(
+                side_effect=OSError('read-only filesystem'),
+            ),
+        })
+
+        if protocol is not None:
+            namespace['__homecloud_launcher_protocol__'] = protocol
+
+        check = (
+            namespace.get('require_bound_runtime_launcher')
+            or namespace['refresh_bound_runtime_launcher']
+        )
+
+        check(
+            {'compose_project_dir': str(self.project)},
+            self.lock,
+        )
+
+        namespace['write_private_file'].assert_not_called()
+
+    def test_s1_bridge_next_and_rollback(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(b'incompatible historical launcher')
+
+        self.repair()
+        self.assertEqual(self.launcher.read_bytes(), self.historical)
+
+        self.qualify_generation(self.historical)
+
+        self.activate('v1.2.0', self.modern)
+        self.qualify_generation(self.modern)
+
+        following = self.modern + b'\n# next signed fixture generation\n'
+
+        self.activate('v1.3.0', following)
+        self.qualify_generation(following)
+
+        self.activate('v1.2.0', self.modern)
+        self.qualify_generation(self.modern)
+
+        self.activate('v1.1.0', self.historical)
+        self.qualify_generation(self.historical)
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+    def test_modern_launcher_historical_repair(self):
+        self.activate('v1.2.0', self.modern)
+        self.install_launcher(self.modern)
+
+        following = self.modern + b'\n# next signed fixture generation\n'
+        self.activate('v1.3.0', following)
+
+        self.qualify_generation(
+            following, worker.BOUND_LAUNCHER_PROTOCOL,
+        )
+
+        self.activate('v1.1.0', self.historical)
+
+        # Negative control: старый worker не понимает новый launcher.
+        with self.assertRaisesRegex(OSError, 'read-only filesystem'):
+            self.qualify_generation(self.historical)
+
+        self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+        self.qualify_generation(self.historical)
+
+        self.activate('v1.2.0', self.modern)
+        self.qualify_generation(self.modern)
+
+    def test_real_foreign_signature_refused(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        self.proof_sig.write_text(
+            openssl_sign(
+                self.proof_lock.read_bytes(),
+                FOREIGN_PRIVATE_DER,
+            )
+        )
+
+        with self.assertRaises(worker.Refusal):
+            self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.modern,
+        )
+
+    def test_real_busy_operation_lock_refused(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        descriptors = worker.acquire_operation_locks()
+
+        try:
+            with self.assertRaises((worker.Refusal, OSError)):
+                self.repair()
+
+            self.assertEqual(
+                self.launcher.read_bytes(), self.modern,
+            )
+        finally:
+            worker.release_operation_locks(descriptors)
+
+        self.repair()
+
+    def test_failure_before_atomic_replace(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        with mock.patch.object(
+            worker.os, 'replace',
+            side_effect=OSError('interrupted before replace'),
+        ):
+            with self.assertRaises(OSError):
+                self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.modern,
+        )
+
+        self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+    def test_failure_after_atomic_replace(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        original_fsync = worker.fsync_dir
+
+        def interrupted(path):
+            if path == self.launcher.parent:
+                raise OSError('interrupted after replace')
+            original_fsync(path)
+
+        with mock.patch.object(
+            worker, 'fsync_dir',
+            side_effect=interrupted,
+        ):
+            with self.assertRaises(OSError):
+                self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+        self.repair()
+        self.qualify_generation(self.historical)
+
+
+
 if __name__ == '__main__':
     unittest.main()
