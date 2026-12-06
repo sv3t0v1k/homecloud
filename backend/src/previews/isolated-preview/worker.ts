@@ -9,7 +9,8 @@ import {
 
 const DECODERS = "png,mjpeg,webp,gif,h264,hevc,vp8,vp9,av1,libdav1d,mpeg4";
 // ffprobe открывает codec contexts всех потоков даже с select_streams v:0.
-// Этот ограниченный список нужен только анализу потоков; PNG encoder ниже video-only.
+// FFprobe и FFmpeg открывают аудиоконтексты при анализе контейнера.
+// Выход остаётся строго video-only; аудио исключается из обработки.
 const PROBE_DECODERS = `${DECODERS},aac,opus,vorbis`;
 
 const MAX_SOURCE_WIDTH = 4096;
@@ -69,13 +70,13 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
     await writeFile(input, data, { mode: 0o600, flag: "wx" });
     const inputOptions = [
       "-protocol_whitelist", "file", "-format_whitelist", demuxer,
-      "-codec_whitelist", DECODERS, "-probesize", "5242880", "-analyzeduration", "1000000",
+      "-codec_whitelist", PROBE_DECODERS, "-probesize", "5242880", "-analyzeduration", "1000000",
       "-max_alloc", "33554432",
       "-max_pixels", String(MAX_SOURCE_PIXELS),
       "-threads", "1", "-f", demuxer,
     ];
     const metadata = JSON.parse((await command("/usr/bin/ffprobe", [
-      "-v", "error", ...inputOptions, "-codec_whitelist", PROBE_DECODERS,
+      "-v", "error", ...inputOptions,
       "-select_streams", "v:0",
       "-show_entries", "stream=width,height,codec_name", "-of", "json", input,
     ], 16 * 1024, signal, directory)).toString("utf8")) as {
@@ -91,7 +92,7 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
     const output = await command("/usr/bin/ffmpeg", [
       "-nostdin", "-hide_banner", "-v", "error", "-xerror", ...inputOptions,
       "-reinit_filter", "1", "-drop_changed", "0",
-      "-noautorotate", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
+      "-noautorotate", "-an", "-discard:a", "all", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
       "-frames:v", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
       "-vf", PREVIEW_FRAME_FILTER,
       "-threads", "1", "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
