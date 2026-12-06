@@ -60,6 +60,7 @@ RUN sh native/build.sh && npm run build
 
 FROM base AS runner
 LABEL io.homecloud.share-policy="1"
+LABEL io.homecloud.isolated-preview="1"
 ENV NODE_ENV=production
 WORKDIR /app
 
@@ -75,6 +76,7 @@ COPY --from=builder /app/package.json ./
 # Новый named volume получает UID/mode через Docker copy-up. Existing volumes не chown.
 # Bind mounts на Linux оператор готовит отдельно; VOLUME намеренно не объявляется (D1).
 RUN mkdir -p /storage/.tmp && chown -R 1001:1001 /storage && chmod 700 /storage /storage/.tmp
+RUN mkdir -p /run/homecloud-preview && chown 1001:65533 /run/homecloud-preview && chmod 700 /run/homecloud-preview
 COPY docker ./docker
 
 EXPOSE 3000

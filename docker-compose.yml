@@ -67,8 +67,10 @@ services:
     environment: *backend-environment
     volumes:
       - storage_data:/storage
+      - preview_ipc:/run/homecloud-preview:ro
     depends_on:
       db: {condition: service_healthy}
+      preview-worker: {condition: service_started}
     networks: [app_network]
     init: true
     restart: unless-stopped
@@ -81,6 +83,32 @@ services:
       timeout: 5s
       retries: 6
       start_period: 60s
+    logging: *logging
+
+  preview-worker:
+    image: ${RELEASE_BACKEND_IMAGE:-homecloud-backend:dev}
+    build: {context: ./backend, dockerfile: Dockerfile}
+    entrypoint: [node, dist/previews/isolated-preview/worker.js]
+    command: []
+    user: "1001:65533"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    mem_limit: 256m
+    pids_limit: 32
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=33554432,mode=700,uid=1001,gid=65533
+    volumes:
+      - preview_ipc:/run/homecloud-preview
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: [CMD, node, -e, "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
     logging: *logging
 
   # Статический React + nginx: UI, API, WebSocket, потоковая передача чанков/файлов.
@@ -140,6 +168,7 @@ volumes:
   db_data:
   storage_data:
   redis_data:
+  preview_ipc:
 
 networks:
   # Compose выбирает подсеть автоматически. Не публикует БД и ограничивает egress.

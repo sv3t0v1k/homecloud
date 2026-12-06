@@ -53,6 +53,10 @@ services:
       MAX_FILE_SIZE: "107374182400"
       MAX_TOTAL_SIZE: "107374182400"
     volumes: !override
+      - type: volume
+        source: preview_ipc
+        target: /run/homecloud-preview
+        read_only: true
       - type: bind
         source: ${HDD_STORAGE_DIR:?Укажите project HDD bind storage}
         target: /storage
