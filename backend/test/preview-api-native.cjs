@@ -213,9 +213,9 @@ for(const suffix of ['thumbnail','']){
         const denied=await pending;
 
         assert.equal(denied.status,401);
-        assert.doesNotMatch(
-          denied.headers.get('content-type') || '',
-          /image\\/png/,
+        assert.equal(
+          (denied.headers.get('content-type') || '').includes('image/png'),
+          false,
         );
 
         const body=await denied.text();
