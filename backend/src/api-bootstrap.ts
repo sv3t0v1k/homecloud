@@ -5,6 +5,7 @@ import { AppModule } from "./app.module";
 import { ValidationPipe } from "@nestjs/common";
 import { HttpExceptionFilter } from "./common/errors/http-exception.filter";
 import { TransformInterceptor } from "./common/interceptors/transform.interceptor";
+import { omitPreviewIdentity } from "./common/preview-response";
 import { structuredLogger } from "./common/observability/structured-logger";
 import { requestObservability } from "./common/observability/request-observability";
 import { MetricsService } from "./common/observability/metrics.service";
@@ -28,6 +29,8 @@ export async function bootstrap() {
     logger: structuredLogger,
     bodyParser: false,
   });
+
+  app.set("json replacer", omitPreviewIdentity);
 
   await validateStartupConfiguration(app);
 

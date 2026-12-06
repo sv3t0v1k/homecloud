@@ -4311,6 +4311,7 @@ from homecloud_dispatch_fixture import (
 )
 
 def main(argv):
+    assert __homecloud_launcher_protocol__ == 'homecloud-bound-worker-v1'
     for operation in argv:
         descriptors = acquire_operation_locks()
         try:
@@ -5618,17 +5619,18 @@ class BoundRuntimeFailClosedTests(unittest.TestCase):
 
 class BoundRuntimeLauncherTests(unittest.TestCase):
 
-    def exercise(self, valid=True, current=b'old'):
+    def exercise(self, current, protocol=None,
+                 valid=True, accepted=True):
         active = Path('/fixture/repo/deploy/user/update-worker.py')
         launcher = Path('/fixture/sbin/homecloud-user-update')
         payload = b'qualified signed worker'
-
-        digest = hashlib.sha256(payload).hexdigest()
+        legacy = b'qualified legacy launcher'
 
         deployment = {
             'source_files': {
                 'deploy/user/update-worker.py':
-                    digest if valid else 'a' * 64,
+                    hashlib.sha256(payload).hexdigest()
+                    if valid else 'a' * 64,
             },
         }
 
@@ -5637,55 +5639,64 @@ class BoundRuntimeLauncherTests(unittest.TestCase):
             launcher: current,
         }
 
-        def read(path, mode):
-            return files[path]
-
-        def write(path, data, *args):
-            files[path] = data
-
         with mock.patch.multiple(
             worker,
             __file__=str(active),
             WORKER_PATH=launcher,
-            read_deployment_file=mock.Mock(side_effect=read),
-            write_private_file=mock.Mock(side_effect=write),
+            BOUND_LAUNCHER_LEGACY_SHA256=
+                hashlib.sha256(legacy).hexdigest(),
+            read_deployment_file=mock.Mock(
+                side_effect=lambda path, mode: files[path],
+            ),
+            write_private_file=mock.Mock(
+                side_effect=OSError('read-only filesystem'),
+            ),
             verify_deployment_parents=mock.Mock(),
             verify_deployment_directory=mock.Mock(),
+        ), mock.patch.dict(
+            worker.__dict__,
+            {'__homecloud_launcher_protocol__': protocol},
         ):
-            if not valid:
+            config = {'compose_project_dir': '/fixture/repo'}
+
+            if accepted:
+                worker.require_bound_runtime_launcher(
+                    config, deployment,
+                )
+            else:
                 with self.assertRaises(worker.Refusal):
-                    worker.refresh_bound_runtime_launcher(
-                        {'compose_project_dir': '/fixture/repo'},
-                        deployment,
+                    worker.require_bound_runtime_launcher(
+                        config, deployment,
                     )
 
-                worker.write_private_file.assert_not_called()
-                self.assertEqual(files[launcher], current)
-                return
+            worker.write_private_file.assert_not_called()
+            self.assertEqual(files[launcher], current)
 
-            worker.refresh_bound_runtime_launcher(
-                {'compose_project_dir': '/fixture/repo'},
-                deployment,
-            )
+    def test_legacy_launcher_remains_unchanged(self):
+        self.exercise(b'qualified legacy launcher')
 
-            self.assertEqual(files[launcher], payload)
+    def test_current_protocol_accepts_new_generation(self):
+        self.exercise(
+            b'new permanent launcher',
+            protocol=worker.BOUND_LAUNCHER_PROTOCOL,
+        )
 
-            if current == payload:
-                worker.write_private_file.assert_not_called()
-            else:
-                worker.write_private_file.assert_called_once_with(
-                    launcher, payload, 0o700, worker.ROOT_GID,
-                )
+    def test_unknown_launcher_refused(self):
+        self.exercise(b'unknown', accepted=False)
 
-    def test_signed_launcher_refresh(self):
-        self.exercise()
+    def test_unknown_protocol_refused(self):
+        self.exercise(
+            b'unknown',
+            protocol='unsupported',
+            accepted=False,
+        )
 
-    def test_launcher_refresh_is_idempotent(self):
-        self.exercise(current=b'qualified signed worker')
-
-    def test_unverified_launcher_refused(self):
-        self.exercise(valid=False)
-
+    def test_unverified_worker_refused(self):
+        self.exercise(
+            b'qualified legacy launcher',
+            valid=False,
+            accepted=False,
+        )
 
 
 if __name__ == '__main__':
