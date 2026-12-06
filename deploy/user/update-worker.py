@@ -4903,7 +4903,14 @@ def finish_completed_bundle(config, deps, public_der, entry):
 
 
 
-def refresh_bound_runtime_launcher(config, deployment):
+# Совместимый постоянный launcher подписанного S1.
+BOUND_LAUNCHER_LEGACY_SHA256 = (
+    '8614cceb30d38fb197a9f2e7bec24154755c7f6be5aabebf44951b17b52dd0f9'
+)
+BOUND_LAUNCHER_PROTOCOL = 'homecloud-bound-worker-v1'
+
+
+def require_bound_runtime_launcher(config, deployment):
     relative = 'deploy/user/update-worker.py'
     active = Path(config['compose_project_dir']) / relative
 
@@ -4917,7 +4924,7 @@ def refresh_bound_runtime_launcher(config, deployment):
     require(
         hashlib.sha256(payload).hexdigest()
         == deployment['source_files'].get(relative),
-        'signed launcher source changed',
+        'signed worker source changed',
     )
 
     verify_deployment_parents(WORKER_PATH.parent)
@@ -4925,15 +4932,14 @@ def refresh_bound_runtime_launcher(config, deployment):
 
     current = read_deployment_file(WORKER_PATH, 0o700)
 
-    if current != payload:
-        write_private_file(
-            WORKER_PATH, payload, 0o700, ROOT_GID,
-        )
-
     require(
-        read_deployment_file(WORKER_PATH, 0o700) == payload,
-        'signed launcher refresh failed',
+        hashlib.sha256(current).hexdigest()
+        == BOUND_LAUNCHER_LEGACY_SHA256
+        or globals().get('__homecloud_launcher_protocol__')
+        == BOUND_LAUNCHER_PROTOCOL,
+        'incompatible permanent launcher requires operator migration',
     )
+
 
 
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
@@ -4946,7 +4952,7 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
     try:
         if staged.get('share_policy_source') is not None:
-            refresh_bound_runtime_launcher(config, deployment)
+            require_bound_runtime_launcher(config, deployment)
 
         # Load the exact signed validation implementation before
         # maintenance. A missing resource contract cannot stop writers.
@@ -6811,6 +6817,8 @@ def dispatch_signed_worker(argv):
         module = {
             '__file__': str(path),
             '__name__': 'homecloud_active_worker',
+            '__homecloud_launcher_protocol__':
+                BOUND_LAUNCHER_PROTOCOL,
         }
 
         exec(
