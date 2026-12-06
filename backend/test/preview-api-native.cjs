@@ -22,6 +22,8 @@ const { FileEntity } = require('../dist/entities/file.entity');
 const configured = require('../dist/data-source').default;
 let db, storage, app, api, token, foreignToken, owner, other;
 let renders = 0;
+let jwt;
+let beforeAdmission;
 const root = '/storage';
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
 
@@ -65,11 +67,17 @@ before(async()=>{
   storage=new StorageService(new ConfigService({STORAGE_PATH:root}));
   owner=await db.getRepository(UserEntity).save({name:'QA Owner',email:'qa-owner@example.test',password:'test-only-hash'});
   other=await db.getRepository(UserEntity).save({name:'QA Other',email:'qa-other@example.test',password:'test-only-hash'});
-  const jwt=new JwtService({secret:crypto.randomBytes(32).toString('hex')});
+  jwt=new JwtService({secret:crypto.randomBytes(32).toString('hex')});
   const strategy=new JwtStrategy(db.getRepository(UserEntity),new ConfigService({JWT_SECRET:'test-strategy-key'}));
   const claim=user=>({sub:user.id,email:user.email,sv:String(user.sessionVersion),tokenUse:'access'});
   token=jwt.sign(claim(owner),{expiresIn:'15m'}); foreignToken=jwt.sign(claim(other),{expiresIn:'15m'});
-  const media=new PreviewMedia(new PreviewSources(db.getRepository(FileEntity),storage),async(data,signal)=>{renders++;return renderIsolatedPreview(data,signal);});
+  const sources=new PreviewSources(db.getRepository(FileEntity),storage);
+  const admit=sources.recheck.bind(sources);
+  sources.recheck=async (...args)=>{
+    if(beforeAdmission) await beforeAdmission(...args);
+    return admit(...args);
+  };
+  const media=new PreviewMedia(sources,async(data,signal)=>{renders++;return renderIsolatedPreview(data,signal);});
   const service=new PreviewsService(db.getRepository(FileEntity),storage,media);
   const module=await Test.createTestingModule({controllers:[PreviewsController],providers:[
     {provide:PreviewsService,useValue:service},{provide:JwtService,useValue:jwt},{provide:JwtStrategy,useValue:strategy},JwtGuard,
@@ -146,3 +154,97 @@ test('отмена HTTP клиента не мешает другому запр
   const cancelled=request(entry.id,token,'thumbnail',{signal:controller.signal}).catch(error=>error);const live=request(entry.id);
   controller.abort();assert.ok((await cancelled) instanceof Error);await png(await live);await png(await request(entry.id));
 });
+
+
+for(const suffix of ['thumbnail','']){
+  for(const cached of [false,true]){
+    test(`P-H01: отзыв JWT после Guard, route=${suffix || 'preview'}, cache=${cached}`, {
+      timeout:20000,
+    },async()=>{
+      const entry=await file(image());
+      const initialRenders=renders;
+
+      if(cached) await png(await request(entry.id));
+
+      const stale=token;
+
+      let notify;
+      let release;
+
+      const entered=new Promise(resolve=>{notify=resolve;});
+      const hold=new Promise(resolve=>{release=resolve;});
+
+      beforeAdmission=async source=>{
+        if(source.fileId===entry.id){
+          notify();
+          await hold;
+        }
+      };
+
+      const pending=request(entry.id,stale,suffix,{
+        signal:AbortSignal.timeout(15000),
+      });
+
+      try{
+        await Promise.race([
+          entered,
+          pending.then(response=>{
+            throw new Error(
+              `Response before admission barrier: ${response.status}`,
+            );
+          }),
+        ]);
+
+        const [session]=await db.query(
+          'UPDATE users SET "sessionVersion"="sessionVersion"+1 WHERE id=$1 RETURNING "sessionVersion"',
+          [owner.id],
+        );
+
+        token=jwt.sign({
+          sub:owner.id,
+          email:owner.email,
+          sv:String(session.sessionVersion),
+          tokenUse:'access',
+        },{expiresIn:'15m'});
+
+        release();
+        beforeAdmission=undefined;
+
+        const denied=await pending;
+
+        assert.equal(denied.status,401);
+        assert.doesNotMatch(
+          denied.headers.get('content-type') || '',
+          /image\\/png/,
+        );
+
+        const body=await denied.text();
+        assert.doesNotMatch(body,/"content"|"type":"Buffer"/);
+
+        const repeated=await request(entry.id,stale,suffix);
+        assert.equal(repeated.status,401);
+
+        const fresh=await request(entry.id,token,suffix);
+
+        if(suffix==='thumbnail'){
+          await png(fresh);
+        }else{
+          assert.equal(fresh.status,200);
+          const dto=await fresh.json();
+          assert.equal(dto.type,'image');
+          assert.equal(dto.mimeType,'image/png');
+          assert.deepEqual(
+            Buffer.from(dto.content.data).subarray(0,8),
+            pngSignature,
+          );
+        }
+
+        assert.equal(renders,initialRenders+1);
+      }finally{
+        beforeAdmission=undefined;
+        release();
+        await Promise.allSettled([pending]);
+      }
+    });
+  }
+}
