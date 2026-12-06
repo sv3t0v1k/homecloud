@@ -25,6 +25,9 @@ import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { FilesService } from "../files/files.service";
 import { PreviewsService } from "./previews.service";
+import { PreviewMedia } from "./preview-media";
+import { PreviewSources } from "./preview-sources";
+import { PreviewContentIdentity1792831800000 } from "../migrations/1792831800000-PreviewContentIdentity";
 
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const describePostgres = databaseUrl ? describe : describe.skip;
@@ -40,6 +43,8 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   let imageRoot: string;
   let imagePath: string;
   let imageBytes: Buffer;
+  let render: jest.Mock;
+  let sources: PreviewSources;
 
   const storage = {
     resolveFilePath: (file: FileEntity) => file.storagePath,
@@ -76,6 +81,19 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       ],
     });
     await db.initialize();
+    // synchronize creates columns but cannot install the production triggers.
+    // Recreate these columns through the actual migration in this test schema.
+    const migration = db.createQueryRunner();
+    await migration.startTransaction();
+    try {
+      await migration.query('ALTER TABLE files DROP COLUMN "contentGeneration", DROP COLUMN "contentSha256", DROP COLUMN "contentSize", DROP COLUMN "previewBinding"');
+      await migration.query('ALTER TABLE users DROP COLUMN "previewVisibilityVersion"');
+      await new PreviewContentIdentity1792831800000().up(migration);
+      await migration.commitTransaction();
+    } catch (error) {
+      await migration.rollbackTransaction();
+      throw error;
+    } finally { await migration.release(); }
 
     await db.getRepository(StorageLocationEntity)
       .save(LEGACY_STORAGE_LOCATION);
@@ -87,11 +105,6 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       db.getRepository(FolderEntity),
       storage as unknown as StorageService,
       new UsersService(db.getRepository(UserEntity)),
-    );
-
-    previews = new PreviewsService(
-      db.getRepository(FileEntity),
-      storage as unknown as StorageService,
     );
 
     imageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hc-visible-"));
@@ -136,6 +149,10 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       storageQuota: 100000,
       storageUsed: 0,
     });
+    sources = new PreviewSources(db.getRepository(FileEntity), storage as unknown as StorageService);
+    render = jest.fn(async () => imageBytes);
+    previews = new PreviewsService(db.getRepository(FileEntity), storage as unknown as StorageService,
+      new PreviewMedia(sources, render));
   });
 
   async function createFolder(
@@ -260,8 +277,9 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
   }, 15_000);
 
-  it("retains the owner lock until cancelled preview IO settles", async () => {
+  it("retains the owner lock until cancelled text preview IO settles", async () => {
     const image = await createImage(null);
+    await db.getRepository(FileEntity).update(image.id, { mimeType: "text/plain" });
     const controller = new AbortController();
 
     const internal = previews as unknown as {
@@ -449,10 +467,11 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it("bounds blocked PostgreSQL reads after abort signal", async () => {
+  it("bounds blocked text PostgreSQL reads after abort signal", async () => {
     const image = await createImage(null);
+    await db.getRepository(FileEntity).update(image.id, { mimeType: "text/plain" });
     const blocker = db.createQueryRunner();
-    let pending: Promise<Buffer> | undefined;
+    let pending: Promise<unknown> | undefined;
     let controller: AbortController | undefined;
 
     await blocker.connect();
@@ -469,11 +488,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       expect(locked).toHaveLength(1);
 
       controller = new AbortController();
-      pending = previews.getThumbnail(
-        owner.id,
-        image.id,
-        controller.signal,
-      );
+      pending = previews.getPreview(owner.id, image.id, controller.signal);
 
       const settled = pending.then(
         () => ({ ok: true as const, error: null }),
@@ -534,8 +549,8 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       cancelSpy.mockRestore();
     }
 
-    // Pool connection and processing slot recover.
-    await assertThumbnail(image.id);
+    // Pool connection and text-processing slot recover.
+    await expect(previews.getPreview(owner.id, image.id)).resolves.toMatchObject({ type: "text" });
   }, 20_000);
 
   it("bounds blocked preview and download authorization", async () => {
@@ -589,118 +604,49 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     ).resolves.toBe(image.id);
   }, 20_000);
 
-  it("blocks individual file deletion until thumbnail reading finishes", async () => {
-    const image = await createImage(null);
-
+  it.each(["file", "folder"])("rechecks %s deletion after capture while renderer holds no DB lock", async target => {
+    const folder = target === "folder" ? await createFolder(owner.id) : null;
+    const image = await createImage(folder?.id ?? null);
     let release!: () => void;
-    const hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-
+    const hold = new Promise<void>(resolve => { release = resolve; });
     let notify!: () => void;
-    const reached = new Promise<void>((resolve) => {
-      notify = resolve;
-    });
-
-    const target = previews as unknown as {
-      readBoundedImage(filePath: string): Promise<Buffer>;
-    };
-    const originalRead = target.readBoundedImage.bind(previews);
-
-    const spy = jest.spyOn(target, "readBoundedImage")
-      .mockImplementation(async (filePath) => {
-        notify();
-        await hold;
-        return originalRead(filePath);
-      });
-
-    let thumbnail: Promise<Buffer> | undefined;
-    let deletion: Promise<unknown> | undefined;
-
+    const reached = new Promise<void>(resolve => { notify = resolve; });
+    render.mockImplementationOnce(async () => { notify(); await hold; return imageBytes; });
+    const thumbnail = previews.getThumbnail(owner.id, image.id);
+    const result = thumbnail.then(png => ({ png }), error => ({ error }));
     try {
-      thumbnail = previews.getThumbnail(owner.id, image.id);
       await reached;
-
-      deletion = files.removeFile(owner.id, image.id);
-
-      const deletedEarly = await Promise.race([
-        deletion.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 100)),
-      ]);
-
-      expect(deletedEarly).toBe(false);
-
+      // Actual DB mutation must complete while isolated decode is still pending.
+      // Authorization cannot be preserved by a long-running SQL transaction.
+      if (folder) await files.removeFolder(owner.id, folder.id);
+      else await files.removeFile(owner.id, image.id);
       release();
-      const png = await thumbnail;
-      expect((await sharp(png).metadata()).format).toBe("png");
-
-      await deletion;
-      const updated = await db.getRepository(FileEntity)
-        .findOneByOrFail({ id: image.id });
-      expect(updated.isDeleted).toBe(true);
-
-      await expect(previews.getThumbnail(owner.id, image.id))
-        .rejects.toBeInstanceOf(NotFoundException);
-    } finally {
-      release();
-      if (thumbnail && deletion) {
-        await Promise.allSettled([thumbnail, deletion]);
-      }
-      spy.mockRestore();
-    }
+      expect(await result).toMatchObject({ error: expect.any(NotFoundException) });
+      await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
+    } finally { release(); await Promise.allSettled([thumbnail]); }
   }, 20_000);
 
-  it("blocks concurrent folder deletion until image reading finishes", async () => {
+  it("does not reuse cached output after folder visibility changes and restoration", async () => {
     const root = await createFolder(owner.id);
     const image = await createImage(root.id);
+    await assertThumbnail(image.id);
+    await assertThumbnail(image.id);
+    expect(render).toHaveBeenCalledTimes(1);
+    const before = await db.getRepository(UserEntity).findOneByOrFail({ id: owner.id });
+    await files.removeFolder(owner.id, root.id);
+    await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
+    await files.restoreFolder(owner.id, root.id);
+    const after = await db.getRepository(UserEntity).findOneByOrFail({ id: owner.id });
+    expect(BigInt(after.previewVisibilityVersion)).toBeGreaterThan(BigInt(before.previewVisibilityVersion));
+    await assertThumbnail(image.id);
+    expect(render).toHaveBeenCalledTimes(2);
+  });
 
-    let release!: () => void;
-    const hold = new Promise<void>((resolve) => { release = resolve; });
-
-    let notify!: () => void;
-    const reached = new Promise<void>((resolve) => { notify = resolve; });
-
-    const target = previews as unknown as {
-      readBoundedImage(filePath: string): Promise<Buffer>;
-    };
-    const original = target.readBoundedImage.bind(previews);
-
-    const spy = jest.spyOn(target, "readBoundedImage")
-      .mockImplementation(async (filePath) => {
-        notify();
-        await hold;
-        return original(filePath);
-      });
-
-    let thumbnail: Promise<Buffer> | undefined;
-    let deletion: Promise<unknown> | undefined;
-
-    try {
-      thumbnail = previews.getThumbnail(owner.id, image.id);
-      await reached;
-      deletion = files.removeFolder(owner.id, root.id);
-
-      const deletedEarly = await Promise.race([
-        deletion.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 100)),
-      ]);
-      expect(deletedEarly).toBe(false);
-
-      release();
-      const png = await thumbnail;
-      expect((await sharp(png).metadata()).format).toBe("png");
-
-      await deletion;
-      await expect(previews.getThumbnail(owner.id, image.id))
-        .rejects.toBeInstanceOf(NotFoundException);
-    } finally {
-      release();
-      if (thumbnail && deletion) {
-        await Promise.allSettled([thumbnail, deletion]);
-      }
-      spy.mockRestore();
-    }
-  }, 20_000);
+  it("rejects cached PNG after the owner is deactivated", async () => {
+    const image = await createImage(null);
+    await assertThumbnail(image.id);
+    await db.getRepository(UserEntity).update(owner.id, { isActive: false });
+    await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
 });

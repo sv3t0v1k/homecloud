@@ -1,0 +1,145 @@
+// Реальный JWT/HTTP, PostgreSQL, secure openat2, UDS между контейнерами и FFmpeg.
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const { DataSource } = require('typeorm');
+const { ConfigService } = require('@nestjs/config');
+const { JwtService } = require('@nestjs/jwt');
+const { Test } = require('@nestjs/testing');
+const { PreviewsController } = require('../dist/previews/previews.controller');
+const { PreviewsService } = require('../dist/previews/previews.service');
+const { PreviewSources } = require('../dist/previews/preview-sources');
+const { PreviewMedia } = require('../dist/previews/preview-media');
+const { renderIsolatedPreview } = require('../dist/previews/isolated-preview/client');
+const { StorageService } = require('../dist/storage/storage.service');
+const { JwtGuard } = require('../dist/auth/guards/jwt.guard');
+const { JwtStrategy } = require('../dist/auth/jwt.strategy');
+const { UserEntity } = require('../dist/entities/user.entity');
+const { FileEntity } = require('../dist/entities/file.entity');
+const configured = require('../dist/data-source').default;
+let db, storage, app, api, token, foreignToken, owner, other;
+let renders = 0;
+const root = '/storage';
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+
+function image(color='red', width=64, height=48, codec='png') {
+  return execFileSync('ffmpeg', ['-v','error','-filter_threads','1','-filter_complex_threads','1',
+    '-f','lavfi','-i',`color=c=${color}:s=${width}x${height}`,'-frames:v','1','-threads','1','-c:v',codec,'-f','image2pipe','pipe:1']);
+}
+function video(format='mp4') {
+  const args = ['-v','error','-filter_threads','1','-filter_complex_threads','1','-f','lavfi','-i','color=c=red:s=64x48:r=10','-t','0.2','-threads','1'];
+  if(format==='webm') args.push('-c:v','libvpx','-f','webm');
+  else args.push('-c:v','libx264','-movflags','frag_keyframe+empty_moov','-f',format);
+  return execFileSync('ffmpeg', [...args,'pipe:1']);
+}
+function videoWithAudio(format='mp4',audio='aac') {
+  const args=['-v','error','-filter_threads','1','-filter_complex_threads','1',
+    '-f','lavfi','-i','color=c=red:s=64x48:r=10','-f','lavfi','-i','anullsrc=r=8000:cl=mono',
+    '-t','0.2','-threads','1','-c:v',format==='webm'?'libvpx':'libx264','-c:a',audio];
+  if(format==='mp4')args.push('-movflags','frag_keyframe+empty_moov');
+  return execFileSync('ffmpeg',[...args,'-f',format,'pipe:1']);
+}
+async function file(data, mime='image/png', parentId=null) {
+  const name=crypto.randomUUID(); const target=path.join(root,name); fs.writeFileSync(target,data,{mode:0o600});
+  return db.getRepository(FileEntity).save({name,...storage.placementForPath(target),size:data.length,mimeType:mime,userId:owner.id,parentId,isFolder:false,isDeleted:false});
+}
+async function request(id, bearer=token, suffix='thumbnail', options={}) {
+  return fetch(`${api}/previews/${id}/${suffix}`.replace(/\/$/,''),{headers:bearer?{Authorization:`Bearer ${bearer}`}:{},...options});
+}
+async function png(response) {
+  assert.equal(response.status,200); assert.equal(response.headers.get('content-type'),'image/png');
+  assert.equal(response.headers.get('x-content-type-options'),'nosniff'); assert.match(response.headers.get('cache-control'),/no-store/);
+  const bytes=Buffer.from(await response.arrayBuffer()); assert.deepEqual(bytes.subarray(0,8),pngSignature); assert.ok(bytes.length<=1048576);
+  const meta=JSON.parse(execFileSync('ffprobe',['-v','error','-threads','1','-show_entries','stream=codec_name,width,height','-of','json','-i','pipe:0'],{input:bytes}));
+  assert.equal(meta.streams[0].codec_name,'png'); assert.ok(meta.streams[0].width<=640 && meta.streams[0].height<=640);
+  return bytes;
+}
+before(async()=>{
+  assert.equal(process.platform,'linux'); assert.equal(process.arch,'x64');
+  process.env.STORAGE_PATH=root; fs.mkdirSync(path.join(root,'.tmp'),{recursive:true,mode:0o700});
+  db=new DataSource({...configured.options,url:process.env.HOMECLOUD_TEST_DATABASE_URL,logging:false}); await db.initialize();
+  const applied=await db.runMigrations(); assert.equal(applied.length,36);
+  storage=new StorageService(new ConfigService({STORAGE_PATH:root}));
+  owner=await db.getRepository(UserEntity).save({name:'QA Owner',email:'qa-owner@example.test',password:'test-only-hash'});
+  other=await db.getRepository(UserEntity).save({name:'QA Other',email:'qa-other@example.test',password:'test-only-hash'});
+  const jwt=new JwtService({secret:crypto.randomBytes(32).toString('hex')});
+  const strategy=new JwtStrategy(db.getRepository(UserEntity),new ConfigService({JWT_SECRET:'test-strategy-key'}));
+  const claim=user=>({sub:user.id,email:user.email,sv:String(user.sessionVersion),tokenUse:'access'});
+  token=jwt.sign(claim(owner),{expiresIn:'15m'}); foreignToken=jwt.sign(claim(other),{expiresIn:'15m'});
+  const media=new PreviewMedia(new PreviewSources(db.getRepository(FileEntity),storage),async(data,signal)=>{renders++;return renderIsolatedPreview(data,signal);});
+  const service=new PreviewsService(db.getRepository(FileEntity),storage,media);
+  const module=await Test.createTestingModule({controllers:[PreviewsController],providers:[
+    {provide:PreviewsService,useValue:service},{provide:JwtService,useValue:jwt},{provide:JwtStrategy,useValue:strategy},JwtGuard,
+  ]}).compile();
+  app=module.createNestApplication({logger:false}); await app.listen(0,'127.0.0.1'); api=await app.getUrl();
+});
+after(async()=>{if(app)await app.close();storage?.onModuleDestroy();if(db?.isInitialized)await db.destroy();});
+
+test('unauthenticated и чужой JWT не получают PNG',async()=>{
+  const entry=await file(image()); assert.equal((await request(entry.id,null)).status,401); assert.equal((await request(entry.id,foreignToken)).status,404);
+});
+for(const [codec,mime] of [['png','image/png'],['mjpeg','image/jpeg'],['libwebp','image/webp'],['gif','image/gif']]){
+  test(`${mime} через настоящий worker → PNG`,async()=>{await png(await request((await file(image('red',64,48,codec),mime)).id));});
+}
+for(const format of ['mp4','mov','webm'])test(`${format} статичный кадр и legacy Buffer DTO`,async()=>{
+  const entry=await file(video(format),format==='webm'?'video/webm':format==='mov'?'video/quicktime':'video/mp4');
+  const output=await png(await request(entry.id)); const response=await request(entry.id,token,'');assert.equal(response.status,200);
+  const dto=await response.json();assert.equal(dto.type,'video');assert.equal(dto.mimeType,'image/png');assert.equal(dto.content.type,'Buffer');assert.deepEqual(Buffer.from(dto.content.data),output);
+});
+test('MP4 с AAC audio даёт статичный видеокадр без аудиопредпросмотра',async()=>{
+  await png(await request((await file(videoWithAudio(),'video/mp4')).id));
+});
+test('WebM с Opus audio даёт статичный видеокадр',async()=>{
+  await png(await request((await file(videoWithAudio('webm','libopus'),'video/webm')).id));
+});
+test('cache hit и параллельные запросы не повторяют decoder, отзыв доступа закрывает кеш',async()=>{
+  const entry=await file(image()); const before=renders;
+  const responses=await Promise.all(Array.from({length:4},()=>request(entry.id))); for(const response of responses)await png(response);
+  assert.equal(renders,before+1); await png(await request(entry.id));assert.equal(renders,before+1);
+  await db.query('UPDATE files SET "isDeleted"=true WHERE id=$1',[entry.id]);assert.equal((await request(entry.id)).status,404);
+  await db.query('UPDATE files SET "isDeleted"=false WHERE id=$1',[entry.id]);await png(await request(entry.id));assert.equal(renders,before+2);
+});
+test('разрешённая same-size замена создаёт новое поколение/PNG, внешняя подмена отклоняется',async()=>{
+  const red=image('red'),blue=image('blue');const entry=await file(red);const before=await png(await request(entry.id));
+  const replacement=path.join(root,crypto.randomUUID());fs.writeFileSync(replacement,blue);
+  await db.query('UPDATE files SET "storagePath"=$1,"relativeObjectKey"=$2,size=$3 WHERE id=$4',[replacement,path.basename(replacement),blue.length,entry.id]);
+  const output=await png(await request(entry.id));assert.notDeepEqual(output,before);
+  fs.writeFileSync(replacement,Buffer.alloc(blue.length,65));assert.equal((await request(entry.id)).status,400);
+});
+test('после деактивации прежний JWT и кеш не дают доступа',async()=>{
+  const entry=await file(image());await png(await request(entry.id));await db.query('UPDATE users SET "isActive"=false WHERE id=$1',[owner.id]);
+  assert.equal((await request(entry.id)).status,401);await db.query('UPDATE users SET "isActive"=true WHERE id=$1',[owner.id]);
+});
+test('корзина предка отзывает PNG и после восстановления требует новый кеш',async()=>{
+  const [folder]=await db.query('INSERT INTO folders(name,"userId") VALUES($1,$2) RETURNING id',[crypto.randomUUID(),owner.id]);
+  await db.getRepository(FileEntity).save({name:'mirror',userId:owner.id,isFolder:true,folderId:folder.id,parentId:null,size:0});
+  const entry=await file(image(),'image/png',folder.id);await png(await request(entry.id));
+  await db.query('UPDATE folders SET "isDeleted"=true WHERE id=$1',[folder.id]);assert.equal((await request(entry.id)).status,404);
+  await db.query('UPDATE folders SET "isDeleted"=false WHERE id=$1',[folder.id]);await png(await request(entry.id));
+});
+test('secure openat2 блокирует symlink и ancestor escape',async()=>{
+  const entry=await file(image());fs.unlinkSync(entry.storagePath);fs.symlinkSync('/etc/passwd',entry.storagePath);assert.equal((await request(entry.id)).status,404);
+  const dir=path.join(root,crypto.randomUUID());fs.mkdirSync(dir,{mode:0o700});const target=path.join(dir,'input');fs.writeFileSync(target,image());
+  const nested=await db.getRepository(FileEntity).save({name:'nested',...storage.placementForPath(target),size:fs.statSync(target).size,mimeType:'image/png',userId:owner.id});
+  fs.renameSync(dir,`${dir}-moved`);fs.symlinkSync('/etc',dir);assert.equal((await request(nested.id)).status,404);
+});
+test('повреждения, разрешение/вход сверх лимита и неподдерживаемый тип дают безопасный fallback',async()=>{
+  const corrupt=await file(Buffer.from('not PNG'));const response=await request(corrupt.id);assert.equal(response.status,400);assert.doesNotMatch(await response.text(),/\/storage|ffmpeg|secret|worker.sock/);
+  const large=await file(Buffer.alloc(5242881));assert.equal((await request(large.id)).status,400);
+  const huge=await file(image('red',4098,24));assert.equal((await request(huge.id)).status,503);
+  const pdf=await file(Buffer.from('%PDF-1.0'),'application/pdf');const dto=await(await request(pdf.id,token,'')).json();assert.equal(dto.type,'unsupported');
+});
+test('PNG с video MIME и видеоконтейнер с image MIME не доходят до decoder',async()=>{
+  const before=renders;
+  assert.equal((await request((await file(image(),'video/mp4')).id)).status,400);
+  assert.equal((await request((await file(video(),'image/png')).id)).status,400);
+  assert.equal(renders,before);
+});
+test('отмена HTTP клиента не мешает другому запросу и следующему PNG',async()=>{
+  const entry=await file(image('red',1920,1080));const controller=new AbortController();
+  const cancelled=request(entry.id,token,'thumbnail',{signal:controller.signal}).catch(error=>error);const live=request(entry.id);
+  controller.abort();assert.ok((await cancelled) instanceof Error);await png(await live);await png(await request(entry.id));
+});

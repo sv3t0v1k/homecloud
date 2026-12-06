@@ -21,6 +21,7 @@ export class PreviewsController {
   @Get(":id/thumbnail")
   @Header("Cache-Control", "private, no-store")
   @Header("Vary", "Authorization")
+  @Header("X-Content-Type-Options", "nosniff")
   async getThumbnail(
     @NestRequest() req: ExpressRequest & { user: { userId: number } },
     @Param("id") id: string,
@@ -62,6 +63,7 @@ export class PreviewsController {
   @Get(":id")
   @Header("Cache-Control", "private, no-store")
   @Header("Vary", "Authorization")
+  @Header("X-Content-Type-Options", "nosniff")
   async getPreview(
     @NestRequest() req: ExpressRequest & { user: { userId: number } },
     @Param("id") id: string,

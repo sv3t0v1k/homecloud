@@ -1,4 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 
 // Контейнерные настройки проверяются повторно внутри entrypoint, до приёма байтов.
 // Это не заменяет проверку подписанного Compose и OCI digest установщиком.
@@ -47,4 +48,9 @@ export async function assertPreviewSandbox(): Promise<void> {
   requireBoundary(!mounts.some(fields => ["/storage", "/var/run/docker.sock", "/run/secrets", "/etc/homecloud"].some(
     path => fields[4] === path || fields[4]?.startsWith(`${path}/`),
   )));
+  // Отказ per-decoder MAC не допускает небезопасного исполнения даже первого задания.
+  const confinement = spawnSync("/app/native/preview-decoder", ["--check"], {
+    stdio: "ignore", timeout: 1000, env: { PATH: "/usr/bin:/bin", LANG: "C" },
+  });
+  requireBoundary(confinement.status === 0 && !confinement.error);
 }

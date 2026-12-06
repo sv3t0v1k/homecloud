@@ -71,6 +71,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/native/secure-fs.node ./native/secure-fs.node
+COPY --from=builder /app/native/preview-decoder ./native/preview-decoder
 COPY --from=builder /app/package.json ./
 
 # Новый named volume получает UID/mode через Docker copy-up. Existing volumes не chown.

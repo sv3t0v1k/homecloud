@@ -8,13 +8,16 @@ import {
 } from "./contract";
 
 const DECODERS = "png,mjpeg,webp,gif,h264,hevc,vp8,vp9,av1,libdav1d,mpeg4";
+// ffprobe открывает codec contexts всех потоков даже с select_streams v:0.
+// Этот ограниченный список нужен только анализу потоков; PNG encoder ниже video-only.
+const PROBE_DECODERS = `${DECODERS},aac,opus,vorbis`;
 
 // Только два фиксированных executable. stderr игнорируется: медиа может содержать секретоподобные строки.
 async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args: string[],
-  limit: number, signal: AbortSignal): Promise<Buffer> {
+  limit: number, signal: AbortSignal, directory: string): Promise<Buffer> {
   if (signal.aborted) throw new Error("Preview unavailable");
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, {
+    const child = spawn("/app/native/preview-decoder", [directory, executable, ...args], {
       cwd: "/tmp", env: { PATH: "/usr/bin:/bin", LANG: "C", HOME: "/tmp" },
       detached: true,
       stdio: ["ignore", "pipe", "ignore"],
@@ -57,9 +60,10 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
       "-max_alloc", "33554432", "-threads", "1", "-f", demuxer,
     ];
     const metadata = JSON.parse((await command("/usr/bin/ffprobe", [
-      "-v", "error", ...inputOptions, "-select_streams", "v:0",
+      "-v", "error", ...inputOptions, "-codec_whitelist", PROBE_DECODERS,
+      "-select_streams", "v:0",
       "-show_entries", "stream=width,height,codec_name", "-of", "json", input,
-    ], 16 * 1024, signal)).toString("utf8")) as {
+    ], 16 * 1024, signal, directory)).toString("utf8")) as {
       streams?: Array<{ width?: number; height?: number }>;
     };
     const stream = metadata.streams?.[0];
@@ -75,7 +79,7 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
       "-frames:v", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
       "-vf", "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1",
       "-threads", "1", "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
-    ], OUTPUT_LIMIT, signal);
+    ], OUTPUT_LIMIT, signal, directory);
     assertPreviewPng(output);
     return output;
   } finally { await rm(directory, { recursive: true, force: true }); }

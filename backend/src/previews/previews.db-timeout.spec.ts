@@ -1,7 +1,7 @@
 import { ServiceUnavailableException } from "@nestjs/common";
 import { PreviewsService } from "./previews.service";
 
-describe("Thumbnail PostgreSQL timeout protection", () => {
+describe("Text preview PostgreSQL timeout protection", () => {
   it.each([
     {
       name: "lock timeout",
@@ -12,7 +12,8 @@ describe("Thumbnail PostgreSQL timeout protection", () => {
       error: { driverError: { code: "57014" } },
     },
   ])("bounds database work and maps $name to 503", async ({ error }) => {
-    const query = jest.fn(async (sql: string) => {
+    const query = jest.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("SELECT pg_backend_pid()")) return [{ pid: 4321, marker: params?.[0] }];
       if (sql === 'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE') {
         throw error;
       }
@@ -37,12 +38,13 @@ describe("Thumbnail PostgreSQL timeout protection", () => {
       {} as never,
     );
 
-    await expect(service.getThumbnail(7, 5))
+    await expect(service.getPreview(7, 5))
       .rejects.toBeInstanceOf(ServiceUnavailableException);
 
     expect(query.mock.calls.map(([sql]) => sql)).toEqual([
       "SET LOCAL lock_timeout = '1500ms'",
       "SET LOCAL statement_timeout = '2500ms'",
+      expect.stringContaining("SELECT pg_backend_pid()"),
       'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE',
     ]);
 
@@ -119,7 +121,7 @@ describe("Thumbnail PostgreSQL timeout protection", () => {
     );
     const controller = new AbortController();
 
-    const pending = service.getThumbnail(
+    const pending = service.getPreview(
       7, 5, controller.signal,
     );
     const assertion = (async () => {
@@ -148,7 +150,8 @@ describe("Thumbnail PostgreSQL timeout protection", () => {
       error: { driverError: { code: "57014" } },
     },
   ])("bounds full preview SQL: $name", async ({ error }) => {
-    const query = jest.fn(async (sql: string) => {
+    const query = jest.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("SELECT pg_backend_pid()")) return [{ pid: 4321, marker: params?.[0] }];
       if (sql.startsWith("SET LOCAL ")) return [];
       if (sql === 'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE') {
         throw error;
@@ -176,6 +179,7 @@ describe("Thumbnail PostgreSQL timeout protection", () => {
     expect(query.mock.calls.map(([sql]) => sql)).toEqual([
       "SET LOCAL lock_timeout = '1500ms'",
       "SET LOCAL statement_timeout = '2500ms'",
+      expect.stringContaining("SELECT pg_backend_pid()"),
       'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE',
     ]);
     expect(manager.findOne).not.toHaveBeenCalled();

@@ -11,7 +11,7 @@ type Reader = {
   ): Promise<{ data: Buffer; truncated: boolean }>;
 };
 
-function fixture() {
+function fixture(beforeCommit?: () => Promise<void>) {
   const file = {
     id: 5,
     userId: 7,
@@ -23,7 +23,8 @@ function fixture() {
   } as FileEntity;
 
   const manager = {
-    query: jest.fn(async (sql: string) => {
+    query: jest.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("SELECT pg_backend_pid()")) return [{ pid: 4321, marker: params?.[0] }];
       if (sql.startsWith("SET LOCAL ")) return [];
       if (sql.includes("SELECT id FROM users")) return [{ id: 7 }];
       throw new Error(`Unexpected SQL: ${sql}`);
@@ -35,7 +36,12 @@ function fixture() {
     manager: {
       transaction: async (
         callback: (value: typeof manager) => Promise<unknown>,
-      ) => callback(manager),
+      ) => {
+        const result = await callback(manager);
+        await beforeCommit?.();
+        return result;
+      },
+      query: jest.fn(async () => []),
     },
   };
 
@@ -165,4 +171,29 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
       jest.useRealTimers();
     }
   });
+
+  it("rejects cancellation after reading but before transaction completion", async () => {
+    let commit!: () => void;
+    let entered!: () => void;
+    const committing = new Promise<void>(resolve => { entered = resolve; });
+    const barrier = new Promise<void>(resolve => { commit = resolve; });
+    const { service, reader } = fixture(async () => { entered(); await barrier; });
+    jest.spyOn(reader, "readSecurePreviewBytes").mockResolvedValue({ data: Buffer.from("authorized text"), truncated: false });
+    const controller = new AbortController();
+    const pending = service.getPreview(7, 5, controller.signal);
+    const assertion = (async () => {
+      await expect(pending).rejects.toBeInstanceOf(ServiceUnavailableException);
+    })();
+    try {
+      await committing;
+      expect(reader.activeThumbnails).toBe(1);
+      controller.abort();
+      await Promise.resolve();
+      expect(reader.activeThumbnails).toBe(1);
+      commit();
+      await assertion;
+      expect(reader.activeThumbnails).toBe(0);
+    } finally { commit?.(); }
+  });
+
 });
