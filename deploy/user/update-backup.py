@@ -172,7 +172,10 @@ def parse_capture(data, environment):
     )
     services = record.get('service_identities')
     require(
-        type(services) is dict and set(services) == {'db', 'backend', 'frontend', 'ingress'}
+        type(services) is dict and set(services) in (
+            {'db', 'backend', 'frontend', 'ingress'},
+            {'db', 'backend', 'frontend', 'ingress', 'preview-worker'},
+        )
         and all(type(item) is list and len(item) == 2
                 and all(type(part) is str for part in item)
                 and HASH.fullmatch(item[0]) and item[1].startswith('sha256:') and HASH.fullmatch(item[1][7:])

@@ -57,6 +57,8 @@ def suspended_install_process(channel, ready_pipe, state, applied, manifest,
             return real_acquire_lock(path)
 
     def fake_compose(*args, **kwargs):
+        if args == ('config', '--format', 'json'):
+            return json.dumps({'services': {r: {} for r in ('db', 'backend', 'frontend', 'ingress')}})
         stopped = args and args[0] == 'stop' and suspend_phase == 'STOP_SERVICES'
         migrating = (args and args[0] == 'up' and args[-2:] == ('db', 'backend')
                      and suspend_phase == 'MIGRATION_APPLY')
@@ -96,6 +98,9 @@ def suspended_install_process(channel, ready_pipe, state, applied, manifest,
 
 class TestChannelTests(unittest.TestCase):
     def setUp(self):
+        roles = patch.object(installer, "configured_roles", return_value=("db", "backend", "frontend", "ingress"))
+        roles.start()
+        self.addCleanup(roles.stop)
         admission = patch.object(installer, 'guard_no_maintenance')
         admission.start()
         self.addCleanup(admission.stop)
@@ -220,7 +225,7 @@ class TestChannelTests(unittest.TestCase):
         self.assertTrue(result['migration_apply'])
         self.assertEqual(result['new_migrations'], sorted(
             set(installer.migration_names(self.manifest)) - set(applied)))
-        self.assertEqual(len(result['new_migrations']), 4)
+        self.assertEqual(len(result['new_migrations']), len(self.manifest['schema_migrations']) - 31)
 
         exact = copy.deepcopy(self.manifest)
         exact['schema_migrations'] = copy.deepcopy(state['active']['schema_migrations'])
@@ -687,7 +692,7 @@ class TestChannelTests(unittest.TestCase):
             installer.deploy(self.manifest)
         return state, operations, current[0]
 
-    def test_migration_transaction_success_31_to_35(self):
+    def test_migration_transaction_success_from_31(self):
         with tempfile.TemporaryDirectory() as tmp:
             channel = Path(tmp)
             state, operations, applied = self.exercise_migration_deploy(channel)
@@ -697,7 +702,7 @@ class TestChannelTests(unittest.TestCase):
             self.assertLess(operations.index('backup'), operations.index('migration-start'))
             self.assertLess(operations.index('migration-start'), operations.index('full-start'))
             self.assertLess(operations.index('verify-backend'), operations.index('full-start'))
-            self.assertEqual(len(state['active']['schema_migrations']), 35)
+            self.assertEqual(state['active']['schema_migrations'], self.manifest['schema_migrations'])
             self.assertEqual(len(state['history'][-1]['schema_migrations']), 31)
             saved = json.loads((channel / 'state.json').read_text())
             self.assertEqual(saved['active']['schema_migrations'], self.manifest['schema_migrations'])
@@ -1108,7 +1113,7 @@ class TestChannelTests(unittest.TestCase):
             pending = json.loads((channel / 'pending.json').read_text())
             self.assertEqual(pending['phase'], 'MIGRATION_APPLY')
             self.assertEqual(pending['backup_id'], '20261031_120000_aabbccdd')
-            self.assertEqual(len(pending['target']['new_migrations']), 4)
+            self.assertEqual(len(pending['target']['new_migrations']), len(self.manifest['schema_migrations']) - 31)
             self.assertFalse((channel / 'state.json').exists())
             report = installer.recovery_report(pending, state, previous,
                 {role: image['ref'] for role, image in state['active']['images'].items()})

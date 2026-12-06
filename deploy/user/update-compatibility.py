@@ -152,11 +152,108 @@ def check_qualified_refs(previous, candidate, lock):
                     == runtime.get(artifact, {}).get('platform_digest'), code)
 
 
+PREVIEW_ROLE = 'preview-worker'
+PREVIEW_TARGET = '/run/homecloud-preview'
+PREVIEW_HEALTH = ['CMD', 'node', '-e', "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)"]
+PREVIEW_TMPFS = '/tmp:rw,noexec,nosuid,nodev,size=33554432,mode=700,uid=1001,gid=65533'
+
+
+def preview_profile(service, backend_image):
+    """Exact decoder authority. Docker's default seccomp stays enabled (no override)."""
+    expected = {
+        'image': backend_image, 'platform': 'linux/amd64',
+        'entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'], 'command': [],
+        'user': '1001:65533', 'read_only': True, 'network_mode': 'none',
+        'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
+        'cpus': 1.0, 'mem_limit': 268435456, 'pids_limit': 32,
+        'tmpfs': [PREVIEW_TMPFS],
+        'volumes': [{'type': 'volume', 'source': 'preview_ipc',
+                     'target': PREVIEW_TARGET, 'volume': {}}],
+        'restart': 'unless-stopped', 'init': True,
+        'healthcheck': {'test': PREVIEW_HEALTH},
+    }
+    actual = dict(service)
+    if actual.get('mem_limit') == '268435456':
+        actual['mem_limit'] = 268435456
+    if 'healthcheck' in actual:
+        actual['healthcheck'] = {k: v for k, v in actual['healthcheck'].items() if k not in HEALTH_TIMING}
+    build = actual.pop('build', None)
+    if build is not None:
+        require(isinstance(build, dict) and set(build) == {'context', 'dockerfile'}
+                and build['context'].endswith('/backend') and build['dockerfile'] == 'Dockerfile',
+                'PREVIEW_SANDBOX_CONTRACT_CHANGED')
+    # Compose emits logging defaults; logging cannot acquire an external plugin.
+    logging = actual.pop('logging', None)
+    if logging is not None:
+        require(logging.get('driver') == 'json-file'
+                and set(logging) <= {'driver', 'options'}
+                and set(logging.get('options', {})) <= LOG_ROTATION,
+                'PREVIEW_SANDBOX_CONTRACT_CHANGED')
+    require(actual == expected, 'PREVIEW_SANDBOX_CONTRACT_CHANGED')
+
+
+def preview_inspect(item, backend_image):
+    """Check effective Docker settings as well as the signed Compose intent."""
+    code = 'PREVIEW_EFFECTIVE_SANDBOX_CHANGED'
+    config, host = item.get('Config', {}), item.get('HostConfig', {})
+    require(config.get('Image') == backend_image and config.get('User') == '1001:65533'
+            and config.get('Entrypoint') == ['node', 'dist/previews/isolated-preview/worker.js']
+            and config.get('Cmd') in ([], None), code)
+    permitted = {'PATH', 'HOSTNAME', 'HOME', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'LANG'}
+    entries = config.get('Env', [])
+    require(isinstance(entries, list) and all(isinstance(v, str) and '=' in v for v in entries), code)
+    require(all(v.partition('=')[0] in permitted or v == 'UV_USE_IO_URING=0' for v in entries), code)
+    expected = {
+        'NetworkMode': 'none', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
+        'SecurityOpt': ['no-new-privileges:true'], 'Memory': 268435456,
+        'NanoCpus': 1000000000, 'PidsLimit': 32,
+        'PidMode': '', 'IpcMode': 'private', 'CgroupnsMode': 'private',
+        'Tmpfs': {'/tmp': PREVIEW_TMPFS.split(':', 1)[1]},
+    }
+    require(all(host.get(key) == value for key, value in expected.items()), code)
+    require(not any(host.get(key) for key in ('CapAdd', 'Privileged', 'Devices', 'Binds',
+                                              'Links', 'ExtraHosts', 'VolumesFrom', 'DeviceRequests')),
+            code)
+
+
+def without_preview(project):
+    """Validate the new authority before removing only its exact additions."""
+    import copy
+    clean = copy.deepcopy(project)
+    services = clean['services']
+    if PREVIEW_ROLE not in services:
+        return clean
+    worker = services.pop(PREVIEW_ROLE)
+    if 'build' in worker:
+        require(worker['build'] == services['backend'].get('build'),
+                'PREVIEW_SANDBOX_CONTRACT_CHANGED')
+    preview_profile(worker, services['backend']['image'])
+    volume = clean.get('volumes', {}).pop('preview_ipc', None)
+    require(volume == {'name': project['name'] + '_preview_ipc'},
+            'PREVIEW_IPC_RESOURCE_CHANGED')
+    if not clean['volumes']:
+        clean.pop('volumes')
+    mounts = services['backend'].get('volumes', [])
+    ipc = [dict(m) for m in mounts if m.get('target') == PREVIEW_TARGET]
+    for mount in ipc:
+        mount.setdefault('volume', {})
+    require(ipc == [{'type': 'volume', 'source': 'preview_ipc',
+                     'target': PREVIEW_TARGET, 'read_only': True, 'volume': {}}],
+            'PREVIEW_IPC_MOUNT_CHANGED')
+    services['backend']['volumes'] = [m for m in mounts if m.get('target') != PREVIEW_TARGET]
+    dependencies = services['backend'].get('depends_on', {})
+    require(dependencies.pop(PREVIEW_ROLE, None) == {
+        'condition': 'service_started', 'required': True}, 'PREVIEW_DEPENDENCY_CHANGED')
+    if not dependencies:
+        services['backend'].pop('depends_on', None)
+    return clean
+
+
 def check_compose(
     installed, candidate, *, installed_root, candidate_root,
     installed_lock, candidate_lock, share_policy_verified=False,
     share_policy_transition=None,
-    bound_rollback_admission=False,
+    bound_rollback_admission=False, preview_transition_supported=False,
 ):
     """Admit the existing project and security contract with a new signed payload.
 
@@ -165,6 +262,15 @@ def check_compose(
     to the qualified installed project. Read-only signed program/config files
     retain their container targets when the deployment source moves.
     """
+    next_preview = PREVIEW_ROLE in candidate.get('services', {})
+    preview = any(PREVIEW_ROLE in p.get('services', {}) for p in (installed, candidate))
+    if preview:
+        # Old signed callers omit this capability and must never activate the topology.
+        require(preview_transition_supported is True, 'PREVIEW_TRANSITION_WORKER_REQUIRED')
+        for project in (installed, candidate):
+            require(set(project.get('services', {})) in (set(ROLES), set(ROLES) | {PREVIEW_ROLE}),
+                    'COMPOSE_PROJECT_MISMATCH')
+        installed, candidate = without_preview(installed), without_preview(candidate)
     previous_services, next_services = installed.get('services'), candidate.get('services')
     require(isinstance(installed.get('name'), str) and bool(installed['name'])
             and installed['name'] == candidate.get('name')
@@ -223,6 +329,8 @@ def check_compose(
         old_contract['environment'] = old_environment
         new_contract['environment'] = new_environment
         require(old_contract == new_contract, 'COMPOSE_SERVICE_CONTRACT_CHANGED')
+    if next_preview:
+        refs[PREVIEW_ROLE] = refs['backend']
     return refs
 
 

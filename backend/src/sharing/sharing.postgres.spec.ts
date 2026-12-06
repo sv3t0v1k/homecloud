@@ -21,6 +21,7 @@ import { CreateUsersTable1746824900000 } from "../migrations/1746824900000-Creat
 import { ShareLinksTokenUnique1746825040000 } from "../migrations/1746825040000-ShareLinksTokenUnique";
 import { ShareLockedUntilTimestamptz1746825120000 } from "../migrations/1746825120000-ShareLockedUntilTimestamptz";
 import { AddUserRolesAndSessionVersion1792831400000 } from "../migrations/1792831400000-AddUserRolesAndSessionVersion";
+import { PreviewContentIdentity1792831800000 } from "../migrations/1792831800000-PreviewContentIdentity";
 import { SharingService } from "./sharing.service";
 import { StorageService } from "../storage/storage.service";
 import * as bcrypt from "bcryptjs";
@@ -83,6 +84,14 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     // This historical migration fixture is also read by the current entity.
     await migrationRunner.query(`ALTER TABLE share_links ADD COLUMN "allowUpload" boolean NOT NULL DEFAULT false`);
     await migrationRunner.query(`ALTER TABLE files ADD COLUMN "storageLocationId" uuid, ADD COLUMN "relativeObjectKey" text`);
+    await migrationRunner.startTransaction();
+    try {
+      await new PreviewContentIdentity1792831800000().up(migrationRunner);
+      await migrationRunner.commitTransaction();
+    } catch (error) {
+      await migrationRunner.rollbackTransaction();
+      throw error;
+    }
     await dataSource.query(
       `INSERT INTO "${schema}"."users" ("id", "email", "password", "isActive") VALUES ($1, $2, $3, $4)`,
       [testUserId, "test@test", "test-password", true],

@@ -153,6 +153,8 @@ def resolve_storage():
     if mount.get('Type') != mount_type or mount.get('RW') is not True:
         raise StorageError('actual storage mount type/access mismatch')
     result = {'container_id': cid, 'image_id': container['Image'], 'project': project, 'config_hash': hashes[1], 'target': target, 'type': mount_type, 'source': mount.get('Source'), 'name': '', 'declared': declared}
+    if 'preview-worker' in config.get('services', {}):
+        result['preview_worker'] = True
     result['share_policy'] = backend_share_policy(
         backend_service, container['Config'], image_info.get('Config') or {},
     )
@@ -1472,7 +1474,10 @@ def release_service_inventory(snapshot, require_ready=True):
     """Only an existing, healthy RELEASE service set is accepted."""
     result = {}
 
-    for service in ("db", "backend", "frontend", "ingress"):
+    roles = ("db", "backend", "frontend", "ingress")
+    if snapshot.get('preview_worker') is True:
+        roles += ('preview-worker',)
+    for service in roles:
         ids = query([
             *compose_command(),
             "ps", "--all", "-q", service,
@@ -1659,7 +1664,7 @@ def restart_existing_services(snapshot, before=None):
     checked_storage(snapshot)
 
     release_compose(
-        "start", "backend", "frontend", "ingress",
+        "start", *(["preview-worker"] if snapshot.get("preview_worker") else []), "backend", "frontend", "ingress",
     )
 
     return wait_release_services(snapshot, before)
@@ -1922,7 +1927,7 @@ def abort_release_backup(snapshot, operation_fd, marker_identity, expected_servi
         verify_backup_inhibitor(snapshot, before['backend'], expected_identity=marker_identity)
         # An interruption may have landed during stop, so finish the same stop
         # under the revalidated fence before checking for writers.
-        release_compose('stop', '--timeout', '60', 'ingress', 'frontend', 'backend')
+        release_compose('stop', '--timeout', '60', 'ingress', 'frontend', 'backend', *(['preview-worker'] if snapshot.get('preview_worker') else []))
         verify_backup_capture(snapshot, operation_fd, marker_identity)
         finish_backup_maintenance(snapshot, marker_identity)
 
@@ -2059,6 +2064,7 @@ def release_backup_window(
         release_compose(
             "stop", "--timeout", "60",
             "ingress", "frontend", "backend",
+            *(["preview-worker"] if snapshot.get("preview_worker") else []),
         )
 
         checked_storage(snapshot)

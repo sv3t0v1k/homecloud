@@ -231,7 +231,7 @@ def start_services():
 
         compose(
             'up', '-d', '--no-build', '--pull', 'never',
-            '--wait', 'db', 'backend', 'frontend', 'ingress',
+            '--wait', *configured_roles(),
             timeout=900,
         )
     finally:
@@ -404,6 +404,12 @@ def verify_started_images(manifest, ids, roles=('backend', 'frontend')):
         require(actual[role] == {'ref': expected[role], 'id': ids[role],
                                  'sha': manifest['commit']},
                 'started TEST image differs from verified digest')
+    if roles == ('backend', 'frontend') and 'preview-worker' in configured_roles():
+        worker = restart_inventory()['preview-worker']
+        require(worker.get('Image') == ids['backend']
+                and worker.get('Config', {}).get('Image') == image_ref(manifest, 'backend')
+                and worker.get('State', {}).get('Health', {}).get('Status') == 'healthy',
+                'started TEST preview image differs from verified backend digest')
     return actual
 
 
@@ -964,13 +970,21 @@ def require_checkpoint_refs(state):
                 'runtime image refs differ from checkpoint')
 
 
+def configured_roles():
+    rendered = json.loads(compose('config', '--format', 'json'))
+    roles = ('db', 'backend', 'frontend', 'ingress')
+    services = rendered.get('services', {})
+    require(set(services) in (set(roles), set(roles) | {'preview-worker'}), 'unsupported TEST runtime topology')
+    return roles + (('preview-worker',) if 'preview-worker' in services else ())
+
+
 def restart_inventory():
     """Inspect all original services without assuming they are running."""
     result = {}
     expected_project = env_values().get('COMPOSE_PROJECT_NAME', '')
     require(bool(re.fullmatch(r'[a-z0-9][a-z0-9_-]*', expected_project)),
             'missing TEST compose project in runtime env')
-    for role in ('db', 'backend', 'frontend', 'ingress'):
+    for role in configured_roles():
         cid = compose('ps', '--all', '-q', role)
         require(bool(re.fullmatch(r'[a-f0-9]{12,64}', cid)),
                 'missing restart container')
@@ -994,7 +1008,7 @@ def restart_inventory():
 def restart_existing_services(timeout=180):
     """Plain start supports Compose 2.33; never pull or recreate."""
     before = restart_inventory()
-    compose('start', 'backend', 'frontend', 'ingress', timeout=900)
+    compose('start', *(['preview-worker'] if 'preview-worker' in before else []), 'backend', 'frontend', 'ingress', timeout=900)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         guard_no_maintenance()
@@ -1122,7 +1136,7 @@ def deploy(manifest, rollback=False, dry_run=False):
         record_phase(transaction, 'VERIFY_IMAGES')
         # Prepare every image referenced by the verified target Compose config.
         # The following preflight must not depend on a manual ingress/db pull.
-        compose('pull', 'db', 'backend', 'frontend', 'ingress', timeout=900)
+        compose('pull', *configured_roles(), timeout=900)
         ids = verify_pulled(manifest)
         run(str(ROOT / 'deploy/linux/project-test.sh'), 'preflight')
         require(applied_migrations() == applied, 'migrations changed during preparation')
@@ -1135,7 +1149,7 @@ def deploy(manifest, rollback=False, dry_run=False):
         transaction['backup_maintenance'] = begin_backup_maintenance()
         record_phase(transaction, 'STOP_SERVICES')
 
-        compose('stop', 'ingress', 'frontend', 'backend')
+        compose('stop', *reversed(tuple(r for r in configured_roles() if r != 'db')))
 
         record_phase(transaction, 'BACKUP')
         backup_id = backup(state['active'], fd, transaction['backup_maintenance'])
@@ -1166,7 +1180,7 @@ def deploy(manifest, rollback=False, dry_run=False):
                     'applied migrations differ from target manifest')
         guard_no_maintenance()
         record_phase(transaction, 'START_SERVICES')
-        compose('up', '-d', '--no-build', '--pull', 'never', '--wait', 'db', 'backend', 'frontend', 'ingress', timeout=900)
+        compose('up', '-d', '--no-build', '--pull', 'never', '--wait', *configured_roles(), timeout=900)
         require(sorted(applied_migrations()) == migration_names(manifest),
                 'post-start migrations differ from target manifest')
         verify_started_images(manifest, ids)

@@ -192,6 +192,13 @@ def check_config(config, inventory):
     for name in ('db', 'backend', 'frontend', 'ingress'):
         require(services[name].get('restart') == 'unless-stopped', 'Неверная production restart policy')
         require(not services[name].get('container_name'), 'Fixed container_name запрещён')
+    if 'preview-worker' in services:
+        import runpy
+        preview = runpy.run_path(str(Path(__file__).parents[1] / 'user/update-compatibility.py'))
+        try:
+            preview['without_preview'](config)
+        except ValueError:
+            raise Refusal('Неверная граница preview-worker')
     backend = services['backend']
     env = backend['environment']
     require(env.get('UPLOAD_SSD_ENABLED') == 'false' and env.get('UPLOAD_SSD_RECOVERY_MODE') == 'manual',
@@ -262,7 +269,7 @@ def check_config(config, inventory):
             '/run/homecloud-update/inbox': ('/var/lib/homecloud-update/inbox', False, 0o770),
             '/run/homecloud-update/status': ('/var/lib/homecloud-update/status', True, 0o750),
         } if name == 'backend' and (test_updates or release_updates) else {}
-        require(len(mounts) == 6 + (1 if name == 'backend' else 0) + len(extra) and len(by_target) == len(mounts) and target in by_target,
+        require(len(mounts) == 6 + (1 if name == 'backend' else 0) + len(extra) + (1 if name == 'backend' and 'preview-worker' in services else 0) and len(by_target) == len(mounts) and target in by_target,
                 'Неверное число уникальных mount targets')
         data_mount = by_target[target]
         require(data_mount['type'] == 'bind' and data_mount['source'] == source and
@@ -282,7 +289,7 @@ def check_config(config, inventory):
         }
         if name == 'backend':
             expected['/run/homecloud/maintenance'] = config_dir + '/maintenance'
-        require(set(by_target) == set(expected) | {target} | set(extra), 'Неверный набор gate mounts')
+        require(set(by_target) == set(expected) | {target} | set(extra) | ({'/run/homecloud-preview'} if name == 'backend' and 'preview-worker' in services else set()), 'Неверный набор gate mounts')
         for gate_target in expected:
             mount = by_target[gate_target]
             require(mount['type'] == 'bind' and

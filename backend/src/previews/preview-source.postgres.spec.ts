@@ -1,0 +1,142 @@
+import { DataSource } from "typeorm";
+import { randomUUID, createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { PreviewContentIdentity1792831800000 } from "../migrations/1792831800000-PreviewContentIdentity";
+import { PreviewSources } from "./preview-sources";
+
+const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const describePostgres = databaseUrl ? describe : describe.skip;
+
+describePostgres("Безопасный снимок содержимого — PostgreSQL", () => {
+  let db: DataSource;
+  let sources: PreviewSources;
+  let root: string;
+  let filePath: string;
+  let storage: any;
+  const schema = `preview_source_${randomUUID().replace(/-/g, '')}`;
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-preview-source-'));
+    filePath = path.join(root, 'input');
+    db = new DataSource({ type: 'postgres', url: databaseUrl, extra: { options: `-c search_path=${schema}` } });
+    await db.initialize(); await db.query(`CREATE SCHEMA "${schema}"`);
+    await db.query(`CREATE TABLE users (id integer PRIMARY KEY, "isActive" boolean DEFAULT true)`);
+    await db.query(`CREATE TABLE files (id integer PRIMARY KEY, "userId" integer NOT NULL, "parentId" integer, "folderId" integer, "isDeleted" boolean DEFAULT false, "isFolder" boolean DEFAULT false, "mimeType" text DEFAULT 'image/png', "storagePath" text, "storageLocationId" uuid, "relativeObjectKey" text, size bigint, checksum text)`);
+    await db.query(`CREATE TABLE folders (id integer PRIMARY KEY, "userId" integer NOT NULL, "parentId" integer, "isDeleted" boolean DEFAULT false)`);
+    const runner = db.createQueryRunner(); await runner.startTransaction();
+    try { await new PreviewContentIdentity1792831800000().up(runner); await runner.commitTransaction(); }
+    catch (error) { await runner.rollbackTransaction(); throw error; } finally { await runner.release(); }
+    // Этот adapter не заменяет native openat2 security qualification.
+    // Здесь проверяются реальная БД/идентичность/TOCTOU; native adapter проверяется отдельно.
+    storage = {
+      resolveFilePath: (file: any) => file.storagePath,
+      openReadOnlyFileSecure: (file: string) => fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK),
+    };
+    sources = new PreviewSources({ manager: db.manager } as any, storage);
+  });
+  afterAll(async () => {
+    if (db?.isInitialized) { await db.query(`DROP SCHEMA "${schema}" CASCADE`); await db.destroy(); }
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+  beforeEach(async () => {
+    fs.rmSync(filePath, { force: true }); fs.writeFileSync(filePath, 'legacy');
+    await db.query('TRUNCATE files, folders, users CASCADE');
+    await db.query('INSERT INTO users (id) VALUES (1),(2)');
+    await db.query(`INSERT INTO files (id,"userId","storagePath",size) VALUES (10,1,$1,6)`, [filePath]);
+  });
+  it('регистрирует legacy SHA256 и поколение по запросу и дедуплицирует параллельные чтения', async () => {
+    const values = await Promise.all(Array.from({ length: 32 }, () => sources.capture(1, 10)));
+    expect(new Set(values.map(value => value.generation)).size).toBe(1);
+    expect(values[0].sha256).toBe(createHash('sha256').update('legacy').digest('hex'));
+    expect(values[0].data.toString()).toBe('legacy');
+    expect(values[0].generation).toMatch(/^[a-f0-9-]{36}$/);
+    const [row] = await db.query('SELECT "contentGeneration", "contentSha256", "contentSize", "previewBinding" FROM files WHERE id=10');
+    expect(row.contentGeneration).toBe(values[0].generation); expect(row.contentSize).toBe('6');
+    expect(row.contentSha256).toBe(values[0].sha256); expect(row.previewBinding).not.toBeNull();
+  });
+  it('отказывает чужому владельцу и неактивному пользователю', async () => {
+    await expect(sources.capture(2, 10)).rejects.toMatchObject({ status: 404 });
+    await db.query('UPDATE users SET "isActive"=false WHERE id=1');
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 404 });
+  });
+  it('отказывает удалённому файлу и скрытому предку', async () => {
+    await db.query('UPDATE files SET "isDeleted"=true WHERE id=10');
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 404 });
+    await db.query('INSERT INTO folders (id,"userId","isDeleted") VALUES (20,1,true)');
+    await db.query('UPDATE files SET "isDeleted"=false,"parentId"=20 WHERE id=10');
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 404 });
+  });
+  it('не принимает подменённое содержимое того же размера как прежнее поколение', async () => {
+    const before = await sources.capture(1, 10);
+    fs.writeFileSync(filePath, 'forged');
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 400 });
+    expect(before.data.toString()).toBe('legacy');
+  });
+  it('разрешённая замена получает новое поколение', async () => {
+    const before = await sources.capture(1, 10);
+    const replacement = path.join(root, 'replacement'); fs.writeFileSync(replacement, 'second');
+    await db.query('UPDATE files SET "storagePath"=$1 WHERE id=10', [replacement]);
+    const after = await sources.capture(1, 10);
+    expect(after.generation).not.toBe(before.generation); expect(after.sha256).not.toBe(before.sha256);
+    await expect(sources.recheck(before)).rejects.toMatchObject({ status: 404 });
+  });
+  it('повторная проверка отказывает после утраты доступа и изменения видимости', async () => {
+    const before = await sources.capture(1, 10);
+    await db.query('UPDATE files SET "isDeleted"=true WHERE id=10');
+    await expect(sources.recheck(before)).rejects.toMatchObject({ status: 404 });
+    await db.query('UPDATE files SET "isDeleted"=false WHERE id=10');
+    await expect(sources.recheck(before)).rejects.toMatchObject({ status: 404 });
+  });
+  it('сверяет DB размер, отказывает симлинку и не читает файл более 5 МиБ', async () => {
+    await db.query('UPDATE files SET size=7 WHERE id=10');
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 400 });
+    await db.query('UPDATE files SET size=6 WHERE id=10');
+    fs.unlinkSync(filePath); fs.symlinkSync('/etc/passwd', filePath);
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 404 });
+    fs.unlinkSync(filePath); fs.writeFileSync(filePath, Buffer.alloc(5242881));
+    await db.query('UPDATE files SET size=5242881 WHERE id=10');
+    await expect(sources.capture(1, 10)).rejects.toMatchObject({ status: 400 });
+  });
+  it('обнаруживает реальную подмену во время descriptor-based чтения', async () => {
+    fs.writeFileSync(filePath, Buffer.alloc(1048576, 65));
+    await db.query('UPDATE files SET size=1048576 WHERE id=10');
+    const pending = sources.capture(1, 10);
+    const observed = pending.then(value => ({ value }), error => ({ error }));
+    const timer = setTimeout(() => fs.writeFileSync(filePath, Buffer.alloc(1048576, 66)), 20);
+    try { expect(await observed).toMatchObject({ error: { status: 400 } }); } finally { clearTimeout(timer); }
+  });
+  it('новый экземпляр после restore не принимает прежний снимок', async () => {
+    const before = await sources.capture(1, 10);
+    const restarted = new PreviewSources({ manager: db.manager } as any, storage);
+    await expect(restarted.recheck(before)).rejects.toMatchObject({ status: 404 });
+  });
+  it('отмена ожидающих запросов немедленно освобождает очередь и не регистрирует их содержимое', async () => {
+    await db.query(`INSERT INTO files(id,"userId","storagePath",size) SELECT id,1,$1,6 FROM generate_series(11,26) id`, [filePath]);
+    await db.query(`INSERT INTO files(id,"userId","storagePath",size) VALUES(99,1,$1,6)`, [filePath]);
+    const lock = db.createQueryRunner(); await lock.startTransaction();
+    await lock.query('SELECT id FROM users WHERE id=1 FOR UPDATE');
+    const first = sources.capture(1, 10);
+    const controllers = Array.from({ length: 16 }, () => new AbortController());
+    const waiting = controllers.map((controller, index) => {
+      const capture = sources.capture(1, index + 11, controller.signal);
+      return expect(capture).rejects.toMatchObject({ status: 503 });
+    });
+    controllers.forEach(controller => controller.abort());
+    // Успех нового capture до снятия блокировки доказывается отсутствием queue-full отказа.
+    const next = sources.capture(1, 99);
+    const observed = next.then(value => ({ value }), error => ({ error }));
+    try { await lock.commitTransaction(); } finally { await lock.release(); }
+    await first; await Promise.all(waiting);
+    const result = await observed; expect(result).not.toHaveProperty('error');
+    const [row] = await db.query('SELECT count(*) FROM files WHERE id BETWEEN 11 AND 26 AND "contentGeneration" IS NOT NULL');
+    expect(row.count).toBe('0');
+  });
+  it('отмена одного подписчика не отменяет общее чтение для другого', async () => {
+    const controller = new AbortController();
+    const cancelled = sources.capture(1, 10, controller.signal).then(() => null, error => error);
+    const live = sources.capture(1, 10);
+    controller.abort(); expect(await cancelled).toMatchObject({ status: 503 });
+    expect((await live).data.toString()).toBe('legacy');
+  });
+});

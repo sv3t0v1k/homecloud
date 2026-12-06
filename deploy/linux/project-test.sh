@@ -39,7 +39,7 @@ case "$action" in
     env -i HOME=/root PATH="$clean_path" DOCKER_CONFIG=/etc/homecloud-test/docker /usr/bin/python3 -I -S "$project_root/deploy/linux/test-channel.py" start
     ;;
   status) compose ps --all;;
-  stop) compose stop db backend frontend ingress;;
+  stop) compose stop;;
   test-submit|test-job-status)
     case "$action" in test-submit) mode=submit;; *) mode=status;; esac
     env -i HOME=/root PATH="$clean_path" DOCKER_CONFIG=/etc/homecloud-test/docker /usr/bin/python3 -I -S "$project_root/deploy/linux/test-job.py" "$mode"
