@@ -5976,6 +5976,9 @@ def verify_recovery_mounts(
     actual = {}
 
     for mount in inspected:
+        if (role == 'preview-worker' and mount.get('Type') == 'tmpfs'
+                and mount.get('Destination') == '/tmp'):
+            continue
         require(
             type(mount) is dict
             and (mount.get('Type') == 'bind' or (
@@ -6074,6 +6077,13 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
             ),
             'unpinned recovery image: ' + role,
         )
+
+        if role == 'preview-worker':
+            effective = json.loads(check_output(config, deps, docker + [
+                'container', 'inspect', '--format', '{{json .}}',
+                check_output(config, deps, compose_command(config, 'ps', '--all', '-q', role)),
+            ]))
+            compatibility['preview_inspect'](effective, app_refs['backend'])
 
         if role in app_refs:
             require(

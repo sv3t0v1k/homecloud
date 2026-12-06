@@ -17,6 +17,9 @@ spec.loader.exec_module(installer)
 
 class RestartTests(unittest.TestCase):
     def setUp(self):
+        roles = patch.object(installer, "configured_roles", return_value=("db", "backend", "frontend", "ingress"))
+        roles.start()
+        self.addCleanup(roles.stop)
         self.inventory = {
             role: {
                 "Id": str(index) * 64,
@@ -38,6 +41,29 @@ class RestartTests(unittest.TestCase):
                 with patch.object(installer, "compose") as compose:
                     installer.restart_existing_services()
         compose.assert_called_once_with("start", "backend", "frontend", "ingress", timeout=900)
+
+    def test_preview_worker_restarts_with_original_services(self):
+        inventory = dict(self.inventory, **{'preview-worker': copy.deepcopy(self.inventory['backend'])})
+        with patch.object(installer, 'restart_inventory', return_value=inventory), patch.object(installer, 'guard_no_maintenance'):
+            with patch.object(installer, 'compose') as compose:
+                installer.restart_existing_services()
+        compose.assert_called_once_with('start', 'preview-worker', 'backend', 'frontend', 'ingress', timeout=900)
+
+    def test_preview_requires_exact_backend_image(self):
+        manifest = {'commit': 'a' * 40}
+        ids = {'backend': 'sha256:' + 'b' * 64, 'frontend': 'sha256:' + 'c' * 64}
+        running = {role: {'ref': role + '@digest', 'id': image, 'sha': manifest['commit']}
+                   for role, image in ids.items()}
+        inventory = {'preview-worker': {'Image': ids['frontend'], 'Config': {'Image': 'frontend@digest'},
+                                        'State': {'Health': {'Status': 'healthy'}}}}
+        with patch.object(installer, 'configured_roles', return_value=(*self.inventory, 'preview-worker')), \
+                patch.object(installer, 'running_images', return_value=running), \
+                patch.object(installer, 'image_ref', side_effect=lambda manifest, role: role + '@digest'), \
+                patch.object(installer, 'restart_inventory', return_value=inventory):
+            with self.assertRaises(installer.Stop):
+                installer.verify_started_images(manifest, ids)
+            inventory['preview-worker'].update(Image=ids['backend'], Config={'Image': 'backend@digest'})
+            installer.verify_started_images(manifest, ids)
 
     def test_replacement_and_mount_changes_refused(self):
         for role in self.inventory:

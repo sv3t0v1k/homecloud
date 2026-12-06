@@ -173,6 +173,8 @@ def preview_profile(service, backend_image):
         'healthcheck': {'test': PREVIEW_HEALTH},
     }
     actual = dict(service)
+    if actual.get('mem_limit') == '268435456':
+        actual['mem_limit'] = 268435456
     if 'healthcheck' in actual:
         actual['healthcheck'] = {k: v for k, v in actual['healthcheck'].items() if k not in HEALTH_TIMING}
     build = actual.pop('build', None)
@@ -190,6 +192,30 @@ def preview_profile(service, backend_image):
     require(actual == expected, 'PREVIEW_SANDBOX_CONTRACT_CHANGED')
 
 
+def preview_inspect(item, backend_image):
+    """Check effective Docker settings as well as the signed Compose intent."""
+    code = 'PREVIEW_EFFECTIVE_SANDBOX_CHANGED'
+    config, host = item.get('Config', {}), item.get('HostConfig', {})
+    require(config.get('Image') == backend_image and config.get('User') == '1001:65533'
+            and config.get('Entrypoint') == ['node', 'dist/previews/isolated-preview/worker.js']
+            and config.get('Cmd') in ([], None), code)
+    permitted = {'PATH', 'HOSTNAME', 'HOME', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'LANG'}
+    entries = config.get('Env', [])
+    require(isinstance(entries, list) and all(isinstance(v, str) and '=' in v for v in entries), code)
+    require(all(v.partition('=')[0] in permitted or v == 'UV_USE_IO_URING=0' for v in entries), code)
+    expected = {
+        'NetworkMode': 'none', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
+        'SecurityOpt': ['no-new-privileges:true'], 'Memory': 268435456,
+        'NanoCpus': 1000000000, 'PidsLimit': 32,
+        'PidMode': '', 'IpcMode': 'private', 'CgroupnsMode': 'private',
+        'Tmpfs': {'/tmp': PREVIEW_TMPFS.split(':', 1)[1]},
+    }
+    require(all(host.get(key) == value for key, value in expected.items()), code)
+    require(not any(host.get(key) for key in ('CapAdd', 'Privileged', 'Devices', 'Binds',
+                                              'Links', 'ExtraHosts', 'VolumesFrom', 'DeviceRequests')),
+            code)
+
+
 def without_preview(project):
     """Validate the new authority before removing only its exact additions."""
     import copy
@@ -197,14 +223,20 @@ def without_preview(project):
     services = clean['services']
     if PREVIEW_ROLE not in services:
         return clean
-    preview_profile(services.pop(PREVIEW_ROLE), services['backend']['image'])
+    worker = services.pop(PREVIEW_ROLE)
+    if 'build' in worker:
+        require(worker['build'] == services['backend'].get('build'),
+                'PREVIEW_SANDBOX_CONTRACT_CHANGED')
+    preview_profile(worker, services['backend']['image'])
     volume = clean.get('volumes', {}).pop('preview_ipc', None)
     require(volume == {'name': project['name'] + '_preview_ipc'},
             'PREVIEW_IPC_RESOURCE_CHANGED')
     if not clean['volumes']:
         clean.pop('volumes')
     mounts = services['backend'].get('volumes', [])
-    ipc = [m for m in mounts if m.get('target') == PREVIEW_TARGET]
+    ipc = [dict(m) for m in mounts if m.get('target') == PREVIEW_TARGET]
+    for mount in ipc:
+        mount.setdefault('volume', {})
     require(ipc == [{'type': 'volume', 'source': 'preview_ipc',
                      'target': PREVIEW_TARGET, 'read_only': True, 'volume': {}}],
             'PREVIEW_IPC_MOUNT_CHANGED')

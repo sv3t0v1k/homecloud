@@ -52,6 +52,7 @@ class PreviewTransitionTests(unittest.TestCase):
         original = copy.deepcopy(self.new)
         mutations = {
             'entrypoint': ['sh'], 'environment': {'JWT_SECRET': 'secret'},
+            'build': {'context': '/evil/backend', 'dockerfile': 'Dockerfile'},
             'network_mode': 'host', 'read_only': False, 'user': '0:0',
             'cap_add': ['SYS_ADMIN'], 'security_opt': ['seccomp:unconfined'],
             'cpus': 2.0, 'mem_limit': 536870912, 'pids_limit': 64,
@@ -121,3 +122,37 @@ class LegacyCallerCompatibilityTests(unittest.TestCase):
         preview(new)
         with self.assertRaises(TypeError):
             worker.admit_compose({'check_compose': historical_check}, old, new, marker='legacy')
+
+class EffectivePreviewTests(unittest.TestCase):
+    def test_compose_string_memory_is_exactly_bounded(self):
+        project, _, _ = rendered(NEW_ROOT, 'b')
+        preview(project)
+        project['services']['preview-worker']['mem_limit'] = '268435456'
+        compatibility.without_preview(project)
+
+    def test_effective_runtime_rejects_security_drift(self):
+        item = {
+            'Config': {'User': '1001:65533', 'Image': 'backend@sha256:' + 'a' * 64,
+                       'Entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'],
+                       'Cmd': [], 'Env': ['NODE_ENV=production', 'PATH=/usr/bin']},
+            'HostConfig': {'NetworkMode': 'none', 'ReadonlyRootfs': True,
+                           'CapDrop': ['ALL'], 'CapAdd': None, 'SecurityOpt': ['no-new-privileges:true'],
+                           'Memory': 268435456, 'NanoCpus': 1000000000, 'PidsLimit': 32,
+                           'PidMode': '', 'IpcMode': 'private', 'CgroupnsMode': 'private',
+                           'Tmpfs': {'/tmp': compatibility.PREVIEW_TMPFS.split(':', 1)[1]},
+                           'Privileged': False, 'Devices': [], 'Binds': None},
+        }
+        compatibility.preview_inspect(item, item['Config']['Image'])
+        for group, key, value in [
+            ('Config', 'User', '0'), ('Config', 'Env', ['DATABASE_URL=secret']),
+            ('Config', 'Entrypoint', ['sh']), ('HostConfig', 'NanoCpus', 2000000000),
+            ('HostConfig', 'CapAdd', ['SYS_ADMIN']), ('HostConfig', 'SecurityOpt', ['seccomp:unconfined']),
+            ('HostConfig', 'Tmpfs', {}), ('HostConfig', 'NetworkMode', 'host'),
+            ('HostConfig', 'PidMode', 'host'), ('HostConfig', 'IpcMode', 'host'),
+            ('HostConfig', 'CgroupnsMode', 'host'),
+        ]:
+            with self.subTest(key=key):
+                changed = copy.deepcopy(item)
+                changed[group][key] = value
+                with self.assertRaises(compatibility.Incompatible):
+                    compatibility.preview_inspect(changed, item['Config']['Image'])

@@ -289,7 +289,7 @@ def check_config(config, inventory):
         }
         if name == 'backend':
             expected['/run/homecloud/maintenance'] = config_dir + '/maintenance'
-        require(set(by_target) == set(expected) | {target} | set(extra), 'Неверный набор gate mounts')
+        require(set(by_target) == set(expected) | {target} | set(extra) | ({'/run/homecloud-preview'} if name == 'backend' and 'preview-worker' in services else set()), 'Неверный набор gate mounts')
         for gate_target in expected:
             mount = by_target[gate_target]
             require(mount['type'] == 'bind' and
