@@ -33,10 +33,10 @@ describe("Thumbnail cancellation across isolated processing stages", () => {
     });
     const service = new PreviewsService({} as never, {} as never, media);
     const controller = new AbortController();
-    const first = service.getThumbnail(1, 1, controller.signal).catch(error => error);
-    const second = service.getThumbnail(1, 2);
+    const first = service.getThumbnail(1, 1, controller.signal, "1").catch(error => error);
+    const second = service.getThumbnail(1, 2, undefined, "1");
     await bothStarted.promise;
-    const third = service.getThumbnail(1, 3);
+    const third = service.getThumbnail(1, 3, undefined, "1");
     controller.abort();
     expect(await first).toBeInstanceOf(ServiceUnavailableException);
     expect(signals[0].aborted).toBe(true);
@@ -45,7 +45,7 @@ describe("Thumbnail cancellation across isolated processing stages", () => {
     await expect(second).resolves.toEqual(png);
     await expect(third).resolves.toEqual(png);
     expect(decodeCalls).toBe(3);
-    await expect(service.getThumbnail(1, 4)).resolves.toEqual(png);
+    await expect(service.getThumbnail(1, 4, undefined, "1")).resolves.toEqual(png);
   });
 
   it("does not dispatch a renderer after cancellation during capture", async () => {
@@ -58,7 +58,7 @@ describe("Thumbnail cancellation across isolated processing stages", () => {
     }, render);
     const service = new PreviewsService({} as never, {} as never, media);
     const controller = new AbortController();
-    const job = service.getThumbnail(1, 1, controller.signal);
+    const job = service.getThumbnail(1, 1, controller.signal, "1");
     const assertion = (async () => {
       await expect(job).rejects.toBeInstanceOf(ServiceUnavailableException);
     })();
@@ -80,8 +80,8 @@ describe("Thumbnail cancellation across isolated processing stages", () => {
     const media = new PreviewMedia({ async capture() { return { ...source }; }, recheck }, render);
     const service = new PreviewsService({} as never, {} as never, media);
     const controller = new AbortController();
-    const cancelled = service.getThumbnail(1, 1, controller.signal).catch(error => error);
-    const live = service.getThumbnail(1, 1);
+    const cancelled = service.getThumbnail(1, 1, controller.signal, "1").catch(error => error);
+    const live = service.getThumbnail(1, 1, undefined, "1");
     await started.promise;
     controller.abort();
     expect(await cancelled).toBeInstanceOf(ServiceUnavailableException);

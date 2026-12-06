@@ -33,7 +33,7 @@ describe("Thumbnail source limits and isolated output admission", () => {
       fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK));
     query = jest.fn(async (sql: string, values: unknown[] = []) => {
       if (sql.startsWith("SET LOCAL")) return [];
-      if (sql.startsWith('SELECT "previewVisibilityVersion"')) return [{ previewVisibilityVersion: "0" }];
+      if (sql.startsWith('SELECT "previewVisibilityVersion"')) return [{ previewVisibilityVersion: "0", sessionVersion: "1" }];
       if (sql.startsWith("SELECT * FROM files")) return values[1] === file.userId && !file.isDeleted ? [{ ...file }] : [];
       if (sql.includes("WITH RECURSIVE ancestor_chain")) return [{ visible: ancestorsVisible }];
       if (sql.startsWith("UPDATE files SET")) {
@@ -53,12 +53,12 @@ describe("Thumbnail source limits and isolated output admission", () => {
   it("rejects input above 5 MiB before a decoder can run", async () => {
     fs.truncateSync(imagePath, 5 * 1024 * 1024 + 1);
     file.size = fs.statSync(imagePath).size;
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(BadRequestException);
     expect(render).not.toHaveBeenCalled();
   });
 
   it("returns only validated bounded PNG bytes from the renderer", async () => {
-    const output = await service.getThumbnail(1, 1);
+    const output = await service.getThumbnail(1, 1, undefined, "1");
     expect(await sharp(output).metadata()).toMatchObject({ format: "png", width: 20, height: 12 });
     expect(output.length).toBeLessThanOrEqual(1024 * 1024);
     expect(render).toHaveBeenCalledWith(png, expect.any(AbortSignal));
@@ -67,24 +67,24 @@ describe("Thumbnail source limits and isolated output admission", () => {
 
   it("rejects renderer output exceeding the 640-pixel ceiling", async () => {
     render.mockResolvedValueOnce(await sharp({ create: { width: 641, height: 1, channels: 3, background: "red" } }).png().toBuffer());
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
   it("rejects oversized renderer output", async () => {
     render.mockResolvedValueOnce(Buffer.alloc(1024 * 1024 + 1));
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
   it("rejects malformed or raw source bytes in place of PNG output", async () => {
     fs.writeFileSync(imagePath, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("corrupt image")]));
     file.size = fs.statSync(imagePath).size;
     render.mockImplementationOnce(async (input: Buffer) => input);
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
   it("rejects a MIME/header mismatch before entering the renderer", async () => {
     fs.writeFileSync(imagePath, "not an image");
     file.size = fs.statSync(imagePath).size;
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(BadRequestException);
     expect(render).not.toHaveBeenCalled();
   });
 
@@ -92,13 +92,13 @@ describe("Thumbnail source limits and isolated output admission", () => {
     const target = path.join(root, "actual.png");
     fs.renameSync(imagePath, target);
     fs.symlinkSync(target, imagePath);
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(render).not.toHaveBeenCalled();
   });
 
   it("fails closed when secure open is unavailable", async () => {
     secureOpen.mockImplementationOnce(() => { throw new Error("secure open unavailable"); });
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(secureOpen).toHaveBeenCalledWith(imagePath);
     expect(render).not.toHaveBeenCalled();
   });
@@ -106,12 +106,12 @@ describe("Thumbnail source limits and isolated output admission", () => {
   it("refuses images below an invisible ancestor before opening storage", async () => {
     file.parentId = 42;
     ancestorsVisible = false;
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(secureOpen).not.toHaveBeenCalled();
   });
 
   it("binds capture authorization to the requested owner", async () => {
-    await expect(service.getThumbnail(2, 1)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getThumbnail(2, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(query).toHaveBeenCalledWith(expect.stringContaining('"userId"=$2'), [1, 2]);
     expect(secureOpen).not.toHaveBeenCalled();
   });

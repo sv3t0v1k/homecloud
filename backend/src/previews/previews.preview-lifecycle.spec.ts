@@ -27,6 +27,9 @@ function fixture(beforeCommit?: () => Promise<void>) {
       if (sql.includes("SELECT pg_backend_pid()")) return [{ pid: 4321, marker: params?.[0] }];
       if (sql.startsWith("SET LOCAL ")) return [];
       if (sql.includes("SELECT id FROM users")) return [{ id: 7 }];
+      if (sql.includes('SELECT "sessionVersion"')) {
+        return [{ sessionVersion: "1" }];
+      }
       throw new Error(`Unexpected SQL: ${sql}`);
     }),
     findOne: jest.fn(async () => file),
@@ -83,16 +86,16 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
         if (started === 3) thirdStarted();
       }));
 
-    const first = service.getPreview(7, 5, controller.signal);
+    const first = service.getPreview(7, 5, controller.signal, "1");
     const firstAssertion = (async () => {
       await expect(first)
         .rejects.toBeInstanceOf(ServiceUnavailableException);
     })();
 
-    const second = service.getPreview(7, 5);
+    const second = service.getPreview(7, 5, undefined, "1");
     await two;
 
-    const third = service.getPreview(7, 5);
+    const third = service.getPreview(7, 5, undefined, "1");
 
     controller.abort();
     await Promise.resolve();
@@ -151,7 +154,7 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
           });
         });
 
-      const work = service.getPreview(7, 5);
+      const work = service.getPreview(7, 5, undefined, "1");
       const assertion = (async () => {
         await expect(work)
           .rejects.toBeInstanceOf(ServiceUnavailableException);
@@ -180,7 +183,7 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
     const { service, reader } = fixture(async () => { entered(); await barrier; });
     jest.spyOn(reader, "readSecurePreviewBytes").mockResolvedValue({ data: Buffer.from("authorized text"), truncated: false });
     const controller = new AbortController();
-    const pending = service.getPreview(7, 5, controller.signal);
+    const pending = service.getPreview(7, 5, controller.signal, "1");
     const assertion = (async () => {
       await expect(pending).rejects.toBeInstanceOf(ServiceUnavailableException);
     })();

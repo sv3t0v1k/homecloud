@@ -79,14 +79,14 @@ describePostgres("Безопасный снимок содержимого — P
     await db.query('UPDATE files SET "storagePath"=$1 WHERE id=10', [replacement]);
     const after = await sources.capture(1, 10);
     expect(after.generation).not.toBe(before.generation); expect(after.sha256).not.toBe(before.sha256);
-    await expect(sources.recheck(before)).rejects.toMatchObject({ status: 404 });
+    await expect(sources.recheck(before, undefined, "1")).rejects.toMatchObject({ status: 404 });
   });
   it('повторная проверка отказывает после утраты доступа и изменения видимости', async () => {
     const before = await sources.capture(1, 10);
     await db.query('UPDATE files SET "isDeleted"=true WHERE id=10');
-    await expect(sources.recheck(before)).rejects.toMatchObject({ status: 404 });
+    await expect(sources.recheck(before, undefined, "1")).rejects.toMatchObject({ status: 404 });
     await db.query('UPDATE files SET "isDeleted"=false WHERE id=10');
-    await expect(sources.recheck(before)).rejects.toMatchObject({ status: 404 });
+    await expect(sources.recheck(before, undefined, "1")).rejects.toMatchObject({ status: 404 });
   });
   it('сверяет DB размер, отказывает симлинку и не читает файл более 5 МиБ', async () => {
     await db.query('UPDATE files SET size=7 WHERE id=10');
@@ -109,7 +109,7 @@ describePostgres("Безопасный снимок содержимого — P
   it('новый экземпляр после restore не принимает прежний снимок', async () => {
     const before = await sources.capture(1, 10);
     const restarted = new PreviewSources({ manager: db.manager } as any, storage);
-    await expect(restarted.recheck(before)).rejects.toMatchObject({ status: 404 });
+    await expect(restarted.recheck(before, undefined, "1")).rejects.toMatchObject({ status: 404 });
   });
   it('отмена ожидающих запросов немедленно освобождает очередь и не регистрирует их содержимое', async () => {
     await db.query(`INSERT INTO files(id,"userId","storagePath",size) SELECT id,1,$1,6 FROM generate_series(11,26) id`, [filePath]);

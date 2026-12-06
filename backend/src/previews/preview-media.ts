@@ -1,4 +1,5 @@
-import { BadRequestException, HttpException, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, HttpException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
+import { isSessionVersion } from "../auth/session-token";
 import { PreviewSource, PreviewSources } from "./preview-sources";
 import { assertPreviewPng, previewDemuxer } from "./isolated-preview/contract";
 import { renderIsolatedPreview } from "./isolated-preview/client";
@@ -21,7 +22,8 @@ export class PreviewMedia {
   constructor(private readonly sources: Pick<PreviewSources, "capture" | "recheck">,
     private readonly render: (data: Buffer, signal?: AbortSignal) => Promise<Buffer> = renderIsolatedPreview) {}
 
-  async get(userId: number, fileId: number, signal?: AbortSignal, sessionVersion?: string): Promise<{ png: Buffer; mimeType: string }> {
+  async get(userId: number, fileId: number, signal: AbortSignal | undefined, sessionVersion: string): Promise<{ png: Buffer; mimeType: string }> {
+    if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
     const deadline = new AbortController();
     const cancel = () => deadline.abort();
     const timer = setTimeout(cancel, 10_000);

@@ -16,7 +16,7 @@ import { assertVisibleAncestors } from "../files/file-visibility";
 import { StorageService } from "../storage/storage.service";
 import { PreviewMedia, PREVIEW_IMAGE_MIMES, PREVIEW_VIDEO_MIMES } from "./preview-media";
 import { PreviewSources } from "./preview-sources";
-import { sessionVersionMatches } from "../auth/session-token";
+import { isSessionVersion, sessionVersionMatches } from "../auth/session-token";
 
 
 
@@ -180,7 +180,8 @@ export class PreviewsService {
     return () => signal.removeEventListener("abort", onAbort);
   }
 
-  async getThumbnail(userId: number, fileId: number, signal?: AbortSignal, sessionVersion?: string): Promise<Buffer> {
+  async getThumbnail(userId: number, fileId: number, signal: AbortSignal | undefined, sessionVersion: string): Promise<Buffer> {
+    if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
     return (await this.media.get(userId, fileId, signal, sessionVersion)).png;
   }
 
@@ -268,9 +269,10 @@ export class PreviewsService {
   async getPreview(
     userId: number,
     fileId: number,
-    signal?: AbortSignal,
-    sessionVersion?: string,
+    signal: AbortSignal | undefined,
+    sessionVersion: string,
   ): Promise<{ type: string; content: string | Buffer; mimeType: string }> {
+    if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
     const deadline = new AbortController();
     const onAbort = () => deadline.abort();
     if (signal?.aborted) deadline.abort();
@@ -288,14 +290,12 @@ export class PreviewsService {
             );
             this.assertThumbnailActive(deadline.signal);
             if (owner.length !== 1) throw new NotFoundException("File not found");
-            if (sessionVersion !== undefined) {
-              const [session] = await manager.query(
-                'SELECT "sessionVersion" FROM users WHERE id=$1',
-                [userId],
-              );
-              if (!sessionVersionMatches(sessionVersion, session?.sessionVersion)) {
-                throw new UnauthorizedException();
-              }
+            const [session] = await manager.query(
+              'SELECT "sessionVersion" FROM users WHERE id=$1',
+              [userId],
+            );
+            if (!sessionVersionMatches(sessionVersion, session?.sessionVersion)) {
+              throw new UnauthorizedException();
             }
             const file = await manager.findOne(FileEntity, { where: { id: fileId, userId, isDeleted: false } });
             if (!file || file.isFolder) throw new NotFoundException("File not found");

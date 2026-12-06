@@ -1,5 +1,5 @@
 import { BadRequestException, NotFoundException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
-import { sessionVersionMatches } from "../auth/session-token";
+import { isSessionVersion, sessionVersionMatches } from "../auth/session-token";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { Repository } from "typeorm";
@@ -96,9 +96,10 @@ export class PreviewSources {
 
   async recheck(
     source: PreviewSource,
-    signal?: AbortSignal,
-    sessionVersion?: string,
+    signal: AbortSignal | undefined,
+    sessionVersion: string,
   ): Promise<void> {
+    if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
     const current = await this.capture(source.userId, source.fileId, signal);
 
     if (source.restoreEpoch !== this.restoreEpoch ||
@@ -131,8 +132,7 @@ export class PreviewSources {
           throw new NotFoundException("Preview unavailable");
         }
 
-        if (sessionVersion !== undefined &&
-          !sessionVersionMatches(sessionVersion, owner.sessionVersion)) {
+        if (!sessionVersionMatches(sessionVersion, owner.sessionVersion)) {
           throw new UnauthorizedException();
         }
 

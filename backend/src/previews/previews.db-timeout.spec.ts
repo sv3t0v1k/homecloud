@@ -38,7 +38,7 @@ describe("Text preview PostgreSQL timeout protection", () => {
       {} as never,
     );
 
-    await expect(service.getPreview(7, 5))
+    await expect(service.getPreview(7, 5, undefined, "1"))
       .rejects.toBeInstanceOf(ServiceUnavailableException);
 
     expect(query.mock.calls.map(([sql]) => sql)).toEqual([
@@ -122,7 +122,7 @@ describe("Text preview PostgreSQL timeout protection", () => {
     const controller = new AbortController();
 
     const pending = service.getPreview(
-      7, 5, controller.signal,
+      7, 5, controller.signal, "1",
     );
     const assertion = (async () => {
       await expect(pending)
@@ -173,7 +173,7 @@ describe("Text preview PostgreSQL timeout protection", () => {
       {} as never,
     );
 
-    await expect(service.getPreview(7, 5))
+    await expect(service.getPreview(7, 5, undefined, "1"))
       .rejects.toBeInstanceOf(ServiceUnavailableException);
 
     expect(query.mock.calls.map(([sql]) => sql)).toEqual([

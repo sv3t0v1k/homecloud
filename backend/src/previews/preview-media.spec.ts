@@ -24,38 +24,38 @@ describe("Ограниченный кеш и выдача изолированн
     }, async () => { renders++; return png; });
   });
   it('кеширует только PNG и повторяет допуск для каждого cache hit', async () => {
-    expect((await media.get(1, 10)).png).toEqual(png);
-    expect((await media.get(1, 10)).png).toEqual(png);
+    expect((await media.get(1, 10, undefined, "1")).png).toEqual(png);
+    expect((await media.get(1, 10, undefined, "1")).png).toEqual(png);
     expect(renders).toBe(1); expect(captures).toBe(2); expect(rechecks).toBe(2);
     allowed = false;
-    await expect(media.get(1, 10)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(media.get(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
   });
   it('замена, visibility и restore epoch исключают прежний кеш', async () => {
-    await media.get(1, 10);
-    source = { ...source, generation: 'generation2', sha256: 'hash2' }; await media.get(1, 10);
-    source = { ...source, visibility: '1' }; await media.get(1, 10);
-    source = { ...source, restoreEpoch: 'epoch2' }; await media.get(1, 10);
+    await media.get(1, 10, undefined, "1");
+    source = { ...source, generation: 'generation2', sha256: 'hash2' }; await media.get(1, 10, undefined, "1");
+    source = { ...source, visibility: '1' }; await media.get(1, 10, undefined, "1");
+    source = { ...source, restoreEpoch: 'epoch2' }; await media.get(1, 10, undefined, "1");
     expect(renders).toBe(4);
   });
   it('дедуплицирует одинаковые работы и проверяет допуск каждого подписчика', async () => {
-    await Promise.all(Array.from({ length: 20 }, () => media.get(1, 10)));
+    await Promise.all(Array.from({ length: 20 }, () => media.get(1, 10, undefined, "1")));
     expect(renders).toBe(1); expect(rechecks).toBe(20);
   });
   it('не выдаёт результат после отзыва во время обработки', async () => {
     media = new PreviewMedia({ async capture() { return { ...source }; }, async recheck() { throw new NotFoundException(); } }, async () => png);
-    await expect(media.get(1, 10)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(media.get(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
   });
   it('не принимает произвольный binary/string вместо PNG', async () => {
     media = new PreviewMedia({ async capture() { return source; }, async recheck() {} }, async () => Buffer.from('not PNG'));
-    await expect(media.get(1, 10)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(media.get(1, 10, undefined, "1")).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
   it('отказывает неподдерживаемому MIME без вызова декодера', async () => {
     source.mimeType = 'application/pdf';
-    await expect(media.get(1, 10)).rejects.toMatchObject({ status: 400 }); expect(renders).toBe(0);
+    await expect(media.get(1, 10, undefined, "1")).rejects.toMatchObject({ status: 400 }); expect(renders).toBe(0);
   });
   it('не принимает изображение с video MIME за видеоконтейнер', async () => {
     source.mimeType = 'video/mp4'; source.data = png;
-    await expect(media.get(1, 10)).rejects.toMatchObject({ status: 400 });
+    await expect(media.get(1, 10, undefined, "1")).rejects.toMatchObject({ status: 400 });
     expect(renders).toBe(0);
   });
   it('отмена одного подписчика сохраняет работу для живого', async () => {
@@ -63,8 +63,8 @@ describe("Ограниченный кеш и выдача изолированн
     const hold = new Promise<void>(resolve => { release = resolve; });
     media = new PreviewMedia({ async capture() { return { ...source }; }, async recheck() {} }, async () => { await hold; return png; });
     const controller = new AbortController();
-    const cancelled = media.get(1, 10, controller.signal).catch(error => error);
-    const live = media.get(1, 10); await new Promise(resolve => setImmediate(resolve));
+    const cancelled = media.get(1, 10, controller.signal, "1").catch(error => error);
+    const live = media.get(1, 10, undefined, "1"); await new Promise(resolve => setImmediate(resolve));
     controller.abort(); release();
     expect(await cancelled).toMatchObject({ status: 503 }); expect((await live).png).toEqual(png);
   });
@@ -74,14 +74,14 @@ describe("Ограниченный кеш и выдача изолированн
     media = new PreviewMedia({ async capture(userId, fileId) { return { ...source, userId, fileId }; }, async recheck() {} }, async () => {
       running++; max = Math.max(max, running); await hold; running--; return png;
     });
-    const first = Array.from({ length: 10 }, (_, index) => media.get(1, index + 1));
+    const first = Array.from({ length: 10 }, (_, index) => media.get(1, index + 1, undefined, "1"));
     await new Promise(resolve => setImmediate(resolve));
-    await expect(media.get(1, 11)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(media.get(1, 11, undefined, "1")).rejects.toBeInstanceOf(ServiceUnavailableException);
     release(); await Promise.all(first); expect(max).toBe(2);
   });
   it('TTL истекает без повторного использования старого PNG', async () => {
     const now = jest.spyOn(Date, 'now'); now.mockReturnValue(1000);
-    try { await media.get(1, 10); now.mockReturnValue(62000); await media.get(1, 10); expect(renders).toBe(2); }
+    try { await media.get(1, 10, undefined, "1"); now.mockReturnValue(62000); await media.get(1, 10, undefined, "1"); expect(renders).toBe(2); }
     finally { now.mockRestore(); }
   });
 });

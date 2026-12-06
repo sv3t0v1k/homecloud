@@ -36,7 +36,7 @@ describe("PreviewsService — isolated media dispatch", () => {
     findOne = jest.fn(async () => ({ id: 10, userId: 1, isDeleted: false, isFolder: false, parentId: null, mimeType }));
     transaction = jest.fn(async callback => {
       transactionActive = true;
-      try { return await callback({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true }] }); }
+      try { return await callback({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1" }] }); }
       finally { transactionActive = false; }
     });
     capture = jest.fn(async () => ({ ...source, mimeType, data: mimeType.startsWith("video/")
@@ -53,7 +53,7 @@ describe("PreviewsService — isolated media dispatch", () => {
 
   it.each([...PREVIEW_IMAGE_MIMES, ...PREVIEW_VIDEO_MIMES])("returns bounded PNG media DTO for %s", async mime => {
     mimeType = mime;
-    const result = await service.getPreview(1, 10);
+    const result = await service.getPreview(1, 10, undefined, "1");
     expect(result).toMatchObject({ type: PREVIEW_VIDEO_MIMES.includes(mime) ? "video" : "image", mimeType: "image/png", content: png });
     expect(Buffer.isBuffer(result.content)).toBe(true);
     expect(capture).toHaveBeenCalledWith(1, 10, expect.any(AbortSignal));
@@ -64,7 +64,7 @@ describe("PreviewsService — isolated media dispatch", () => {
   });
 
   it("returns PNG bytes from the shared thumbnail media boundary", async () => {
-    await expect(service.getThumbnail(1, 10)).resolves.toEqual(png);
+    await expect(service.getThumbnail(1, 10, undefined, "1")).resolves.toEqual(png);
     expect(render).toHaveBeenCalledTimes(1);
     expect(recheck).toHaveBeenCalledTimes(1);
     expect(transaction).not.toHaveBeenCalled();
@@ -72,38 +72,38 @@ describe("PreviewsService — isolated media dispatch", () => {
 
   it("propagates capture input-limit refusal without decoding", async () => {
     capture.mockRejectedValueOnce(new BadRequestException("Preview exceeds limits"));
-    await expect(service.getThumbnail(1, 10)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.getThumbnail(1, 10, undefined, "1")).rejects.toBeInstanceOf(BadRequestException);
     expect(render).not.toHaveBeenCalled();
   });
 
   it.each([new NotFoundException(), new ServiceUnavailableException()])("fails closed when source capture fails: %p", async error => {
     capture.mockRejectedValueOnce(error);
-    await expect(service.getThumbnail(1, 10)).rejects.toBe(error);
+    await expect(service.getThumbnail(1, 10, undefined, "1")).rejects.toBe(error);
     expect(render).not.toHaveBeenCalled();
   });
 
   it("denies the completed output if authorization is revoked before recheck", async () => {
     recheck.mockRejectedValueOnce(new NotFoundException());
-    await expect(service.getPreview(1, 10)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(render).toHaveBeenCalledTimes(1);
   });
 
   it("maps decoder errors to a sanitized unavailable response", async () => {
     render.mockRejectedValueOnce(new Error("/private/source decoder stderr"));
-    await expect(service.getPreview(1, 10)).rejects.toMatchObject({ status: 503, message: "Preview unavailable" });
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toMatchObject({ status: 503, message: "Preview unavailable" });
     expect(recheck).not.toHaveBeenCalled();
   });
 
   it("rejects unsupported MIME without invoking the isolated renderer", async () => {
     mimeType = "application/pdf";
-    await expect(service.getPreview(1, 10)).resolves.toMatchObject({ type: "unsupported", mimeType: "text/plain" });
+    await expect(service.getPreview(1, 10, undefined, "1")).resolves.toMatchObject({ type: "unsupported", mimeType: "text/plain" });
     expect(capture).not.toHaveBeenCalled();
     expect(render).not.toHaveBeenCalled();
   });
 
   it("rejects deleted metadata without opening storage", async () => {
     findOne.mockResolvedValueOnce(null);
-    await expect(service.getPreview(1, 10)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
   });
 
@@ -111,9 +111,9 @@ describe("PreviewsService — isolated media dispatch", () => {
     mimeType = "text/plain";
     findOne.mockResolvedValueOnce({ id: 10, userId: 1, isDeleted: false, isFolder: false, parentId: 42, mimeType });
     transaction.mockImplementationOnce(async callback => callback({ findOne,
-      query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : sql.includes("WITH RECURSIVE ancestor_chain") ? [{ visible: false }] : [{ id: 1 }],
+      query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : sql.includes("WITH RECURSIVE ancestor_chain") ? [{ visible: false }] : [{ id: 1, sessionVersion: "1" }],
     }));
-    await expect(service.getPreview(1, 10)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
   });
 });
@@ -134,12 +134,12 @@ describe("PreviewsService logical placement with the real storage resolver", () 
     fs.writeFileSync(target, "logical preview");
     const file = { id: 1, userId: 1, isDeleted: false, isFolder: false, mimeType: "text/plain", ...storage.placementForPath(target) };
     const findOne = jest.fn().mockResolvedValue(file);
-    const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true }] }) } };
+    const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1" }] }) } };
     const service = new PreviewsService(repo as never, storage);
-    expect(await service.getPreview(1, 1)).toMatchObject({ content: "logical preview", type: "text" });
+    expect(await service.getPreview(1, 1, undefined, "1")).toMatchObject({ content: "logical preview", type: "text" });
     file.storagePath = path.join(root, "other.txt");
     fs.writeFileSync(file.storagePath, "wrong");
-    await expect(service.getPreview(1, 1)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getPreview(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it("refuses mismatched image placement through real source capture", async () => {
@@ -170,9 +170,9 @@ describe("PreviewsService logical placement with the real storage resolver", () 
     const render = jest.fn(async () => png);
     const media = new PreviewMedia(new PreviewSources(repo as never, storage), render);
     const service = new PreviewsService(repo as never, storage, media);
-    await expect(service.getThumbnail(1, 1)).resolves.toEqual(png);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).resolves.toEqual(png);
     file.storagePath = path.join(root, "other.png");
-    await expect(service.getThumbnail(1, 1)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(render).toHaveBeenCalledTimes(1);
   });
 });

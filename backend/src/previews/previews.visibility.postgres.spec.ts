@@ -45,6 +45,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   let imageBytes: Buffer;
   let render: jest.Mock;
   let sources: PreviewSources;
+  let media: PreviewMedia;
 
   const storage = {
     resolveFilePath: (file: FileEntity) => file.storagePath,
@@ -151,8 +152,9 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     });
     sources = new PreviewSources(db.getRepository(FileEntity), storage as unknown as StorageService);
     render = jest.fn(async () => imageBytes);
-    previews = new PreviewsService(db.getRepository(FileEntity), storage as unknown as StorageService,
-      new PreviewMedia(sources, render));
+    media = new PreviewMedia(sources, render);
+    previews = new PreviewsService(db.getRepository(FileEntity),
+      storage as unknown as StorageService, media);
   });
 
   async function createFolder(
@@ -196,7 +198,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   }
 
   async function assertThumbnail(fileId: number) {
-    const png = await previews.getThumbnail(owner.id, fileId);
+    const png = await previews.getThumbnail(owner.id, fileId, undefined, "1");
     expect(await sharp(png).metadata()).toMatchObject({
       format: "png",
       width: 20,
@@ -210,7 +212,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     const image = await createImage(nested.id);
 
     await assertThumbnail(image.id);
-    await expect(previews.getThumbnail(other.id, image.id))
+    await expect(previews.getThumbnail(other.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -236,12 +238,12 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
 
       // Requests have already entered the service, but authorization
       // must still be checked after the competing writer commits.
-      const thumbnail = previews.getThumbnail(owner.id, image.id).then(
+      const thumbnail = previews.getThumbnail(owner.id, image.id, undefined, "1").then(
         () => ({ allowed: true as const }),
         (error: unknown) => ({ allowed: false as const, error }),
       );
 
-      const preview = previews.getPreview(owner.id, image.id).then(
+      const preview = previews.getPreview(owner.id, image.id, undefined, "1").then(
         () => ({ allowed: true as const }),
         (error: unknown) => ({ allowed: false as const, error }),
       );
@@ -313,7 +315,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     let preview: Promise<unknown> | undefined;
 
     try {
-      preview = previews.getPreview(owner.id, image.id, controller.signal);
+      preview = previews.getPreview(owner.id, image.id, controller.signal, "1");
 
       const rejection = (async () => {
         await expect(preview)
@@ -358,12 +360,12 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   it("denies old preview of an individually deleted file", async () => {
     const image = await createImage(null);
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .resolves.toMatchObject({ type: "image", mimeType: "image/png" });
 
     await files.removeFile(owner.id, image.id);
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -374,7 +376,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
 
     await files.removeFolder(owner.id, root.id);
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -388,7 +390,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       isFolder: true,
     });
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -403,7 +405,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       .findOneByOrFail({ id: image.id }))
       .toMatchObject({ isDeleted: false });
 
-    await expect(previews.getThumbnail(owner.id, image.id))
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
 
     await files.restoreFolder(owner.id, root.id);
@@ -430,7 +432,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         await entries.update(mirror.id, { parentId: root.id });
       }
 
-      await expect(previews.getThumbnail(owner.id, image.id))
+      await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
         .rejects.toBeInstanceOf(NotFoundException);
     },
   );
@@ -447,7 +449,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         parentId: nested.id,
       });
 
-    await expect(previews.getThumbnail(owner.id, image.id))
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -463,7 +465,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         parentId: foreign.id,
       });
 
-    await expect(previews.getThumbnail(owner.id, image.id))
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -488,7 +490,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       expect(locked).toHaveLength(1);
 
       controller = new AbortController();
-      pending = previews.getPreview(owner.id, image.id, controller.signal);
+      pending = previews.getPreview(owner.id, image.id, controller.signal, "1");
 
       const settled = pending.then(
         () => ({ ok: true as const, error: null }),
@@ -550,7 +552,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
 
     // Pool connection and text-processing slot recover.
-    await expect(previews.getPreview(owner.id, image.id)).resolves.toMatchObject({ type: "text" });
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1")).resolves.toMatchObject({ type: "text" });
   }, 20_000);
 
   it("bounds blocked preview and download authorization", async () => {
@@ -568,7 +570,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       );
       expect(locked).toHaveLength(1);
 
-      await expect(previews.getPreview(owner.id, image.id))
+      await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
         .rejects.toBeInstanceOf(ServiceUnavailableException);
 
       const access = jest.fn((file: FileEntity) => file.id);
@@ -589,7 +591,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
 
     // Both routes must recover when the owner lock is released.
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .resolves.toMatchObject({
         type: "image",
         mimeType: "image/png",
@@ -612,7 +614,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     let notify!: () => void;
     const reached = new Promise<void>(resolve => { notify = resolve; });
     render.mockImplementationOnce(async () => { notify(); await hold; return imageBytes; });
-    const thumbnail = previews.getThumbnail(owner.id, image.id);
+    const thumbnail = previews.getThumbnail(owner.id, image.id, undefined, "1");
     const result = thumbnail.then(png => ({ png }), error => ({ error }));
     try {
       await reached;
@@ -622,7 +624,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       else await files.removeFile(owner.id, image.id);
       release();
       expect(await result).toMatchObject({ error: expect.any(NotFoundException) });
-      await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(previews.getThumbnail(owner.id, image.id, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     } finally { release(); await Promise.allSettled([thumbnail]); }
   }, 20_000);
 
@@ -634,7 +636,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     expect(render).toHaveBeenCalledTimes(1);
     const before = await db.getRepository(UserEntity).findOneByOrFail({ id: owner.id });
     await files.removeFolder(owner.id, root.id);
-    await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     await files.restoreFolder(owner.id, root.id);
     const after = await db.getRepository(UserEntity).findOneByOrFail({ id: owner.id });
     expect(BigInt(after.previewVisibilityVersion)).toBeGreaterThan(BigInt(before.previewVisibilityVersion));
@@ -646,7 +648,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     const image = await createImage(null);
     await assertThumbnail(image.id);
     await db.getRepository(UserEntity).update(owner.id, { isActive: false });
-    await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(render).toHaveBeenCalledTimes(1);
   });
 
@@ -764,6 +766,8 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       error => ({ error }),
     );
 
+    let fresh: Promise<Buffer> | undefined;
+
     try {
       await reached;
 
@@ -772,9 +776,40 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         [owner.id],
       );
 
-      const fresh = previews.getThumbnail(
+      fresh = previews.getThumbnail(
         owner.id, image.id, undefined, "2",
       );
+
+      const observedFresh = fresh.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      const state = media as unknown as {
+        jobs: Map<string, {
+          running: boolean;
+          subscribers: Set<unknown>;
+        }>;
+      };
+
+      // Дожидаемся фактического присоединения обоих подписчиков.
+      const deadline = Date.now() + 5000;
+
+      while (Date.now() < deadline) {
+        const jobs = [...state.jobs.values()];
+        if (jobs.length === 1 &&
+            jobs[0].running &&
+            jobs[0].subscribers.size === 2) break;
+
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      const jobs = [...state.jobs.values()];
+
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0].running).toBe(true);
+      expect(jobs[0].subscribers.size).toBe(2);
+      expect(render).toHaveBeenCalledTimes(1);
 
       release();
 
@@ -782,11 +817,16 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         error: { status: 401 },
       });
 
-      await expect(fresh).resolves.toEqual(imageBytes);
+      expect(await observedFresh).toEqual({
+        result: imageBytes,
+      });
+
       expect(render).toHaveBeenCalledTimes(1);
     } finally {
       release();
-      await Promise.allSettled([stale]);
+      await Promise.allSettled(
+        fresh ? [stale, fresh] : [stale],
+      );
     }
   }, 15_000);
 
