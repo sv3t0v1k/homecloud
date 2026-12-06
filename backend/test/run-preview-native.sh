@@ -34,7 +34,7 @@ if [ "$PHASE" = all ]; then
 docker run --rm --platform linux/amd64 --network none --security-opt no-new-privileges:true \
   --cpus 1 --memory 256m --pids-limit 32 -e HC_PREVIEW_HELPER_QA_CONTAINER=1 \
   --entrypoint node "$BUILDER" /app/test/preview-decoder-native.cjs
-for suite in preview-sandbox.cjs isolated-preview-runtime.cjs; do
+for suite in preview-sandbox.cjs preview-dimensions.cjs isolated-preview-runtime.cjs; do
   docker run --rm --platform linux/amd64 --network none --read-only --user 1001:65533 \
     --cap-drop ALL --security-opt no-new-privileges:true --cpus 1 --memory 256m --memory-swap 256m --pids-limit 32 \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=33554432,mode=1777 \
@@ -61,7 +61,7 @@ attempt=0
 until docker exec "$WORKER" node -e "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)" >/dev/null 2>&1; do
   attempt=$((attempt+1)); [ "$attempt" -lt 30 ] || { docker logs "$WORKER"; exit 1; }; sleep 1
 done
-docker inspect "$WORKER" --format 'sandbox: user={{.Config.User}} network={{.HostConfig.NetworkMode}} rootfsRO={{.HostConfig.ReadonlyRootfs}} caps={{json .HostConfig.CapDrop}} security={{json .HostConfig.SecurityOpt}} cpu={{.HostConfig.NanoCpus}} memory={{.HostConfig.Memory}} pids={{.HostConfig.PidsLimit}}'
+docker inspect "$WORKER" --format 'sandbox: user={{.Config.User}} network={{.HostConfig.NetworkMode}} rootfsRO={{.HostConfig.ReadonlyRootfs}} caps={{json .HostConfig.CapDrop}} security={{json .HostConfig.SecurityOpt}} cpu={{.HostConfig.NanoCpus}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}} pids={{.HostConfig.PidsLimit}}'
 docker run --rm --name "$BACKEND" --network "$NET" --user 1001:65533 \
   --cpus 1 --memory 768m --security-opt no-new-privileges:true \
   --tmpfs /storage:rw,noexec,nosuid,nodev,size=134217728,uid=1001,gid=65533,mode=0700 \

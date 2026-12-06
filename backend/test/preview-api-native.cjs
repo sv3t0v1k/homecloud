@@ -95,6 +95,9 @@ test('MP4 с AAC audio даёт статичный видеокадр без а�
 test('WebM с Opus audio даёт статичный видеокадр',async()=>{
   await png(await request((await file(videoWithAudio('webm','libopus'),'video/webm')).id));
 });
+test('WebM с Vorbis audio даёт статичный видеокадр',async()=>{
+  await png(await request((await file(videoWithAudio('webm','libvorbis'),'video/webm')).id));
+});
 test('cache hit и параллельные запросы не повторяют decoder, отзыв доступа закрывает кеш',async()=>{
   const entry=await file(image()); const before=renders;
   const responses=await Promise.all(Array.from({length:4},()=>request(entry.id))); for(const response of responses)await png(response);

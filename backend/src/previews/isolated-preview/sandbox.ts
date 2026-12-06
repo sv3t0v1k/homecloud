@@ -15,9 +15,11 @@ export async function assertPreviewSandbox(): Promise<void> {
   }
   const value = async (name: string) => (await readFile(`/sys/fs/cgroup/${name}`, "utf8")).trim();
   const memory = Number(await value("memory.max"));
+  const swap = await value("memory.swap.max");
   const pids = Number(await value("pids.max"));
   const [quota, period] = (await value("cpu.max")).split(" ").map(Number);
   requireBoundary(Number.isSafeInteger(memory) && memory > 0 && memory <= 268435456);
+  requireBoundary(swap === "0");
   requireBoundary(Number.isSafeInteger(pids) && pids > 0 && pids <= 32);
   requireBoundary(quota > 0 && period > 0 && quota / period <= 1);
   // Ядро может создавать выключенные tunnel-интерфейсы даже при network=none.

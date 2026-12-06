@@ -22,4 +22,5 @@ run() {
     --entrypoint node "$IMAGE_ID" "/app/test/$1"
 }
 run preview-sandbox.cjs
+run preview-dimensions.cjs
 run isolated-preview-runtime.cjs

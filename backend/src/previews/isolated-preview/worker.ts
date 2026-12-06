@@ -12,7 +12,17 @@ const DECODERS = "png,mjpeg,webp,gif,h264,hevc,vp8,vp9,av1,libdav1d,mpeg4";
 // Этот ограниченный список нужен только анализу потоков; PNG encoder ниже video-only.
 const PROBE_DECODERS = `${DECODERS},aac,opus,vorbis`;
 
-// Только два фиксированных executable. stderr игнорируется: медиа может содержать секретоподобные строки.
+const MAX_SOURCE_WIDTH = 4096;
+const MAX_SOURCE_HEIGHT = 2304;
+const MAX_SOURCE_PIXELS = MAX_SOURCE_WIDTH * MAX_SOURCE_HEIGHT;
+
+// Допустимый кадр проходит без обрезки.
+// Недопустимый размер приводит к отказу до масштабирования.
+export const PREVIEW_FRAME_FILTER =
+  `crop=w='if(between(iw,1,${MAX_SOURCE_WIDTH})*between(ih,1,${MAX_SOURCE_HEIGHT}),iw,0)':h=ih:exact=1,` +
+  "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1";
+
+// Только два фиксированных executable. stderr не сохраняется и не публикуется.
 async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args: string[],
   limit: number, signal: AbortSignal, directory: string): Promise<Buffer> {
   if (signal.aborted) throw new Error("Preview unavailable");
@@ -20,7 +30,7 @@ async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args:
     const child = spawn("/app/native/preview-decoder", [directory, executable, ...args], {
       cwd: "/tmp", env: { PATH: "/usr/bin:/bin", LANG: "C", HOME: "/tmp" },
       detached: true,
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
     });
     let size = 0;
     let failed = false;
@@ -37,6 +47,9 @@ async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args:
       if (size > limit) stop();
       else if (!failed) chunks.push(chunk);
     });
+    // При -v error даже успешный exit code FFprobe не является
+    // достаточным, если декодер сообщил об ошибке.
+    child.stderr.on("data", () => stop());
     child.on("error", () => { failed = true; });
     // Слот не освобождается до закрытия процесса и всех его pipe.
     child.on("close", code => {
@@ -57,7 +70,9 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
     const inputOptions = [
       "-protocol_whitelist", "file", "-format_whitelist", demuxer,
       "-codec_whitelist", DECODERS, "-probesize", "5242880", "-analyzeduration", "1000000",
-      "-max_alloc", "33554432", "-threads", "1", "-f", demuxer,
+      "-max_alloc", "33554432",
+      "-max_pixels", String(MAX_SOURCE_PIXELS),
+      "-threads", "1", "-f", demuxer,
     ];
     const metadata = JSON.parse((await command("/usr/bin/ffprobe", [
       "-v", "error", ...inputOptions, "-codec_whitelist", PROBE_DECODERS,
@@ -70,14 +85,15 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
     const width = stream?.width ?? 0;
     const height = stream?.height ?? 0;
     if (!Number.isInteger(width) || !Number.isInteger(height) ||
-      width < 1 || height < 1 || width > 4096 || height > 2304) {
+      width < 1 || height < 1 || width > MAX_SOURCE_WIDTH || height > MAX_SOURCE_HEIGHT) {
       throw new Error("Preview unavailable");
     }
     const output = await command("/usr/bin/ffmpeg", [
       "-nostdin", "-hide_banner", "-v", "error", "-xerror", ...inputOptions,
-      "-max_pixels", "9437184", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
+      "-reinit_filter", "1", "-drop_changed", "0",
+      "-noautorotate", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
       "-frames:v", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
-      "-vf", "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1",
+      "-vf", PREVIEW_FRAME_FILTER,
       "-threads", "1", "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
     ], OUTPUT_LIMIT, signal, directory);
     assertPreviewPng(output);

@@ -165,7 +165,7 @@ def preview_profile(service, backend_image):
         'entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'], 'command': [],
         'user': '1001:65533', 'read_only': True, 'network_mode': 'none',
         'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
-        'cpus': 1.0, 'mem_limit': 268435456, 'pids_limit': 32,
+        'cpus': 1.0, 'mem_limit': 268435456, 'memswap_limit': 268435456, 'pids_limit': 32,
         'tmpfs': [PREVIEW_TMPFS],
         'volumes': [{'type': 'volume', 'source': 'preview_ipc',
                      'target': PREVIEW_TARGET, 'volume': {}}],
@@ -173,8 +173,9 @@ def preview_profile(service, backend_image):
         'healthcheck': {'test': PREVIEW_HEALTH},
     }
     actual = dict(service)
-    if actual.get('mem_limit') == '268435456':
-        actual['mem_limit'] = 268435456
+    for key in ('mem_limit', 'memswap_limit'):
+        if actual.get(key) == '268435456':
+            actual[key] = 268435456
     if 'healthcheck' in actual:
         actual['healthcheck'] = {k: v for k, v in actual['healthcheck'].items() if k not in HEALTH_TIMING}
     build = actual.pop('build', None)
@@ -206,6 +207,7 @@ def preview_inspect(item, backend_image):
     expected = {
         'NetworkMode': 'none', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
         'SecurityOpt': ['no-new-privileges:true'], 'Memory': 268435456,
+        'MemorySwap': 268435456,
         'NanoCpus': 1000000000, 'PidsLimit': 32,
         'PidMode': '', 'IpcMode': 'private', 'CgroupnsMode': 'private',
         'Tmpfs': {'/tmp': PREVIEW_TMPFS.split(':', 1)[1]},
