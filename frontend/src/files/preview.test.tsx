@@ -1,11 +1,13 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, CanceledError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { apiClient } from '../api/client'
+import { tokenStorage } from '../auth/tokenStorage'
 import type { FileItem } from '../types/files'
+import { pngBytes } from './previewFixtures.test-support'
 import { PreviewModal } from './PreviewModal'
 import { getFilePreview, previewImageBlob, previewVideoBlob } from './preview'
 
@@ -31,20 +33,35 @@ describe('file preview API', () => {
 
   it('converts the backend Buffer JSON shape without changing its MIME type', async () => {
     const blob = previewImageBlob({
-      type: 'image', mimeType: 'image/png', content: { type: 'Buffer', data: [1, 2, 255] },
+      type: 'image', mimeType: 'image/png', content: { type: 'Buffer', data: pngBytes() },
     })
 
     expect(blob.type).toBe('image/png')
-    expect(blob.size).toBe(3)
+    expect(blob.size).toBe(pngBytes().length)
+  })
+
+  it.each([
+    ['wrong MIME', 'image/svg+xml', pngBytes()],
+    ['truncated signature', 'image/png', [137, 80, 78, 71]],
+    ['non integer', 'image/png', [...pngBytes().slice(0, -1), 1.5]],
+    ['wrapped byte', 'image/png', [...pngBytes().slice(0, -1), 256]],
+    ['negative byte', 'image/png', [...pngBytes().slice(0, -1), -1]],
+    ['sparse bytes', 'image/png', (() => { const data = pngBytes(); delete data[9]; return data })()],
+    ['oversized bytes', 'image/png', new Array(1024 * 1024 + 1).fill(0)],
+    ['oversized width', 'image/png', pngBytes().map((byte, index) => index === 18 ? 3 : byte)],
+    ['zero width', 'image/png', pngBytes().map((byte, index) => index === 19 ? 0 : byte)],
+  ])('rejects unsafe PNG DTO: %s', (_label, mimeType, data) => {
+    expect(() => previewImageBlob({ type: 'image', mimeType, content: { type: 'Buffer', data } })).toThrow(TypeError)
+    expect(() => previewVideoBlob({ type: 'video', mimeType, content: { type: 'Buffer', data } })).toThrow(TypeError)
   })
 
   it('converts the backend Buffer JSON shape for video preview', async () => {
     const blob = previewVideoBlob({
-      type: 'video', mimeType: 'image/png', content: { type: 'Buffer', data: [137, 80, 78, 71] },
+      type: 'video', mimeType: 'image/png', content: { type: 'Buffer', data: pngBytes() },
     })
 
     expect(blob.type).toBe('image/png')
-    expect(blob.size).toBe(4)
+    expect(blob.size).toBe(pngBytes().length)
   })
 })
 
@@ -124,7 +141,7 @@ describe('PreviewModal', () => {
 
   it('creates one image object URL and revokes it on close/unmount', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'image', content: { type: 'Buffer', data: [137, 80, 78, 71] }, mimeType: 'image/png',
+      type: 'image', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
     })
     const view = render(<PreviewModal file={file(4, 'photo.png', 'image/png')} onClose={() => undefined} />)
 
@@ -150,9 +167,36 @@ describe('PreviewModal', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
   })
 
+  it('revokes a completed private preview immediately when the owner changes', async () => {
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
+    })
+    render(<PreviewModal file={file(42, 'private.mp4', 'video/mp4')} onClose={() => undefined} />)
+    await screen.findByRole('img', { name: 'Предпросмотр: private.mp4' })
+    act(() => { tokenStorage.setIfCurrent({ accessToken: 'rotated', refreshToken: 'rotated' }, tokenStorage.getEpoch()) })
+    expect(screen.getByRole('img')).toBeInTheDocument()
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+    act(() => tokenStorage.clear())
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
+    expect(screen.getByRole('alert')).toHaveTextContent('Сеанс завершён')
+  })
+
+  it('aborts an in-flight preview immediately on owner change', async () => {
+    let signal: AbortSignal | undefined
+    apiClient.defaults.adapter = async config => {
+      signal = config.signal as AbortSignal
+      return await new Promise<AxiosResponse>(() => undefined)
+    }
+    render(<PreviewModal file={file(42, 'private.mp4', 'video/mp4')} onClose={() => undefined} />)
+    await waitFor(() => expect(signal).toBeDefined())
+    act(() => tokenStorage.clear())
+    expect(signal?.aborted).toBe(true)
+  })
+
   it('creates one video object URL and renders img for video preview', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'video', content: { type: 'Buffer', data: [137, 80, 78, 71] }, mimeType: 'image/png',
+      type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
     })
     const view = render(<PreviewModal file={file(42, 'clip.mp4', 'video/mp4')} onClose={() => undefined} />)
 
@@ -170,7 +214,7 @@ describe('PreviewModal', () => {
   it('leaves the loading state when the image cannot be displayed', async () => {
     apiClient.defaults.adapter = async config => ok(config, {
       type: 'image',
-      content: { type: 'Buffer', data: [1, 2, 3] },
+      content: { type: 'Buffer', data: pngBytes() },
       mimeType: 'image/png',
     })
 
@@ -382,7 +426,7 @@ describe('PreviewModal', () => {
 
   it('zooms an image with toolbar buttons and resets to fit', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'image', content: { type: 'Buffer', data: [137, 80, 78, 71] }, mimeType: 'image/png',
+      type: 'image', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
     })
     const user = userEvent.setup()
     render(<PreviewModal file={file(33, 'photo.png', 'image/png')} onClose={() => undefined} />)

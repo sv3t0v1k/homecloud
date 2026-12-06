@@ -1,3 +1,4 @@
+import { supportsThumbnail } from '../files/previewPng'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { ApiError } from '../api/errors'
@@ -144,9 +145,7 @@ export function ShareDialog({ target, onClose }: {
     target.mimeType?.startsWith('image/')
 
   const hasThumbnail = !target.isFolder &&
-    ['image/jpeg', 'image/png', 'image/webp'].includes(
-      target.mimeType ?? '',
-    )
+    supportsThumbnail(target.mimeType)
 
   const targetType = target.isFolder
     ? 'Папка'

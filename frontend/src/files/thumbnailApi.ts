@@ -1,7 +1,7 @@
 import { apiClient } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
 
-const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024
+import { validatePreviewPngBlob } from './previewPng'
 
 export async function fetchFileThumbnail(
   fileId: number,
@@ -31,13 +31,15 @@ export async function fetchFileThumbnail(
 
   const blob = response.data
 
-  if (
-    !(blob instanceof Blob) ||
-    blob.type !== 'image/png' ||
-    blob.size === 0 ||
-    blob.size > MAX_THUMBNAIL_BYTES
-  ) {
+  try {
+    await validatePreviewPngBlob(blob)
+  } catch {
     throw new TypeError('Invalid thumbnail response')
+  }
+
+  // Validation is asynchronous: cancellation/ownership can change while reading.
+  if (signal?.aborted || ownerGeneration !== tokenStorage.getOwnerGeneration()) {
+    throw new Error('Thumbnail request belongs to an old session')
   }
 
   return blob

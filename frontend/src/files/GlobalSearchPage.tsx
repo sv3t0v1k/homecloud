@@ -1,3 +1,4 @@
+import { supportsThumbnail } from './previewPng'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/errors'
@@ -424,9 +425,7 @@ function SearchPageContent({
     if (!results.length) return null
     return <section className="search-result-group" aria-label={label}><h3>{label}</h3><ul className="search-result-list">{results.map(result => <li key={`${result.kind}:${result.item.id}`} data-search-key={`${result.kind}:${result.item.id}`} className="search-result-row">
       {result.kind === 'file' &&
-        ['image/jpeg', 'image/png', 'image/webp'].includes(
-          result.item.mimeType ?? '',
-        ) ? (
+        supportsThumbnail(result.item.mimeType) ? (
           <FileThumbnail
             key={`${result.item.id}:${result.item.updatedAt}`}
             fileId={result.item.id}

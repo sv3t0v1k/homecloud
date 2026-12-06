@@ -1,4 +1,4 @@
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { tokenStorage } from '../auth/tokenStorage'
@@ -67,6 +67,31 @@ afterEach(() => {
 })
 
 describe('FileThumbnail', () => {
+  it('falls back to the existing icon when image decoding fails', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    const revoke = vi.fn()
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:bad'), revokeObjectURL: revoke })
+    load.mockResolvedValue(blob())
+    const view = render(<FileThumbnail fileId={42} />)
+    await waitFor(() => expect(view.container.querySelector('img')).not.toBeNull())
+    fireEvent.error(view.container.querySelector('img')!)
+    expect(view.container.querySelector('img')).toBeNull()
+    expect(revoke).toHaveBeenCalledWith('blob:bad')
+    expect(view.container.querySelector('[data-thumbnail-status]')).toHaveAttribute('data-thumbnail-status', 'placeholder')
+  })
+
+  it('revokes a visible thumbnail immediately on account change', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    const revoke = vi.fn()
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:private'), revokeObjectURL: revoke })
+    load.mockResolvedValue(blob())
+    const view = render(<FileThumbnail fileId={42} />)
+    await waitFor(() => expect(view.container.querySelector('img')).not.toBeNull())
+    act(() => tokenStorage.clear())
+    expect(view.container.querySelector('img')).toBeNull()
+    expect(revoke).toHaveBeenCalledWith('blob:private')
+  })
+
   it('prefetches near the viewport and revokes its URL on unmount', async () => {
     const observers = mockObservers()
     const revoke = vi.fn()

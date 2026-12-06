@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
+import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import type { FileItem } from '../types/files'
@@ -198,6 +199,19 @@ export function PreviewModal({
   useEffect(() => {
     const controller = new AbortController()
     let objectUrl: string | undefined
+    const ownerGeneration = tokenStorage.getOwnerGeneration()
+    const releaseUrl = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      objectUrl = undefined
+    }
+    const stopForOwnerChange = tokenStorage.onOwnerChange(() => {
+      controller.abort()
+      downloadRequest.current?.abort()
+      releaseUrl()
+      setState({ status: 'error', message: 'Сеанс завершён. Войдите снова.' })
+    })
+    const stale = () => controller.signal.aborted ||
+      ownerGeneration !== tokenStorage.getOwnerGeneration()
     setState({ status: 'loading' })
     setDownloadBusy(false)
     setDownloadError('')
@@ -212,7 +226,7 @@ export function PreviewModal({
         controller.signal,
       )
         .then((blob) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           objectUrl = URL.createObjectURL(blob)
           setState({
             status: 'ready',
@@ -222,13 +236,13 @@ export function PreviewModal({
           })
         })
         .catch((error: unknown) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           setState(previewFailure(error))
         })
     } else {
       getFilePreview(current.id, controller.signal)
         .then((preview) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           if (preview.type === 'image') {
             objectUrl = URL.createObjectURL(previewImageBlob(preview))
           } else if (preview.type === 'video') {
@@ -242,16 +256,17 @@ export function PreviewModal({
           })
         })
         .catch((error: unknown) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           setState(previewFailure(error))
         })
     }
 
     return () => {
+      stopForOwnerChange()
       controller.abort()
       downloadRequest.current?.abort()
       downloadRequest.current = null
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      releaseUrl()
     }
     // Зависимости — примитивные поля current: сам объект собирается заново каждый рендер.
     // eslint-disable-next-line react-hooks/exhaustive-deps
