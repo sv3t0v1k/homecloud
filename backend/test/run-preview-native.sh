@@ -41,6 +41,15 @@ for suite in preview-sandbox.cjs preview-dimensions.cjs isolated-preview-runtime
     --tmpfs /run/homecloud-preview:rw,noexec,nosuid,nodev,size=1048576,uid=1001,gid=65533,mode=0700 \
     --entrypoint node "$BUILDER" "/app/test/$suite"
 done
+
+# Native storage authority, bounded I/O and worker lifecycle.
+docker run --rm --platform linux/amd64 --network none --read-only --user 1001:65533 \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --cpus 2 --memory 768m --pids-limit 128 \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=67108864,mode=1777 \
+  --tmpfs /storage:rw,noexec,nosuid,nodev,size=67108864,uid=1001,gid=65533,mode=0700 \
+  --entrypoint node "$BUILDER" \
+  --test --test-timeout=20000 /app/test/preview-io-native.cjs
 fi
 docker network create --internal "$NET" >/dev/null
 docker volume create "$VOLUME" >/dev/null

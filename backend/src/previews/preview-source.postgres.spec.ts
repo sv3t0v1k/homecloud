@@ -1,3 +1,4 @@
+import { PreviewIoTestFixture } from "./preview-io-test-fixture";
 import { DataSource } from "typeorm";
 import { randomUUID, createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -15,6 +16,7 @@ describePostgres("Безопасный снимок содержимого — P
   let root: string;
   let filePath: string;
   let storage: any;
+  let io: PreviewIoTestFixture;
   const schema = `preview_source_${randomUUID().replace(/-/g, '')}`;
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-preview-source-'));
@@ -33,6 +35,12 @@ describePostgres("Безопасный снимок содержимого — P
       resolveFilePath: (file: any) => file.storagePath,
       openReadOnlyFileSecure: (file: string) => fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK),
     };
+    io = new PreviewIoTestFixture(storage);
+
+    Object.assign(storage, {
+      readPreviewSnapshot: io.readPreviewSnapshot.bind(io),
+    });
+
     sources = new PreviewSources({ manager: db.manager } as any, storage);
   });
   afterAll(async () => {
@@ -140,15 +148,172 @@ describePostgres("Безопасный снимок содержимого — P
     expect((await live).data.toString()).toBe('legacy');
   });
 
-  // P-M02: управляемая задержка I/O.
-  type SourceReader = {
-    readChunk(
-      fd: number, data: Buffer, offset: number,
-    ): Promise<number>;
-  };
+  // P-M02-R03: границы физического снимка и SQL admission.
 
+  it.each([false, true])(
+    "отказывает штатной смене размещения перед регистрацией; registered=%s",
+    async registered => {
+      if (registered) await sources.capture(1, 10);
+
+      const replacement = path.join(root, "replacement");
+      fs.writeFileSync(replacement, "second");
+
+      const original = storage.readPreviewSnapshot.bind(storage);
+
+      const spy = jest.spyOn(storage, "readPreviewSnapshot")
+        .mockImplementationOnce(async (...args: any[]) => {
+          const result = await original(...args);
+
+          await db.query(
+            'UPDATE files SET "storagePath"=$1 WHERE id=10',
+            [replacement],
+          );
+
+          return result;
+        });
+
+      try {
+        await expect(sources.capture(1, 10))
+          .rejects.toMatchObject({ status: 404 });
+
+        const [row] = await db.query(
+          'SELECT "contentSha256" FROM files WHERE id=10',
+        );
+
+        expect(row.contentSha256).toBeNull();
+
+        const current = await sources.capture(1, 10);
+
+        expect(current.data.toString()).toBe("second");
+        expect(current.sha256).toBe(
+          createHash("sha256").update("second").digest("hex"),
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "внешняя подмена после физической проверки не меняет SHA; registered=%s",
+    async registered => {
+      const expected = createHash("sha256")
+        .update("legacy").digest("hex");
+
+      if (registered) await sources.capture(1, 10);
+
+      const original = storage.readPreviewSnapshot.bind(storage);
+
+      const spy = jest.spyOn(storage, "readPreviewSnapshot")
+        .mockImplementationOnce(async (...args: any[]) => {
+          const result = await original(...args);
+
+          // Внешний писатель не участвует в SQL-протоколе.
+          fs.writeFileSync(filePath, "forged");
+
+          return result;
+        });
+
+      try {
+        const captured = await sources.capture(1, 10);
+
+        expect(captured.data.toString()).toBe("legacy");
+        expect(captured.sha256).toBe(expected);
+
+        const [row] = await db.query(
+          'SELECT "contentSha256" FROM files WHERE id=10',
+        );
+
+        expect(row.contentSha256).toBe(expected);
+
+        await expect(sources.capture(1, 10))
+          .rejects.toMatchObject({ status: 400 });
+
+        const [after] = await db.query(
+          'SELECT "contentSha256" FROM files WHERE id=10',
+        );
+
+        expect(after.contentSha256).toBe(expected);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it("отказывает смене поколения после capture перед admission", async () => {
+    const before = await sources.capture(1, 10);
+
+    const replacement = path.join(root, "replacement");
+    fs.writeFileSync(replacement, "second");
+
+    const original = sources.capture.bind(sources);
+
+    const spy = jest.spyOn(sources, "capture")
+      .mockImplementationOnce(async (...args) => {
+        const result = await original(...args);
+
+        await db.query(
+          'UPDATE files SET "storagePath"=$1 WHERE id=10',
+          [replacement],
+        );
+
+        return result;
+      });
+
+    try {
+      await expect(sources.recheck(before, undefined, "1"))
+        .rejects.toMatchObject({ status: 404 });
+
+      const current = await sources.capture(1, 10);
+
+      expect(current.generation).not.toBe(before.generation);
+      expect(current.data.toString()).toBe("second");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("фиксирует границу внешней подмены перед окончательным admission", async () => {
+    const before = await sources.capture(1, 10);
+
+    const original = sources.capture.bind(sources);
+
+    const spy = jest.spyOn(sources, "capture")
+      .mockImplementationOnce(async (...args) => {
+        const result = await original(...args);
+
+        // После последней физической проверки:
+        // внешний писатель не изменяет DB generation.
+        fs.writeFileSync(filePath, "forged");
+
+        return result;
+      });
+
+    try {
+      // Допускается только уже прочитанный исходный снимок.
+      // Это НЕ гарантия актуальности pathname в момент COMMIT.
+      await expect(sources.recheck(before, undefined, "1"))
+        .resolves.toBeUndefined();
+
+      expect(before.data.toString()).toBe("legacy");
+
+      // Следующее обращение обнаруживает нарушение SHA.
+      await expect(sources.recheck(before, undefined, "1"))
+        .rejects.toMatchObject({ status: 400 });
+
+      const [row] = await db.query(
+        'SELECT "contentSha256" FROM files WHERE id=10',
+      );
+
+      expect(row.contentSha256).toBe(before.sha256);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // P-M02: управляемая задержка I/O.
   function holdSourceRead() {
-    const reader = sources as unknown as SourceReader;
+    const reader = io;
     const original = reader.readChunk.bind(reader);
 
     let release!: () => void;

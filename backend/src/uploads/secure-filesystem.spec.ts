@@ -83,6 +83,86 @@ describe("Linux descriptor filesystem", () => {
       () => new SecureFilesystem(outside + "/link", fs.statSync(root)),
     ).toThrow();
   });
+  it("duplicates pinned root authority without sharing descriptor lifetime", () => {
+    fs.writeFileSync(root + "/original", "trusted");
+
+    const descriptor = boundary.directory(root);
+    let adopted: SecureFilesystem | undefined;
+
+    try {
+      adopted = new SecureFilesystem(
+        root, fs.fstatSync(descriptor), descriptor,
+      );
+    } finally {
+      fs.closeSync(descriptor);
+    }
+
+    try {
+      boundary.close();
+
+      const fd = adopted!.open(root + "/original");
+
+      try {
+        expect(fs.readFileSync(fd, "utf8")).toBe("trusted");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } finally {
+      adopted!.close();
+    }
+  });
+
+  it("does not adopt a substituted pathname as a new root", () => {
+    fs.writeFileSync(root + "/original", "trusted");
+
+    const descriptor = boundary.directory(root);
+    const expected = fs.fstatSync(descriptor);
+    const displaced = root + ".displaced";
+
+    let adopted: SecureFilesystem | undefined;
+
+    try {
+      fs.renameSync(root, displaced);
+      fs.mkdirSync(root);
+      fs.writeFileSync(root + "/original", "replacement");
+
+      adopted = new SecureFilesystem(root, expected, descriptor);
+
+      const fd = adopted.open(root + "/original");
+
+      try {
+        expect(fs.readFileSync(fd, "utf8")).toBe("trusted");
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      expect(() => new SecureFilesystem(
+        root, fs.statSync(root), descriptor,
+      )).toThrow("changed");
+    } finally {
+      adopted?.close();
+      fs.closeSync(descriptor);
+
+      if (fs.existsSync(displaced)) {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.renameSync(displaced, root);
+      }
+    }
+  });
+
+  it("refuses a regular file as a pinned root capability", () => {
+    fs.writeFileSync(root + "/file", "not a directory");
+    const fd = fs.openSync(root + "/file", "r");
+
+    try {
+      expect(() => new SecureFilesystem(
+        root, fs.fstatSync(fd), fd,
+      )).toThrow();
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
   it("closes idempotently and fails closed on every later operation", () => {
     boundary.close();
     boundary.close();

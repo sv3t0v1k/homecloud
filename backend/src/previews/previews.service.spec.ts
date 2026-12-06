@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { PreviewIoTestFixture } from "./preview-io-test-fixture";
 import { BadRequestException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as fs from "node:fs";
@@ -36,7 +38,7 @@ describe("PreviewsService — isolated media dispatch", () => {
     findOne = jest.fn(async () => ({ id: 10, userId: 1, isDeleted: false, isFolder: false, parentId: null, mimeType }));
     transaction = jest.fn(async callback => {
       transactionActive = true;
-      try { return await callback({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1" }] }); }
+      try { return await callback({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1", previewVisibilityVersion: "0" }] }); }
       finally { transactionActive = false; }
     });
     capture = jest.fn(async () => ({ ...source, mimeType, data: mimeType.startsWith("video/")
@@ -111,7 +113,7 @@ describe("PreviewsService — isolated media dispatch", () => {
     mimeType = "text/plain";
     findOne.mockResolvedValueOnce({ id: 10, userId: 1, isDeleted: false, isFolder: false, parentId: 42, mimeType });
     transaction.mockImplementationOnce(async callback => callback({ findOne,
-      query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : sql.includes("WITH RECURSIVE ancestor_chain") ? [{ visible: false }] : [{ id: 1, sessionVersion: "1" }],
+      query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : sql.includes("WITH RECURSIVE ancestor_chain") ? [{ visible: false }] : [{ id: 1, sessionVersion: "1", previewVisibilityVersion: "0" }],
     }));
     await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
     expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
@@ -126,21 +128,100 @@ describe("PreviewsService logical placement with the real storage resolver", () 
     storage = new StorageService(new ConfigService({ STORAGE_PATH: root }));
     jest.spyOn(storage, "openReadOnlyFileSecure").mockImplementation(absolute =>
       fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK));
+
+    const io = new PreviewIoTestFixture(storage);
+
+    jest.spyOn(storage, "readPreviewSnapshot")
+      .mockImplementation(io.readPreviewSnapshot.bind(io));
   });
-  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterEach(async () => {
+    await storage.onModuleDestroy();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 
   it("reads logical text placement and refuses a mismatched storage bridge", async () => {
     const target = path.join(root, "text.txt");
     fs.writeFileSync(target, "logical preview");
-    const file = { id: 1, userId: 1, isDeleted: false, isFolder: false, mimeType: "text/plain", ...storage.placementForPath(target) };
+    const file = { id: 1, userId: 1, isDeleted: false, isFolder: false, mimeType: "text/plain", size: Buffer.byteLength("logical preview"), ...storage.placementForPath(target) };
     const findOne = jest.fn().mockResolvedValue(file);
-    const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1" }] }) } };
+    const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1", previewVisibilityVersion: "0" }] }) } };
     const service = new PreviewsService(repo as never, storage);
     expect(await service.getPreview(1, 1, undefined, "1")).toMatchObject({ content: "logical preview", type: "text" });
     file.storagePath = path.join(root, "other.txt");
     fs.writeFileSync(file.storagePath, "wrong");
     await expect(service.getPreview(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
   });
+
+  it.each(["empty", "truncated", "registered"] as const)(
+    "preserves bounded text preview contract: %s",
+    async scenario => {
+      const limit = 5 * 1024 * 1024;
+      const target = path.join(root, "text.txt");
+
+      const bytes = scenario === "empty"
+        ? Buffer.alloc(0)
+        : scenario === "truncated"
+          ? Buffer.alloc(limit + 1, 65)
+          : Buffer.from("original");
+
+      fs.writeFileSync(target, bytes);
+
+      const file = {
+        id: 1,
+        userId: 1,
+        isDeleted: false,
+        isFolder: false,
+        mimeType: "text/plain",
+        size: bytes.length,
+        contentSize: String(bytes.length),
+        contentSha256: createHash("sha256")
+          .update(bytes).digest("hex"),
+        ...storage.placementForPath(target),
+      };
+
+      const repo = {
+        manager: {
+          transaction: async (
+            run: (manager: unknown) => Promise<unknown>,
+          ) => run({
+            findOne: async () => ({ ...file }),
+            query: async (sql: string, params?: unknown[]) =>
+              sql.includes("SELECT pg_backend_pid()")
+                ? [{ pid: 4321, marker: params?.[0] }]
+                : [{
+                    id: 1,
+                    sessionVersion: "1",
+                    previewVisibilityVersion: "0",
+                  }],
+          }),
+        },
+      };
+
+      const service = new PreviewsService(repo as never, storage);
+
+      const result = await service.getPreview(1, 1, undefined, "1");
+
+      expect(result.type).toBe("text");
+
+      if (scenario === "truncated") {
+        const suffix = "\n... (truncated)";
+
+        expect(result.content).toHaveLength(limit + suffix.length);
+        expect(String(result.content).endsWith(suffix)).toBe(true);
+        expect(String(result.content).slice(0, limit))
+          .toBe("A".repeat(limit));
+      } else {
+        expect(result.content).toBe(bytes.toString("utf8"));
+      }
+
+      if (scenario === "registered") {
+        fs.writeFileSync(target, "replaced");
+
+        await expect(service.getPreview(1, 1, undefined, "1"))
+          .rejects.toBeInstanceOf(BadRequestException);
+      }
+    },
+  );
 
   it("refuses mismatched image placement through real source capture", async () => {
     const target = path.join(root, "image.png");

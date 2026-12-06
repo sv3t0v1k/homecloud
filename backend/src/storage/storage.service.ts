@@ -15,6 +15,20 @@ import { ApprovedRoot, legacyBinding } from "./storage-mount-registry";
 import { LEGACY_STORAGE_ID } from "./storage-mount-registry";
 import { FilePlacement, StorageRegistry } from "./storage-placement";
 import { SecureFilesystem } from "../uploads/secure-filesystem";
+import { openPinnedStorageFile } from "./storage-secure-read";
+import type {
+  PreviewIoAuthority,
+  PreviewIoInput,
+  PreviewIoResult,
+} from "./preview-io-contract";
+import {
+  PreviewIoFile,
+  PreviewIoSnapshot,
+  previewIoInput,
+  previewIoSnapshot,
+} from "./preview-io-result";
+import { Worker } from "node:worker_threads";
+import { PreviewIoLane } from "../previews/preview-io-lane";
 
 @Injectable()
 export class StorageService implements OnModuleDestroy {
@@ -24,7 +38,11 @@ export class StorageService implements OnModuleDestroy {
   private readonly registry: StorageRegistry;
   private readonly ssdBinding: ApprovedRoot | undefined;
   private readonly secureReadBoundary?: SecureFilesystem;
+  private readonly secureReadIdentity?: { dev: number; ino: number };
   private activeSecureCopies = 0;
+  private previewIo?: PreviewIoLane<PreviewIoInput, PreviewIoResult>;
+  private previewIoShutdown?: Promise<void>;
+  private storageClosing = false;
 
   constructor(private configService: ConfigService) {
     this.storagePath = configService.get("STORAGE_PATH") || "/storage";
@@ -55,6 +73,10 @@ export class StorageService implements OnModuleDestroy {
         }
 
         this.secureReadBoundary = boundary;
+        this.secureReadIdentity = {
+          dev: expected.dev,
+          ino: expected.ino,
+        };
       }
     } catch (error) {
       try {
@@ -66,12 +88,28 @@ export class StorageService implements OnModuleDestroy {
     }
   }
 
-  onModuleDestroy(): void {
-    try {
-      this.secureReadBoundary?.close();
-    } finally {
-      this.registry.close();
+  onModuleDestroy(): void | Promise<void> {
+    if (this.previewIoShutdown) return this.previewIoShutdown;
+    if (this.storageClosing) return;
+
+    this.storageClosing = true;
+
+    const closeAuthority = () => {
+      try {
+        this.secureReadBoundary?.close();
+      } finally {
+        this.registry.close();
+      }
+    };
+
+    if (this.previewIo) {
+      this.previewIoShutdown = this.previewIo.close()
+        .then(closeAuthority);
+
+      return this.previewIoShutdown;
     }
+
+    closeAuthority();
   }
 
   private ensureDirectories() {
@@ -118,23 +156,65 @@ export class StorageService implements OnModuleDestroy {
       throw new Error("Secure storage reads require Linux");
     }
 
-    // Validate the logical placement against the current registry.
-    this.registry.keyFromAbsolute(absolutePath);
-    this.registry.mounts.assertAccess(LEGACY_STORAGE_ID);
+    return openPinnedStorageFile(
+      this.registry, boundary, absolutePath,
+    );
+  }
 
-    // Always open relative to the original, long-lived native root FD.
-    // No fresh lstat(root) is trusted as a new security identity.
-    const fd = boundary.open(absolutePath, "r");
-
-    try {
-      // Detect replacement that occurred during path validation.
-      // The native FD already prevents reading from the replacement.
-      this.registry.mounts.assertAccess(LEGACY_STORAGE_ID);
-      return fd;
-    } catch (error) {
-      fs.closeSync(fd);
-      throw error;
+  /**
+   * No storage I/O and no new enrollment.
+   * The original root and marker anchors must outlive the receiving worker.
+   */
+  getPreviewIoAuthority(): PreviewIoAuthority {
+    if (!this.secureReadBoundary || !this.secureReadIdentity) {
+      throw new Error("Secure preview requires Linux");
     }
+
+    return {
+      root: this.storagePath,
+      production: this.configService.get("NODE_ENV") === "production",
+      fingerprint: this.registry.mounts.pinnedFingerprint(LEGACY_STORAGE_ID),
+      descriptor: this.secureReadBoundary.pinnedDescriptor(),
+      identity: { ...this.secureReadIdentity },
+    };
+  }
+
+  /**
+   * All preview filesystem operations run in one dedicated thread.
+   * Never retry through a synchronous storage fallback.
+   */
+  async readPreviewSnapshot(
+    file: PreviewIoFile,
+    mode: PreviewIoInput["mode"],
+    signal?: AbortSignal,
+  ): Promise<PreviewIoSnapshot> {
+    if (this.storageClosing || signal?.aborted) {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
+
+    if (!this.previewIo) {
+      try {
+        const worker = new Worker(
+          path.join(__dirname, "../previews/preview-io-worker.js"),
+          {
+            workerData: this.getPreviewIoAuthority(),
+            execArgv: [],
+            trackUnmanagedFds: true,
+          },
+        );
+
+        this.previewIo = new PreviewIoLane(worker);
+      } catch {
+        throw new ServiceUnavailableException("Preview unavailable");
+      }
+    }
+
+    const result = await this.previewIo.run(
+      previewIoInput(file, mode),
+      signal,
+    );
+
+    return previewIoSnapshot(result);
   }
 
   getStoragePath(): string {

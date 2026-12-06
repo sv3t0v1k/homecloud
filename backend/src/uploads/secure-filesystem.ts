@@ -4,6 +4,9 @@ import * as path from "node:path";
 
 interface NativeBoundary {
   root(path: string): object;
+  rootFromFd(fd: number): object;
+  rootDescriptor(root: object): number;
+  openReadLease(root: object, key: string): object;
   open(root: object, key: string, mode: "r" | "rw" | "wx"): number;
   directory(root: object, key: string): number;
   mkdir(root: object, key: string): void;
@@ -31,22 +34,36 @@ export class SecureFilesystem {
   private closed = false;
   constructor(
     readonly root: string,
-    expected: fs.Stats,
+    expected: Pick<fs.Stats, "dev" | "ino">,
+    pinnedDescriptor?: number,
   ) {
-    this.capability = native().root(root);
-    let fd: number | undefined;
+    if (pinnedDescriptor !== undefined &&
+      (!Number.isSafeInteger(pinnedDescriptor) ||
+        pinnedDescriptor < 0 ||
+        pinnedDescriptor > 2147483647)) {
+      throw new Error("Invalid pinned root descriptor");
+    }
+
+    this.capability = pinnedDescriptor === undefined
+      ? native().root(root)
+      : native().rootFromFd(pinnedDescriptor);
     try {
-      fd = native().directory(this.capability, ".");
-      const actual = fs.fstatSync(fd);
+      const actual = fs.fstatSync(
+        native().rootDescriptor(this.capability),
+      );
       if (actual.dev !== expected.dev || actual.ino !== expected.ino)
         throw new Error("Upload root changed during descriptor acquisition");
     } catch (error) {
       native().close(this.capability);
       throw error;
-    } finally {
-      if (fd !== undefined) fs.closeSync(fd);
     }
   }
+  /** Borrowed process-local FD; the caller must never close it. */
+  pinnedDescriptor(): number {
+    if (this.closed) throw new Error("Secure upload filesystem closed");
+    return native().rootDescriptor(this.capability);
+  }
+
   private key(absolute: string): string {
     if (this.closed) throw new Error("Secure upload filesystem closed");
     if (
@@ -61,6 +78,31 @@ export class SecureFilesystem {
       throw new Error("Upload path escapes root");
     return key;
   }
+  openReadLease(absolute: string): {
+    fd: number;
+    close(): void;
+  } {
+    const capability = native().openReadLease(
+      this.capability, this.key(absolute),
+    );
+
+    let closed = false;
+
+    try {
+      return {
+        fd: native().rootDescriptor(capability),
+        close() {
+          if (closed) return;
+          closed = true;
+          native().close(capability);
+        },
+      };
+    } catch (error) {
+      native().close(capability);
+      throw error;
+    }
+  }
+
   open(absolute: string, mode: "r" | "rw" | "wx" = "r"): number {
     return native().open(this.capability, this.key(absolute), mode);
   }

@@ -5,8 +5,7 @@ import { PreviewsService } from "./previews.service";
 type Reader = {
   activeThumbnails: number;
   readSecurePreviewBytes(
-    filePath: string,
-    isText: boolean,
+    file: FileEntity,
     signal?: AbortSignal,
   ): Promise<{ data: Buffer; truncated: boolean }>;
 };
@@ -28,20 +27,25 @@ function fixture(beforeCommit?: () => Promise<void>) {
       if (sql.startsWith("SET LOCAL ")) return [];
       if (sql.includes("SELECT id FROM users")) return [{ id: 7 }];
       if (sql.includes('SELECT "sessionVersion"')) {
-        return [{ sessionVersion: "1" }];
+        return [{ sessionVersion: "1", previewVisibilityVersion: "0" }];
       }
       throw new Error(`Unexpected SQL: ${sql}`);
     }),
     findOne: jest.fn(async () => file),
   };
 
+  let transactions = 0;
+
   const repository = {
     manager: {
       transaction: async (
         callback: (value: typeof manager) => Promise<unknown>,
       ) => {
+        const number = ++transactions;
         const result = await callback(manager);
-        await beforeCommit?.();
+
+        // Блокируем именно второй, финальный admission.
+        if (number === 2) await beforeCommit?.();
         return result;
       },
       query: jest.fn(async () => []),
@@ -142,7 +146,7 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
       });
 
       jest.spyOn(reader, "readSecurePreviewBytes")
-        .mockImplementation((_file, _text, signal) => {
+        .mockImplementation((_file, signal) => {
           observedSignal = signal;
           entered();
 

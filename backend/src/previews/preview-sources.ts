@@ -1,12 +1,10 @@
 import { BadRequestException, NotFoundException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { isSessionVersion, sessionVersionMatches } from "../auth/session-token";
-import { createHash, randomUUID } from "node:crypto";
-import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import { Repository } from "typeorm";
 import { FileEntity } from "../entities/file.entity";
 import { StorageService } from "../storage/storage.service";
 import { assertVisibleAncestors } from "../files/file-visibility";
-import { INPUT_LIMIT } from "./isolated-preview/contract";
 
 export type PreviewSource = {
   userId: number; fileId: number; generation: string; sha256: string;
@@ -169,15 +167,6 @@ export class PreviewSources {
     if (signal?.aborted) throw new ServiceUnavailableException("Preview unavailable");
   }
 
-  private readChunk(
-    fd: number, data: Buffer, offset: number,
-  ): Promise<number> {
-    return new Promise<number>((resolve, reject) => fs.read(
-      fd, data, offset, Math.min(256 * 1024, data.length - offset), offset,
-      (error, bytes) => error ? reject(error) : resolve(bytes),
-    ));
-  }
-
   private async read(
     userId: number, fileId: number, signal: AbortSignal,
   ): Promise<PreviewSource> {
@@ -218,102 +207,12 @@ export class PreviewSources {
       const { file, visibility } = snapshot;
       this.assertActive(signal);
 
-      // Чтение и проверка физического содержимого вне транзакции.
-      let fd: number;
-
-      try {
-        fd = this.storage.openReadOnlyFileSecure(
-          this.storage.resolveFilePath(file),
+      // Все операции с хранилищем выполняются вне event loop
+      // и вне SQL-транзакции, в общей ограниченной I/O lane.
+      const { data, binding, sha256 } =
+        await this.storage.readPreviewSnapshot(
+          file, "media", signal,
         );
-      } catch {
-        throw new NotFoundException("File not found");
-      }
-
-      let data: Buffer;
-      let binding: string;
-
-      try {
-        const before = fs.fstatSync(fd, { bigint: true });
-
-        if (!before.isFile() || before.nlink !== 1n ||
-          before.size <= 0n ||
-          before.size > BigInt(INPUT_LIMIT) ||
-          String(file.size) !== String(before.size)) {
-          throw new BadRequestException("Preview exceeds limits");
-        }
-
-        data = Buffer.alloc(Number(before.size));
-
-        let offset = 0;
-        const started = Date.now();
-
-        while (offset < data.length) {
-          this.assertActive(signal);
-
-          const count = await this.readChunk(fd, data, offset);
-
-          // Не освобождаем FD или I/O-слот до завершения чтения.
-          this.assertActive(signal);
-
-          if (!count) {
-            throw new BadRequestException("Preview changed");
-          }
-
-          offset += count;
-
-          const delay = Math.ceil(
-            offset * 1000 / (16 * 1024 * 1024),
-          ) - (Date.now() - started);
-
-          if (delay > 0) {
-            await new Promise(resolve => setTimeout(resolve, delay));
-          }
-        }
-
-        this.assertActive(signal);
-
-        const after = fs.fstatSync(fd, { bigint: true });
-
-        const identify = (stat: fs.BigIntStats) => JSON.stringify([
-          String(stat.dev),
-          String(stat.ino),
-          String(stat.size),
-          String(stat.mtimeNs),
-          String(stat.ctimeNs),
-          String(stat.nlink),
-          file.storageLocationId ?? null,
-          file.relativeObjectKey ?? file.storagePath,
-        ]);
-
-        binding = identify(before);
-
-        if (identify(after) !== binding) {
-          throw new BadRequestException("Preview changed");
-        }
-
-        // Повторное защищённое открытие обнаруживает подмену пути.
-        let current: number;
-
-        try {
-          current = this.storage.openReadOnlyFileSecure(
-            this.storage.resolveFilePath(file),
-          );
-        } catch {
-          throw new NotFoundException("File not found");
-        }
-
-        try {
-          if (identify(fs.fstatSync(current, { bigint: true })) !== binding) {
-            throw new BadRequestException("Preview changed");
-          }
-        } finally {
-          fs.closeSync(current);
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-
-      const sha256 = createHash("sha256").update(data).digest("hex");
 
       this.assertActive(signal);
 

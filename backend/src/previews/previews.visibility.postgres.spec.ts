@@ -1,3 +1,4 @@
+import { PreviewIoTestFixture } from "./preview-io-test-fixture";
 import { NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -57,6 +58,17 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
           fs.constants.O_NONBLOCK,
       ),
   };
+
+  const io = new PreviewIoTestFixture({
+    resolveFilePath: file =>
+      storage.resolveFilePath(file as FileEntity),
+    openReadOnlyFileSecure: absolute =>
+      storage.openReadOnlyFileSecure(absolute),
+  });
+
+  Object.assign(storage, {
+    readPreviewSnapshot: io.readPreviewSnapshot.bind(io),
+  });
 
   beforeAll(async () => {
     admin = new DataSource({ type: "postgres", url: databaseUrl });
@@ -279,83 +291,261 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
   }, 15_000);
 
-  it("retains the owner lock until cancelled text preview IO settles", async () => {
+  it.each([
+    ["session", 401],
+    ["deactivation", 404],
+    ["deletion", 404],
+    ["mime", 404],
+    ["cancel", 503],
+  ] as const)(
+    "text preview releases SQL locks during I/O: %s",
+    async (mutation, status) => {
+      const image = await createImage(null);
+
+      await db.getRepository(FileEntity).update(
+        image.id, { mimeType: "text/plain" },
+      );
+
+      const controller = new AbortController();
+
+      let notify!: () => void;
+      let release!: () => void;
+      let descriptor = -1;
+
+      const entered = new Promise<void>(
+        resolve => { notify = resolve; },
+      );
+
+      const hold = new Promise<void>(
+        resolve => { release = resolve; },
+      );
+
+      const original = io.readChunk.bind(io);
+
+      const reader = jest.spyOn(io, "readChunk")
+        .mockImplementationOnce(async (fd, data, offset) => {
+          descriptor = fd;
+          notify();
+          await hold;
+          return original(fd, data, offset);
+        });
+
+      const pending = previews.getPreview(
+        owner.id, image.id, controller.signal, "1",
+      );
+
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await entered;
+
+        // Обе блокировки должны быть доступны до завершения I/O.
+        await db.manager.transaction(async manager => {
+          await manager.query("SET LOCAL lock_timeout='500ms'");
+          await manager.query("SET LOCAL statement_timeout='1000ms'");
+
+          await manager.query(
+            'SELECT id FROM users WHERE id=$1 FOR UPDATE',
+            [owner.id],
+          );
+
+          await manager.query(
+            'SELECT id FROM files WHERE id=$1 FOR UPDATE',
+            [image.id],
+          );
+
+          if (mutation === "session") {
+            await manager.query(
+              'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+              [owner.id],
+            );
+          } else if (mutation === "deactivation") {
+            await manager.query(
+              'UPDATE users SET "isActive"=false WHERE id=$1',
+              [owner.id],
+            );
+          } else if (mutation === "mime") {
+            await manager.query(
+              'UPDATE files SET "mimeType"=$1 WHERE id=$2',
+              ["application/pdf", image.id],
+            );
+          } else {
+            await manager.query(
+              'UPDATE files SET "isDeleted"=true WHERE id=$1',
+              [image.id],
+            );
+          }
+        });
+
+        if (mutation === "cancel") controller.abort();
+
+        // Мутация уже закоммичена, а файловая операция
+        // ещё удерживает исходный дескриптор.
+        expect(fs.fstatSync(descriptor).isFile()).toBe(true);
+        expect(reader).toHaveBeenCalledTimes(1);
+
+        release();
+
+        expect(await observed).toMatchObject({
+          error: { status },
+        });
+
+        if (mutation === "session") {
+          await expect(previews.getPreview(
+            owner.id, image.id, undefined, "2",
+          )).resolves.toMatchObject({
+            type: "text",
+            mimeType: "text/plain",
+          });
+        }
+      } finally {
+        controller.abort();
+        release();
+        await Promise.allSettled([pending]);
+        reader.mockRestore();
+      }
+    },
+    15000,
+  );
+
+  it("отмена во время регистрационного COMMIT не выдаёт PNG", async () => {
     const image = await createImage(null);
-    await db.getRepository(FileEntity).update(image.id, { mimeType: "text/plain" });
+    const blocker = db.createQueryRunner();
     const controller = new AbortController();
 
-    const internal = previews as unknown as {
-      readSecurePreviewBytes(
-        filePath: string,
-        isText: boolean,
-        signal?: AbortSignal,
-      ): Promise<{ data: Buffer; truncated: boolean }>;
-    };
+    let pending: Promise<Buffer> | undefined;
 
-    let entered!: () => void;
-    let release!: () => void;
-
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-
-    const reader = jest.spyOn(internal, "readSecurePreviewBytes")
-      .mockImplementation(async () => {
-        entered();
-        return new Promise((resolve) => {
-          release = () => resolve({
-            data: imageBytes,
-            truncated: false,
-          });
-        });
-      });
-
-    let deletionFinished = false;
-    let deletion: Promise<unknown> | undefined;
-    let preview: Promise<unknown> | undefined;
+    await blocker.connect();
 
     try {
-      preview = previews.getPreview(owner.id, image.id, controller.signal, "1");
+      const [identity] = await blocker.query(
+        "SELECT pg_backend_pid() AS pid",
+      );
 
-      const rejection = (async () => {
-        await expect(preview)
-          .rejects.toBeInstanceOf(ServiceUnavailableException);
-      })();
+      const key = Number(identity.pid);
 
-      await started;
+      expect(Number.isSafeInteger(key)).toBe(true);
+      expect(key).toBeGreaterThan(0);
 
-      deletion = files.removeFile(owner.id, image.id)
-        .then((result) => {
-          deletionFinished = true;
-          return result;
-        });
+      await db.query(`
+        CREATE FUNCTION preview_qa_commit_gate()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(183012, ${key});
+          RETURN NEW;
+        END;
+        $$
+      `);
 
-      await new Promise<void>((resolve) => setTimeout(resolve, 100));
-      expect(deletionFinished).toBe(false);
+      await db.query(`
+        CREATE CONSTRAINT TRIGGER preview_qa_commit_gate
+        AFTER UPDATE ON files
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW
+        WHEN (OLD."contentSha256" IS DISTINCT FROM NEW."contentSha256")
+        EXECUTE FUNCTION preview_qa_commit_gate()
+      `);
+
+      await blocker.startTransaction();
+
+      await blocker.query(
+        "SELECT pg_advisory_xact_lock(183012, $1)",
+        [key],
+      );
+
+      pending = previews.getThumbnail(
+        owner.id, image.id, controller.signal, "1",
+      );
+
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      let committing = false;
+      const deadline = Date.now() + 1200;
+
+      while (Date.now() < deadline) {
+        const [row] = await db.query(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity
+            WHERE $1::int = ANY(pg_blocking_pids(pid))
+              AND upper(btrim(query)) = 'COMMIT'
+          ) AS waiting
+        `, [key]);
+
+        if (row.waiting === true) {
+          committing = true;
+          break;
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      expect(committing).toBe(true);
 
       controller.abort();
 
-      await new Promise<void>((resolve) => setTimeout(resolve, 40));
-      expect(deletionFinished).toBe(false);
+      expect(await observed).toMatchObject({
+        error: { status: 503 },
+      });
 
-      release();
-      await rejection;
-      await deletion;
+      expect(render).not.toHaveBeenCalled();
 
-      expect(deletionFinished).toBe(true);
-    } finally {
-      controller.abort();
-      release?.();
+      await blocker.commitTransaction();
 
-      await Promise.allSettled(
-        [preview, deletion].filter(
-          (task): task is Promise<unknown> => task !== undefined,
+      // FOR SHARE waits for the real registration COMMIT.
+      const [registered] = await db.manager.transaction(manager =>
+        manager.query(
+          'SELECT "contentGeneration", "contentSha256" FROM files WHERE id=$1 FOR SHARE',
+          [image.id],
         ),
       );
 
-      reader.mockRestore();
+      expect(registered.contentGeneration).not.toBeNull();
+      expect(registered.contentSha256).toMatch(/^[a-f0-9]{64}$/);
+
+      // Registration may be irreversible; response admission is not.
+      expect(render).not.toHaveBeenCalled();
+
+      const state = sources as unknown as { active: boolean };
+
+      const settledDeadline = Date.now() + 2000;
+
+      while (state.active && Date.now() < settledDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      expect(state.active).toBe(false);
+
+      await expect(previews.getThumbnail(
+        owner.id, image.id, undefined, "1",
+      )).resolves.toEqual(imageBytes);
+
+      expect(render).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.abort();
+
+      if (blocker.isTransactionActive) {
+        await blocker.rollbackTransaction();
+      }
+
+      await blocker.release();
+
+      if (pending) await Promise.allSettled([pending]);
+
+      await db.query(
+        "DROP TRIGGER IF EXISTS preview_qa_commit_gate ON files",
+      );
+
+      await db.query(
+        "DROP FUNCTION IF EXISTS preview_qa_commit_gate()",
+      );
     }
-  }, 20_000);
+  }, 15000);
 
   it("denies old preview of an individually deleted file", async () => {
     const image = await createImage(null);

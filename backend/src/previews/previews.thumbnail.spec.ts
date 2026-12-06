@@ -1,3 +1,4 @@
+import { PreviewIoTestFixture } from "./preview-io-test-fixture";
 import { BadRequestException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -44,6 +45,12 @@ describe("Thumbnail source limits and isolated output admission", () => {
     });
     const repo = { manager: { transaction: (run: (manager: unknown) => Promise<unknown>) => run({ query }) } };
     const storage = { resolveFilePath: () => imagePath, openReadOnlyFileSecure: secureOpen };
+    const io = new PreviewIoTestFixture(storage);
+
+    Object.assign(storage, {
+      readPreviewSnapshot: io.readPreviewSnapshot.bind(io),
+    });
+
     render = jest.fn(async () => png);
     service = new PreviewsService(repo as never, storage as never,
       new PreviewMedia(new PreviewSources(repo as never, storage as never), render));

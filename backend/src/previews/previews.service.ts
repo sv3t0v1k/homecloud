@@ -10,7 +10,6 @@ import {
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { randomUUID } from "node:crypto";
-import * as fs from "fs";
 import { FileEntity } from "../entities/file.entity";
 import { assertVisibleAncestors } from "../files/file-visibility";
 import { StorageService } from "../storage/storage.service";
@@ -23,7 +22,6 @@ import { isSessionVersion, sessionVersionMatches } from "../auth/session-token";
 @Injectable()
 export class PreviewsService {
   private readonly logger = new Logger(PreviewsService.name);
-  private readonly maxPreviewBytes = 5 * 1024 * 1024;
 
   private activeThumbnails = 0;
   private readonly thumbnailWaiters: Array<() => void> = [];
@@ -186,84 +184,35 @@ export class PreviewsService {
   }
 
   private async readSecurePreviewBytes(
-    filePath: string,
-    isText: boolean,
+    file: FileEntity,
     signal?: AbortSignal,
   ): Promise<{ data: Buffer; truncated: boolean }> {
     this.assertThumbnailActive(signal);
-    // Descriptor-based confinement is mandatory. No pathname fallback.
-    let fd: number;
-    try {
-      fd = this.storageService.openReadOnlyFileSecure(filePath);
-    } catch {
-      throw new NotFoundException("File not found on storage");
+
+    const snapshot = await this.storageService.readPreviewSnapshot(
+      file, "text", signal,
+    );
+
+    this.assertThumbnailActive(signal);
+
+    if (
+      file.contentSize !== null &&
+      file.contentSize !== undefined &&
+      String(file.contentSize) !== String(file.size)
+    ) {
+      throw new BadRequestException("Preview changed");
     }
 
-    try {
-      const before = fs.fstatSync(fd);
-
-      if (
-        !before.isFile() ||
-        before.nlink !== 1 ||
-        !Number.isSafeInteger(before.size) ||
-        before.size < 0
-      ) {
-        throw new BadRequestException("Invalid preview file");
-      }
-
-      if (!isText && before.size > this.maxPreviewBytes) {
-        throw new BadRequestException(
-          "Image exceeds maximum preview size",
-        );
-      }
-
-      const length = Math.min(before.size, this.maxPreviewBytes);
-      const data = Buffer.alloc(length);
-      let offset = 0;
-
-      while (offset < length) {
-        this.assertThumbnailActive(signal);
-        const bytesRead = await new Promise<number>((resolve, reject) => {
-          fs.read(
-            fd,
-            data,
-            offset,
-            Math.min(length - offset, 256 * 1024),
-            offset,
-            (error, count) => {
-              if (error) reject(error);
-              else resolve(count);
-            },
-          );
-        });
-
-        this.assertThumbnailActive(signal);
-        if (bytesRead <= 0) {
-          throw new BadRequestException("Preview changed during reading");
-        }
-
-        offset += bytesRead;
-      }
-
-      this.assertThumbnailActive(signal);
-      const after = fs.fstatSync(fd);
-      if (
-        after.size !== before.size ||
-        after.dev !== before.dev ||
-        after.ino !== before.ino ||
-        after.mtimeMs !== before.mtimeMs ||
-        after.ctimeMs !== before.ctimeMs
-      ) {
-        throw new BadRequestException("Preview changed during reading");
-      }
-
-      return {
-        data,
-        truncated: isText && before.size > this.maxPreviewBytes,
-      };
-    } finally {
-      fs.closeSync(fd);
+    // A truncated prefix is not a full-file digest.
+    if (
+      !snapshot.truncated &&
+      file.contentSha256 &&
+      snapshot.sha256 !== file.contentSha256
+    ) {
+      throw new BadRequestException("Preview changed");
     }
+
+    return snapshot;
   }
 
   async getPreview(
@@ -279,44 +228,121 @@ export class PreviewsService {
     else signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(onAbort, 10_000);
     try {
-      const result = await this.withThumbnailSlot(async () => {
-        return this.fileRepository.manager.transaction(async manager => {
+      // Обе транзакции ограничены по времени и не содержат файлового I/O.
+      const authorize = () =>
+        this.fileRepository.manager.transaction(async manager => {
           await manager.query("SET LOCAL lock_timeout = '1500ms'");
           await manager.query("SET LOCAL statement_timeout = '2500ms'");
-          const disableCancellation = await this.registerThumbnailSqlCancellation(manager, deadline.signal);
+          await manager.query("SET LOCAL idle_in_transaction_session_timeout = '3000ms'");
+
+          const disableCancellation =
+            await this.registerThumbnailSqlCancellation(
+              manager, deadline.signal,
+            );
+
           try {
             const owner: Array<{ id: number }> = await manager.query(
-              'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE', [userId],
-            );
-            this.assertThumbnailActive(deadline.signal);
-            if (owner.length !== 1) throw new NotFoundException("File not found");
-            const [session] = await manager.query(
-              'SELECT "sessionVersion" FROM users WHERE id=$1',
+              'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE',
               [userId],
             );
-            if (!sessionVersionMatches(sessionVersion, session?.sessionVersion)) {
+
+            this.assertThumbnailActive(deadline.signal);
+
+            if (owner.length !== 1) {
+              throw new NotFoundException("File not found");
+            }
+
+            const [session] = await manager.query(
+              'SELECT "sessionVersion", "previewVisibilityVersion" FROM users WHERE id=$1',
+              [userId],
+            );
+
+            if (!sessionVersionMatches(
+              sessionVersion, session?.sessionVersion,
+            )) {
               throw new UnauthorizedException();
             }
-            const file = await manager.findOne(FileEntity, { where: { id: fileId, userId, isDeleted: false } });
-            if (!file || file.isFolder) throw new NotFoundException("File not found");
-            await assertVisibleAncestors(manager, userId, file.parentId ?? null);
-            this.assertThumbnailActive(deadline.signal);
-            const mimeType = file.mimeType || "";
-            if ([...PREVIEW_IMAGE_MIMES, ...PREVIEW_VIDEO_MIMES].includes(mimeType)) {
-              // Только авторизация/маршрутизация. Транзакция завершится ДО изолированного decoder.
-              return { type: "media", content: "", mimeType };
+
+            const file = await manager.findOne(FileEntity, {
+              where: { id: fileId, userId, isDeleted: false },
+              lock: { mode: "pessimistic_read" },
+            });
+
+            if (!file || file.isFolder) {
+              throw new NotFoundException("File not found");
             }
-            const isText = mimeType.startsWith("text/") ||
-              ["application/json", "application/javascript", "application/xml"].includes(mimeType);
-            if (!isText) return { type: "unsupported", content: "Preview not available for this file type.", mimeType: "text/plain" };
-            let filePath: string;
-            try { filePath = this.storageService.resolveFilePath(file); }
-            catch { throw new NotFoundException("File not found"); }
-            const { data, truncated } = await this.readSecurePreviewBytes(filePath, true, deadline.signal);
+
+            await assertVisibleAncestors(
+              manager, userId, file.parentId ?? null,
+            );
+
             this.assertThumbnailActive(deadline.signal);
-            return { type: "text", content: data.toString("utf8") + (truncated ? "\n... (truncated)" : ""), mimeType };
-          } finally { disableCancellation(); }
+
+            return {
+              file: { ...file },
+              visibility: String(session.previewVisibilityVersion),
+            };
+          } finally {
+            disableCancellation();
+          }
         });
+
+      const result = await this.withThumbnailSlot(async () => {
+        const before = await authorize();
+
+        this.assertThumbnailActive(deadline.signal);
+
+        const mimeType = before.file.mimeType || "";
+
+        if ([...PREVIEW_IMAGE_MIMES, ...PREVIEW_VIDEO_MIMES].includes(mimeType)) {
+          return { type: "media", content: "", mimeType };
+        }
+
+        const isText = mimeType.startsWith("text/") ||
+          ["application/json", "application/javascript", "application/xml"].includes(mimeType);
+
+        if (!isText) {
+          return {
+            type: "unsupported",
+            content: "Preview not available for this file type.",
+            mimeType: "text/plain",
+          };
+        }
+
+        // Первая транзакция уже завершилась.
+        // Файловые операции выполняются в выделенном I/O worker.
+        const { data, truncated } =
+          await this.readSecurePreviewBytes(
+            before.file, deadline.signal,
+          );
+
+        this.assertThumbnailActive(deadline.signal);
+
+        // Независимый повторный admission после завершения чтения.
+        const after = await authorize();
+
+        const fields = [
+          "storagePath", "storageLocationId", "relativeObjectKey",
+          "parentId", "mimeType", "checksum", "contentGeneration",
+          "contentSha256", "contentSize", "previewBinding",
+        ] as const;
+
+        if (
+          before.visibility !== after.visibility ||
+          String(before.file.size) !== String(after.file.size) ||
+          fields.some(key => before.file[key] !== after.file[key])
+        ) {
+          throw new NotFoundException("Preview unavailable");
+        }
+
+        this.assertThumbnailActive(deadline.signal);
+
+        return {
+          type: "text",
+          content: data.toString("utf8") +
+            (truncated ? "\n... (truncated)" : ""),
+          mimeType,
+        };
       }, deadline.signal);
       if (result.type !== "media") return result;
       const rendered = await this.media.get(userId, fileId, deadline.signal, sessionVersion);

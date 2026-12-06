@@ -44,6 +44,7 @@ describe("Text preview PostgreSQL timeout protection", () => {
     expect(query.mock.calls.map(([sql]) => sql)).toEqual([
       "SET LOCAL lock_timeout = '1500ms'",
       "SET LOCAL statement_timeout = '2500ms'",
+      "SET LOCAL idle_in_transaction_session_timeout = '3000ms'",
       expect.stringContaining("SELECT pg_backend_pid()"),
       'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE',
     ]);
@@ -179,6 +180,7 @@ describe("Text preview PostgreSQL timeout protection", () => {
     expect(query.mock.calls.map(([sql]) => sql)).toEqual([
       "SET LOCAL lock_timeout = '1500ms'",
       "SET LOCAL statement_timeout = '2500ms'",
+      "SET LOCAL idle_in_transaction_session_timeout = '3000ms'",
       expect.stringContaining("SELECT pg_backend_pid()"),
       'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE',
     ]);
