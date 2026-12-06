@@ -119,6 +119,7 @@ export class PreviewSources {
 
         await manager.query("SET LOCAL lock_timeout='1500ms'");
         await manager.query("SET LOCAL statement_timeout='2500ms'");
+        await manager.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");
 
         const [owner] = await manager.query(
           'SELECT "previewVisibilityVersion", "sessionVersion" FROM users WHERE id=$1 AND "isActive"=true FOR SHARE',
@@ -168,81 +169,232 @@ export class PreviewSources {
     if (signal?.aborted) throw new ServiceUnavailableException("Preview unavailable");
   }
 
-  private async read(userId: number, fileId: number, signal: AbortSignal): Promise<PreviewSource> {
+  private readChunk(
+    fd: number, data: Buffer, offset: number,
+  ): Promise<number> {
+    return new Promise<number>((resolve, reject) => fs.read(
+      fd, data, offset, Math.min(256 * 1024, data.length - offset), offset,
+      (error, bytes) => error ? reject(error) : resolve(bytes),
+    ));
+  }
+
+  private async read(
+    userId: number, fileId: number, signal: AbortSignal,
+  ): Promise<PreviewSource> {
     try {
-      return await this.files.manager.transaction(async manager => {
+      // Первая транзакция: допуск и снимок метаданных.
+      // Файловые операции не выполняются под SQL-блокировками.
+      const snapshot = await this.files.manager.transaction(async manager => {
         this.assertActive(signal);
+
         await manager.query("SET LOCAL lock_timeout='1500ms'");
         await manager.query("SET LOCAL statement_timeout='2500ms'");
+        await manager.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");
+
         const [owner] = await manager.query(
-          'SELECT "previewVisibilityVersion" FROM users WHERE id=$1 AND "isActive"=true FOR SHARE', [userId],
+          'SELECT "previewVisibilityVersion" FROM users WHERE id=$1 AND "isActive"=true FOR SHARE',
+          [userId],
         );
+
         if (!owner) throw new NotFoundException("File not found");
         this.assertActive(signal);
+
         const [file]: FileEntity[] = await manager.query(
+          'SELECT * FROM files WHERE id=$1 AND "userId"=$2 AND "isDeleted"=false AND "isFolder"=false FOR SHARE',
+          [fileId, userId],
+        );
+
+        if (!file) throw new NotFoundException("File not found");
+
+        await assertVisibleAncestors(manager, userId, file.parentId ?? null);
+        this.assertActive(signal);
+
+        return {
+          file: { ...file },
+          visibility: String(owner.previewVisibilityVersion),
+        };
+      });
+
+      const { file, visibility } = snapshot;
+      this.assertActive(signal);
+
+      // Чтение и проверка физического содержимого вне транзакции.
+      let fd: number;
+
+      try {
+        fd = this.storage.openReadOnlyFileSecure(
+          this.storage.resolveFilePath(file),
+        );
+      } catch {
+        throw new NotFoundException("File not found");
+      }
+
+      let data: Buffer;
+      let binding: string;
+
+      try {
+        const before = fs.fstatSync(fd, { bigint: true });
+
+        if (!before.isFile() || before.nlink !== 1n ||
+          before.size <= 0n ||
+          before.size > BigInt(INPUT_LIMIT) ||
+          String(file.size) !== String(before.size)) {
+          throw new BadRequestException("Preview exceeds limits");
+        }
+
+        data = Buffer.alloc(Number(before.size));
+
+        let offset = 0;
+        const started = Date.now();
+
+        while (offset < data.length) {
+          this.assertActive(signal);
+
+          const count = await this.readChunk(fd, data, offset);
+
+          // Не освобождаем FD или I/O-слот до завершения чтения.
+          this.assertActive(signal);
+
+          if (!count) {
+            throw new BadRequestException("Preview changed");
+          }
+
+          offset += count;
+
+          const delay = Math.ceil(
+            offset * 1000 / (16 * 1024 * 1024),
+          ) - (Date.now() - started);
+
+          if (delay > 0) {
+            await new Promise(resolve => setTimeout(resolve, delay));
+          }
+        }
+
+        this.assertActive(signal);
+
+        const after = fs.fstatSync(fd, { bigint: true });
+
+        const identify = (stat: fs.BigIntStats) => JSON.stringify([
+          String(stat.dev),
+          String(stat.ino),
+          String(stat.size),
+          String(stat.mtimeNs),
+          String(stat.ctimeNs),
+          String(stat.nlink),
+          file.storageLocationId ?? null,
+          file.relativeObjectKey ?? file.storagePath,
+        ]);
+
+        binding = identify(before);
+
+        if (identify(after) !== binding) {
+          throw new BadRequestException("Preview changed");
+        }
+
+        // Повторное защищённое открытие обнаруживает подмену пути.
+        let current: number;
+
+        try {
+          current = this.storage.openReadOnlyFileSecure(
+            this.storage.resolveFilePath(file),
+          );
+        } catch {
+          throw new NotFoundException("File not found");
+        }
+
+        try {
+          if (identify(fs.fstatSync(current, { bigint: true })) !== binding) {
+            throw new BadRequestException("Preview changed");
+          }
+        } finally {
+          fs.closeSync(current);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      const sha256 = createHash("sha256").update(data).digest("hex");
+
+      this.assertActive(signal);
+
+      // Вторая транзакция: повторная авторизация и регистрация.
+      return await this.files.manager.transaction(async manager => {
+        this.assertActive(signal);
+
+        await manager.query("SET LOCAL lock_timeout='1500ms'");
+        await manager.query("SET LOCAL statement_timeout='2500ms'");
+        await manager.query("SET LOCAL idle_in_transaction_session_timeout='3000ms'");
+
+        const [owner] = await manager.query(
+          'SELECT "previewVisibilityVersion" FROM users WHERE id=$1 AND "isActive"=true FOR SHARE',
+          [userId],
+        );
+
+        if (!owner ||
+          String(owner.previewVisibilityVersion) !== visibility) {
+          throw new NotFoundException("Preview unavailable");
+        }
+
+        const [current]: FileEntity[] = await manager.query(
           'SELECT * FROM files WHERE id=$1 AND "userId"=$2 AND "isDeleted"=false AND "isFolder"=false FOR UPDATE',
           [fileId, userId],
         );
-        if (!file) throw new NotFoundException("File not found");
-        await assertVisibleAncestors(manager, userId, file.parentId ?? null);
+
+        const fields = [
+          "storagePath", "storageLocationId", "relativeObjectKey",
+          "parentId", "mimeType", "checksum", "contentGeneration",
+          "contentSha256", "contentSize", "previewBinding",
+        ] as const;
+
+        if (!current ||
+          String(current.size) !== String(file.size) ||
+          fields.some(key => current[key] !== file[key])) {
+          throw new NotFoundException("Preview unavailable");
+        }
+
+        await assertVisibleAncestors(
+          manager, userId, current.parentId ?? null,
+        );
+
         this.assertActive(signal);
-        let fd: number;
-        try { fd = this.storage.openReadOnlyFileSecure(this.storage.resolveFilePath(file)); }
-        catch { throw new NotFoundException("File not found"); }
-        let data: Buffer;
-        let binding: string;
-        try {
-          const before = fs.fstatSync(fd, { bigint: true });
-          if (!before.isFile() || before.nlink !== 1n || before.size <= 0n ||
-            before.size > BigInt(INPUT_LIMIT) || String(file.size) !== String(before.size)) {
-            throw new BadRequestException("Preview exceeds limits");
-          }
-          data = Buffer.alloc(Number(before.size));
-          let offset = 0;
-          const started = Date.now();
-          while (offset < data.length) {
-            this.assertActive(signal);
-            const count = await new Promise<number>((resolve, reject) => fs.read(
-              fd, data, offset, Math.min(256 * 1024, data.length - offset), offset,
-              (error, bytes) => error ? reject(error) : resolve(bytes),
-            ));
-            if (!count) throw new BadRequestException("Preview changed");
-            offset += count;
-            // I/O бюджет legacy ≤16 МиБ/с; ограничение применяется и при повторной сверке.
-            const delay = Math.ceil(offset * 1000 / (16 * 1024 * 1024)) - (Date.now() - started);
-            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
-          }
-          const after = fs.fstatSync(fd, { bigint: true });
-          this.assertActive(signal);
-          const identify = (stat: fs.BigIntStats) => JSON.stringify([
-            String(stat.dev), String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs), String(stat.nlink),
-            file.storageLocationId ?? null, file.relativeObjectKey ?? file.storagePath,
-          ]);
-          binding = identify(before);
-          if (identify(after) !== binding) throw new BadRequestException("Preview changed");
-          // Повторное защищённое открытие обнаруживает rename/replace пути во время чтения.
-          let current: number;
-          try { current = this.storage.openReadOnlyFileSecure(this.storage.resolveFilePath(file)); }
-          catch { throw new NotFoundException("File not found"); }
-          try { if (identify(fs.fstatSync(current, { bigint: true })) !== binding) throw new BadRequestException("Preview changed"); }
-          finally { fs.closeSync(current); }
-        } finally { fs.closeSync(fd); }
-        const sha256 = createHash("sha256").update(data).digest("hex");
-        this.assertActive(signal);
-        // Зарегистрированный хэш не переопределяется после внешней подмены оригинала.
-        if ((file.contentSha256 && file.contentSha256 !== sha256) ||
-          (file.contentSize !== null && file.contentSize !== undefined && String(file.contentSize) !== String(data.length))) {
+
+        // Зарегистрированный SHA нельзя менять при внешней подмене.
+        if ((current.contentSha256 &&
+          current.contentSha256 !== sha256) ||
+          (current.contentSize !== null &&
+            current.contentSize !== undefined &&
+            String(current.contentSize) !== String(data.length))) {
           throw new BadRequestException("Preview changed");
         }
-        const generation = file.contentGeneration ?? randomUUID();
-        await manager.query(`UPDATE files SET "contentGeneration"=$1,"contentSha256"=$2,"contentSize"=$3,"previewBinding"=$4
-          WHERE id=$5 AND "userId"=$6`, [generation, sha256, String(data.length), binding, fileId, userId]);
+
+        const generation = current.contentGeneration ?? randomUUID();
+
+        await manager.query(
+          `UPDATE files SET
+            "contentGeneration"=$1,
+            "contentSha256"=$2,
+            "contentSize"=$3,
+            "previewBinding"=$4
+          WHERE id=$5 AND "userId"=$6`,
+          [generation, sha256, String(data.length), binding, fileId, userId],
+        );
+
         this.assertActive(signal);
-        return { userId, fileId, generation, sha256, binding, visibility: String(owner.previewVisibilityVersion),
-          restoreEpoch: this.restoreEpoch, mimeType: file.mimeType ?? "", data };
+
+        return {
+          userId, fileId, generation, sha256, binding, visibility,
+          restoreEpoch: this.restoreEpoch,
+          mimeType: current.mimeType ?? "",
+          data,
+        };
       });
     } catch (error) {
-      if (error instanceof BadRequestException || error instanceof NotFoundException) throw error;
+      if (error instanceof BadRequestException ||
+        error instanceof NotFoundException ||
+        error instanceof ServiceUnavailableException) {
+        throw error;
+      }
+
       throw new ServiceUnavailableException("Preview unavailable");
     }
   }

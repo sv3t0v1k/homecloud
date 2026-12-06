@@ -139,4 +139,243 @@ describePostgres("Безопасный снимок содержимого — P
     controller.abort(); expect(await cancelled).toMatchObject({ status: 503 });
     expect((await live).data.toString()).toBe('legacy');
   });
+
+  // P-M02: управляемая задержка I/O.
+  type SourceReader = {
+    readChunk(
+      fd: number, data: Buffer, offset: number,
+    ): Promise<number>;
+  };
+
+  function holdSourceRead() {
+    const reader = sources as unknown as SourceReader;
+    const original = reader.readChunk.bind(reader);
+
+    let release!: () => void;
+    let notify!: () => void;
+    let descriptor = -1;
+
+    const hold = new Promise<void>(resolve => {
+      release = resolve;
+    });
+
+    const entered = new Promise<void>(resolve => {
+      notify = resolve;
+    });
+
+    const spy = jest.spyOn(reader, "readChunk")
+      .mockImplementationOnce(async (fd, data, offset) => {
+        descriptor = fd;
+        notify();
+        await hold;
+        return original(fd, data, offset);
+      });
+
+    return {
+      release,
+      entered,
+      spy,
+      descriptor: () => descriptor,
+    };
+  }
+
+  it.each([
+    'UPDATE files SET "isDeleted"=true WHERE id=10',
+    'UPDATE users SET "isActive"=false WHERE id=1',
+    'UPDATE files SET "mimeType"=\'image/jpeg\' WHERE id=10',
+  ])(
+    "не удерживает SQL-блокировки при чтении: %s",
+    async mutation => {
+      const delayed = holdSourceRead();
+
+      const pending = sources.capture(1, 10);
+
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await delayed.entered;
+
+        // Изменение должно завершиться до освобождения I/O.
+        await db.manager.transaction(async manager => {
+          await manager.query("SET LOCAL lock_timeout='500ms'");
+          await manager.query("SET LOCAL statement_timeout='1000ms'");
+          await manager.query(mutation);
+        });
+
+        expect(delayed.spy).toHaveBeenCalledTimes(1);
+
+        delayed.release();
+
+        expect(await observed).toMatchObject({
+          error: { status: 404 },
+        });
+
+        const [row] = await db.query(
+          'SELECT "contentGeneration" FROM files WHERE id=10',
+        );
+
+        expect(row.contentGeneration).toBeNull();
+      } finally {
+        delayed.release();
+        await Promise.allSettled([pending]);
+        delayed.spy.mockRestore();
+      }
+    },
+    15000,
+  );
+
+  it("отмена не освобождает активный I/O-слот и FD преждевременно", async () => {
+    await db.query(
+      'INSERT INTO files(id,"userId","storagePath",size) VALUES(11,1,$1,6)',
+      [filePath],
+    );
+
+    const delayed = holdSourceRead();
+    const controller = new AbortController();
+
+    const pending = sources.capture(
+      1, 10, controller.signal,
+    );
+
+    const observed = pending.then(
+      result => ({ result }),
+      error => ({ error }),
+    );
+
+    let next: Promise<unknown> | undefined;
+
+    try {
+      await delayed.entered;
+
+      controller.abort();
+
+      expect(await observed).toMatchObject({
+        error: { status: 503 },
+      });
+
+      // Дескриптор остаётся открытым, пока чтение не завершилось.
+      expect(fs.fstatSync(delayed.descriptor()).isFile()).toBe(true);
+
+      next = sources.capture(1, 11);
+      void next.catch(() => {});
+
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      expect(delayed.spy).toHaveBeenCalledTimes(1);
+
+      // Даже при задержанном чтении обе SQL-блокировки свободны.
+      await db.manager.transaction(async manager => {
+        await manager.query("SET LOCAL lock_timeout='500ms'");
+        await manager.query("SET LOCAL statement_timeout='1000ms'");
+        await manager.query(
+          'SELECT id FROM users WHERE id=1 FOR UPDATE',
+        );
+        await manager.query(
+          'SELECT id FROM files WHERE id=10 FOR UPDATE',
+        );
+      });
+
+      delayed.release();
+
+      await expect(next).resolves.toMatchObject({
+        fileId: 11,
+      });
+
+      const rows = await db.query(
+        'SELECT id,"contentGeneration" FROM files ORDER BY id',
+      );
+
+      expect(rows[0].contentGeneration).toBeNull();
+      expect(rows[1].contentGeneration).not.toBeNull();
+    } finally {
+      controller.abort();
+      delayed.release();
+
+      await Promise.allSettled(
+        [pending, ...(next ? [next] : [])],
+      );
+
+      delayed.spy.mockRestore();
+    }
+  }, 15000);
+
+
+  it("deadline не освобождает зависшее чтение до фактического завершения", async () => {
+    await db.query(
+      'INSERT INTO files(id,"userId","storagePath",size) VALUES(11,1,$1,6)',
+      [filePath],
+    );
+
+    const delayed = holdSourceRead();
+    const started = Date.now();
+
+    // Намеренно без внешнего AbortController.
+    const pending = sources.capture(1, 10);
+
+    const observed = pending.then(
+      result => ({ result }),
+      error => ({ error }),
+    );
+
+    let next: Promise<unknown> | undefined;
+
+    try {
+      await delayed.entered;
+
+      expect(await observed).toMatchObject({
+        error: { status: 503 },
+      });
+
+      expect(Date.now() - started).toBeGreaterThanOrEqual(9500);
+
+      // Deadline завершает ожидание клиента, а не физический I/O.
+      expect(fs.fstatSync(delayed.descriptor()).isFile()).toBe(true);
+
+      next = sources.capture(1, 11);
+      void next.catch(() => {});
+
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      expect(delayed.spy).toHaveBeenCalledTimes(1);
+
+      // PostgreSQL остаётся доступен, несмотря на истекший deadline.
+      await db.manager.transaction(async manager => {
+        await manager.query("SET LOCAL lock_timeout='500ms'");
+        await manager.query("SET LOCAL statement_timeout='1000ms'");
+
+        await manager.query(
+          'SELECT id FROM users WHERE id=1 FOR UPDATE',
+        );
+
+        await manager.query(
+          'SELECT id FROM files WHERE id=10 FOR UPDATE',
+        );
+      });
+
+      delayed.release();
+
+      await expect(next).resolves.toMatchObject({
+        fileId: 11,
+      });
+
+      const rows = await db.query(
+        'SELECT id,"contentGeneration" FROM files ORDER BY id',
+      );
+
+      expect(rows[0].contentGeneration).toBeNull();
+      expect(rows[1].contentGeneration).not.toBeNull();
+    } finally {
+      delayed.release();
+
+      await Promise.allSettled(
+        [pending, ...(next ? [next] : [])],
+      );
+
+      delayed.spy.mockRestore();
+    }
+  }, 20000);
+
 });
