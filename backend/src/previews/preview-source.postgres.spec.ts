@@ -21,7 +21,7 @@ describePostgres("Безопасный снимок содержимого — P
     filePath = path.join(root, 'input');
     db = new DataSource({ type: 'postgres', url: databaseUrl, extra: { options: `-c search_path=${schema}` } });
     await db.initialize(); await db.query(`CREATE SCHEMA "${schema}"`);
-    await db.query(`CREATE TABLE users (id integer PRIMARY KEY, "isActive" boolean DEFAULT true)`);
+    await db.query(`CREATE TABLE users (id integer PRIMARY KEY, "isActive" boolean DEFAULT true, "sessionVersion" bigint NOT NULL DEFAULT 1)`);
     await db.query(`CREATE TABLE files (id integer PRIMARY KEY, "userId" integer NOT NULL, "parentId" integer, "folderId" integer, "isDeleted" boolean DEFAULT false, "isFolder" boolean DEFAULT false, "mimeType" text DEFAULT 'image/png', "storagePath" text, "storageLocationId" uuid, "relativeObjectKey" text, size bigint, checksum text)`);
     await db.query(`CREATE TABLE folders (id integer PRIMARY KEY, "userId" integer NOT NULL, "parentId" integer, "isDeleted" boolean DEFAULT false)`);
     const runner = db.createQueryRunner(); await runner.startTransaction();

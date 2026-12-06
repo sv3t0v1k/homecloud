@@ -21,7 +21,7 @@ export class PreviewMedia {
   constructor(private readonly sources: Pick<PreviewSources, "capture" | "recheck">,
     private readonly render: (data: Buffer, signal?: AbortSignal) => Promise<Buffer> = renderIsolatedPreview) {}
 
-  async get(userId: number, fileId: number, signal?: AbortSignal): Promise<{ png: Buffer; mimeType: string }> {
+  async get(userId: number, fileId: number, signal?: AbortSignal, sessionVersion?: string): Promise<{ png: Buffer; mimeType: string }> {
     const deadline = new AbortController();
     const cancel = () => deadline.abort();
     const timer = setTimeout(cancel, 10_000);
@@ -52,7 +52,7 @@ export class PreviewMedia {
       }
       this.assertActive(deadline.signal);
       // Cache hit никогда не заменяет авторизацию/идентичность перед выдачей.
-      await this.sources.recheck(source, deadline.signal);
+      await this.sources.recheck(source, deadline.signal, sessionVersion);
       this.assertActive(deadline.signal);
       return { png, mimeType: source.mimeType };
     } catch (error) {

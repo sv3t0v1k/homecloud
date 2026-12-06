@@ -2,6 +2,7 @@ import {
   Injectable,
   Optional,
   NotFoundException,
+  UnauthorizedException,
   BadRequestException,
   Logger,
   ServiceUnavailableException,
@@ -15,6 +16,7 @@ import { assertVisibleAncestors } from "../files/file-visibility";
 import { StorageService } from "../storage/storage.service";
 import { PreviewMedia, PREVIEW_IMAGE_MIMES, PREVIEW_VIDEO_MIMES } from "./preview-media";
 import { PreviewSources } from "./preview-sources";
+import { sessionVersionMatches } from "../auth/session-token";
 
 
 
@@ -178,8 +180,8 @@ export class PreviewsService {
     return () => signal.removeEventListener("abort", onAbort);
   }
 
-  async getThumbnail(userId: number, fileId: number, signal?: AbortSignal): Promise<Buffer> {
-    return (await this.media.get(userId, fileId, signal)).png;
+  async getThumbnail(userId: number, fileId: number, signal?: AbortSignal, sessionVersion?: string): Promise<Buffer> {
+    return (await this.media.get(userId, fileId, signal, sessionVersion)).png;
   }
 
   private async readSecurePreviewBytes(
@@ -267,6 +269,7 @@ export class PreviewsService {
     userId: number,
     fileId: number,
     signal?: AbortSignal,
+    sessionVersion?: string,
   ): Promise<{ type: string; content: string | Buffer; mimeType: string }> {
     const deadline = new AbortController();
     const onAbort = () => deadline.abort();
@@ -285,6 +288,15 @@ export class PreviewsService {
             );
             this.assertThumbnailActive(deadline.signal);
             if (owner.length !== 1) throw new NotFoundException("File not found");
+            if (sessionVersion !== undefined) {
+              const [session] = await manager.query(
+                'SELECT "sessionVersion" FROM users WHERE id=$1',
+                [userId],
+              );
+              if (!sessionVersionMatches(sessionVersion, session?.sessionVersion)) {
+                throw new UnauthorizedException();
+              }
+            }
             const file = await manager.findOne(FileEntity, { where: { id: fileId, userId, isDeleted: false } });
             if (!file || file.isFolder) throw new NotFoundException("File not found");
             await assertVisibleAncestors(manager, userId, file.parentId ?? null);
@@ -307,7 +319,7 @@ export class PreviewsService {
         });
       }, deadline.signal);
       if (result.type !== "media") return result;
-      const rendered = await this.media.get(userId, fileId, deadline.signal);
+      const rendered = await this.media.get(userId, fileId, deadline.signal, sessionVersion);
       this.assertThumbnailActive(deadline.signal);
       return { type: PREVIEW_VIDEO_MIMES.includes(rendered.mimeType) ? "video" : "image",
         content: rendered.png, mimeType: "image/png" };
@@ -316,7 +328,7 @@ export class PreviewsService {
       const code = (error as { driverError?: { code?: string }; code?: string })?.driverError?.code ??
         (error as { code?: string })?.code;
       if (code === "55P03" || code === "57014") throw new ServiceUnavailableException("Preview unavailable");
-      if (error instanceof NotFoundException || error instanceof ServiceUnavailableException || error instanceof BadRequestException) throw error;
+      if (error instanceof UnauthorizedException || error instanceof NotFoundException || error instanceof ServiceUnavailableException || error instanceof BadRequestException) throw error;
       throw new BadRequestException("Preview unavailable");
     } finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
   }

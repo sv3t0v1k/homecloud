@@ -1,4 +1,5 @@
-import { BadRequestException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, NotFoundException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
+import { sessionVersionMatches } from "../auth/session-token";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { Repository } from "typeorm";
@@ -93,12 +94,73 @@ export class PreviewSources {
     });
   }
 
-  async recheck(source: PreviewSource, signal?: AbortSignal): Promise<void> {
+  async recheck(
+    source: PreviewSource,
+    signal?: AbortSignal,
+    sessionVersion?: string,
+  ): Promise<void> {
     const current = await this.capture(source.userId, source.fileId, signal);
-    if (source.restoreEpoch !== this.restoreEpoch || current.generation !== source.generation ||
-      current.sha256 !== source.sha256 || current.binding !== source.binding ||
-      current.visibility !== source.visibility || current.mimeType !== source.mimeType) {
+
+    if (source.restoreEpoch !== this.restoreEpoch ||
+      current.generation !== source.generation ||
+      current.sha256 !== source.sha256 ||
+      current.binding !== source.binding ||
+      current.visibility !== source.visibility ||
+      current.mimeType !== source.mimeType) {
       throw new NotFoundException("Preview unavailable");
+    }
+
+    // Отдельный admission каждого подписчика.
+    // COMMIT является точкой линеаризации допуска ответа.
+    // Декодирование и передача PNG выполняются вне блокировок.
+    try {
+      await this.files.manager.transaction(async manager => {
+        this.assertActive(signal);
+
+        await manager.query("SET LOCAL lock_timeout='1500ms'");
+        await manager.query("SET LOCAL statement_timeout='2500ms'");
+
+        const [owner] = await manager.query(
+          'SELECT "previewVisibilityVersion", "sessionVersion" FROM users WHERE id=$1 AND "isActive"=true FOR SHARE',
+          [source.userId],
+        );
+
+        if (!owner ||
+          String(owner.previewVisibilityVersion) !== source.visibility) {
+          throw new NotFoundException("Preview unavailable");
+        }
+
+        if (sessionVersion !== undefined &&
+          !sessionVersionMatches(sessionVersion, owner.sessionVersion)) {
+          throw new UnauthorizedException();
+        }
+
+        const [file]: FileEntity[] = await manager.query(
+          'SELECT * FROM files WHERE id=$1 AND "userId"=$2 AND "isDeleted"=false AND "isFolder"=false FOR SHARE',
+          [source.fileId, source.userId],
+        );
+
+        if (!file ||
+          file.contentGeneration !== source.generation ||
+          file.contentSha256 !== source.sha256 ||
+          String(file.contentSize) !== String(source.data.length) ||
+          file.previewBinding !== source.binding ||
+          (file.mimeType ?? "") !== source.mimeType) {
+          throw new NotFoundException("Preview unavailable");
+        }
+
+        await assertVisibleAncestors(
+          manager, source.userId, file.parentId ?? null,
+        );
+
+        this.assertActive(signal);
+      });
+    } catch (error) {
+      if (error instanceof NotFoundException ||
+        error instanceof UnauthorizedException ||
+        error instanceof ServiceUnavailableException) throw error;
+
+      throw new ServiceUnavailableException("Preview unavailable");
     }
   }
 

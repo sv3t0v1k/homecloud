@@ -148,7 +148,24 @@ describe("PreviewsService logical placement with the real storage resolver", () 
     fs.writeFileSync(target, png);
     const file = { id: 1, userId: 1, mimeType: "image/png", size: png.length, contentGeneration: "00000000-0000-4000-8000-000000000001", ...storage.placementForPath(target) };
     const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({
-      query: async (sql: string) => sql.startsWith("SELECT * FROM files") ? [file] : sql.includes("previewVisibilityVersion") ? [{ previewVisibilityVersion: "0" }] : [],
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.startsWith("SELECT * FROM files")) return [file];
+        if (sql.includes("previewVisibilityVersion")) {
+          return [{
+            previewVisibilityVersion: "0",
+            sessionVersion: "1",
+          }];
+        }
+        if (sql.startsWith("UPDATE files SET")) {
+          Object.assign(file, {
+            contentGeneration: params?.[0],
+            contentSha256: params?.[1],
+            contentSize: params?.[2],
+            previewBinding: params?.[3],
+          });
+        }
+        return [];
+      },
     }) } };
     const render = jest.fn(async () => png);
     const media = new PreviewMedia(new PreviewSources(repo as never, storage), render);

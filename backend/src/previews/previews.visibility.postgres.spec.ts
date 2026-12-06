@@ -649,4 +649,395 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     await expect(previews.getThumbnail(owner.id, image.id)).rejects.toBeInstanceOf(NotFoundException);
     expect(render).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["thumbnail", "preview"])(
+    "отказывает старой сессии после отзыва во время декодирования: %s",
+    async route => {
+      const image = await createImage(null);
+
+      let release!: () => void;
+      let notify!: () => void;
+
+      const hold = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const reached = new Promise<void>(resolve => {
+        notify = resolve;
+      });
+
+      render.mockImplementationOnce(async () => {
+        notify();
+        await hold;
+        return imageBytes;
+      });
+
+      const get = (version: string) =>
+        route === "thumbnail"
+          ? previews.getThumbnail(owner.id, image.id, undefined, version)
+          : previews.getPreview(owner.id, image.id, undefined, version);
+
+      const pending = get("1");
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await reached;
+
+        await db.query(
+          'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+          [owner.id],
+        );
+
+        release();
+
+        expect(await observed).toMatchObject({
+          error: { status: 401 },
+        });
+
+        await expect(get("1")).rejects.toMatchObject({
+          status: 401,
+        });
+
+        await expect(get("2")).resolves.toBeDefined();
+        expect(render).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        await Promise.allSettled([pending]);
+      }
+    },
+    15_000,
+  );
+
+  it.each(["thumbnail", "preview"])(
+    "повторно проверяет версию сессии при cache hit: %s",
+    async route => {
+      const image = await createImage(null);
+
+      const get = (version: string) =>
+        route === "thumbnail"
+          ? previews.getThumbnail(owner.id, image.id, undefined, version)
+          : previews.getPreview(owner.id, image.id, undefined, version);
+
+      await get("1");
+
+      await db.query(
+        'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+        [owner.id],
+      );
+
+      await expect(get("1")).rejects.toMatchObject({
+        status: 401,
+      });
+
+      await expect(get("2")).resolves.toBeDefined();
+      expect(render).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("раздельно допускает подписчиков общей задачи с разными версиями сессии", async () => {
+    const image = await createImage(null);
+
+    let release!: () => void;
+    let notify!: () => void;
+
+    const hold = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const reached = new Promise<void>(resolve => {
+      notify = resolve;
+    });
+
+    render.mockImplementationOnce(async () => {
+      notify();
+      await hold;
+      return imageBytes;
+    });
+
+    const stale = previews.getThumbnail(
+      owner.id, image.id, undefined, "1",
+    );
+
+    const observed = stale.then(
+      result => ({ result }),
+      error => ({ error }),
+    );
+
+    try {
+      await reached;
+
+      await db.query(
+        'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+        [owner.id],
+      );
+
+      const fresh = previews.getThumbnail(
+        owner.id, image.id, undefined, "2",
+      );
+
+      release();
+
+      expect(await observed).toMatchObject({
+        error: { status: 401 },
+      });
+
+      await expect(fresh).resolves.toEqual(imageBytes);
+      expect(render).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await Promise.allSettled([stale]);
+    }
+  }, 15_000);
+
+
+  // P-H01: порядок конкурентного допуска.
+  async function waitForLock(check: () => Promise<boolean>) {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (await check()) return true;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return false;
+  }
+
+  it.each(["thumbnail", "preview"])(
+    "отзыв сессии выигрывает финальный admission: %s",
+    async route => {
+      const image = await createImage(null);
+
+      const get = () => route === "thumbnail"
+        ? previews.getThumbnail(owner.id, image.id, undefined, "1")
+        : previews.getPreview(owner.id, image.id, undefined, "1");
+
+      await get();
+
+      let release!: () => void;
+      let notify!: () => void;
+
+      const hold = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const reached = new Promise<void>(resolve => {
+        notify = resolve;
+      });
+
+      let captures = 0;
+
+      const capture = sources.capture.bind(sources);
+      const spy = jest.spyOn(sources, "capture")
+        .mockImplementation(async (...args) => {
+          const snapshot = await capture(...args);
+
+          if (++captures === 2) {
+            notify();
+            await hold;
+          }
+
+          return snapshot;
+        });
+
+      const writer = db.createQueryRunner();
+
+      await writer.connect();
+
+      const pending = get();
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await reached;
+
+        await writer.startTransaction();
+
+        const [session] = await writer.query(
+          "SELECT pg_backend_pid() AS pid",
+        );
+
+        await writer.query(
+          'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+          [owner.id],
+        );
+
+        release();
+
+        const blocked = await waitForLock(async () => {
+          const [row] = await db.query(
+            `SELECT EXISTS (
+              SELECT 1 FROM pg_stat_activity
+              WHERE $1::integer = ANY(pg_blocking_pids(pid))
+                AND query LIKE $2
+            ) AS blocked`,
+            [
+              session.pid,
+              '%SELECT "previewVisibilityVersion", "sessionVersion"%',
+            ],
+          );
+
+          return row.blocked === true;
+        });
+
+        expect(blocked).toBe(true);
+
+        await writer.commitTransaction();
+
+        expect(await observed).toMatchObject({
+          error: { status: 401 },
+        });
+
+        expect(render).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+
+        if (writer.isTransactionActive) {
+          await writer.rollbackTransaction();
+        }
+
+        await writer.release();
+        await Promise.allSettled([pending]);
+        spy.mockRestore();
+      }
+    },
+    15_000,
+  );
+
+  it.each(["thumbnail", "preview"])(
+    "финальный admission выигрывает отзыв сессии: %s",
+    async route => {
+      const image = await createImage(null);
+
+      const get = (version: string) => route === "thumbnail"
+        ? previews.getThumbnail(owner.id, image.id, undefined, version)
+        : previews.getPreview(owner.id, image.id, undefined, version);
+
+      await get("1");
+
+      let release!: () => void;
+      let notify!: () => void;
+
+      const hold = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const reached = new Promise<void>(resolve => {
+        notify = resolve;
+      });
+
+      const transaction = db.manager.transaction.bind(db.manager);
+
+      type Manager = import("typeorm").EntityManager;
+
+      const spy = jest.spyOn(db.manager, "transaction");
+
+      spy.mockImplementation(((
+        run: (manager: Manager) => Promise<unknown>,
+      ) => transaction(async manager => {
+        let admission = false;
+
+        const query = manager.query.bind(manager);
+
+        const querySpy = jest.spyOn(manager, "query")
+          .mockImplementation(async (
+            sql: string, params?: unknown[],
+          ) => {
+            const rows = await query(sql, params);
+
+            if (sql.includes(
+              'SELECT "previewVisibilityVersion", "sessionVersion"',
+            )) {
+              admission = true;
+            }
+
+            return rows;
+          });
+
+        try {
+          const result = await run(manager);
+
+          if (admission) {
+            notify();
+            await hold;
+          }
+
+          return result;
+        } finally {
+          querySpy.mockRestore();
+        }
+      })) as unknown as typeof db.manager.transaction);
+
+      const writer = db.createQueryRunner();
+
+      await writer.connect();
+      await writer.startTransaction();
+
+      const [session] = await writer.query(
+        "SELECT pg_backend_pid() AS pid",
+      );
+
+      let write: Promise<unknown> | undefined;
+
+      const pending = get("1");
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await reached;
+
+        write = writer.query(
+          'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+          [owner.id],
+        );
+
+        // Не допускаем необработанный rejection при отказе теста.
+        void write.catch(() => {});
+
+        const blocked = await waitForLock(async () => {
+          const [row] = await db.query(
+            `SELECT cardinality(
+              pg_blocking_pids($1::integer)
+            ) > 0 AS blocked`,
+            [session.pid],
+          );
+
+          return row.blocked === true;
+        });
+
+        expect(blocked).toBe(true);
+
+        release();
+
+        await write;
+        await writer.commitTransaction();
+
+        expect(await observed).toHaveProperty("result");
+
+        spy.mockRestore();
+
+        await expect(get("1")).rejects.toMatchObject({
+          status: 401,
+        });
+
+        await expect(get("2")).resolves.toBeDefined();
+
+        expect(render).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+
+        await Promise.allSettled(
+          [pending, ...(write ? [write] : [])],
+        );
+
+        if (writer.isTransactionActive) {
+          await writer.rollbackTransaction();
+        }
+
+        await writer.release();
+        spy.mockRestore();
+      }
+    },
+    15_000,
+  );
+
 });
