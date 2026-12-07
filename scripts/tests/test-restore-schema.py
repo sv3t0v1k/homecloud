@@ -26,25 +26,27 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 35:
-        raise AssertionError('Expected 35 source migrations')
-    if rows[-5] != '1792831300000:FileCopyAdmission1792831300000':
+    if len(rows) != 36:
+        raise AssertionError('Expected 36 source migrations')
+    if rows[-6] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
-    if rows[-4] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
+    if rows[-5] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
         raise AssertionError('Unexpected admin migration')
-    if rows[-3] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
+    if rows[-4] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
         raise AssertionError('Unexpected session migration')
-    if rows[-2] != '1792831600000:NormalizeUserEmails1792831600000':
+    if rows[-3] != '1792831600000:NormalizeUserEmails1792831600000':
         raise AssertionError('Unexpected email migration')
-    if rows[-1] != '1792831700000:UserDeletionCleanup1792831700000':
+    if rows[-2] != '1792831700000:UserDeletionCleanup1792831700000':
         raise AssertionError('Unexpected user deletion migration')
+    if rows[-1] != '1792831800000:PreviewContentIdentity1792831800000':
+        raise AssertionError('Unexpected preview identity migration')
     return rows
 
 CURRENT_MIGRATIONS = [] if BASELINE else source_migrations()
-HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
-COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-4]
-ADMIN_MIGRATIONS = CURRENT_MIGRATIONS[:-3]
-SESSION_MIGRATIONS = CURRENT_MIGRATIONS[:-2]
+HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-6]
+COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
+ADMIN_MIGRATIONS = CURRENT_MIGRATIONS[:-4]
+SESSION_MIGRATIONS = CURRENT_MIGRATIONS[:-3]
 COPY_EXTRA = {'file_copy_admission', 'file_copy_operations'}
 DELETION_EXTRA = {'user_deletion_operations'}
 COPY_TABLES = CORE | CURRENT_EXTRA | COPY_EXTRA
@@ -52,7 +54,7 @@ CURRENT_TABLES = COPY_TABLES | DELETION_EXTRA
 
 class RestoreSchema(unittest.TestCase):
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
-             migrations=None, missing_columns='', pending=False):
+             migrations=None, missing_columns='', pending=False, trigger_count=6):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -72,7 +74,8 @@ class RestoreSchema(unittest.TestCase):
                    TEST_QUERY_FAIL='1' if query_fail else '0', TEST_VIEWS=' '.join(views),
                    TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
                    TEST_MIGRATIONS='\n'.join(migrations),
-                   TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0')
+                   TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
+                    TEST_TRIGGER_COUNT=str(trigger_count))
         script = '''set -euo pipefail
 DB_USER=fixture
 DB_NAME=fixture
@@ -102,6 +105,7 @@ validation_psql() {
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
     *"SELECT count(*) FROM users"*) printf '0\\n' ;;
     *"SELECT timestamp::text"*) printf '%s\\n' "$TEST_MIGRATIONS" ;;
+    *"FROM pg_catalog.pg_trigger"*) printf '%s\\n' "$TEST_TRIGGER_COUNT" ;;
     *"FROM public."*"WHERE false"*)
       [[ "$*" != *"FROM public.$TEST_MISSING_COLUMNS WHERE false"* || -z "$TEST_MISSING_COLUMNS" ]] ;;
     "compose up -d") printf 'RECOVERY_START\\n' ;;
@@ -145,6 +149,33 @@ validation_psql() {
                     self.gate(CURRENT_TABLES, current=True,
                               missing_columns=table).returncode, 0
                 )
+
+    def test_previous_preview_schema_only_allowed_before_migration(self):
+        old = CURRENT_MIGRATIONS[:-1]
+        self.assertEqual(
+            self.gate(CURRENT_TABLES, migrations=old).returncode, 0
+        )
+        self.assertNotEqual(
+            self.gate(CURRENT_TABLES, migrations=old, current=True).returncode, 0
+        )
+
+    def test_preview_schema_requires_identity_and_visibility(self):
+        for table in ('files', 'users'):
+            for current in (False, True):
+                with self.subTest(table=table, current=current):
+                    self.assertNotEqual(
+                        self.gate(CURRENT_TABLES, current=current,
+                                  missing_columns=table).returncode, 0
+                    )
+
+    def test_preview_schema_requires_all_six_triggers(self):
+        for count in (0, 5, 7):
+            for current in (False, True):
+                with self.subTest(count=count, current=current):
+                    result = self.gate(CURRENT_TABLES, current=current,
+                                       trigger_count=count)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('preview triggers', result.stderr)
 
     def test_current_copy_migration_inventory(self):
         for migrations in (

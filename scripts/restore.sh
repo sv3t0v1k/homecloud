@@ -180,7 +180,7 @@ validation_psql() {
 }
 
 validate_restored_database() {
-  local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
+  local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
     "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" | tr -d '[:space:]')
   EXPECTED_TABLE_NAMES="$CORE_TABLE_NAMES"
@@ -259,8 +259,52 @@ validate_restored_database() {
       if [ "$TABLE_COUNT" = 18 ]; then
         EXPECTED_DELETION_MIGRATIONS="$EXPECTED_EMAIL_MIGRATIONS
 1792831700000:UserDeletionCleanup1792831700000"
-        [ "$MIGRATIONS" = "$EXPECTED_DELETION_MIGRATIONS" ] \
-          || die "Schema migration set differs from confirmed inventory"
+        EXPECTED_PREVIEW_MIGRATIONS="$EXPECTED_DELETION_MIGRATIONS
+1792831800000:PreviewContentIdentity1792831800000"
+
+        if [ "$MIGRATIONS" = "$EXPECTED_PREVIEW_MIGRATIONS" ]; then
+          validation_psql -tAc 'SELECT "contentGeneration", "contentSha256", "contentSize", "previewBinding" FROM public.files WHERE false' >/dev/null \
+            || die "Current schema preview identity columns are missing"
+          validation_psql -tAc 'SELECT "previewVisibilityVersion" FROM public.users WHERE false' >/dev/null \
+            || die "Current schema preview visibility columns are missing"
+
+          local PREVIEW_TRIGGER_COUNT
+          PREVIEW_TRIGGER_COUNT=$(validation_psql -tAc "
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+            JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+            JOIN (VALUES
+              ('files','preview_file_generation','preview_file_generation',19),
+              ('files','preview_files_visibility_update','preview_object_visibility',17),
+              ('files','preview_files_visibility_delete','preview_object_visibility',9),
+              ('folders','preview_folders_visibility_update','preview_object_visibility',17),
+              ('folders','preview_folders_visibility_delete','preview_object_visibility',9),
+              ('users','preview_user_visibility','preview_user_visibility',19)
+            ) AS expected(relation, trigger_name, function_name, kind)
+              ON c.relname=expected.relation
+              AND t.tgname=expected.trigger_name
+              AND p.proname=expected.function_name
+              AND t.tgtype=expected.kind
+            WHERE n.nspname='public'
+              AND pn.nspname='public'
+              AND NOT t.tgisinternal
+              AND t.tgenabled IN ('O','A')
+          " | tr -d '[:space:]') \
+            || die "Current schema preview trigger metadata unavailable"
+
+          [ "$PREVIEW_TRIGGER_COUNT" = 6 ] \
+            || die "Current schema preview triggers missing or disabled"
+
+        elif [ "$MIGRATIONS" = "$EXPECTED_DELETION_MIGRATIONS" ] &&
+             [ "${1:-historical}" != current ]; then
+          # Предыдущая подписанная схема допускается только до миграции.
+          :
+        else
+          die "Schema migration set differs from confirmed inventory"
+        fi
         validation_psql -tAc 'SELECT id, role, "sessionVersion" FROM public.users WHERE false' >/dev/null \
           || die "Current schema administrative users columns are missing"
         validation_psql -tAc 'SELECT "userId", payload, "createdAt" FROM public.user_deletion_operations WHERE false' >/dev/null \

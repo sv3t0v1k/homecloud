@@ -673,7 +673,11 @@ guard_refuses() {
 
   test "$rc" = 3
 
-  printf '%s\n' "$out" | grep -Fq "$expected"
+  if ! printf '%s\n' "$out" | grep -Fq "$expected"; then
+    printf '%s\n' "$out"
+    echo "STOP: expected refusal: $expected"
+    exit 1
+  fi
 
   echo "PASS: $expected"
 }
@@ -848,7 +852,11 @@ validator_refuses() {
     exit 1
   fi
 
-  printf '%s\n' "$out" | grep -Fq "$expected"
+  if ! printf '%s\n' "$out" | grep -Fq "$expected"; then
+    printf '%s\n' "$out"
+    echo "STOP: expected refusal: $expected"
+    exit 1
+  fi
 
   echo "PASS: $expected"
 }
@@ -902,7 +910,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 35
+    "SELECT count(*) FROM migrations;")" = 36
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -947,6 +955,67 @@ validator_sql -c '
   ADD COLUMN "updatedAt" timestamptz NOT NULL DEFAULT now();
 ' >/dev/null
 
+echo "=== VALIDATOR PREVIEW: MISSING IDENTITY COLUMN ==="
+
+validator_sql -c '
+  ALTER TABLE files DROP COLUMN "contentSha256";
+' >/dev/null
+
+validator_refuses current \
+  "Current schema preview identity columns are missing"
+
+validator_sql -c '
+  ALTER TABLE files ADD COLUMN "contentSha256" varchar(64);
+' >/dev/null
+
+echo "=== VALIDATOR PREVIEW: DISABLED SECURITY TRIGGER ==="
+
+validator_sql -c '
+  ALTER TABLE files DISABLE TRIGGER preview_file_generation;
+' >/dev/null
+
+validator_refuses current \
+  "Current schema preview triggers missing or disabled"
+
+validator_sql -c '
+  ALTER TABLE files ENABLE TRIGGER preview_file_generation;
+' >/dev/null
+
+validate_restored_database current
+
+echo "=== VALIDATOR PREVIEW: HISTORICAL 35 MIGRATIONS ==="
+
+# Только отдельная disposable VALIDATION_DB.
+validator_sql -c '
+  BEGIN;
+  DROP TRIGGER preview_files_visibility_delete ON files;
+  DROP TRIGGER preview_files_visibility_update ON files;
+  DROP TRIGGER preview_folders_visibility_delete ON folders;
+  DROP TRIGGER preview_folders_visibility_update ON folders;
+  DROP TRIGGER preview_file_generation ON files;
+  DROP TRIGGER preview_user_visibility ON users;
+  DROP FUNCTION preview_file_generation(),
+    preview_object_visibility(), preview_user_visibility();
+  ALTER TABLE users DROP COLUMN "previewVisibilityVersion";
+  ALTER TABLE files
+    DROP COLUMN "contentGeneration",
+    DROP COLUMN "contentSha256",
+    DROP COLUMN "contentSize",
+    DROP COLUMN "previewBinding";
+  DELETE FROM migrations WHERE timestamp=1792831800000;
+  COMMIT;
+' >/dev/null
+
+test "$(validator_sql -c \
+  "SELECT count(*) FROM migrations;")" = 35
+
+validate_restored_database historical
+
+validator_refuses current \
+  "Schema migration set differs from confirmed inventory"
+
+echo "PASS: historical preview migration boundary"
+
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
 validator_sql -c "
@@ -973,10 +1042,10 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 35
+  "SELECT count(*) FROM migrations")" = 36
 
 echo "PASS: original E2E fixtures remain intact"
-echo "=== PASS: 7/7 REAL RESTORE VALIDATOR SCENARIOS ==="
+echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="
 
 
 
