@@ -6127,5 +6127,341 @@ class LauncherGenerationMatrixTests(WorkerCase):
 
 
 
+
+class LiveSharePolicyEnvironmentTests(unittest.TestCase):
+
+    def observe(self, environment):
+        with (
+            mock.patch.object(
+                worker,
+                'compose_command',
+                return_value=[
+                    'docker', 'compose', 'ps', '-q', 'backend',
+                ],
+            ),
+            mock.patch.object(
+                worker,
+                'docker_prefix',
+                return_value=['docker'],
+            ),
+            mock.patch.object(
+                worker,
+                'check_output',
+                side_effect=[
+                    'a' * 64,
+                    json.dumps(environment),
+                ],
+            ),
+        ):
+            return worker.live_share_policy({}, object())
+
+    def test_real_docker_unset_optional_keys(self):
+        actual = self.observe([
+            'ALLOWED_SHARE_MIME_TYPES',
+            'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+            'SHARE_MIME_POLICY=all',
+        ])
+
+        self.assertEqual(
+            actual,
+            {'SHARE_MIME_POLICY': 'all'},
+        )
+
+    def test_unset_matches_runtime_and_compose(self):
+        actual = self.observe([
+            'ALLOWED_SHARE_MIME_TYPES',
+            'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+            'SHARE_MIME_POLICY=all',
+        ])
+
+        source = worker.share_policy_values(
+            worker.parse_runtime_values(
+                b'SHARE_MIME_POLICY=all\n'
+            )
+        )
+
+        rendered = worker.rendered_share_policy({
+            'services': {
+                'backend': {
+                    'environment': {
+                        'SHARE_MIME_POLICY': 'all',
+                        'ALLOWED_SHARE_MIME_TYPES': None,
+                        'MAX_SHARE_SIZE': None,
+                        'MAX_PUBLIC_ARCHIVE_BYTES': None,
+                    },
+                },
+            },
+        })
+
+        self.assertEqual(source, actual)
+        self.assertEqual(rendered, actual)
+
+    def test_all_policy_keys_absent(self):
+        self.assertEqual(
+            self.observe([
+                'SHARE_MIME_POLICY',
+                'ALLOWED_SHARE_MIME_TYPES',
+                'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+            ]),
+            {},
+        )
+
+    def test_explicit_values_preserved(self):
+        self.assertEqual(
+            self.observe([
+                'SHARE_MIME_POLICY=allowlist',
+                'ALLOWED_SHARE_MIME_TYPES=image/png,image/jpeg',
+                'MAX_SHARE_SIZE=42',
+                'MAX_PUBLIC_ARCHIVE_BYTES=84',
+            ]),
+            {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES': 'image/png,image/jpeg',
+                'MAX_SHARE_SIZE': '42',
+                'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+            },
+        )
+
+    def test_explicit_empty_is_not_absent(self):
+        self.assertEqual(
+            self.observe([
+                'SHARE_MIME_POLICY=all',
+                'ALLOWED_SHARE_MIME_TYPES=',
+                'MAX_SHARE_SIZE=',
+                'MAX_PUBLIC_ARCHIVE_BYTES=',
+            ]),
+            {
+                'SHARE_MIME_POLICY': 'all',
+                'ALLOWED_SHARE_MIME_TYPES': '',
+                'MAX_SHARE_SIZE': '',
+                'MAX_PUBLIC_ARCHIVE_BYTES': '',
+            },
+        )
+
+    def test_value_with_equals_preserved(self):
+        self.assertEqual(
+            self.observe([
+                'ALLOWED_SHARE_MIME_TYPES=value=extra',
+            ]),
+            {
+                'ALLOWED_SHARE_MIME_TYPES': 'value=extra',
+            },
+        )
+
+    def test_duplicate_values_rejected(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'duplicate backend share policy key',
+                ):
+                    self.observe([
+                        key + '=first',
+                        key + '=second',
+                    ])
+
+    def test_duplicate_identical_values_rejected(self):
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'duplicate backend share policy key',
+        ):
+            self.observe([
+                'SHARE_MIME_POLICY=all',
+                'SHARE_MIME_POLICY=all',
+            ])
+
+    def test_duplicate_unset_keys_rejected(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'duplicate backend share policy key',
+                ):
+                    self.observe([key, key])
+
+    def test_unset_and_value_duplicates_rejected(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            for entries in (
+                [key, key + '=value'],
+                [key + '=value', key],
+                [key, key + '='],
+                [key + '=', key],
+            ):
+                with self.subTest(entries=entries):
+                    with self.assertRaisesRegex(
+                        worker.Refusal,
+                        'duplicate backend share policy key',
+                    ):
+                        self.observe(entries)
+
+    def test_invalid_environment_item_rejected(self):
+        for item in (None, 42, {}, []):
+            with self.subTest(item=item):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'invalid backend runtime environment',
+                ):
+                    self.observe([item])
+
+    def test_invalid_environment_container_rejected(self):
+        for environment in (
+            None,
+            {},
+            'SHARE_MIME_POLICY=all',
+            42,
+        ):
+            with self.subTest(environment=environment):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'invalid backend runtime environment',
+                ):
+                    self.observe(environment)
+
+    def test_unrelated_environment_not_returned(self):
+        self.assertEqual(
+            self.observe([
+                'JWT_SECRET=test-secret',
+                'DATABASE_PASSWORD=test-secret',
+                'NODE_ENV=production',
+                'OTHER_UNSET',
+                'SHARE_MIME_POLICY=all',
+            ]),
+            {'SHARE_MIME_POLICY': 'all'},
+        )
+
+    def test_unset_does_not_hide_policy_mismatch(self):
+        values = {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            'MAX_SHARE_SIZE': '42',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+        }
+
+        self.assertEqual(
+            set(values), set(worker.SHARE_POLICY_KEYS)
+        )
+
+        raw = ''.join(
+            key + '=' + value + '\n'
+            for key, value in values.items()
+        ).encode()
+
+        rendered = {
+            'services': {
+                'backend': {
+                    'image': 'fixture-image',
+                    'environment': dict(values),
+                },
+            },
+        }
+
+        config = {'runtime_env': '/fixture/runtime.env'}
+
+        for missing in values:
+            for discovery in (False, True):
+                with self.subTest(
+                    missing=missing, discovery=discovery,
+                ):
+                    entries = [
+                        key if key == missing else
+                        key + '=' + value
+                        for key, value in values.items()
+                    ]
+
+                    staged = {
+                        'runtime_env': '/fixture/staged.env',
+                    }
+                    before = dict(staged)
+                    planner = mock.Mock()
+
+                    with (
+                        mock.patch.object(
+                            worker, 'compose_command',
+                            return_value=['docker', 'compose'],
+                        ),
+                        mock.patch.object(
+                            worker, 'docker_prefix',
+                            return_value=['docker'],
+                        ),
+                        mock.patch.object(
+                            worker, 'check_output',
+                            side_effect=[
+                                'a' * 64, json.dumps(entries),
+                            ],
+                        ),
+                        mock.patch.object(
+                            worker, 'read_deployment_file',
+                            return_value=raw,
+                        ) as reader,
+                        mock.patch.object(
+                            worker, 'write_private_file',
+                        ) as writer,
+                        mock.patch.object(
+                            worker, 'image_supports_share_policy',
+                            return_value=False,
+                        ) as capability,
+                        mock.patch.object(
+                            worker, 'load_signed_module',
+                            return_value={
+                                'plan_legacy_share_policy': planner,
+                            },
+                        ) as loader,
+                    ):
+                        with self.assertRaisesRegex(
+                            worker.Refusal,
+                            'public share policy differs across source, running backend and staged Compose',
+                        ):
+                            worker.verify_staged_share_policy(
+                                config,
+                                object(),
+                                staged,
+                                {'manifest_sha256': 'b' * 64},
+                                rendered,
+                                rendered,
+                                previous='a' * 64,
+                                discovery=discovery,
+                            )
+
+                        reader.assert_called_once_with(
+                            Path(config['runtime_env']),
+                            0o600,
+                        )
+                        writer.assert_not_called()
+                        capability.assert_not_called()
+                        loader.assert_not_called()
+                        planner.assert_not_called()
+
+                    self.assertEqual(staged, before)
+
+    def test_each_policy_key_empty_and_unset(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(self.observe([key]), {})
+                self.assertEqual(
+                    self.observe([key + '=']), {key: ''},
+                )
+
+    def test_invalid_json_rejected(self):
+        with (
+            mock.patch.object(
+                worker, 'compose_command',
+                return_value=['docker', 'compose'],
+            ),
+            mock.patch.object(
+                worker, 'docker_prefix',
+                return_value=['docker'],
+            ),
+            mock.patch.object(
+                worker, 'check_output',
+                side_effect=['a' * 64, '{"broken":'],
+            ),
+        ):
+            with self.assertRaises(json.JSONDecodeError):
+                worker.live_share_policy({}, object())
+
+
 if __name__ == '__main__':
     unittest.main()

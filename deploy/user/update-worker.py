@@ -1733,13 +1733,35 @@ def live_share_policy(config, deps):
     output = check_output(config, deps, docker_prefix(config) + [
         'inspect', '--format', '{{json .Config.Env}}', container,
     ])
+    environment = json.loads(output)
+    require(
+        type(environment) is list,
+        'invalid backend runtime environment',
+    )
+
     settings = {}
-    for item in json.loads(output):
+    seen = set()
+
+    for item in environment:
         require(type(item) is str, 'invalid backend runtime environment')
         key, separator, value = item.partition('=')
-        if key in SHARE_POLICY_KEYS:
-            require(separator and key not in settings, 'duplicate backend share policy key')
+
+        if key not in SHARE_POLICY_KEYS:
+            continue
+
+        require(
+            key not in seen,
+            'duplicate backend share policy key',
+        )
+        seen.add(key)
+
+        # Docker may retain unset Compose environment keys
+        # without an equals sign in Config.Env. These keys
+        # are absent from the actual process environment.
+        # Explicit empty values remain subject to validation.
+        if separator:
             settings[key] = value
+
     return settings
 
 
