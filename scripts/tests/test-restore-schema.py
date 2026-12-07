@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the real restore schema gate without stopping services or writing data."""
 import os
+import json
 import re
 import sys
 from pathlib import Path
@@ -42,6 +43,8 @@ def source_migrations():
         raise AssertionError('Unexpected preview identity migration')
     return rows
 
+PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
+
 CURRENT_MIGRATIONS = [] if BASELINE else source_migrations()
 HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-6]
 COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
@@ -54,7 +57,8 @@ CURRENT_TABLES = COPY_TABLES | DELETION_EXTRA
 
 class RestoreSchema(unittest.TestCase):
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
-             migrations=None, missing_columns='', pending=False, trigger_count=6):
+             migrations=None, missing_columns='', pending=False, trigger_count=6,
+             catalog_failure='', inventory_count=None):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -73,9 +77,18 @@ class RestoreSchema(unittest.TestCase):
                    TEST_COUNT=str(len(tables) if count is None else count),
                    TEST_QUERY_FAIL='1' if query_fail else '0', TEST_VIEWS=' '.join(views),
                    TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
-                   TEST_MIGRATIONS='\n'.join(migrations),
+                   TEST_MIGRATIONS=json.dumps([
+                       len(migrations) if inventory_count is None else inventory_count,
+                       [row.split(':', 1) for row in migrations]
+                   ]),
                    TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
-                    TEST_TRIGGER_COUNT=str(trigger_count))
+                    TEST_PREVIEW_CATALOG=PREVIEW_CATALOG.replace(
+                        'triggers:6:', f'triggers:{trigger_count}:'
+                    ).replace(
+                        catalog_failure + ':', catalog_failure + ':invalid:'
+                    ) if catalog_failure else PREVIEW_CATALOG.replace(
+                        'triggers:6:', f'triggers:{trigger_count}:'
+                    ))
         script = '''set -euo pipefail
 DB_USER=fixture
 DB_NAME=fixture
@@ -104,8 +117,8 @@ validation_psql() {
       fi ;;
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
     *"SELECT count(*) FROM users"*) printf '0\\n' ;;
-    *"SELECT timestamp::text"*) printf '%s\\n' "$TEST_MIGRATIONS" ;;
-    *"FROM pg_catalog.pg_trigger"*) printf '%s\\n' "$TEST_TRIGGER_COUNT" ;;
+    *"SELECT jsonb_build_array(count(*)"*) printf '%s\\n' "$TEST_MIGRATIONS" ;;
+    *"WITH column_catalog AS"*) printf '%s\\n' "$TEST_PREVIEW_CATALOG" ;;
     *"FROM public."*"WHERE false"*)
       [[ "$*" != *"FROM public.$TEST_MISSING_COLUMNS WHERE false"* || -z "$TEST_MISSING_COLUMNS" ]] ;;
     "compose up -d") printf 'RECOVERY_START\\n' ;;
@@ -175,7 +188,40 @@ validation_psql() {
                     result = self.gate(CURRENT_TABLES, current=current,
                                        trigger_count=count)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn('preview triggers', result.stderr)
+                    self.assertIn('preview catalog differs', result.stderr)
+
+    def test_preview_catalog_requires_exact_definitions(self):
+        for category in ('columns', 'functions', 'triggers'):
+            for current in (False, True):
+                with self.subTest(category=category, current=current):
+                    result = self.gate(
+                        CURRENT_TABLES, current=current,
+                        catalog_failure=category,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('preview catalog differs', result.stderr)
+
+    def test_migration_inventory_rejects_embedded_newline(self):
+        forged = CURRENT_MIGRATIONS[:-2] + [
+            CURRENT_MIGRATIONS[-2] + '\n' + CURRENT_MIGRATIONS[-1]
+        ]
+        for current in (False, True):
+            with self.subTest(current=current):
+                result = self.gate(
+                    CURRENT_TABLES, current=current, migrations=forged,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('migration set differs', result.stderr)
+
+    def test_migration_inventory_requires_physical_record_count(self):
+        for count in (35, 37):
+            with self.subTest(count=count):
+                result = self.gate(
+                    CURRENT_TABLES, current=True,
+                    inventory_count=count,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('migration set differs', result.stderr)
 
     def test_current_copy_migration_inventory(self):
         for migrations in (

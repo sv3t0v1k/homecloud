@@ -5,6 +5,7 @@ Every invocation is a shell function: this suite cannot connect to a daemon.
 SQL semantics are tested separately against an explicitly owned disposable DB.
 """
 import gzip
+import json
 import io
 import tarfile
 import os
@@ -40,6 +41,14 @@ if MIGRATIONS[-2] != '1792831700000:UserDeletionCleanup1792831700000':
 if MIGRATIONS[-1] != '1792831800000:PreviewContentIdentity1792831800000':
     raise AssertionError('Unexpected preview identity migration')
 
+PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
+
+def inventory(rows):
+    return json.dumps([
+        len(rows),
+        [row.split(':', 1) for row in rows],
+    ])
+
 COPY_MIGRATIONS = MIGRATIONS[:-5]
 ADMIN_MIGRATIONS = MIGRATIONS[:-4]
 SESSION_MIGRATIONS = MIGRATIONS[:-3]
@@ -49,7 +58,7 @@ class RestorePreflight(unittest.TestCase):
                     destructive=False, final_rc=0, ownership_fail=False,
                     migration_fail=False, columns_fail=False, backend_volumes=False,
                     legacy_copy=False, legacy_admin=False, legacy_session=False,
-                    legacy_preview=False):
+                    legacy_preview=False, preview_catalog_fail=False):
         source = (ROOT / 'scripts/restore.sh').read_text()
         start = source.index('# The dump is SQL, not a list of table names.')
         end = source.index('# Security: scan a storage', start)
@@ -68,8 +77,10 @@ class RestorePreflight(unittest.TestCase):
                        TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
                        TEST_TABLES=(COPY_CURRENT if legacy_copy or legacy_admin or
                                     legacy_session else tables),
-                       TEST_MIGRATIONS='\n'.join(MIGRATIONS), TEST_CURRENT=CURRENT,
-                       TEST_INITIAL_MIGRATIONS='\n'.join(
+                       TEST_MIGRATIONS=inventory(MIGRATIONS), TEST_CURRENT=CURRENT,
+                       TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
+                       TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
+                       TEST_INITIAL_MIGRATIONS=inventory(
                            COPY_MIGRATIONS if legacy_copy else
                            ADMIN_MIGRATIONS if legacy_admin else
                            SESSION_MIGRATIONS if legacy_session else
@@ -117,13 +128,19 @@ docker() {
           for table in $available; do
             if [[ "$*" == *"table_name='$table'"* ]]; then printf '1\n'; return; fi
           done ;;
-        *"SELECT timestamp::text"*)
+        *"SELECT jsonb_build_array(count(*)"*)
           if [ -f "$TEST_TMP/migrated" ]; then
             printf '%s\n' "$TEST_MIGRATIONS"
           else
             printf '%s\n' "$TEST_INITIAL_MIGRATIONS"
           fi ;;
-        *"FROM pg_catalog.pg_trigger"*) printf '6\n' ;;
+        *"WITH column_catalog AS"*)
+          if [ "$TEST_PREVIEW_CATALOG_FAIL" = 1 ] &&
+             [ -f "$TEST_TMP/migrated" ]; then
+            printf 'invalid\n'
+          else
+            printf '%s\n' "$TEST_PREVIEW_CATALOG"
+          fi ;;
         *"WHERE false"*) [ "$TEST_COLUMNS_FAIL" = 0 ] || return 10 ;;
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
@@ -198,6 +215,15 @@ docker() {
     def test_previous_preview_schema_migrates_in_isolation(self):
         result, calls = self.run_fixture(legacy_preview=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(call.startswith('run ') for call in calls))
+        self.assert_no_production_changes(calls)
+
+    def test_damaged_preview_catalog_blocks_before_production(self):
+        result, calls = self.run_fixture(
+            legacy_preview=True, preview_catalog_fail=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('preview catalog differs', result.stderr)
         self.assertTrue(any(call.startswith('run ') for call in calls))
         self.assert_no_production_changes(calls)
 

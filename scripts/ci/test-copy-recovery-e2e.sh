@@ -909,6 +909,57 @@ docker exec "$DB_CID" \
 
   validate_restored_database current
 
+  # Only the disposable replay database is modified.
+  test "$VALIDATION_DB" = "$REPLAY_DB"
+
+  # One original nested predicate and one flattened replay predicate.
+  validator_sql -c '
+    CREATE OR REPLACE TRIGGER preview_files_visibility_update
+    AFTER UPDATE ON public.files FOR EACH ROW
+    WHEN (
+      (OLD."userId", OLD."parentId", OLD."isDeleted")
+      IS DISTINCT FROM
+      (NEW."userId", NEW."parentId", NEW."isDeleted")
+    )
+    EXECUTE FUNCTION public.preview_object_visibility();
+  ' >/dev/null
+
+  validate_restored_database current
+
+  echo "PREVIEW_CATALOG_MIXED_REPRESENTATION_PASS"
+
+  # A genuine semantic mutation must still fail closed.
+  validator_sql -c '
+    CREATE OR REPLACE TRIGGER preview_files_visibility_update
+    AFTER UPDATE ON public.files FOR EACH ROW
+    WHEN (
+      (OLD."userId" IS DISTINCT FROM NEW."userId")
+      AND
+      (OLD."parentId" IS DISTINCT FROM NEW."parentId")
+      OR
+      (OLD."isDeleted" IS DISTINCT FROM NEW."isDeleted")
+    )
+    EXECUTE FUNCTION public.preview_object_visibility();
+  ' >/dev/null
+
+  validator_refuses current \
+    "Current schema preview catalog differs from trusted definition"
+
+  echo "PREVIEW_CATALOG_CHANGED_BOOLEAN_OPERATOR_REJECTED"
+
+  validator_sql -c '
+    CREATE OR REPLACE TRIGGER preview_files_visibility_update
+    AFTER UPDATE ON public.files FOR EACH ROW
+    WHEN (
+      (OLD."userId", OLD."parentId", OLD."isDeleted")
+      IS DISTINCT FROM
+      (NEW."userId", NEW."parentId", NEW."isDeleted")
+    )
+    EXECUTE FUNCTION public.preview_object_visibility();
+  ' >/dev/null
+
+  validate_restored_database current
+
   test "$(validator_sql -c \
     "SELECT count(*) FROM migrations;")" = 36
 
@@ -975,13 +1026,235 @@ validator_sql -c '
 ' >/dev/null
 
 validator_refuses current \
-  "Current schema preview triggers missing or disabled"
+  "Current schema preview catalog differs from trusted definition"
 
 validator_sql -c '
   ALTER TABLE files ENABLE TRIGGER preview_file_generation;
 ' >/dev/null
 
 validate_restored_database current
+
+echo "=== PREVIEW SCHEMA SEMANTIC NEGATIVE CONTROLS ==="
+
+test "$VALIDATION_DB" = hc_validator
+
+PREVIEW_NEGATIVE_COUNT=0
+
+preview_refuses_both() {
+  test "$VALIDATION_DB" = hc_validator
+
+  validator_refuses historical \
+    "Current schema preview catalog differs from trusted definition"
+
+  validator_refuses current \
+    "Current schema preview catalog differs from trusted definition"
+
+  PREVIEW_NEGATIVE_COUNT=$((PREVIEW_NEGATIVE_COUNT + 1))
+}
+
+mutate_preview_trigger() {
+  local relation="$1"
+  local trigger="$2"
+  local replacement="$3"
+  local original
+
+  test "$VALIDATION_DB" = hc_validator
+
+  original=$(validator_sql -c "
+    SELECT pg_get_triggerdef(oid, false)
+    FROM pg_catalog.pg_trigger
+    WHERE tgrelid='public.$relation'::regclass
+      AND tgname='$trigger';
+  ")
+
+  test -n "$original"
+
+  validator_sql -c "
+    DROP TRIGGER $trigger ON public.$relation;
+    $replacement;
+  " >/dev/null
+
+  preview_refuses_both
+
+  validator_sql -c "
+    DROP TRIGGER $trigger ON public.$relation;
+    $original;
+  " >/dev/null
+
+  validate_restored_database current
+}
+
+echo "=== NEGATIVE 1: FALSE WHEN ==="
+
+mutate_preview_trigger files preview_files_visibility_update \
+  'CREATE TRIGGER preview_files_visibility_update AFTER UPDATE
+   ON public.files FOR EACH ROW WHEN (false)
+   EXECUTE FUNCTION public.preview_object_visibility()'
+
+echo "=== NEGATIVE 2: UPDATE OF ==="
+
+mutate_preview_trigger files preview_file_generation \
+  'CREATE TRIGGER preview_file_generation BEFORE UPDATE OF name
+   ON public.files FOR EACH ROW
+   EXECUTE FUNCTION public.preview_file_generation()'
+
+echo "=== NEGATIVE 3: UNEXPECTED TRIGGER ARGUMENT ==="
+
+mutate_preview_trigger files preview_file_generation \
+  "CREATE TRIGGER preview_file_generation BEFORE UPDATE
+   ON public.files FOR EACH ROW
+   EXECUTE FUNCTION public.preview_file_generation('unexpected')"
+
+echo "=== NEGATIVE 4: CONSTRAINT SEMANTICS ==="
+
+mutate_preview_trigger files preview_files_visibility_delete \
+  'CREATE CONSTRAINT TRIGGER preview_files_visibility_delete
+   AFTER DELETE ON public.files
+   DEFERRABLE INITIALLY DEFERRED
+   FOR EACH ROW
+   EXECUTE FUNCTION public.preview_object_visibility()'
+
+echo "=== NEGATIVE 5: REPLACED FUNCTION BODY ==="
+
+ORIGINAL_FUNCTION=$(validator_sql -c "
+  SELECT pg_get_functiondef(
+    'public.preview_user_visibility()'::regprocedure
+  )
+")
+
+test -n "$ORIGINAL_FUNCTION"
+
+validator_sql -c '
+  CREATE OR REPLACE FUNCTION public.preview_user_visibility()
+  RETURNS trigger LANGUAGE plpgsql
+  AS $$ BEGIN RETURN NEW; END $$
+' >/dev/null
+
+preview_refuses_both
+
+validator_sql -c "$ORIGINAL_FUNCTION" >/dev/null
+
+validate_restored_database current
+
+echo "=== NEGATIVE 6: SECURITY DEFINER ==="
+
+validator_sql -c '
+  ALTER FUNCTION public.preview_user_visibility() SECURITY DEFINER
+' >/dev/null
+
+preview_refuses_both
+
+validator_sql -c '
+  ALTER FUNCTION public.preview_user_visibility() SECURITY INVOKER
+' >/dev/null
+
+validate_restored_database current
+
+echo "=== NEGATIVE 7: FUNCTION PROCONFIG ==="
+
+validator_sql -c '
+  ALTER FUNCTION public.preview_user_visibility()
+  SET search_path TO public
+' >/dev/null
+
+preview_refuses_both
+
+validator_sql -c '
+  ALTER FUNCTION public.preview_user_visibility() RESET ALL
+' >/dev/null
+
+validate_restored_database current
+
+echo "=== NEGATIVE 8: INVALID COLUMN TYPE ==="
+
+validator_sql -c '
+  ALTER TABLE public.files
+  ALTER COLUMN "contentSha256" TYPE varchar(32)
+' >/dev/null
+
+preview_refuses_both
+
+validator_sql -c '
+  ALTER TABLE public.files
+  ALTER COLUMN "contentSha256" TYPE varchar(64)
+' >/dev/null
+
+validate_restored_database current
+
+echo "=== NEGATIVE 9: NULLABLE VISIBILITY VERSION ==="
+
+validator_sql -c '
+  ALTER TABLE public.users
+  ALTER COLUMN "previewVisibilityVersion" DROP NOT NULL
+' >/dev/null
+
+preview_refuses_both
+
+validator_sql -c '
+  ALTER TABLE public.users
+  ALTER COLUMN "previewVisibilityVersion" SET NOT NULL
+' >/dev/null
+
+validate_restored_database current
+
+echo "=== NEGATIVE 10: MISSING DEFAULT ==="
+
+validator_sql -c '
+  ALTER TABLE public.users
+  ALTER COLUMN "previewVisibilityVersion" DROP DEFAULT
+' >/dev/null
+
+preview_refuses_both
+
+validator_sql -c '
+  ALTER TABLE public.users
+  ALTER COLUMN "previewVisibilityVersion" SET DEFAULT 0
+' >/dev/null
+
+validate_restored_database current
+
+test "$PREVIEW_NEGATIVE_COUNT" = 10
+
+echo "PREVIEW_SCHEMA_SEMANTIC_NEGATIVE_CONTROLS_PASS: 10/10"
+
+echo "=== MIGRATION INVENTORY NEWLINE FORGERY ==="
+
+# Одна физическая запись не должна имитировать
+# две строки прежнего текстового inventory.
+
+validator_sql -c "
+  BEGIN;
+  UPDATE public.migrations
+    SET name = name || chr(10) ||
+      '1792831800000:PreviewContentIdentity1792831800000'
+    WHERE timestamp=1792831700000;
+  DELETE FROM public.migrations
+    WHERE timestamp=1792831800000;
+  COMMIT;
+" >/dev/null
+
+test "$(validator_sql -c \
+  'SELECT count(*) FROM public.migrations')" = 35
+
+validator_refuses historical \
+  "Schema migration set differs from confirmed inventory"
+
+validator_refuses current \
+  "Schema migration set differs from confirmed inventory"
+
+validator_sql -c "
+  BEGIN;
+  UPDATE public.migrations
+    SET name='UserDeletionCleanup1792831700000'
+    WHERE timestamp=1792831700000;
+  INSERT INTO public.migrations(timestamp,name)
+    VALUES (1792831800000,'PreviewContentIdentity1792831800000');
+  COMMIT;
+" >/dev/null
+
+validate_restored_database current
+
+echo "MIGRATION_INVENTORY_NEWLINE_FORGERY_REJECTED"
 
 echo "=== VALIDATOR PREVIEW: HISTORICAL 35 MIGRATIONS ==="
 
@@ -1015,6 +1288,80 @@ validator_refuses current \
   "Schema migration set differs from confirmed inventory"
 
 echo "PASS: historical preview migration boundary"
+
+echo "=== REAL HISTORICAL PREVIEW DUMP REPLAY MIGRATION ==="
+
+test "$VALIDATION_DB" = hc_validator
+
+sql "CREATE DATABASE hc_preview_replay;"
+
+docker exec "$DB_CID" \
+  pg_dump \
+  -U hc_fixture \
+  -d hc_validator \
+  --clean \
+  --if-exists \
+  | docker exec -i "$DB_CID" \
+      psql -X \
+      -v ON_ERROR_STOP=1 \
+      -U hc_fixture \
+      -d hc_preview_replay \
+      >/dev/null
+
+(
+  VALIDATION_DB=hc_preview_replay
+
+  test "$(validator_sql -c \
+    'SELECT count(*) FROM public.migrations')" = 35
+
+  validate_restored_database historical
+
+  validator_refuses current \
+    "Schema migration set differs from confirmed inventory"
+
+  REPLAY_DB_URL="${DB_URL%/*}/hc_preview_replay"
+
+  docker run --rm \
+    --pull never \
+    --platform "$PLATFORM" \
+    --network "$NET" \
+    --user 1001:1001 \
+    --mount "$SM" \
+    -e NODE_ENV=production \
+    -e STORAGE_PATH=/storage \
+    -e DATABASE_URL="$REPLAY_DB_URL" \
+    -e UPLOAD_SSD_ENABLED=false \
+    -e UPLOAD_SSD_RECOVERY_MODE=manual \
+    "$IMAGE" \
+    node ./node_modules/typeorm/cli.js \
+      migration:run \
+      -d dist/data-source.js \
+      --transaction all
+
+  test "$(validator_sql -c \
+    'SELECT count(*) FROM public.migrations')" = 36
+
+  test "$(validator_sql -c \
+    "SELECT count(*) FROM public.migrations
+     WHERE timestamp=1792831800000
+       AND name='PreviewContentIdentity1792831800000'")" = 1
+
+  validate_restored_database current
+
+  test "$(validator_sql -c \
+    'SELECT count(*) FROM public.users')" = 4
+
+  test "$(validator_sql -c \
+    "SELECT count(*) FROM public.file_copy_operations
+     WHERE state='released'")" = 2
+)
+
+test "$(validator_sql -c \
+  'SELECT count(*) FROM public.migrations')" = 35
+
+validate_restored_database historical
+
+echo "PREVIEW_HISTORICAL_35_TO_36_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
