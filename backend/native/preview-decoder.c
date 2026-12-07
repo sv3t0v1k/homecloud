@@ -129,6 +129,7 @@ static void restrict_syscalls(void) {
     DENY(SYS_memfd_create); DENY(SYS_execveat);
     DENY(SYS_setpriority); DENY(SYS_sched_setparam); DENY(SYS_sched_setscheduler);
     DENY(SYS_sched_setaffinity); DENY(SYS_ioprio_set);
+    DENY(SYS_sched_setattr);
     /* prlimit64(pid=0) is used by libc. Fixed self PID also cannot touch peers. */
     append(JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_prlimit64, 0, 7));
     append(STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4));

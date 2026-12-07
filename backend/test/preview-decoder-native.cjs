@@ -79,6 +79,24 @@ try {
     const fs = require('node:fs');
     const { spawnSync } = require('node:child_process');
     const own = process.argv[2], peer = process.argv[3];
+    const assert = require('node:assert/strict');
+
+    // Positive control: same UID, same disposable parent, no
+    // additional decoder seccomp filter. A denied control is
+    // a qualification failure, not evidence of confinement.
+    const control = spawnSync('/usr/bin/ffprobe', [
+      '--sched-control', String(process.pid),
+    ], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 10000,
+      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+    });
+
+    assert.equal(control.status, 0, control.stderr);
+    assert.ok(control.stdout.includes('PREVIEW_SCHEDULER_CONTROL_PASS'));
+    process.stdout.write(control.stdout);
+
     const fd = fs.openSync(peer + '/input', 'r');
     try {
       const result = spawnSync(process.argv[1], [own, '/usr/bin/ffprobe', own + '/input', peer + '/input', String(process.pid)], {
@@ -95,6 +113,9 @@ try {
   });
   process.stdout.write(result.stdout || '');
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /PREVIEW_SCHEDULER_CONTROL_PASS/);
+  assert.match(result.stdout, /PASS foreign sched_setattr denied/);
+  assert.match(result.stdout, /PASS peer scheduler attributes unchanged/);
   assert.match(result.stdout, /PREVIEW_DECODER_NATIVE_PASS/);
 } finally {
   fs.writeFileSync('/usr/bin/ffprobe', original); fs.chmodSync('/usr/bin/ffprobe', 0o755);

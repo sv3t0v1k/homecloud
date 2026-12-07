@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,80 @@ static void check(int ok, const char *name) {
     if (!ok) { fprintf(stderr, "FAIL %s errno=%d\n", name, errno); exit(1); }
     printf("PASS %s\n", name);
 }
+/* ABI of Linux sched_attr, including utilization clamps.
+ * Kept local to avoid conflicting Linux and libc sched_param definitions.
+ */
+struct qa_sched_attr {
+    uint32_t size;
+    uint32_t policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime;
+    uint64_t deadline;
+    uint64_t period;
+    uint32_t util_min;
+    uint32_t util_max;
+};
+
+_Static_assert(sizeof(struct qa_sched_attr) == 56,
+               "Unexpected sched_attr ABI");
+
+static void check_scheduler(pid_t target, int unconfined) {
+    struct qa_sched_attr before = {0};
+    struct qa_sched_attr after = {0};
+    struct qa_sched_attr request = {0};
+
+    check(target > 1 && target != getpid(),
+          "scheduler target is another QA process");
+
+    check(syscall(SYS_sched_getattr, target, &before,
+                  sizeof(before), 0) == 0,
+          "peer scheduler attributes readable");
+
+    check(before.policy == SCHED_OTHER &&
+          before.nice < 19,
+          "peer scheduler supports controlled nice change");
+
+    request.size = sizeof(request);
+    request.policy = SCHED_OTHER;
+    request.nice = before.nice + 1;
+
+    errno = 0;
+    long result = syscall(SYS_sched_setattr,
+                          target, &request, 0);
+    int observed_errno = errno;
+
+    if (unconfined) {
+        check(result == 0,
+              "unconfined sched_setattr allowed");
+    } else {
+        check(result == -1 && observed_errno == EPERM,
+              "foreign sched_setattr denied");
+    }
+
+    check(syscall(SYS_sched_getattr, target, &after,
+                  sizeof(after), 0) == 0,
+          "peer scheduler attributes rechecked");
+
+    if (unconfined) {
+        check(after.nice == request.nice &&
+              after.policy == before.policy,
+              "unconfined scheduler change observed");
+    } else {
+        check(after.policy == before.policy &&
+              after.nice == before.nice &&
+              after.priority == before.priority &&
+              after.flags == before.flags &&
+              after.runtime == before.runtime &&
+              after.deadline == before.deadline &&
+              after.period == before.period &&
+              after.util_min == before.util_min &&
+              after.util_max == before.util_max,
+              "peer scheduler attributes unchanged");
+    }
+}
+
 static void denied_read(const char *path, const char *name) {
     errno = 0;
     int fd = open(path, O_RDONLY);
@@ -34,6 +109,12 @@ static void *thread(void *peer) {
     return NULL;
 }
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--sched-control") == 0) {
+        check_scheduler((pid_t)strtol(argv[2], NULL, 10), 1);
+        puts("PREVIEW_SCHEDULER_CONTROL_PASS");
+        return 0;
+    }
+
     check(argc == 4, "probe arguments");
     int descriptors_closed = 1;
     for (int i = 3; i < 256; i++) {
@@ -68,6 +149,7 @@ int main(int argc, char **argv) {
     check(connect(-1, NULL, 0) == -1 && errno == EPERM, "connect denied before fd lookup");
     errno = 0;
     check(kill(parent_pid, 0) == -1 && errno == EPERM, "parent kill denied");
+    check_scheduler(parent_pid, 0);
     errno = 0;
     check(syscall(SYS_tgkill, parent_pid, parent_pid, 0) == -1 && errno == EPERM, "foreign tgkill denied");
     check(syscall(SYS_tgkill, getpid(), getpid(), 0) == 0, "self tgkill allowed");
