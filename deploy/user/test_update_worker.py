@@ -6159,6 +6159,7 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
         actual = self.observe([
             'ALLOWED_SHARE_MIME_TYPES',
             'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
             'SHARE_MIME_POLICY=all',
         ])
 
@@ -6171,6 +6172,7 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
         actual = self.observe([
             'ALLOWED_SHARE_MIME_TYPES',
             'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
             'SHARE_MIME_POLICY=all',
         ])
 
@@ -6187,6 +6189,7 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
                         'SHARE_MIME_POLICY': 'all',
                         'ALLOWED_SHARE_MIME_TYPES': None,
                         'MAX_SHARE_SIZE': None,
+                        'MAX_PUBLIC_ARCHIVE_BYTES': None,
                     },
                 },
             },
@@ -6201,6 +6204,7 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
                 'SHARE_MIME_POLICY',
                 'ALLOWED_SHARE_MIME_TYPES',
                 'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
             ]),
             {},
         )
@@ -6211,11 +6215,13 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
                 'SHARE_MIME_POLICY=allowlist',
                 'ALLOWED_SHARE_MIME_TYPES=image/png,image/jpeg',
                 'MAX_SHARE_SIZE=42',
+                'MAX_PUBLIC_ARCHIVE_BYTES=84',
             ]),
             {
                 'SHARE_MIME_POLICY': 'allowlist',
                 'ALLOWED_SHARE_MIME_TYPES': 'image/png,image/jpeg',
                 'MAX_SHARE_SIZE': '42',
+                'MAX_PUBLIC_ARCHIVE_BYTES': '84',
             },
         )
 
@@ -6225,11 +6231,13 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
                 'SHARE_MIME_POLICY=all',
                 'ALLOWED_SHARE_MIME_TYPES=',
                 'MAX_SHARE_SIZE=',
+                'MAX_PUBLIC_ARCHIVE_BYTES=',
             ]),
             {
                 'SHARE_MIME_POLICY': 'all',
                 'ALLOWED_SHARE_MIME_TYPES': '',
                 'MAX_SHARE_SIZE': '',
+                'MAX_PUBLIC_ARCHIVE_BYTES': '',
             },
         )
 
@@ -6325,16 +6333,134 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
         )
 
     def test_unset_does_not_hide_policy_mismatch(self):
-        actual = self.observe([
-            'SHARE_MIME_POLICY',
-            'ALLOWED_SHARE_MIME_TYPES',
-            'MAX_SHARE_SIZE',
-        ])
+        values = {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            'MAX_SHARE_SIZE': '42',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+        }
 
-        self.assertNotEqual(
-            actual,
-            {'SHARE_MIME_POLICY': 'all'},
+        self.assertEqual(
+            set(values), set(worker.SHARE_POLICY_KEYS)
         )
+
+        raw = ''.join(
+            key + '=' + value + '\n'
+            for key, value in values.items()
+        ).encode()
+
+        rendered = {
+            'services': {
+                'backend': {
+                    'image': 'fixture-image',
+                    'environment': dict(values),
+                },
+            },
+        }
+
+        config = {'runtime_env': '/fixture/runtime.env'}
+
+        for missing in values:
+            for discovery in (False, True):
+                with self.subTest(
+                    missing=missing, discovery=discovery,
+                ):
+                    entries = [
+                        key if key == missing else
+                        key + '=' + value
+                        for key, value in values.items()
+                    ]
+
+                    staged = {
+                        'runtime_env': '/fixture/staged.env',
+                    }
+                    before = dict(staged)
+                    planner = mock.Mock()
+
+                    with (
+                        mock.patch.object(
+                            worker, 'compose_command',
+                            return_value=['docker', 'compose'],
+                        ),
+                        mock.patch.object(
+                            worker, 'docker_prefix',
+                            return_value=['docker'],
+                        ),
+                        mock.patch.object(
+                            worker, 'check_output',
+                            side_effect=[
+                                'a' * 64, json.dumps(entries),
+                            ],
+                        ),
+                        mock.patch.object(
+                            worker, 'read_deployment_file',
+                            return_value=raw,
+                        ) as reader,
+                        mock.patch.object(
+                            worker, 'write_private_file',
+                        ) as writer,
+                        mock.patch.object(
+                            worker, 'image_supports_share_policy',
+                            return_value=False,
+                        ) as capability,
+                        mock.patch.object(
+                            worker, 'load_signed_module',
+                            return_value={
+                                'plan_legacy_share_policy': planner,
+                            },
+                        ) as loader,
+                    ):
+                        with self.assertRaisesRegex(
+                            worker.Refusal,
+                            'public share policy differs across source, running backend and staged Compose',
+                        ):
+                            worker.verify_staged_share_policy(
+                                config,
+                                object(),
+                                staged,
+                                {'manifest_sha256': 'b' * 64},
+                                rendered,
+                                rendered,
+                                previous='a' * 64,
+                                discovery=discovery,
+                            )
+
+                        reader.assert_called_once_with(
+                            Path(config['runtime_env']),
+                            0o600,
+                        )
+                        writer.assert_not_called()
+                        capability.assert_not_called()
+                        loader.assert_not_called()
+                        planner.assert_not_called()
+
+                    self.assertEqual(staged, before)
+
+    def test_each_policy_key_empty_and_unset(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(self.observe([key]), {})
+                self.assertEqual(
+                    self.observe([key + '=']), {key: ''},
+                )
+
+    def test_invalid_json_rejected(self):
+        with (
+            mock.patch.object(
+                worker, 'compose_command',
+                return_value=['docker', 'compose'],
+            ),
+            mock.patch.object(
+                worker, 'docker_prefix',
+                return_value=['docker'],
+            ),
+            mock.patch.object(
+                worker, 'check_output',
+                side_effect=['a' * 64, '{"broken":'],
+            ),
+        ):
+            with self.assertRaises(json.JSONDecodeError):
+                worker.live_share_policy({}, object())
 
 
 if __name__ == '__main__':

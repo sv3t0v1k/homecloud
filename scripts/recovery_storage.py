@@ -68,15 +68,29 @@ def backend_share_policy(service, container_config, image_config):
         raise StorageError('invalid Compose environment for share policy')
     declared = {key: value for key, value in share_policy_values(environment).items() if value is not None}
 
-    entries = container_config.get('Env') or []
-    if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+    entries = container_config.get('Env')
+    if type(entries) is not list:
         raise StorageError('invalid installed environment for share policy')
+
     installed = {}
+    seen = set()
+
     for entry in entries:
+        if type(entry) is not str:
+            raise StorageError('invalid installed environment for share policy')
+
         key, separator, value = entry.partition('=')
-        if key in SHARE_POLICY_KEYS:
-            if not separator or key in installed:
-                raise StorageError('ambiguous installed share policy')
+
+        if key not in SHARE_POLICY_KEYS:
+            continue
+
+        if key in seen:
+            raise StorageError('ambiguous installed share policy')
+        seen.add(key)
+
+        # Match Docker Config.Env semantics and the update worker.
+        # Bare keys are unset; explicit empty values are not.
+        if separator:
             installed[key] = value
 
     if source != declared or source != installed:
