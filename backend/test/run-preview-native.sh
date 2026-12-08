@@ -67,7 +67,7 @@ docker run -d --name "$WORKER" --network none --read-only --user 1001:65533 \
   --mount "type=volume,source=$VOLUME,target=/run/homecloud-preview" \
   --entrypoint node "$RUNTIME" dist/previews/isolated-preview/worker.js >/dev/null
 attempt=0
-until docker exec "$WORKER" node -e "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)" >/dev/null 2>&1; do
+until docker exec "$WORKER" node dist/previews/isolated-preview/healthcheck.js >/dev/null 2>&1; do
   attempt=$((attempt+1)); [ "$attempt" -lt 30 ] || { docker logs "$WORKER"; exit 1; }; sleep 1
 done
 docker inspect "$WORKER" --format 'sandbox: user={{.Config.User}} network={{.HostConfig.NetworkMode}} rootfsRO={{.HostConfig.ReadonlyRootfs}} caps={{json .HostConfig.CapDrop}} security={{json .HostConfig.SecurityOpt}} cpu={{.HostConfig.NanoCpus}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}} pids={{.HostConfig.PidsLimit}}'

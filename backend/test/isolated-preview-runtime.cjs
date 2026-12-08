@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const net = require('node:net');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
+const { checkPreviewHealth } = require('../dist/previews/isolated-preview/healthcheck');
 const { renderIsolatedPreview } = require('../dist/previews/isolated-preview/client');
 const { startPreviewWorker } = require('../dist/previews/isolated-preview/worker');
 const socketPath = '/run/homecloud-preview/worker.sock';
@@ -40,6 +41,7 @@ test('запускает реальный worker с приватным Unix sock
   const stat = await fs.stat(socketPath);
   assert.equal(stat.isSocket(), true);
   assert.equal(stat.mode & 0o777, 0o600);
+  await checkPreviewHealth();
 });
 for (const format of ['png', 'mp4', 'webm']) {
   test(`${format} → ограниченный декодируемый PNG через IPC`, async () => {
@@ -582,6 +584,8 @@ test('две активные работы и восемь ожидающих о
       socket.write(Buffer.from('HCP1'));
       sockets.push(socket);
     }
+    // Health отвечает, даже когда десять media jobs заняты.
+    await checkPreviewHealth();
     const response = await exchange(packet(fixture('png')));
     assert.ok(response.length === 0 || response.readUInt32BE(4) === 0);
   } finally {
@@ -640,6 +644,112 @@ test('реально остановленный SIGSTOP decoder убиваетс
   assert.ok(Date.now() - started > 8000 && Date.now() - started < 12000);
   await renderIsolatedPreview(fixture('png'));
 });
+test('healthcheck проверяет точный IPC-ответ и закрывает соединения', async () => {
+  await worker.close(); worker = undefined;
+
+  try {
+    await assert.rejects(checkPreviewHealth());
+
+    const valid = Buffer.from('HCA1\0\0\0\0');
+
+    for (const response of [
+      null,
+      Buffer.from('HCR1\0\0\0\0'),
+      valid.subarray(0, 7),
+      Buffer.concat([valid, Buffer.from('extra')]),
+    ]) {
+      const sockets = new Set();
+      const server = net.createServer({ allowHalfOpen: true }, socket => {
+        sockets.add(socket);
+        socket.on('error', () => {});
+        socket.once('close', () => sockets.delete(socket));
+        socket.on('data', () => {});
+        socket.on('end', () => {
+          if (response !== null) socket.end(response);
+        });
+      });
+
+      await new Promise(resolve => server.listen(socketPath, resolve));
+
+      try {
+        await assert.rejects(checkPreviewHealth());
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        await new Promise(resolve => server.close(resolve));
+      }
+    }
+
+    worker = await startPreviewWorker();
+
+    for (const invalid of [
+      Buffer.from('HCH1\0\0\0\1x'),
+      Buffer.from('HCH1\0\0\0\0extra'),
+      Buffer.from('HCH1\0\0\0'),
+    ]) {
+      assert.equal((await exchange(invalid)).length, 0);
+    }
+
+    const count = async () => (await fs.readdir('/proc/self/fd')).length;
+    await checkPreviewHealth();
+    await new Promise(resolve => setImmediate(resolve));
+    const baseline = await count();
+
+    for (let index = 0; index < 30; index++) {
+      await checkPreviewHealth();
+    }
+
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (await count() <= baseline) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(await count() <= baseline);
+    await cleaned();
+  } finally {
+    if (!worker) worker = await startPreviewWorker();
+  }
+});
+
+test('healthcheck отвергает зависший listener и оставшийся socket inode', { timeout: 15000 }, async () => {
+  await worker.close(); worker = undefined;
+
+  const child = spawn(
+    process.execPath,
+    ['/app/dist/previews/isolated-preview/worker.js'],
+    { stdio: 'ignore' },
+  );
+
+  const exited = new Promise(resolve => child.once('exit', resolve));
+
+  try {
+    let ready = false;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        await checkPreviewHealth();
+        ready = true;
+        break;
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }
+    assert.ok(ready);
+
+    assert.equal(child.kill('SIGSTOP'), true);
+    assert.ok((await fs.stat(socketPath)).isSocket());
+
+    await assert.rejects(checkPreviewHealth());
+
+    assert.equal(child.kill('SIGKILL'), true);
+    await exited;
+
+    assert.ok((await fs.stat(socketPath)).isSocket());
+    await assert.rejects(checkPreviewHealth());
+  } finally {
+    child.kill('SIGKILL');
+    await exited;
+    worker = await startPreviewWorker();
+  }
+});
+
 test('клиент отклоняет неверную версию, размер и неполный PNG от скомпрометированного worker', async () => {
   await worker.close(); worker = undefined;
   const valid = fixture('png');

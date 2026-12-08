@@ -154,7 +154,7 @@ def check_qualified_refs(previous, candidate, lock):
 
 PREVIEW_ROLE = 'preview-worker'
 PREVIEW_TARGET = '/run/homecloud-preview'
-PREVIEW_HEALTH = ['CMD', 'node', '-e', "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)"]
+PREVIEW_HEALTH = ['CMD', 'node', 'dist/previews/isolated-preview/healthcheck.js']
 PREVIEW_TMPFS = '/tmp:rw,noexec,nosuid,nodev,size=33554432,mode=700,uid=1001,gid=65533'
 
 
@@ -200,6 +200,14 @@ def preview_inspect(item, backend_image):
     require(config.get('Image') == backend_image and config.get('User') == '1001:65533'
             and config.get('Entrypoint') == ['node', 'dist/previews/isolated-preview/worker.js']
             and config.get('Cmd') in ([], None), code)
+    health = config.get('Healthcheck')
+    require(type(health) is dict
+            and health.get('Test') == PREVIEW_HEALTH
+            and health.get('Interval') == 5000000000
+            and health.get('Timeout') == 3000000000
+            and health.get('Retries') == 5
+            and health.get('StartPeriod', 0) == 0
+            and not health.get('Disable', False), code)
     permitted = {'PATH', 'HOSTNAME', 'HOME', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'LANG'}
     entries = config.get('Env', [])
     require(isinstance(entries, list) and all(isinstance(v, str) and '=' in v for v in entries), code)

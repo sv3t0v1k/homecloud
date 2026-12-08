@@ -48,6 +48,19 @@ class PreviewTransitionTests(unittest.TestCase):
         with self.assertRaises(compatibility.Incompatible):
             self.check(preview_transition_supported=True)
 
+    def test_rejects_passive_or_replaced_healthcheck(self):
+        for command in (
+            ['CMD', 'true'],
+            ['NONE'],
+            ['CMD', 'node', '-e', 'process.exit(0)'],
+            ['CMD', 'node', '-e',
+             "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)"],
+        ):
+            with self.subTest(command=command):
+                self.new['services']['preview-worker']['healthcheck']['test'] = command
+                with self.assertRaises(compatibility.Incompatible):
+                    self.check(preview_transition_supported=True)
+
     def test_rejects_sandbox_and_secret_mutations(self):
         original = copy.deepcopy(self.new)
         mutations = {
@@ -136,7 +149,13 @@ class EffectivePreviewTests(unittest.TestCase):
         item = {
             'Config': {'User': '1001:65533', 'Image': 'backend@sha256:' + 'a' * 64,
                        'Entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'],
-                       'Cmd': [], 'Env': ['NODE_ENV=production', 'PATH=/usr/bin']},
+                       'Cmd': [], 'Env': ['NODE_ENV=production', 'PATH=/usr/bin'],
+                       'Healthcheck': {
+                           'Test': compatibility.PREVIEW_HEALTH,
+                           'Interval': 5000000000,
+                           'Timeout': 3000000000,
+                           'Retries': 5,
+                       }},
             'HostConfig': {'NetworkMode': 'none', 'ReadonlyRootfs': True,
                            'CapDrop': ['ALL'], 'CapAdd': None, 'SecurityOpt': ['no-new-privileges:true'],
                            'Memory': 268435456, 'MemorySwap': 268435456, 'NanoCpus': 1000000000, 'PidsLimit': 32,
@@ -147,6 +166,15 @@ class EffectivePreviewTests(unittest.TestCase):
         compatibility.preview_inspect(item, item['Config']['Image'])
         for group, key, value in [
             ('Config', 'User', '0'), ('Config', 'Env', ['DATABASE_URL=secret']),
+            ('Config', 'Healthcheck', None),
+            ('Config', 'Healthcheck', {'Test': ['NONE']}),
+            ('Config', 'Healthcheck', {'Test': ['CMD', 'true']}),
+            ('Config', 'Healthcheck', {
+                'Test': compatibility.PREVIEW_HEALTH,
+                'Interval': 5000000000,
+                'Timeout': 30000000000,
+                'Retries': 5,
+            }),
             ('Config', 'Entrypoint', ['sh']), ('HostConfig', 'NanoCpus', 2000000000),
             ('HostConfig', 'CapAdd', ['SYS_ADMIN']), ('HostConfig', 'SecurityOpt', ['seccomp:unconfined']),
             ('HostConfig', 'Tmpfs', {}), ('HostConfig', 'NetworkMode', 'host'),

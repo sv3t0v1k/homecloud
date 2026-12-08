@@ -3,6 +3,7 @@ export const PREVIEW_SOCKET = "/run/homecloud-preview/worker.sock";
 export const INPUT_LIMIT = 5 * 1024 * 1024;
 export const OUTPUT_LIMIT = 1024 * 1024;
 export const DEADLINE_MS = 10_000;
+export const HEALTH_DEADLINE_MS = 1_500;
 export const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 const crcTable = Array.from({ length: 256 }, (_, value) => {
@@ -20,7 +21,7 @@ export function exactBytes(data: Buffer, offset: number, expected: string): bool
   return data.subarray(offset, offset + expected.length).equals(Buffer.from(expected, "ascii"));
 }
 
-export function previewHeader(magic: "HCP1" | "HCR1", length: number): Buffer {
+export function previewHeader(magic: "HCP1" | "HCR1" | "HCH1" | "HCA1", length: number): Buffer {
   const header = Buffer.alloc(8);
   header.write(magic, 0, "ascii");
   header.writeUInt32BE(length, 4);

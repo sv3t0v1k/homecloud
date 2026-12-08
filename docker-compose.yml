@@ -106,7 +106,7 @@ services:
     restart: unless-stopped
     init: true
     healthcheck:
-      test: [CMD, node, -e, "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)"]
+      test: [CMD, node, dist/previews/isolated-preview/healthcheck.js]
       interval: 5s
       timeout: 3s
       retries: 5
