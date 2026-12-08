@@ -4,7 +4,7 @@ export interface SearchFile {
   parentId: number | null
   size: string | number
   mimeType: string | null
-  contentGeneration?: string | null
+  previewVersion?: string | null
   isStarred: boolean
   createdAt: string
   updatedAt: string

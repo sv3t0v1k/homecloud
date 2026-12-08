@@ -431,3 +431,202 @@ for(const scenario of ['cold-one','warm-one','warm-many']){
     }
   });
 }
+
+
+// L-01-R01: authenticated HTTP metadata boundary.
+test('L-01-R01: HTTP каталог и поиск передают новое поколение same-size PNG',{
+  timeout:30000,
+},async()=>{
+  const { FilesController } = require('../dist/files/files.controller');
+  const { FilesService } = require('../dist/files/files.service');
+  const { FolderEntity } = require('../dist/entities/folder.entity');
+  const { omitPreviewIdentity } = require('../dist/common/preview-response');
+  const { TransformInterceptor } = require('../dist/common/interceptors/transform.interceptor');
+  const sharp = require('sharp');
+
+  // PNG без сжатия: разные пиксели, одинаковая длина.
+  const makePng = rgb => sharp({
+    create:{
+      width:64,
+      height:48,
+      channels:3,
+      background:rgb,
+    },
+  }).png({compressionLevel:0}).toBuffer();
+
+  const first = await makePng({r:255,g:0,b:0});
+  const second = await makePng({r:0,g:0,b:255});
+
+  assert.equal(first.length,second.length);
+  assert.notDeepEqual(first,second);
+
+  const entry=await file(first);
+
+  const filesService=new FilesService(
+    db.getRepository(FileEntity),
+    db.getRepository(FolderEntity),
+    storage,
+    {},
+  );
+
+  const module=await Test.createTestingModule({
+    controllers:[FilesController],
+    providers:[
+      {provide:FilesService,useValue:filesService},
+      {provide:StorageService,useValue:storage},
+      {provide:JwtService,useValue:jwt},
+      {provide:JwtStrategy,useValue:app.get(JwtStrategy)},
+      JwtGuard,
+    ],
+  }).compile();
+
+  const metadataApp=module.createNestApplication({logger:false});
+
+  try{
+    metadataApp.set('json replacer',omitPreviewIdentity);
+    metadataApp.useGlobalInterceptors(new TransformInterceptor());
+    metadataApp.setGlobalPrefix('api/v1');
+
+    await metadataApp.listen(0,'127.0.0.1');
+
+    const base=await metadataApp.getUrl();
+
+    const routes=[
+      '/files',
+      '/files/search?q='+encodeURIComponent(entry.name),
+      '/files?search='+encodeURIComponent(entry.name),
+    ];
+
+    const read=async(route,bearer=token)=>{
+      const response=await fetch(base+'/api/v1'+route,{
+        headers:bearer?{Authorization:`Bearer ${bearer}`}:{},
+        signal:AbortSignal.timeout(5000),
+      });
+
+      assert.equal(response.status,bearer?200:401);
+
+      if(!bearer)return [];
+
+      const body=await response.json();
+
+      assert.equal(body.success,true);
+
+      const rows=Array.isArray(body.data)
+        ?body.data:body.data.files;
+
+      assert.ok(Array.isArray(rows));
+
+      const json=JSON.stringify(body);
+
+      for(const field of [
+        'contentGeneration',
+        'contentSha256',
+        'contentSize',
+        'previewBinding',
+        'previewVisibilityVersion',
+      ]){
+        assert.ok(!json.includes('"'+field+'"'),field);
+      }
+
+      if(route!=='/files'){
+        for(const field of [
+          'storagePath',
+          'storageLocationId',
+          'relativeObjectKey',
+          'userId',
+        ]){
+          assert.ok(!json.includes('"'+field+'"'),field);
+        }
+      }
+
+      return rows;
+    };
+
+    const readEntry=async route=>{
+      const rows=await read(route);
+      const result=rows.find(row=>row.id===entry.id);
+
+      assert.ok(result);
+
+      return {
+        id:result.id,
+        name:result.name,
+        size:result.size,
+        mimeType:result.mimeType,
+        updatedAt:result.updatedAt,
+        previewVersion:result.previewVersion,
+      };
+    };
+
+    // Legacy null перед первым admission.
+    const legacy=await Promise.all(routes.map(readEntry));
+
+    for(const result of legacy){
+      assert.equal(result.previewVersion,null);
+    }
+
+    const oldPng=await png(await request(entry.id));
+
+    const before=await Promise.all(routes.map(readEntry));
+
+    const [oldRow]=await db.query(
+      'SELECT "contentGeneration" FROM files WHERE id=$1',
+      [entry.id],
+    );
+
+    assert.match(oldRow.contentGeneration,/^[0-9a-f-]{36}$/i);
+
+    for(const result of before){
+      assert.equal(
+        result.previewVersion,
+        oldRow.contentGeneration,
+      );
+    }
+
+    // Штатный trigger меняет поколение при замене объекта.
+    // updatedAt, размер, имя, ID и MIME не меняем.
+    const replacement=path.join(root,crypto.randomUUID());
+
+    fs.writeFileSync(replacement,second,{mode:0o600});
+
+    await db.query(
+      'UPDATE files SET "storagePath"=$1,"relativeObjectKey"=$2 WHERE id=$3',
+      [replacement,path.basename(replacement),entry.id],
+    );
+
+    const [newRow]=await db.query(
+      'SELECT "contentGeneration" FROM files WHERE id=$1',
+      [entry.id],
+    );
+
+    assert.match(newRow.contentGeneration,/^[0-9a-f-]{36}$/i);
+
+    assert.notEqual(
+      newRow.contentGeneration,
+      oldRow.contentGeneration,
+    );
+
+    const after=await Promise.all(routes.map(readEntry));
+
+    for(let i=0;i<routes.length;i++){
+      assert.deepEqual(after[i],{
+        ...before[i],
+        previewVersion:newRow.contentGeneration,
+      });
+
+      const foreign=await read(routes[i],foreignToken);
+
+      assert.ok(!foreign.some(row=>row.id===entry.id));
+
+      await read(routes[i],null);
+    }
+
+    const newPng=await png(await request(entry.id));
+
+    assert.notDeepEqual(newPng,oldPng);
+
+    console.log('L01_R01_NATIVE_HTTP_CONTRACT_PASS');
+  }finally{
+    await metadataApp.close();
+  }
+});

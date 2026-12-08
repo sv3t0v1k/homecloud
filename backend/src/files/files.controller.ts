@@ -110,6 +110,18 @@ class MoveFileDto {
   targetParentId?: number;
 }
 
+// Публичная версия предпросмотра, не являющаяся разрешением
+// на доступ к содержимому. Внутренние поля по-прежнему
+// удаляются глобальным omitPreviewIdentity.
+function withPreviewVersion<T extends {
+  contentGeneration?: string | null;
+}>(file: T) {
+  return {
+    ...file,
+    previewVersion: file.contentGeneration ?? null,
+  };
+}
+
 @Controller("files")
 @UseGuards(JwtGuard)
 export class FilesController {
@@ -133,7 +145,7 @@ export class FilesController {
         parentId === undefined
           ? undefined
           : searchPageNumber(parentId, 0, 2147483647, 1);
-      return this.filesService.findAll(
+      const files = await this.filesService.findAll(
         userId,
         parent,
         query,
@@ -141,9 +153,13 @@ export class FilesController {
         searchPageNumber(limitRaw, 20, 50, 1),
         searchPageNumber(offsetRaw, 0, 10000),
       );
+      return files.map(file => withPreviewVersion(file));
     }
     const parentIdNum = parentId ? parseInt(parentId, 10) : undefined;
-    return this.filesService.findAll(userId, parentIdNum, search);
+    const files = await this.filesService.findAll(
+      userId, parentIdNum, search,
+    );
+    return files.map(file => withPreviewVersion(file));
   }
 
   @Get("folders")
@@ -241,7 +257,13 @@ export class FilesController {
     const query = searchQuery(q);
     const limit = searchPageNumber(limitRaw, 20, 50, 1);
     const offset = searchPageNumber(offsetRaw, 0, 10000);
-    return this.filesService.search(req.user.userId, query, limit, offset);
+    const result = await this.filesService.search(
+      req.user.userId, query, limit, offset,
+    );
+    return {
+      ...result,
+      files: result.files.map(file => withPreviewVersion(file)),
+    };
   }
 
   @Get("storage-info")

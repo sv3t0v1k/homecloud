@@ -9,6 +9,8 @@ import { tokenStorage } from '../auth/tokenStorage'
 import type { FileItem } from '../types/files'
 import { pngBytes } from './previewFixtures.test-support'
 import { PreviewModal } from './PreviewModal'
+import { getFolderContents } from './api'
+import { searchFiles } from './searchApi'
 import { getFilePreview, previewImageBlob, previewVideoBlob } from './preview'
 
 describe('file preview API', () => {
@@ -185,21 +187,49 @@ describe('PreviewModal', () => {
         content: { type: 'Buffer', data: pngBytes() },
       }
 
+      const originalMetadata = {
+        ...file(91, 'same-file', type === 'image' ? 'image/png' : 'video/mp4'),
+        previewVersion: '00000000-0000-4000-8000-000000000001',
+      }
+
+      let metadata = originalMetadata
+
       apiClient.defaults.adapter = async config => {
+        // JSON wire contract: contentGeneration отсутствует.
+        const files = JSON.parse(JSON.stringify([metadata]))
+
+        if (config.url === '/files/folders') {
+          return ok(config, [])
+        }
+
+        if (config.url === '/files') {
+          return ok(config, files)
+        }
+
+        if (config.url === '/files/search') {
+          return ok(config, {
+            files, folders: [], limit: 20, offset: 0, hasMore: false,
+          })
+        }
+
+        if (config.url !== '/previews/91') {
+          throw new Error(`Unexpected request: ${config.url}`)
+        }
+
         if (++calls === 1) oldSignal = config.signal as AbortSignal
         else await hold
+
         return ok(config, payload)
       }
 
-      const original = {
-        ...file(91, 'same-file', type === 'image' ? 'image/png' : 'video/mp4'),
-        contentGeneration: '00000000-0000-4000-8000-000000000001',
-      }
+      const readMetadata = async () => type === 'image'
+        ? (await getFolderContents()).files[0]
+        : (await searchFiles('same-file')).files[0]
 
-      const replacement = {
-        ...original,
-        contentGeneration: '00000000-0000-4000-8000-000000000002',
-      }
+      const original = await readMetadata()
+
+      expect(original.previewVersion).toBe(originalMetadata.previewVersion)
+      expect(original).not.toHaveProperty('contentGeneration')
 
       const onClose = vi.fn()
 
@@ -226,6 +256,20 @@ describe('PreviewModal', () => {
 
         expect(calls).toBe(1)
         expect(revokeObjectURL).not.toHaveBeenCalled()
+
+        metadata = {
+          ...originalMetadata,
+          previewVersion: '00000000-0000-4000-8000-000000000002',
+        }
+
+        const replacement = await readMetadata()
+
+        expect(replacement).toEqual({
+          ...original,
+          previewVersion: metadata.previewVersion,
+        })
+
+        expect(replacement).not.toHaveProperty('contentGeneration')
 
         // Старый selection/siblings не должен перекрывать latestFiles.
         view.rerender(<PreviewModal
@@ -286,12 +330,12 @@ describe('PreviewModal', () => {
 
     const original = {
       ...file(92, 'same.png', 'image/png'),
-      contentGeneration: '00000000-0000-4000-8000-000000000001',
+      previewVersion: '00000000-0000-4000-8000-000000000001',
     }
 
     const replacement = {
       ...original,
-      contentGeneration: '00000000-0000-4000-8000-000000000002',
+      previewVersion: '00000000-0000-4000-8000-000000000002',
     }
 
     const view = render(<PreviewModal

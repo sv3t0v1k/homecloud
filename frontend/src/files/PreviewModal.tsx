@@ -11,7 +11,7 @@ import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 
 export type PreviewFile = Pick<FileItem, 'id' | 'name'> &
-  Partial<Pick<FileItem, 'mimeType' | 'size' | 'updatedAt' | 'contentGeneration'>>
+  Partial<Pick<FileItem, 'mimeType' | 'size' | 'updatedAt' | 'previewVersion'>>
 
 type PreviewState =
   | { status: 'loading' }
@@ -282,7 +282,7 @@ export function PreviewModal({
     current.mimeType,
     current.name,
     current.size,
-    current.contentGeneration,
+    current.previewVersion,
     current.updatedAt,
     attempt,
   ])
