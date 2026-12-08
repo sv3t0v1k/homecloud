@@ -1,12 +1,16 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, CanceledError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { apiClient } from '../api/client'
+import { tokenStorage } from '../auth/tokenStorage'
 import type { FileItem } from '../types/files'
+import { pngBytes } from './previewFixtures.test-support'
 import { PreviewModal } from './PreviewModal'
+import { getFolderContents } from './api'
+import { searchFiles } from './searchApi'
 import { getFilePreview, previewImageBlob, previewVideoBlob } from './preview'
 
 describe('file preview API', () => {
@@ -31,20 +35,35 @@ describe('file preview API', () => {
 
   it('converts the backend Buffer JSON shape without changing its MIME type', async () => {
     const blob = previewImageBlob({
-      type: 'image', mimeType: 'image/png', content: { type: 'Buffer', data: [1, 2, 255] },
+      type: 'image', mimeType: 'image/png', content: { type: 'Buffer', data: pngBytes() },
     })
 
     expect(blob.type).toBe('image/png')
-    expect(blob.size).toBe(3)
+    expect(blob.size).toBe(pngBytes().length)
+  })
+
+  it.each([
+    ['wrong MIME', 'image/svg+xml', pngBytes()],
+    ['truncated signature', 'image/png', [137, 80, 78, 71]],
+    ['non integer', 'image/png', [...pngBytes().slice(0, -1), 1.5]],
+    ['wrapped byte', 'image/png', [...pngBytes().slice(0, -1), 256]],
+    ['negative byte', 'image/png', [...pngBytes().slice(0, -1), -1]],
+    ['sparse bytes', 'image/png', (() => { const data = pngBytes(); delete data[9]; return data })()],
+    ['oversized bytes', 'image/png', new Array(1024 * 1024 + 1).fill(0)],
+    ['oversized width', 'image/png', pngBytes().map((byte, index) => index === 18 ? 3 : byte)],
+    ['zero width', 'image/png', pngBytes().map((byte, index) => index === 19 ? 0 : byte)],
+  ])('rejects unsafe PNG DTO: %s', (_label, mimeType, data) => {
+    expect(() => previewImageBlob({ type: 'image', mimeType, content: { type: 'Buffer', data } })).toThrow(TypeError)
+    expect(() => previewVideoBlob({ type: 'video', mimeType, content: { type: 'Buffer', data } })).toThrow(TypeError)
   })
 
   it('converts the backend Buffer JSON shape for video preview', async () => {
     const blob = previewVideoBlob({
-      type: 'video', mimeType: 'image/png', content: { type: 'Buffer', data: [137, 80, 78, 71] },
+      type: 'video', mimeType: 'image/png', content: { type: 'Buffer', data: pngBytes() },
     })
 
     expect(blob.type).toBe('image/png')
-    expect(blob.size).toBe(4)
+    expect(blob.size).toBe(pngBytes().length)
   })
 })
 
@@ -124,7 +143,7 @@ describe('PreviewModal', () => {
 
   it('creates one image object URL and revokes it on close/unmount', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'image', content: { type: 'Buffer', data: [137, 80, 78, 71] }, mimeType: 'image/png',
+      type: 'image', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
     })
     const view = render(<PreviewModal file={file(4, 'photo.png', 'image/png')} onClose={() => undefined} />)
 
@@ -150,9 +169,266 @@ describe('PreviewModal', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
   })
 
+  it.each(['image', 'video'] as const)(
+    'L-01: reloads a completed %s when only content generation changes',
+    async type => {
+      createObjectURL
+        .mockReturnValueOnce('blob:old-generation')
+        .mockReturnValueOnce('blob:new-generation')
+
+      let calls = 0
+      let oldSignal: AbortSignal | undefined
+      let release!: () => void
+
+      const hold = new Promise<void>(resolve => { release = resolve })
+      const payload = {
+        type,
+        mimeType: 'image/png',
+        content: { type: 'Buffer', data: pngBytes() },
+      }
+
+      const originalMetadata = {
+        ...file(91, 'same-file', type === 'image' ? 'image/png' : 'video/mp4'),
+        previewVersion: '00000000-0000-4000-8000-000000000001',
+      }
+
+      let metadata = originalMetadata
+
+      apiClient.defaults.adapter = async config => {
+        // JSON wire contract: contentGeneration отсутствует.
+        const files = JSON.parse(JSON.stringify([metadata]))
+
+        if (config.url === '/files/folders') {
+          return ok(config, [])
+        }
+
+        if (config.url === '/files') {
+          return ok(config, files)
+        }
+
+        if (config.url === '/files/search') {
+          return ok(config, {
+            files, folders: [], limit: 20, offset: 0, hasMore: false,
+          })
+        }
+
+        if (config.url !== '/previews/91') {
+          throw new Error(`Unexpected request: ${config.url}`)
+        }
+
+        if (++calls === 1) oldSignal = config.signal as AbortSignal
+        else await hold
+
+        return ok(config, payload)
+      }
+
+      const readMetadata = async () => type === 'image'
+        ? (await getFolderContents()).files[0]
+        : (await searchFiles('same-file')).files[0]
+
+      const original = await readMetadata()
+
+      expect(original.previewVersion).toBe(originalMetadata.previewVersion)
+      expect(original).not.toHaveProperty('contentGeneration')
+
+      const onClose = vi.fn()
+
+      const view = render(<PreviewModal
+        file={original}
+        siblings={[original]}
+        latestFiles={[original]}
+        onClose={onClose}
+      />)
+
+      try {
+        expect(await screen.findByRole('img'))
+          .toHaveAttribute('src', 'blob:old-generation')
+
+        fireEvent.load(screen.getByRole('img'))
+
+        // Новый объект с прежними примитивными полями не создаёт запрос.
+        view.rerender(<PreviewModal
+          file={{ ...original }}
+          siblings={[{ ...original }]}
+          latestFiles={[{ ...original }]}
+          onClose={onClose}
+        />)
+
+        expect(calls).toBe(1)
+        expect(revokeObjectURL).not.toHaveBeenCalled()
+
+        metadata = {
+          ...originalMetadata,
+          previewVersion: '00000000-0000-4000-8000-000000000002',
+        }
+
+        const replacement = await readMetadata()
+
+        expect(replacement).toEqual({
+          ...original,
+          previewVersion: metadata.previewVersion,
+        })
+
+        expect(replacement).not.toHaveProperty('contentGeneration')
+
+        // Старый selection/siblings не должен перекрывать latestFiles.
+        view.rerender(<PreviewModal
+          file={original}
+          siblings={[original]}
+          latestFiles={[replacement]}
+          onClose={onClose}
+        />)
+
+        expect(oldSignal?.aborted).toBe(true)
+        expect(revokeObjectURL).toHaveBeenCalledWith('blob:old-generation')
+        expect(screen.queryByRole('img')).not.toBeInTheDocument()
+
+        expect(screen.getByRole('status'))
+          .toHaveTextContent('Загружаем предпросмотр')
+
+        await waitFor(() => expect(calls).toBe(2))
+
+        release()
+
+        expect(await screen.findByRole('img'))
+          .toHaveAttribute('src', 'blob:new-generation')
+
+        expect(onClose).not.toHaveBeenCalled()
+
+        view.unmount()
+
+        expect(revokeObjectURL.mock.calls).toEqual([
+          ['blob:old-generation'],
+          ['blob:new-generation'],
+        ])
+      } finally {
+        release()
+      }
+    },
+  )
+
+  it('L-01: ignores a late response from the previous generation', async () => {
+    let calls = 0
+    let oldSignal: AbortSignal | undefined
+    let release!: () => void
+
+    const hold = new Promise<void>(resolve => { release = resolve })
+
+    apiClient.defaults.adapter = async config => {
+      if (++calls === 1) {
+        oldSignal = config.signal as AbortSignal
+        // Намеренно возвращаем результат даже после abort.
+        await hold
+      }
+
+      return ok(config, {
+        type: 'image',
+        mimeType: 'image/png',
+        content: { type: 'Buffer', data: pngBytes() },
+      })
+    }
+
+    const original = {
+      ...file(92, 'same.png', 'image/png'),
+      previewVersion: '00000000-0000-4000-8000-000000000001',
+    }
+
+    const replacement = {
+      ...original,
+      previewVersion: '00000000-0000-4000-8000-000000000002',
+    }
+
+    const view = render(<PreviewModal
+      file={original}
+      onClose={() => undefined}
+    />)
+
+    try {
+      await waitFor(() => expect(calls).toBe(1))
+
+      view.rerender(<PreviewModal
+        file={replacement}
+        onClose={() => undefined}
+      />)
+
+      expect(oldSignal?.aborted).toBe(true)
+
+      const latestImage = await screen.findByRole('img')
+
+      expect(calls).toBe(2)
+      expect(createObjectURL).toHaveBeenCalledOnce()
+
+      await act(async () => {
+        release()
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+
+      expect(screen.getByRole('img')).toBe(latestImage)
+      expect(createObjectURL).toHaveBeenCalledOnce()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    } finally {
+      release()
+    }
+  })
+
+  it('L-01: uses updatedAt for legacy files without a content generation', async () => {
+    let calls = 0
+
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'text',
+      mimeType: 'text/plain',
+      content: `revision ${++calls}`,
+    })
+
+    const original = file(93, 'legacy.txt')
+
+    const view = render(<PreviewModal
+      file={original}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByText('revision 1')).toBeInTheDocument()
+
+    view.rerender(<PreviewModal
+      file={{ ...original, updatedAt: '2026-01-02T00:00:00Z' }}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByText('revision 2')).toBeInTheDocument()
+    expect(screen.queryByText('revision 1')).not.toBeInTheDocument()
+    expect(calls).toBe(2)
+  })
+
+  it('revokes a completed private preview immediately when the owner changes', async () => {
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
+    })
+    render(<PreviewModal file={file(42, 'private.mp4', 'video/mp4')} onClose={() => undefined} />)
+    await screen.findByRole('img', { name: 'Предпросмотр: private.mp4' })
+    act(() => { tokenStorage.setIfCurrent({ accessToken: 'rotated', refreshToken: 'rotated' }, tokenStorage.getEpoch()) })
+    expect(screen.getByRole('img')).toBeInTheDocument()
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+    act(() => tokenStorage.clear())
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
+    expect(screen.getByRole('alert')).toHaveTextContent('Сеанс завершён')
+  })
+
+  it('aborts an in-flight preview immediately on owner change', async () => {
+    let signal: AbortSignal | undefined
+    apiClient.defaults.adapter = async config => {
+      signal = config.signal as AbortSignal
+      return await new Promise<AxiosResponse>(() => undefined)
+    }
+    render(<PreviewModal file={file(42, 'private.mp4', 'video/mp4')} onClose={() => undefined} />)
+    await waitFor(() => expect(signal).toBeDefined())
+    act(() => tokenStorage.clear())
+    expect(signal?.aborted).toBe(true)
+  })
+
   it('creates one video object URL and renders img for video preview', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'video', content: { type: 'Buffer', data: [137, 80, 78, 71] }, mimeType: 'image/png',
+      type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
     })
     const view = render(<PreviewModal file={file(42, 'clip.mp4', 'video/mp4')} onClose={() => undefined} />)
 
@@ -170,7 +446,7 @@ describe('PreviewModal', () => {
   it('leaves the loading state when the image cannot be displayed', async () => {
     apiClient.defaults.adapter = async config => ok(config, {
       type: 'image',
-      content: { type: 'Buffer', data: [1, 2, 3] },
+      content: { type: 'Buffer', data: pngBytes() },
       mimeType: 'image/png',
     })
 
@@ -382,7 +658,7 @@ describe('PreviewModal', () => {
 
   it('zooms an image with toolbar buttons and resets to fit', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'image', content: { type: 'Buffer', data: [137, 80, 78, 71] }, mimeType: 'image/png',
+      type: 'image', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
     })
     const user = userEvent.setup()
     render(<PreviewModal file={file(33, 'photo.png', 'image/png')} onClose={() => undefined} />)

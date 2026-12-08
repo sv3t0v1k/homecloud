@@ -26,3 +26,4 @@ coverage
 .next
 *.log
 native/*.node
+native/preview-decoder

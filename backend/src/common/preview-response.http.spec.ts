@@ -27,14 +27,14 @@ describe("HTTP: изоляция метаданных предпросмотра
   };
 
   const identity = {
-    contentGeneration: "generation",
+    contentGeneration: "00000000-0000-4000-8000-000000000001",
     contentSha256: "a".repeat(64),
     contentSize: "100",
     previewBinding: "/storage/internal-preview-object",
     previewVisibilityVersion: "7",
   };
 
-  const file = Object.assign(
+  const file: FileEntity = Object.assign(
     new FileEntity(), visible, identity,
   );
 
@@ -117,6 +117,28 @@ describe("HTTP: изоляция метаданных предпросмотра
     await app?.close();
   });
 
+  it("L-01-R01: legacy каталог и поиск передают null", async () => {
+    file.contentGeneration = null;
+
+    try {
+      const client = request(app.getHttpServer());
+
+      const directory = await client
+        .get("/api/v1/files").expect(200);
+
+      const search = await client
+        .get("/api/v1/files/search?q=photo").expect(200);
+
+      expect(directory.body.data[0].previewVersion).toBeNull();
+      expect(search.body.data.files[0].previewVersion).toBeNull();
+
+      expect(directory.text).not.toContain('"contentGeneration"');
+      expect(search.text).not.toContain('"contentGeneration"');
+    } finally {
+      file.contentGeneration = identity.contentGeneration;
+    }
+  });
+
   it.each([
     ["GET", "/files", 200],
     ["GET", "/files/1", 200],
@@ -148,6 +170,19 @@ describe("HTTP: изоляция метаданных предпросмотра
       "/storage/internal-preview-object",
     );
 
+    if (route === "/files") {
+      expect(response.body.data[0].previewVersion)
+        .toBe(identity.contentGeneration);
+    } else if (route === "/files/search?q=photo") {
+      expect(response.body.data.files[0].previewVersion)
+        .toBe(identity.contentGeneration);
+    } else {
+      // Не добавляем версию в sharing, uploads, trash
+      // или прочие существующие HTTP-контракты.
+      expect(response.text).not.toContain('"previewVersion"');
+    }
+
+    expect(file).not.toHaveProperty("previewVersion");
     expect(file).toMatchObject(identity);
   });
 });

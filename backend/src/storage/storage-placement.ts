@@ -57,10 +57,17 @@ export class StorageRegistry {
     root: string,
     production = false,
     bindings: readonly ApprovedRoot[] = [legacyBinding(root, production)],
+    inheritedLegacyFingerprint?: string,
   ) {
     validateRoot(root);
     this.root = root;
-    this.mounts = new StorageMountRegistry(bindings);
+    this.mounts = new StorageMountRegistry(
+      bindings,
+      inheritedLegacyFingerprint === undefined ? undefined : {
+        id: LEGACY_STORAGE_ID,
+        fingerprint: inheritedLegacyFingerprint,
+      },
+    );
     if (this.mounts.approved(LEGACY_STORAGE_ID).root !== root)
       throw new Error("Legacy root mismatch");
   }

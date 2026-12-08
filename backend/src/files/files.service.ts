@@ -1379,6 +1379,7 @@ export class FilesService {
       mimeType: string | null;
       isStarred: boolean | null;
       shareFileId: number | null;
+      contentGeneration: string | null;
       createdAt: Date;
       updatedAt: Date;
     };
@@ -1412,6 +1413,7 @@ export class FilesService {
                 folder."parentId", NULL::bigint AS size,
                 NULL::varchar AS "mimeType", mirror.id AS "shareFileId",
                 NULL::boolean AS "isStarred",
+                NULL::uuid AS "contentGeneration",
                 folder."createdAt", folder."updatedAt"
          FROM folders folder
          JOIN visible_folders visible ON visible.id = folder.id
@@ -1425,7 +1427,8 @@ export class FilesService {
          UNION ALL
          SELECT 'file' AS kind, file.id, file.name,
                 file."parentId", file.size, file."mimeType",
-                NULL::integer AS "shareFileId", file."isStarred", file."createdAt", file."updatedAt"
+                NULL::integer AS "shareFileId", file."isStarred",
+                file."contentGeneration", file."createdAt", file."updatedAt"
          FROM files file
          WHERE file."userId" = $1 AND NOT file."isDeleted" AND NOT file."isFolder"
            AND (file."parentId" IS NULL OR file."parentId" IN (SELECT id FROM visible_folders))
@@ -1465,6 +1468,7 @@ export class FilesService {
           size: row.size,
           mimeType: row.mimeType,
           isStarred: row.isStarred,
+          contentGeneration: row.contentGeneration ?? null,
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
         })),

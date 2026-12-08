@@ -154,7 +154,7 @@ def check_qualified_refs(previous, candidate, lock):
 
 PREVIEW_ROLE = 'preview-worker'
 PREVIEW_TARGET = '/run/homecloud-preview'
-PREVIEW_HEALTH = ['CMD', 'node', '-e', "if(!require('fs').statSync('/run/homecloud-preview/worker.sock').isSocket())process.exit(1)"]
+PREVIEW_HEALTH = ['CMD', 'node', 'dist/previews/isolated-preview/healthcheck.js']
 PREVIEW_TMPFS = '/tmp:rw,noexec,nosuid,nodev,size=33554432,mode=700,uid=1001,gid=65533'
 
 
@@ -165,7 +165,7 @@ def preview_profile(service, backend_image):
         'entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'], 'command': [],
         'user': '1001:65533', 'read_only': True, 'network_mode': 'none',
         'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
-        'cpus': 1.0, 'mem_limit': 268435456, 'pids_limit': 32,
+        'cpus': 1.0, 'mem_limit': 268435456, 'memswap_limit': 268435456, 'pids_limit': 32,
         'tmpfs': [PREVIEW_TMPFS],
         'volumes': [{'type': 'volume', 'source': 'preview_ipc',
                      'target': PREVIEW_TARGET, 'volume': {}}],
@@ -173,8 +173,9 @@ def preview_profile(service, backend_image):
         'healthcheck': {'test': PREVIEW_HEALTH},
     }
     actual = dict(service)
-    if actual.get('mem_limit') == '268435456':
-        actual['mem_limit'] = 268435456
+    for key in ('mem_limit', 'memswap_limit'):
+        if actual.get(key) == '268435456':
+            actual[key] = 268435456
     if 'healthcheck' in actual:
         actual['healthcheck'] = {k: v for k, v in actual['healthcheck'].items() if k not in HEALTH_TIMING}
     build = actual.pop('build', None)
@@ -199,6 +200,14 @@ def preview_inspect(item, backend_image):
     require(config.get('Image') == backend_image and config.get('User') == '1001:65533'
             and config.get('Entrypoint') == ['node', 'dist/previews/isolated-preview/worker.js']
             and config.get('Cmd') in ([], None), code)
+    health = config.get('Healthcheck')
+    require(type(health) is dict
+            and health.get('Test') == PREVIEW_HEALTH
+            and health.get('Interval') == 5000000000
+            and health.get('Timeout') == 3000000000
+            and health.get('Retries') == 5
+            and health.get('StartPeriod', 0) == 0
+            and not health.get('Disable', False), code)
     permitted = {'PATH', 'HOSTNAME', 'HOME', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'LANG'}
     entries = config.get('Env', [])
     require(isinstance(entries, list) and all(isinstance(v, str) and '=' in v for v in entries), code)
@@ -206,6 +215,7 @@ def preview_inspect(item, backend_image):
     expected = {
         'NetworkMode': 'none', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
         'SecurityOpt': ['no-new-privileges:true'], 'Memory': 268435456,
+        'MemorySwap': 268435456,
         'NanoCpus': 1000000000, 'PidsLimit': 32,
         'PidMode': '', 'IpcMode': 'private', 'CgroupnsMode': 'private',
         'Tmpfs': {'/tmp': PREVIEW_TMPFS.split(':', 1)[1]},

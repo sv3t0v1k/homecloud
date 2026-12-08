@@ -29,11 +29,15 @@ export function FileThumbnail({ fileId }: { fileId: number }) {
     setUrl(null)
     visibleEvictionRetryUsed.current = false
 
+    const clear = () => {
+      objectUrl.current?.release()
+      objectUrl.current = null
+      setUrl(null)
+    }
+    const unsubscribe = tokenStorage.onOwnerChange(clear)
     return () => {
-      if (objectUrl.current) {
-        objectUrl.current.release()
-        objectUrl.current = null
-      }
+      unsubscribe()
+      clear()
     }
   }, [fileId])
 
@@ -173,12 +177,18 @@ export function FileThumbnail({ fileId }: { fileId: number }) {
         })
     }
 
+    const stopForOwnerChange = tokenStorage.onOwnerChange(() => {
+      stopWaiting?.()
+      stopWaiting = null
+      controller.abort()
+    })
     attempt()
 
     // Leaving both observer zones cancels queued or active fetching.
     // A completed thumbnail remains displayed until file unmount/version change.
     return () => {
       mounted = false
+      stopForOwnerChange()
       stopWaiting?.()
       controller.abort()
     }
@@ -196,6 +206,11 @@ export function FileThumbnail({ fileId }: { fileId: number }) {
           aria-hidden="true"
           className="file-thumbnail-image"
           src={url}
+          onError={() => {
+            objectUrl.current?.release()
+            objectUrl.current = null
+            setUrl(null)
+          }}
         />
       ) : (
         <Icon name="image" />

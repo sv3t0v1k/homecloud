@@ -3,21 +3,35 @@ import { chmod, lstat, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { assertPreviewSandbox } from "./sandbox";
 import {
-  assertPreviewPng, DEADLINE_MS, INPUT_LIMIT, OUTPUT_LIMIT,
+  assertPreviewPng, DEADLINE_MS, HEALTH_DEADLINE_MS, INPUT_LIMIT, OUTPUT_LIMIT,
   PREVIEW_SOCKET, previewDemuxer, previewHeader, exactBytes,
 } from "./contract";
 
 const DECODERS = "png,mjpeg,webp,gif,h264,hevc,vp8,vp9,av1,libdav1d,mpeg4";
+// ffprobe открывает codec contexts всех потоков даже с select_streams v:0.
+// FFprobe и FFmpeg открывают аудиоконтексты при анализе контейнера.
+// Выход остаётся строго video-only; аудио исключается из обработки.
+const PROBE_DECODERS = `${DECODERS},aac,opus,vorbis`;
 
-// Только два фиксированных executable. stderr игнорируется: медиа может содержать секретоподобные строки.
+const MAX_SOURCE_WIDTH = 4096;
+const MAX_SOURCE_HEIGHT = 2304;
+const MAX_SOURCE_PIXELS = MAX_SOURCE_WIDTH * MAX_SOURCE_HEIGHT;
+
+// Допустимый кадр проходит без обрезки.
+// Недопустимый размер приводит к отказу до масштабирования.
+export const PREVIEW_FRAME_FILTER =
+  `crop=w='if(between(iw,1,${MAX_SOURCE_WIDTH})*between(ih,1,${MAX_SOURCE_HEIGHT}),iw,0)':h=ih:exact=1,` +
+  "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1";
+
+// Только два фиксированных executable. stderr не сохраняется и не публикуется.
 async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args: string[],
-  limit: number, signal: AbortSignal): Promise<Buffer> {
+  limit: number, signal: AbortSignal, directory: string): Promise<Buffer> {
   if (signal.aborted) throw new Error("Preview unavailable");
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, {
+    const child = spawn("/app/native/preview-decoder", [directory, executable, ...args], {
       cwd: "/tmp", env: { PATH: "/usr/bin:/bin", LANG: "C", HOME: "/tmp" },
       detached: true,
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
     });
     let size = 0;
     let failed = false;
@@ -34,6 +48,9 @@ async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args:
       if (size > limit) stop();
       else if (!failed) chunks.push(chunk);
     });
+    // При -v error даже успешный exit code FFprobe не является
+    // достаточным, если декодер сообщил об ошибке.
+    child.stderr.on("data", () => stop());
     child.on("error", () => { failed = true; });
     // Слот не освобождается до закрытия процесса и всех его pipe.
     child.on("close", code => {
@@ -53,35 +70,39 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
     await writeFile(input, data, { mode: 0o600, flag: "wx" });
     const inputOptions = [
       "-protocol_whitelist", "file", "-format_whitelist", demuxer,
-      "-codec_whitelist", DECODERS, "-probesize", "5242880", "-analyzeduration", "1000000",
-      "-max_alloc", "33554432", "-threads", "1", "-f", demuxer,
+      "-codec_whitelist", PROBE_DECODERS, "-probesize", "5242880", "-analyzeduration", "1000000",
+      "-max_alloc", "33554432",
+      "-max_pixels", String(MAX_SOURCE_PIXELS),
+      "-threads", "1", "-f", demuxer,
     ];
     const metadata = JSON.parse((await command("/usr/bin/ffprobe", [
-      "-v", "error", ...inputOptions, "-select_streams", "v:0",
+      "-v", "error", ...inputOptions,
+      "-select_streams", "v:0",
       "-show_entries", "stream=width,height,codec_name", "-of", "json", input,
-    ], 16 * 1024, signal)).toString("utf8")) as {
+    ], 16 * 1024, signal, directory)).toString("utf8")) as {
       streams?: Array<{ width?: number; height?: number }>;
     };
     const stream = metadata.streams?.[0];
     const width = stream?.width ?? 0;
     const height = stream?.height ?? 0;
     if (!Number.isInteger(width) || !Number.isInteger(height) ||
-      width < 1 || height < 1 || width > 4096 || height > 2304) {
+      width < 1 || height < 1 || width > MAX_SOURCE_WIDTH || height > MAX_SOURCE_HEIGHT) {
       throw new Error("Preview unavailable");
     }
     const output = await command("/usr/bin/ffmpeg", [
       "-nostdin", "-hide_banner", "-v", "error", "-xerror", ...inputOptions,
-      "-max_pixels", "9437184", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
+      "-reinit_filter", "1", "-drop_changed", "0",
+      "-noautorotate", "-an", "-discard:a", "all", "-i", input, "-map", "0:v:0", "-an", "-sn", "-dn",
       "-frames:v", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
-      "-vf", "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1",
+      "-vf", PREVIEW_FRAME_FILTER,
       "-threads", "1", "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
-    ], OUTPUT_LIMIT, signal);
+    ], OUTPUT_LIMIT, signal, directory);
     assertPreviewPng(output);
     return output;
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-type Job = { socket: Socket; controller: AbortController; timer: ReturnType<typeof setTimeout>; running: boolean };
+type Job = { socket: Socket; prefix: Buffer; controller: AbortController; timer: ReturnType<typeof setTimeout>; running: boolean };
 
 export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> {
   await assertPreviewSandbox();
@@ -97,6 +118,7 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
   let closing = false;
   const pending: Job[] = [];
   const jobs = new Set<Job>();
+  const connections = new Set<Socket>();
   const running = new Set<Promise<void>>();
   const schedule = () => {
     while (!closing && active < 2 && pending.length) {
@@ -117,7 +139,7 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
   const serve = async (job: Job): Promise<void> => {
     const { socket, controller } = job;
     try {
-      const data = await receive(socket, controller.signal);
+      const data = await receive(socket, controller.signal, job.prefix);
       const output = await render(data, controller.signal);
       if (!controller.signal.aborted && !socket.destroyed) {
         // Медленный получатель удерживает слот и полный deadline до закрытия IPC.
@@ -131,24 +153,88 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
   const server = createServer({ allowHalfOpen: true }, socket => {
     socket.on("error", () => {});
     socket.pause();
-    if (closing || jobs.size >= 10) { socket.destroy(); return; }
+
+    // Общий предел включает ещё не классифицированные соединения.
+    // Два дополнительных места позволяют проверить listener
+    // при заполненной очереди из десяти media jobs.
+    if (closing || connections.size >= 12) {
+      socket.destroy();
+      return;
+    }
+
+    connections.add(socket);
     const controller = new AbortController();
-    const job: Job = {
-      socket, controller, running: false,
-      timer: setTimeout(() => { controller.abort(); socket.destroy(); }, DEADLINE_MS),
-    };
-    jobs.add(job);
-    socket.on("close", () => {
+    const timer = setTimeout(() => {
       controller.abort();
-      if (!job.running) {
-        clearTimeout(job.timer);
-        const index = pending.indexOf(job);
-        if (index >= 0) pending.splice(index, 1);
-        jobs.delete(job);
-      }
+      socket.destroy();
+    }, DEADLINE_MS);
+
+    socket.once("close", () => {
+      connections.delete(socket);
+      clearTimeout(timer);
+      controller.abort();
     });
-    pending.push(job);
-    schedule();
+
+    const incomplete = () => socket.destroy();
+
+    const classify = () => {
+      // Читается только magic; оставшиеся байты остаются в socket.
+      const prefix = socket.read(4) as Buffer | null;
+      if (!prefix) return;
+
+      socket.off("readable", classify);
+      socket.off("end", incomplete);
+
+      if (closing || controller.signal.aborted) {
+        socket.destroy();
+        return;
+      }
+
+      if (exactBytes(prefix, 0, "HCH1")) {
+        const healthTimer = setTimeout(
+          () => socket.destroy(), HEALTH_DEADLINE_MS,
+        );
+        socket.once("close", () => clearTimeout(healthTimer));
+
+        // Нулевой payload и EOF обязательны.
+        // Служебный запрос не занимает decoder slot.
+        void receive(socket, controller.signal, prefix).then(
+          () => {
+            if (!closing && !controller.signal.aborted && !socket.destroyed) {
+              socket.end(previewHeader("HCA1", 0));
+            } else {
+              socket.destroy();
+            }
+          },
+          () => socket.destroy(),
+        );
+        return;
+      }
+
+      if (!exactBytes(prefix, 0, "HCP1") || jobs.size >= 10) {
+        socket.destroy();
+        return;
+      }
+
+      const job: Job = {
+        socket, prefix, controller, timer, running: false,
+      };
+      jobs.add(job);
+
+      socket.on("close", () => {
+        if (!job.running) {
+          const index = pending.indexOf(job);
+          if (index >= 0) pending.splice(index, 1);
+          jobs.delete(job);
+        }
+      });
+
+      pending.push(job);
+      schedule();
+    };
+
+    socket.once("end", incomplete);
+    socket.on("readable", classify);
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -159,6 +245,7 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
     async close() {
       closing = true;
       for (const job of jobs) { job.controller.abort(); job.socket.destroy(); }
+      for (const socket of connections) socket.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await Promise.all(running);
       // net.Server удаляет собственный Unix socket при закрытии listener.
@@ -166,9 +253,10 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
   };
 }
 
-function receive(socket: Socket, signal: AbortSignal): Promise<Buffer> {
+function receive(socket: Socket, signal: AbortSignal, prefix: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    let header = Buffer.alloc(0);
+    let header = prefix;
+    const health = exactBytes(prefix, 0, "HCH1");
     let data: Buffer | undefined;
     let offset = 0;
     const cleanup = () => {
@@ -183,7 +271,11 @@ function receive(socket: Socket, signal: AbortSignal): Promise<Buffer> {
         chunk = chunk.subarray(needed);
         if (header.length < 8) return;
         const length = header.readUInt32BE(4);
-        if (!exactBytes(header, 0, "HCP1") || length < 1 || length > INPUT_LIMIT) return fail();
+        if (health) {
+          if (!exactBytes(header, 0, "HCH1") || length !== 0) return fail();
+        } else {
+          if (!exactBytes(header, 0, "HCP1") || length < 1 || length > INPUT_LIMIT) return fail();
+        }
         data = Buffer.alloc(length);
       }
       if (!data || offset + chunk.length > data.length) return fail();
@@ -196,7 +288,7 @@ function receive(socket: Socket, signal: AbortSignal): Promise<Buffer> {
     };
     socket.on("data", onData); socket.on("end", onEnd); socket.on("close", fail);
     signal.addEventListener("abort", fail, { once: true });
-    if (signal.aborted || socket.destroyed) fail();
+    if (signal.aborted || socket.destroyed || socket.readableEnded) fail();
     else socket.resume();
   });
 }

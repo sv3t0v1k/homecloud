@@ -1,370 +1,309 @@
+import { createHash } from "node:crypto";
+import { PreviewIoTestFixture } from "./preview-io-test-fixture";
+import { BadRequestException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import * as os from "os";
-import { execFile } from "node:child_process";
-import { PreviewsService } from "./previews.service";
-import { FileEntity } from "../entities/file.entity";
-import { StorageService } from "../storage/storage.service";
-import { NotFoundException, BadRequestException } from "@nestjs/common";
-import * as fs from "fs";
-import * as path from "path";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import sharp from "sharp";
+import { PreviewsService } from "./previews.service";
+import { PreviewMedia, PREVIEW_IMAGE_MIMES, PREVIEW_VIDEO_MIMES } from "./preview-media";
+import { PreviewSource, PreviewSources } from "./preview-sources";
+import { StorageService } from "../storage/storage.service";
 
-jest.mock("sharp", () => ({
-  __esModule: true,
-  default: jest.fn(() => ({
-    rotate: jest.fn().mockReturnThis(),
-    resize: jest.fn().mockReturnThis(),
-    png: jest.fn().mockReturnThis(),
-    timeout: jest.fn().mockReturnThis(),
-    toBuffer: jest.fn().mockResolvedValue(Buffer.from("fake-thumbnail")),
-  })),
-}));
-
-jest.mock("node:child_process", () => ({
-  execFile: jest.fn(),
-}));
-
-describe("PreviewsService - Post-Review Fixes", () => {
-  let service: PreviewsService;
-  let mockFileRepository: any;
-  let mockStorageService: any;
-
-  beforeEach(() => {
-    mockFileRepository = {
-      findOne: jest.fn(),
-    };
-    mockFileRepository.manager = {
-      transaction: async (run: (manager: any) => Promise<any>) =>
-        run({
-          findOne: mockFileRepository.findOne,
-          query: async () => [{ id: 1, visible: true }],
-        }),
-    };
-    mockStorageService = {
-      resolveFilePath: jest.fn((file) => file.storagePath),
-      openReadOnlyFileSecure: jest.fn((absolute: string) =>
-        fs.openSync(
-          absolute,
-          fs.constants.O_RDONLY |
-            fs.constants.O_NOFOLLOW |
-            fs.constants.O_NONBLOCK,
-        ),
-      ),
-      placementForPath: jest.fn((storagePath: string) => ({ storagePath, storageLocationId: "f2f5c4b0-8d57-4c49-9f8c-0d095b344601", relativeObjectKey: storagePath.replace(/^\/storage\//, "") })),
-      fileExists: jest.fn(),
-    };
-
-    service = new PreviewsService(
-      mockFileRepository,
-      mockStorageService,
+// Минимальные структурные fixtures для проверки dispatch.
+// Реальные медиаданные проверяются native IPC и HTTP API.
+function videoFixture(mime: string): Buffer {
+  if (mime === "video/webm") {
+    return Buffer.from(
+      "1a45dfa3874282847765626d185380678100",
+      "hex",
     );
+  }
+
+  if (mime === "video/mp4") {
+    return Buffer.from(
+      "00000014667479706d703432000000006d703432" +
+      "000000096d6f6f7600" +
+      "000000096d64617400",
+      "hex",
+    );
+  }
+
+  if (mime === "video/quicktime") {
+    return Buffer.from(
+      "0000001466747970717420200000000071742020" +
+      "000000096d6f6f7600" +
+      "000000096d64617400",
+      "hex",
+    );
+  }
+
+  throw new Error("Unsupported video fixture");
+}
+
+// Здесь проверяется маршрутизация и выдача; декодирование выполняет отдельный
+// worker и квалифицируется реальными native IPC/FFmpeg tests.
+describe("PreviewsService — isolated media dispatch", () => {
+  let png: Buffer;
+  let mimeType: string;
+  let source: PreviewSource;
+  let capture: jest.Mock;
+  let recheck: jest.Mock;
+  let render: jest.Mock;
+  let findOne: jest.Mock;
+  let transaction: jest.Mock;
+  let storage: { resolveFilePath: jest.Mock; openReadOnlyFileSecure: jest.Mock };
+  let service: PreviewsService;
+  let transactionActive: boolean;
+  let decodeTransactions: boolean[];
+
+  beforeAll(async () => {
+    png = await sharp({ create: { width: 20, height: 12, channels: 3, background: "#123456" } }).png().toBuffer();
+  });
+  beforeEach(() => {
+    mimeType = "image/png";
+    source = { userId: 1, fileId: 10, generation: "generation", sha256: "sha", binding: "binding", visibility: "0", restoreEpoch: "epoch", mimeType, data: Buffer.from("89504e470d0a1a0a", "hex") };
+    transactionActive = false;
+    decodeTransactions = [];
+    findOne = jest.fn(async () => ({ id: 10, userId: 1, isDeleted: false, isFolder: false, parentId: null, mimeType }));
+    transaction = jest.fn(async callback => {
+      transactionActive = true;
+      try { return await callback({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1", previewVisibilityVersion: "0" }] }); }
+      finally { transactionActive = false; }
+    });
+    capture = jest.fn(async () => ({ ...source, mimeType, data: mimeType.startsWith("video/")
+      ? videoFixture(mimeType)
+      : mimeType === "image/jpeg" ? Buffer.from("ffd8ff", "hex")
+      : mimeType === "image/webp" ? Buffer.from("RIFF0000WEBP")
+      : mimeType === "image/gif" ? Buffer.from("GIF89a") : source.data }));
+    recheck = jest.fn(async () => {});
+    render = jest.fn(async () => { decodeTransactions.push(transactionActive); return png; });
+    storage = { resolveFilePath: jest.fn(), openReadOnlyFileSecure: jest.fn() };
+    service = new PreviewsService({ manager: { transaction } } as never, storage as never,
+      new PreviewMedia({ capture, recheck }, render));
   });
 
-  afterEach(() => {
-    jest.clearAllMocks();
+  it.each([...PREVIEW_IMAGE_MIMES, ...PREVIEW_VIDEO_MIMES])("returns bounded PNG media DTO for %s", async mime => {
+    mimeType = mime;
+    const result = await service.getPreview(1, 10, undefined, "1");
+    expect(result).toMatchObject({ type: PREVIEW_VIDEO_MIMES.includes(mime) ? "video" : "image", mimeType: "image/png", content: png });
+    expect(Buffer.isBuffer(result.content)).toBe(true);
+    expect(capture).toHaveBeenCalledWith(1, 10, expect.any(AbortSignal));
+    expect(render).toHaveBeenCalledWith(expect.any(Buffer), expect.any(AbortSignal));
+    expect(recheck).toHaveBeenCalledTimes(1);
+    expect(decodeTransactions).toEqual([false]);
+    expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
   });
 
-  describe("getThumbnail - memory safety", () => {
-    it("should reject large image before reading into memory", async () => {
-      const tempFile = path.join("/tmp", `large-${Date.now()}.jpg`);
-      const largeSize = 40 * 1024 * 1024;
-      fs.writeFileSync(tempFile, Buffer.alloc(0));
-      fs.truncateSync(tempFile, largeSize);
-
-      mockFileRepository.findOne.mockResolvedValue({
-        id: 1,
-        userId: 1,
-        storagePath: tempFile,
-        mimeType: "image/jpeg",
-      });
-      mockStorageService.fileExists.mockReturnValue(true);
-
-      await expect(service.getThumbnail(1, 1)).rejects.toThrow(
-        BadRequestException,
-      );
-
-      fs.rmSync(tempFile, { force: true });
+  it.each([
+    ["video/mp4", "00000000667479706d703432"],
+    ["video/quicktime", "00000000667479706d703432"],
+    ["video/webm", "1a45dfa3"],
+  ])("rejects legacy magic-only fixture for %s", async (mime, hex) => {
+    mimeType = mime;
+    capture.mockResolvedValueOnce({
+      ...source,
+      mimeType,
+      data: Buffer.from(hex, "hex"),
     });
 
-    it("should accept small valid image", async () => {
-      const tempFile = path.join("/tmp", `small-${Date.now()}.jpg`);
-      fs.writeFileSync(
-        tempFile,
-        Buffer.concat([
-          Buffer.from([0xff, 0xd8, 0xff]),
-          Buffer.alloc(1021),
-        ]),
-      );
+    await expect(service.getPreview(1, 10, undefined, "1"))
+      .rejects.toBeInstanceOf(BadRequestException);
 
-      mockFileRepository.findOne.mockResolvedValue({
-        id: 1,
-        userId: 1,
-        storagePath: tempFile,
-        mimeType: "image/jpeg",
-      });
-      mockStorageService.fileExists.mockReturnValue(true);
-
-      const result = await service.getThumbnail(1, 1);
-      expect(result).toBeInstanceOf(Buffer);
-      expect(result.length).toBeGreaterThan(0);
-
-      fs.rmSync(tempFile, { force: true });
-    });
+    expect(render).not.toHaveBeenCalled();
+    expect(recheck).not.toHaveBeenCalled();
   });
 
-  describe("getPreview - visibility boundary", () => {
-    it("rejects a deleted file before opening storage", async () => {
-      mockFileRepository.findOne.mockResolvedValue({
-        id: 1,
-        userId: 1,
-        isDeleted: true,
-        isFolder: false,
-        parentId: null,
-        mimeType: "text/plain",
-        storagePath: "/storage/deleted.txt",
-      });
+  it("returns PNG bytes from the shared thumbnail media boundary", async () => {
+    await expect(service.getThumbnail(1, 10, undefined, "1")).resolves.toEqual(png);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(recheck).toHaveBeenCalledTimes(1);
+    expect(transaction).not.toHaveBeenCalled();
+  });
 
-      await expect(service.getPreview(1, 1))
-        .rejects.toBeInstanceOf(NotFoundException);
+  it("propagates capture input-limit refusal without decoding", async () => {
+    capture.mockRejectedValueOnce(new BadRequestException("Preview exceeds limits"));
+    await expect(service.getThumbnail(1, 10, undefined, "1")).rejects.toBeInstanceOf(BadRequestException);
+    expect(render).not.toHaveBeenCalled();
+  });
 
-      expect(mockStorageService.openReadOnlyFileSecure)
-        .not.toHaveBeenCalled();
-    });
+  it.each([new NotFoundException(), new ServiceUnavailableException()])("fails closed when source capture fails: %p", async error => {
+    capture.mockRejectedValueOnce(error);
+    await expect(service.getThumbnail(1, 10, undefined, "1")).rejects.toBe(error);
+    expect(render).not.toHaveBeenCalled();
+  });
 
-    it("rejects an invisible ancestor before opening storage", async () => {
-      mockFileRepository.findOne.mockResolvedValue({
+  it("denies the completed output if authorization is revoked before recheck", async () => {
+    recheck.mockRejectedValueOnce(new NotFoundException());
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps decoder errors to a sanitized unavailable response", async () => {
+    render.mockRejectedValueOnce(new Error("/private/source decoder stderr"));
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toMatchObject({ status: 503, message: "Preview unavailable" });
+    expect(recheck).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsupported MIME without invoking the isolated renderer", async () => {
+    mimeType = "application/pdf";
+    await expect(service.getPreview(1, 10, undefined, "1")).resolves.toMatchObject({ type: "unsupported", mimeType: "text/plain" });
+    expect(capture).not.toHaveBeenCalled();
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  it("rejects deleted metadata without opening storage", async () => {
+    findOne.mockResolvedValueOnce(null);
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
+  });
+
+  it("rejects invisible text ancestry before opening storage", async () => {
+    mimeType = "text/plain";
+    findOne.mockResolvedValueOnce({ id: 10, userId: 1, isDeleted: false, isFolder: false, parentId: 42, mimeType });
+    transaction.mockImplementationOnce(async callback => callback({ findOne,
+      query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : sql.includes("WITH RECURSIVE ancestor_chain") ? [{ visible: false }] : [{ id: 1, sessionVersion: "1", previewVisibilityVersion: "0" }],
+    }));
+    await expect(service.getPreview(1, 10, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
+  });
+});
+
+describe("PreviewsService logical placement with the real storage resolver", () => {
+  let root: string;
+  let storage: StorageService;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "hc-preview-placement-"));
+    storage = new StorageService(new ConfigService({ STORAGE_PATH: root }));
+    jest.spyOn(storage, "openReadOnlyFileSecure").mockImplementation(absolute =>
+      fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK));
+
+    const io = new PreviewIoTestFixture(storage);
+
+    jest.spyOn(storage, "readPreviewSnapshot")
+      .mockImplementation(io.readPreviewSnapshot.bind(io));
+  });
+  afterEach(async () => {
+    await storage.onModuleDestroy();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("reads logical text placement and refuses a mismatched storage bridge", async () => {
+    const target = path.join(root, "text.txt");
+    fs.writeFileSync(target, "logical preview");
+    const file = { id: 1, userId: 1, isDeleted: false, isFolder: false, mimeType: "text/plain", size: Buffer.byteLength("logical preview"), ...storage.placementForPath(target) };
+    const findOne = jest.fn().mockResolvedValue(file);
+    const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({ findOne, query: async (sql: string, params?: unknown[]) => sql.includes("SELECT pg_backend_pid()") ? [{ pid: 4321, marker: params?.[0] }] : [{ id: 1, visible: true, sessionVersion: "1", previewVisibilityVersion: "0" }] }) } };
+    const service = new PreviewsService(repo as never, storage);
+    expect(await service.getPreview(1, 1, undefined, "1")).toMatchObject({ content: "logical preview", type: "text" });
+    file.storagePath = path.join(root, "other.txt");
+    fs.writeFileSync(file.storagePath, "wrong");
+    await expect(service.getPreview(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it.each(["empty", "truncated", "registered"] as const)(
+    "preserves bounded text preview contract: %s",
+    async scenario => {
+      const limit = 5 * 1024 * 1024;
+      const target = path.join(root, "text.txt");
+
+      const bytes = scenario === "empty"
+        ? Buffer.alloc(0)
+        : scenario === "truncated"
+          ? Buffer.alloc(limit + 1, 65)
+          : Buffer.from("original");
+
+      fs.writeFileSync(target, bytes);
+
+      const file = {
         id: 1,
         userId: 1,
         isDeleted: false,
         isFolder: false,
-        parentId: 42,
         mimeType: "text/plain",
-        storagePath: "/storage/hidden.txt",
-      });
+        size: bytes.length,
+        contentSize: String(bytes.length),
+        contentSha256: createHash("sha256")
+          .update(bytes).digest("hex"),
+        ...storage.placementForPath(target),
+      };
 
-      mockFileRepository.manager.transaction = async (
-        run: (manager: any) => Promise<any>,
-      ) => run({
-        findOne: mockFileRepository.findOne,
-        query: async (sql: string) =>
-          sql.includes("WITH RECURSIVE ancestor_chain")
-            ? [{ visible: false }]
-            : [{ id: 1 }],
-      });
+      const repo = {
+        manager: {
+          transaction: async (
+            run: (manager: unknown) => Promise<unknown>,
+          ) => run({
+            findOne: async () => ({ ...file }),
+            query: async (sql: string, params?: unknown[]) =>
+              sql.includes("SELECT pg_backend_pid()")
+                ? [{ pid: 4321, marker: params?.[0] }]
+                : [{
+                    id: 1,
+                    sessionVersion: "1",
+                    previewVisibilityVersion: "0",
+                  }],
+          }),
+        },
+      };
 
-      await expect(service.getPreview(1, 1))
-        .rejects.toBeInstanceOf(NotFoundException);
+      const service = new PreviewsService(repo as never, storage);
 
-      expect(mockStorageService.openReadOnlyFileSecure)
-        .not.toHaveBeenCalled();
-    });
-  });
+      const result = await service.getPreview(1, 1, undefined, "1");
 
-  describe("getPreview - memory safety", () => {
-    it("should reject large image before reading into memory", async () => {
-      const tempFile = path.join("/tmp", `large-preview-${Date.now()}.jpg`);
-      const largeSize = 10 * 1024 * 1024;
-      fs.writeFileSync(tempFile, Buffer.alloc(largeSize));
+      expect(result.type).toBe("text");
 
-      mockFileRepository.findOne.mockResolvedValue({
-        id: 1,
-        userId: 1,
-        storagePath: tempFile,
-        mimeType: "image/jpeg",
-      });
-      mockStorageService.fileExists.mockReturnValue(true);
+      if (scenario === "truncated") {
+        const suffix = "\n... (truncated)";
 
-      await expect(service.getPreview(1, 1)).rejects.toThrow(
-        BadRequestException,
-      );
+        expect(result.content).toHaveLength(limit + suffix.length);
+        expect(String(result.content).endsWith(suffix)).toBe(true);
+        expect(String(result.content).slice(0, limit))
+          .toBe("A".repeat(limit));
+      } else {
+        expect(result.content).toBe(bytes.toString("utf8"));
+      }
 
-      fs.rmSync(tempFile, { force: true });
-    });
-  });
-});
+      if (scenario === "registered") {
+        fs.writeFileSync(target, "replaced");
 
-describe("PreviewsService - video preview", () => {
-  let service: PreviewsService;
-  let mockFileRepository: any;
-  let mockStorageService: any;
-  let mockExecFile: jest.Mock;
+        await expect(service.getPreview(1, 1, undefined, "1"))
+          .rejects.toBeInstanceOf(BadRequestException);
+      }
+    },
+  );
 
-  beforeEach(() => {
-    mockExecFile = execFile as unknown as jest.Mock;
-    mockExecFile.mockImplementation((_file, _args, _options, callback) => {
-      callback(null, { stdout: Buffer.from([137, 80, 78, 71]), stderr: "" });
-    });
-
-    mockFileRepository = {
-      findOne: jest.fn(),
-    };
-    mockFileRepository.manager = {
-      transaction: async (run: (manager: any) => Promise<any>) =>
-        run({
-          findOne: mockFileRepository.findOne,
-          query: async () => [{ id: 1, visible: true }],
-        }),
-    };
-    mockStorageService = {
-      resolveFilePath: jest.fn((file) => file.storagePath),
-      openReadOnlyFileSecure: jest.fn((absolute: string) =>
-        fs.openSync(
-          absolute,
-          fs.constants.O_RDONLY |
-            fs.constants.O_NOFOLLOW |
-            fs.constants.O_NONBLOCK,
-        ),
-      ),
-      placementForPath: jest.fn((storagePath: string) => ({ storagePath, storageLocationId: "f2f5c4b0-8d57-4c49-9f8c-0d095b344601", relativeObjectKey: storagePath.replace(/^\/storage\//, "") })),
-      fileExists: jest.fn(),
-    };
-
-    service = new PreviewsService(
-      mockFileRepository,
-      mockStorageService,
-    );
-  });
-
-  afterEach(() => {
-    jest.clearAllMocks();
-  });
-
-  it("extracts a single PNG frame from a valid MP4 video", async () => {
-    const tempFile = path.join("/tmp", `video-${Date.now()}.mp4`);
-    fs.writeFileSync(tempFile, Buffer.concat([
-      Buffer.alloc(4, 0),
-      Buffer.from([102, 116, 121, 112]), // "ftyp" at offset 4
-      Buffer.alloc(1024),
-    ]));
-
-    mockFileRepository.findOne.mockResolvedValue({
-      id: 1,
-      userId: 1,
-      storagePath: tempFile,
-      mimeType: "video/mp4",
-    });
-
-    const result = await (service as any).generateVideoPreview(tempFile);
-    expect(result).toBeInstanceOf(Buffer);
-    expect(mockExecFile).toHaveBeenCalledWith(
-      "ffmpeg",
-      expect.arrayContaining(["-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-i", tempFile, "-frames:v", "1", "-f", "image2", "-"]),
-      expect.objectContaining({ timeout: 30000, maxBuffer: 5 * 1024 * 1024 }),
-      expect.any(Function),
-    );
-
-    fs.rmSync(tempFile, { force: true });
-  });
-
-  it("rejects video larger than 5 MiB", async () => {
-    const tempFile = path.join("/tmp", `large-video-${Date.now()}.mp4`);
-    fs.writeFileSync(tempFile, Buffer.alloc(0));
-    fs.truncateSync(tempFile, 6 * 1024 * 1024);
-
-    mockFileRepository.findOne.mockResolvedValue({
-      id: 1,
-      userId: 1,
-      storagePath: tempFile,
-      mimeType: "video/mp4",
-    });
-
-    await expect((service as any).generateVideoPreview(tempFile))
-      .rejects.toThrow(BadRequestException);
-
-    fs.rmSync(tempFile, { force: true });
-  });
-
-  it("retries with -ss 0 when first seek fails for short video", async () => {
-    const tempFile = path.join("/tmp", `short-video-${Date.now()}.mp4`);
-    fs.writeFileSync(tempFile, Buffer.concat([
-      Buffer.alloc(4, 0),
-      Buffer.from([102, 116, 121, 112]),
-      Buffer.alloc(1024),
-    ]));
-
-    mockExecFile
-      .mockImplementationOnce((_file, _args, _options, callback) => {
-        callback(new Error("ffmpeg exit code 1"), undefined);
-      })
-      .mockImplementation((_file, _args, _options, callback) => {
-        callback(null, { stdout: Buffer.from([137, 80, 78, 71]), stderr: "" });
-      });
-
-    mockFileRepository.findOne.mockResolvedValue({
-      id: 1,
-      userId: 1,
-      storagePath: tempFile,
-      mimeType: "video/mp4",
-    });
-
-    const result = await (service as any).generateVideoPreview(tempFile);
-    expect(result).toBeInstanceOf(Buffer);
-    expect(mockExecFile).toHaveBeenCalledTimes(2);
-    const secondCall = mockExecFile.mock.calls[1];
-    expect(secondCall[1]).toContain("-ss");
-    expect(secondCall[1]).toContain("0");
-
-    fs.rmSync(tempFile, { force: true });
-  });
-
-  it("rejects non-video MIME type in getPreview", async () => {
-    mockFileRepository.findOne.mockResolvedValue({
-      id: 1,
-      userId: 1,
-      isDeleted: false,
-      isFolder: false,
-      parentId: null,
-      mimeType: "application/pdf",
-      storagePath: "/storage/doc.pdf",
-    });
-
-    await expect(service.getPreview(1, 1))
-      .resolves.toMatchObject({
-        type: "unsupported",
-        mimeType: "text/plain",
-      });
-  });
-});
-
-
-
-describe("PreviewsService logical placement with real storage resolver", () => {
-  let root: string;
-  let storage: StorageService;
-  beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(),"hc-preview-placement-"));
-    storage = new StorageService(new ConfigService({STORAGE_PATH:root}));
-    jest.spyOn(storage, "openReadOnlyFileSecure")
-      .mockImplementation((absolute: string) =>
-        fs.openSync(
-          absolute,
-          fs.constants.O_RDONLY |
-            fs.constants.O_NOFOLLOW |
-            fs.constants.O_NONBLOCK,
-        ),
-      );
-  });
-  afterEach(() => fs.rmSync(root,{recursive:true,force:true}));
-  it("reads text preview and thumbnail from the logical object, rejecting mismatched bridge", async () => {
-    const target=path.join(root,"text.txt"); fs.writeFileSync(target,"logical preview");
-    const file={id:1,userId:1,mimeType:"text/plain",...storage.placementForPath(target)};
-    const findOne=jest.fn().mockResolvedValue(file);
-    const repo={
-      findOne,
-      manager: {
-        transaction: async (run: (manager: any) => Promise<any>) =>
-          run({ findOne, query: async () => [{ id: 1, visible: true }] }),
+  it("refuses mismatched image placement through real source capture", async () => {
+    const target = path.join(root, "image.png");
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer();
+    fs.writeFileSync(target, png);
+    const file = { id: 1, userId: 1, mimeType: "image/png", size: png.length, contentGeneration: "00000000-0000-4000-8000-000000000001", ...storage.placementForPath(target) };
+    const repo = { manager: { transaction: async (run: (manager: unknown) => Promise<unknown>) => run({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.startsWith("SELECT * FROM files")) return [file];
+        if (sql.includes("previewVisibilityVersion")) {
+          return [{
+            previewVisibilityVersion: "0",
+            sessionVersion: "1",
+          }];
+        }
+        if (sql.startsWith("UPDATE files SET")) {
+          Object.assign(file, {
+            contentGeneration: params?.[0],
+            contentSha256: params?.[1],
+            contentSize: params?.[2],
+            previewBinding: params?.[3],
+          });
+        }
+        return [];
       },
-    };
-    const service=new PreviewsService(repo as any,storage);
-    expect(await service.getPreview(1,1)).toMatchObject({content:"logical preview",type:"text"});
-    file.mimeType="image/png";
-    fs.writeFileSync(target, Buffer.from([
-      137, 80, 78, 71, 13, 10, 26, 10,
-    ]));
-    expect(await service.getThumbnail(1,1)).toEqual(Buffer.from("fake-thumbnail"));
-    file.storagePath=path.join(root,"other.txt"); fs.writeFileSync(file.storagePath,"wrong");
-    await expect(service.getPreview(1,1)).rejects.toBeInstanceOf(NotFoundException);
-    await expect(service.getThumbnail(1,1)).rejects.toBeInstanceOf(NotFoundException);
+    }) } };
+    const render = jest.fn(async () => png);
+    const media = new PreviewMedia(new PreviewSources(repo as never, storage), render);
+    const service = new PreviewsService(repo as never, storage, media);
+    await expect(service.getThumbnail(1, 1, undefined, "1")).resolves.toEqual(png);
+    file.storagePath = path.join(root, "other.png");
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    expect(render).toHaveBeenCalledTimes(1);
   });
 });

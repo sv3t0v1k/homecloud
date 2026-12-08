@@ -20,6 +20,30 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = undefined
   })
 
+  it('uses lazy thumbnails for GIF and supported videos while leaving other formats as icons', async () => {
+    const formats = ['image/gif', 'video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'image/svg+xml']
+    const observe = vi.fn()
+    vi.stubGlobal('IntersectionObserver', class {
+      observe = observe
+      disconnect() {}
+    })
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.url === '/files') return ok(config, formats.map((mimeType, index) => ({
+        ...file(100 + index, `media-${index}`, '100'), mimeType,
+      })))
+      throw new Error(`Thumbnail should stay lazy: ${config.url}`)
+    }
+    try {
+      renderPage('/files')
+      for (let index = 0; index < formats.length; index++) {
+        const row = (await screen.findByRole('button', { name: `media-${index}` })).closest('tr')!
+        expect(Boolean(row.querySelector('[data-thumbnail-status]'))).toBe(index < 4)
+      }
+      expect(observe).toHaveBeenCalledTimes(8)
+    } finally { cleanup(); vi.unstubAllGlobals() }
+  })
+
   it('loads root folders and files, then navigates with the FolderEntity id', async () => {
     const nestedParentIds: number[] = []
     apiClient.defaults.adapter = async (config) => {

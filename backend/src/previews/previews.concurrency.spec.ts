@@ -8,14 +8,14 @@ type SlotService = {
   ): Promise<T>;
 };
 
-describe("Thumbnail concurrency protection", () => {
+describe("Text and metadata concurrency protection", () => {
   function createSlot() {
     const service = new PreviewsService({} as never, {} as never);
     return (service as unknown as SlotService)
       .withThumbnailSlot.bind(service);
   }
 
-  it("runs two tasks, queues sixteen and rejects overflow", async () => {
+  it("runs two tasks, queues eight and rejects overflow", async () => {
     const slot = createSlot();
 
     let release!: () => void;
@@ -27,7 +27,7 @@ describe("Thumbnail concurrency protection", () => {
     let maximum = 0;
     let started = 0;
 
-    const jobs = Array.from({ length: 18 }, (_, index) =>
+    const jobs = Array.from({ length: 10 }, (_, index) =>
       slot(async () => {
         started += 1;
         running += 1;
@@ -47,9 +47,9 @@ describe("Thumbnail concurrency protection", () => {
     release();
 
     await expect(Promise.all(jobs))
-      .resolves.toEqual(Array.from({ length: 18 }, (_, i) => i));
+      .resolves.toEqual(Array.from({ length: 10 }, (_, i) => i));
 
-    expect(started).toBe(18);
+    expect(started).toBe(10);
     expect(maximum).toBe(2);
     expect(running).toBe(0);
 
@@ -111,7 +111,7 @@ describe("Thumbnail concurrency protection", () => {
     await rejected;
     expect(entered).toBe(false);
 
-    const next = Array.from({ length: 16 }, () =>
+    const next = Array.from({ length: 8 }, () =>
       slot(async () => "ok"),
     );
 
@@ -121,7 +121,7 @@ describe("Thumbnail concurrency protection", () => {
     release();
     await Promise.all(running);
     await expect(Promise.all(next))
-      .resolves.toEqual(Array(16).fill("ok"));
+      .resolves.toEqual(Array(8).fill("ok"));
   });
 
   it("holds an aborted active slot until actual completion", async () => {
@@ -255,7 +255,7 @@ describe("Thumbnail concurrency protection", () => {
 
       expect(entered).toBe(0);
 
-      const next = Array.from({ length: 16 }, () =>
+      const next = Array.from({ length: 8 }, () =>
         slot(async () => "accepted"),
       );
 
@@ -266,7 +266,7 @@ describe("Thumbnail concurrency protection", () => {
       await Promise.all(running);
 
       await expect(Promise.all(next))
-        .resolves.toEqual(Array(16).fill("accepted"));
+        .resolves.toEqual(Array(8).fill("accepted"));
 
       await expect(slot(async () => "recovered"))
         .resolves.toBe("recovered");

@@ -213,7 +213,10 @@ export class StorageMountRegistry {
   private readonly pins = new Map<string, string>();
   private readonly markerAnchors = new Map<string, number>();
   private closed = false;
-  constructor(bindings: readonly ApprovedRoot[]) {
+  constructor(
+    bindings: readonly ApprovedRoot[],
+    inherited?: { id: string; fingerprint: string },
+  ) {
     const machineKeys = new Set<string>(),
       mountKeys = new Set<string>(),
       roots = new Set<string>();
@@ -273,6 +276,19 @@ export class StorageMountRegistry {
       machineKeys.add(input.machineKey);
       mountKeys.add(input.mountKey);
       roots.add(input.root);
+    }
+
+    // Only the already pinned parent authority may be inherited.
+    // The parent retains its original marker anchor until worker exit.
+    if (inherited !== undefined) {
+      this.approved(inherited.id);
+
+      if (typeof inherited.fingerprint !== "string" ||
+          inherited.fingerprint.length === 0) {
+        throw new Error("Invalid inherited storage fingerprint");
+      }
+
+      this.pins.set(inherited.id, inherited.fingerprint);
     }
   }
   approved(id: string, machineKey?: string, mountKey?: string): ApprovedRoot {
@@ -430,6 +446,21 @@ export class StorageMountRegistry {
     }
     return result("online", "trusted-legacy", true, true);
   }
+  /**
+   * Existing authority only: reading this pin never enrolls
+   * a new mount or performs filesystem I/O.
+   */
+  pinnedFingerprint(id: string): string {
+    this.approved(id);
+    const fingerprint = this.pins.get(id);
+
+    if (!fingerprint) {
+      throw new Error("Storage identity has not been pinned");
+    }
+
+    return fingerprint;
+  }
+
   assertAccess(id: string, write = false): ApprovedRoot {
     const binding = this.approved(id);
     const diagnostic = this.inspect(id);

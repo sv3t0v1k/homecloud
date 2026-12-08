@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import type { FileItem } from '../types/files'
@@ -10,7 +11,7 @@ import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 
 export type PreviewFile = Pick<FileItem, 'id' | 'name'> &
-  Partial<Pick<FileItem, 'mimeType' | 'size'>>
+  Partial<Pick<FileItem, 'mimeType' | 'size' | 'updatedAt' | 'previewVersion'>>
 
 type PreviewState =
   | { status: 'loading' }
@@ -32,11 +33,14 @@ const ZOOM_STEP = 1.25
 export function PreviewModal({
   file,
   siblings,
+  latestFiles,
   onClose,
 }: {
   file: PreviewFile
   /** Упорядоченный список файлов для листания стрелками (обычно содержимое папки). */
   siblings?: PreviewFile[]
+  /** Актуальные метаданные независимо от фильтра и списка листания. */
+  latestFiles?: PreviewFile[]
   onClose(): void
 }) {
   const [state, setState] = useState<PreviewState>({ status: 'loading' })
@@ -55,7 +59,9 @@ export function PreviewModal({
   }, [file.id])
 
   const siblingMatch = siblings?.find((item) => item.id === currentId)
-  const current: PreviewFile = siblingMatch ?? (currentId === file.id ? file : { ...file, id: currentId })
+  const latestMatch = latestFiles?.find((item) => item.id === currentId)
+  const current: PreviewFile = latestMatch ?? siblingMatch ??
+    (currentId === file.id ? file : { ...file, id: currentId })
   const index = siblings ? siblings.findIndex((item) => item.id === currentId) : -1
   const canNavigatePrev = index > 0
   const canNavigateNext = siblings !== undefined && index >= 0 && index < siblings.length - 1
@@ -195,9 +201,24 @@ export function PreviewModal({
     return () => surface.removeEventListener('wheel', onWheel)
   }, [showZoomToolbar])
 
-  useEffect(() => {
+  // При смене поколения старое изображение убирается до отрисовки.
+  // Cleanup отменяет прежний запрос и отзывает его Blob URL.
+  useLayoutEffect(() => {
     const controller = new AbortController()
     let objectUrl: string | undefined
+    const ownerGeneration = tokenStorage.getOwnerGeneration()
+    const releaseUrl = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      objectUrl = undefined
+    }
+    const stopForOwnerChange = tokenStorage.onOwnerChange(() => {
+      controller.abort()
+      downloadRequest.current?.abort()
+      releaseUrl()
+      setState({ status: 'error', message: 'Сеанс завершён. Войдите снова.' })
+    })
+    const stale = () => controller.signal.aborted ||
+      ownerGeneration !== tokenStorage.getOwnerGeneration()
     setState({ status: 'loading' })
     setDownloadBusy(false)
     setDownloadError('')
@@ -212,7 +233,7 @@ export function PreviewModal({
         controller.signal,
       )
         .then((blob) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           objectUrl = URL.createObjectURL(blob)
           setState({
             status: 'ready',
@@ -222,13 +243,13 @@ export function PreviewModal({
           })
         })
         .catch((error: unknown) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           setState(previewFailure(error))
         })
     } else {
       getFilePreview(current.id, controller.signal)
         .then((preview) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           if (preview.type === 'image') {
             objectUrl = URL.createObjectURL(previewImageBlob(preview))
           } else if (preview.type === 'video') {
@@ -242,20 +263,29 @@ export function PreviewModal({
           })
         })
         .catch((error: unknown) => {
-          if (controller.signal.aborted) return
+          if (stale()) return
           setState(previewFailure(error))
         })
     }
 
     return () => {
+      stopForOwnerChange()
       controller.abort()
       downloadRequest.current?.abort()
       downloadRequest.current = null
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      releaseUrl()
     }
     // Зависимости — примитивные поля current: сам объект собирается заново каждый рендер.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current.id, current.mimeType, current.name, current.size, attempt])
+  }, [
+    current.id,
+    current.mimeType,
+    current.name,
+    current.size,
+    current.previewVersion,
+    current.updatedAt,
+    attempt,
+  ])
 
   return (
     <div

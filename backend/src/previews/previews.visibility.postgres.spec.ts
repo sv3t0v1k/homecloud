@@ -1,3 +1,4 @@
+import { PreviewIoTestFixture } from "./preview-io-test-fixture";
 import { NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -25,6 +26,9 @@ import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { FilesService } from "../files/files.service";
 import { PreviewsService } from "./previews.service";
+import { PreviewMedia } from "./preview-media";
+import { PreviewSources } from "./preview-sources";
+import { PreviewContentIdentity1792831800000 } from "../migrations/1792831800000-PreviewContentIdentity";
 
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const describePostgres = databaseUrl ? describe : describe.skip;
@@ -40,6 +44,9 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   let imageRoot: string;
   let imagePath: string;
   let imageBytes: Buffer;
+  let render: jest.Mock;
+  let sources: PreviewSources;
+  let media: PreviewMedia;
 
   const storage = {
     resolveFilePath: (file: FileEntity) => file.storagePath,
@@ -51,6 +58,17 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
           fs.constants.O_NONBLOCK,
       ),
   };
+
+  const io = new PreviewIoTestFixture({
+    resolveFilePath: file =>
+      storage.resolveFilePath(file as FileEntity),
+    openReadOnlyFileSecure: absolute =>
+      storage.openReadOnlyFileSecure(absolute),
+  });
+
+  Object.assign(storage, {
+    readPreviewSnapshot: io.readPreviewSnapshot.bind(io),
+  });
 
   beforeAll(async () => {
     admin = new DataSource({ type: "postgres", url: databaseUrl });
@@ -76,6 +94,19 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       ],
     });
     await db.initialize();
+    // synchronize creates columns but cannot install the production triggers.
+    // Recreate these columns through the actual migration in this test schema.
+    const migration = db.createQueryRunner();
+    await migration.startTransaction();
+    try {
+      await migration.query('ALTER TABLE files DROP COLUMN "contentGeneration", DROP COLUMN "contentSha256", DROP COLUMN "contentSize", DROP COLUMN "previewBinding"');
+      await migration.query('ALTER TABLE users DROP COLUMN "previewVisibilityVersion"');
+      await new PreviewContentIdentity1792831800000().up(migration);
+      await migration.commitTransaction();
+    } catch (error) {
+      await migration.rollbackTransaction();
+      throw error;
+    } finally { await migration.release(); }
 
     await db.getRepository(StorageLocationEntity)
       .save(LEGACY_STORAGE_LOCATION);
@@ -87,11 +118,6 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       db.getRepository(FolderEntity),
       storage as unknown as StorageService,
       new UsersService(db.getRepository(UserEntity)),
-    );
-
-    previews = new PreviewsService(
-      db.getRepository(FileEntity),
-      storage as unknown as StorageService,
     );
 
     imageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hc-visible-"));
@@ -136,6 +162,11 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       storageQuota: 100000,
       storageUsed: 0,
     });
+    sources = new PreviewSources(db.getRepository(FileEntity), storage as unknown as StorageService);
+    render = jest.fn(async () => imageBytes);
+    media = new PreviewMedia(sources, render);
+    previews = new PreviewsService(db.getRepository(FileEntity),
+      storage as unknown as StorageService, media);
   });
 
   async function createFolder(
@@ -179,7 +210,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   }
 
   async function assertThumbnail(fileId: number) {
-    const png = await previews.getThumbnail(owner.id, fileId);
+    const png = await previews.getThumbnail(owner.id, fileId, undefined, "1");
     expect(await sharp(png).metadata()).toMatchObject({
       format: "png",
       width: 20,
@@ -193,7 +224,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     const image = await createImage(nested.id);
 
     await assertThumbnail(image.id);
-    await expect(previews.getThumbnail(other.id, image.id))
+    await expect(previews.getThumbnail(other.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -219,12 +250,12 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
 
       // Requests have already entered the service, but authorization
       // must still be checked after the competing writer commits.
-      const thumbnail = previews.getThumbnail(owner.id, image.id).then(
+      const thumbnail = previews.getThumbnail(owner.id, image.id, undefined, "1").then(
         () => ({ allowed: true as const }),
         (error: unknown) => ({ allowed: false as const, error }),
       );
 
-      const preview = previews.getPreview(owner.id, image.id).then(
+      const preview = previews.getPreview(owner.id, image.id, undefined, "1").then(
         () => ({ allowed: true as const }),
         (error: unknown) => ({ allowed: false as const, error }),
       );
@@ -260,92 +291,271 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
   }, 15_000);
 
-  it("retains the owner lock until cancelled preview IO settles", async () => {
+  it.each([
+    ["session", 401],
+    ["deactivation", 404],
+    ["deletion", 404],
+    ["mime", 404],
+    ["cancel", 503],
+  ] as const)(
+    "text preview releases SQL locks during I/O: %s",
+    async (mutation, status) => {
+      const image = await createImage(null);
+
+      await db.getRepository(FileEntity).update(
+        image.id, { mimeType: "text/plain" },
+      );
+
+      const controller = new AbortController();
+
+      let notify!: () => void;
+      let release!: () => void;
+      let descriptor = -1;
+
+      const entered = new Promise<void>(
+        resolve => { notify = resolve; },
+      );
+
+      const hold = new Promise<void>(
+        resolve => { release = resolve; },
+      );
+
+      const original = io.readChunk.bind(io);
+
+      const reader = jest.spyOn(io, "readChunk")
+        .mockImplementationOnce(async (fd, data, offset) => {
+          descriptor = fd;
+          notify();
+          await hold;
+          return original(fd, data, offset);
+        });
+
+      const pending = previews.getPreview(
+        owner.id, image.id, controller.signal, "1",
+      );
+
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await entered;
+
+        // Обе блокировки должны быть доступны до завершения I/O.
+        await db.manager.transaction(async manager => {
+          await manager.query("SET LOCAL lock_timeout='500ms'");
+          await manager.query("SET LOCAL statement_timeout='1000ms'");
+
+          await manager.query(
+            'SELECT id FROM users WHERE id=$1 FOR UPDATE',
+            [owner.id],
+          );
+
+          await manager.query(
+            'SELECT id FROM files WHERE id=$1 FOR UPDATE',
+            [image.id],
+          );
+
+          if (mutation === "session") {
+            await manager.query(
+              'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+              [owner.id],
+            );
+          } else if (mutation === "deactivation") {
+            await manager.query(
+              'UPDATE users SET "isActive"=false WHERE id=$1',
+              [owner.id],
+            );
+          } else if (mutation === "mime") {
+            await manager.query(
+              'UPDATE files SET "mimeType"=$1 WHERE id=$2',
+              ["application/pdf", image.id],
+            );
+          } else {
+            await manager.query(
+              'UPDATE files SET "isDeleted"=true WHERE id=$1',
+              [image.id],
+            );
+          }
+        });
+
+        if (mutation === "cancel") controller.abort();
+
+        // Мутация уже закоммичена, а файловая операция
+        // ещё удерживает исходный дескриптор.
+        expect(fs.fstatSync(descriptor).isFile()).toBe(true);
+        expect(reader).toHaveBeenCalledTimes(1);
+
+        release();
+
+        expect(await observed).toMatchObject({
+          error: { status },
+        });
+
+        if (mutation === "session") {
+          await expect(previews.getPreview(
+            owner.id, image.id, undefined, "2",
+          )).resolves.toMatchObject({
+            type: "text",
+            mimeType: "text/plain",
+          });
+        }
+      } finally {
+        controller.abort();
+        release();
+        await Promise.allSettled([pending]);
+        reader.mockRestore();
+      }
+    },
+    15000,
+  );
+
+  it("отмена во время регистрационного COMMIT не выдаёт PNG", async () => {
     const image = await createImage(null);
+    const blocker = db.createQueryRunner();
     const controller = new AbortController();
 
-    const internal = previews as unknown as {
-      readSecurePreviewBytes(
-        filePath: string,
-        isText: boolean,
-        signal?: AbortSignal,
-      ): Promise<{ data: Buffer; truncated: boolean }>;
-    };
+    let pending: Promise<Buffer> | undefined;
 
-    let entered!: () => void;
-    let release!: () => void;
-
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-
-    const reader = jest.spyOn(internal, "readSecurePreviewBytes")
-      .mockImplementation(async () => {
-        entered();
-        return new Promise((resolve) => {
-          release = () => resolve({
-            data: imageBytes,
-            truncated: false,
-          });
-        });
-      });
-
-    let deletionFinished = false;
-    let deletion: Promise<unknown> | undefined;
-    let preview: Promise<unknown> | undefined;
+    await blocker.connect();
 
     try {
-      preview = previews.getPreview(owner.id, image.id, controller.signal);
+      const [identity] = await blocker.query(
+        "SELECT pg_backend_pid() AS pid",
+      );
 
-      const rejection = (async () => {
-        await expect(preview)
-          .rejects.toBeInstanceOf(ServiceUnavailableException);
-      })();
+      const key = Number(identity.pid);
 
-      await started;
+      expect(Number.isSafeInteger(key)).toBe(true);
+      expect(key).toBeGreaterThan(0);
 
-      deletion = files.removeFile(owner.id, image.id)
-        .then((result) => {
-          deletionFinished = true;
-          return result;
-        });
+      await db.query(`
+        CREATE FUNCTION preview_qa_commit_gate()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(183012, ${key});
+          RETURN NEW;
+        END;
+        $$
+      `);
 
-      await new Promise<void>((resolve) => setTimeout(resolve, 100));
-      expect(deletionFinished).toBe(false);
+      await db.query(`
+        CREATE CONSTRAINT TRIGGER preview_qa_commit_gate
+        AFTER UPDATE ON files
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW
+        WHEN (OLD."contentSha256" IS DISTINCT FROM NEW."contentSha256")
+        EXECUTE FUNCTION preview_qa_commit_gate()
+      `);
+
+      await blocker.startTransaction();
+
+      await blocker.query(
+        "SELECT pg_advisory_xact_lock(183012, $1)",
+        [key],
+      );
+
+      pending = previews.getThumbnail(
+        owner.id, image.id, controller.signal, "1",
+      );
+
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      let committing = false;
+      const deadline = Date.now() + 1200;
+
+      while (Date.now() < deadline) {
+        const [row] = await db.query(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity
+            WHERE $1::int = ANY(pg_blocking_pids(pid))
+              AND upper(btrim(query)) = 'COMMIT'
+          ) AS waiting
+        `, [key]);
+
+        if (row.waiting === true) {
+          committing = true;
+          break;
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      expect(committing).toBe(true);
 
       controller.abort();
 
-      await new Promise<void>((resolve) => setTimeout(resolve, 40));
-      expect(deletionFinished).toBe(false);
+      expect(await observed).toMatchObject({
+        error: { status: 503 },
+      });
 
-      release();
-      await rejection;
-      await deletion;
+      expect(render).not.toHaveBeenCalled();
 
-      expect(deletionFinished).toBe(true);
-    } finally {
-      controller.abort();
-      release?.();
+      await blocker.commitTransaction();
 
-      await Promise.allSettled(
-        [preview, deletion].filter(
-          (task): task is Promise<unknown> => task !== undefined,
+      // FOR SHARE waits for the real registration COMMIT.
+      const [registered] = await db.manager.transaction(manager =>
+        manager.query(
+          'SELECT "contentGeneration", "contentSha256" FROM files WHERE id=$1 FOR SHARE',
+          [image.id],
         ),
       );
 
-      reader.mockRestore();
+      expect(registered.contentGeneration).not.toBeNull();
+      expect(registered.contentSha256).toMatch(/^[a-f0-9]{64}$/);
+
+      // Registration may be irreversible; response admission is not.
+      expect(render).not.toHaveBeenCalled();
+
+      const state = sources as unknown as { active: boolean };
+
+      const settledDeadline = Date.now() + 2000;
+
+      while (state.active && Date.now() < settledDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      expect(state.active).toBe(false);
+
+      await expect(previews.getThumbnail(
+        owner.id, image.id, undefined, "1",
+      )).resolves.toEqual(imageBytes);
+
+      expect(render).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.abort();
+
+      if (blocker.isTransactionActive) {
+        await blocker.rollbackTransaction();
+      }
+
+      await blocker.release();
+
+      if (pending) await Promise.allSettled([pending]);
+
+      await db.query(
+        "DROP TRIGGER IF EXISTS preview_qa_commit_gate ON files",
+      );
+
+      await db.query(
+        "DROP FUNCTION IF EXISTS preview_qa_commit_gate()",
+      );
     }
-  }, 20_000);
+  }, 15000);
 
   it("denies old preview of an individually deleted file", async () => {
     const image = await createImage(null);
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .resolves.toMatchObject({ type: "image", mimeType: "image/png" });
 
     await files.removeFile(owner.id, image.id);
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -356,7 +566,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
 
     await files.removeFolder(owner.id, root.id);
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -370,7 +580,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       isFolder: true,
     });
 
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -385,7 +595,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       .findOneByOrFail({ id: image.id }))
       .toMatchObject({ isDeleted: false });
 
-    await expect(previews.getThumbnail(owner.id, image.id))
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
 
     await files.restoreFolder(owner.id, root.id);
@@ -412,7 +622,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         await entries.update(mirror.id, { parentId: root.id });
       }
 
-      await expect(previews.getThumbnail(owner.id, image.id))
+      await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
         .rejects.toBeInstanceOf(NotFoundException);
     },
   );
@@ -429,7 +639,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         parentId: nested.id,
       });
 
-    await expect(previews.getThumbnail(owner.id, image.id))
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
@@ -445,14 +655,15 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         parentId: foreign.id,
       });
 
-    await expect(previews.getThumbnail(owner.id, image.id))
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1"))
       .rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it("bounds blocked PostgreSQL reads after abort signal", async () => {
+  it("bounds blocked text PostgreSQL reads after abort signal", async () => {
     const image = await createImage(null);
+    await db.getRepository(FileEntity).update(image.id, { mimeType: "text/plain" });
     const blocker = db.createQueryRunner();
-    let pending: Promise<Buffer> | undefined;
+    let pending: Promise<unknown> | undefined;
     let controller: AbortController | undefined;
 
     await blocker.connect();
@@ -469,11 +680,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       expect(locked).toHaveLength(1);
 
       controller = new AbortController();
-      pending = previews.getThumbnail(
-        owner.id,
-        image.id,
-        controller.signal,
-      );
+      pending = previews.getPreview(owner.id, image.id, controller.signal, "1");
 
       const settled = pending.then(
         () => ({ ok: true as const, error: null }),
@@ -534,8 +741,8 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       cancelSpy.mockRestore();
     }
 
-    // Pool connection and processing slot recover.
-    await assertThumbnail(image.id);
+    // Pool connection and text-processing slot recover.
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1")).resolves.toMatchObject({ type: "text" });
   }, 20_000);
 
   it("bounds blocked preview and download authorization", async () => {
@@ -553,7 +760,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       );
       expect(locked).toHaveLength(1);
 
-      await expect(previews.getPreview(owner.id, image.id))
+      await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
         .rejects.toBeInstanceOf(ServiceUnavailableException);
 
       const access = jest.fn((file: FileEntity) => file.id);
@@ -574,7 +781,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
 
     // Both routes must recover when the owner lock is released.
-    await expect(previews.getPreview(owner.id, image.id))
+    await expect(previews.getPreview(owner.id, image.id, undefined, "1"))
       .resolves.toMatchObject({
         type: "image",
         mimeType: "image/png",
@@ -589,118 +796,478 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     ).resolves.toBe(image.id);
   }, 20_000);
 
-  it("blocks individual file deletion until thumbnail reading finishes", async () => {
+  it.each(["file", "folder"])("rechecks %s deletion after capture while renderer holds no DB lock", async target => {
+    const folder = target === "folder" ? await createFolder(owner.id) : null;
+    const image = await createImage(folder?.id ?? null);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let notify!: () => void;
+    const reached = new Promise<void>(resolve => { notify = resolve; });
+    render.mockImplementationOnce(async () => { notify(); await hold; return imageBytes; });
+    const thumbnail = previews.getThumbnail(owner.id, image.id, undefined, "1");
+    const result = thumbnail.then(png => ({ png }), error => ({ error }));
+    try {
+      await reached;
+      // Actual DB mutation must complete while isolated decode is still pending.
+      // Authorization cannot be preserved by a long-running SQL transaction.
+      if (folder) await files.removeFolder(owner.id, folder.id);
+      else await files.removeFile(owner.id, image.id);
+      release();
+      expect(await result).toMatchObject({ error: expect.any(NotFoundException) });
+      await expect(previews.getThumbnail(owner.id, image.id, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    } finally { release(); await Promise.allSettled([thumbnail]); }
+  }, 20_000);
+
+  it("does not reuse cached output after folder visibility changes and restoration", async () => {
+    const root = await createFolder(owner.id);
+    const image = await createImage(root.id);
+    await assertThumbnail(image.id);
+    await assertThumbnail(image.id);
+    expect(render).toHaveBeenCalledTimes(1);
+    const before = await db.getRepository(UserEntity).findOneByOrFail({ id: owner.id });
+    await files.removeFolder(owner.id, root.id);
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    await files.restoreFolder(owner.id, root.id);
+    const after = await db.getRepository(UserEntity).findOneByOrFail({ id: owner.id });
+    expect(BigInt(after.previewVisibilityVersion)).toBeGreaterThan(BigInt(before.previewVisibilityVersion));
+    await assertThumbnail(image.id);
+    expect(render).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects cached PNG after the owner is deactivated", async () => {
+    const image = await createImage(null);
+    await assertThumbnail(image.id);
+    await db.getRepository(UserEntity).update(owner.id, { isActive: false });
+    await expect(previews.getThumbnail(owner.id, image.id, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["thumbnail", "preview"])(
+    "отказывает старой сессии после отзыва во время декодирования: %s",
+    async route => {
+      const image = await createImage(null);
+
+      let release!: () => void;
+      let notify!: () => void;
+
+      const hold = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const reached = new Promise<void>(resolve => {
+        notify = resolve;
+      });
+
+      render.mockImplementationOnce(async () => {
+        notify();
+        await hold;
+        return imageBytes;
+      });
+
+      const get = (version: string) =>
+        route === "thumbnail"
+          ? previews.getThumbnail(owner.id, image.id, undefined, version)
+          : previews.getPreview(owner.id, image.id, undefined, version);
+
+      const pending = get("1");
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await reached;
+
+        await db.query(
+          'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+          [owner.id],
+        );
+
+        release();
+
+        expect(await observed).toMatchObject({
+          error: { status: 401 },
+        });
+
+        await expect(get("1")).rejects.toMatchObject({
+          status: 401,
+        });
+
+        await expect(get("2")).resolves.toBeDefined();
+        expect(render).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        await Promise.allSettled([pending]);
+      }
+    },
+    15_000,
+  );
+
+  it.each(["thumbnail", "preview"])(
+    "повторно проверяет версию сессии при cache hit: %s",
+    async route => {
+      const image = await createImage(null);
+
+      const get = (version: string) =>
+        route === "thumbnail"
+          ? previews.getThumbnail(owner.id, image.id, undefined, version)
+          : previews.getPreview(owner.id, image.id, undefined, version);
+
+      await get("1");
+
+      await db.query(
+        'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+        [owner.id],
+      );
+
+      await expect(get("1")).rejects.toMatchObject({
+        status: 401,
+      });
+
+      await expect(get("2")).resolves.toBeDefined();
+      expect(render).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("раздельно допускает подписчиков общей задачи с разными версиями сессии", async () => {
     const image = await createImage(null);
 
     let release!: () => void;
-    const hold = new Promise<void>((resolve) => {
+    let notify!: () => void;
+
+    const hold = new Promise<void>(resolve => {
       release = resolve;
     });
-
-    let notify!: () => void;
-    const reached = new Promise<void>((resolve) => {
+    const reached = new Promise<void>(resolve => {
       notify = resolve;
     });
 
-    const target = previews as unknown as {
-      readBoundedImage(filePath: string): Promise<Buffer>;
-    };
-    const originalRead = target.readBoundedImage.bind(previews);
+    render.mockImplementationOnce(async () => {
+      notify();
+      await hold;
+      return imageBytes;
+    });
 
-    const spy = jest.spyOn(target, "readBoundedImage")
-      .mockImplementation(async (filePath) => {
-        notify();
-        await hold;
-        return originalRead(filePath);
-      });
+    const stale = previews.getThumbnail(
+      owner.id, image.id, undefined, "1",
+    );
 
-    let thumbnail: Promise<Buffer> | undefined;
-    let deletion: Promise<unknown> | undefined;
+    const observed = stale.then(
+      result => ({ result }),
+      error => ({ error }),
+    );
 
-    try {
-      thumbnail = previews.getThumbnail(owner.id, image.id);
-      await reached;
-
-      deletion = files.removeFile(owner.id, image.id);
-
-      const deletedEarly = await Promise.race([
-        deletion.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 100)),
-      ]);
-
-      expect(deletedEarly).toBe(false);
-
-      release();
-      const png = await thumbnail;
-      expect((await sharp(png).metadata()).format).toBe("png");
-
-      await deletion;
-      const updated = await db.getRepository(FileEntity)
-        .findOneByOrFail({ id: image.id });
-      expect(updated.isDeleted).toBe(true);
-
-      await expect(previews.getThumbnail(owner.id, image.id))
-        .rejects.toBeInstanceOf(NotFoundException);
-    } finally {
-      release();
-      if (thumbnail && deletion) {
-        await Promise.allSettled([thumbnail, deletion]);
-      }
-      spy.mockRestore();
-    }
-  }, 20_000);
-
-  it("blocks concurrent folder deletion until image reading finishes", async () => {
-    const root = await createFolder(owner.id);
-    const image = await createImage(root.id);
-
-    let release!: () => void;
-    const hold = new Promise<void>((resolve) => { release = resolve; });
-
-    let notify!: () => void;
-    const reached = new Promise<void>((resolve) => { notify = resolve; });
-
-    const target = previews as unknown as {
-      readBoundedImage(filePath: string): Promise<Buffer>;
-    };
-    const original = target.readBoundedImage.bind(previews);
-
-    const spy = jest.spyOn(target, "readBoundedImage")
-      .mockImplementation(async (filePath) => {
-        notify();
-        await hold;
-        return original(filePath);
-      });
-
-    let thumbnail: Promise<Buffer> | undefined;
-    let deletion: Promise<unknown> | undefined;
+    let fresh: Promise<Buffer> | undefined;
 
     try {
-      thumbnail = previews.getThumbnail(owner.id, image.id);
       await reached;
-      deletion = files.removeFolder(owner.id, root.id);
 
-      const deletedEarly = await Promise.race([
-        deletion.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 100)),
-      ]);
-      expect(deletedEarly).toBe(false);
+      await db.query(
+        'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+        [owner.id],
+      );
+
+      fresh = previews.getThumbnail(
+        owner.id, image.id, undefined, "2",
+      );
+
+      const observedFresh = fresh.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      const state = media as unknown as {
+        jobs: Map<string, {
+          running: boolean;
+          subscribers: Set<unknown>;
+        }>;
+      };
+
+      // Дожидаемся фактического присоединения обоих подписчиков.
+      const deadline = Date.now() + 5000;
+
+      while (Date.now() < deadline) {
+        const jobs = [...state.jobs.values()];
+        if (jobs.length === 1 &&
+            jobs[0].running &&
+            jobs[0].subscribers.size === 2) break;
+
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      const jobs = [...state.jobs.values()];
+
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0].running).toBe(true);
+      expect(jobs[0].subscribers.size).toBe(2);
+      expect(render).toHaveBeenCalledTimes(1);
 
       release();
-      const png = await thumbnail;
-      expect((await sharp(png).metadata()).format).toBe("png");
 
-      await deletion;
-      await expect(previews.getThumbnail(owner.id, image.id))
-        .rejects.toBeInstanceOf(NotFoundException);
+      expect(await observed).toMatchObject({
+        error: { status: 401 },
+      });
+
+      expect(await observedFresh).toEqual({
+        result: imageBytes,
+      });
+
+      expect(render).toHaveBeenCalledTimes(1);
     } finally {
       release();
-      if (thumbnail && deletion) {
-        await Promise.allSettled([thumbnail, deletion]);
-      }
-      spy.mockRestore();
+      await Promise.allSettled(
+        fresh ? [stale, fresh] : [stale],
+      );
     }
-  }, 20_000);
+  }, 15_000);
+
+
+  // P-H01: порядок конкурентного допуска.
+  async function waitForLock(check: () => Promise<boolean>) {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (await check()) return true;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return false;
+  }
+
+  it.each(["thumbnail", "preview"])(
+    "отзыв сессии выигрывает финальный admission: %s",
+    async route => {
+      const image = await createImage(null);
+
+      const get = () => route === "thumbnail"
+        ? previews.getThumbnail(owner.id, image.id, undefined, "1")
+        : previews.getPreview(owner.id, image.id, undefined, "1");
+
+      await get();
+
+      let release!: () => void;
+      let notify!: () => void;
+
+      const hold = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const reached = new Promise<void>(resolve => {
+        notify = resolve;
+      });
+
+      let captures = 0;
+
+      const capture = sources.capture.bind(sources);
+      const spy = jest.spyOn(sources, "capture")
+        .mockImplementation(async (...args) => {
+          const snapshot = await capture(...args);
+
+          if (++captures === 2) {
+            notify();
+            await hold;
+          }
+
+          return snapshot;
+        });
+
+      const writer = db.createQueryRunner();
+
+      await writer.connect();
+
+      const pending = get();
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await reached;
+
+        await writer.startTransaction();
+
+        const [session] = await writer.query(
+          "SELECT pg_backend_pid() AS pid",
+        );
+
+        await writer.query(
+          'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+          [owner.id],
+        );
+
+        release();
+
+        const blocked = await waitForLock(async () => {
+          const [row] = await db.query(
+            `SELECT EXISTS (
+              SELECT 1 FROM pg_stat_activity
+              WHERE $1::integer = ANY(pg_blocking_pids(pid))
+                AND query LIKE $2
+            ) AS blocked`,
+            [
+              session.pid,
+              '%SELECT "previewVisibilityVersion", "sessionVersion"%',
+            ],
+          );
+
+          return row.blocked === true;
+        });
+
+        expect(blocked).toBe(true);
+
+        await writer.commitTransaction();
+
+        expect(await observed).toMatchObject({
+          error: { status: 401 },
+        });
+
+        expect(render).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+
+        if (writer.isTransactionActive) {
+          await writer.rollbackTransaction();
+        }
+
+        await writer.release();
+        await Promise.allSettled([pending]);
+        spy.mockRestore();
+      }
+    },
+    15_000,
+  );
+
+  it.each(["thumbnail", "preview"])(
+    "финальный admission выигрывает отзыв сессии: %s",
+    async route => {
+      const image = await createImage(null);
+
+      const get = (version: string) => route === "thumbnail"
+        ? previews.getThumbnail(owner.id, image.id, undefined, version)
+        : previews.getPreview(owner.id, image.id, undefined, version);
+
+      await get("1");
+
+      let release!: () => void;
+      let notify!: () => void;
+
+      const hold = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const reached = new Promise<void>(resolve => {
+        notify = resolve;
+      });
+
+      const transaction = db.manager.transaction.bind(db.manager);
+
+      type Manager = import("typeorm").EntityManager;
+
+      const spy = jest.spyOn(db.manager, "transaction");
+
+      spy.mockImplementation(((
+        run: (manager: Manager) => Promise<unknown>,
+      ) => transaction(async manager => {
+        let admission = false;
+
+        const query = manager.query.bind(manager);
+
+        const querySpy = jest.spyOn(manager, "query")
+          .mockImplementation(async (
+            sql: string, params?: unknown[],
+          ) => {
+            const rows = await query(sql, params);
+
+            if (sql.includes(
+              'SELECT "previewVisibilityVersion", "sessionVersion"',
+            )) {
+              admission = true;
+            }
+
+            return rows;
+          });
+
+        try {
+          const result = await run(manager);
+
+          if (admission) {
+            notify();
+            await hold;
+          }
+
+          return result;
+        } finally {
+          querySpy.mockRestore();
+        }
+      })) as unknown as typeof db.manager.transaction);
+
+      const writer = db.createQueryRunner();
+
+      await writer.connect();
+      await writer.startTransaction();
+
+      const [session] = await writer.query(
+        "SELECT pg_backend_pid() AS pid",
+      );
+
+      let write: Promise<unknown> | undefined;
+
+      const pending = get("1");
+      const observed = pending.then(
+        result => ({ result }),
+        error => ({ error }),
+      );
+
+      try {
+        await reached;
+
+        write = writer.query(
+          'UPDATE users SET "sessionVersion"=2 WHERE id=$1',
+          [owner.id],
+        );
+
+        // Не допускаем необработанный rejection при отказе теста.
+        void write.catch(() => {});
+
+        const blocked = await waitForLock(async () => {
+          const [row] = await db.query(
+            `SELECT cardinality(
+              pg_blocking_pids($1::integer)
+            ) > 0 AS blocked`,
+            [session.pid],
+          );
+
+          return row.blocked === true;
+        });
+
+        expect(blocked).toBe(true);
+
+        release();
+
+        await write;
+        await writer.commitTransaction();
+
+        expect(await observed).toHaveProperty("result");
+
+        spy.mockRestore();
+
+        await expect(get("1")).rejects.toMatchObject({
+          status: 401,
+        });
+
+        await expect(get("2")).resolves.toBeDefined();
+
+        expect(render).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+
+        await Promise.allSettled(
+          [pending, ...(write ? [write] : [])],
+        );
+
+        if (writer.isTransactionActive) {
+          await writer.rollbackTransaction();
+        }
+
+        await writer.release();
+        spy.mockRestore();
+      }
+    },
+    15_000,
+  );
+
 });

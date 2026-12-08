@@ -22,7 +22,14 @@ test('rootfs не допускает запись, storage и секреты н�
   await assert.rejects(fs.writeFile('/app/forbidden-preview-write', 'x'), { code: 'EROFS' });
   for (const path of ['/var/run/docker.sock', '/etc/homecloud/runtime.env', '/run/secrets', '/storage/.tmp']) {
     // Образ имеет пустой /storage/.tmp: он не является пользовательским томом.
-    if (path === '/storage/.tmp') assert.deepEqual(await fs.readdir(path), []);
+    if (path === '/storage/.tmp') {
+      // Runtime имеет пустой каталог, builder может не иметь storage вообще.
+      const entries = await fs.readdir(path).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      assert.deepEqual(entries, []);
+    }
     else await assert.rejects(fs.stat(path), { code: 'ENOENT' });
   }
 });

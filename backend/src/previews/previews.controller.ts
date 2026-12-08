@@ -1,6 +1,7 @@
 import {
   Controller,
   BadRequestException,
+  UnauthorizedException,
   Get,
   Param,
   UseGuards,
@@ -10,6 +11,7 @@ import {
 } from "@nestjs/common";
 import { PreviewsService } from "./previews.service";
 import { JwtGuard } from "../auth/guards/jwt.guard";
+import { isSessionVersion } from "../auth/session-token";
 import { Request as ExpressRequest } from "express";
 import { Response } from "express";
 
@@ -21,12 +23,16 @@ export class PreviewsController {
   @Get(":id/thumbnail")
   @Header("Cache-Control", "private, no-store")
   @Header("Vary", "Authorization")
+  @Header("X-Content-Type-Options", "nosniff")
   async getThumbnail(
-    @NestRequest() req: ExpressRequest & { user: { userId: number } },
+    @NestRequest() req: ExpressRequest & { user: { userId: number; sessionVersion: string } },
     @Param("id") id: string,
     @Res() res: Response,
   ) {
-    const userId = req.user.userId;
+    const { userId, sessionVersion } = req.user;
+    if (!isSessionVersion(sessionVersion)) {
+      throw new UnauthorizedException();
+    }
     const fileId = parsePreviewId(id);
     const controller = new AbortController();
 
@@ -42,6 +48,7 @@ export class PreviewsController {
         userId,
         fileId,
         controller.signal,
+        sessionVersion,
       );
 
       if (controller.signal.aborted || res.destroyed) return;
@@ -62,12 +69,16 @@ export class PreviewsController {
   @Get(":id")
   @Header("Cache-Control", "private, no-store")
   @Header("Vary", "Authorization")
+  @Header("X-Content-Type-Options", "nosniff")
   async getPreview(
-    @NestRequest() req: ExpressRequest & { user: { userId: number } },
+    @NestRequest() req: ExpressRequest & { user: { userId: number; sessionVersion: string } },
     @Param("id") id: string,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const userId = req.user.userId;
+    const { userId, sessionVersion } = req.user;
+    if (!isSessionVersion(sessionVersion)) {
+      throw new UnauthorizedException();
+    }
     const fileId = parsePreviewId(id);
     const controller = new AbortController();
 
@@ -83,6 +94,7 @@ export class PreviewsController {
         userId,
         fileId,
         controller.signal,
+        sessionVersion,
       );
 
       if (controller.signal.aborted || res.destroyed) return;

@@ -1,4 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 
 // Контейнерные настройки проверяются повторно внутри entrypoint, до приёма байтов.
 // Это не заменяет проверку подписанного Compose и OCI digest установщиком.
@@ -14,9 +15,11 @@ export async function assertPreviewSandbox(): Promise<void> {
   }
   const value = async (name: string) => (await readFile(`/sys/fs/cgroup/${name}`, "utf8")).trim();
   const memory = Number(await value("memory.max"));
+  const swap = await value("memory.swap.max");
   const pids = Number(await value("pids.max"));
   const [quota, period] = (await value("cpu.max")).split(" ").map(Number);
   requireBoundary(Number.isSafeInteger(memory) && memory > 0 && memory <= 268435456);
+  requireBoundary(swap === "0");
   requireBoundary(Number.isSafeInteger(pids) && pids > 0 && pids <= 32);
   requireBoundary(quota > 0 && period > 0 && quota / period <= 1);
   // Ядро может создавать выключенные tunnel-интерфейсы даже при network=none.
@@ -47,4 +50,9 @@ export async function assertPreviewSandbox(): Promise<void> {
   requireBoundary(!mounts.some(fields => ["/storage", "/var/run/docker.sock", "/run/secrets", "/etc/homecloud"].some(
     path => fields[4] === path || fields[4]?.startsWith(`${path}/`),
   )));
+  // Отказ per-decoder MAC не допускает небезопасного исполнения даже первого задания.
+  const confinement = spawnSync("/app/native/preview-decoder", ["--check"], {
+    stdio: "ignore", timeout: 1000, env: { PATH: "/usr/bin:/bin", LANG: "C" },
+  });
+  requireBoundary(confinement.status === 0 && !confinement.error);
 }
