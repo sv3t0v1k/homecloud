@@ -3,6 +3,7 @@ export interface FileItem {
   name: string
   size: string | number
   mimeType: string | null
+  contentGeneration?: string | null
   isDeleted: boolean
   isStarred: boolean
   parentId: number | null

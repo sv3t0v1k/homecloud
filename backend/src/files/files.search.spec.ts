@@ -119,6 +119,9 @@ describe("GS-1A: search response contract", () => {
       createdAt: new Date(), updatedAt: new Date(),
       storagePath: "/private/path", relativeObjectKey: "private-key",
       storageLocationId: "private-location", userId: 42,
+      contentGeneration: "00000000-0000-4000-8000-000000000001",
+      contentSha256: "private-sha",
+      previewBinding: "private-binding",
     }]);
     const manager = {
       transaction: async (
@@ -141,6 +144,7 @@ describe("GS-1A: search response contract", () => {
     expect(result).toEqual({
       files: [{ id: 9, name: "100%_!.txt", parentId: null,
         size: "12", mimeType: "text/plain", isStarred: false,
+        contentGeneration: "00000000-0000-4000-8000-000000000001",
         createdAt: expect.any(Date), updatedAt: expect.any(Date) }],
       folders: [], limit: 7, offset: 14, hasMore: false,
     });

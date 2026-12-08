@@ -571,7 +571,11 @@ function SearchPageContent({
 
     {data && !busy && !awaitingQuery && count && (!inline || parsed.offset > 0 || data.hasMore) ? <footer className="search-pagination"><span className="search-pagination-note">Папки идут первыми · по названию</span><nav aria-label="Страницы поиска"><button className="button button--ghost" disabled={parsed.offset === 0 || remaining > 0} onClick={() => changePage(Math.max(0, parsed.offset - SEARCH_PAGE_SIZE))} type="button"><Icon name="arrow-left" />Назад</button><button className="button button--ghost" disabled={!data.hasMore || parsed.offset + SEARCH_PAGE_SIZE > 10000 || remaining > 0} onClick={() => changePage(parsed.offset + SEARCH_PAGE_SIZE)} type="button">Дальше<Icon name="chevron" /></button></nav>{data.hasMore && parsed.offset + SEARCH_PAGE_SIZE > 10000 ? <p>Слишком много совпадений. Уточните название.</p> : null}</footer> : null}
     </div>
-    {preview ? <PreviewModal file={preview} onClose={() => setPreview(null)} /> : null}
+    {preview ? <PreviewModal
+      file={preview}
+      latestFiles={data?.files}
+      onClose={() => setPreview(null)}
+    /> : null}
     {share ? <ShareDialog target={share} onClose={() => setShare(null)} /> : null}
   </section>
 }

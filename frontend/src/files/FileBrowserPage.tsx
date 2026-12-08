@@ -1254,7 +1254,12 @@ function DirectoryTable({
       {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
-      {previewFile ? <PreviewModal file={previewFile} siblings={files} onClose={() => setPreviewFile(null)} /> : null}
+      {previewFile ? <PreviewModal
+        file={previewFile}
+        siblings={files}
+        latestFiles={contents.files}
+        onClose={() => setPreviewFile(null)}
+      /> : null}
       {menuState ? (
         <ContextMenu
           items={contextMenuItems(menuState.key)}

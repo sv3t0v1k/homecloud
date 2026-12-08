@@ -167,6 +167,194 @@ describe('PreviewModal', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
   })
 
+  it.each(['image', 'video'] as const)(
+    'L-01: reloads a completed %s when only content generation changes',
+    async type => {
+      createObjectURL
+        .mockReturnValueOnce('blob:old-generation')
+        .mockReturnValueOnce('blob:new-generation')
+
+      let calls = 0
+      let oldSignal: AbortSignal | undefined
+      let release!: () => void
+
+      const hold = new Promise<void>(resolve => { release = resolve })
+      const payload = {
+        type,
+        mimeType: 'image/png',
+        content: { type: 'Buffer', data: pngBytes() },
+      }
+
+      apiClient.defaults.adapter = async config => {
+        if (++calls === 1) oldSignal = config.signal as AbortSignal
+        else await hold
+        return ok(config, payload)
+      }
+
+      const original = {
+        ...file(91, 'same-file', type === 'image' ? 'image/png' : 'video/mp4'),
+        contentGeneration: '00000000-0000-4000-8000-000000000001',
+      }
+
+      const replacement = {
+        ...original,
+        contentGeneration: '00000000-0000-4000-8000-000000000002',
+      }
+
+      const onClose = vi.fn()
+
+      const view = render(<PreviewModal
+        file={original}
+        siblings={[original]}
+        latestFiles={[original]}
+        onClose={onClose}
+      />)
+
+      try {
+        expect(await screen.findByRole('img'))
+          .toHaveAttribute('src', 'blob:old-generation')
+
+        fireEvent.load(screen.getByRole('img'))
+
+        // Новый объект с прежними примитивными полями не создаёт запрос.
+        view.rerender(<PreviewModal
+          file={{ ...original }}
+          siblings={[{ ...original }]}
+          latestFiles={[{ ...original }]}
+          onClose={onClose}
+        />)
+
+        expect(calls).toBe(1)
+        expect(revokeObjectURL).not.toHaveBeenCalled()
+
+        // Старый selection/siblings не должен перекрывать latestFiles.
+        view.rerender(<PreviewModal
+          file={original}
+          siblings={[original]}
+          latestFiles={[replacement]}
+          onClose={onClose}
+        />)
+
+        expect(oldSignal?.aborted).toBe(true)
+        expect(revokeObjectURL).toHaveBeenCalledWith('blob:old-generation')
+        expect(screen.queryByRole('img')).not.toBeInTheDocument()
+
+        expect(screen.getByRole('status'))
+          .toHaveTextContent('Загружаем предпросмотр')
+
+        await waitFor(() => expect(calls).toBe(2))
+
+        release()
+
+        expect(await screen.findByRole('img'))
+          .toHaveAttribute('src', 'blob:new-generation')
+
+        expect(onClose).not.toHaveBeenCalled()
+
+        view.unmount()
+
+        expect(revokeObjectURL.mock.calls).toEqual([
+          ['blob:old-generation'],
+          ['blob:new-generation'],
+        ])
+      } finally {
+        release()
+      }
+    },
+  )
+
+  it('L-01: ignores a late response from the previous generation', async () => {
+    let calls = 0
+    let oldSignal: AbortSignal | undefined
+    let release!: () => void
+
+    const hold = new Promise<void>(resolve => { release = resolve })
+
+    apiClient.defaults.adapter = async config => {
+      if (++calls === 1) {
+        oldSignal = config.signal as AbortSignal
+        // Намеренно возвращаем результат даже после abort.
+        await hold
+      }
+
+      return ok(config, {
+        type: 'image',
+        mimeType: 'image/png',
+        content: { type: 'Buffer', data: pngBytes() },
+      })
+    }
+
+    const original = {
+      ...file(92, 'same.png', 'image/png'),
+      contentGeneration: '00000000-0000-4000-8000-000000000001',
+    }
+
+    const replacement = {
+      ...original,
+      contentGeneration: '00000000-0000-4000-8000-000000000002',
+    }
+
+    const view = render(<PreviewModal
+      file={original}
+      onClose={() => undefined}
+    />)
+
+    try {
+      await waitFor(() => expect(calls).toBe(1))
+
+      view.rerender(<PreviewModal
+        file={replacement}
+        onClose={() => undefined}
+      />)
+
+      expect(oldSignal?.aborted).toBe(true)
+
+      const latestImage = await screen.findByRole('img')
+
+      expect(calls).toBe(2)
+      expect(createObjectURL).toHaveBeenCalledOnce()
+
+      await act(async () => {
+        release()
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+
+      expect(screen.getByRole('img')).toBe(latestImage)
+      expect(createObjectURL).toHaveBeenCalledOnce()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    } finally {
+      release()
+    }
+  })
+
+  it('L-01: uses updatedAt for legacy files without a content generation', async () => {
+    let calls = 0
+
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'text',
+      mimeType: 'text/plain',
+      content: `revision ${++calls}`,
+    })
+
+    const original = file(93, 'legacy.txt')
+
+    const view = render(<PreviewModal
+      file={original}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByText('revision 1')).toBeInTheDocument()
+
+    view.rerender(<PreviewModal
+      file={{ ...original, updatedAt: '2026-01-02T00:00:00Z' }}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByText('revision 2')).toBeInTheDocument()
+    expect(screen.queryByText('revision 1')).not.toBeInTheDocument()
+    expect(calls).toBe(2)
+  })
+
   it('revokes a completed private preview immediately when the owner changes', async () => {
     apiClient.defaults.adapter = async config => ok(config, {
       type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',

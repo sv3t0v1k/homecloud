@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
@@ -11,7 +11,7 @@ import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 
 export type PreviewFile = Pick<FileItem, 'id' | 'name'> &
-  Partial<Pick<FileItem, 'mimeType' | 'size'>>
+  Partial<Pick<FileItem, 'mimeType' | 'size' | 'updatedAt' | 'contentGeneration'>>
 
 type PreviewState =
   | { status: 'loading' }
@@ -33,11 +33,14 @@ const ZOOM_STEP = 1.25
 export function PreviewModal({
   file,
   siblings,
+  latestFiles,
   onClose,
 }: {
   file: PreviewFile
   /** Упорядоченный список файлов для листания стрелками (обычно содержимое папки). */
   siblings?: PreviewFile[]
+  /** Актуальные метаданные независимо от фильтра и списка листания. */
+  latestFiles?: PreviewFile[]
   onClose(): void
 }) {
   const [state, setState] = useState<PreviewState>({ status: 'loading' })
@@ -56,7 +59,9 @@ export function PreviewModal({
   }, [file.id])
 
   const siblingMatch = siblings?.find((item) => item.id === currentId)
-  const current: PreviewFile = siblingMatch ?? (currentId === file.id ? file : { ...file, id: currentId })
+  const latestMatch = latestFiles?.find((item) => item.id === currentId)
+  const current: PreviewFile = latestMatch ?? siblingMatch ??
+    (currentId === file.id ? file : { ...file, id: currentId })
   const index = siblings ? siblings.findIndex((item) => item.id === currentId) : -1
   const canNavigatePrev = index > 0
   const canNavigateNext = siblings !== undefined && index >= 0 && index < siblings.length - 1
@@ -196,7 +201,9 @@ export function PreviewModal({
     return () => surface.removeEventListener('wheel', onWheel)
   }, [showZoomToolbar])
 
-  useEffect(() => {
+  // При смене поколения старое изображение убирается до отрисовки.
+  // Cleanup отменяет прежний запрос и отзывает его Blob URL.
+  useLayoutEffect(() => {
     const controller = new AbortController()
     let objectUrl: string | undefined
     const ownerGeneration = tokenStorage.getOwnerGeneration()
@@ -270,7 +277,15 @@ export function PreviewModal({
     }
     // Зависимости — примитивные поля current: сам объект собирается заново каждый рендер.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current.id, current.mimeType, current.name, current.size, attempt])
+  }, [
+    current.id,
+    current.mimeType,
+    current.name,
+    current.size,
+    current.contentGeneration,
+    current.updatedAt,
+    attempt,
+  ])
 
   return (
     <div
