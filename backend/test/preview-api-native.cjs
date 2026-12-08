@@ -33,7 +33,7 @@ function image(color='red', width=64, height=48, codec='png') {
 }
 function video(format='mp4') {
   const args = ['-v','error','-filter_threads','1','-filter_complex_threads','1','-f','lavfi','-i','color=c=red:s=64x48:r=10','-t','0.2','-threads','1'];
-  if(format==='webm') args.push('-c:v','libvpx','-f','webm');
+  if(format==='webm'||format==='matroska') args.push('-c:v','libvpx','-f',format);
   else args.push('-c:v','libx264','-movflags','frag_keyframe+empty_moov','-f',format);
   return execFileSync('ffmpeg', [...args,'pipe:1']);
 }
@@ -149,6 +149,21 @@ test('PNG с video MIME и видеоконтейнер с image MIME не до�
   assert.equal((await request((await file(video(),'image/png')).id)).status,400);
   assert.equal(renders,before);
 });
+test('строгий MIME отклоняет подмену реальных видеоконтейнеров до decoder',async()=>{
+  const before=renders;
+  for(const [format,mime] of [
+    ['matroska','video/webm'],
+    ['mp4','video/quicktime'],
+    ['mov','video/mp4'],
+    ['mp4','video/webm'],
+    ['webm','video/mp4'],
+  ]){
+    const entry=await file(video(format),mime);
+    assert.equal((await request(entry.id)).status,400);
+  }
+  assert.equal(renders,before);
+});
+
 test('отмена HTTP клиента не мешает другому запросу и следующему PNG',async()=>{
   const entry=await file(image('red',1920,1080));const controller=new AbortController();
   const cancelled=request(entry.id,token,'thumbnail',{signal:controller.signal}).catch(error=>error);const live=request(entry.id);

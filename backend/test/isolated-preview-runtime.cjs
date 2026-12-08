@@ -15,8 +15,8 @@ const pngSignature = Buffer.from([137,80,78,71,13,10,26,10]);
 function fixture(format, width = 64, height = 48) {
   const args = ['-v', 'error', '-filter_threads', '1', '-filter_complex_threads', '1', '-f', 'lavfi', '-i', `color=c=red:s=${width}x${height}:r=10`, '-threads', '1'];
   if (format === 'png') args.push('-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1');
-  else if (format === 'webm') args.push('-t', '0.2', '-c:v', 'libvpx', '-f', 'webm', 'pipe:1');
-  else args.push('-t', '0.2', '-c:v', 'libx264', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1');
+  else if (format === 'webm' || format === 'matroska') args.push('-t', '0.2', '-c:v', 'libvpx', '-f', format, 'pipe:1');
+  else args.push('-t', '0.2', '-c:v', 'libx264', '-movflags', 'frag_keyframe+empty_moov', '-f', format, 'pipe:1');
   return execFileSync('ffmpeg', args, { maxBuffer: 8 * 1024 * 1024 });
 }
 function exchange(bytes, end = true) {
@@ -43,7 +43,7 @@ test('запускает реальный worker с приватным Unix sock
   assert.equal(stat.mode & 0o777, 0o600);
   await checkPreviewHealth();
 });
-for (const format of ['png', 'mp4', 'webm']) {
+for (const format of ['png', 'mp4', 'mov', 'webm']) {
   test(`${format} → ограниченный декодируемый PNG через IPC`, async () => {
     const output = await renderIsolatedPreview(fixture(format));
     assert.deepEqual(output.subarray(0, 8), pngSignature);
@@ -545,6 +545,36 @@ test('T-08: rotation metadata 90 не меняет исходную геомет
         );
       });
     },
+  );
+});
+
+test('строгий контракт отклоняет реальные Matroska и неподдерживаемые BMFF brands', async () => {
+  const matroska = fixture('matroska');
+
+  // Контроль: fixture является настоящим декодируемым Matroska.
+  const meta = JSON.parse(execFileSync('ffprobe', [
+    '-v', 'error', '-show_entries', 'stream=codec_name',
+    '-select_streams', 'v:0', '-of', 'json', '-i', 'pipe:0',
+  ], { input: matroska }));
+
+  assert.equal(meta.streams[0].codec_name, 'vp8');
+
+  await assert.rejects(renderIsolatedPreview(matroska));
+
+  const mp4 = fixture('mp4');
+  const forged = Buffer.from(mp4);
+
+  assert.equal(forged.toString('latin1', 4, 8), 'ftyp');
+
+  forged.write('heic', 8, 'latin1');
+
+  await assert.rejects(renderIsolatedPreview(forged));
+  await cleaned();
+
+  // Негативные fixtures не повреждают последующие задания.
+  assert.deepEqual(
+    pngGeometry(await renderIsolatedPreview(mp4)),
+    [64, 48],
   );
 });
 

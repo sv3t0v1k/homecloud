@@ -11,6 +11,37 @@ import { PreviewMedia, PREVIEW_IMAGE_MIMES, PREVIEW_VIDEO_MIMES } from "./previe
 import { PreviewSource, PreviewSources } from "./preview-sources";
 import { StorageService } from "../storage/storage.service";
 
+// Минимальные структурные fixtures для проверки dispatch.
+// Реальные медиаданные проверяются native IPC и HTTP API.
+function videoFixture(mime: string): Buffer {
+  if (mime === "video/webm") {
+    return Buffer.from(
+      "1a45dfa3874282847765626d185380678100",
+      "hex",
+    );
+  }
+
+  if (mime === "video/mp4") {
+    return Buffer.from(
+      "00000014667479706d703432000000006d703432" +
+      "000000096d6f6f7600" +
+      "000000096d64617400",
+      "hex",
+    );
+  }
+
+  if (mime === "video/quicktime") {
+    return Buffer.from(
+      "0000001466747970717420200000000071742020" +
+      "000000096d6f6f7600" +
+      "000000096d64617400",
+      "hex",
+    );
+  }
+
+  throw new Error("Unsupported video fixture");
+}
+
 // Здесь проверяется маршрутизация и выдача; декодирование выполняет отдельный
 // worker и квалифицируется реальными native IPC/FFmpeg tests.
 describe("PreviewsService — isolated media dispatch", () => {
@@ -42,7 +73,7 @@ describe("PreviewsService — isolated media dispatch", () => {
       finally { transactionActive = false; }
     });
     capture = jest.fn(async () => ({ ...source, mimeType, data: mimeType.startsWith("video/")
-      ? Buffer.from(mimeType === "video/webm" ? "1a45dfa3" : "00000000667479706d703432", "hex")
+      ? videoFixture(mimeType)
       : mimeType === "image/jpeg" ? Buffer.from("ffd8ff", "hex")
       : mimeType === "image/webp" ? Buffer.from("RIFF0000WEBP")
       : mimeType === "image/gif" ? Buffer.from("GIF89a") : source.data }));
@@ -63,6 +94,25 @@ describe("PreviewsService — isolated media dispatch", () => {
     expect(recheck).toHaveBeenCalledTimes(1);
     expect(decodeTransactions).toEqual([false]);
     expect(storage.openReadOnlyFileSecure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["video/mp4", "00000000667479706d703432"],
+    ["video/quicktime", "00000000667479706d703432"],
+    ["video/webm", "1a45dfa3"],
+  ])("rejects legacy magic-only fixture for %s", async (mime, hex) => {
+    mimeType = mime;
+    capture.mockResolvedValueOnce({
+      ...source,
+      mimeType,
+      data: Buffer.from(hex, "hex"),
+    });
+
+    await expect(service.getPreview(1, 10, undefined, "1"))
+      .rejects.toBeInstanceOf(BadRequestException);
+
+    expect(render).not.toHaveBeenCalled();
+    expect(recheck).not.toHaveBeenCalled();
   });
 
   it("returns PNG bytes from the shared thumbnail media boundary", async () => {

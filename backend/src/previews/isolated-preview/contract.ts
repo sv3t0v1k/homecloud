@@ -67,12 +67,289 @@ export function assertPreviewPng(data: Buffer): void {
   if (!endedData) throw new Error("Preview unavailable");
 }
 
-export function previewDemuxer(data: Buffer): string {
-  if (data.subarray(0, 8).equals(PNG_SIGNATURE)) return "png_pipe";
-  if (data.length >= 3 && data[0] === 255 && data[1] === 216 && data[2] === 255) return "jpeg_pipe";
-  if (exactBytes(data, 0, "RIFF") && exactBytes(data, 8, "WEBP")) return "webp_pipe";
-  if (exactBytes(data, 0, "GIF87a") || exactBytes(data, 0, "GIF89a")) return "gif";
-  if (data.length >= 12 && exactBytes(data, 4, "ftyp")) return "mov";
-  if (data.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163]))) return "matroska";
+type PreviewMime =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/gif"
+  | "video/mp4"
+  | "video/quicktime"
+  | "video/webm";
+
+const MP4_BRANDS = new Set([
+  "isom", "iso2", "iso3", "iso4", "iso5",
+  "iso6", "iso7", "iso8", "iso9",
+  "mp41", "mp42", "avc1", "avc3",
+]);
+
+const HEADER_LIMIT = 4096;
+const MAX_BMFF_BOXES = 4096;
+const MAX_EBML_ELEMENTS = 64;
+
+function unsupported(): never {
   throw new Error("Preview unavailable");
+}
+
+// Проверяются границы верхнеуровневых box.
+// Вложенные структуры и кодеки анализируются только sandbox decoder.
+function bmffBox(data: Buffer, offset: number) {
+  if (offset + 8 > data.length) unsupported();
+
+  const type = data.toString("latin1", offset + 4, offset + 8);
+  let length = data.readUInt32BE(offset);
+  let header = 8;
+
+  if (length === 1) {
+    if (offset + 16 > data.length) unsupported();
+
+    // Весь допустимый вход меньше 2^32.
+    if (data.readUInt32BE(offset + 8) !== 0) unsupported();
+
+    length = data.readUInt32BE(offset + 12);
+    header = 16;
+  } else if (length === 0) {
+    // Только последний mdat может занимать остаток файла.
+    if (type !== "mdat") unsupported();
+    length = data.length - offset;
+  }
+
+  if (length < header || length > data.length - offset) {
+    unsupported();
+  }
+
+  return {
+    type,
+    payload: offset + header,
+    end: offset + length,
+  };
+}
+
+function bmffMime(data: Buffer): PreviewMime {
+  const first = bmffBox(data, 0);
+
+  if (first.type !== "ftyp" ||
+      first.end > HEADER_LIMIT ||
+      first.end - first.payload < 8 ||
+      (first.end - first.payload - 8) % 4 !== 0) {
+    unsupported();
+  }
+
+  const major = data.toString(
+    "latin1", first.payload, first.payload + 4,
+  );
+
+  const brands = [major];
+
+  // После major brand следует minor version (4 байта).
+  for (let offset = first.payload + 8; offset < first.end; offset += 4) {
+    brands.push(data.toString("latin1", offset, offset + 4));
+  }
+
+  let mime: PreviewMime;
+
+  if (major === "qt  ") {
+    if (!brands.every(brand => brand === "qt  ")) unsupported();
+    mime = "video/quicktime";
+  } else {
+    if (!brands.every(brand => MP4_BRANDS.has(brand))) unsupported();
+
+    // Generic ISOBMFF brand сам по себе не доказывает MP4.
+    if (!brands.includes("mp41") && !brands.includes("mp42")) {
+      unsupported();
+    }
+
+    mime = "video/mp4";
+  }
+
+  let moov = false;
+  let mdat = false;
+  let count = 0;
+
+  for (let offset = first.end; offset < data.length;) {
+    if (++count > MAX_BMFF_BOXES) unsupported();
+
+    const box = bmffBox(data, offset);
+
+    // Повторная декларация типа не допускается.
+    if (box.type === "ftyp") unsupported();
+
+    if (box.type === "moov") {
+      if (moov || box.end === box.payload) unsupported();
+      moov = true;
+    }
+
+    if (box.type === "mdat" && box.end > box.payload) {
+      mdat = true;
+    }
+
+    offset = box.end;
+  }
+
+  if (!moov || !mdat) unsupported();
+
+  return mime;
+}
+
+// EBML VINT: максимум 4 байта для ID и 8 для размера.
+// BigInt исключает потерю точности на 56-битном размере.
+function ebmlVint(
+  data: Buffer,
+  offset: number,
+  limit: number,
+  id: boolean,
+) {
+  if (offset >= limit) unsupported();
+
+  const first = data[offset];
+  if (first === 0) unsupported();
+
+  let marker = 0x80;
+  let width = 1;
+
+  while (!(first & marker)) {
+    marker >>= 1;
+    width++;
+  }
+
+  if (width > (id ? 4 : 8) || offset + width > limit) {
+    unsupported();
+  }
+
+  let value = BigInt(id ? first : first & (marker - 1));
+
+  for (let index = 1; index < width; index++) {
+    value = (value << 8n) | BigInt(data[offset + index]);
+  }
+
+  const unknown = !id &&
+    value === (1n << BigInt(7 * width)) - 1n;
+
+  return { value, next: offset + width, unknown };
+}
+
+function webmMime(data: Buffer): PreviewMime {
+  const size = ebmlVint(data, 4, data.length, false);
+
+  if (size.unknown ||
+      size.value > BigInt(HEADER_LIMIT) ||
+      size.value > BigInt(data.length - size.next)) {
+    unsupported();
+  }
+
+  const end = size.next + Number(size.value);
+  const seen = new Set<bigint>();
+
+  let docType = false;
+  let count = 0;
+
+  for (let offset = size.next; offset < end;) {
+    if (++count > MAX_EBML_ELEMENTS) unsupported();
+
+    const element = ebmlVint(data, offset, end, true);
+    const length = ebmlVint(data, element.next, end, false);
+
+    if (length.unknown ||
+        length.value > BigInt(end - length.next)) {
+      unsupported();
+    }
+
+    const next = length.next + Number(length.value);
+
+    // Стандартные поля EBML Header, Void и CRC-32.
+    if (element.value === 0xecn) {
+      // Void может повторяться.
+    } else {
+      if (seen.has(element.value)) unsupported();
+      seen.add(element.value);
+
+      switch (element.value) {
+        case 0x4282n: // DocType
+          if (length.value !== 4n ||
+              !exactBytes(data, length.next, "webm")) {
+            unsupported();
+          }
+
+          docType = true;
+          break;
+
+        case 0x4286n:
+        case 0x42f7n:
+        case 0x42f2n:
+        case 0x42f3n:
+        case 0x4287n:
+        case 0x4285n:
+          if (length.value < 1n || length.value > 8n) {
+            unsupported();
+          }
+          break;
+
+        case 0xbfn: // CRC-32
+          if (length.value !== 4n) unsupported();
+          break;
+
+        default:
+          unsupported();
+      }
+    }
+
+    offset = next;
+  }
+
+  if (!docType) unsupported();
+
+  // Header должен описывать следующий Segment,
+  // а не быть самостоятельной сигнатурой без тела.
+  const segment = ebmlVint(data, end, data.length, true);
+
+  if (segment.value !== 0x18538067n) unsupported();
+
+  const body = ebmlVint(data, segment.next, data.length, false);
+  const remaining = data.length - body.next;
+
+  if (remaining < 1 ||
+      (!body.unknown && body.value !== BigInt(remaining))) {
+    unsupported();
+  }
+
+  return "video/webm";
+}
+
+// Определение MIME не использует имя файла и метаданные клиента.
+export function previewMime(data: Buffer): PreviewMime {
+  if (data.length < 1 || data.length > INPUT_LIMIT) unsupported();
+
+  if (data.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+
+  if (data.length >= 3 && data[0] === 255 &&
+      data[1] === 216 && data[2] === 255) return "image/jpeg";
+
+  if (exactBytes(data, 0, "RIFF") &&
+      exactBytes(data, 8, "WEBP")) return "image/webp";
+
+  if (exactBytes(data, 0, "GIF87a") ||
+      exactBytes(data, 0, "GIF89a")) return "image/gif";
+
+  if (data.length >= 12 && exactBytes(data, 4, "ftyp")) {
+    return bmffMime(data);
+  }
+
+  if (data.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163]))) {
+    return webmMime(data);
+  }
+
+  return unsupported();
+}
+
+export function previewDemuxer(data: Buffer): string {
+  const formats: Record<PreviewMime, string> = {
+    "image/png": "png_pipe",
+    "image/jpeg": "jpeg_pipe",
+    "image/webp": "webp_pipe",
+    "image/gif": "gif",
+    "video/mp4": "mov",
+    "video/quicktime": "mov",
+    "video/webm": "matroska",
+  };
+
+  return formats[previewMime(data)];
 }

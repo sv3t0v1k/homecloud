@@ -1,7 +1,7 @@
 import { BadRequestException, HttpException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { isSessionVersion } from "../auth/session-token";
 import { PreviewSource, PreviewSources } from "./preview-sources";
-import { assertPreviewPng, previewDemuxer } from "./isolated-preview/contract";
+import { assertPreviewPng, previewMime } from "./isolated-preview/contract";
 import { renderIsolatedPreview } from "./isolated-preview/client";
 
 export const PREVIEW_IMAGE_MIMES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
@@ -33,14 +33,10 @@ export class PreviewMedia {
       this.assertActive(deadline.signal);
       const source = await this.sources.capture(userId, fileId, deadline.signal);
       if (!SUPPORTED.includes(source.mimeType)) throw new BadRequestException("Preview format not supported");
-      const formats: Record<string, string> = {
-        "image/png": "png_pipe", "image/jpeg": "jpeg_pipe", "image/webp": "webp_pipe", "image/gif": "gif",
-        "video/mp4": "mov", "video/quicktime": "mov", "video/webm": "matroska",
-      };
       let actual: string;
-      try { actual = previewDemuxer(source.data); }
+      try { actual = previewMime(source.data); }
       catch { throw new BadRequestException("Preview format not supported"); }
-      if (formats[source.mimeType] !== actual) throw new BadRequestException("Preview format mismatch");
+      if (source.mimeType !== actual) throw new BadRequestException("Preview format mismatch");
       const state = `${source.restoreEpoch}:${source.visibility}`;
       const key = JSON.stringify([1, source.userId, source.fileId, source.generation, source.sha256, source.mimeType, state]);
       this.invalidate(source, key, state);

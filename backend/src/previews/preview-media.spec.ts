@@ -1,7 +1,121 @@
 import { NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { PreviewMedia } from "./preview-media";
+import { previewMime, previewDemuxer } from "./isolated-preview/contract";
 import { PreviewSource } from "./preview-sources";
 import sharp from "sharp";
+
+// Структурные fixtures проверяют только идентификацию контейнера.
+// Реальное декодирование квалифицируется отдельно в Linux AMD64.
+function box(type: string, payload: Buffer): Buffer {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(8 + payload.length);
+  header.write(type, 4, "latin1");
+  return Buffer.concat([header, payload]);
+}
+
+function bmff(major: string, compatible: string[]): Buffer {
+  return Buffer.concat([
+    box("ftyp", Buffer.concat([
+      Buffer.from(major, "latin1"),
+      Buffer.alloc(4),
+      ...compatible.map(brand => Buffer.from(brand, "latin1")),
+    ])),
+    box("moov", Buffer.from([0])),
+    box("mdat", Buffer.from([0])),
+  ]);
+}
+
+function ebml(docType: string, duplicate = false): Buffer {
+  const element = Buffer.concat([
+    Buffer.from([0x42, 0x82, 0x80 | docType.length]),
+    Buffer.from(docType),
+  ]);
+
+  const header = duplicate
+    ? Buffer.concat([element, element])
+    : element;
+
+  return Buffer.concat([
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x80 | header.length]),
+    header,
+    Buffer.from([0x18, 0x53, 0x80, 0x67, 0x81, 0x00]),
+  ]);
+}
+
+describe("Строгая идентификация медиаконтейнера", () => {
+  it.each([
+    ["isom", ["isom", "iso6", "iso2", "avc1", "mp41"]],
+    ["mp42", ["isom", "mp42"]],
+  ])("принимает MP4 с brand %s", (major, compatible) => {
+    const data = bmff(major, compatible);
+    expect(previewMime(data)).toBe("video/mp4");
+    expect(previewDemuxer(data)).toBe("mov");
+  });
+
+  it("отличает QuickTime от MP4", () => {
+    const data = bmff("qt  ", ["qt  "]);
+    expect(previewMime(data)).toBe("video/quicktime");
+    expect(previewDemuxer(data)).toBe("mov");
+  });
+
+  it.each([
+    ["heic", ["heic", "isom"]],
+    ["isom", ["isom"]],
+    ["isom", ["mp41", "heic"]],
+    ["isom", ["mp41", "qt  "]],
+    ["qt  ", ["mp42"]],
+    ["3gp4", ["mp41"]],
+  ])("отклоняет недопустимые или смешанные brands %s", (major, compatible) => {
+    expect(() => previewMime(bmff(major, compatible))).toThrow();
+  });
+
+  it("отклоняет усечённый, повторный и переполненный ftyp", () => {
+    const valid = bmff("mp42", ["mp42"]);
+    const oversized = Buffer.from(valid);
+    oversized.writeUInt32BE(0xffffffff);
+
+    const extended = Buffer.from(valid);
+    extended.writeUInt32BE(1);
+
+    for (const data of [
+      valid.subarray(0, 11),
+      valid.subarray(0, valid.length - 1),
+      oversized,
+      extended,
+      Buffer.concat([valid, box("ftyp", Buffer.from("qt  "))]),
+    ]) {
+      expect(() => previewMime(data)).toThrow();
+    }
+  });
+
+  it("принимает только точный WebM DocType", () => {
+    expect(previewMime(ebml("webm"))).toBe("video/webm");
+    expect(previewDemuxer(ebml("webm"))).toBe("matroska");
+
+    for (const data of [
+      ebml("matroska"),
+      ebml("WEBM"),
+      ebml("webm", true),
+      ebml("webm").subarray(0, 8),
+      ebml("webm").subarray(0, 12),
+      ebml("webm").subarray(0, -1),
+      Buffer.from("1a45dfa3ff", "hex"),
+      Buffer.from("1a45dfa301ffffffffffffff", "hex"),
+      Buffer.from("1a45dfa300", "hex"),
+    ]) {
+      expect(() => previewMime(data)).toThrow();
+    }
+  });
+
+  it("принимает неизвестный размер streaming Segment, но не Header", () => {
+    const data = ebml("webm");
+    data[data.length - 2] = 0xff;
+    expect(previewMime(data)).toBe("video/webm");
+
+    data[4] = 0xff;
+    expect(() => previewMime(data)).toThrow();
+  });
+});
 
 // Здесь проверяется orchestration/cache, не доказательства файловой/процессной изоляции.
 // Для последних используются реальные PostgreSQL и native runtime-наборы.
@@ -58,6 +172,20 @@ describe("Ограниченный кеш и выдача изолированн
     await expect(media.get(1, 10, undefined, "1")).rejects.toMatchObject({ status: 400 });
     expect(renders).toBe(0);
   });
+  it.each([
+    ["video/mp4", bmff("qt  ", ["qt  "])],
+    ["video/quicktime", bmff("mp42", ["mp42"])],
+    ["video/webm", ebml("matroska")],
+    ["video/webm", bmff("mp42", ["mp42"])],
+    ["video/mp4", ebml("webm")],
+  ])("отказывает несоответствующему контейнеру для %s до decoder", async (mime, data) => {
+    source.mimeType = mime;
+    source.data = data;
+    await expect(media.get(1, 10, undefined, "1")).rejects.toMatchObject({ status: 400 });
+    expect(renders).toBe(0);
+    expect(rechecks).toBe(0);
+  });
+
   it('отмена одного подписчика сохраняет работу для живого', async () => {
     let release!: () => void;
     const hold = new Promise<void>(resolve => { release = resolve; });
