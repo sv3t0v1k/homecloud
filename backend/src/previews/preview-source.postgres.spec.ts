@@ -21,7 +21,11 @@ describePostgres("Безопасный снимок содержимого — P
   beforeAll(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-preview-source-'));
     filePath = path.join(root, 'input');
-    db = new DataSource({ type: 'postgres', url: databaseUrl, extra: { options: `-c search_path=${schema}` } });
+    db = new DataSource({ type: 'postgres', url: databaseUrl, extra: {
+      max: 20,
+      connectionTimeoutMillis: 2000,
+      options: `-c search_path=${schema}`,
+    } });
     await db.initialize(); await db.query(`CREATE SCHEMA "${schema}"`);
     await db.query(`CREATE TABLE users (id integer PRIMARY KEY, "isActive" boolean DEFAULT true, "sessionVersion" bigint NOT NULL DEFAULT 1)`);
     await db.query(`CREATE TABLE files (id integer PRIMARY KEY, "userId" integer NOT NULL, "parentId" integer, "folderId" integer, "isDeleted" boolean DEFAULT false, "isFolder" boolean DEFAULT false, "mimeType" text DEFAULT 'image/png', "storagePath" text, "storageLocationId" uuid, "relativeObjectKey" text, size bigint, checksum text)`);
@@ -54,7 +58,24 @@ describePostgres("Безопасный снимок содержимого — P
     await db.query(`INSERT INTO files (id,"userId","storagePath",size) VALUES (10,1,$1,6)`, [filePath]);
   });
   it('регистрирует legacy SHA256 и поколение по запросу и дедуплицирует параллельные чтения', async () => {
-    const values = await Promise.all(Array.from({ length: 32 }, () => sources.capture(1, 10)));
+    const pending = Promise.all(
+      Array.from({ length: 16 }, () => sources.capture(1, 10)),
+    );
+
+    // Один физический snapshot не допускает неограниченного fan-out.
+    const observed = pending.then(
+      result => ({ result }),
+      error => ({ error }),
+    );
+
+    await expect(sources.capture(1, 10))
+      .rejects.toMatchObject({ status: 503 });
+
+    const completed = await observed;
+
+    if ("error" in completed) throw completed.error;
+
+    const values = completed.result;
     expect(new Set(values.map(value => value.generation)).size).toBe(1);
     expect(values[0].sha256).toBe(createHash('sha256').update('legacy').digest('hex'));
     expect(values[0].data.toString()).toBe('legacy');
@@ -147,6 +168,138 @@ describePostgres("Безопасный снимок содержимого — P
     controller.abort(); expect(await cancelled).toMatchObject({ status: 503 });
     expect((await live).data.toString()).toBe('legacy');
   });
+
+  it("M-04: ограничивает реальный SQL admission, очередь и отмену при отзыве сессии", async () => {
+    const snapshot = await sources.capture(1, 10);
+
+    // Для этой проверки физический snapshot уже квалифицирован.
+    // Изолируем нагрузку именно финальных SQL-транзакций.
+    const capture = jest.spyOn(sources, "capture")
+      .mockResolvedValue(snapshot);
+
+    const lock = db.createQueryRunner();
+
+    const controllers = Array.from(
+      { length: 16 },
+      () => new AbortController(),
+    );
+
+    const pending: Array<Promise<unknown>> = [];
+
+    const observe = (signal?: AbortSignal) =>
+      sources.recheck(snapshot, signal, "1").then(
+        () => ({ accepted: true }),
+        error => ({ error }),
+      );
+
+    try {
+      await lock.startTransaction();
+
+      await lock.query(
+        'SELECT id FROM users WHERE id=1 FOR UPDATE',
+      );
+
+      controllers.forEach(controller => {
+        pending.push(observe(controller.signal));
+      });
+
+      // Все 16 admission slots заняты: четыре active и 12 queued.
+      await expect(sources.recheck(snapshot, undefined, "1"))
+        .rejects.toMatchObject({ status: 503 });
+
+      const activeAdmissions = async () => {
+        const [row] = await db.query(
+          `SELECT count(*)::integer AS count
+             FROM pg_stat_activity
+            WHERE datname=current_database()
+              AND pid<>pg_backend_pid()
+              AND wait_event_type='Lock'
+              AND query LIKE $1`,
+          ['%SELECT "previewVisibilityVersion", "sessionVersion"%FOR SHARE%'],
+        );
+
+        return Number(row.count);
+      };
+
+      let active = 0;
+
+      // Не ждём бесконечно и не превышаем штатный lock_timeout.
+      for (let attempt = 0; attempt < 30; attempt++) {
+        active = await activeAdmissions();
+
+        if (active === 4) break;
+
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+
+      expect(active).toBe(4);
+      expect(capture).toHaveBeenCalledTimes(4);
+
+      // Независимое чтение списка файлов не вытеснено
+      // нагрузкой финального admission.
+      const files = await db.query(
+        'SELECT id FROM files WHERE "userId"=1 AND "isDeleted"=false ORDER BY id LIMIT 50',
+      );
+
+      expect(files).toEqual([{ id: 10 }]);
+
+      // Отмена активного клиента не должна освободить
+      // выполняющуюся SQL-транзакцию.
+      controllers[0].abort();
+
+      await expect(sources.recheck(snapshot, undefined, "1"))
+        .rejects.toMatchObject({ status: 503 });
+
+      expect(await activeAdmissions()).toBe(4);
+
+      // Отмена queued клиента освобождает именно очередь.
+      controllers[15].abort();
+
+      await expect(pending[15]).resolves.toMatchObject({
+        error: { status: 503 },
+      });
+
+      pending.push(observe());
+
+      await expect(sources.recheck(snapshot, undefined, "1"))
+        .rejects.toMatchObject({ status: 503 });
+
+      // Отзыв версии сессии фиксируется до допуска всех ожидающих.
+      await lock.query(
+        'UPDATE users SET "sessionVersion"=2 WHERE id=1',
+      );
+
+      await lock.commitTransaction();
+
+      const results = await Promise.all(pending);
+
+      expect(results).toHaveLength(17);
+      expect(results[15]).toMatchObject({ error: { status: 503 } });
+
+      for (let index = 0; index < results.length; index++) {
+        if (index === 0 || index === 15) continue;
+
+        expect(results[index]).toMatchObject({
+          error: { status: 401 },
+        });
+      }
+
+      // Успех новой сессии после завершения всех старых операций.
+      await expect(sources.recheck(snapshot, undefined, "2"))
+        .resolves.toBeUndefined();
+
+      expect(await activeAdmissions()).toBe(0);
+    } finally {
+      controllers.forEach(controller => controller.abort());
+
+      if (lock.isTransactionActive) await lock.rollbackTransaction();
+
+      await lock.release();
+      await Promise.allSettled(pending);
+
+      capture.mockRestore();
+    }
+  }, 15000);
 
   // P-M02-R03: границы физического снимка и SQL admission.
 

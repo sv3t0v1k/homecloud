@@ -7,6 +7,8 @@ import { renderIsolatedPreview } from "./isolated-preview/client";
 export const PREVIEW_IMAGE_MIMES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 export const PREVIEW_VIDEO_MIMES = ["video/mp4", "video/webm", "video/quicktime"];
 const SUPPORTED = [...PREVIEW_IMAGE_MIMES, ...PREVIEW_VIDEO_MIMES];
+const MAX_MEDIA_REQUESTS = 32;
+const MAX_MEDIA_SUBSCRIBERS = 16;
 type Subscriber = { finish(output?: Buffer, error?: unknown): void };
 type Job = { key: string; source: PreviewSource; controller: AbortController; running: boolean; subscribers: Set<Subscriber> };
 type Entry = { png: Buffer; userId: number; fileId: number; state: string; expires: number };
@@ -18,12 +20,21 @@ export class PreviewMedia {
   private readonly jobs = new Map<string, Job>();
   private readonly queue: Job[] = [];
   private active = 0;
+  private requests = 0;
 
   constructor(private readonly sources: Pick<PreviewSources, "capture" | "recheck">,
     private readonly render: (data: Buffer, signal?: AbortSignal) => Promise<Buffer> = renderIsolatedPreview) {}
 
   async get(userId: number, fileId: number, signal: AbortSignal | undefined, sessionVersion: string): Promise<{ png: Buffer; mimeType: string }> {
     if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
+
+    // Общая граница включает capture, cache hit, decoder и final admission.
+    if (signal?.aborted || this.requests >= MAX_MEDIA_REQUESTS) {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
+
+    this.requests++;
+
     const deadline = new AbortController();
     const cancel = () => deadline.abort();
     const timer = setTimeout(cancel, 10_000);
@@ -58,6 +69,7 @@ export class PreviewMedia {
       throw new ServiceUnavailableException("Preview unavailable");
     } finally {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel);
+      this.requests--;
     }
   }
 
@@ -99,7 +111,10 @@ export class PreviewMedia {
       job = { key, source, controller: new AbortController(), running: false, subscribers: new Set() };
       this.jobs.set(key, job); this.queue.push(job);
     }
-    if (job.controller.signal.aborted) throw new ServiceUnavailableException("Preview unavailable");
+    if (job.controller.signal.aborted ||
+        job.subscribers.size >= MAX_MEDIA_SUBSCRIBERS) {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
     const shared = job;
     return new Promise((resolve, reject) => {
       const subscriber: Subscriber = { finish: (output, error) => {

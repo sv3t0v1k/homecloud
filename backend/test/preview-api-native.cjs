@@ -62,7 +62,16 @@ async function png(response) {
 before(async()=>{
   assert.equal(process.platform,'linux'); assert.equal(process.arch,'x64');
   process.env.STORAGE_PATH=root; fs.mkdirSync(path.join(root,'.tmp'),{recursive:true,mode:0o700});
-  db=new DataSource({...configured.options,url:process.env.HOMECLOUD_TEST_DATABASE_URL,logging:false}); await db.initialize();
+  db=new DataSource({
+    ...configured.options,
+    url:process.env.HOMECLOUD_TEST_DATABASE_URL,
+    logging:false,
+    extra:{
+      ...configured.options.extra,
+      max:20,
+      connectionTimeoutMillis:2000,
+    },
+  }); await db.initialize();
   const applied=await db.runMigrations(); assert.equal(applied.length,36);
   storage=new StorageService(new ConfigService({STORAGE_PATH:root}));
   owner=await db.getRepository(UserEntity).save({name:'QA Owner',email:'qa-owner@example.test',password:'test-only-hash'});
@@ -272,4 +281,153 @@ for(const suffix of ['thumbnail','']){
       }
     });
   }
+}
+
+
+// M-04: bounded HTTP fan-out and cache hits.
+for(const scenario of ['cold-one','warm-one','warm-many']){
+  test(`M-04: bounded native HTTP burst ${scenario}`,{
+    timeout:30000,
+  },async()=>{
+    const entries=[];
+
+    const count=scenario==='warm-many'?4:1;
+
+    for(let i=0;i<count;i++){
+      entries.push(await file(image()));
+    }
+
+    if(scenario!=='cold-one'){
+      for(const entry of entries){
+        await png(await request(entry.id));
+      }
+    }
+
+    const initialRenders=renders;
+    const ids=new Set(entries.map(entry=>entry.id));
+
+    let entered=0;
+    let refused=0;
+    let release;
+
+    const hold=new Promise(resolve=>{
+      release=resolve;
+    });
+
+    beforeAdmission=async source=>{
+      if(ids.has(source.fileId)){
+        entered++;
+        await hold;
+      }
+    };
+
+    const pending=Array.from({length:40},async(_,index)=>{
+      const entry=entries[index%entries.length];
+
+      const response=await request(entry.id,token,'thumbnail',{
+        signal:AbortSignal.timeout(15000),
+      });
+
+      const status=response.status;
+      const bytes=Buffer.from(await response.arrayBuffer());
+
+      if(status===503) refused++;
+
+      return {
+        status,
+        bytes,
+        mime:response.headers.get('content-type'),
+      };
+    });
+
+    const observed=Promise.allSettled(pending);
+
+    try{
+      // При удержании принятых запросов переполнение
+      // не должно превращаться в бесконечное ожидание.
+      const until=Date.now()+5000;
+
+      while(Date.now()<until &&
+            (refused<8 || entered===0)){
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+
+      assert.ok(entered>0,'No HTTP request reached admission');
+      assert.ok(refused>=8,'Global media bound not observed');
+      assert.ok(entered<=32,'Outstanding request bound exceeded');
+
+      // Чтение списка файлов при конкурентной нагрузке.
+      const rows=await db.manager.transaction(async manager=>{
+        await manager.query(
+          "SET LOCAL statement_timeout='1000ms'",
+        );
+
+        return manager.query(
+          'SELECT id FROM files WHERE "userId"=$1 AND id=ANY($2::int[]) AND "isDeleted"=false ORDER BY id',
+          [owner.id,Array.from(ids)],
+        );
+      });
+
+      assert.equal(rows.length,entries.length);
+
+      release();
+
+      const results=await observed;
+
+      let accepted=0;
+      let busy=0;
+
+      for(const result of results){
+        assert.equal(
+          result.status,
+          'fulfilled',
+          result.status==='rejected'
+            ?String(result.reason)
+            :undefined,
+        );
+
+        const {status,bytes,mime}=result.value;
+
+        if(status===200){
+          accepted++;
+          assert.equal(mime,'image/png');
+          assert.deepEqual(bytes.subarray(0,8),pngSignature);
+          assert.ok(bytes.length<=1048576);
+        }else{
+          assert.equal(status,503);
+          busy++;
+          assert.ok(!(mime||'').includes('image/png'));
+        }
+      }
+
+      assert.ok(accepted>0);
+      assert.ok(accepted<=32);
+      assert.ok(busy>=8);
+      assert.equal(accepted+busy,40);
+
+      beforeAdmission=undefined;
+
+      // После нагрузки кеш и admission снова доступны.
+      for(const entry of entries){
+        await png(await request(entry.id));
+      }
+
+      assert.equal(
+        renders,
+        initialRenders+(scenario==='cold-one'?1:0),
+      );
+
+      console.log('M04_HTTP_BURST_RESULT',JSON.stringify({
+        scenario,
+        accepted,
+        busy,
+        entered,
+        renders:renders-initialRenders,
+      }));
+    }finally{
+      beforeAdmission=undefined;
+      release();
+      await observed;
+    }
+  });
 }

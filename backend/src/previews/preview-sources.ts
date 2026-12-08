@@ -11,6 +11,11 @@ export type PreviewSource = {
   binding: string; visibility: string; restoreEpoch: string; mimeType: string; data: Buffer;
 };
 
+const MAX_SOURCE_SUBSCRIBERS = 16;
+const MAX_ACTIVE_ADMISSIONS = 4;
+const MAX_QUEUED_ADMISSIONS = 12;
+const ADMISSION_QUEUE_TIMEOUT_MS = 5000;
+
 type Subscriber = { deliver(source?: PreviewSource, error?: unknown): void };
 type SourceJob = {
   key: string; userId: number; fileId: number; controller: AbortController;
@@ -24,6 +29,8 @@ export class PreviewSources {
   private readonly pending = new Map<string, SourceJob>();
   private readonly queue: SourceJob[] = [];
   private active = false;
+  private activeAdmissions = 0;
+  private readonly admissionWaiters: Array<() => void> = [];
 
   constructor(private readonly files: Repository<FileEntity>, private readonly storage: StorageService) {}
 
@@ -39,7 +46,10 @@ export class PreviewSources {
       this.pending.set(key, job);
       this.queue.push(job);
     }
-    if (job.controller.signal.aborted) throw new ServiceUnavailableException("Preview unavailable");
+    if (job.controller.signal.aborted ||
+        job.subscribers.size >= MAX_SOURCE_SUBSCRIBERS) {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
     const shared = job;
     return new Promise<PreviewSource>((resolve, reject) => {
       const subscriber: Subscriber = {
@@ -92,13 +102,92 @@ export class PreviewSources {
     });
   }
 
+  // Слот удерживается до завершения фактического admission,
+  // включая повторное чтение и SQL COMMIT/ROLLBACK.
+  // Отмена клиента не освобождает выполняющуюся SQL-транзакцию раньше времени.
+  private async withAdmissionSlot(
+    run: () => Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.assertActive(signal);
+
+    if (this.activeAdmissions >= MAX_ACTIVE_ADMISSIONS) {
+      if (this.admissionWaiters.length >= MAX_QUEUED_ADMISSIONS) {
+        throw new ServiceUnavailableException("Preview unavailable");
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout>;
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", cancel);
+        };
+
+        const wake = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+
+        const cancel = () => {
+          if (settled) return;
+          settled = true;
+
+          const index = this.admissionWaiters.indexOf(wake);
+          if (index >= 0) this.admissionWaiters.splice(index, 1);
+
+          cleanup();
+          reject(new ServiceUnavailableException("Preview unavailable"));
+        };
+
+        timer = setTimeout(cancel, ADMISSION_QUEUE_TIMEOUT_MS);
+        this.admissionWaiters.push(wake);
+        signal?.addEventListener("abort", cancel, { once: true });
+
+        if (signal?.aborted) cancel();
+      });
+    } else {
+      this.activeAdmissions++;
+    }
+
+    try {
+      this.assertActive(signal);
+      await run();
+      this.assertActive(signal);
+    } finally {
+      // FIFO: передаём уже занятый слот следующему waiter.
+      const next = this.admissionWaiters.shift();
+
+      if (next) next();
+      else this.activeAdmissions--;
+    }
+  }
+
   async recheck(
     source: PreviewSource,
     signal: AbortSignal | undefined,
     sessionVersion: string,
   ): Promise<void> {
     if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
+
+    // Допуск не дедуплицируется: у каждого запроса своя версия сессии.
+    await this.withAdmissionSlot(
+      () => this.recheckAdmitted(source, signal, sessionVersion),
+      signal,
+    );
+  }
+
+  private async recheckAdmitted(
+    source: PreviewSource,
+    signal: AbortSignal | undefined,
+    sessionVersion: string,
+  ): Promise<void> {
     const current = await this.capture(source.userId, source.fileId, signal);
+
+    this.assertActive(signal);
 
     if (source.restoreEpoch !== this.restoreEpoch ||
       current.generation !== source.generation ||

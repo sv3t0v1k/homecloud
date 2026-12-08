@@ -151,9 +151,130 @@ describe("Ограниченный кеш и выдача изолированн
     source = { ...source, restoreEpoch: 'epoch2' }; await media.get(1, 10, undefined, "1");
     expect(renders).toBe(4);
   });
-  it('дедуплицирует одинаковые работы и проверяет допуск каждого подписчика', async () => {
-    await Promise.all(Array.from({ length: 20 }, () => media.get(1, 10, undefined, "1")));
-    expect(renders).toBe(1); expect(rechecks).toBe(20);
+  it('ограничивает подписчиков и независимо допускает каждого принятого', async () => {
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, () => media.get(1, 10, undefined, "1")),
+    );
+
+    const accepted = results.filter(result => result.status === "fulfilled");
+    const refused = results.filter(result => result.status === "rejected");
+
+    expect(accepted).toHaveLength(16);
+    expect(refused).toHaveLength(4);
+
+    for (const result of refused) {
+      if (result.status === "rejected") {
+        expect(result.reason).toMatchObject({ status: 503 });
+      }
+    }
+
+    expect(renders).toBe(1);
+    expect(rechecks).toBe(16);
+
+    // После завершения нет утечки subscriber slots.
+    await expect(media.get(1, 10, undefined, "1")).resolves.toMatchObject({ png });
+    expect(rechecks).toBe(17);
+    expect(renders).toBe(1);
+  });
+
+  it('ограничивает общую очередь до capture и восстанавливает ёмкость после ошибки', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+
+    let blocked = true;
+    const capture = jest.fn(async () => {
+      if (blocked) {
+        await hold;
+        throw new NotFoundException();
+      }
+
+      return { ...source };
+    });
+
+    media = new PreviewMedia(
+      { capture, async recheck() {} },
+      async () => png,
+    );
+
+    const pending = Array.from({ length: 32 }, (_, index) =>
+      media.get(1, index + 1, undefined, "1"),
+    );
+
+    const observed = Promise.allSettled(pending);
+
+    try {
+      await expect(media.get(1, 33, undefined, "1"))
+        .rejects.toMatchObject({ status: 503 });
+
+      expect(capture).toHaveBeenCalledTimes(32);
+    } finally {
+      release();
+      await observed;
+    }
+
+    for (const result of await observed) {
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: { status: 404 },
+      });
+    }
+
+    blocked = false;
+
+    await expect(media.get(1, 10, undefined, "1"))
+      .resolves.toMatchObject({ png });
+  });
+
+  it('ограничивает незавершённые cache hits до независимого admission', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+
+    let blocked = false;
+
+    const capture = jest.fn(async () => ({ ...source }));
+
+    const recheck = jest.fn(async () => {
+      if (blocked) await hold;
+    });
+
+    const render = jest.fn(async () => png);
+
+    media = new PreviewMedia({ capture, recheck }, render);
+
+    await media.get(1, 10, undefined, "1");
+    blocked = true;
+
+    const pending = Array.from({ length: 32 }, () =>
+      media.get(1, 10, undefined, "1"),
+    );
+
+    const observed = Promise.allSettled(pending);
+
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(recheck).toHaveBeenCalledTimes(33);
+
+      await expect(media.get(1, 10, undefined, "1"))
+        .rejects.toMatchObject({ status: 503 });
+
+      expect(capture).toHaveBeenCalledTimes(33);
+      expect(render).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await observed;
+    }
+
+    expect((await observed).every(result =>
+      result.status === "fulfilled",
+    )).toBe(true);
+
+    blocked = false;
+
+    await media.get(1, 10, undefined, "1");
+
+    expect(recheck).toHaveBeenCalledTimes(34);
+    expect(render).toHaveBeenCalledTimes(1);
   });
   it('не выдаёт результат после отзыва во время обработки', async () => {
     media = new PreviewMedia({ async capture() { return { ...source }; }, async recheck() { throw new NotFoundException(); } }, async () => png);
