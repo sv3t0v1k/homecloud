@@ -23,8 +23,9 @@ with open(result, 'w') as stream:
     json.dump(dict(command=['apt-get', 'update', '--error-on=any'], exit_code=0,
                    log_path=log, log_sha256=digest), stream, sort_keys=True)
 PY
-sudo apt-get install --download-only --no-install-recommends -y "$tool"
-sudo apt-get install --no-install-recommends -y "$tool"
+# Explicitly update glibc before capturing the dependency closure.
+sudo apt-get install --download-only --no-install-recommends -y "$tool" libc6
+sudo apt-get install --no-install-recommends -y "$tool" libc6
 python3 scripts/ci/skopeo-closure.py capture --tool "$tool" --baseline "$output/baseline.json" \
   --output "$output/closure.json" --binary "$(command -v "$tool")" --apt-update-status "$output/apt-update.json"
 sh scripts/ci/install-trivy.sh "$output/scanner"
