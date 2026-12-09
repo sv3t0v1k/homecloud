@@ -73,6 +73,7 @@ ruby scripts/ci/test-signing-workflows.rb
 run_tests deploy/user/test_update_worker.py
 run_tests deploy/user/test_release_catalog.py
 run_tests deploy/user/test_update_compatibility.py
+run_tests deploy/user/test_preview_transition.py
 run_tests deploy/user/test_update_backup.py
 run_tests deploy/user/test_update_db_checkpoint.py
 run_tests deploy/user/test_bootstrap.py
