@@ -145,7 +145,7 @@ class EffectivePreviewTests(unittest.TestCase):
         project['services']['preview-worker']['memswap_limit'] = '268435456'
         compatibility.without_preview(project)
 
-    def test_effective_runtime_rejects_security_drift(self):
+    def effective_item(self):
         item = {
             'Config': {'User': '1001:65533', 'Image': 'backend@sha256:' + 'a' * 64,
                        'Entrypoint': ['node', 'dist/previews/isolated-preview/worker.js'],
@@ -163,6 +163,20 @@ class EffectivePreviewTests(unittest.TestCase):
                            'Tmpfs': {'/tmp': compatibility.PREVIEW_TMPFS.split(':', 1)[1]},
                            'Privileged': False, 'Devices': [], 'Binds': None},
         }
+        item['Config']['Labels'] = {
+            'com.docker.compose.project': 'homecloud-user',
+            'com.docker.compose.service': 'preview-worker',
+        }
+        item['Mounts'] = [{
+            'Type': 'volume',
+            'Name': 'homecloud-user_preview_ipc',
+            'Destination': '/run/homecloud-preview',
+            'RW': True,
+        }]
+        return item
+
+    def test_effective_runtime_rejects_security_drift(self):
+        item = self.effective_item()
         compatibility.preview_inspect(item, item['Config']['Image'])
         for group, key, value in [
             ('Config', 'User', '0'), ('Config', 'Env', ['DATABASE_URL=secret']),
@@ -191,6 +205,64 @@ class EffectivePreviewTests(unittest.TestCase):
                     compatibility.preview_inspect(changed, item['Config']['Image'])
 
 
+    def test_native_named_volume_binds_representation(self):
+        item = self.effective_item()
+        for binds in (
+            None,
+            [],
+            ['homecloud-user_preview_ipc:/run/homecloud-preview:rw'],
+        ):
+            with self.subTest(binds=binds):
+                item['HostConfig']['Binds'] = binds
+                compatibility.preview_inspect(
+                    item, item['Config']['Image'])
+
+    def test_named_volume_does_not_authorize_host_binds(self):
+        for binds in (
+            ['/etc:/run/homecloud-preview:rw'],
+            ['/var/lib/docker:/run/homecloud-preview:rw'],
+            ['foreign_preview_ipc:/run/homecloud-preview:rw'],
+            ['homecloud-user_preview_ipc:/unexpected:rw'],
+            ['homecloud-user_preview_ipc:/run/homecloud-preview:ro'],
+            ['homecloud-user_preview_ipc:/run/homecloud-preview:rw,z'],
+            ['homecloud-user_preview_ipc:/run/homecloud-preview:rw,rshared'],
+            ['homecloud-user_preview_ipc:/run/homecloud-preview:rw',
+             '/etc:/unexpected:rw'],
+            ['homecloud-user_preview_ipc:/run/homecloud-preview:rw'] * 2,
+            'homecloud-user_preview_ipc:/run/homecloud-preview:rw',
+        ):
+            with self.subTest(binds=binds):
+                item = self.effective_item()
+                item['HostConfig']['Binds'] = binds
+                with self.assertRaisesRegex(
+                    compatibility.Incompatible,
+                    'PREVIEW_EFFECTIVE_SANDBOX_CHANGED',
+                ):
+                    compatibility.preview_inspect(
+                        item, item['Config']['Image'])
+
+    def test_project_and_service_identity_required(self):
+        for labels in (
+            None,
+            {},
+            {'com.docker.compose.project': '../foreign',
+             'com.docker.compose.service': 'preview-worker'},
+            {'com.docker.compose.project': 'foreign',
+             'com.docker.compose.service': 'preview-worker'},
+            {'com.docker.compose.project': 'homecloud-user',
+             'com.docker.compose.service': 'backend'},
+        ):
+            with self.subTest(labels=labels):
+                item = self.effective_item()
+                item['Config']['Labels'] = labels
+                item['HostConfig']['Binds'] = [
+                    'homecloud-user_preview_ipc:/run/homecloud-preview:rw',
+                ]
+                with self.assertRaises(compatibility.Incompatible):
+                    compatibility.preview_inspect(
+                        item, item['Config']['Image'])
+
+
     def test_missing_swap_limit_refused(self):
         project, _, _ = rendered(NEW_ROOT, 'b')
         preview(project)
@@ -198,3 +270,7 @@ class EffectivePreviewTests(unittest.TestCase):
 
         with self.assertRaises(compatibility.Incompatible):
             compatibility.without_preview(project)
+
+
+if __name__ == "__main__":
+    unittest.main()

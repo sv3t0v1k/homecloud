@@ -221,9 +221,21 @@ def preview_inspect(item, backend_image):
         'Tmpfs': {'/tmp': PREVIEW_TMPFS.split(':', 1)[1]},
     }
     require(all(host.get(key) == value for key, value in expected.items()), code)
-    require(not any(host.get(key) for key in ('CapAdd', 'Privileged', 'Devices', 'Binds',
+    require(not any(host.get(key) for key in ('CapAdd', 'Privileged', 'Devices',
                                               'Links', 'ExtraHosts', 'VolumesFrom', 'DeviceRequests')),
             code)
+
+    # Compose may represent the named IPC volume in Binds.
+    # Exact effective mounts are checked by verify_recovery_mounts.
+    binds = host.get('Binds')
+    if binds not in (None, []):
+        labels = config.get('Labels')
+        require(type(labels) is dict, code)
+        project = labels.get('com.docker.compose.project')
+        require(type(project) is str
+                and re.fullmatch(r'[a-z0-9][a-z0-9_-]*', project)
+                and labels.get('com.docker.compose.service') == PREVIEW_ROLE, code)
+        require(binds == [project + '_preview_ipc:' + PREVIEW_TARGET + ':rw'], code)
 
 
 def without_preview(project):
