@@ -55,6 +55,7 @@ describe("AuthService - Phase 3", () => {
     let tokenLockTail = Promise.resolve();
     const findOneCalls: any[] = [];
     const find = jest.fn();
+    const query = jest.fn();
 
     const acquireTokenLock = async () => {
       const previousLock = tokenLockTail;
@@ -174,6 +175,7 @@ describe("AuthService - Phase 3", () => {
       const manager = {
         find,
         findOne,
+        query,
         update,
         create,
         save,
@@ -193,6 +195,7 @@ describe("AuthService - Phase 3", () => {
       createManager,
       find,
       findOneCalls,
+      query,
       update,
       create,
       save,
@@ -586,9 +589,12 @@ describe("AuthService - Phase 3", () => {
         { revoked: true, revokedAt: expect.any(Date) },
       );
       expect(harness.records[0].revoked).toBe(true);
+      expect(harness.query).toHaveBeenCalledWith(
+        'DELETE FROM viewer_capabilities WHERE "userId"=$1', [1],
+      );
     });
 
-    it("should not revoke a token that does not match", async () => {
+    it("revokes viewer capabilities even when the refresh token no longer exists", async () => {
       const harness = useTransaction([
         {
           id: 1,
@@ -602,6 +608,9 @@ describe("AuthService - Phase 3", () => {
       await service.logout(1, "token-a", "1");
 
       expect(harness.update).not.toHaveBeenCalled();
+      expect(harness.query).toHaveBeenCalledWith(
+        'DELETE FROM viewer_capabilities WHERE "userId"=$1', [1],
+      );
       expect(harness.records[0].revoked).toBe(false);
     });
 

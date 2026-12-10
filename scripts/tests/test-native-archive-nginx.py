@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that both nginx layers stream the exact private ZIP download route."""
+"""Check private archive and viewer routes at both nginx layers."""
 
 import pathlib
 import re
@@ -29,6 +29,24 @@ class NativeArchiveNginxTest(unittest.TestCase):
                 self.assertIn("proxy_buffering off;", body)
                 self.assertIn("proxy_max_temp_file_size 0;", body)
                 self.assertIn("proxy_http_version 1.1;", body)
+
+    def test_viewer_content_streams_under_express_route_variants(self):
+        session = "/api/v1/viewer/12/12345678-1234-4123-a123-123456789abc"
+        for config in CONFIGS:
+            source = config.read_text()
+            locations = re.findall(r"location ~ (\S+) \{([^}]+)\}", source)
+            routes = [session + suffix for suffix in ("/content", "/content/", "/Content")]
+            routes.append(session.replace("/v1/viewer/", "/V1/Viewer/") + "/content")
+            for route in routes:
+                with self.subTest(config=config.relative_to(ROOT), route=route):
+                    bodies = [body for pattern, body in locations
+                              if re.fullmatch(pattern.strip('"'), route)]
+                    self.assertEqual(len(bodies), 1)
+                    self.assertIn("proxy_buffering off;", bodies[0])
+                    self.assertIn("proxy_max_temp_file_size 0;", bodies[0])
+                    self.assertIn("proxy_set_header Range $http_range;", bodies[0])
+            self.assertFalse(any(re.fullmatch(pattern.strip('"'), session + "/renew")
+                                 for pattern, _ in locations))
 
 
 if __name__ == "__main__":

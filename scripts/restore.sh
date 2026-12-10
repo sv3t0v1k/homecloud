@@ -13,7 +13,7 @@ set -euo pipefail
 #   - Old storage data is NEVER deleted before new data is verified in staging.
 #   - Storage switch uses atomic rename (mv) on the same filesystem.
 #   - DB restore is fail-closed: ON_ERROR_STOP=1, schema wipe, post-restore
-#     validation (known 7/8/9/10/11/13/15/17/18-table schemas, column and pending-SSD checks).
+#     validation (known 7/8/9/10/11/13/15/17/18/19-table schemas, column and pending-SSD checks).
 #   - Checksum/size mismatches, malformed .meta, unsupported format_version
 #     all abort BEFORE any destructive operation.
 #   - Migration failure aborts restore (no WARNING+continue).
@@ -180,7 +180,7 @@ validation_psql() {
 }
 
 validate_restored_database() {
-  local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
+  local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
     "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" | tr -d '[:space:]')
   EXPECTED_TABLE_NAMES="$CORE_TABLE_NAMES"
@@ -193,15 +193,18 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18-table schema, found $TABLE_COUNT" ;;
+    18|19) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19-table schema, found $TABLE_COUNT" ;;
   esac
+  if [ "$TABLE_COUNT" = 19 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
+  fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
       "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='$t' AND table_type='BASE TABLE'" | tr -d '[:space:]')
     [ "$EXISTS" = "1" ] || die "Database validation failed: table '$t' missing after restore"
   done
-  if [ "$TABLE_COUNT" = 15 ] || [ "$TABLE_COUNT" = 17 ] || [ "$TABLE_COUNT" = 18 ]; then
+  if [ "$TABLE_COUNT" -ge 15 ]; then
     # Confirm both new tables and the exact migration set before running any
     # migration against an isolated or target database.
     validation_psql -tAc 'SELECT id, "shareLinkId", "shareRootFolderId", "userId", kind, "idempotencyKey", "requestSha256", "resultFolderId", "resultUploadSessionId", "createdAt", "expiresAt" FROM public.public_share_operations WHERE false' >/dev/null \
@@ -239,7 +242,7 @@ validate_restored_database() {
 1746825230000:PublicUploadParentInvalidation1746825230000
 1792831200000:CreateArchiveDownloadCapabilities1792831200000'
 
-    if [ "$TABLE_COUNT" = 17 ] || [ "$TABLE_COUNT" = 18 ]; then
+    if [ "$TABLE_COUNT" -ge 17 ]; then
       EXPECTED_CURRENT_MIGRATIONS="$EXPECTED_CURRENT_MIGRATIONS
 1792831300000:FileCopyAdmission1792831300000"
     fi
@@ -296,7 +299,7 @@ try:
 except (ValueError, TypeError):
     sys.exit(1)
 ') || die "Schema migration set differs from confirmed inventory"
-    if [ "$TABLE_COUNT" = 17 ] || [ "$TABLE_COUNT" = 18 ]; then
+    if [ "$TABLE_COUNT" -ge 17 ]; then
       EXPECTED_ADMIN_MIGRATIONS="$EXPECTED_CURRENT_MIGRATIONS
 1792831400000:AddUserRolesAndSessionVersion1792831400000"
 
@@ -306,13 +309,46 @@ except (ValueError, TypeError):
       EXPECTED_EMAIL_MIGRATIONS="$EXPECTED_SESSION_MIGRATIONS
 1792831600000:NormalizeUserEmails1792831600000"
 
-      if [ "$TABLE_COUNT" = 18 ]; then
+      if [ "$TABLE_COUNT" -ge 18 ]; then
         EXPECTED_DELETION_MIGRATIONS="$EXPECTED_EMAIL_MIGRATIONS
 1792831700000:UserDeletionCleanup1792831700000"
         EXPECTED_PREVIEW_MIGRATIONS="$EXPECTED_DELETION_MIGRATIONS
 1792831800000:PreviewContentIdentity1792831800000"
+        EXPECTED_VIEWER_MIGRATIONS="$EXPECTED_PREVIEW_MIGRATIONS
+1792831900000:CreateViewerCapabilities1792831900000"
 
-        if [ "$MIGRATIONS" = "$EXPECTED_PREVIEW_MIGRATIONS" ]; then
+        if [ "$TABLE_COUNT" = 19 ] && [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ]; then
+          local VIEWER_CATALOG
+          VIEWER_CATALOG=$(validation_psql -qAt -c "$(cat <<'VIEWER_SCHEMA_SQL'
+SELECT COALESCE((
+  SELECT array_agg(attname::text || ':' || pg_catalog.format_type(atttypid, atttypmod)
+      ORDER BY attname::text COLLATE "C") = ARRAY[
+    'epoch:uuid', 'expiresAt:timestamp with time zone', 'fileId:integer',
+    'id:uuid', 'identity:character(64)', 'mimeType:text', 'sessionVersion:bigint',
+    'tokenHash:character(64)', 'userId:integer', 'visibilityVersion:bigint'
+  ] AND bool_and(attnotnull)
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid = 'public.viewer_capabilities'::regclass
+    AND attnum > 0 AND NOT attisdropped
+), false) AND EXISTS (
+  SELECT 1 FROM pg_catalog.pg_constraint
+  WHERE conrelid = 'public.viewer_capabilities'::regclass
+    AND contype = 'p' AND pg_catalog.pg_get_constraintdef(oid) = 'PRIMARY KEY (id)'
+);
+VIEWER_SCHEMA_SQL
+          )") || die "Current schema viewer capability catalog unavailable"
+          [ "$VIEWER_CATALOG" = t ] || die "Current schema viewer capability catalog differs"
+          [ "$(validation_psql -tAc 'SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)')" = t ] \
+            || die "Viewer capabilities must be empty after database replay"
+        elif [ "$TABLE_COUNT" != 18 ] || [ "${1:-historical}" = current ] || {
+          [ "$MIGRATIONS" != "$EXPECTED_PREVIEW_MIGRATIONS" ] &&
+          [ "$MIGRATIONS" != "$EXPECTED_DELETION_MIGRATIONS" ];
+        }; then
+          die "Schema migration set differs from confirmed inventory"
+        fi
+
+        if [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_PREVIEW_MIGRATIONS" ]; then
           validation_psql -tAc 'SELECT "contentGeneration", "contentSha256", "contentSize", "previewBinding" FROM public.files WHERE false' >/dev/null \
             || die "Current schema preview identity columns are missing"
           validation_psql -tAc 'SELECT "previewVisibilityVersion" FROM public.users WHERE false' >/dev/null \
@@ -511,7 +547,7 @@ PREVIEW_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$TABLE_COUNT" = 18 ] || die "Migration compatibility failed: expected current 18-table schema"
+    [ "$TABLE_COUNT" = 19 ] || die "Migration compatibility failed: expected current 19-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \

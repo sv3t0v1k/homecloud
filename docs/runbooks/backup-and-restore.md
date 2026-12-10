@@ -17,8 +17,10 @@ Backup создается в директории `backups/` и содержит
 
 | Компонент | Что включено | Что исключено |
 |-----------|-------------|---------------|
-| PostgreSQL | Все девять таблиц текущей схемы: пользователи, файлы, папки, shares, upload sessions, refresh tokens, upload_chunks, download_capabilities, migrations | Временные данные Redis |
+| PostgreSQL | Схема PostgreSQL и данные постоянных таблиц | Строки `viewer_capabilities` и временные данные Redis |
 | Storage | Пользовательские файлы (`/storage/{userId}/`) | Временные upload chunks (`/storage/.tmp/`, `*.tmp`) |
+
+Дамп сохраняет схему `viewer_capabilities`. Restore отклоняет дамп с ранее выданными разрешениями на просмотр. [Universal Viewer UV‑01](viewer-core.md).
 
 ## Формат backup
 

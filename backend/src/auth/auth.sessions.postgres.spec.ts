@@ -24,6 +24,8 @@ import { UploadWorkspaceEntity } from "../entities/upload-workspace.entity";
 import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { UploadChunkEntity } from "../entities/upload-chunk.entity";
 
+import { CreateViewerCapabilities1792831900000 } from "../migrations/1792831900000-CreateViewerCapabilities";
+
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const postgres = databaseUrl ? describe : describe.skip;
 
@@ -80,6 +82,12 @@ postgres("Real PostgreSQL session concurrency", () => {
     });
 
     await db.initialize();
+    const runner = db.createQueryRunner();
+    try {
+      await new CreateViewerCapabilities1792831900000().up(runner);
+    } finally {
+      await runner.release();
+    }
 
     const config = new ConfigService({
       JWT_SECRET: ACCESS_SECRET,

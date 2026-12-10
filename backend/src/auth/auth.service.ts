@@ -220,6 +220,12 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         throw new UnauthorizedException();
       }
 
+      // The same owner lock serializes logout with viewer issuance and use.
+      await manager.query(
+        'DELETE FROM viewer_capabilities WHERE "userId"=$1',
+        [userId],
+      );
+
       const initialToken = await this.findAndLockRefreshToken(
         manager,
         userId,
