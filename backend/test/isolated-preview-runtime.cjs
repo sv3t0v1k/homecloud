@@ -14,6 +14,7 @@ const pngSignature = Buffer.from([137,80,78,71,13,10,26,10]);
 
 function fixture(format, width = 64, height = 48) {
   const args = ['-v', 'error', '-filter_threads', '1', '-filter_complex_threads', '1', '-f', 'lavfi', '-i', `color=c=red:s=${width}x${height}:r=10`, '-threads', '1'];
+  if (format === 'mov') args.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709');
   if (format === 'png') args.push('-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1');
   else if (format === 'webm' || format === 'matroska') args.push('-t', '0.2', '-c:v', 'libvpx', '-f', format, 'pipe:1');
   else args.push('-t', '0.2', '-c:v', 'libx264', '-movflags', 'frag_keyframe+empty_moov', '-f', format, 'pipe:1');

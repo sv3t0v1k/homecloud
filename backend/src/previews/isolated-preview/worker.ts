@@ -21,7 +21,7 @@ const MAX_SOURCE_PIXELS = MAX_SOURCE_WIDTH * MAX_SOURCE_HEIGHT;
 // Недопустимый размер приводит к отказу до масштабирования.
 export const PREVIEW_FRAME_FILTER =
   `crop=w='if(between(iw,1,${MAX_SOURCE_WIDTH})*between(ih,1,${MAX_SOURCE_HEIGHT}),iw,0)':h=ih:exact=1,` +
-  "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1";
+  "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,setsar=1,format=rgb24,setparams=color_primaries=2:color_trc=2:colorspace=2";
 
 // Только два фиксированных executable. stderr не сохраняется и не публикуется.
 async function command(executable: "/usr/bin/ffprobe" | "/usr/bin/ffmpeg", args: string[],
