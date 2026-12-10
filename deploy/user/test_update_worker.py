@@ -8,6 +8,7 @@
 перенастраиваются на текущего пользователя через константы модуля.
 """
 import base64
+import errno
 import hashlib
 import importlib.util
 import json
@@ -631,6 +632,278 @@ class OperationLockTests(WorkerCase):
         shared = worker.acquire_release_operation_lock()
         os.close(shared)
 
+
+
+
+
+class QueueContentionTests(WorkerCase):
+    def busy_error(self):
+        return BlockingIOError(errno.EAGAIN, 'lock busy')
+
+    def test_wait_for_real_shared_and_local_locks(self):
+        for acquire_held in (
+            worker.acquire_release_operation_lock,
+            worker.acquire_lock,
+        ):
+            with self.subTest(lock=acquire_held.__name__):
+                held = acquire_held()
+                released = False
+
+                def release_after_wait(seconds):
+                    nonlocal released
+                    self.assertGreater(seconds, 0)
+                    self.assertLessEqual(
+                        seconds, worker.INSTALL_LOCK_RETRY_SECONDS
+                    )
+                    self.assertFalse(released)
+
+                    os.close(held)
+                    released = True
+
+                try:
+                    with mock.patch.object(
+                        worker.time, 'sleep',
+                        side_effect=release_after_wait,
+                    ) as sleep:
+                        descriptors = worker.wait_for_install_locks(
+                            worker.acquire_operation_locks
+                        )
+
+                    try:
+                        self.assertTrue(released)
+                        self.assertEqual(sleep.call_count, 1)
+                    finally:
+                        worker.release_operation_locks(descriptors)
+                finally:
+                    if not released:
+                        os.close(held)
+
+    def test_wait_budget_preserves_pending_request(self):
+        self.write_env()
+        self.write_request('a' * 64)
+
+        request = self.base / 'inbox/request.json'
+        original_request = request.read_bytes()
+        original_env = self.read_env()
+
+        held = worker.acquire_release_operation_lock()
+        clock = [0.0]
+        sleeps = []
+
+        def advance(seconds):
+            self.assertGreater(seconds, 0)
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        try:
+            with mock.patch.object(
+                worker.time, 'monotonic',
+                side_effect=lambda: clock[0],
+            ), mock.patch.object(
+                worker.time, 'sleep',
+                side_effect=advance,
+            ):
+                with self.assertRaises(BlockingIOError):
+                    worker.wait_for_install_locks(
+                        worker.acquire_operation_locks
+                    )
+
+            self.assertEqual(
+                clock[0], worker.INSTALL_LOCK_WAIT_SECONDS
+            )
+            self.assertGreater(clock[0], 60)
+            self.assertTrue(sleeps)
+
+            self.assertEqual(request.read_bytes(), original_request)
+            self.assertEqual(self.read_env(), original_env)
+
+            self.assertFalse(
+                (self.base / 'status/current.json').exists()
+            )
+            self.assertFalse(worker.journal_exists())
+
+        finally:
+            os.close(held)
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_wait_does_not_retry_noncontention_failure(self):
+        for failure in (
+            worker.Refusal('unsafe lock'),
+            PermissionError(errno.EACCES, 'denied'),
+            BlockingIOError(errno.EINPROGRESS, 'other failure'),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                acquire = mock.Mock(side_effect=failure)
+
+                with mock.patch.object(
+                    worker.time, 'sleep'
+                ) as sleep:
+                    with self.assertRaises(type(failure)) as caught:
+                        worker.wait_for_install_locks(acquire)
+
+                self.assertIs(caught.exception, failure)
+                acquire.assert_called_once_with()
+                sleep.assert_not_called()
+
+    def test_partial_local_contention_does_not_hold_shared_lock(self):
+        held = worker.acquire_lock()
+        released = False
+
+        def release_after_wait(seconds):
+            nonlocal released
+
+            shared = worker.acquire_release_operation_lock()
+            os.close(shared)
+
+            os.close(held)
+            released = True
+
+        try:
+            with mock.patch.object(
+                worker.time, 'sleep',
+                side_effect=release_after_wait,
+            ):
+                descriptors = worker.wait_for_install_locks(
+                    worker.acquire_operation_locks
+                )
+
+            worker.release_operation_locks(descriptors)
+            self.assertTrue(released)
+        finally:
+            if not released:
+                os.close(held)
+
+    def test_dispatch_waits_at_both_install_lock_boundaries(self):
+        generation = ('a' * 64, 'b' * 64)
+        operations = []
+
+        def main(argv):
+            descriptors = worker.acquire_operation_locks()
+            try:
+                operations.append(tuple(argv))
+            finally:
+                worker.release_operation_locks(descriptors)
+
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'select_signed_worker',
+            return_value=(generation, None, None),
+        ) as select, mock.patch.object(
+            worker, 'acquire_operation_locks',
+            side_effect=[
+                self.busy_error(), (11, 12),
+                self.busy_error(), (21, 22),
+            ],
+        ) as acquire, mock.patch.object(
+            worker, 'release_operation_locks',
+        ) as release, mock.patch.object(
+            worker, 'main', side_effect=main,
+        ), mock.patch.object(
+            worker.time, 'sleep'
+        ) as sleep:
+            self.assertTrue(
+                worker.dispatch_signed_worker(['install'])
+            )
+
+        self.assertEqual(operations, [('install',)])
+        self.assertEqual(acquire.call_count, 4)
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+
+        self.assertEqual(
+            release.call_args_list,
+            [mock.call((11, 12)), mock.call((21, 22))],
+        )
+
+    def test_generation_change_after_wait_refuses_mutation(self):
+        old = ('a' * 64, 'b' * 64)
+        new = ('c' * 64, 'd' * 64)
+
+        operations = []
+
+        def main(argv):
+            descriptors = worker.acquire_operation_locks()
+            try:
+                operations.append('mutation')
+            finally:
+                worker.release_operation_locks(descriptors)
+
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'select_signed_worker',
+            side_effect=[
+                (old, None, None),
+                (new, None, None),
+            ],
+        ), mock.patch.object(
+            worker, 'acquire_operation_locks',
+            side_effect=[
+                (11, 12),
+                self.busy_error(),
+                (21, 22),
+            ],
+        ), mock.patch.object(
+            worker, 'release_operation_locks',
+        ) as release, mock.patch.object(
+            worker, 'main', side_effect=main,
+        ), mock.patch.object(
+            worker.time, 'sleep'
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'worker generation changed'
+            ):
+                worker.dispatch_signed_worker(['install'])
+
+        self.assertEqual(operations, [])
+
+        self.assertEqual(
+            release.call_args_list,
+            [mock.call((11, 12)), mock.call((21, 22))],
+        )
+
+    def test_noninstall_dispatch_remains_nonblocking(self):
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'acquire_operation_locks',
+            side_effect=self.busy_error(),
+        ) as acquire, mock.patch.object(
+            worker.time, 'sleep'
+        ) as sleep:
+            with self.assertRaises(BlockingIOError):
+                worker.dispatch_signed_worker(['archive'])
+
+        acquire.assert_called_once_with()
+        sleep.assert_not_called()
+
+    def test_install_body_failure_is_never_replayed(self):
+        generation = ('a' * 64, 'b' * 64)
+
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'select_signed_worker',
+            return_value=(generation, None, None),
+        ), mock.patch.object(
+            worker, 'acquire_operation_locks',
+            return_value=(11, 12),
+        ), mock.patch.object(
+            worker, 'release_operation_locks'
+        ), mock.patch.object(
+            worker, 'main',
+            side_effect=self.busy_error(),
+        ) as main, mock.patch.object(
+            worker.time, 'sleep'
+        ) as sleep:
+            with self.assertRaises(BlockingIOError):
+                worker.dispatch_signed_worker(['install'])
+
+        main.assert_called_once_with(['install'])
+        sleep.assert_not_called()
 
 
 class DurableAdmissionTests(WorkerCase):

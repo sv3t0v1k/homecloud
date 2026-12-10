@@ -19,6 +19,7 @@ references; a failed rollback is MANUAL_RECOVERY_REQUIRED.
 """
 import argparse
 import base64
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -64,6 +65,9 @@ REASON_CODES = frozenset({
     'RESOURCE_TIME_BUDGET_EXCEEDED',
 })
 STALE_MINUTES = 30
+# One busy attempt must outlast the systemd start-limit interval.
+INSTALL_LOCK_WAIT_SECONDS = 65
+INSTALL_LOCK_RETRY_SECONDS = 2
 SHARE_POLICY_KEYS = (
     'SHARE_MIME_POLICY', 'ALLOWED_SHARE_MIME_TYPES',
     'MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES',
@@ -373,6 +377,42 @@ def acquire_operation_locks():
         raise
 
     return shared, local
+
+
+def wait_for_install_locks(acquire):
+    """Retry only lock acquisition, before any installation mutation.
+
+    Do not hold the shared lock while waiting for the local lock:
+    acquire_operation_locks releases it on partial acquisition failure.
+    Other worker modes retain their existing nonblocking behavior.
+    """
+    deadline = time.monotonic() + INSTALL_LOCK_WAIT_SECONDS
+    announced = False
+
+    while True:
+        try:
+            return acquire()
+        except BlockingIOError as error:
+            if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                print(
+                    'UPDATE_LOCK_WAIT_EXPIRED',
+                    file=sys.stderr, flush=True,
+                )
+                raise
+
+            if not announced:
+                print(
+                    'UPDATE_LOCK_BUSY_WAIT',
+                    file=sys.stderr, flush=True,
+                )
+                announced = True
+
+            time.sleep(min(INSTALL_LOCK_RETRY_SECONDS, remaining))
 
 
 def release_operation_locks(descriptors):
@@ -6937,7 +6977,12 @@ def dispatch_signed_worker(argv):
     if Path(__file__) != WORKER_PATH:
         return False
 
-    descriptors = acquire_operation_locks()
+    install_mode = list(argv) == ['install']
+
+    descriptors = (
+        wait_for_install_locks(acquire_operation_locks)
+        if install_mode else acquire_operation_locks()
+    )
 
     try:
         generation, path, payload = select_signed_worker()
@@ -6961,9 +7006,14 @@ def dispatch_signed_worker(argv):
 
     acquire = module['acquire_operation_locks']
 
+    def acquire_for_operation():
+        if install_mode:
+            return wait_for_install_locks(acquire)
+        return acquire()
+
     module['acquire_operation_locks'] = guarded_worker_locks(
         generation,
-        acquire,
+        acquire_for_operation,
         module['release_operation_locks'],
     )
 
