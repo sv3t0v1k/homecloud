@@ -1,0 +1,64 @@
+name: HomeCloud Installer PR Qualification
+
+on:
+  pull_request:
+    branches:
+      - test
+      - main
+    paths:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/installer-pr-qualification.yml'
+
+permissions:
+  contents: read
+  packages: read
+  attestations: read
+
+jobs:
+  configuration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact PR source and historical fixture
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          git show ed0fad40fe8a23d1d0898cf866aab76ce46f7667:deploy/user/update-worker.py >/dev/null
+      - name: Verify signed Compose provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/sec03-provenance.py --role compose
+      - name: Pin normalized Compose API; preserve explicit false bind flags
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/homecloud-compose-bin"
+          sh scripts/ci/install-oci-scanner.sh compose "$RUNNER_TEMP/homecloud-compose-bin/docker-compose"
+          cat > "$RUNNER_TEMP/homecloud-compose-bin/docker" <<'SHIM'
+          #!/bin/sh
+          set -eu
+          [ "$#" -ge 1 ] && [ "$1" = compose ] || { echo 'CI configuration helper supports compose only' >&2; exit 1; }
+          shift
+          exec "$(dirname "$0")/docker-compose" "$@"
+          SHIM
+          chmod +x "$RUNNER_TEMP/homecloud-compose-bin/docker"
+          echo "$RUNNER_TEMP/homecloud-compose-bin" >> "$GITHUB_PATH"
+          test "$("$RUNNER_TEMP/homecloud-compose-bin/docker" compose version --short)" = 5.8.1
+      - run: docker compose version && python3 scripts/ci/compose-check.py
+      - run: python3 deploy/linux/test_startup_gate.py
+      - run: python3 scripts/ci/test-entrypoint.py
+      - name: User installer and signed update regression
+        shell: bash
+        env:
+          HOMECLOUD_EXPECT_COMPOSE: '5.8.1'
+        run: bash scripts/ci/test-user-installer.sh
