@@ -122,3 +122,96 @@
     gap: 2px;
   }
 }
+
+/* UV-02C: original image viewport */
+.ux-v2 .preview-dialog[data-original-image='true'] .preview-content {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  overflow: hidden;
+  min-height: 0;
+  gap: 8px;
+}
+
+.ux-v2 .preview-dialog[data-original-image='true'] .preview-zoom-toolbar {
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-bottom: 0;
+}
+
+.ux-v2 .preview-dialog[data-original-image='true'] .preview-zoom-surface {
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.ux-v2 .preview-dialog[data-original-image='true'] .preview-image-stage {
+  display: flex;
+  box-sizing: border-box;
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
+}
+
+.ux-v2 .preview-dialog[data-original-image='true'] .preview-image {
+  display: block;
+  flex: none;
+  height: auto;
+  margin: auto;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.ux-v2 .preview-dialog[data-original-image='true'] .preview-loader {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.ux-v2 .preview-dialog .preview-zoom-surface[data-zoomed='true'] {
+  cursor: grab;
+}
+
+.ux-v2 .preview-dialog .preview-zoom-surface[data-dragging='true'] {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.ux-v2 .preview-dialog .preview-image-dimensions {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  align-self: center;
+}
+
+.ux-v2 .preview-dialog[data-viewer-expanded='true'] {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  box-sizing: border-box;
+  border-radius: 0;
+  overflow: hidden;
+}
+
+.ux-v2 .preview-dialog[data-viewer-expanded='true'] > .dialog-header {
+  flex: none;
+}
+
+.ux-v2 .preview-dialog[data-viewer-expanded='true'] .preview-content {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+}

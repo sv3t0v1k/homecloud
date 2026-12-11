@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 
 import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import type { FileItem } from '../types/files'
-import { getFilePreview, previewImageBlob, previewVideoBlob, type PreviewPayload } from './preview'
+import { getFilePreview, previewVideoBlob, type PreviewPayload } from './preview'
+import { isViewerImageMime, openViewerSession } from './viewerSession'
 import { BinaryPreviewTooLargeError, downloadOriginalFile, fetchFileBlob } from './download'
 import { safeOperationError } from './operationErrors'
 import { Icon } from '../ui/Icon'
@@ -17,8 +18,11 @@ type PreviewState =
   | { status: 'loading' }
   | {
       status: 'ready'
-      preview: PreviewPayload
+      preview: PreviewPayload | { type: 'original-image'; mimeType: string }
       imageUrl?: string
+      naturalWidth?: number
+      naturalHeight?: number
+      closeOriginal?: () => Promise<void>
       videoUrl?: string
       imageLoaded?: boolean
       binaryUrl?: string
@@ -50,7 +54,16 @@ export function PreviewModal({
   const downloadRequest = useRef<AbortController | null>(null)
   const [currentId, setCurrentId] = useState(file.id)
   const [zoom, setZoom] = useState<number | null>(null)
-  const [naturalWidth, setNaturalWidth] = useState<number>()
+  const [expanded, setExpanded] = useState(false)
+  const [viewport, setViewport] = useState({ width: 0, height: 0 })
+  const panRef = useRef<{
+    pointerId: number
+    x: number
+    y: number
+    left: number
+    top: number
+  } | null>(null)
+  const previewRequest = useRef<AbortController | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
   const zoomSurfaceRef = useRef<HTMLDivElement>(null)
 
@@ -68,7 +81,7 @@ export function PreviewModal({
 
   const waitingForImage =
     state.status === 'ready' &&
-    state.preview.type === 'image' &&
+    state.preview.type === 'original-image' &&
     Boolean(state.imageUrl) &&
     !state.imageLoaded
   const waitingForVideo =
@@ -89,6 +102,7 @@ export function PreviewModal({
   function close() {
     downloadRequest.current?.abort()
     if (closingAnimation.current) return
+    previewRequest.current?.abort()
 
     const overlay = dialogRef.current
 
@@ -128,7 +142,7 @@ export function PreviewModal({
   }
 
   function navigate(step: number) {
-    if (!siblings || index < 0) return
+    if (closingAnimation.current || !siblings || index < 0) return
     const target = siblings[index + step]
     if (target) {
       downloadRequest.current?.abort()
@@ -154,17 +168,78 @@ export function PreviewModal({
     }
   }
 
-  function adjustZoom(direction: 1 | -1) {
-    setZoom((current) => {
-      const base = current ?? 1
+  const originalImage = state.status === 'ready' &&
+    state.preview.type === 'original-image'
+
+  const dimensions = originalImage && state.status === 'ready'
+    ? { width: state.naturalWidth ?? 0, height: state.naturalHeight ?? 0 }
+    : { width: 0, height: 0 }
+
+  const fitScale = dimensions.width > 0 && dimensions.height > 0 &&
+    viewport.width > 0 && viewport.height > 0
+    ? Math.min(
+        1,
+        viewport.width / dimensions.width,
+        viewport.height / dimensions.height,
+      )
+    : 1
+
+  const minZoom = Math.min(MIN_ZOOM, fitScale)
+  const effectiveZoom = zoom ?? fitScale
+  const imageWidth = dimensions.width > 0 &&
+    (zoom !== null || viewport.width > 0)
+    ? Math.max(1, Math.round(dimensions.width * effectiveZoom))
+    : undefined
+
+  const adjustZoom = useCallback((direction: 1 | -1) => {
+    setZoom(current => {
+      const base = current ?? fitScale
       const next = direction > 0 ? base * ZOOM_STEP : base / ZOOM_STEP
-      return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next))
+      return Math.min(MAX_ZOOM, Math.max(minZoom, next))
     })
+  }, [fitScale, minZoom])
+
+  function startPan(event: ReactPointerEvent<HTMLDivElement>) {
+    const surface = event.currentTarget
+
+    // Touch devices keep native scrolling and touch gestures.
+    if (event.pointerType === 'touch' || event.button !== 0 ||
+        panRef.current ||
+        (surface.scrollWidth <= surface.clientWidth &&
+         surface.scrollHeight <= surface.clientHeight)) return
+
+    event.preventDefault()
+    surface.focus({ preventScroll: true })
+    surface.setPointerCapture?.(event.pointerId)
+
+    panRef.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      left: surface.scrollLeft,
+      top: surface.scrollTop,
+    }
+
+    surface.dataset.dragging = 'true'
+  }
+
+  function movePan(event: ReactPointerEvent<HTMLDivElement>) {
+    const pan = panRef.current
+    if (!pan || pan.pointerId !== event.pointerId) return
+
+    event.currentTarget.scrollLeft = pan.left - (event.clientX - pan.x)
+    event.currentTarget.scrollTop = pan.top - (event.clientY - pan.y)
+  }
+
+  function endPan(event: ReactPointerEvent<HTMLDivElement>) {
+    if (panRef.current?.pointerId !== event.pointerId) return
+    panRef.current = null
+    delete event.currentTarget.dataset.dragging
   }
 
   const showZoomToolbar =
     state.status === 'ready' &&
-    state.preview.type === 'image' &&
+    state.preview.type === 'original-image' &&
     Boolean(state.imageUrl) &&
     Boolean(state.imageLoaded)
 
@@ -187,6 +262,38 @@ export function PreviewModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [siblings, index, canNavigatePrev, canNavigateNext])
 
+  useLayoutEffect(() => {
+    if (!showZoomToolbar) return
+
+    const surface = zoomSurfaceRef.current
+    if (!surface) return
+
+    const measure = () => {
+      const width = surface.clientWidth
+      const height = surface.clientHeight
+
+      setViewport(current =>
+        current.width === width && current.height === height
+          ? current
+          : { width, height },
+      )
+    }
+
+    measure()
+
+    const observer = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(measure)
+      : undefined
+
+    observer?.observe(surface)
+    window.addEventListener('resize', measure)
+
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [showZoomToolbar, currentId, expanded])
+
   // Ctrl+колесо масштабирует изображение, обычная прокрутка скроллит область.
   useEffect(() => {
     if (!showZoomToolbar) return
@@ -199,12 +306,13 @@ export function PreviewModal({
     }
     surface.addEventListener('wheel', onWheel, { passive: false })
     return () => surface.removeEventListener('wheel', onWheel)
-  }, [showZoomToolbar])
+  }, [showZoomToolbar, adjustZoom])
 
   // При смене поколения старое изображение убирается до отрисовки.
   // Cleanup отменяет прежний запрос и отзывает его Blob URL.
   useLayoutEffect(() => {
     const controller = new AbortController()
+    previewRequest.current = controller
     let objectUrl: string | undefined
     const ownerGeneration = tokenStorage.getOwnerGeneration()
     const releaseUrl = () => {
@@ -223,10 +331,51 @@ export function PreviewModal({
     setDownloadBusy(false)
     setDownloadError('')
     setZoom(null)
-    setNaturalWidth(undefined)
+    setViewport({ width: 0, height: 0 })
+    panRef.current = null
+
+    const fail = (error: unknown) => {
+      if (!stale()) setState(previewFailure(error))
+    }
+
+    async function loadOriginalImage() {
+      const session = await openViewerSession(
+        current.id,
+        controller.signal,
+        () => {
+          if (!stale()) {
+            setState({
+              status: 'error',
+              action: 'retry',
+              message: 'Сеанс просмотра завершён. Откройте файл повторно.',
+            })
+          }
+        },
+      )
+
+      if (stale()) {
+        void session.close()
+        return
+      }
+
+      if (!isViewerImageMime(session.mimeType)) {
+        void session.close()
+        throw new ApiError('Unsupported image format', 'unknown', 415)
+      }
+
+      setState({
+        status: 'ready',
+        preview: { type: 'original-image', mimeType: session.mimeType },
+        imageUrl: session.contentUrl,
+        closeOriginal: session.close,
+      })
+    }
 
     const binaryKind = detectBinaryKind(current)
-    if (binaryKind) {
+
+    if (isImageCandidate(current)) {
+      void loadOriginalImage().catch(fail)
+    } else if (binaryKind) {
       fetchFileBlob(
         { id: current.id, name: current.name, size: current.size ?? 0 },
         current.mimeType ?? 'application/octet-stream',
@@ -242,35 +391,36 @@ export function PreviewModal({
             binaryKind,
           })
         })
-        .catch((error: unknown) => {
-          if (stale()) return
-          setState(previewFailure(error))
-        })
+        .catch(fail)
     } else {
       getFilePreview(current.id, controller.signal)
-        .then((preview) => {
+        .then(async (preview) => {
           if (stale()) return
+
+          // Legacy files may have incomplete MIME metadata.
+          // An image preview is a routing hint, never the original.
           if (preview.type === 'image') {
-            objectUrl = URL.createObjectURL(previewImageBlob(preview))
-          } else if (preview.type === 'video') {
+            await loadOriginalImage()
+            return
+          }
+
+          if (preview.type === 'video') {
             objectUrl = URL.createObjectURL(previewVideoBlob(preview))
           }
+
           setState({
             status: 'ready',
             preview,
-            imageUrl: preview.type === 'image' ? objectUrl : undefined,
             videoUrl: preview.type === 'video' ? objectUrl : undefined,
           })
         })
-        .catch((error: unknown) => {
-          if (stale()) return
-          setState(previewFailure(error))
-        })
+        .catch(fail)
     }
 
     return () => {
       stopForOwnerChange()
       controller.abort()
+      if (previewRequest.current === controller) previewRequest.current = null
       downloadRequest.current?.abort()
       downloadRequest.current = null
       releaseUrl()
@@ -298,11 +448,13 @@ export function PreviewModal({
     >
       <div
         className="dialog-surface preview-dialog"
+        data-original-image={originalImage ? 'true' : undefined}
+        data-viewer-expanded={originalImage && expanded ? 'true' : undefined}
         data-preview-image={
           current.mimeType?.startsWith('image/') ||
           current.mimeType?.startsWith('video/') ||
           (state.status === 'ready' &&
-            (state.preview.type === 'image' ||
+            (state.preview.type === 'original-image' ||
               state.preview.type === 'video'))
             ? 'true'
             : undefined
@@ -364,7 +516,7 @@ export function PreviewModal({
             <button
               aria-label="Уменьшить"
               className="icon-button"
-              disabled={zoom !== null && zoom <= MIN_ZOOM}
+              disabled={effectiveZoom <= minZoom}
               onClick={() => adjustZoom(-1)}
               type="button"
             >
@@ -382,36 +534,94 @@ export function PreviewModal({
             <button
               aria-label="Увеличить"
               className="icon-button"
-              disabled={zoom !== null && zoom >= MAX_ZOOM}
+              disabled={effectiveZoom >= MAX_ZOOM}
               onClick={() => adjustZoom(1)}
               type="button"
             >
               <Icon name="zoom-in" />
             </button>
+            <button
+              className="preview-zoom-reset"
+              aria-label="Исходный размер 1:1"
+              disabled={zoom === 1}
+              onClick={() => setZoom(1)}
+              title="Один пиксель изображения на один CSS-пиксель"
+              type="button"
+            >
+              1:1
+            </button>
+            <button
+              className="preview-zoom-reset"
+              aria-pressed={expanded}
+              onClick={() => setExpanded(current => !current)}
+              type="button"
+            >
+              {expanded ? 'Свернуть' : 'На весь экран'}
+            </button>
+            <span className="preview-image-dimensions">
+              {dimensions.width > 0 && dimensions.height > 0
+                ? `${dimensions.width} × ${dimensions.height}`
+                : ''}
+            </span>
           </div>
         ) : null}
         {state.status === 'ready' && state.preview.type === 'text' ? (
           <pre className="preview-text mono">{state.preview.content}</pre>
         ) : null}
-        {state.status === 'ready' && state.preview.type === 'image' && state.imageUrl ? (
-          <div className="preview-zoom-surface" ref={zoomSurfaceRef}>
+        {state.status === 'ready' && state.preview.type === 'original-image' && state.imageUrl ? (
+          <div
+            className="preview-zoom-surface"
+            ref={zoomSurfaceRef}
+            data-zoomed={zoom !== null ? 'true' : undefined}
+            role="region"
+            aria-label="Область просмотра изображения"
+            tabIndex={showZoomToolbar ? 0 : -1}
+            onPointerDown={startPan}
+            onPointerMove={movePan}
+            onPointerUp={endPan}
+            onPointerCancel={endPan}
+            onLostPointerCapture={endPan}
+            onPointerLeave={event => {
+              if (!event.currentTarget.hasPointerCapture?.(event.pointerId)) endPan(event)
+            }}
+            onKeyDown={event => {
+              const surface = event.currentTarget
+              const horizontal = surface.scrollWidth > surface.clientWidth
+              const vertical = surface.scrollHeight > surface.clientHeight
+
+              if (horizontal && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+                event.preventDefault()
+                surface.scrollLeft += event.key === 'ArrowLeft' ? -80 : 80
+              } else if (vertical && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                event.preventDefault()
+                surface.scrollTop += event.key === 'ArrowUp' ? -80 : 80
+              }
+            }}
+          >
+          <div className="preview-image-stage">
           <img
             alt={`Предпросмотр: ${current.name}`}
             key={state.imageUrl}
             className="preview-image"
             src={state.imageUrl}
-            style={zoom !== null && naturalWidth ? { width: Math.round(naturalWidth * zoom), maxWidth: 'none' } : undefined}
+            referrerPolicy="no-referrer"
+            draggable={false}
+            style={imageWidth !== undefined
+              ? { width: imageWidth, maxWidth: 'none', maxHeight: 'none' }
+              : undefined}
             data-image-pending={waitingForImage ? 'true' : undefined}
             onLoad={(event) => {
-              setNaturalWidth(event.currentTarget.naturalWidth || undefined)
+              const width = event.currentTarget.naturalWidth || undefined
+              const height = event.currentTarget.naturalHeight || undefined
               setState(current =>
                 current.status === 'ready' &&
                 current.imageUrl === state.imageUrl
-                  ? { ...current, imageLoaded: true }
+                  ? { ...current, imageLoaded: true, naturalWidth: width, naturalHeight: height }
                   : current,
               )
             }}
             onError={() => {
+              void state.closeOriginal?.()
               setState(current =>
                 current.status === 'ready' &&
                 current.imageUrl === state.imageUrl
@@ -424,6 +634,7 @@ export function PreviewModal({
               )
             }}
           />
+          </div>
           </div>
         ) : null}
         {state.status === 'ready' && state.preview.type === 'video' && state.videoUrl ? (
@@ -487,6 +698,13 @@ export function PreviewModal({
       </div>
     </div>
   )
+}
+
+function isImageCandidate(file: PreviewFile): boolean {
+  const mime = file.mimeType?.toLowerCase()
+  if (mime?.startsWith('image/')) return true
+  return (!mime || mime === 'application/octet-stream') &&
+    /\.(?:jpe?g|png|gif|webp)$/i.test(file.name)
 }
 
 function detectBinaryKind(file: PreviewFile): 'pdf' | 'audio' | null {

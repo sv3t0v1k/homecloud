@@ -80,8 +80,9 @@ describe('PreviewModal', () => {
     })
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup()
+    await new Promise(resolve => setTimeout(resolve, 0))
     vi.unstubAllGlobals()
     vi.clearAllMocks()
   })
@@ -141,22 +142,26 @@ describe('PreviewModal', () => {
     expect(screen.queryByRole('button', { name: 'Open preview' })).not.toBeInTheDocument()
   })
 
-  it('creates one image object URL and revokes it on close/unmount', async () => {
-    apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'image', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
-    })
-    const view = render(<PreviewModal file={file(4, 'photo.png', 'image/png')} onClose={() => undefined} />)
+  it('loads the original image without Blob allocation and revokes its session', async () => {
+    const requests: InternalAxiosRequestConfig[] = []
 
-    expect(await screen.findByRole('img', { name: 'Предпросмотр: photo.png' })).toHaveAttribute('src', 'blob:preview')
-    expect(createObjectURL).toHaveBeenCalledOnce()
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+      return ok(config, config.method === 'delete' ? undefined : originalImageMetadata(4))
+    }
 
-    const image = screen.getByRole('img', {
-      name: 'Предпросмотр: photo.png',
-    })
+    const view = render(<PreviewModal
+      file={{ ...file(4, 'photo.png', 'image/png'), size: 72 * 1024 ** 2 }}
+      onClose={() => undefined}
+    />)
 
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'Загружаем предпросмотр…',
-    )
+    const image = await screen.findByRole('img', { name: 'Предпросмотр: photo.png' })
+
+    expect(image).toHaveAttribute('src', originalImageUrl(4))
+    expect(image).toHaveAttribute('referrerpolicy', 'no-referrer')
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(requests.map(request => request.url)).toEqual(['/viewer/4/prepare'])
+    expect(screen.getByRole('status')).toHaveTextContent('Загружаем предпросмотр')
     expect(image).toHaveAttribute('data-image-pending', 'true')
 
     fireEvent.load(image)
@@ -165,16 +170,23 @@ describe('PreviewModal', () => {
     expect(image).not.toHaveAttribute('data-image-pending')
 
     view.unmount()
-    expect(revokeObjectURL).toHaveBeenCalledOnce()
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
+
+    await waitFor(() => expect(requests).toHaveLength(2))
+    expect(requests[1].method).toBe('delete')
+    expect(requests[1].url).toBe(originalImageEndUrl(4))
+    expect(requests[1].headers.Authorization).toBeUndefined()
+    expect(revokeObjectURL).not.toHaveBeenCalled()
   })
 
   it.each(['image', 'video'] as const)(
     'L-01: reloads a completed %s when only content generation changes',
     async type => {
-      createObjectURL
-        .mockReturnValueOnce('blob:old-generation')
-        .mockReturnValueOnce('blob:new-generation')
+      if (type === 'video') {
+        createObjectURL
+          .mockReturnValueOnce('blob:old-generation')
+          .mockReturnValueOnce('blob:new-generation')
+      }
+      const released: string[] = []
 
       let calls = 0
       let oldSignal: AbortSignal | undefined
@@ -195,6 +207,11 @@ describe('PreviewModal', () => {
       let metadata = originalMetadata
 
       apiClient.defaults.adapter = async config => {
+        if (config.method === 'delete') {
+          released.push(config.url!)
+          return ok(config, undefined)
+        }
+
         // JSON wire contract: contentGeneration отсутствует.
         const files = JSON.parse(JSON.stringify([metadata]))
 
@@ -212,14 +229,15 @@ describe('PreviewModal', () => {
           })
         }
 
-        if (config.url !== '/previews/91') {
+        const expectedPath = type === 'image' ? '/viewer/91/prepare' : '/previews/91'
+        if (config.url !== expectedPath) {
           throw new Error(`Unexpected request: ${config.url}`)
         }
 
         if (++calls === 1) oldSignal = config.signal as AbortSignal
         else await hold
 
-        return ok(config, payload)
+        return ok(config, type === 'image' ? originalImageMetadata(91, calls) : payload)
       }
 
       const readMetadata = async () => type === 'image'
@@ -242,7 +260,7 @@ describe('PreviewModal', () => {
 
       try {
         expect(await screen.findByRole('img'))
-          .toHaveAttribute('src', 'blob:old-generation')
+          .toHaveAttribute('src', type === 'image' ? originalImageUrl(91, 1) : 'blob:old-generation')
 
         fireEvent.load(screen.getByRole('img'))
 
@@ -279,8 +297,12 @@ describe('PreviewModal', () => {
           onClose={onClose}
         />)
 
-        expect(oldSignal?.aborted).toBe(true)
-        expect(revokeObjectURL).toHaveBeenCalledWith('blob:old-generation')
+        if (type === 'image') {
+          await waitFor(() => expect(released).toContain(originalImageEndUrl(91, 1)))
+        } else {
+          expect(oldSignal?.aborted).toBe(true)
+          expect(revokeObjectURL).toHaveBeenCalledWith('blob:old-generation')
+        }
         expect(screen.queryByRole('img')).not.toBeInTheDocument()
 
         expect(screen.getByRole('status'))
@@ -291,41 +313,48 @@ describe('PreviewModal', () => {
         release()
 
         expect(await screen.findByRole('img'))
-          .toHaveAttribute('src', 'blob:new-generation')
+          .toHaveAttribute('src', type === 'image' ? originalImageUrl(91, 2) : 'blob:new-generation')
 
         expect(onClose).not.toHaveBeenCalled()
 
         view.unmount()
 
-        expect(revokeObjectURL.mock.calls).toEqual([
-          ['blob:old-generation'],
-          ['blob:new-generation'],
-        ])
+        if (type === 'image') {
+          await waitFor(() => expect(released).toEqual([
+            originalImageEndUrl(91, 1),
+            originalImageEndUrl(91, 2),
+          ]))
+          expect(createObjectURL).not.toHaveBeenCalled()
+          expect(revokeObjectURL).not.toHaveBeenCalled()
+        } else {
+          expect(revokeObjectURL.mock.calls).toEqual([
+            ['blob:old-generation'],
+            ['blob:new-generation'],
+          ])
+        }
       } finally {
         release()
       }
     },
   )
 
-  it('L-01: ignores a late response from the previous generation', async () => {
+  it('L-01: revokes a late Viewer grant from the previous generation', async () => {
     let calls = 0
-    let oldSignal: AbortSignal | undefined
+    const released: string[] = []
     let release!: () => void
 
     const hold = new Promise<void>(resolve => { release = resolve })
 
     apiClient.defaults.adapter = async config => {
-      if (++calls === 1) {
-        oldSignal = config.signal as AbortSignal
-        // Намеренно возвращаем результат даже после abort.
-        await hold
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
       }
 
-      return ok(config, {
-        type: 'image',
-        mimeType: 'image/png',
-        content: { type: 'Buffer', data: pngBytes() },
-      })
+      const generation = ++calls
+      if (generation === 1) await hold
+
+      return ok(config, originalImageMetadata(92, generation))
     }
 
     const original = {
@@ -338,36 +367,29 @@ describe('PreviewModal', () => {
       previewVersion: '00000000-0000-4000-8000-000000000002',
     }
 
-    const view = render(<PreviewModal
-      file={original}
-      onClose={() => undefined}
-    />)
+    const view = render(<PreviewModal file={original} onClose={() => undefined} />)
 
     try {
       await waitFor(() => expect(calls).toBe(1))
 
-      view.rerender(<PreviewModal
-        file={replacement}
-        onClose={() => undefined}
-      />)
-
-      expect(oldSignal?.aborted).toBe(true)
+      view.rerender(<PreviewModal file={replacement} onClose={() => undefined} />)
 
       const latestImage = await screen.findByRole('img')
-
+      expect(latestImage).toHaveAttribute('src', originalImageUrl(92, 2))
       expect(calls).toBe(2)
-      expect(createObjectURL).toHaveBeenCalledOnce()
 
       await act(async () => {
         release()
         await new Promise(resolve => setTimeout(resolve, 0))
       })
 
+      await waitFor(() => expect(released).toContain(originalImageEndUrl(92, 1)))
       expect(screen.getByRole('img')).toBe(latestImage)
-      expect(createObjectURL).toHaveBeenCalledOnce()
+      expect(createObjectURL).not.toHaveBeenCalled()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     } finally {
       release()
+      view.unmount()
     }
   })
 
@@ -444,11 +466,14 @@ describe('PreviewModal', () => {
   })
 
   it('leaves the loading state when the image cannot be displayed', async () => {
-    apiClient.defaults.adapter = async config => ok(config, {
-      type: 'image',
-      content: { type: 'Buffer', data: pngBytes() },
-      mimeType: 'image/png',
-    })
+    const released: string[] = []
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+      return ok(config, originalImageMetadata(40))
+    }
 
     render(<PreviewModal
       file={file(40, 'broken.png', 'image/png')}
@@ -466,6 +491,7 @@ describe('PreviewModal', () => {
     )
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
     expect(image).not.toBeInTheDocument()
+    await waitFor(() => expect(released).toEqual([originalImageEndUrl(40)]))
   })
 
   it('aborts an outstanding request when closed by its parent', async () => {
@@ -656,29 +682,262 @@ describe('PreviewModal', () => {
     expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeEnabled()
   })
 
-  it('zooms an image with toolbar buttons and resets to fit', async () => {
-    apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'image', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
-    })
+  it('removes the original when renewal fails and allows reopening', async () => {
+    vi.useFakeTimers()
+
+    const requests: InternalAxiosRequestConfig[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+
+      if (config.url?.endsWith('/renew')) {
+        throw failure(config, 404, 'Viewer session unavailable')
+      }
+
+      return ok(
+        config,
+        config.method === 'delete' ? undefined : originalImageMetadata(99),
+      )
+    }
+
+    const view = render(<PreviewModal
+      file={file(99, 'original.png', 'image/png')}
+      onClose={() => undefined}
+    />)
+
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+
+      const image = screen.getByRole('img')
+
+      fireEvent.load(image)
+
+      expect(image).toHaveAttribute('src', originalImageUrl(99))
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_000)
+      })
+
+      expect(screen.queryByRole('img')).not.toBeInTheDocument()
+
+      expect(screen.getByRole('alert'))
+        .toHaveTextContent('Сеанс просмотра завершён')
+
+      expect(screen.getByRole('button', { name: 'Повторить просмотр' }))
+        .toBeEnabled()
+
+      expect(requests.map(request => request.method))
+        .toEqual(['post', 'post', 'delete'])
+    } finally {
+      view.unmount()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+
+      vi.useRealTimers()
+    }
+  })
+
+  it('removes the original image and releases its session on owner change', async () => {
+    const released: string[] = []
+    tokenStorage.set({ accessToken: 'owner', refreshToken: 'owner-refresh' })
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        expect(config.headers.Authorization).toBeUndefined()
+        return ok(config, undefined)
+      }
+      return ok(config, originalImageMetadata(94))
+    }
+
+    render(<PreviewModal file={file(94, 'private.png', 'image/png')} onClose={() => undefined} />)
+    await screen.findByRole('img')
+
+    act(() => tokenStorage.clear())
+
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Сеанс завершён')
+    await waitFor(() => expect(released).toEqual([originalImageEndUrl(94)]))
+  })
+
+  it('does not render a PDF returned for an image candidate', async () => {
+    const released: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+      return ok(config, {
+        ...originalImageMetadata(95),
+        mimeType: 'application/pdf',
+      })
+    }
+
+    render(<PreviewModal file={file(95, 'wrong.png', 'image/png')} onClose={() => undefined} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('недоступен')
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(document.querySelector('iframe')).toBeNull()
+    await waitFor(() => expect(released).toEqual([originalImageEndUrl(95)]))
+  })
+
+  it('does not fall back to a thumbnail when the server rejects an image format', async () => {
+    const requests: string[] = []
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.url!)
+      throw failure(config, 415, 'Unsupported viewer format')
+    }
+
+    render(<PreviewModal file={file(96, 'unsafe.svg', 'image/svg+xml')} onClose={() => undefined} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('недоступен')
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeVisible()
+    expect(requests).toEqual(['/viewer/96/prepare'])
+  })
+
+  it('fits a large original, zooms proportionally, selects 1:1 and resets', async () => {
+    apiClient.defaults.adapter = async config => ok(
+      config, config.method === 'delete' ? undefined : originalImageMetadata(33),
+    )
+
     const user = userEvent.setup()
     render(<PreviewModal file={file(33, 'photo.png', 'image/png')} onClose={() => undefined} />)
 
     const image = await screen.findByRole('img', { name: 'Предпросмотр: photo.png' })
+    const surface = screen.getByRole('region', { name: 'Область просмотра изображения' })
+
+    Object.defineProperties(image, {
+      naturalWidth: { configurable: true, value: 4000 },
+      naturalHeight: { configurable: true, value: 2000 },
+    })
+
+    Object.defineProperties(surface, {
+      clientWidth: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+
     fireEvent.load(image)
 
-    const reset = screen.getByRole('button', { name: 'По размеру' })
-    expect(reset).toBeDisabled()
+    expect(image).toHaveStyle({ width: '1000px' })
+    expect(screen.getByText('4000 × 2000')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'По размеру' })).toBeDisabled()
 
     await user.click(screen.getByRole('button', { name: 'Увеличить' }))
-    expect(screen.getByRole('button', { name: '125%' })).toBeEnabled()
+    expect(image).toHaveStyle({ width: '1250px', maxHeight: 'none' })
+    expect(screen.getByRole('button', { name: '31%' })).toBeEnabled()
 
     await user.click(screen.getByRole('button', { name: 'Уменьшить' }))
+    expect(image).toHaveStyle({ width: '1000px' })
+
+    await user.click(screen.getByRole('button', { name: 'Исходный размер 1:1' }))
+    expect(image).toHaveStyle({ width: '4000px', maxHeight: 'none' })
     expect(screen.getByRole('button', { name: '100%' })).toBeEnabled()
 
     await user.click(screen.getByRole('button', { name: '100%' }))
+    expect(image).toHaveStyle({ width: '1000px' })
     expect(screen.getByRole('button', { name: 'По размеру' })).toBeDisabled()
   })
+
+  it('expands and restores the image viewer without issuing another capability', async () => {
+    const requests: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.method!)
+      return ok(config, config.method === 'delete' ? undefined : originalImageMetadata(97))
+    }
+
+    const user = userEvent.setup()
+    render(<PreviewModal file={file(97, 'photo.png', 'image/png')} onClose={() => undefined} />)
+
+    const image = await screen.findByRole('img')
+    fireEvent.load(image)
+
+    const dialog = document.querySelector('.preview-dialog')
+    expect(dialog).not.toHaveAttribute('data-viewer-expanded')
+
+    await user.click(screen.getByRole('button', { name: 'На весь экран' }))
+    expect(dialog).toHaveAttribute('data-viewer-expanded', 'true')
+    expect(screen.getByRole('button', { name: 'Свернуть' })).toHaveAttribute('aria-pressed', 'true')
+
+    await user.click(screen.getByRole('button', { name: 'Свернуть' }))
+    expect(dialog).not.toHaveAttribute('data-viewer-expanded')
+    expect(screen.getByRole('img')).toBe(image)
+    expect(requests).toEqual(['post'])
+  })
+
+  it('pans an overflowing original and stops on pointer release', async () => {
+    vi.stubGlobal('PointerEvent', class extends MouseEvent {
+      pointerId = 1
+      pointerType = 'mouse'
+    })
+
+    apiClient.defaults.adapter = async config => ok(
+      config, config.method === 'delete' ? undefined : originalImageMetadata(98),
+    )
+
+    render(<PreviewModal file={file(98, 'photo.png', 'image/png')} onClose={() => undefined} />)
+
+    const image = await screen.findByRole('img')
+    const surface = screen.getByRole('region', { name: 'Область просмотра изображения' })
+
+    Object.defineProperties(surface, {
+      clientWidth: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 600 },
+      scrollWidth: { configurable: true, value: 4000 },
+      scrollHeight: { configurable: true, value: 2000 },
+    })
+
+    fireEvent.load(image)
+
+    surface.scrollLeft = 300
+    surface.scrollTop = 200
+
+    fireEvent.pointerDown(surface, { button: 0, clientX: 100, clientY: 100 })
+    expect(surface).toHaveAttribute('data-dragging', 'true')
+
+    fireEvent.pointerMove(surface, { clientX: 150, clientY: 120 })
+    expect(surface.scrollLeft).toBe(250)
+    expect(surface.scrollTop).toBe(180)
+
+    fireEvent.pointerUp(surface)
+    expect(surface).not.toHaveAttribute('data-dragging')
+
+    fireEvent.pointerMove(surface, { clientX: 200, clientY: 200 })
+    expect(surface.scrollLeft).toBe(250)
+    expect(surface.scrollTop).toBe(180)
+  })
+
 })
+
+function originalImageMetadata(id: number, generation = 1) {
+  const sessionId = `00000000-0000-4000-8000-${String(generation).padStart(12, '0')}`
+
+  return {
+    sessionId,
+    contentPath: `/viewer/${id}/${sessionId}/content`,
+    name: 'photo.png',
+    mimeType: 'image/png',
+    size: 72 * 1024 ** 2,
+    expiresInSeconds: 900,
+  }
+}
+
+function originalImageUrl(id: number, generation = 1) {
+  return new URL(
+    `/api/v1${originalImageMetadata(id, generation).contentPath}`,
+    window.location.origin,
+  ).href
+}
+
+function originalImageEndUrl(id: number, generation = 1) {
+  return originalImageUrl(id, generation).replace(/\/content$/, '/session')
+}
 
 function PreviewHarness({ file: target, removeTriggerOnClose = false }: { file: FileItem; removeTriggerOnClose?: boolean }) {
   const [open, setOpen] = useState(false)
