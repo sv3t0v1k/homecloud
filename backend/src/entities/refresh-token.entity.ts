@@ -22,6 +22,9 @@ export class RefreshTokenEntity {
   @Column({ type: "text", nullable: true, name: "replaced_by" })
   replacedBy?: string;
 
+  @Column({ type: "uuid", nullable: true })
+  authFamilyId?: string | null;
+
   @Column({ default: false })
   revoked!: boolean;
 

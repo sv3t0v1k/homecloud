@@ -5,13 +5,12 @@ import { PreviewsService } from "./previews.service";
 type Reader = {
   activeThumbnails: number;
   readSecurePreviewBytes(
-    filePath: string,
-    isText: boolean,
+    file: FileEntity,
     signal?: AbortSignal,
   ): Promise<{ data: Buffer; truncated: boolean }>;
 };
 
-function fixture() {
+function fixture(beforeCommit?: () => Promise<void>) {
   const file = {
     id: 5,
     userId: 7,
@@ -23,19 +22,33 @@ function fixture() {
   } as FileEntity;
 
   const manager = {
-    query: jest.fn(async (sql: string) => {
+    query: jest.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("SELECT pg_backend_pid()")) return [{ pid: 4321, marker: params?.[0] }];
       if (sql.startsWith("SET LOCAL ")) return [];
       if (sql.includes("SELECT id FROM users")) return [{ id: 7 }];
+      if (sql.includes('SELECT "sessionVersion"')) {
+        return [{ sessionVersion: "1", previewVisibilityVersion: "0" }];
+      }
       throw new Error(`Unexpected SQL: ${sql}`);
     }),
     findOne: jest.fn(async () => file),
   };
 
+  let transactions = 0;
+
   const repository = {
     manager: {
       transaction: async (
         callback: (value: typeof manager) => Promise<unknown>,
-      ) => callback(manager),
+      ) => {
+        const number = ++transactions;
+        const result = await callback(manager);
+
+        // Блокируем именно второй, финальный admission.
+        if (number === 2) await beforeCommit?.();
+        return result;
+      },
+      query: jest.fn(async () => []),
     },
   };
 
@@ -77,16 +90,16 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
         if (started === 3) thirdStarted();
       }));
 
-    const first = service.getPreview(7, 5, controller.signal);
+    const first = service.getPreview(7, 5, controller.signal, "1");
     const firstAssertion = (async () => {
       await expect(first)
         .rejects.toBeInstanceOf(ServiceUnavailableException);
     })();
 
-    const second = service.getPreview(7, 5);
+    const second = service.getPreview(7, 5, undefined, "1");
     await two;
 
-    const third = service.getPreview(7, 5);
+    const third = service.getPreview(7, 5, undefined, "1");
 
     controller.abort();
     await Promise.resolve();
@@ -133,7 +146,7 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
       });
 
       jest.spyOn(reader, "readSecurePreviewBytes")
-        .mockImplementation((_file, _text, signal) => {
+        .mockImplementation((_file, signal) => {
           observedSignal = signal;
           entered();
 
@@ -145,7 +158,7 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
           });
         });
 
-      const work = service.getPreview(7, 5);
+      const work = service.getPreview(7, 5, undefined, "1");
       const assertion = (async () => {
         await expect(work)
           .rejects.toBeInstanceOf(ServiceUnavailableException);
@@ -165,4 +178,29 @@ describe("Ordinary preview cancellation and bounded capacity", () => {
       jest.useRealTimers();
     }
   });
+
+  it("rejects cancellation after reading but before transaction completion", async () => {
+    let commit!: () => void;
+    let entered!: () => void;
+    const committing = new Promise<void>(resolve => { entered = resolve; });
+    const barrier = new Promise<void>(resolve => { commit = resolve; });
+    const { service, reader } = fixture(async () => { entered(); await barrier; });
+    jest.spyOn(reader, "readSecurePreviewBytes").mockResolvedValue({ data: Buffer.from("authorized text"), truncated: false });
+    const controller = new AbortController();
+    const pending = service.getPreview(7, 5, controller.signal, "1");
+    const assertion = (async () => {
+      await expect(pending).rejects.toBeInstanceOf(ServiceUnavailableException);
+    })();
+    try {
+      await committing;
+      expect(reader.activeThumbnails).toBe(1);
+      controller.abort();
+      await Promise.resolve();
+      expect(reader.activeThumbnails).toBe(1);
+      commit();
+      await assertion;
+      expect(reader.activeThumbnails).toBe(0);
+    } finally { commit?.(); }
+  });
+
 });

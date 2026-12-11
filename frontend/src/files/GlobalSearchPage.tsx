@@ -1,3 +1,4 @@
+import { supportsThumbnail } from './previewPng'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/errors'
@@ -424,9 +425,7 @@ function SearchPageContent({
     if (!results.length) return null
     return <section className="search-result-group" aria-label={label}><h3>{label}</h3><ul className="search-result-list">{results.map(result => <li key={`${result.kind}:${result.item.id}`} data-search-key={`${result.kind}:${result.item.id}`} className="search-result-row">
       {result.kind === 'file' &&
-        ['image/jpeg', 'image/png', 'image/webp'].includes(
-          result.item.mimeType ?? '',
-        ) ? (
+        supportsThumbnail(result.item.mimeType) ? (
           <FileThumbnail
             key={`${result.item.id}:${result.item.updatedAt}`}
             fileId={result.item.id}
@@ -572,7 +571,11 @@ function SearchPageContent({
 
     {data && !busy && !awaitingQuery && count && (!inline || parsed.offset > 0 || data.hasMore) ? <footer className="search-pagination"><span className="search-pagination-note">Папки идут первыми · по названию</span><nav aria-label="Страницы поиска"><button className="button button--ghost" disabled={parsed.offset === 0 || remaining > 0} onClick={() => changePage(Math.max(0, parsed.offset - SEARCH_PAGE_SIZE))} type="button"><Icon name="arrow-left" />Назад</button><button className="button button--ghost" disabled={!data.hasMore || parsed.offset + SEARCH_PAGE_SIZE > 10000 || remaining > 0} onClick={() => changePage(parsed.offset + SEARCH_PAGE_SIZE)} type="button">Дальше<Icon name="chevron" /></button></nav>{data.hasMore && parsed.offset + SEARCH_PAGE_SIZE > 10000 ? <p>Слишком много совпадений. Уточните название.</p> : null}</footer> : null}
     </div>
-    {preview ? <PreviewModal file={preview} onClose={() => setPreview(null)} /> : null}
+    {preview ? <PreviewModal
+      file={preview}
+      latestFiles={data?.files}
+      onClose={() => setPreview(null)}
+    /> : null}
     {share ? <ShareDialog target={share} onClose={() => setShare(null)} /> : null}
   </section>
 }

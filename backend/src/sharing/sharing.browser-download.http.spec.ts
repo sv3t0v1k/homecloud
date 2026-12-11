@@ -1,3 +1,4 @@
+import { controllerDownloadFixture } from "./sharing-controller-fixture";
 import {
   ForbiddenException,
   INestApplication,
@@ -41,7 +42,7 @@ describe("public browser download HTTP boundary", () => {
     const module = await Test.createTestingModule({
       controllers: [SharingController],
       providers: [
-        { provide: SharingService, useValue: sharing },
+        { provide: SharingService, useValue: controllerDownloadFixture(sharing, () => filePath) },
         {
           provide: StorageService,
           useValue: {

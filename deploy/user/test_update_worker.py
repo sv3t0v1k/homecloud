@@ -8,6 +8,7 @@
 перенастраиваются на текущего пользователя через константы модуля.
 """
 import base64
+import errno
 import hashlib
 import importlib.util
 import json
@@ -259,6 +260,11 @@ class FakeDeps:
 
         index = max(i for i, item in enumerate(args) if item == '-f') + 2
         sub = args[index:]
+
+        if sub == ['config', '--format', 'json']:
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                'services': {role: {} for role in ('db', 'backend', 'frontend', 'ingress')}
+            }).encode())
 
         if sub[0] == 'ps':
             self.readonly_calls.append(sub)
@@ -626,6 +632,278 @@ class OperationLockTests(WorkerCase):
         shared = worker.acquire_release_operation_lock()
         os.close(shared)
 
+
+
+
+
+class QueueContentionTests(WorkerCase):
+    def busy_error(self):
+        return BlockingIOError(errno.EAGAIN, 'lock busy')
+
+    def test_wait_for_real_shared_and_local_locks(self):
+        for acquire_held in (
+            worker.acquire_release_operation_lock,
+            worker.acquire_lock,
+        ):
+            with self.subTest(lock=acquire_held.__name__):
+                held = acquire_held()
+                released = False
+
+                def release_after_wait(seconds):
+                    nonlocal released
+                    self.assertGreater(seconds, 0)
+                    self.assertLessEqual(
+                        seconds, worker.INSTALL_LOCK_RETRY_SECONDS
+                    )
+                    self.assertFalse(released)
+
+                    os.close(held)
+                    released = True
+
+                try:
+                    with mock.patch.object(
+                        worker.time, 'sleep',
+                        side_effect=release_after_wait,
+                    ) as sleep:
+                        descriptors = worker.wait_for_install_locks(
+                            worker.acquire_operation_locks
+                        )
+
+                    try:
+                        self.assertTrue(released)
+                        self.assertEqual(sleep.call_count, 1)
+                    finally:
+                        worker.release_operation_locks(descriptors)
+                finally:
+                    if not released:
+                        os.close(held)
+
+    def test_wait_budget_preserves_pending_request(self):
+        self.write_env()
+        self.write_request('a' * 64)
+
+        request = self.base / 'inbox/request.json'
+        original_request = request.read_bytes()
+        original_env = self.read_env()
+
+        held = worker.acquire_release_operation_lock()
+        clock = [0.0]
+        sleeps = []
+
+        def advance(seconds):
+            self.assertGreater(seconds, 0)
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        try:
+            with mock.patch.object(
+                worker.time, 'monotonic',
+                side_effect=lambda: clock[0],
+            ), mock.patch.object(
+                worker.time, 'sleep',
+                side_effect=advance,
+            ):
+                with self.assertRaises(BlockingIOError):
+                    worker.wait_for_install_locks(
+                        worker.acquire_operation_locks
+                    )
+
+            self.assertEqual(
+                clock[0], worker.INSTALL_LOCK_WAIT_SECONDS
+            )
+            self.assertGreater(clock[0], 60)
+            self.assertTrue(sleeps)
+
+            self.assertEqual(request.read_bytes(), original_request)
+            self.assertEqual(self.read_env(), original_env)
+
+            self.assertFalse(
+                (self.base / 'status/current.json').exists()
+            )
+            self.assertFalse(worker.journal_exists())
+
+        finally:
+            os.close(held)
+
+        descriptors = worker.acquire_operation_locks()
+        worker.release_operation_locks(descriptors)
+
+    def test_wait_does_not_retry_noncontention_failure(self):
+        for failure in (
+            worker.Refusal('unsafe lock'),
+            PermissionError(errno.EACCES, 'denied'),
+            BlockingIOError(errno.EINPROGRESS, 'other failure'),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                acquire = mock.Mock(side_effect=failure)
+
+                with mock.patch.object(
+                    worker.time, 'sleep'
+                ) as sleep:
+                    with self.assertRaises(type(failure)) as caught:
+                        worker.wait_for_install_locks(acquire)
+
+                self.assertIs(caught.exception, failure)
+                acquire.assert_called_once_with()
+                sleep.assert_not_called()
+
+    def test_partial_local_contention_does_not_hold_shared_lock(self):
+        held = worker.acquire_lock()
+        released = False
+
+        def release_after_wait(seconds):
+            nonlocal released
+
+            shared = worker.acquire_release_operation_lock()
+            os.close(shared)
+
+            os.close(held)
+            released = True
+
+        try:
+            with mock.patch.object(
+                worker.time, 'sleep',
+                side_effect=release_after_wait,
+            ):
+                descriptors = worker.wait_for_install_locks(
+                    worker.acquire_operation_locks
+                )
+
+            worker.release_operation_locks(descriptors)
+            self.assertTrue(released)
+        finally:
+            if not released:
+                os.close(held)
+
+    def test_dispatch_waits_at_both_install_lock_boundaries(self):
+        generation = ('a' * 64, 'b' * 64)
+        operations = []
+
+        def main(argv):
+            descriptors = worker.acquire_operation_locks()
+            try:
+                operations.append(tuple(argv))
+            finally:
+                worker.release_operation_locks(descriptors)
+
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'select_signed_worker',
+            return_value=(generation, None, None),
+        ) as select, mock.patch.object(
+            worker, 'acquire_operation_locks',
+            side_effect=[
+                self.busy_error(), (11, 12),
+                self.busy_error(), (21, 22),
+            ],
+        ) as acquire, mock.patch.object(
+            worker, 'release_operation_locks',
+        ) as release, mock.patch.object(
+            worker, 'main', side_effect=main,
+        ), mock.patch.object(
+            worker.time, 'sleep'
+        ) as sleep:
+            self.assertTrue(
+                worker.dispatch_signed_worker(['install'])
+            )
+
+        self.assertEqual(operations, [('install',)])
+        self.assertEqual(acquire.call_count, 4)
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+
+        self.assertEqual(
+            release.call_args_list,
+            [mock.call((11, 12)), mock.call((21, 22))],
+        )
+
+    def test_generation_change_after_wait_refuses_mutation(self):
+        old = ('a' * 64, 'b' * 64)
+        new = ('c' * 64, 'd' * 64)
+
+        operations = []
+
+        def main(argv):
+            descriptors = worker.acquire_operation_locks()
+            try:
+                operations.append('mutation')
+            finally:
+                worker.release_operation_locks(descriptors)
+
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'select_signed_worker',
+            side_effect=[
+                (old, None, None),
+                (new, None, None),
+            ],
+        ), mock.patch.object(
+            worker, 'acquire_operation_locks',
+            side_effect=[
+                (11, 12),
+                self.busy_error(),
+                (21, 22),
+            ],
+        ), mock.patch.object(
+            worker, 'release_operation_locks',
+        ) as release, mock.patch.object(
+            worker, 'main', side_effect=main,
+        ), mock.patch.object(
+            worker.time, 'sleep'
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'worker generation changed'
+            ):
+                worker.dispatch_signed_worker(['install'])
+
+        self.assertEqual(operations, [])
+
+        self.assertEqual(
+            release.call_args_list,
+            [mock.call((11, 12)), mock.call((21, 22))],
+        )
+
+    def test_noninstall_dispatch_remains_nonblocking(self):
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'acquire_operation_locks',
+            side_effect=self.busy_error(),
+        ) as acquire, mock.patch.object(
+            worker.time, 'sleep'
+        ) as sleep:
+            with self.assertRaises(BlockingIOError):
+                worker.dispatch_signed_worker(['archive'])
+
+        acquire.assert_called_once_with()
+        sleep.assert_not_called()
+
+    def test_install_body_failure_is_never_replayed(self):
+        generation = ('a' * 64, 'b' * 64)
+
+        with mock.patch.object(
+            worker, '__file__', str(worker.WORKER_PATH)
+        ), mock.patch.object(
+            worker, 'select_signed_worker',
+            return_value=(generation, None, None),
+        ), mock.patch.object(
+            worker, 'acquire_operation_locks',
+            return_value=(11, 12),
+        ), mock.patch.object(
+            worker, 'release_operation_locks'
+        ), mock.patch.object(
+            worker, 'main',
+            side_effect=self.busy_error(),
+        ) as main, mock.patch.object(
+            worker.time, 'sleep'
+        ) as sleep:
+            with self.assertRaises(BlockingIOError):
+                worker.dispatch_signed_worker(['install'])
+
+        main.assert_called_once_with(['install'])
+        sleep.assert_not_called()
 
 
 class DurableAdmissionTests(WorkerCase):
@@ -1154,6 +1432,319 @@ class RecoveryIdentityTests(WorkerCase):
         self.values['UPDATE_CHANNEL'] = 'test'
         self.write_values()
         self.assert_refused('Recovery requires RELEASE channel')
+
+    def test_share_policy_runtime_contract(self):
+        self.prepare_identity()
+        self.values.update({
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': "'application/x-test$+json,text/plain'",
+            'MAX_SHARE_SIZE': '104857600',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '53687091200',
+        })
+        self.write_values()
+
+        worker.recovery_admission(RecoveryDeps(self))
+
+        values = worker.read_runtime_values(worker.load_config())
+        self.assertEqual(
+            values['ALLOWED_SHARE_MIME_TYPES'],
+            'application/x-test$+json,text/plain',
+        )
+        self.assertEqual(values['MAX_SHARE_SIZE'], '104857600')
+
+    def test_invalid_share_policy_runtime_refused(self):
+        for invalid in (
+            {'SHARE_MIME_POLICY': ''},
+            {'SHARE_MIME_POLICY': 'allowlist'},
+            {'SHARE_MIME_POLICY': 'all',
+             'ALLOWED_SHARE_MIME_TYPES': 'text/plain'},
+            {'ALLOWED_SHARE_MIME_TYPES': 'text/*'},
+            {'ALLOWED_SHARE_MIME_TYPES': 'application/x-$VALUE'},
+            {'MAX_SHARE_SIZE': '0'},
+            {'MAX_SHARE_SIZE': '9007199254740992'},
+            {'MAX_PUBLIC_ARCHIVE_BYTES': '1e10'},
+        ):
+            with self.subTest(invalid=invalid):
+                self.prepare_identity()
+                self.values.update(invalid)
+                self.write_values()
+                self.assert_refused('invalid recovery runtime environment')
+
+    def test_share_policy_migration_approval_binding(self):
+        self.prepare_identity()
+
+        raw = self.env_path.read_bytes()
+        previous = 'a' * 64
+        candidate = 'b' * 64
+
+        path = self.config_path.parent / 'share-policy-migration.json'
+
+        with self.assertRaisesRegex(
+            worker.Refusal, 'explicit share policy migration approval required',
+        ):
+            worker.read_share_policy_migration_choice(
+                previous, candidate, raw,
+            )
+
+        approval = {
+            'format': 'homecloud-share-policy-migration-v1',
+            'previous': previous,
+            'candidate': candidate,
+            'runtime_sha256': hashlib.sha256(raw).hexdigest(),
+            'choice': 'preserve',
+        }
+
+        def write_approval(value):
+            path.write_text(json.dumps(value))
+            path.chmod(0o600)
+
+        write_approval(approval)
+
+        self.assertEqual(
+            worker.read_share_policy_migration_choice(
+                previous, candidate, raw,
+            ),
+            'preserve',
+        )
+
+        for old, new, runtime in (
+            ('c' * 64, candidate, raw),
+            (previous, 'c' * 64, raw),
+            (previous, candidate, raw + b'# changed\n'),
+        ):
+            with self.assertRaises(worker.Refusal):
+                worker.read_share_policy_migration_choice(
+                    old, new, runtime,
+                )
+
+        for invalid in (
+            {**approval, 'choice': 'unknown'},
+            {**approval, 'extra': True},
+        ):
+            write_approval(invalid)
+            with self.assertRaises(worker.Refusal):
+                worker.read_share_policy_migration_choice(
+                    previous, candidate, raw,
+                )
+
+        write_approval(approval)
+        path.chmod(0o644)
+
+        with self.assertRaises(worker.Refusal):
+            worker.read_share_policy_migration_choice(
+                previous, candidate, raw,
+            )
+
+    def test_share_policy_runtime_preserves_unrelated_bytes(self):
+        raw = (
+            b'# original runtime\n'
+            b'OTHER_KEY=keep\n'
+            b'JWT_SECRET=fixture-secret\n'
+            b"ALLOWED_SHARE_MIME_TYPES='application/x-test$+json,text/plain'\n"
+            b'MAX_SHARE_SIZE=00042\n'
+        )
+
+        expected = worker.share_policy_values(
+            worker.parse_runtime_values(raw)
+        )
+
+        target = {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES':
+                'application/x-test$+json,text/plain',
+            'MAX_SHARE_SIZE': '42',
+        }
+
+        result = worker.build_share_policy_runtime(
+            raw, expected, target,
+        )
+
+        self.assertTrue(result.startswith(
+            b'# original runtime\n'
+            b'OTHER_KEY=keep\n'
+            b'JWT_SECRET=fixture-secret\n'
+        ))
+
+        self.assertEqual(
+            worker.share_policy_values(
+                worker.parse_runtime_values(result)
+            ),
+            target,
+        )
+
+        self.assertIn(
+            b"ALLOWED_SHARE_MIME_TYPES='application/x-test$+json,text/plain'\n",
+            result,
+        )
+
+        with self.assertRaises(worker.Refusal):
+            worker.build_share_policy_runtime(
+                raw, {}, target,
+            )
+
+        with self.assertRaises(worker.Refusal):
+            worker.build_share_policy_runtime(
+                raw, expected, {'SHARE_MIME_POLICY': 'allowlist'},
+            )
+
+    def test_legacy_share_policy_requires_bound_approval(self):
+        self.prepare_identity()
+
+        config = worker.load_config()
+        staged_path = self.env_path.with_name('staged.env')
+        staged_path.write_bytes(self.env_path.read_bytes())
+        staged_path.chmod(0o600)
+
+        staged = dict(config, runtime_env=str(staged_path))
+        previous = 'a' * 64
+        candidate = {'manifest_sha256': 'b' * 64}
+
+        rendered = {'services': {'backend': {
+            'image': 'legacy-fixture', 'environment': {},
+        }}}
+
+        planner = mock.Mock()
+
+        with (
+            mock.patch.object(
+                worker, 'live_share_policy', return_value={},
+            ),
+            mock.patch.object(
+                worker, 'image_supports_share_policy', return_value=False,
+            ),
+            mock.patch.object(
+                worker, 'load_signed_module',
+                return_value={'plan_legacy_share_policy': planner},
+            ),
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'explicit share policy migration approval required',
+            ):
+                worker.verify_staged_share_policy(
+                    config, object(), staged, candidate,
+                    rendered, rendered, previous=previous,
+                )
+
+        planner.assert_not_called()
+        self.assertEqual(
+            staged_path.read_bytes(), self.env_path.read_bytes(),
+        )
+
+    def test_approved_legacy_policy_staging_and_preflight(self):
+        self.prepare_identity()
+
+        config = worker.load_config()
+        raw = self.env_path.read_bytes()
+
+        staged_path = self.env_path.with_name('staged.env')
+        staged_path.write_bytes(raw)
+        staged_path.chmod(0o600)
+
+        staged = dict(config, runtime_env=str(staged_path))
+        previous = 'a' * 64
+        candidate = {'manifest_sha256': 'b' * 64}
+
+        approval = self.config_path.parent / 'share-policy-migration.json'
+
+        approval.write_text(json.dumps({
+            'format': 'homecloud-share-policy-migration-v1',
+            'previous': previous,
+            'candidate': candidate['manifest_sha256'],
+            'runtime_sha256': hashlib.sha256(raw).hexdigest(),
+            'choice': 'preserve',
+        }))
+        approval.chmod(0o600)
+
+        target = {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+        }
+
+        old_render = {'services': {'backend': {
+            'image': 'legacy-fixture', 'environment': {},
+        }}}
+
+        new_render = {
+            'name': 'homecloud-user',
+            'networks': {'app_network': {
+                'name': 'homecloud-user_app_network',
+            }},
+            'services': {'backend': {
+                'image': 'candidate-fixture',
+                'environment': {
+                    **target,
+                    'DATABASE_URL': 'postgres://fixture:fixture@db:5432/homecloud',
+                },
+            }},
+        }
+
+        planner = mock.Mock(return_value=target)
+        deps = mock.Mock()
+
+        with (
+            mock.patch.object(
+                worker, 'live_share_policy', return_value={},
+            ),
+            mock.patch.object(
+                worker, 'image_supports_share_policy', return_value=False,
+            ),
+            mock.patch.object(
+                worker, 'load_signed_module',
+                return_value={'plan_legacy_share_policy': planner},
+            ),
+            mock.patch.object(
+                worker, 'render_release', return_value=new_render,
+            ),
+        ):
+            result = worker.verify_staged_share_policy(
+                config, deps, staged, candidate,
+                old_render, old_render, previous=previous,
+            )
+
+        self.assertEqual(result, new_render)
+        planner.assert_called_once_with({}, 'preserve')
+        self.assertEqual(self.env_path.read_bytes(), raw)
+        self.assertEqual(staged['share_policy_source'], {})
+        self.assertEqual(staged['share_policy_target'], target)
+
+        deps.run.return_value = mock.Mock(
+            returncode=0,
+            stdout=b'{"status":"compatible","checked":1,"affectedShareIds":[]}',
+        )
+
+        refs = {'backend': 'candidate-fixture'}
+
+        with (
+            mock.patch.object(
+                worker, 'image_supports_share_policy', return_value=True,
+            ),
+            mock.patch.object(
+                worker, 'render_release', return_value=new_render,
+            ),
+        ):
+            worker.qualify_public_share_links(
+                config, deps, staged, refs,
+            )
+
+            deps.run.assert_called_once()
+            self.assertEqual(
+                deps.run.call_args.kwargs['env']['SHARE_MIME_POLICY'],
+                'allowlist',
+            )
+
+            deps.run.reset_mock()
+            self.env_path.write_bytes(raw + b'# unexpected drift\n')
+
+            with self.assertRaisesRegex(
+                worker.Refusal,
+                'public share runtime changed after staging',
+            ):
+                worker.qualify_public_share_links(
+                    config, deps, staged, refs,
+                )
+
+            deps.run.assert_not_called()
 
     def test_unknown_runtime_key_refused(self):
         self.prepare_identity()
@@ -3130,7 +3721,15 @@ class RollbackRetentionTests(WorkerCase):
         self.deps = FakeDeps()
         self.key = worker.load_public_key()
 
-    def completed_bundle(self, previous_tag, candidate_tag):
+    def completed_bundle(
+        self, previous_tag, candidate_tag, *,
+        share_policy=None, bind_runtime=False,
+    ):
+        if share_policy is not None:
+            with self.env_path.open('a') as stream:
+                for key, value in share_policy['configuration'].items():
+                    stream.write(key + '=' + value + chr(10))
+
         previous, previous_payload = make_lock(tag=previous_tag)
         candidate, candidate_payload = make_lock(tag=candidate_tag)
 
@@ -3164,7 +3763,8 @@ class RollbackRetentionTests(WorkerCase):
         names = worker.rollback_names(backup_id)
 
         metadata = {
-            'format_version': '1',
+            'format_version': '2' if share_policy is not None else '1',
+            **({'share_policy': share_policy} if share_policy is not None else {}),
             'backup_id': backup_id,
             'app_version': 'manifest:' + before,
         }
@@ -3206,8 +3806,24 @@ class RollbackRetentionTests(WorkerCase):
             }).encode(),
         )
 
+        runtime_options = {}
+
+        if bind_runtime:
+            staged_config = dict(
+                self.config,
+                runtime_env=str(stage / 'runtime.env'),
+            )
+
+            worker.switch_images(staged_config, candidate)
+
+            runtime_options = {
+                'candidate_runtime': (stage / 'runtime.env').read_bytes(),
+                'expected_runtime': self.env_path.read_bytes(),
+            }
+
         worker.record_verified_rollback(
             self.config, identity, before, backup_id,
+            **runtime_options,
         )
 
         worker.write_installed_lock(candidate_payload)
@@ -3249,6 +3865,312 @@ class RollbackRetentionTests(WorkerCase):
         worker.cleanup_retention(
             self.config, self.deps, self.key,
         )
+
+
+    def prepare_h01(self):
+        with self.env_path.open('a') as stream:
+            stream.write('COMPOSE_PROJECT_NAME=homecloud-user\n')
+
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+            bind_runtime=True,
+        )
+
+        proof = json.loads(
+            (directory / worker.ROLLBACK_PROOF).read_text()
+        )
+
+        for key in ('runtime_sha256', 'candidate_runtime_sha256'):
+            entry[key] = proof[key]
+
+        os.rename(self.project, stage / 'repo')
+        os.rename(stage / 'previous', self.project)
+
+        worker.write_installed_lock(
+            (self.project / worker.RELEASE_EVIDENCE_DIR
+             / 'release-lock.json').read_bytes()
+        )
+
+        worker.write_private_file(
+            self.env_path,
+            (stage / worker.ROLLBACK_RUNTIME).read_bytes(),
+        )
+
+        worker.advance_bundle(entry, 'DEPLOY')
+        worker.publish_status(
+            entry['candidate'], 'RUNNING', 'BACKUP', self.deps,
+        )
+
+        return entry, directory, stage
+
+    def corrupt_h01_proof(self, directory):
+        path = directory / worker.ROLLBACK_PROOF
+        proof = json.loads(path.read_text())
+        proof['metadata_sha256'] = '0' * 64
+        worker.write_private_file(path, json.dumps(proof).encode())
+
+    def assert_h01_refusal(self):
+        with mock.patch.object(worker, 'compose') as compose:
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+        self.assertFalse(any(
+            call.args[2] == 'up'
+            for call in compose.call_args_list
+        ))
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+    def test_h01_corrupted_proof_before_activation(self):
+        entry, directory, stage = self.prepare_h01()
+        self.corrupt_h01_proof(directory)
+
+        self.assert_h01_refusal()
+
+        self.assertTrue(self.project.is_dir())
+        self.assertFalse((stage / 'previous').exists())
+
+    def test_h01_missing_proof_before_activation(self):
+        entry, directory, stage = self.prepare_h01()
+        (directory / worker.ROLLBACK_PROOF).unlink()
+
+        self.assert_h01_refusal()
+        self.assertTrue(self.project.is_dir())
+
+    def interrupt_h01_cutover(self):
+        actual_rename = os.rename
+
+        def interrupted(source, target):
+            actual_rename(source, target)
+            raise SystemExit('interrupted after previous rename')
+
+        with mock.patch.object(worker, 'compose'), mock.patch(
+            'os.rename', side_effect=interrupted,
+        ):
+            with self.assertRaises(SystemExit):
+                worker.recover_bundle(self.config, self.deps)
+
+    def test_h01_resume_refuses_corrupted_backup_bytes(self):
+        entry, directory, stage = self.prepare_h01()
+        self.interrupt_h01_cutover()
+
+        names = worker.rollback_names(entry['backup_id'])
+        artifact = directory / names['storage_archive']
+        original = artifact.read_bytes()
+
+        worker.write_private_file(
+            artifact, bytes([original[0] ^ 1]) + original[1:],
+        )
+
+        self.assert_h01_refusal()
+        self.assertTrue((stage / 'previous').is_dir())
+
+    def test_h01_valid_interrupted_cutover(self):
+        entry, directory, stage = self.prepare_h01()
+        self.interrupt_h01_cutover()
+
+        with mock.patch.multiple(
+            worker,
+            compose=mock.Mock(),
+            verify_recovery_services=mock.Mock(),
+            load_signed_module=mock.Mock(),
+            check_applied_history=mock.Mock(),
+            smoke=mock.Mock(),
+        ):
+            self.assertTrue(
+                worker.recover_bundle(self.config, self.deps)
+            )
+
+        self.assertEqual(self.read_status()['status'], 'INSTALLED')
+        self.assertFalse(worker.journal_exists())
+
+    def test_h01_retention_failure_never_reports_success(self):
+        entry, directory, stage = self.prepare_h01()
+
+        with mock.patch.multiple(
+            worker,
+            compose=mock.Mock(),
+            verify_recovery_services=mock.Mock(),
+            load_signed_module=mock.Mock(),
+            check_applied_history=mock.Mock(),
+            smoke=mock.Mock(),
+            write_retention_registry=mock.Mock(
+                side_effect=worker.Refusal('retention refused'),
+            ),
+        ), mock.patch.object(
+            worker, 'publish_status', wraps=worker.publish_status,
+        ) as publish:
+
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+            self.assertFalse(any(
+                call.args[1] == 'INSTALLED'
+                for call in publish.call_args_list
+            ))
+
+            self.assertTrue(any(
+                call.args[2] == 'stop'
+                and call.args[-1] == 'ingress'
+                for call in worker.compose.call_args_list
+            ))
+
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+    def test_h01_late_proof_corruption_never_reports_success(self):
+        entry, directory, stage = self.prepare_h01()
+
+        with mock.patch.multiple(
+            worker,
+            compose=mock.Mock(),
+            verify_recovery_services=mock.Mock(),
+            load_signed_module=mock.Mock(),
+            check_applied_history=mock.Mock(),
+            smoke=mock.Mock(
+                side_effect=lambda *args: self.corrupt_h01_proof(directory),
+            ),
+        ):
+            with self.assertRaises(worker.RecoveryRequired):
+                worker.recover_bundle(self.config, self.deps)
+
+            self.assertTrue(any(
+                call.args[2] == 'stop'
+                and call.args[-1] == 'ingress'
+                for call in worker.compose.call_args_list
+            ))
+
+        self.assertTrue(worker.journal_exists())
+        self.assertEqual(
+            self.read_status()['status'],
+            'MANUAL_RECOVERY_REQUIRED',
+        )
+
+    def test_v2_rollback_kit(self):
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+            share_policy={'version': 1, 'configuration': {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            }},
+        )
+        worker.rollback_metadata(
+            directory, entry['previous'], entry['backup_id'],
+            verify_bytes=True,
+        )
+        self.finish(entry)
+
+    def test_v2_rollback_refuses_runtime_policy_mismatch(self):
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+            share_policy={'version': 1, 'configuration': {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            }},
+        )
+
+        runtime_path = stage / worker.ROLLBACK_RUNTIME
+        original = runtime_path.read_bytes()
+        proof_path = directory / worker.ROLLBACK_PROOF
+        proof = proof_path.read_bytes()
+
+        self.write_env()
+        with self.env_path.open('a') as stream:
+            stream.write('SHARE_MIME_POLICY=all' + chr(10))
+
+        with self.assertRaisesRegex(
+            worker.Refusal, 'rollback runtime share policy mismatch',
+        ):
+            worker.record_verified_rollback(
+                self.config,
+                entry['candidate'],
+                entry['previous'],
+                entry['backup_id'],
+            )
+
+        self.assertEqual(runtime_path.read_bytes(), original)
+        self.assertEqual(proof_path.read_bytes(), proof)
+
+    def test_bound_cutover_runtime_is_restartable(self):
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+            bind_runtime=True,
+        )
+
+        original = (stage / worker.ROLLBACK_RUNTIME).read_bytes()
+        candidate = (stage / 'runtime.env').read_bytes()
+
+        self.assertNotEqual(original, candidate)
+
+        for _ in range(2):
+            self.assertTrue(
+                worker.apply_bound_cutover_runtime(
+                    self.config, entry,
+                )
+            )
+            self.assertEqual(self.env_path.read_bytes(), candidate)
+
+        worker.apply_bound_cutover_runtime(
+            self.config, entry, verify_only=True,
+        )
+
+        for _ in range(2):
+            self.assertTrue(
+                worker.apply_bound_cutover_runtime(
+                    self.config, entry, rollback=True,
+                )
+            )
+            self.assertEqual(self.env_path.read_bytes(), original)
+
+        worker.apply_bound_cutover_runtime(self.config, entry)
+
+        self.finish(entry)
+
+    def test_bound_cutover_runtime_refuses_drift(self):
+        entry, directory, stage = self.completed_bundle(
+            'v1.1.0', 'v1.2.0',
+            bind_runtime=True,
+        )
+
+        original = (stage / worker.ROLLBACK_RUNTIME).read_bytes()
+        candidate = (stage / 'runtime.env').read_bytes()
+
+        foreign = original + b'# unexpected change' + bytes((10,))
+        self.env_path.write_bytes(foreign)
+
+        with self.assertRaisesRegex(
+            worker.Refusal, 'active runtime changed outside cutover',
+        ):
+            worker.apply_bound_cutover_runtime(self.config, entry)
+
+        self.assertEqual(self.env_path.read_bytes(), foreign)
+
+        self.env_path.write_bytes(original)
+
+        (stage / 'runtime.env').write_bytes(
+            candidate + b'# modified' + bytes((10,))
+        )
+
+        with self.assertRaisesRegex(
+            worker.Refusal, 'qualified candidate runtime changed',
+        ):
+            worker.apply_bound_cutover_runtime(self.config, entry)
+
+        self.assertEqual(self.env_path.read_bytes(), original)
+
+        self.assertTrue(
+            worker.apply_bound_cutover_runtime(
+                self.config, entry, rollback=True,
+            )
+        )
+
+        self.assertEqual(self.env_path.read_bytes(), original)
 
     def test_three_updates_keep_last_complete_rollback_kit(self):
         ordinary = self.base / 'ordinary-backups'
@@ -3662,6 +4584,7 @@ from homecloud_dispatch_fixture import (
 )
 
 def main(argv):
+    assert __homecloud_launcher_protocol__ == 'homecloud-bound-worker-v1'
     for operation in argv:
         descriptors = acquire_operation_locks()
         try:
@@ -4686,6 +5609,1131 @@ class QualificationCompatibilityTests(unittest.TestCase):
 
                 with self.assertRaises(worker.Refusal):
                     worker.validate_lock(lock)
+
+
+
+
+class SharePolicyDiscoveryTests(unittest.TestCase):
+
+    def exercise_discovery(self, discovery):
+        source_raw = b'COMPOSE_PROJECT_NAME=fixture\n'
+        target = {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+        }
+
+        migrated = (
+            source_raw
+            + b'SHARE_MIME_POLICY=allowlist\n'
+            + b'ALLOWED_SHARE_MIME_TYPES=text/plain\n'
+        )
+
+        config = {'runtime_env': '/source'}
+        staged = {'runtime_env': '/staged'}
+
+        files = {
+            '/source': source_raw,
+            '/staged': source_raw,
+        }
+
+        old = {
+            'services': {
+                'backend': {'image': 'legacy', 'environment': {}},
+            },
+        }
+
+        candidate_render = {
+            'services': {
+                'backend': {'image': 'candidate', 'environment': {}},
+            },
+        }
+
+        migrated_render = {
+            'services': {
+                'backend': {
+                    'image': 'candidate',
+                    'environment': target,
+                },
+            },
+        }
+
+        def read(path, mode):
+            return files[str(path)]
+
+        def write(path, data, *args):
+            files[str(path)] = data
+
+        def policy(render):
+            return render['services']['backend']['environment']
+
+        planner = mock.Mock(return_value=target)
+        approval = mock.Mock(
+            side_effect=worker.Refusal('approval required'),
+        )
+
+        with mock.patch.multiple(
+            worker,
+            env_path=mock.Mock(
+                side_effect=lambda c: c['runtime_env'],
+            ),
+            read_deployment_file=mock.Mock(side_effect=read),
+            write_private_file=mock.Mock(side_effect=write),
+            rendered_share_policy=mock.Mock(side_effect=policy),
+            live_share_policy=mock.Mock(return_value={}),
+            image_supports_share_policy=mock.Mock(
+                return_value=False,
+            ),
+            load_signed_module=mock.Mock(
+                return_value={'plan_legacy_share_policy': planner},
+            ),
+            read_share_policy_migration_choice=approval,
+            build_share_policy_runtime=mock.Mock(
+                return_value=migrated,
+            ),
+            render_release=mock.Mock(
+                return_value=migrated_render,
+            ),
+        ):
+            if discovery:
+                result = worker.verify_staged_share_policy(
+                    config, None, staged,
+                    {'manifest_sha256': 'b' * 64},
+                    old, candidate_render,
+                    previous='a' * 64,
+                    discovery=True,
+                )
+
+                self.assertEqual(result, migrated_render)
+                self.assertTrue(staged['share_policy_discovery_only'])
+                self.assertTrue(staged['share_policy_transition_required'])
+                self.assertNotIn('share_policy_approval', staged)
+                approval.assert_not_called()
+                planner.assert_called_once_with({}, 'preserve')
+
+                with self.assertRaisesRegex(
+                    worker.Refusal, 'discovery-only',
+                ):
+                    worker.qualify_public_share_links(
+                        config, None, staged, {},
+                    )
+            else:
+                with self.assertRaisesRegex(
+                    worker.Refusal, 'approval required',
+                ):
+                    worker.verify_staged_share_policy(
+                        config, None, staged,
+                        {'manifest_sha256': 'b' * 64},
+                        old, candidate_render,
+                        previous='a' * 64,
+                    )
+
+                approval.assert_called_once()
+                planner.assert_not_called()
+
+    def test_discovery_does_not_require_migration_approval(self):
+        self.exercise_discovery(True)
+
+    def test_installation_still_requires_migration_approval(self):
+        self.exercise_discovery(False)
+
+    def test_invalid_approval_choice_refused(self):
+        with mock.patch.object(worker.os, 'geteuid', return_value=0):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'invalid share policy migration choice',
+            ):
+                worker.approve_share_policy_migration(None, 'invalid')
+
+
+
+
+
+class ExplicitBridgeSourceTests(unittest.TestCase):
+
+    def qualified_release(self):
+        return {
+            'tag': 'v0.9.0-beta.11',
+            'commit': '621f0b249c259fd599e90f92883fb33b8eaedddd',
+            'source_files': {
+                path: 'a' * 64
+                for path in worker.UPGRADE_PATHS
+            },
+        }
+
+    def test_explicit_bridge_from_qualified_beta11(self):
+        self.assertTrue(
+            worker.explicit_bridge_source(
+                self.qualified_release(),
+            )
+        )
+
+    def test_explicit_bridge_refuses_other_bundled_releases(self):
+        for key, value in (
+            ('tag', 'v0.9.0-beta.10'),
+            ('commit', 'b' * 40),
+        ):
+            installed = self.qualified_release()
+            installed[key] = value
+
+            with self.assertRaises(worker.Refusal):
+                worker.explicit_bridge_source(installed)
+
+    def test_partial_bundle_refused(self):
+        installed = self.qualified_release()
+        installed['source_files'].pop(worker.UPGRADE_PATHS[0])
+
+        with self.assertRaises(worker.Refusal):
+            worker.explicit_bridge_source(installed)
+
+    def test_original_legacy_migration_preserved(self):
+        self.assertFalse(
+            worker.explicit_bridge_source(
+                {'source_files': {}},
+            )
+        )
+
+
+
+
+
+class BoundRuntimeFailClosedTests(unittest.TestCase):
+
+    def entry(self):
+        return {
+            'candidate': 'a' * 64,
+            'previous': 'b' * 64,
+            'runtime_sha256': hashlib.sha256(b'old').hexdigest(),
+            'candidate_runtime_sha256':
+                hashlib.sha256(b'new').hexdigest(),
+        }
+
+    def test_missing_proof_cannot_fallback(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            side_effect=FileNotFoundError,
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'required cutover runtime proof',
+            ):
+                worker.apply_bound_cutover_runtime(
+                    {}, self.entry(),
+                )
+
+    def test_missing_binding_cannot_fallback(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            return_value={},
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'required cutover runtime binding',
+            ):
+                worker.apply_bound_cutover_runtime(
+                    {}, self.entry(),
+                )
+
+    def test_changed_proof_refused(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            return_value={'candidate_runtime_sha256': 'c' * 64},
+        ):
+            with self.assertRaisesRegex(
+                worker.Refusal, 'differs from durable journal',
+            ):
+                worker.apply_bound_cutover_runtime(
+                    {}, self.entry(),
+                )
+
+    def test_terminal_runtime_binding(self):
+        for rollback, expected in ((False, b'new'), (True, b'old')):
+            with mock.patch.object(
+                worker, 'env_path', return_value=Path('/fixture/env'),
+            ), mock.patch.object(
+                worker, 'read_deployment_file',
+                return_value=expected,
+            ) as read:
+                worker.verify_bound_runtime_receipt(
+                    {}, self.entry(), rollback=rollback,
+                )
+
+                read.return_value = b'changed'
+
+                with self.assertRaisesRegex(
+                    worker.Refusal, 'terminal runtime differs',
+                ):
+                    worker.verify_bound_runtime_receipt(
+                        {}, self.entry(), rollback=rollback,
+                    )
+
+    def test_historical_transaction_still_supported(self):
+        with mock.patch.object(
+            worker, 'checkpoint_directory',
+            return_value=Path('/fixture'),
+        ), mock.patch.object(
+            worker, 'read_json_root',
+            side_effect=FileNotFoundError,
+        ):
+            self.assertFalse(
+                worker.apply_bound_cutover_runtime(
+                    {}, {'candidate': 'a' * 64},
+                )
+            )
+
+
+
+
+
+class BoundRuntimeLauncherTests(unittest.TestCase):
+
+    def exercise(self, current, protocol=None,
+                 valid=True, accepted=True):
+        active = Path('/fixture/repo/deploy/user/update-worker.py')
+        launcher = Path('/fixture/sbin/homecloud-user-update')
+        payload = b'qualified signed worker'
+        legacy = b'qualified legacy launcher'
+
+        deployment = {
+            'source_files': {
+                'deploy/user/update-worker.py':
+                    hashlib.sha256(payload).hexdigest()
+                    if valid else 'a' * 64,
+            },
+        }
+
+        files = {
+            active: payload,
+            launcher: current,
+        }
+
+        with mock.patch.multiple(
+            worker,
+            __file__=str(active),
+            WORKER_PATH=launcher,
+            BOUND_LAUNCHER_LEGACY_SHA256=
+                hashlib.sha256(legacy).hexdigest(),
+            read_deployment_file=mock.Mock(
+                side_effect=lambda path, mode: files[path],
+            ),
+            write_private_file=mock.Mock(
+                side_effect=OSError('read-only filesystem'),
+            ),
+            verify_deployment_parents=mock.Mock(),
+            verify_deployment_directory=mock.Mock(),
+        ), mock.patch.dict(
+            worker.__dict__,
+            {'__homecloud_launcher_protocol__': protocol},
+        ):
+            config = {'compose_project_dir': '/fixture/repo'}
+
+            if accepted:
+                worker.require_bound_runtime_launcher(
+                    config, deployment,
+                )
+            else:
+                with self.assertRaises(worker.Refusal):
+                    worker.require_bound_runtime_launcher(
+                        config, deployment,
+                    )
+
+            worker.write_private_file.assert_not_called()
+            self.assertEqual(files[launcher], current)
+
+    def test_legacy_launcher_remains_unchanged(self):
+        self.exercise(b'qualified legacy launcher')
+
+    def test_current_protocol_accepts_new_generation(self):
+        self.exercise(
+            b'new permanent launcher',
+            protocol=worker.BOUND_LAUNCHER_PROTOCOL,
+        )
+
+    def test_unknown_launcher_refused(self):
+        self.exercise(b'unknown', accepted=False)
+
+    def test_unknown_protocol_refused(self):
+        self.exercise(
+            b'unknown',
+            protocol='unsupported',
+            accepted=False,
+        )
+
+    def test_unverified_worker_refused(self):
+        self.exercise(
+            b'qualified legacy launcher',
+            valid=False,
+            accepted=False,
+        )
+
+
+
+
+class LauncherRepairTests(unittest.TestCase):
+
+    def exercise(self, scenario):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / 'state'
+            base.mkdir()
+            (base / 'status').mkdir()
+            (base / 'inbox').mkdir()
+
+            active = root / 'repo/deploy/user/update-worker.py'
+            active.parent.mkdir(parents=True)
+
+            launcher = root / 'homecloud-user-update'
+            checkpoint = base / 'status/checkpoint.json'
+
+            payload = b'authenticated active worker'
+            original = b'previous launcher'
+
+            active.write_bytes(payload)
+            active.chmod(0o644)
+
+            if scenario != 'missing':
+                launcher.write_bytes(
+                    payload if scenario == 'idempotent' else original,
+                )
+                launcher.chmod(0o700)
+
+            digest = hashlib.sha256(payload).hexdigest()
+            identity = 'a' * 64
+
+            deployment = {
+                'manifest_sha256': identity,
+                'source_files': {
+                    name: 'b' * 64
+                    for name in worker.UPGRADE_PATHS
+                },
+            }
+
+            deployment['source_files']['deploy/user/update-worker.py'] = (
+                digest if scenario != 'hash' else 'c' * 64
+            )
+
+            installed = dict(deployment)
+            signed = b'signed lock bytes'
+            receipt = signed
+
+            if scenario == 'receipt':
+                receipt = b'different receipt'
+
+            if scenario == 'pending':
+                (base / 'inbox/request.json').write_text('{}')
+
+            if scenario == 'journal':
+                (base / 'status/transaction.json').write_text('{}')
+
+            if scenario == 'checkpoint':
+                checkpoint.write_text('{}')
+
+            if scenario == 'symlink':
+                launcher.unlink()
+                launcher.symlink_to(active)
+
+            descriptors = (101, 102)
+
+            with mock.patch.multiple(
+                worker,
+                BASE_DIR=base,
+                WORKER_PATH=launcher,
+                ROOT_UID=os.getuid(),
+                ROOT_GID=os.getgid(),
+                load_config=mock.Mock(return_value={
+                    'compose_project_dir': str(root / 'repo'),
+                }),
+                acquire_operation_locks=mock.Mock(
+                    return_value=descriptors,
+                ),
+                release_operation_locks=mock.Mock(),
+                assert_no_foreign_operation=mock.Mock(),
+                checkpoint_intent=mock.Mock(return_value=checkpoint),
+                load_public_key=mock.Mock(return_value=b'key'),
+                read_installed_lock=mock.Mock(
+                    return_value=(installed, receipt),
+                ),
+                verify_local_deployment=mock.Mock(
+                    return_value=(deployment, signed),
+                ),
+                check_deployment_compatibility=mock.Mock(),
+                verify_recovery_runtime=mock.Mock(
+                    return_value=('fixture-project', 'd' * 64),
+                ),
+                verify_recovery_services=mock.Mock(),
+                verify_deployment_parents=mock.Mock(),
+            ), mock.patch.object(
+                worker.os, 'geteuid', return_value=0,
+            ), mock.patch.object(
+                worker.sys, 'platform', 'linux',
+            ), mock.patch.object(
+                worker, 'write_private_file',
+                wraps=worker.write_private_file,
+            ) as write:
+
+                if scenario == 'signature':
+                    worker.verify_local_deployment.side_effect = (
+                        worker.Refusal('invalid signature')
+                    )
+
+                expected = (
+                    'e' * 64 if scenario == 'wrong_identity'
+                    else identity
+                )
+
+                if scenario in ('replace', 'missing', 'idempotent'):
+                    worker.repair_bound_runtime_launcher(
+                        worker.Deps(), expected,
+                    )
+
+                    self.assertEqual(launcher.read_bytes(), payload)
+                    self.assertEqual(
+                        launcher.stat().st_mode & 0o777,
+                        0o700,
+                    )
+
+                    if scenario == 'idempotent':
+                        write.assert_not_called()
+                    else:
+                        write.assert_called_once_with(
+                            launcher, payload, 0o700, os.getgid(),
+                        )
+                else:
+                    with self.assertRaises((worker.Refusal, OSError)):
+                        worker.repair_bound_runtime_launcher(
+                            worker.Deps(), expected,
+                        )
+
+                    write.assert_not_called()
+
+                    if scenario == 'symlink':
+                        self.assertTrue(launcher.is_symlink())
+                        self.assertEqual(active.read_bytes(), payload)
+                    else:
+                        self.assertEqual(
+                            launcher.read_bytes(), original,
+                        )
+
+                worker.release_operation_locks.assert_called_once_with(
+                    descriptors,
+                )
+
+    def test_replace_incompatible_launcher(self):
+        self.exercise('replace')
+
+    def test_repair_missing_launcher(self):
+        self.exercise('missing')
+
+    def test_idempotent_repair(self):
+        self.exercise('idempotent')
+
+    def test_refuse_wrong_manifest(self):
+        self.exercise('wrong_identity')
+
+    def test_refuse_mismatched_receipt(self):
+        self.exercise('receipt')
+
+    def test_refuse_invalid_signature(self):
+        self.exercise('signature')
+
+    def test_refuse_changed_signed_worker(self):
+        self.exercise('hash')
+
+    def test_refuse_pending_request(self):
+        self.exercise('pending')
+
+    def test_refuse_pending_journal(self):
+        self.exercise('journal')
+
+    def test_refuse_pending_checkpoint(self):
+        self.exercise('checkpoint')
+
+    def test_refuse_launcher_symlink(self):
+        self.exercise('symlink')
+
+
+
+
+
+class LauncherGenerationMatrixTests(WorkerCase):
+
+    def setUp(self):
+        super().setUp()
+
+        self.launcher = self.project.parent / 'homecloud-user-update'
+        self.active = self.project / 'deploy/user/update-worker.py'
+
+        self.modern = Path(worker.__file__).read_bytes()
+
+        self.historical = subprocess.check_output([
+            'git', 'show',
+            'ed0fad40fe8a23d1d0898cf866aab76ce46f7667:deploy/user/update-worker.py',
+        ], cwd=Path(worker.__file__).resolve().parents[2])
+
+        self.assertEqual(
+            hashlib.sha256(self.historical).hexdigest(),
+            worker.BOUND_LAUNCHER_LEGACY_SHA256,
+        )
+
+        patches = [
+            mock.patch.object(
+                worker, 'WORKER_PATH', self.launcher,
+            ),
+            mock.patch.object(
+                worker.sys, 'platform', 'linux',
+            ),
+            mock.patch.object(
+                worker, 'verify_recovery_runtime',
+                return_value=('fixture-project', 'd' * 64),
+            ),
+            mock.patch.object(
+                worker, 'verify_recovery_services',
+            ),
+        ]
+
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def activate(self, tag, body):
+        lock, payload = FinalReviewGenerationTests.write_generation(
+            self, self.project, tag, body,
+        )
+
+        installed = self.base / 'status/installed-lock.json'
+        installed.write_bytes(payload)
+        installed.chmod(0o640)
+
+        self.lock = lock
+
+    def install_launcher(self, body):
+        self.launcher.write_bytes(body)
+        self.launcher.chmod(0o700)
+
+    def repair(self):
+        worker.repair_bound_runtime_launcher(
+            worker.Deps(),
+            self.lock['manifest_sha256'],
+        )
+
+    def qualify_generation(self, body, protocol=None):
+        namespace = {
+            '__file__': str(self.active),
+            '__name__': 'homecloud_matrix_worker',
+        }
+
+        exec(
+            compile(body, str(self.active), 'exec'),
+            namespace,
+        )
+
+        namespace.update({
+            'WORKER_PATH': self.launcher,
+            'ROOT_UID': worker.ROOT_UID,
+            'ROOT_GID': worker.ROOT_GID,
+            'read_deployment_file': worker.read_deployment_file,
+            'verify_deployment_parents':
+                worker.verify_deployment_parents,
+            'verify_deployment_directory':
+                worker.verify_deployment_directory,
+            'write_private_file': mock.Mock(
+                side_effect=OSError('read-only filesystem'),
+            ),
+        })
+
+        if protocol is not None:
+            namespace['__homecloud_launcher_protocol__'] = protocol
+
+        check = (
+            namespace.get('require_bound_runtime_launcher')
+            or namespace['refresh_bound_runtime_launcher']
+        )
+
+        check(
+            {'compose_project_dir': str(self.project)},
+            self.lock,
+        )
+
+        namespace['write_private_file'].assert_not_called()
+
+    def test_s1_bridge_next_and_rollback(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(b'incompatible historical launcher')
+
+        self.repair()
+        self.assertEqual(self.launcher.read_bytes(), self.historical)
+
+        self.qualify_generation(self.historical)
+
+        self.activate('v1.2.0', self.modern)
+        self.qualify_generation(self.modern)
+
+        following = self.modern + b'\n# next signed fixture generation\n'
+
+        self.activate('v1.3.0', following)
+        self.qualify_generation(following)
+
+        self.activate('v1.2.0', self.modern)
+        self.qualify_generation(self.modern)
+
+        self.activate('v1.1.0', self.historical)
+        self.qualify_generation(self.historical)
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+    def test_modern_launcher_historical_repair(self):
+        self.activate('v1.2.0', self.modern)
+        self.install_launcher(self.modern)
+
+        following = self.modern + b'\n# next signed fixture generation\n'
+        self.activate('v1.3.0', following)
+
+        self.qualify_generation(
+            following, worker.BOUND_LAUNCHER_PROTOCOL,
+        )
+
+        self.activate('v1.1.0', self.historical)
+
+        # Negative control: старый worker не понимает новый launcher.
+        with self.assertRaisesRegex(OSError, 'read-only filesystem'):
+            self.qualify_generation(self.historical)
+
+        self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+        self.qualify_generation(self.historical)
+
+        self.activate('v1.2.0', self.modern)
+        self.qualify_generation(self.modern)
+
+    def test_real_foreign_signature_refused(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        self.proof_sig.write_text(
+            openssl_sign(
+                self.proof_lock.read_bytes(),
+                FOREIGN_PRIVATE_DER,
+            )
+        )
+
+        with self.assertRaises(worker.Refusal):
+            self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.modern,
+        )
+
+    def test_real_busy_operation_lock_refused(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        descriptors = worker.acquire_operation_locks()
+
+        try:
+            with self.assertRaises((worker.Refusal, OSError)):
+                self.repair()
+
+            self.assertEqual(
+                self.launcher.read_bytes(), self.modern,
+            )
+        finally:
+            worker.release_operation_locks(descriptors)
+
+        self.repair()
+
+    def test_failure_before_atomic_replace(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        with mock.patch.object(
+            worker.os, 'replace',
+            side_effect=OSError('interrupted before replace'),
+        ):
+            with self.assertRaises(OSError):
+                self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.modern,
+        )
+
+        self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+    def test_failure_after_atomic_replace(self):
+        self.activate('v1.1.0', self.historical)
+        self.install_launcher(self.modern)
+
+        original_fsync = worker.fsync_dir
+
+        def interrupted(path):
+            if path == self.launcher.parent:
+                raise OSError('interrupted after replace')
+            original_fsync(path)
+
+        with mock.patch.object(
+            worker, 'fsync_dir',
+            side_effect=interrupted,
+        ):
+            with self.assertRaises(OSError):
+                self.repair()
+
+        self.assertEqual(
+            self.launcher.read_bytes(), self.historical,
+        )
+
+        self.repair()
+        self.qualify_generation(self.historical)
+
+
+
+
+class LiveSharePolicyEnvironmentTests(unittest.TestCase):
+
+    def observe(self, environment):
+        with (
+            mock.patch.object(
+                worker,
+                'compose_command',
+                return_value=[
+                    'docker', 'compose', 'ps', '-q', 'backend',
+                ],
+            ),
+            mock.patch.object(
+                worker,
+                'docker_prefix',
+                return_value=['docker'],
+            ),
+            mock.patch.object(
+                worker,
+                'check_output',
+                side_effect=[
+                    'a' * 64,
+                    json.dumps(environment),
+                ],
+            ),
+        ):
+            return worker.live_share_policy({}, object())
+
+    def test_real_docker_unset_optional_keys(self):
+        actual = self.observe([
+            'ALLOWED_SHARE_MIME_TYPES',
+            'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+            'SHARE_MIME_POLICY=all',
+        ])
+
+        self.assertEqual(
+            actual,
+            {'SHARE_MIME_POLICY': 'all'},
+        )
+
+    def test_unset_matches_runtime_and_compose(self):
+        actual = self.observe([
+            'ALLOWED_SHARE_MIME_TYPES',
+            'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+            'SHARE_MIME_POLICY=all',
+        ])
+
+        source = worker.share_policy_values(
+            worker.parse_runtime_values(
+                b'SHARE_MIME_POLICY=all\n'
+            )
+        )
+
+        rendered = worker.rendered_share_policy({
+            'services': {
+                'backend': {
+                    'environment': {
+                        'SHARE_MIME_POLICY': 'all',
+                        'ALLOWED_SHARE_MIME_TYPES': None,
+                        'MAX_SHARE_SIZE': None,
+                        'MAX_PUBLIC_ARCHIVE_BYTES': None,
+                    },
+                },
+            },
+        })
+
+        self.assertEqual(source, actual)
+        self.assertEqual(rendered, actual)
+
+    def test_all_policy_keys_absent(self):
+        self.assertEqual(
+            self.observe([
+                'SHARE_MIME_POLICY',
+                'ALLOWED_SHARE_MIME_TYPES',
+                'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+            ]),
+            {},
+        )
+
+    def test_explicit_values_preserved(self):
+        self.assertEqual(
+            self.observe([
+                'SHARE_MIME_POLICY=allowlist',
+                'ALLOWED_SHARE_MIME_TYPES=image/png,image/jpeg',
+                'MAX_SHARE_SIZE=42',
+                'MAX_PUBLIC_ARCHIVE_BYTES=84',
+            ]),
+            {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES': 'image/png,image/jpeg',
+                'MAX_SHARE_SIZE': '42',
+                'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+            },
+        )
+
+    def test_explicit_empty_is_not_absent(self):
+        self.assertEqual(
+            self.observe([
+                'SHARE_MIME_POLICY=all',
+                'ALLOWED_SHARE_MIME_TYPES=',
+                'MAX_SHARE_SIZE=',
+                'MAX_PUBLIC_ARCHIVE_BYTES=',
+            ]),
+            {
+                'SHARE_MIME_POLICY': 'all',
+                'ALLOWED_SHARE_MIME_TYPES': '',
+                'MAX_SHARE_SIZE': '',
+                'MAX_PUBLIC_ARCHIVE_BYTES': '',
+            },
+        )
+
+    def test_value_with_equals_preserved(self):
+        self.assertEqual(
+            self.observe([
+                'ALLOWED_SHARE_MIME_TYPES=value=extra',
+            ]),
+            {
+                'ALLOWED_SHARE_MIME_TYPES': 'value=extra',
+            },
+        )
+
+    def test_duplicate_values_rejected(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'duplicate backend share policy key',
+                ):
+                    self.observe([
+                        key + '=first',
+                        key + '=second',
+                    ])
+
+    def test_duplicate_identical_values_rejected(self):
+        with self.assertRaisesRegex(
+            worker.Refusal,
+            'duplicate backend share policy key',
+        ):
+            self.observe([
+                'SHARE_MIME_POLICY=all',
+                'SHARE_MIME_POLICY=all',
+            ])
+
+    def test_duplicate_unset_keys_rejected(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'duplicate backend share policy key',
+                ):
+                    self.observe([key, key])
+
+    def test_unset_and_value_duplicates_rejected(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            for entries in (
+                [key, key + '=value'],
+                [key + '=value', key],
+                [key, key + '='],
+                [key + '=', key],
+            ):
+                with self.subTest(entries=entries):
+                    with self.assertRaisesRegex(
+                        worker.Refusal,
+                        'duplicate backend share policy key',
+                    ):
+                        self.observe(entries)
+
+    def test_invalid_environment_item_rejected(self):
+        for item in (None, 42, {}, []):
+            with self.subTest(item=item):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'invalid backend runtime environment',
+                ):
+                    self.observe([item])
+
+    def test_invalid_environment_container_rejected(self):
+        for environment in (
+            None,
+            {},
+            'SHARE_MIME_POLICY=all',
+            42,
+        ):
+            with self.subTest(environment=environment):
+                with self.assertRaisesRegex(
+                    worker.Refusal,
+                    'invalid backend runtime environment',
+                ):
+                    self.observe(environment)
+
+    def test_unrelated_environment_not_returned(self):
+        self.assertEqual(
+            self.observe([
+                'JWT_SECRET=test-secret',
+                'DATABASE_PASSWORD=test-secret',
+                'NODE_ENV=production',
+                'OTHER_UNSET',
+                'SHARE_MIME_POLICY=all',
+            ]),
+            {'SHARE_MIME_POLICY': 'all'},
+        )
+
+    def test_unset_does_not_hide_policy_mismatch(self):
+        values = {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            'MAX_SHARE_SIZE': '42',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+        }
+
+        self.assertEqual(
+            set(values), set(worker.SHARE_POLICY_KEYS)
+        )
+
+        raw = ''.join(
+            key + '=' + value + '\n'
+            for key, value in values.items()
+        ).encode()
+
+        rendered = {
+            'services': {
+                'backend': {
+                    'image': 'fixture-image',
+                    'environment': dict(values),
+                },
+            },
+        }
+
+        config = {'runtime_env': '/fixture/runtime.env'}
+
+        for missing in values:
+            for discovery in (False, True):
+                with self.subTest(
+                    missing=missing, discovery=discovery,
+                ):
+                    entries = [
+                        key if key == missing else
+                        key + '=' + value
+                        for key, value in values.items()
+                    ]
+
+                    staged = {
+                        'runtime_env': '/fixture/staged.env',
+                    }
+                    before = dict(staged)
+                    planner = mock.Mock()
+
+                    with (
+                        mock.patch.object(
+                            worker, 'compose_command',
+                            return_value=['docker', 'compose'],
+                        ),
+                        mock.patch.object(
+                            worker, 'docker_prefix',
+                            return_value=['docker'],
+                        ),
+                        mock.patch.object(
+                            worker, 'check_output',
+                            side_effect=[
+                                'a' * 64, json.dumps(entries),
+                            ],
+                        ),
+                        mock.patch.object(
+                            worker, 'read_deployment_file',
+                            return_value=raw,
+                        ) as reader,
+                        mock.patch.object(
+                            worker, 'write_private_file',
+                        ) as writer,
+                        mock.patch.object(
+                            worker, 'image_supports_share_policy',
+                            return_value=False,
+                        ) as capability,
+                        mock.patch.object(
+                            worker, 'load_signed_module',
+                            return_value={
+                                'plan_legacy_share_policy': planner,
+                            },
+                        ) as loader,
+                    ):
+                        with self.assertRaisesRegex(
+                            worker.Refusal,
+                            'public share policy differs across source, running backend and staged Compose',
+                        ):
+                            worker.verify_staged_share_policy(
+                                config,
+                                object(),
+                                staged,
+                                {'manifest_sha256': 'b' * 64},
+                                rendered,
+                                rendered,
+                                previous='a' * 64,
+                                discovery=discovery,
+                            )
+
+                        reader.assert_called_once_with(
+                            Path(config['runtime_env']),
+                            0o600,
+                        )
+                        writer.assert_not_called()
+                        capability.assert_not_called()
+                        loader.assert_not_called()
+                        planner.assert_not_called()
+
+                    self.assertEqual(staged, before)
+
+    def test_each_policy_key_empty_and_unset(self):
+        for key in worker.SHARE_POLICY_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(self.observe([key]), {})
+                self.assertEqual(
+                    self.observe([key + '=']), {key: ''},
+                )
+
+    def test_invalid_json_rejected(self):
+        with (
+            mock.patch.object(
+                worker, 'compose_command',
+                return_value=['docker', 'compose'],
+            ),
+            mock.patch.object(
+                worker, 'docker_prefix',
+                return_value=['docker'],
+            ),
+            mock.patch.object(
+                worker, 'check_output',
+                side_effect=['a' * 64, '{"broken":'],
+            ),
+        ):
+            with self.assertRaises(json.JSONDecodeError):
+                worker.live_share_policy({}, object())
 
 
 if __name__ == '__main__':

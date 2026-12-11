@@ -17,6 +17,8 @@ import {
 } from "@nestjs/common";
 import { Request as ExpressRequest, Response } from "express";
 import * as fs from "fs";
+import { EntityManager } from "typeorm";
+import { FileEntity } from "../entities/file.entity";
 import { IsInt, IsOptional, IsString, MaxLength, Min } from "class-validator";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { attachmentContentDisposition } from "../common/content-disposition";
@@ -110,6 +112,18 @@ class MoveFileDto {
   targetParentId?: number;
 }
 
+// Публичная версия предпросмотра, не являющаяся разрешением
+// на доступ к содержимому. Внутренние поля по-прежнему
+// удаляются глобальным omitPreviewIdentity.
+function withPreviewVersion<T extends {
+  contentGeneration?: string | null;
+}>(file: T) {
+  return {
+    ...file,
+    previewVersion: file.contentGeneration ?? null,
+  };
+}
+
 @Controller("files")
 @UseGuards(JwtGuard)
 export class FilesController {
@@ -133,7 +147,7 @@ export class FilesController {
         parentId === undefined
           ? undefined
           : searchPageNumber(parentId, 0, 2147483647, 1);
-      return this.filesService.findAll(
+      const files = await this.filesService.findAll(
         userId,
         parent,
         query,
@@ -141,9 +155,13 @@ export class FilesController {
         searchPageNumber(limitRaw, 20, 50, 1),
         searchPageNumber(offsetRaw, 0, 10000),
       );
+      return files.map(file => withPreviewVersion(file));
     }
     const parentIdNum = parentId ? parseInt(parentId, 10) : undefined;
-    return this.filesService.findAll(userId, parentIdNum, search);
+    const files = await this.filesService.findAll(
+      userId, parentIdNum, search,
+    );
+    return files.map(file => withPreviewVersion(file));
   }
 
   @Get("folders")
@@ -241,7 +259,13 @@ export class FilesController {
     const query = searchQuery(q);
     const limit = searchPageNumber(limitRaw, 20, 50, 1);
     const offset = searchPageNumber(offsetRaw, 0, 10000);
-    return this.filesService.search(req.user.userId, query, limit, offset);
+    const result = await this.filesService.search(
+      req.user.userId, query, limit, offset,
+    );
+    return {
+      ...result,
+      files: result.files.map(file => withPreviewVersion(file)),
+    };
   }
 
   @Get("storage-info")
@@ -382,12 +406,31 @@ export class FilesController {
   }
 }
 
+interface OriginalStreamAdmission {
+  mimeType: string;
+  verify(): void;
+}
+
+interface OpenedOriginal {
+  file: FileEntity;
+  safePath: string;
+  fd: number;
+  viewerAdmission?: OriginalStreamAdmission;
+}
+
+interface OriginalStreamPolicy {
+  admit(file: FileEntity, manager: EntityManager, fd: number): Promise<OriginalStreamAdmission>;
+  assertConnected(): void;
+  monitor(res: Response): void;
+}
+
 export async function streamOriginalDownload(
   filesService: FilesService,
   storageService: StorageService,
-  req: ExpressRequest & { user: { userId: number } },
+  req: Pick<ExpressRequest, "method" | "headers"> & { user: { userId: number } },
   id: string,
   res: Response,
+  policy?: OriginalStreamPolicy,
 ) {
   if (
     !/^[1-9]\d*$/.test(id) ||
@@ -410,16 +453,17 @@ export async function streamOriginalDownload(
     if (disconnected || res.destroyed || res.writableEnded) {
       throw new Error("Download client disconnected");
     }
+    policy?.assertConnected();
   };
 
   try {
     assertConnected();
 
     // Authorization and opening share one PostgreSQL transaction.
-    const { file, safePath, fd } = await filesService.withVisibleContentFile(
+    const { file, safePath, fd, viewerAdmission } = await filesService.withVisibleContentFile<OpenedOriginal>(
       req.user.userId,
       Number(id),
-      (authorized) => {
+      (authorized, manager) => {
         assertConnected();
 
         let resolved: string;
@@ -440,7 +484,10 @@ export async function streamOriginalDownload(
 
         // Register ownership BEFORE callback returns: COMMIT can fail.
         openedFd = descriptor;
-        return { file: authorized, safePath: resolved, fd: descriptor };
+        const opened = { file: authorized, safePath: resolved, fd: descriptor };
+        if (!policy) return opened;
+        return policy.admit(authorized, manager, descriptor)
+          .then(viewerAdmission => ({ ...opened, viewerAdmission }));
       },
     );
 
@@ -450,17 +497,18 @@ export async function streamOriginalDownload(
       throw new NotFoundException("File not found on storage");
     }
 
+    viewerAdmission?.verify();
     const fileSize = stat.size;
-    const mimeType =
+    const mimeType = viewerAdmission?.mimeType ?? (
       file.mimeType &&
       /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(file.mimeType)
         ? file.mimeType
-        : "application/octet-stream";
+        : "application/octet-stream");
     const baseHeaders = {
       "Content-Type": mimeType,
       "Content-Disposition": attachmentContentDisposition(file.name),
       "Accept-Ranges": "bytes",
-      "Cache-Control": "no-store",
+      "Cache-Control": policy ? "private, no-store" : "no-store",
       "X-Content-Type-Options": "nosniff",
     };
     const parsed = parseDownloadRange(req.headers.range, fileSize);
@@ -480,14 +528,12 @@ export async function streamOriginalDownload(
         res.end();
         return;
       }
-      const stream = streamFile(safePath, res, fd);
+      policy?.monitor(res);
+      const stream = policy && fileSize > 0
+        ? streamFile(safePath, res, fd, 0, fileSize - 1)
+        : streamFile(safePath, res, fd);
       streamOwnsDescriptor = true;
-      try {
-        stream.pipe(res);
-      } catch (error) {
-        stream.destroy();
-        throw error;
-      }
+      await pipeOriginalStream(stream, res, Boolean(policy));
       return;
     }
 
@@ -501,14 +547,10 @@ export async function streamOriginalDownload(
       res.end();
       return;
     }
+    policy?.monitor(res);
     const stream = streamFile(safePath, res, fd, start, end);
     streamOwnsDescriptor = true;
-    try {
-      stream.pipe(res);
-    } catch (error) {
-      stream.destroy();
-      throw error;
-    }
+    await pipeOriginalStream(stream, res, Boolean(policy));
   } catch (error) {
     // A dead HTTP connection has no recipient for an error response.
     if (!disconnected && !res.destroyed && !res.writableEnded) {
@@ -519,6 +561,18 @@ export async function streamOriginalDownload(
     if (!streamOwnsDescriptor && openedFd !== undefined) {
       fs.closeSync(openedFd);
     }
+  }
+}
+
+async function pipeOriginalStream(stream: fs.ReadStream, res: Response, waitForClose: boolean) {
+  const closed = waitForClose ? new Promise<void>(resolve => stream.once("close", resolve)) : undefined;
+  try {
+    stream.pipe(res);
+  } catch (error) {
+    stream.destroy();
+    throw error;
+  } finally {
+    await closed;
   }
 }
 

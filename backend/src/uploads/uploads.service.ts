@@ -27,7 +27,7 @@ import { InjectRepository } from "@nestjs/typeorm";
 import { In, MoreThan, Repository, QueryRunner } from "typeorm";
 import * as fs from "fs";
 import * as path from "path";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { UploadChunkEntity } from "../entities/upload-chunk.entity";
 import { pipeline } from "stream/promises";
 import { fileTypeFromBuffer } from "./file-type.loader";
@@ -1143,6 +1143,7 @@ export class UploadsService {
           const file = publication.create(FileEntity, {
             name: chosenName, ...this.storageService.placementForPath(attemptFinalPath!),
             size: actualSize, mimeType, checksum: session.expectedSha256 || access ? wholeDigest : undefined,
+            contentGeneration: randomUUID(), contentSha256: wholeDigest, contentSize: String(actualSize),
             isFolder: false, parentId: current.parentId || undefined, userId, uploadId,
           });
           await this.authorizeSession(publication, current, access);

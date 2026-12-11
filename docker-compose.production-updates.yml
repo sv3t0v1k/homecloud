@@ -20,6 +20,10 @@ services:
       UPDATE_INSTALLED_LOCK_PATH: /run/homecloud-update/status/installed-lock.json
       UPDATE_ADMIN_USER_ID: ${UPDATE_ADMIN_USER_ID:-}
     volumes: !override
+      - type: volume
+        source: preview_ipc
+        target: /run/homecloud-preview
+        read_only: true
       - type: bind
         source: ${HDD_STORAGE_DIR:?Укажите существующий storage каталог на HDD}
         target: /storage

@@ -52,6 +52,18 @@ export class FileEntity {
   @Column({ type: "text", nullable: true, name: "checksum" })
   checksum!: string;
 
+  @Column({ type: "uuid", nullable: true })
+  contentGeneration!: string | null;
+
+  @Column({ type: "varchar", length: 64, nullable: true })
+  contentSha256!: string | null;
+
+  @Column({ type: "bigint", nullable: true })
+  contentSize!: string | null;
+
+  @Column({ type: "text", nullable: true })
+  previewBinding!: string | null;
+
   @Column({ default: false, name: "isFolder" })
   isFolder!: boolean;
 

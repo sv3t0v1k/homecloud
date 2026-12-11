@@ -4,9 +4,10 @@ export async function assertVisibleAncestors(
   manager: import("typeorm").EntityManager,
   userId: number,
   parentId: number | null,
+  requiredAncestorId?: number,
 ): Promise<void> {
-  if (parentId === null) return;
-  if (!Number.isSafeInteger(parentId) || parentId <= 0) {
+  if (parentId === null && requiredAncestorId === undefined) return;
+  if (parentId === null || !Number.isSafeInteger(parentId) || parentId <= 0) {
     throw new NotFoundException("File not found");
   }
 
@@ -45,10 +46,11 @@ export async function assertVisibleAncestors(
         )
       ), FALSE)
       AND COALESCE(bool_or(chain."parentId" IS NULL), FALSE)
+      ${requiredAncestorId === undefined ? "" : "AND COALESCE(bool_or(chain.id = $3), FALSE)"}
     ) AS visible
     FROM ancestor_chain chain
     `,
-    [userId, parentId],
+    requiredAncestorId === undefined ? [userId, parentId] : [userId, parentId, requiredAncestorId],
   );
 
   if (rows.length !== 1 || rows[0].visible !== true) {

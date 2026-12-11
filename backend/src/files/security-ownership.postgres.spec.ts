@@ -196,8 +196,8 @@ describeDatabase(
         restore: () => files.restoreFile(attacker.id, file.id),
         "permanent-delete": () =>
           files.deleteFilePermanently(attacker.id, file.id),
-        preview: () => previews.getPreview(attacker.id, file.id),
-        thumbnail: () => previews.getThumbnail(attacker.id, file.id),
+        preview: () => previews.getPreview(attacker.id, file.id, undefined, attacker.sessionVersion),
+        thumbnail: () => previews.getThumbnail(attacker.id, file.id, undefined, attacker.sessionVersion),
         "create-share": () => shares.createShareLink(attacker.id, file.id, {}),
       };
       await expect(calls[operation]()).rejects.toBeInstanceOf(

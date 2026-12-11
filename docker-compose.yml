@@ -28,6 +28,11 @@ x-backend-environment: &backend-environment
   MAX_TOTAL_SIZE: ${MAX_TOTAL_SIZE:-2199023255552}
   MAX_UPLOAD_CHUNKS: ${MAX_UPLOAD_CHUNKS:-100000}
   MAX_CHUNK_SIZE: ${MAX_CHUNK_SIZE:-52428800}
+  # Без подстановки пустой строки: backend различает отсутствие ключа и ошибочное KEY=.
+  SHARE_MIME_POLICY:
+  ALLOWED_SHARE_MIME_TYPES:
+  MAX_SHARE_SIZE:
+  MAX_PUBLIC_ARCHIVE_BYTES:
   METRICS_TOKEN: ${METRICS_TOKEN:-}
 
 services:
@@ -62,8 +67,10 @@ services:
     environment: *backend-environment
     volumes:
       - storage_data:/storage
+      - preview_ipc:/run/homecloud-preview:ro
     depends_on:
       db: {condition: service_healthy}
+      preview-worker: {condition: service_started}
     networks: [app_network]
     init: true
     restart: unless-stopped
@@ -76,6 +83,33 @@ services:
       timeout: 5s
       retries: 6
       start_period: 60s
+    logging: *logging
+
+  preview-worker:
+    image: ${RELEASE_BACKEND_IMAGE:-homecloud-backend:dev}
+    build: {context: ./backend, dockerfile: Dockerfile}
+    entrypoint: [node, dist/previews/isolated-preview/worker.js]
+    command: []
+    user: "1001:65533"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 32
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=33554432,mode=700,uid=1001,gid=65533
+    volumes:
+      - preview_ipc:/run/homecloud-preview
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: [CMD, node, dist/previews/isolated-preview/healthcheck.js]
+      interval: 5s
+      timeout: 3s
+      retries: 5
     logging: *logging
 
   # Статический React + nginx: UI, API, WebSocket, потоковая передача чанков/файлов.
@@ -135,6 +169,7 @@ volumes:
   db_data:
   storage_data:
   redis_data:
+  preview_ipc:
 
 networks:
   # Compose выбирает подсеть автоматически. Не публикует БД и ограничивает egress.

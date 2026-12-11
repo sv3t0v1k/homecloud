@@ -1,8 +1,11 @@
 import {
   Injectable,
   Logger,
+  NotFoundException,
   OnModuleDestroy,
+  PayloadTooLargeException,
   ServiceUnavailableException,
+  UnsupportedMediaTypeException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as fs from "fs";
@@ -15,6 +18,23 @@ import { ApprovedRoot, legacyBinding } from "./storage-mount-registry";
 import { LEGACY_STORAGE_ID } from "./storage-mount-registry";
 import { FilePlacement, StorageRegistry } from "./storage-placement";
 import { SecureFilesystem } from "../uploads/secure-filesystem";
+import { openPinnedStorageFile } from "./storage-secure-read";
+import type {
+  PreviewIoAuthority,
+  PreviewIoInput,
+  PreviewIoResult,
+  ViewerProbe,
+  ViewerProbeInput,
+  ViewerProbeResult,
+} from "./preview-io-contract";
+import {
+  PreviewIoFile,
+  PreviewIoSnapshot,
+  previewIoInput,
+  previewIoSnapshot,
+} from "./preview-io-result";
+import { Worker } from "node:worker_threads";
+import { PreviewIoLane } from "../previews/preview-io-lane";
 
 @Injectable()
 export class StorageService implements OnModuleDestroy {
@@ -24,7 +44,12 @@ export class StorageService implements OnModuleDestroy {
   private readonly registry: StorageRegistry;
   private readonly ssdBinding: ApprovedRoot | undefined;
   private readonly secureReadBoundary?: SecureFilesystem;
+  private readonly secureReadIdentity?: { dev: number; ino: number };
   private activeSecureCopies = 0;
+  private previewIo?: PreviewIoLane<PreviewIoInput, PreviewIoResult>;
+  private viewerIo?: PreviewIoLane<ViewerProbeInput, ViewerProbeResult>;
+  private previewIoShutdown?: Promise<void>;
+  private storageClosing = false;
 
   constructor(private configService: ConfigService) {
     this.storagePath = configService.get("STORAGE_PATH") || "/storage";
@@ -55,6 +80,10 @@ export class StorageService implements OnModuleDestroy {
         }
 
         this.secureReadBoundary = boundary;
+        this.secureReadIdentity = {
+          dev: expected.dev,
+          ino: expected.ino,
+        };
       }
     } catch (error) {
       try {
@@ -66,12 +95,28 @@ export class StorageService implements OnModuleDestroy {
     }
   }
 
-  onModuleDestroy(): void {
-    try {
-      this.secureReadBoundary?.close();
-    } finally {
-      this.registry.close();
+  onModuleDestroy(): void | Promise<void> {
+    if (this.previewIoShutdown) return this.previewIoShutdown;
+    if (this.storageClosing) return;
+
+    this.storageClosing = true;
+
+    const closeAuthority = () => {
+      try {
+        this.secureReadBoundary?.close();
+      } finally {
+        this.registry.close();
+      }
+    };
+
+    if (this.previewIo || this.viewerIo) {
+      this.previewIoShutdown = Promise.all([this.previewIo?.close(), this.viewerIo?.close()])
+        .then(closeAuthority);
+
+      return this.previewIoShutdown;
     }
+
+    closeAuthority();
   }
 
   private ensureDirectories() {
@@ -118,22 +163,90 @@ export class StorageService implements OnModuleDestroy {
       throw new Error("Secure storage reads require Linux");
     }
 
-    // Validate the logical placement against the current registry.
-    this.registry.keyFromAbsolute(absolutePath);
-    this.registry.mounts.assertAccess(LEGACY_STORAGE_ID);
+    return openPinnedStorageFile(
+      this.registry, boundary, absolutePath,
+    );
+  }
 
-    // Always open relative to the original, long-lived native root FD.
-    // No fresh lstat(root) is trusted as a new security identity.
-    const fd = boundary.open(absolutePath, "r");
+  /**
+   * No storage I/O and no new enrollment.
+   * The original root and marker anchors must outlive the receiving worker.
+   */
+  getPreviewIoAuthority(): PreviewIoAuthority {
+    if (!this.secureReadBoundary || !this.secureReadIdentity) {
+      throw new Error("Secure preview requires Linux");
+    }
 
+    return {
+      root: this.storagePath,
+      production: this.configService.get("NODE_ENV") === "production",
+      fingerprint: this.registry.mounts.pinnedFingerprint(LEGACY_STORAGE_ID),
+      descriptor: this.secureReadBoundary.pinnedDescriptor(),
+      identity: { ...this.secureReadIdentity },
+    };
+  }
+
+  /**
+   * Preview filesystem operations run in bounded worker lanes.
+   * Never retry through a synchronous storage fallback.
+   */
+  async readPreviewSnapshot(
+    file: PreviewIoFile,
+    mode: PreviewIoInput["mode"],
+    signal?: AbortSignal,
+  ): Promise<PreviewIoSnapshot> {
+    this.assertPreviewIoAvailable(signal);
+    this.previewIo ??= this.createPreviewIoLane();
+
+    const result = await this.previewIo.run(
+      previewIoInput(file, mode),
+      signal,
+    );
+
+    return previewIoSnapshot(result);
+  }
+
+  async probeViewerOriginal(
+    file: FilePlacement & { contentGeneration: string | null },
+    signal?: AbortSignal,
+  ): Promise<ViewerProbe> {
+    this.assertPreviewIoAvailable(signal);
+    this.viewerIo ??= this.createPreviewIoLane();
+    const result = await this.viewerIo.run({
+      mode: "viewer",
+      placement: {
+        storageLocationId: file.storageLocationId,
+        relativeObjectKey: file.relativeObjectKey,
+        storagePath: file.storagePath,
+      },
+      generation: file.contentGeneration,
+    }, signal);
+
+    if (result.ok) return result;
+    if (result.status === 413) throw new PayloadTooLargeException("Viewer content exceeds limits");
+    if (result.status === 415) throw new UnsupportedMediaTypeException("Viewer format unavailable");
+    if (result.status === 404) throw new NotFoundException("Viewer content unavailable");
+    throw new ServiceUnavailableException("Preview unavailable");
+  }
+
+  private assertPreviewIoAvailable(signal?: AbortSignal) {
+    if (this.storageClosing || signal?.aborted) {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
+  }
+
+  private createPreviewIoLane<I, O>(): PreviewIoLane<I, O> {
     try {
-      // Detect replacement that occurred during path validation.
-      // The native FD already prevents reading from the replacement.
-      this.registry.mounts.assertAccess(LEGACY_STORAGE_ID);
-      return fd;
-    } catch (error) {
-      fs.closeSync(fd);
-      throw error;
+      return new PreviewIoLane(new Worker(
+        path.join(__dirname, "../previews/preview-io-worker.js"),
+        {
+          workerData: this.getPreviewIoAuthority(),
+          execArgv: [],
+          trackUnmanagedFds: true,
+        },
+      ));
+    } catch {
+      throw new ServiceUnavailableException("Preview unavailable");
     }
   }
 

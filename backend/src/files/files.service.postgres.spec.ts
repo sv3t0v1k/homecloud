@@ -143,6 +143,64 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
   }
 
   describe("GS-1A: реальный PostgreSQL", () => {
+    it("L-01: передаёт актуальное поколение содержимого в каталог и поиск", async () => {
+      const owner = await createUser();
+      const files = dataSource.getRepository(FileEntity);
+
+      const key = randomUUID();
+      const firstGeneration = randomUUID();
+      const nextGeneration = randomUUID();
+
+      const entry = await files.save(files.create({
+        name: "preview-generation.png",
+        storagePath: `/storage/${key}`,
+        storageLocationId: LEGACY_STORAGE_LOCATION.id,
+        relativeObjectKey: key,
+        size: 100,
+        mimeType: "image/png",
+        contentGeneration: firstGeneration,
+        isFolder: false,
+        isDeleted: false,
+        userId: owner.id,
+      }));
+
+      const before = await service.search(
+        owner.id, "preview-generation", 20, 0,
+      );
+
+      expect(before.files).toHaveLength(1);
+      expect(before.files[0].contentGeneration).toBe(firstGeneration);
+
+      // Изолированно проверяем передачу уже изменённого поколения.
+      // Сам триггер смены поколения проверяется preview-identity.postgres.
+      await dataSource.query(
+        'UPDATE files SET "contentGeneration"=$1 WHERE id=$2',
+        [nextGeneration, entry.id],
+      );
+
+      const after = await service.search(
+        owner.id, "preview-generation", 20, 0,
+      );
+
+      expect(after.files).toHaveLength(1);
+      expect(after.files[0]).toEqual({
+        ...before.files[0],
+        contentGeneration: nextGeneration,
+      });
+
+      const directory = await service.findAll(owner.id);
+
+      expect(directory.find(file => file.id === entry.id))
+        .toMatchObject({
+          contentGeneration: nextGeneration,
+          name: entry.name,
+          mimeType: entry.mimeType,
+        });
+
+      expect(after.files[0]).not.toHaveProperty("contentSha256");
+      expect(after.files[0]).not.toHaveProperty("previewBinding");
+    });
+
     it("ищет LIKE-символы буквально, без чужих и удалённых записей", async () => {
       const owner = await createUser();
       const other = await createUser();

@@ -248,16 +248,39 @@ def runtime_env(answers, generated, release_public_key):
         # Fail-closed: bridge включает только docker-compose.production-updates.yml.
         'UPDATE_INSTALL_BRIDGE_ENABLED': 'false',
     }
-    for key in ENV_KEYS:
+    policy_path = Path(__file__).resolve().parents[2] / 'scripts/recovery_config.py'
+    spec = importlib.util.spec_from_file_location('homecloud_share_policy_config', policy_path)
+    require(spec is not None and spec.loader is not None, 'невозможно загрузить проверку публичной выдачи')
+    policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(policy)
+    raw_policy = answers.get('share_policy', {})
+    require(type(raw_policy) is dict and set(raw_policy) <= set(policy.SHARE_POLICY_KEYS),
+            'share_policy: неизвестный ключ')
+    try:
+        values.update(policy.validate_share_policy(raw_policy))
+    except policy.ConfigError as error:
+        raise Refusal(str(error)) from None
+
+    keys = ENV_KEYS + tuple(key for key in policy.SHARE_POLICY_KEYS if key in values)
+    for key in keys:
         value = values[key]
 
         require(
             isinstance(value, str)
-            and re.fullmatch(r'[A-Za-z0-9_./:@=+,-]+', value) is not None,
+            and re.fullmatch(
+                # Значения с # внутри MIME не содержат SP и не открывают
+                # комментарий в dotenv. Остальные символы уже проверены.
+                r'[A-Za-z0-9_./:@=+,!#$&^\-]+' if key in policy.SHARE_POLICY_KEYS
+                else r'[A-Za-z0-9_./:@=+,-]+', value,
+            ) is not None,
             'unsafe runtime.env value: ' + key,
         )
 
-    return ''.join(key + '=' + values[key] + '\n' for key in ENV_KEYS)
+    return ''.join(
+        key + '=' + (("'" + values[key] + "'") if key in policy.SHARE_POLICY_KEYS
+                     and '$' in values[key] else values[key]) + '\n'
+        for key in keys
+    )
 
 
 def build(answers):

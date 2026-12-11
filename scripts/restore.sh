@@ -13,7 +13,7 @@ set -euo pipefail
 #   - Old storage data is NEVER deleted before new data is verified in staging.
 #   - Storage switch uses atomic rename (mv) on the same filesystem.
 #   - DB restore is fail-closed: ON_ERROR_STOP=1, schema wipe, post-restore
-#     validation (known 7/8/9/10/11/13/15/17/18-table schemas, column and pending-SSD checks).
+#     validation (known 7/8/9/10/11/13/15/17/18/19-table schemas, column and pending-SSD checks).
 #   - Checksum/size mismatches, malformed .meta, unsupported format_version
 #     all abort BEFORE any destructive operation.
 #   - Migration failure aborts restore (no WARNING+continue).
@@ -36,7 +36,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-SUPPORTED_FORMAT_VERSIONS="1"
+SUPPORTED_FORMAT_VERSIONS="1 2"
 CORE_TABLE_NAMES="users files folders share_links upload_sessions refresh_tokens migrations"
 
 # ---------------------------------------------------------------------------
@@ -180,7 +180,7 @@ validation_psql() {
 }
 
 validate_restored_database() {
-  local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
+  local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
     "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" | tr -d '[:space:]')
   EXPECTED_TABLE_NAMES="$CORE_TABLE_NAMES"
@@ -193,15 +193,18 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18-table schema, found $TABLE_COUNT" ;;
+    18|19) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19-table schema, found $TABLE_COUNT" ;;
   esac
+  if [ "$TABLE_COUNT" = 19 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
+  fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
       "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='$t' AND table_type='BASE TABLE'" | tr -d '[:space:]')
     [ "$EXISTS" = "1" ] || die "Database validation failed: table '$t' missing after restore"
   done
-  if [ "$TABLE_COUNT" = 15 ] || [ "$TABLE_COUNT" = 17 ] || [ "$TABLE_COUNT" = 18 ]; then
+  if [ "$TABLE_COUNT" -ge 15 ]; then
     # Confirm both new tables and the exact migration set before running any
     # migration against an isolated or target database.
     validation_psql -tAc 'SELECT id, "shareLinkId", "shareRootFolderId", "userId", kind, "idempotencyKey", "requestSha256", "resultFolderId", "resultUploadSessionId", "createdAt", "expiresAt" FROM public.public_share_operations WHERE false' >/dev/null \
@@ -239,14 +242,64 @@ validate_restored_database() {
 1746825230000:PublicUploadParentInvalidation1746825230000
 1792831200000:CreateArchiveDownloadCapabilities1792831200000'
 
-    if [ "$TABLE_COUNT" = 17 ] || [ "$TABLE_COUNT" = 18 ]; then
+    if [ "$TABLE_COUNT" -ge 17 ]; then
       EXPECTED_CURRENT_MIGRATIONS="$EXPECTED_CURRENT_MIGRATIONS
 1792831300000:FileCopyAdmission1792831300000"
     fi
 
-    MIGRATIONS=$(validation_psql -tAc "SELECT timestamp::text || ':' || name FROM public.migrations ORDER BY timestamp, name") \
-      || die "Current schema migration metadata unavailable"
-    if [ "$TABLE_COUNT" = 17 ] || [ "$TABLE_COUNT" = 18 ]; then
+    MIGRATION_JSON=$(validation_psql -qAt -c "
+      SET search_path = pg_catalog;
+      SELECT jsonb_build_array(count(*),
+        COALESCE(
+          jsonb_agg(jsonb_build_array(timestamp::text, name)
+                    ORDER BY timestamp, name),
+          '[]'::jsonb
+        )
+      )::text
+      FROM public.migrations
+    ") || die "Current schema migration metadata unavailable"
+
+    MIGRATIONS=$(printf '%s' "$MIGRATION_JSON" | python3 -c '
+import json
+import re
+import sys
+
+try:
+    value = json.load(sys.stdin)
+
+    if type(value) is not list or len(value) != 2:
+        raise ValueError("Invalid inventory envelope")
+
+    count, rows = value
+
+    if type(count) is not int or type(rows) is not list or count != len(rows):
+        raise ValueError("Invalid inventory count")
+
+    result = []
+
+    for row in rows:
+        if type(row) is not list or len(row) != 2:
+            raise ValueError("Invalid inventory row")
+
+        timestamp, name = row
+
+        if type(timestamp) is not str or not re.fullmatch(r"[0-9]{13}", timestamp):
+            raise ValueError("Invalid migration timestamp")
+
+        if type(name) is not str or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+            raise ValueError("Invalid migration name")
+
+        result.append(timestamp + ":" + name)
+
+    if len(set(result)) != count:
+        raise ValueError("Duplicate migration record")
+
+    print("\n".join(result))
+
+except (ValueError, TypeError):
+    sys.exit(1)
+') || die "Schema migration set differs from confirmed inventory"
+    if [ "$TABLE_COUNT" -ge 17 ]; then
       EXPECTED_ADMIN_MIGRATIONS="$EXPECTED_CURRENT_MIGRATIONS
 1792831400000:AddUserRolesAndSessionVersion1792831400000"
 
@@ -256,11 +309,274 @@ validate_restored_database() {
       EXPECTED_EMAIL_MIGRATIONS="$EXPECTED_SESSION_MIGRATIONS
 1792831600000:NormalizeUserEmails1792831600000"
 
-      if [ "$TABLE_COUNT" = 18 ]; then
+      if [ "$TABLE_COUNT" -ge 18 ]; then
         EXPECTED_DELETION_MIGRATIONS="$EXPECTED_EMAIL_MIGRATIONS
 1792831700000:UserDeletionCleanup1792831700000"
-        [ "$MIGRATIONS" = "$EXPECTED_DELETION_MIGRATIONS" ] \
-          || die "Schema migration set differs from confirmed inventory"
+        EXPECTED_PREVIEW_MIGRATIONS="$EXPECTED_DELETION_MIGRATIONS
+1792831800000:PreviewContentIdentity1792831800000"
+        EXPECTED_VIEWER_MIGRATIONS="$EXPECTED_PREVIEW_MIGRATIONS
+1792831900000:CreateViewerCapabilities1792831900000"
+        local EXPECTED_BOUND_VIEWER_MIGRATIONS="$EXPECTED_VIEWER_MIGRATIONS
+1792832000000:BindViewerAuthFamilies1792832000000"
+
+        if [ "$TABLE_COUNT" = 19 ] && {
+          [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] || {
+            [ "${1:-historical}" != current ] && [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ];
+          };
+        }; then
+          local VIEWER_CATALOG VIEWER_BOUND=false
+          if [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ]; then
+            VIEWER_BOUND=true
+          fi
+          VIEWER_CATALOG=$(validation_psql -qAt -c "WITH generation AS (SELECT $VIEWER_BOUND AS bound),
+$(cat <<'VIEWER_SCHEMA_SQL'
+viewer_columns AS (
+  SELECT attnum, attname, atttypid, atttypmod, attnotnull
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid = 'public.viewer_capabilities'::regclass
+    AND attnum > 0 AND NOT attisdropped
+), viewer_constraints AS (
+  SELECT * FROM pg_catalog.pg_constraint
+  WHERE conrelid = 'public.viewer_capabilities'::regclass AND convalidated
+), single_btree_indexes AS (
+  SELECT indrelid, indkey[0] AS attnum, indisunique, indpred
+  FROM pg_catalog.pg_index
+  JOIN pg_catalog.pg_class ON oid = indexrelid
+  JOIN pg_catalog.pg_am ON pg_am.oid = relam
+  WHERE indrelid IN ('public.viewer_capabilities'::regclass, 'public.refresh_tokens'::regclass)
+    AND amname = 'btree' AND indisvalid AND indisready AND indislive
+    AND indnatts = 1 AND indnkeyatts = 1 AND indexprs IS NULL
+), auth_family_refresh_column AS (
+  SELECT attnum, atttypid, attnotnull
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid = 'public.refresh_tokens'::regclass
+    AND attname = 'authFamilyId' AND NOT attisdropped
+)
+SELECT COALESCE((
+  SELECT array_agg(attname::text || ':' || pg_catalog.format_type(atttypid, atttypmod)
+      ORDER BY attname::text COLLATE "C") =
+    CASE WHEN bound THEN ARRAY['authFamilyId:uuid'] ELSE ARRAY[]::text[] END || ARRAY[
+    'epoch:uuid', 'expiresAt:timestamp with time zone', 'fileId:integer',
+    'id:uuid', 'identity:character(64)', 'mimeType:text', 'sessionVersion:bigint',
+    'tokenHash:character(64)', 'userId:integer', 'visibilityVersion:bigint'
+  ] AND bool_and(attnotnull)
+  FROM viewer_columns
+), false) AND EXISTS (
+  SELECT 1 FROM viewer_constraints
+  WHERE contype = 'p' AND pg_catalog.pg_get_constraintdef(oid) = 'PRIMARY KEY (id)'
+) AND NOT EXISTS (
+  SELECT 1
+  FROM (VALUES ('userId', 'public.users'::regclass), ('fileId', 'public.files'::regclass))
+    AS required(column_name, referenced_table)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM viewer_constraints AS fk
+    JOIN viewer_columns AS source ON source.attname = required.column_name
+    JOIN pg_catalog.pg_attribute AS target
+      ON target.attrelid = required.referenced_table AND target.attname = 'id' AND NOT target.attisdropped
+    WHERE fk.contype = 'f' AND fk.confrelid = required.referenced_table AND fk.confdeltype = 'c'
+      AND fk.conkey = ARRAY[source.attnum] AND fk.confkey = ARRAY[target.attnum]
+  )
+) AND NOT EXISTS (
+  SELECT 1
+  FROM (VALUES ('("sessionVersion" > 0)'), ('("visibilityVersion" >= 0)')) AS required(expression)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM viewer_constraints
+    WHERE contype = 'c' AND pg_catalog.pg_get_expr(conbin, conrelid) = required.expression
+  )
+) AND NOT EXISTS (
+  SELECT 1 FROM unnest(
+    ARRAY['expiresAt', 'userId', 'fileId'] ||
+    CASE WHEN bound THEN ARRAY['authFamilyId'] ELSE ARRAY[]::text[] END
+  ) AS required(column_name)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM single_btree_indexes AS idx
+    JOIN viewer_columns AS col ON col.attnum = idx.attnum AND col.attname = required.column_name
+    WHERE idx.indrelid = 'public.viewer_capabilities'::regclass
+      AND NOT idx.indisunique AND idx.indpred IS NULL
+  )
+) AND CASE WHEN bound THEN EXISTS (
+  SELECT 1 FROM auth_family_refresh_column AS col
+  JOIN single_btree_indexes AS idx ON idx.attnum = col.attnum
+  WHERE col.atttypid = 'pg_catalog.uuid'::regtype AND NOT col.attnotnull
+    AND idx.indrelid = 'public.refresh_tokens'::regclass AND idx.indisunique
+    AND pg_catalog.pg_get_expr(idx.indpred, idx.indrelid) = '(("authFamilyId" IS NOT NULL) AND (revoked = false))'
+) ELSE NOT EXISTS (SELECT 1 FROM auth_family_refresh_column) END
+FROM generation;
+VIEWER_SCHEMA_SQL
+          )") || die "Current schema viewer capability catalog unavailable"
+          [ "$VIEWER_CATALOG" = t ] || die "Current schema viewer capability catalog differs"
+          [ "$(validation_psql -tAc 'SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)')" = t ] \
+            || die "Viewer capabilities must be empty after database replay"
+        elif [ "$TABLE_COUNT" != 18 ] || [ "${1:-historical}" = current ] || {
+          [ "$MIGRATIONS" != "$EXPECTED_PREVIEW_MIGRATIONS" ] &&
+          [ "$MIGRATIONS" != "$EXPECTED_DELETION_MIGRATIONS" ];
+        }; then
+          die "Schema migration set differs from confirmed inventory"
+        fi
+
+        if [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_PREVIEW_MIGRATIONS" ]; then
+          validation_psql -tAc 'SELECT "contentGeneration", "contentSha256", "contentSize", "previewBinding" FROM public.files WHERE false' >/dev/null \
+            || die "Current schema preview identity columns are missing"
+          validation_psql -tAc 'SELECT "previewVisibilityVersion" FROM public.users WHERE false' >/dev/null \
+            || die "Current schema preview visibility columns are missing"
+
+          # Канонический контракт PreviewContentIdentity1792831800000.
+          # Эталон получен из доверенной миграции на PostgreSQL 16.16.
+          # Проверяются определения, а не только имена объектов.
+          local PREVIEW_CATALOG EXPECTED_PREVIEW_CATALOG PREVIEW_SQL
+          EXPECTED_PREVIEW_CATALOG='columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215
+functions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a
+triggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
+          PREVIEW_SQL=$(cat <<'PREVIEW_SCHEMA_SQL'
+SET search_path = pg_catalog;
+SET quote_all_identifiers = off;
+SET standard_conforming_strings = on;
+
+WITH column_catalog AS (
+  SELECT jsonb_agg(
+    jsonb_build_array(
+      c.relname,
+      a.attname,
+      format_type(a.atttypid, a.atttypmod),
+      a.atttypmod,
+      a.attnotnull,
+      pg_get_expr(d.adbin, d.adrelid, false),
+      a.attidentity,
+      a.attgenerated
+    )
+    ORDER BY c.relname, a.attname
+  ) AS definition
+  FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_attrdef d
+    ON d.adrelid = a.attrelid
+    AND d.adnum = a.attnum
+  JOIN (VALUES
+    ('files', 'contentGeneration'),
+    ('files', 'contentSha256'),
+    ('files', 'contentSize'),
+    ('files', 'previewBinding'),
+    ('users', 'previewVisibilityVersion')
+  ) expected(relation, column_name)
+    ON c.relname = expected.relation
+    AND a.attname = expected.column_name
+  WHERE n.nspname = 'public'
+    AND c.relkind = 'r'
+    AND a.attnum > 0
+    AND NOT a.attisdropped
+),
+trigger_catalog AS (
+  SELECT jsonb_agg(
+    jsonb_build_array(
+      c.relname,
+      t.tgname,
+      pn.nspname,
+      p.proname,
+      -- pg_dump разворачивает вложенный OR в плоский OR.
+      -- Допускаются только два подтверждённых эквивалентных определения.
+      CASE pg_get_triggerdef(t.oid, false)
+        WHEN 'CREATE TRIGGER preview_files_visibility_update AFTER UPDATE ON public.files FOR EACH ROW WHEN (((old."userId" IS DISTINCT FROM new."userId") OR (old."parentId" IS DISTINCT FROM new."parentId") OR (old."isDeleted" IS DISTINCT FROM new."isDeleted"))) EXECUTE FUNCTION public.preview_object_visibility()'
+        THEN 'CREATE TRIGGER preview_files_visibility_update AFTER UPDATE ON public.files FOR EACH ROW WHEN ((((old."userId" IS DISTINCT FROM new."userId") OR (old."parentId" IS DISTINCT FROM new."parentId")) OR (old."isDeleted" IS DISTINCT FROM new."isDeleted"))) EXECUTE FUNCTION public.preview_object_visibility()'
+        WHEN 'CREATE TRIGGER preview_folders_visibility_update AFTER UPDATE ON public.folders FOR EACH ROW WHEN (((old."userId" IS DISTINCT FROM new."userId") OR (old."parentId" IS DISTINCT FROM new."parentId") OR (old."isDeleted" IS DISTINCT FROM new."isDeleted"))) EXECUTE FUNCTION public.preview_object_visibility()'
+        THEN 'CREATE TRIGGER preview_folders_visibility_update AFTER UPDATE ON public.folders FOR EACH ROW WHEN ((((old."userId" IS DISTINCT FROM new."userId") OR (old."parentId" IS DISTINCT FROM new."parentId")) OR (old."isDeleted" IS DISTINCT FROM new."isDeleted"))) EXECUTE FUNCTION public.preview_object_visibility()'
+        ELSE pg_get_triggerdef(t.oid, false)
+      END,
+      t.tgtype,
+      t.tgenabled,
+      t.tgisinternal,
+      t.tgattr::text,
+      t.tgnargs,
+      encode(t.tgargs, 'hex'),
+      t.tgconstraint = 0,
+      t.tgdeferrable,
+      t.tginitdeferred,
+      t.tgconstrrelid = 0,
+      t.tgconstrindid = 0,
+      t.tgparentid = 0,
+      t.tgoldtable,
+      t.tgnewtable
+    )
+    ORDER BY c.relname, t.tgname
+  ) AS definition
+  FROM pg_trigger t
+  JOIN pg_class c ON c.oid = t.tgrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_proc p ON p.oid = t.tgfoid
+  JOIN pg_namespace pn ON pn.oid = p.pronamespace
+  JOIN (VALUES
+    ('files', 'preview_file_generation'),
+    ('files', 'preview_files_visibility_update'),
+    ('files', 'preview_files_visibility_delete'),
+    ('folders', 'preview_folders_visibility_update'),
+    ('folders', 'preview_folders_visibility_delete'),
+    ('users', 'preview_user_visibility')
+  ) expected(relation, trigger_name)
+    ON c.relname = expected.relation
+    AND t.tgname = expected.trigger_name
+  WHERE n.nspname = 'public'
+),
+function_catalog AS (
+  SELECT jsonb_agg(
+    jsonb_build_array(
+      p.proname,
+      pg_get_function_identity_arguments(p.oid),
+      pg_get_function_result(p.oid),
+      l.lanname,
+      pg_get_functiondef(p.oid),
+      p.prokind,
+      p.prosecdef,
+      p.proconfig,
+      p.provolatile,
+      p.proisstrict,
+      p.proparallel,
+      p.proleakproof,
+      p.proretset
+    )
+    ORDER BY p.proname,
+      pg_get_function_identity_arguments(p.oid)
+  ) AS definition
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_language l ON l.oid = p.prolang
+  WHERE n.nspname = 'public'
+    AND p.proname IN (
+      'preview_file_generation',
+      'preview_object_visibility',
+      'preview_user_visibility'
+    )
+),
+catalogs AS (
+  SELECT 'columns' AS category, definition FROM column_catalog
+  UNION ALL
+  SELECT 'triggers', definition FROM trigger_catalog
+  UNION ALL
+  SELECT 'functions', definition FROM function_catalog
+)
+SELECT category || ':' ||
+  COALESCE(jsonb_array_length(definition), 0)::text || ':' ||
+  COALESCE(
+    encode(sha256(convert_to(definition::text, 'UTF8')), 'hex'),
+    'missing'
+  )
+FROM catalogs
+ORDER BY category;
+PREVIEW_SCHEMA_SQL
+)
+          PREVIEW_CATALOG=$(validation_psql -qAt -c "$PREVIEW_SQL") \
+            || die "Current schema preview catalog unavailable"
+          [ "$PREVIEW_CATALOG" = "$EXPECTED_PREVIEW_CATALOG" ] \
+            || die "Current schema preview catalog differs from trusted definition"
+
+        elif [ "$MIGRATIONS" = "$EXPECTED_DELETION_MIGRATIONS" ] &&
+             [ "${1:-historical}" != current ]; then
+          # Предыдущая подписанная схема допускается только до миграции.
+          :
+        else
+          die "Schema migration set differs from confirmed inventory"
+        fi
         validation_psql -tAc 'SELECT id, role, "sessionVersion" FROM public.users WHERE false' >/dev/null \
           || die "Current schema administrative users columns are missing"
         validation_psql -tAc 'SELECT "userId", payload, "createdAt" FROM public.user_deletion_operations WHERE false' >/dev/null \
@@ -299,7 +615,7 @@ validate_restored_database() {
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$TABLE_COUNT" = 18 ] || die "Migration compatibility failed: expected current 18-table schema"
+    [ "$TABLE_COUNT" = 19 ] || die "Migration compatibility failed: expected current 19-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \
@@ -322,6 +638,15 @@ validate_restored_database() {
       || die "Current schema migration metadata columns are missing"
   fi
   log "  Database validation: OK (users=$USERS_COUNT; no unsupported pending SSD/copy state)"
+}
+
+clear_restored_viewer_auth_families() {
+  local cleared
+  cleared=$(validation_psql -qAt --single-transaction \
+    -c 'UPDATE public.refresh_tokens SET "authFamilyId" = NULL WHERE "authFamilyId" IS NOT NULL' \
+    -c 'SELECT NOT EXISTS (SELECT 1 FROM public.refresh_tokens WHERE "authFamilyId" IS NOT NULL)') \
+    || die "Could not clear restored viewer authorization families"
+  [ "$cleared" = t ] || die "Viewer authorization families must be cleared after database replay"
 }
 
 remove_restore_migration_container() {
@@ -484,6 +809,7 @@ lines.on("close",()=>{
     die "Isolated backend migration replay failed; no target changes performed"
   fi
   validate_restored_database current
+  clear_restored_viewer_auth_families
   remove_validation_container || die "Could not remove isolated validation DB; refusing destructive restore"
   log "  Isolated PostgreSQL dump replay and compatibility checks: OK"
 }
@@ -785,6 +1111,14 @@ fi
 # A14 — Resolve + validate Docker storage volume
 resolve_storage_volume || die "Could not resolve Docker storage volume"
 
+assert_restore_share_policy() {
+  python3 -B "$SCRIPT_DIR/recovery_storage.py" verify-restore-share-policy \
+    "$LATEST_META" "$EXPECTED_META_SHA256" || die "Restore share policy compatibility refused"
+}
+
+assert_restore_share_policy
+log "  Backup share policy compatibility: OK"
+
 # A15 — Verify backend image exists
 BACKEND_IMAGE=$(recovery_storage_image "$BACKEND_IMAGE") \
   || die "Backend image must be local and match the actual backend container"
@@ -1043,9 +1377,14 @@ python3 -B "$RESTORE_MAINTENANCE" acquire-after-migration "$RESTORE_TOKEN" \
 
 log "  Migrations: OK"
 validate_restored_database current
+# Keep restored refresh credentials usable, while invalidating viewer access
+# for previously issued access JWTs before lifting the writer fence.
+clear_restored_viewer_auth_families
 
 echo "[6/6] Reconciling DB and storage..."
 
+# Revalidate policy before completion lifts the application write inhibitor.
+assert_restore_share_policy
 python3 -B "$RESTORE_MAINTENANCE" complete "$RESTORE_TOKEN" \
   || die "Restore verification failed; maintenance retained"
 

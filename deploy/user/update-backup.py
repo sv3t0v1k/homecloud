@@ -81,11 +81,21 @@ def verify_backup(directory, backup_id, installed_manifest):
     )
     meta = json.loads(metadata)
     require(
-        type(meta) is dict and meta.get('format_version') == '1' and meta.get('backup_id') == backup_id
+        type(meta) is dict and meta.get('format_version') in ('1', '2') and meta.get('backup_id') == backup_id
         and type(installed_manifest) is str and HASH.fullmatch(installed_manifest)
         and meta.get('app_version') == 'manifest:' + installed_manifest,
         'checkpoint installed manifest mismatch',
     )
+
+    if meta['format_version'] == '1':
+        require('share_policy' not in meta,
+                'unexpected legacy backup policy')
+    else:
+        from recovery_config import validate_share_policy_snapshot, ConfigError
+        try:
+            validate_share_policy_snapshot(meta.get('share_policy'))
+        except ConfigError:
+            raise CheckpointError('invalid checkpoint share policy') from None
 
     for role in ('db_dump', 'storage_archive'):
         require(meta.get(role) == names[role], 'checkpoint artifact name mismatch')
@@ -97,6 +107,17 @@ def verify_backup(directory, backup_id, installed_manifest):
                 digest.update(block)
             require(digest.hexdigest() == meta.get(role + '_sha256'), 'checkpoint artifact integrity mismatch')
             os.fsync(stream.fileno())
+
+    return meta
+
+
+def check_checkpoint_policy(metadata, snapshot):
+    if metadata['format_version'] == '2':
+        from recovery_config import check_share_policy_restore, ConfigError
+        try:
+            check_share_policy_restore(metadata, snapshot['share_policy'])
+        except (ConfigError, KeyError):
+            raise CheckpointError('checkpoint share policy mismatch') from None
 
 
 def valid_marker(value):
@@ -151,7 +172,10 @@ def parse_capture(data, environment):
     )
     services = record.get('service_identities')
     require(
-        type(services) is dict and set(services) == {'db', 'backend', 'frontend', 'ingress'}
+        type(services) is dict and set(services) in (
+            {'db', 'backend', 'frontend', 'ingress'},
+            {'db', 'backend', 'frontend', 'ingress', 'preview-worker'},
+        )
         and all(type(item) is list and len(item) == 2
                 and all(type(part) is str for part in item)
                 and HASH.fullmatch(item[0]) and item[1].startswith('sha256:') and HASH.fullmatch(item[1][7:])
@@ -316,7 +340,9 @@ def capture_active(storage, root, inherited_fds, environment, directory):
         )
         require(process.returncode == 0, 'checkpoint backup failed')
         backup_id = completed_backup(process.stdout)
-        verify_backup(directory, backup_id, identity)
+        metadata = verify_backup(directory, backup_id, identity)
+        if metadata['format_version'] == '2':
+            check_checkpoint_policy(metadata, storage.resolve_storage())
         receipt = {
             'format': FORMAT, 'installed_manifest_sha256': identity,
             'backup_id': backup_id, 'marker_identity': marker_identity,
@@ -329,12 +355,13 @@ def recover_active(storage, environment, directory):
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
     with storage.release_backup_operation_lock(environment) as operation_fd:
         storage.assert_no_release_foreign_transaction()
+        metadata = None
         try:
             receipt = parse_control(read_small(directory / CONTROL_FILE, 4096), identity)
         except FileNotFoundError:
             receipt = None
         else:
-            verify_backup(directory, receipt['backup_id'], identity)
+            metadata = verify_backup(directory, receipt['backup_id'], identity)
 
         # Never clear a marker using backup receipt alone.
         capture = parse_capture(
@@ -343,6 +370,8 @@ def recover_active(storage, environment, directory):
         )
 
         snapshot = storage.resolve_storage()
+        if metadata is not None:
+            check_checkpoint_policy(metadata, snapshot)
         marker_identity = capture['marker_identity']
 
         require(

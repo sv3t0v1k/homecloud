@@ -24,6 +24,15 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
   const getThumbnail = jest.fn();
   const getPreview = jest.fn();
   const jwtVerify = jest.fn(() => ({ sub: 1, email: "u@t.c" }));
+  const jwtValidate = jest.fn(async (): Promise<{
+    userId: number;
+    email: string;
+    sessionVersion?: unknown;
+  }> => ({
+    userId: 1,
+    email: "u@t.c",
+    sessionVersion: "1",
+  }));
 
   beforeAll(async () => {
     getThumbnail.mockResolvedValue(Buffer.from("thumbnail-bytes"));
@@ -39,7 +48,7 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
       providers: [
         { provide: PreviewsService, useValue: { getThumbnail, getPreview } },
         { provide: JwtService, useValue: { verify: jwtVerify, sign: jest.fn() } },
-        { provide: JwtStrategy, useValue: { validate: async () => ({ userId: 1, email: "u@t.c" }) } },
+        { provide: JwtStrategy, useValue: { validate: jwtValidate } },
       ],
     }).compile();
 
@@ -71,7 +80,7 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
     expect((res.headers["vary"] as string) || "").toContain("Authorization");
     expect(res.headers["content-type"]).toContain("image/png");
     expect(getThumbnail).toHaveBeenCalledWith(
-      1, 1, expect.any(AbortSignal),
+      1, 1, expect.any(AbortSignal), "1",
     );
   });
 
@@ -211,7 +220,7 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
     expect(res.headers["cache-control"]).toContain("no-store");
     expect(res.headers["cache-control"]).toContain("private");
     expect(res.headers["vary"]).toContain("Authorization");
-    expect(getPreview).toHaveBeenCalledWith(1, 1, expect.any(AbortSignal));
+    expect(getPreview).toHaveBeenCalledWith(1, 1, expect.any(AbortSignal), "1");
   });
 
   it("missing Authorization → auth requirement enforced (guard rejects)", async () => {
@@ -222,4 +231,30 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
     expect([401, 403]).toContain(res.status);
     expect(getThumbnail).not.toHaveBeenCalled();
   });
+
+  it.each([
+    undefined,
+    null,
+    1,
+    "0",
+    "01",
+    "9223372036854775808",
+  ])("rejects invalid sessionVersion %p before service access", async version => {
+    for (const suffix of ["/thumbnail", ""]) {
+      jwtValidate.mockResolvedValueOnce({
+        userId: 1,
+        email: "u@t.c",
+        sessionVersion: version,
+      });
+
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/previews/1${suffix}`)
+        .set("Authorization", "Bearer header.payload.signature");
+
+      expect(res.status).toBe(401);
+      expect(getThumbnail).not.toHaveBeenCalled();
+      expect(getPreview).not.toHaveBeenCalled();
+    }
+  });
+
 });

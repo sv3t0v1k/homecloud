@@ -7,6 +7,7 @@ import {
 
 import { apiClient } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
+import { pngBytes } from './previewFixtures.test-support'
 import { fetchFileThumbnail } from './thumbnailApi'
 
 function response(
@@ -41,7 +42,7 @@ describe('thumbnail API', () => {
       request = config
       return response(
         config,
-        new Blob(['png-bytes'], { type: 'image/png' }),
+        new Blob([new Uint8Array(pngBytes())], { type: 'image/png' }),
       )
     }
 
@@ -70,9 +71,11 @@ describe('thumbnail API', () => {
     for (const body of [
       { success: true, data: 'unexpected JSON' },
       new Blob([], { type: 'image/png' }),
+      new Blob(['not a PNG'], { type: 'image/png' }),
+      new Blob([new Uint8Array(pngBytes().map((byte, index) => index === 18 ? 3 : byte))], { type: 'image/png' }),
       new Blob(['wrong type'], { type: 'text/html' }),
       new Blob(
-        [new Uint8Array(2 * 1024 * 1024 + 1)],
+        [new Uint8Array(1024 * 1024 + 1)],
         { type: 'image/png' },
       ),
     ]) {
@@ -83,6 +86,21 @@ describe('thumbnail API', () => {
         'Invalid thumbnail response',
       )
     }
+  })
+
+  it.each(['abort', 'owner'])('rejects a response when %s changes during asynchronous PNG validation', async (change) => {
+    const controller = new AbortController()
+    const png = new Blob([new Uint8Array(pngBytes())], { type: 'image/png' })
+    let release!: (value: ArrayBuffer) => void
+    const read = vi.fn(() => new Promise<ArrayBuffer>(resolve => { release = resolve }))
+    Object.defineProperty(png, 'arrayBuffer', { value: read })
+    apiClient.defaults.adapter = async config => response(config, png)
+    const pending = fetchFileThumbnail(42, controller.signal)
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
+    if (change === 'abort') controller.abort()
+    else tokenStorage.clear()
+    release(new Uint8Array(pngBytes()).buffer)
+    await expect(pending).rejects.toThrow('old session')
   })
 
   it('rejects a response after the authenticated owner changes', async () => {

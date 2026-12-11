@@ -4,6 +4,7 @@ import { ConfigModule, ConfigService } from "@nestjs/config";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { AuthModule } from "./auth/auth.module";
 import { UsersModule } from "./users/users.module";
+import { ViewerModule } from "./viewer/viewer.module";
 import { FilesModule } from "./files/files.module";
 import { UploadsModule } from "./uploads/uploads.module";
 import { SharingModule } from "./sharing/sharing.module";
@@ -45,6 +46,7 @@ import { HealthController } from "./common/health.controller";
     AuthModule,
     UsersModule,
     FilesModule,
+    ViewerModule,
     UploadsModule,
     SharingModule,
     PreviewsModule,

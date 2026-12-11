@@ -121,3 +121,36 @@ describe("production configuration before dependency initialization", () => {
     );
   });
 });
+
+describe("public share policy at startup", () => {
+  it.each([
+    [{ SHARE_MIME_POLICY: "unknown" }, "SHARE_MIME_POLICY"],
+    [{ SHARE_MIME_POLICY: "" }, "SHARE_MIME_POLICY"],
+    [{ SHARE_MIME_POLICY: "allowlist" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ SHARE_MIME_POLICY: "all", ALLOWED_SHARE_MIME_TYPES: "image/png" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ ALLOWED_SHARE_MIME_TYPES: "" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ ALLOWED_SHARE_MIME_TYPES: "text/plain,,image/png" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ ALLOWED_SHARE_MIME_TYPES: "text/plain, " }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ ALLOWED_SHARE_MIME_TYPES: "image/*" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ ALLOWED_SHARE_MIME_TYPES: "text/plain;charset=utf-8" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ ALLOWED_SHARE_MIME_TYPES: "text/plain\n" }, "ALLOWED_SHARE_MIME_TYPES"],
+    [{ MAX_SHARE_SIZE: "" }, "MAX_SHARE_SIZE"],
+    [{ MAX_SHARE_SIZE: "01.5" }, "MAX_SHARE_SIZE"],
+    [{ MAX_SHARE_SIZE: "9007199254740992" }, "MAX_SHARE_SIZE"],
+    [{ MAX_PUBLIC_ARCHIVE_BYTES: "0" }, "MAX_PUBLIC_ARCHIVE_BYTES"],
+    [{ MAX_PUBLIC_ARCHIVE_BYTES: "1e10" }, "MAX_PUBLIC_ARCHIVE_BYTES"],
+    [{ MAX_PUBLIC_ARCHIVE_BYTES: "1\n" }, "MAX_PUBLIC_ARCHIVE_BYTES"],
+  ])("rejects invalid %j before initialization", (overrides, key) => {
+    expect(() => validateProductionConfig({ ...valid(), ...overrides })).toThrow(key);
+    expect(() => validateProductionConfig({ NODE_ENV: "development", ...overrides })).toThrow(key);
+  });
+
+  it.each([
+    {},
+    { SHARE_MIME_POLICY: "all", MAX_PUBLIC_ARCHIVE_BYTES: "9007199254740991" },
+    { SHARE_MIME_POLICY: "allowlist", ALLOWED_SHARE_MIME_TYPES: " TEXT/PLAIN , text/plain, image/svg+xml" },
+    { ALLOWED_SHARE_MIME_TYPES: "application/octet-stream", MAX_SHARE_SIZE: "0100" },
+  ])("accepts valid policies in runtime configuration %j", (overrides) => {
+    expect(() => validateProductionConfig({ ...valid(), ...overrides })).not.toThrow();
+  });
+});

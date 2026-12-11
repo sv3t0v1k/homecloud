@@ -21,6 +21,112 @@ from recovery_config import (
     user_compose_command,
 )
 
+class SharePolicyContract(unittest.TestCase):
+    def test_explicit_and_legacy_configuration(self):
+        from recovery_config import validate_share_policy
+        self.assertEqual(validate_share_policy({}), {'SHARE_MIME_POLICY': 'all'})
+        self.assertEqual(validate_share_policy({
+            'ALLOWED_SHARE_MIME_TYPES': ' Text/Plain,application/octet-stream,TEXT/PLAIN ',
+            'MAX_SHARE_SIZE': '001048576',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '53687091200',
+        }), {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'application/octet-stream,text/plain',
+            'MAX_SHARE_SIZE': '1048576',
+            'MAX_PUBLIC_ARCHIVE_BYTES': '53687091200',
+        })
+
+    def test_legacy_share_policy_migration(self):
+        from recovery_config import plan_legacy_share_policy
+
+        original = {}
+        self.assertEqual(
+            plan_legacy_share_policy(original, 'preserve'),
+            {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES':
+                    'application/json,application/pdf,application/zip,'
+                    'image/gif,image/jpeg,image/png,image/webp,text/plain',
+            },
+        )
+        self.assertEqual(original, {})
+
+        self.assertEqual(
+            plan_legacy_share_policy({}, 'all'),
+            {'SHARE_MIME_POLICY': 'all'},
+        )
+        self.assertEqual(
+            plan_legacy_share_policy({'MAX_SHARE_SIZE': '104857600'}, 'all'),
+            {
+                'SHARE_MIME_POLICY': 'all',
+                'MAX_SHARE_SIZE': '104857600',
+            },
+        )
+        self.assertEqual(
+            plan_legacy_share_policy({
+                'ALLOWED_SHARE_MIME_TYPES': 'image/png,text/plain',
+                'MAX_SHARE_SIZE': '42',
+            }, 'preserve'),
+            {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES': 'image/png,text/plain',
+                'MAX_SHARE_SIZE': '42',
+            },
+        )
+
+    def test_legacy_share_policy_migration_refuses_ambiguity(self):
+        from recovery_config import plan_legacy_share_policy, ConfigError
+
+        for values, choice in (
+            ({}, None),
+            ({}, ''),
+            ({}, 'unknown'),
+            ({'ALLOWED_SHARE_MIME_TYPES': ''}, 'preserve'),
+            ({'ALLOWED_SHARE_MIME_TYPES': 'TEXT/PLAIN'}, 'preserve'),
+            ({'ALLOWED_SHARE_MIME_TYPES': 'text/plain'}, 'all'),
+            ({'MAX_SHARE_SIZE': ''}, 'all'),
+            ({'MAX_SHARE_SIZE': '0'}, 'preserve'),
+            ({'SHARE_MIME_POLICY': 'all'}, 'preserve'),
+            ({'MAX_PUBLIC_ARCHIVE_BYTES': '42'}, 'all'),
+        ):
+            with self.subTest(values=values, choice=choice):
+                with self.assertRaises(ConfigError):
+                    plan_legacy_share_policy(values, choice)
+
+    def test_rejects_ambiguous_values(self):
+        from recovery_config import validate_share_policy
+        for values in (
+            {'SHARE_MIME_POLICY': ''}, {'SHARE_MIME_POLICY': 'allowlist'},
+            {'SHARE_MIME_POLICY': 'all', 'ALLOWED_SHARE_MIME_TYPES': 'text/plain'},
+            {'ALLOWED_SHARE_MIME_TYPES': ''}, {'ALLOWED_SHARE_MIME_TYPES': 'text/plain,'},
+            {'ALLOWED_SHARE_MIME_TYPES': 'text/*'}, {'ALLOWED_SHARE_MIME_TYPES': 'text/plain;x=y'},
+            {'ALLOWED_SHARE_MIME_TYPES': 'text/plain\t'}, {'MAX_SHARE_SIZE': ''},
+            {'MAX_SHARE_SIZE': '-1'}, {'MAX_SHARE_SIZE': '9007199254740992'},
+            {'MAX_PUBLIC_ARCHIVE_BYTES': '0'}, {'MAX_PUBLIC_ARCHIVE_BYTES': '1e9'},
+            {'MAX_PUBLIC_ARCHIVE_BYTES': '٠١'},
+        ):
+            with self.subTest(values=values), self.assertRaises(ConfigError):
+                validate_share_policy(values)
+
+    def test_restore_checks_capability_and_policy_without_overwriting_target(self):
+        from recovery_config import check_share_policy_restore
+        restrictive = {'version': 1, 'configuration': {
+            'SHARE_MIME_POLICY': 'allowlist', 'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            'MAX_SHARE_SIZE': '104857600', 'MAX_PUBLIC_ARCHIVE_BYTES': '200000000',
+        }}
+        backup = {'format_version': '2', 'share_policy': restrictive}
+        check_share_policy_restore(backup, restrictive)
+        with self.assertRaises(ConfigError):
+            check_share_policy_restore(backup, {'version': 1, 'configuration': {}})
+        with self.assertRaises(ConfigError):
+            check_share_policy_restore(backup, {'version': 0, 'configuration': {}})
+        with self.assertRaises(ConfigError):
+            check_share_policy_restore({'format_version': '2'}, restrictive)
+        with self.assertRaises(ConfigError):
+            check_share_policy_restore({'format_version': '1'}, restrictive)
+        check_share_policy_restore({'format_version': '1'}, {'version': 0, 'configuration': {}})
+
+
 class Contract(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir='/private/tmp')
@@ -87,6 +193,28 @@ class Contract(unittest.TestCase):
         for key, value in self.values.items(): self.assertEqual(config[key], value)
         self.values['UPLOAD_SSD_ENABLED'] = 'true'
         self.write(); self.rejected()
+
+    def test_share_policy_source_preserves_absence_and_refuses_overrides(self):
+        for key in ('SHARE_MIME_POLICY', 'MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES'):
+            self.assertNotIn(key, self.load())
+        self.rejected(SHARE_MIME_POLICY='all')
+        self.values.update(SHARE_MIME_POLICY='allowlist',
+                           ALLOWED_SHARE_MIME_TYPES="'application/x-fixture$+json, text/plain '",
+                           MAX_PUBLIC_ARCHIVE_BYTES='0053687091200')
+        self.write()
+        config = self.load()
+        self.assertEqual(config['ALLOWED_SHARE_MIME_TYPES'], 'application/x-fixture$+json, text/plain ')
+        self.assertEqual(config['MAX_PUBLIC_ARCHIVE_BYTES'], '0053687091200')
+        self.rejected(ALLOWED_SHARE_MIME_TYPES='text/plain')
+        for field in ('MAX_SHARE_SIZE', 'MAX_PUBLIC_ARCHIVE_BYTES'):
+            previous = self.values.get(field)
+            self.values[field] = ''
+            self.write()
+            self.rejected()
+            if previous is None:
+                del self.values[field]
+            else:
+                self.values[field] = previous
 
     def test_identifier_and_absolute_compose_validation(self):
         self.rejected(DB_NAME="db';SELECT")

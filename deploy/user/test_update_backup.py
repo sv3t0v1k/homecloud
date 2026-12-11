@@ -33,7 +33,8 @@ def put(directory, name, data):
     return path
 
 
-def write_backup(directory, identity=IDENTITY):
+def write_backup(directory, identity=IDENTITY, *,
+                 format_version='1', share_policy=None):
     db_name = f'homecloud_db_{BACKUP_ID}.sql.gz'
     storage_name = f'homecloud_storage_{BACKUP_ID}.tar.gz'
     db = b'database backup bytes'
@@ -43,7 +44,8 @@ def write_backup(directory, identity=IDENTITY):
     meta = f'homecloud_{BACKUP_ID}.meta'
     sidecar = meta + '.sha256'
     payload = json.dumps({
-        'format_version': '1', 'backup_id': BACKUP_ID,
+        'format_version': format_version, 'backup_id': BACKUP_ID,
+        **({'share_policy': share_policy} if share_policy is not None else {}),
         'db_dump': db_name, 'db_dump_size': len(db),
         'db_dump_sha256': hashlib.sha256(db).hexdigest(),
         'storage_archive': storage_name, 'storage_archive_size': len(storage),
@@ -225,6 +227,32 @@ class CheckpointTest(unittest.TestCase):
         os.link(self.directory / receipt['db_dump'], self.directory / 'alias')
         with self.assertRaises(backup.CheckpointError):
             backup.verify_backup(self.directory, BACKUP_ID, IDENTITY)
+
+    def test_checkpoint_v2_policy(self):
+        policy = {'version': 1, 'configuration': {
+            'SHARE_MIME_POLICY': 'allowlist',
+            'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+        }}
+        write_backup(self.directory, format_version='2', share_policy=policy)
+        metadata = backup.verify_backup(self.directory, BACKUP_ID, IDENTITY)
+        backup.check_checkpoint_policy(metadata, {'share_policy': policy})
+
+        with self.assertRaises(backup.CheckpointError):
+            backup.check_checkpoint_policy(metadata, {
+                'share_policy': {'version': 1, 'configuration': {}},
+            })
+
+        for version, value in (
+            ('2', None),
+            ('2', {'version': 1, 'configuration': {'MAX_SHARE_SIZE': ''}}),
+            ('1', policy),
+            ('3', policy),
+        ):
+            with self.subTest(version=version, policy=value):
+                write_backup(self.directory, format_version=version,
+                             share_policy=value)
+                with self.assertRaises(backup.CheckpointError):
+                    backup.verify_backup(self.directory, BACKUP_ID, IDENTITY)
 
     def test_backup_receipt_alone_cannot_authorize_marker_removal(self):
         write_backup(self.directory)

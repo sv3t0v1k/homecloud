@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the real restore schema gate without stopping services or writing data."""
 import os
+import json
 import re
 import sys
 from pathlib import Path
@@ -26,33 +27,43 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 35:
-        raise AssertionError('Expected 35 source migrations')
-    if rows[-5] != '1792831300000:FileCopyAdmission1792831300000':
+    if len(rows) != 38:
+        raise AssertionError('Expected 38 source migrations')
+    if rows[-8] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
-    if rows[-4] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
+    if rows[-7] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
         raise AssertionError('Unexpected admin migration')
-    if rows[-3] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
+    if rows[-6] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
         raise AssertionError('Unexpected session migration')
-    if rows[-2] != '1792831600000:NormalizeUserEmails1792831600000':
+    if rows[-5] != '1792831600000:NormalizeUserEmails1792831600000':
         raise AssertionError('Unexpected email migration')
-    if rows[-1] != '1792831700000:UserDeletionCleanup1792831700000':
+    if rows[-4] != '1792831700000:UserDeletionCleanup1792831700000':
         raise AssertionError('Unexpected user deletion migration')
+    if rows[-3] != '1792831800000:PreviewContentIdentity1792831800000':
+        raise AssertionError('Unexpected preview identity migration')
+    if rows[-2] != '1792831900000:CreateViewerCapabilities1792831900000':
+        raise AssertionError('Unexpected viewer capability migration')
+    if rows[-1] != '1792832000000:BindViewerAuthFamilies1792832000000':
+        raise AssertionError('Unexpected viewer auth-family migration')
     return rows
 
+PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
+
 CURRENT_MIGRATIONS = [] if BASELINE else source_migrations()
-HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
-COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-4]
-ADMIN_MIGRATIONS = CURRENT_MIGRATIONS[:-3]
-SESSION_MIGRATIONS = CURRENT_MIGRATIONS[:-2]
+HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-8]
+COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-7]
+ADMIN_MIGRATIONS = CURRENT_MIGRATIONS[:-6]
+SESSION_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
 COPY_EXTRA = {'file_copy_admission', 'file_copy_operations'}
 DELETION_EXTRA = {'user_deletion_operations'}
 COPY_TABLES = CORE | CURRENT_EXTRA | COPY_EXTRA
-CURRENT_TABLES = COPY_TABLES | DELETION_EXTRA
+PREVIEW_TABLES = COPY_TABLES | DELETION_EXTRA
+CURRENT_TABLES = PREVIEW_TABLES | {'viewer_capabilities'}
 
 class RestoreSchema(unittest.TestCase):
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
-             migrations=None, missing_columns='', pending=False):
+             migrations=None, missing_columns='', pending=False, trigger_count=6,
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -64,15 +75,27 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                CURRENT_MIGRATIONS if len(tables) == 18
+                CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),
                    TEST_COUNT=str(len(tables) if count is None else count),
                    TEST_QUERY_FAIL='1' if query_fail else '0', TEST_VIEWS=' '.join(views),
                    TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
-                   TEST_MIGRATIONS='\n'.join(migrations),
-                   TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0')
+                   TEST_MIGRATIONS=json.dumps([
+                       len(migrations) if inventory_count is None else inventory_count,
+                       [row.split(':', 1) for row in migrations]
+                   ]),
+                   TEST_VIEWER_EMPTY='t' if viewer_empty else 'f',
+                   TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
+                   TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
+                    TEST_PREVIEW_CATALOG=PREVIEW_CATALOG.replace(
+                        'triggers:6:', f'triggers:{trigger_count}:'
+                    ).replace(
+                        catalog_failure + ':', catalog_failure + ':invalid:'
+                    ) if catalog_failure else PREVIEW_CATALOG.replace(
+                        'triggers:6:', f'triggers:{trigger_count}:'
+                    ))
         script = '''set -euo pipefail
 DB_USER=fixture
 DB_NAME=fixture
@@ -100,8 +123,11 @@ validation_psql() {
         done
       fi ;;
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
+    *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*) printf '%s\n' "$TEST_VIEWER_CATALOG" ;;
+    *"SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)"*) printf '%s\n' "$TEST_VIEWER_EMPTY" ;;
     *"SELECT count(*) FROM users"*) printf '0\\n' ;;
-    *"SELECT timestamp::text"*) printf '%s\\n' "$TEST_MIGRATIONS" ;;
+    *"SELECT jsonb_build_array(count(*)"*) printf '%s\\n' "$TEST_MIGRATIONS" ;;
+    *"WITH column_catalog AS"*) printf '%s\\n' "$TEST_PREVIEW_CATALOG" ;;
     *"FROM public."*"WHERE false"*)
       [[ "$*" != *"FROM public.$TEST_MISSING_COLUMNS WHERE false"* || -z "$TEST_MISSING_COLUMNS" ]] ;;
     "compose up -d") printf 'RECOVERY_START\\n' ;;
@@ -110,6 +136,31 @@ validation_psql() {
 }
 '''
         return subprocess.run(['bash','-c',script + block],env=env,text=True,capture_output=True)
+
+    def test_viewer_data_cannot_be_restored(self):
+        for current in (False, True):
+            result = self.gate(CURRENT_TABLES, current=current, viewer_empty=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Viewer capabilities must be empty', result.stderr)
+
+    def test_rejects_malformed_viewer_schema_and_wrong_table_inventory(self):
+        wrong_catalog = self.gate(CURRENT_TABLES, viewer_catalog=False)
+        self.assertNotEqual(wrong_catalog.returncode, 0)
+        self.assertIn('viewer capability catalog differs', wrong_catalog.stderr)
+        self.assertNotEqual(self.gate(PREVIEW_TABLES, migrations=CURRENT_MIGRATIONS).returncode, 0)
+
+    def test_accepts_previous_preview_schema_only_before_migration(self):
+        previous = CURRENT_MIGRATIONS[:-2]
+        self.assertEqual(self.gate(PREVIEW_TABLES, migrations=previous).returncode, 0)
+        self.assertNotEqual(self.gate(PREVIEW_TABLES, migrations=previous, current=True).returncode, 0)
+
+    def test_requires_auth_family_migration_for_current_viewer_schema(self):
+        legacy_viewer = CURRENT_MIGRATIONS[:-1]
+        result = self.gate(CURRENT_TABLES, migrations=legacy_viewer)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=legacy_viewer, current=True).returncode, 0)
+        result = self.gate(CURRENT_TABLES, current=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_known_schema_generations(self):
         for extra in [set(), {'upload_chunks'}, {'upload_chunks', 'download_capabilities'}, {'upload_chunks', 'download_capabilities', 'storage_locations'}, {'upload_chunks', 'download_capabilities', 'storage_locations', 'upload_workspaces'}]:
@@ -129,7 +180,7 @@ validation_psql() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.gate(tables, current=True).returncode, 0)
 
-    def test_current_seventeen_table_schema(self):
+    def test_current_nineteen_table_schema(self):
         for current in (False, True):
             with self.subTest(current=current):
                 result = self.gate(CURRENT_TABLES, current=current)
@@ -145,6 +196,66 @@ validation_psql() {
                     self.gate(CURRENT_TABLES, current=True,
                               missing_columns=table).returncode, 0
                 )
+
+    def test_previous_user_deletion_schema_only_allowed_before_migration(self):
+        old = CURRENT_MIGRATIONS[:-3]
+        self.assertEqual(
+            self.gate(PREVIEW_TABLES, migrations=old).returncode, 0
+        )
+        self.assertNotEqual(
+            self.gate(PREVIEW_TABLES, migrations=old, current=True).returncode, 0
+        )
+
+    def test_preview_schema_requires_identity_and_visibility(self):
+        for table in ('files', 'users'):
+            for current in (False, True):
+                with self.subTest(table=table, current=current):
+                    self.assertNotEqual(
+                        self.gate(CURRENT_TABLES, current=current,
+                                  missing_columns=table).returncode, 0
+                    )
+
+    def test_preview_schema_requires_all_six_triggers(self):
+        for count in (0, 5, 7):
+            for current in (False, True):
+                with self.subTest(count=count, current=current):
+                    result = self.gate(CURRENT_TABLES, current=current,
+                                       trigger_count=count)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('preview catalog differs', result.stderr)
+
+    def test_preview_catalog_requires_exact_definitions(self):
+        for category in ('columns', 'functions', 'triggers'):
+            for current in (False, True):
+                with self.subTest(category=category, current=current):
+                    result = self.gate(
+                        CURRENT_TABLES, current=current,
+                        catalog_failure=category,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('preview catalog differs', result.stderr)
+
+    def test_migration_inventory_rejects_embedded_newline(self):
+        forged = CURRENT_MIGRATIONS[:-2] + [
+            CURRENT_MIGRATIONS[-2] + '\n' + CURRENT_MIGRATIONS[-1]
+        ]
+        for current in (False, True):
+            with self.subTest(current=current):
+                result = self.gate(
+                    CURRENT_TABLES, current=current, migrations=forged,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('migration set differs', result.stderr)
+
+    def test_migration_inventory_requires_physical_record_count(self):
+        for count in (37, 39):
+            with self.subTest(count=count):
+                result = self.gate(
+                    CURRENT_TABLES, current=True,
+                    inventory_count=count,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('migration set differs', result.stderr)
 
     def test_current_copy_migration_inventory(self):
         for migrations in (
@@ -242,7 +353,9 @@ validation_psql() {
         current = source.index('validate_restored_database current', migration)
         reconciliation = source.index('echo "[6/6] Reconciling DB and storage..."', migration)
         self.assertLess(migration, current)
-        self.assertLess(current, reconciliation)
+        reset = source.index('clear_restored_viewer_auth_families', current)
+        self.assertLess(current, reset)
+        self.assertLess(reset, reconciliation)
 
     def test_unknown_schema_never_restarts_writers(self):
         result = self.gate(CORE | {'unexpected'}, count=12)

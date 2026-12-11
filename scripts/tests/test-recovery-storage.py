@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """D1 storage identity fixtures. Docker is mocked; no daemon is accessed."""
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -58,7 +59,7 @@ class StorageFixtures(unittest.TestCase):
         self.cid = 'a' * 64
         self.hash = 'config-fixture-hash'
         self.config = {'name':'hc-fixture', 'services':{'backend':{'image':'fixture-image','volumes':[{'type':'volume','source':'storage_data','target':'/storage'}]}}, 'volumes':{'storage_data':{'name':'existing-external-storage','external':True}}}
-        self.container = {'Id':self.cid,'Image':'sha256:' + 'c'*64,'Config':{'Labels':{'com.docker.compose.project':'hc-fixture','com.docker.compose.service':'backend','com.docker.compose.oneoff':'False','com.docker.compose.config-hash':self.hash}}, 'Mounts':[{'Type':'volume','Name':'existing-external-storage','Source':'/daemon/volumes/fixture/_data','Destination':'/storage','Driver':'local','RW':True}]}
+        self.container = {'Id':self.cid,'Image':'sha256:' + 'c'*64,'Config':{'Env':[],'Labels':{'com.docker.compose.project':'hc-fixture','com.docker.compose.service':'backend','com.docker.compose.oneoff':'False','com.docker.compose.config-hash':self.hash}}, 'Mounts':[{'Type':'volume','Name':'existing-external-storage','Source':'/daemon/volumes/fixture/_data','Destination':'/storage','Driver':'local','RW':True}]}
         self.volume = {'Name':'existing-external-storage','Mountpoint':'/daemon/volumes/fixture/_data','Driver':'local','CreatedAt':'fixture-generation-1','Labels':{}}
         self.image = {'Id':'sha256:' + 'c'*64, 'Config':{'Volumes':None}}
         self.ids = self.cid
@@ -89,6 +90,99 @@ class StorageFixtures(unittest.TestCase):
         self.config['services']['backend']['volumes'] = [{'type':'bind','source':self.path,'target':target}]
         self.container['Mounts'] = [{'Type':'bind','Source':self.path,'Destination':target,'RW':True}]
         os.environ['STORAGE_PATH'] = target
+    def test_share_policy_is_bound_to_source_compose_container_and_image(self):
+        self.image['Config']['Labels'] = {'io.homecloud.share-policy': '1'}
+        values = {
+            'SHARE_MIME_POLICY': 'allowlist', 'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            'MAX_SHARE_SIZE': '42', 'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+        }
+        backend = self.config['services']['backend']
+        backend['environment'] = dict(values)
+        self.container['Config']['Env'] = [key + '=' + value for key, value in values.items()]
+        with patch.dict(os.environ, values):
+            snapshot = storage.resolve_storage()
+            self.assertEqual(snapshot['share_policy'], {'version': 1, 'configuration': values})
+            for bad in (None, '', 'text/html'):
+                backend['environment']['ALLOWED_SHARE_MIME_TYPES'] = bad
+                with self.assertRaises(storage.StorageError):
+                    storage.checked_storage(snapshot)
+            backend['environment'] = dict(values)
+            self.container['Config']['Env'].append('MAX_SHARE_SIZE=42')
+            with self.assertRaises(storage.StorageError):
+                storage.checked_storage(snapshot)
+            self.container['Config']['Env'].pop()
+            self.image['Config']['Labels'].clear()
+            with self.assertRaises(ValueError):
+                storage.checked_storage(snapshot)
+
+    def test_restore_policy_checks_metadata_integrity_and_rechecks_installed_environment(self):
+        self.image['Config']['Labels'] = {'io.homecloud.share-policy': '1'}
+        backend = self.config['services']['backend']
+        backend['environment'] = {'MAX_SHARE_SIZE': None}
+        snapshot = storage.resolve_storage()
+        self.assertEqual(snapshot['share_policy'], {'version': 1, 'configuration': {}})
+        meta = Path(self.path) / 'archive.meta'
+        def write(raw):
+            meta.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+        digest = write(json.dumps({'format_version': '2', 'share_policy': snapshot['share_policy']}).encode())
+        storage.verify_restore_share_policy(meta, digest, snapshot)
+        with self.assertRaises(storage.StorageError):
+            storage.verify_restore_share_policy(meta, '0' * 64, snapshot)
+        duplicate = write(b'{"format_version":"1","format_version":"2","share_policy":{"version":1,"configuration":{}}}')
+        with self.assertRaises(storage.StorageError):
+            storage.verify_restore_share_policy(meta, duplicate, snapshot)
+        self.container['Config']['Env'] = ['SHARE_MIME_POLICY=allowlist']
+        with self.assertRaises(storage.StorageError):
+            storage.verify_restore_share_policy(meta, digest, snapshot)
+
+    def test_resolve_storage_accepts_unset_docker_policy(self):
+        values = {'SHARE_MIME_POLICY': 'all'}
+
+        self.image['Config']['Labels'] = {
+            'io.homecloud.share-policy': '1',
+        }
+        backend = self.config['services']['backend']
+        backend['environment'] = {
+            'SHARE_MIME_POLICY': 'all',
+            'ALLOWED_SHARE_MIME_TYPES': None,
+            'MAX_SHARE_SIZE': None,
+            'MAX_PUBLIC_ARCHIVE_BYTES': None,
+        }
+        self.container['Config']['Env'] = [
+            'SHARE_MIME_POLICY=all',
+            'ALLOWED_SHARE_MIME_TYPES',
+            'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+        ]
+
+        clean = {
+            key: value for key, value in os.environ.items()
+            if key not in storage.SHARE_POLICY_KEYS
+        }
+        clean.update(values)
+
+        with patch.dict(os.environ, clean, clear=True):
+            snapshot = storage.resolve_storage()
+            self.assertEqual(
+                snapshot['share_policy'],
+                {'version': 1, 'configuration': values},
+            )
+            self.assertEqual(
+                storage.checked_storage(snapshot),
+                snapshot,
+            )
+
+            self.container['Config']['Env'].append(
+                'MAX_PUBLIC_ARCHIVE_BYTES'
+            )
+
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                'ambiguous installed share policy',
+            ):
+                storage.checked_storage(snapshot)
+
     def test_external_volume_name_and_read_only_archive(self):
         snapshot = storage.resolve_storage()
         self.assertEqual(snapshot['name'], 'existing-external-storage')
@@ -237,5 +331,203 @@ class ReconciliationFixtures(unittest.TestCase):
         for output in ('not-size /storage/object\n','4 /other/object\n','unparseable\n'):
             self.run_output=output
             with self.assertRaises(storage.StorageError): reconcile.list_storage_files(storage.resolve_storage(),'fixture-image')
+
+
+
+@unittest.skipIf(BASELINE, 'green policy fixtures only')
+class SharePolicyEnvironmentFixtures(unittest.TestCase):
+
+    keys = (
+        'SHARE_MIME_POLICY',
+        'ALLOWED_SHARE_MIME_TYPES',
+        'MAX_SHARE_SIZE',
+        'MAX_PUBLIC_ARCHIVE_BYTES',
+    )
+
+    values = {
+        'SHARE_MIME_POLICY': 'allowlist',
+        'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+        'MAX_SHARE_SIZE': '42',
+        'MAX_PUBLIC_ARCHIVE_BYTES': '84',
+    }
+
+    def observe(self, entries, source=None, declared=None,
+                capability='1'):
+        source = {} if source is None else source
+        declared = dict(source) if declared is None else declared
+        labels = (
+            {} if capability is None else
+            {'io.homecloud.share-policy': capability}
+        )
+
+        with patch.dict(os.environ, source, clear=True):
+            return storage.backend_share_policy(
+                {'environment': declared},
+                {'Env': entries},
+                {'Labels': labels},
+            )
+
+    def test_real_docker_unset_optional_keys(self):
+        expected = {'SHARE_MIME_POLICY': 'all'}
+        entries = [
+            'SHARE_MIME_POLICY=all',
+            'ALLOWED_SHARE_MIME_TYPES',
+            'MAX_SHARE_SIZE',
+            'MAX_PUBLIC_ARCHIVE_BYTES',
+        ]
+        declared = {
+            key: expected.get(key)
+            for key in self.keys
+        }
+
+        self.assertEqual(
+            self.observe(entries, expected, declared),
+            {'version': 1, 'configuration': expected},
+        )
+
+    def test_all_four_values_preserved(self):
+        entries = [
+            key + '=' + value
+            for key, value in self.values.items()
+        ]
+
+        self.assertEqual(
+            self.observe(entries, self.values),
+            {'version': 1, 'configuration': self.values},
+        )
+
+    def test_all_four_unset(self):
+        self.assertEqual(
+            self.observe(
+                list(self.keys),
+                declared=dict.fromkeys(self.keys),
+            ),
+            {'version': 1, 'configuration': {}},
+        )
+
+    def test_empty_list_is_valid(self):
+        self.assertEqual(
+            self.observe([]),
+            {'version': 1, 'configuration': {}},
+        )
+
+    def test_explicit_empty_is_not_absent(self):
+        for key in self.keys:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    storage.StorageError,
+                    'source, Compose and installed share policy differ',
+                ):
+                    self.observe([key + '='])
+
+                # Equal empty values must reach the policy validator.
+                with self.assertRaises(ValueError) as error:
+                    self.observe(
+                        [key + '='],
+                        {key: ''},
+                    )
+
+                self.assertNotIsInstance(
+                    error.exception,
+                    storage.StorageError,
+                )
+
+    def test_every_duplicate_combination_rejected(self):
+        for key in self.keys:
+            for entries in (
+                [key, key],
+                [key, key + '=value'],
+                [key + '=value', key],
+                [key, key + '='],
+                [key + '=', key],
+                [key + '=', key + '='],
+                [key + '=value', key + '=value'],
+                [key + '=first', key + '=second'],
+            ):
+                with self.subTest(entries=entries):
+                    with self.assertRaisesRegex(
+                        storage.StorageError,
+                        'ambiguous installed share policy',
+                    ):
+                        self.observe(entries)
+
+    def test_invalid_environment_shapes_rejected(self):
+        for entries in (
+            None, {}, False, True, 0, 42,
+            '', 'KEY=value', [None], [False],
+            [{}], [[]], [42],
+        ):
+            with self.subTest(entries=entries):
+                with self.assertRaisesRegex(
+                    storage.StorageError,
+                    'invalid installed environment for share policy',
+                ):
+                    self.observe(entries)
+
+    def test_missing_environment_rejected(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(
+                storage.StorageError,
+                'invalid installed environment for share policy',
+            ):
+                storage.backend_share_policy({}, {}, {})
+
+    def test_unset_expected_key_rejected(self):
+        for missing in self.keys:
+            entries = [
+                key if key == missing else
+                key + '=' + value
+                for key, value in self.values.items()
+            ]
+            with self.subTest(missing=missing):
+                with self.assertRaisesRegex(
+                    storage.StorageError,
+                    'source, Compose and installed share policy differ',
+                ):
+                    self.observe(entries, self.values)
+
+    def test_compose_policy_mismatch_rejected(self):
+        entries = [
+            key + '=' + value
+            for key, value in self.values.items()
+        ]
+        for missing in self.keys:
+            declared = dict(self.values)
+            declared.pop(missing)
+
+            with self.subTest(missing=missing):
+                with self.assertRaisesRegex(
+                    storage.StorageError,
+                    'source, Compose and installed share policy differ',
+                ):
+                    self.observe(
+                        entries, self.values, declared,
+                    )
+
+    def test_image_capability_is_not_bypassed(self):
+        values = {'SHARE_MIME_POLICY': 'all'}
+
+        with self.assertRaisesRegex(
+            ValueError,
+            'backend image does not support configured share policy',
+        ):
+            self.observe(
+                ['SHARE_MIME_POLICY=all'],
+                values,
+                capability=None,
+            )
+
+        with self.assertRaisesRegex(
+            storage.StorageError,
+            'unsupported backend share policy capability',
+        ):
+            self.observe([], capability='2')
+
+    def test_legacy_empty_policy_remains_compatible(self):
+        self.assertEqual(
+            self.observe([], capability=None),
+            {'version': 0, 'configuration': {}},
+        )
+
 
 if __name__=='__main__': unittest.main()

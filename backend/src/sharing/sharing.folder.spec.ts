@@ -14,6 +14,7 @@ describe("SharingService — scoped folder sharing", () => {
     id: 1,
     token: "folder-token",
     fileId: 900,
+    isFolder: true,
     userId: 7,
     isActive: true,
     expiresAt: null,
@@ -24,6 +25,7 @@ describe("SharingService — scoped folder sharing", () => {
       userId: 7,
       isFolder: true,
       isDeleted: false,
+      parentId: null,
     }),
     user: Object.assign(new UserEntity(), { id: 7, isActive: true }),
   });
@@ -31,15 +33,30 @@ describe("SharingService — scoped folder sharing", () => {
   beforeEach(() => {
     shares = { findOne: jest.fn(), query: jest.fn(), createQueryBuilder: jest.fn() };
     files = { findOne: jest.fn(), query: jest.fn() };
+    shares.manager = {
+      transaction: async (run: (manager: unknown) => Promise<unknown>) => run({
+        query: async (sql: string, args: number[]) => {
+          if (sql.includes("AS live")) return [{ live: true }];
+          if (sql.includes("AS visible")) return [{ visible: args[1] !== 99 }];
+          if (sql.startsWith("SELECT id FROM")) return [{ id: 40 }];
+          if (sql.includes("AS children")) return files.query(sql, args);
+          return [];
+        },
+        findOne: async (entity: unknown) => {
+          const share = await shares.findOne();
+          return entity === ShareLinkEntity ? share : share.file;
+        },
+      }),
+    };
     service = new SharingService(shares, files, { findOne: jest.fn() } as any, new ConfigService(), { ensureWithinStorageRoot: (p: string) => p } as any);
     shares.findOne.mockResolvedValue(folderShare());
   });
 
   it("lists only fields returned by the scoped children query and paginates", async () => {
     files.query.mockResolvedValueOnce([
-      { id: 41, name: "Docs", kind: "folder", size: null, mimeType: null, __parentAllowed: 40 },
-      { id: 51, name: "a.txt", kind: "file", size: "5", mimeType: "text/plain", __parentAllowed: 40 },
-      { id: 52, name: "b.txt", kind: "file", size: "6", mimeType: "text/plain", __parentAllowed: 40 },
+      { id: 41, name: "Docs", kind: "folder", size: null, mimeType: null },
+      { id: 51, name: "a.txt", kind: "file", size: "5", mimeType: "text/plain" },
+      { id: 52, name: "b.txt", kind: "file", size: "6", mimeType: "text/plain" },
     ]);
 
     await expect(service.listSharedChildren("folder-token", { limit: 2, offset: 0 })).resolves.toEqual({
@@ -52,7 +69,7 @@ describe("SharingService — scoped folder sharing", () => {
       offset: 0,
       hasMore: true,
     });
-    expect(files.query.mock.calls[0][1]).toEqual([40, 7, 40, 3, 0, "folder-token"]);
+    expect(files.query.mock.calls[0][1]).toEqual([40, 7, 3, 0]);
   });
 
   it("fails closed for a same-owner folder outside the shared subtree", async () => {
@@ -64,6 +81,7 @@ describe("SharingService — scoped folder sharing", () => {
 
   it("rejects children listing for an ordinary file share", async () => {
     const share = folderShare();
+    share.isFolder = false;
     share.file.isFolder = false;
     share.file.folderId = null;
     shares.findOne.mockResolvedValue(share);

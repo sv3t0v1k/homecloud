@@ -5,6 +5,7 @@ import rateLimit, { RateLimitExceededEventHandler } from "express-rate-limit";
 import { ConfigService } from "@nestjs/config";
 import { NextFunction, Request, Response } from "express";
 import { clientIp } from "./trusted-proxy";
+import { createViewerRequestBudget } from "./viewer-rate-limit";
 import * as crypto from "crypto";
 import { isIP } from "node:net";
 import { JwtService } from "@nestjs/jwt";
@@ -383,12 +384,27 @@ export function applySecurityMiddleware(
     next();
   });
 
+  // The mounted prefix uses Express's route matching, including case aliases.
+  const consumeViewerBudget = createViewerRequestBudget();
+  const admittedViewerRequests = new WeakSet<Request>();
+  app.use("/api/v1/viewer", (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    const retryAfter = consumeViewerBudget(thumbnailClientKey(req));
+    if (retryAfter > 0) {
+      res.setHeader("Retry-After", String(retryAfter));
+      res.status(429).json({ statusCode: 429, message: "Too many viewer requests" });
+      return;
+    }
+    admittedViewerRequests.add(req);
+    next();
+  });
+
   app.use(
     "/api/v1",
     rateLimit({
       ...getGlobalRateLimitOptions(),
       skip: (req: Request) =>
-        hasVerifiedTransfer(req) || isThumbnailRequest(req),
+        hasVerifiedTransfer(req) || isThumbnailRequest(req) || admittedViewerRequests.has(req),
     }),
   );
 

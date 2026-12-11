@@ -90,6 +90,34 @@ describe("operator storage bindings and identity fail closed", () => {
     expect(() => make(binding).approved(LEGACY_STORAGE_ID, "wrong")).toThrow();
     expect(() => make(binding).approved(otherId)).toThrow();
   });
+  it("exports only an already enrolled storage fingerprint", () => {
+    const registry = make(binding);
+
+    expect(() => registry.pinnedFingerprint(binding.id))
+      .toThrow("has not been pinned");
+
+    registry.assertAccess(binding.id);
+
+    const fingerprint = registry.pinnedFingerprint(binding.id);
+    expect(fingerprint).not.toHaveLength(0);
+
+    const read = jest.spyOn(fs, "readFileSync");
+    read.mockClear();
+
+    try {
+      expect(registry.pinnedFingerprint(binding.id))
+        .toBe(fingerprint);
+
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+
+    registry.close();
+
+    expect(() => registry.pinnedFingerprint(binding.id)).toThrow();
+  });
+
   it("pins root/marker/mount and performs actual exclusive fd write/read/sync/cleanup diagnostic", () => {
     const registry = make(binding);
     const before = fs.readdirSync(root);

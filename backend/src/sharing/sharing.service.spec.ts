@@ -38,6 +38,31 @@ describe("SharingService - Authorization Boundary", () => {
       }),
     };
 
+    mockShareLinkRepository.manager = {
+      transaction: async (run: (manager: unknown) => Promise<unknown>) => run({
+        query: jest.fn(async (sql: string) => {
+          if (sql.includes("AS live")) {
+            const share = await mockShareLinkRepository.findOne();
+            return [{ live: share?.expiresAt == null || share.expiresAt.getTime() > Date.now() }];
+          }
+          if (sql.includes('SELECT id FROM users')) return [{ id: 1 }];
+          if (sql.includes('SELECT id FROM folders')) return [{ id: 10 }];
+          if (sql.includes('AS visible')) return [{ visible: true }];
+          return [];
+        }),
+        findOne: async (entity: unknown, options: { where: { userId: number } }) => {
+          if (entity === ShareLinkEntity) return mockShareLinkRepository.findOne(options);
+          const file: FileEntity | null = await mockFileRepository.findOne(options);
+          if (!file || file.isDeleted !== false || file.userId !== options.where.userId) return null;
+          return { ...file, parentId: file.parentId ?? null };
+        },
+        withRepository: () => mockUserRepository,
+        getRepository: () => mockShareLinkRepository,
+      }),
+    };
+    mockUserRepository.findOne.mockResolvedValue({ id: 1, isActive: true });
+    mockFileRepository.findOne.mockImplementation(async () => (await mockShareLinkRepository.findOne())?.file);
+    mockShareLinkRepository.save.mockImplementation((value: unknown) => value);
     service = new SharingService(
       mockShareLinkRepository,
       mockFileRepository,
@@ -71,7 +96,8 @@ describe("SharingService - Authorization Boundary", () => {
   function validShare(): ShareLinkEntity {
     return Object.assign(new ShareLinkEntity(), {
       token: "tok", isActive: true, expiresAt: null, fileId: 1, userId: 1,
-      file: Object.assign(new FileEntity(), { id: 1, userId: 1, isDeleted: false }),
+      isFolder: false,
+      file: Object.assign(new FileEntity(), { id: 1, userId: 1, isDeleted: false, isFolder: false, parentId: null }),
       user: Object.assign(new UserEntity(), { id: 1, isActive: true }),
     });
   }
@@ -100,7 +126,7 @@ describe("SharingService - Authorization Boundary", () => {
       share.expiresAt = new Date(Date.now() + 60_000);
       share.password = await bcrypt.hash("secret", 4);
       mockShareLinkRepository.findOne.mockResolvedValue(share);
-      await expect(service.findShareByToken("tok")).resolves.toBe(share);
+      await expect(service.findShareByToken("tok")).resolves.toMatchObject(share);
       makeQb([{ failedAttempts: 0, lockedUntil: null }]);
       makeQb([{ failedAttempts: 0, lockedUntil: null }]);
       await expect(service.verifySharePassword("tok", "secret")).resolves.toBe(true);
@@ -112,7 +138,7 @@ describe("SharingService - Authorization Boundary", () => {
     it("defaults write access off and permits it only for folder shares", async () => {
       const user = { id: 1, isActive: true };
       mockUserRepository.findOne.mockResolvedValue(user);
-      mockFileRepository.findOne.mockResolvedValue({ id: 10, userId: 1, isDeleted: false, isFolder: true });
+      mockFileRepository.findOne.mockResolvedValue({ id: 10, userId: 1, isDeleted: false, isFolder: true, folderId: 10 });
       mockShareLinkRepository.create.mockImplementation((value: unknown) => value);
       mockShareLinkRepository.save.mockImplementation((value: unknown) => value);
       await service.createShareLink(1, 10, {});
@@ -160,7 +186,8 @@ describe("SharingService - Authorization Boundary", () => {
       const result = await service.createShareLink(1, 1, {});
       expect(result).toBeDefined();
       expect(mockFileRepository.findOne).toHaveBeenCalledWith({
-        where: { id: 1, userId: 1 },
+        where: { id: 1, userId: 1, isDeleted: false },
+        lock: { mode: "pessimistic_read" },
       });
     });
 
@@ -171,7 +198,8 @@ describe("SharingService - Authorization Boundary", () => {
         NotFoundException,
       );
       expect(mockFileRepository.findOne).toHaveBeenCalledWith({
-        where: { id: 2, userId: 1 },
+        where: { id: 2, userId: 1, isDeleted: false },
+        lock: { mode: "pessimistic_read" },
       });
     });
 
@@ -182,7 +210,8 @@ describe("SharingService - Authorization Boundary", () => {
         NotFoundException,
       );
       expect(mockFileRepository.findOne).toHaveBeenCalledWith({
-        where: { id: 999, userId: 1 },
+        where: { id: 999, userId: 1, isDeleted: false },
+        lock: { mode: "pessimistic_read" },
       });
     });
 
@@ -335,7 +364,9 @@ describe("SharingService - Authorization Boundary", () => {
 
       await expect(service.verifySharePassword("tok", "secret")).resolves.toBe(true);
 
-      expect(mockShareLinkRepository.update).toHaveBeenCalledWith(share.id, {
+      expect(mockShareLinkRepository.update).toHaveBeenCalledWith(
+        expect.objectContaining({ id: share.id, password: share.password, failedAttempts: 3 }),
+        {
         failedAttempts: 0,
         lockedUntil: null,
       });
@@ -378,10 +409,10 @@ describe("SharingService - Authorization Boundary", () => {
       const lockedUntilSql = norm(setArg.lockedUntil());
 
       expect(failedAttemptsSql).toContain(
-        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= NOW() THEN 1 ELSE "failedAttempts" + 1 END`,
+        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= statement_timestamp() THEN 1 ELSE "failedAttempts" + 1 END`,
       );
       expect(lockedUntilSql).toContain(
-        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= NOW() THEN NULL WHEN "failedAttempts" + 1 >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE "lockedUntil" END`,
+        `CASE WHEN "lockedUntil" IS NOT NULL AND "lockedUntil" <= statement_timestamp() THEN NULL WHEN "failedAttempts" + 1 >= 5 THEN statement_timestamp() + INTERVAL '15 minutes' ELSE "lockedUntil" END`,
       );
     });
 
