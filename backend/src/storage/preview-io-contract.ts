@@ -14,6 +14,17 @@ export type PreviewIoInput = {
   mode: "media" | "text";
 };
 
+export type ViewerProbeInput = {
+  mode: "viewer";
+  placement: FilePlacement;
+  generation: string | null;
+};
+
+export type ViewerProbe = { identity: string; mimeType: string; size: number };
+export type ViewerProbeResult =
+  | ({ ok: true } & ViewerProbe)
+  | { ok: false; status: 404 | 413 | 415 | 503 };
+
 export type PreviewIoResult =
   | {
       ok: true;

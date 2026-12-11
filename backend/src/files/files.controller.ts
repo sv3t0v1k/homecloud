@@ -533,12 +533,7 @@ export async function streamOriginalDownload(
         ? streamFile(safePath, res, fd, 0, fileSize - 1)
         : streamFile(safePath, res, fd);
       streamOwnsDescriptor = true;
-      try {
-        stream.pipe(res);
-      } catch (error) {
-        stream.destroy();
-        throw error;
-      }
+      await pipeOriginalStream(stream, res, Boolean(policy));
       return;
     }
 
@@ -555,12 +550,7 @@ export async function streamOriginalDownload(
     policy?.monitor(res);
     const stream = streamFile(safePath, res, fd, start, end);
     streamOwnsDescriptor = true;
-    try {
-      stream.pipe(res);
-    } catch (error) {
-      stream.destroy();
-      throw error;
-    }
+    await pipeOriginalStream(stream, res, Boolean(policy));
   } catch (error) {
     // A dead HTTP connection has no recipient for an error response.
     if (!disconnected && !res.destroyed && !res.writableEnded) {
@@ -571,6 +561,18 @@ export async function streamOriginalDownload(
     if (!streamOwnsDescriptor && openedFd !== undefined) {
       fs.closeSync(openedFd);
     }
+  }
+}
+
+async function pipeOriginalStream(stream: fs.ReadStream, res: Response, waitForClose: boolean) {
+  const closed = waitForClose ? new Promise<void>(resolve => stream.once("close", resolve)) : undefined;
+  try {
+    stream.pipe(res);
+  } catch (error) {
+    stream.destroy();
+    throw error;
+  } finally {
+    await closed;
   }
 }
 

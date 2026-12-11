@@ -3,6 +3,7 @@ import {
   HttpStatus,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from "@nestjs/common";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -15,7 +16,6 @@ import { FileEntity } from "../entities/file.entity";
 import { FilesService } from "../files/files.service";
 import { StorageService } from "../storage/storage.service";
 import { viewerFingerprint } from "./viewer-content";
-import { inspectViewerOriginal } from "./viewer-media";
 
 export const VIEWER_TTL_MS = 15 * 60 * 1000;
 const MAX_USER_SESSIONS = 8;
@@ -56,19 +56,31 @@ export class ViewerService {
     private readonly db: DataSource,
   ) {}
 
-  async prepare(user: UserInfo, fileId: number) {
+  async prepare(user: UserInfo, fileId: number, signal?: AbortSignal) {
     const id = randomUUID();
     const token = randomBytes(32).toString("hex");
+    const assertLive = () => {
+      if (signal?.aborted) throw new ServiceUnavailableException("Viewer unavailable");
+    };
+
+    const before = await this.files.withVisibleContentFile(user.userId, fileId, async (file, manager) => ({
+      file,
+      ...await this.prepareAuthority(manager, user),
+    }));
+
+    const { identity, mimeType, size } = await this.storage.probeViewerOriginal(before.file, signal);
+    assertLive();
+
     return this.files.withVisibleContentFile(user.userId, fileId, async (file, manager) => {
-      const [owner] = await manager.query(
-        'SELECT "sessionVersion", "previewVisibilityVersion" FROM users WHERE id=$1',
-        [user.userId],
-      );
-      if (!sessionVersionMatches(user.sessionVersion, owner?.sessionVersion)) {
+      const { authFamilyId, visibility } = await this.prepareAuthority(manager, user);
+      const sourceFields = [
+        "storagePath", "storageLocationId", "relativeObjectKey",
+        "contentGeneration", "parentId", "size",
+      ] as const;
+      if (visibility !== before.visibility || authFamilyId !== before.authFamilyId ||
+          sourceFields.some(key => file[key] !== before.file[key])) {
         throw unavailable();
       }
-
-      const authFamilyId = await this.requireAuthFamily(manager, user);
 
       // Serialize issuance across backend processes. Keep lock acquisition order:
       // owner, then issuance lock, then capability rows.
@@ -81,7 +93,7 @@ export class ViewerService {
              OR ("userId"=$1 AND ("sessionVersion"<>$2 OR "visibilityVersion"<>$3))
           FOR UPDATE SKIP LOCKED
         )
-      `, [user.userId, user.sessionVersion, owner.previewVisibilityVersion]);
+      `, [user.userId, user.sessionVersion, visibility]);
       const [counts] = await manager.query(`
         SELECT COUNT(*)::int AS total,
                COUNT(*) FILTER (WHERE "userId"=$1 AND epoch=$2)::int AS own
@@ -92,40 +104,62 @@ export class ViewerService {
         throw new HttpException("Too many viewer sessions", HttpStatus.TOO_MANY_REQUESTS);
       }
 
-      const fd = this.open(file);
-      try {
-        const { identity, mimeType, size } = await inspectViewerOriginal(
-          fd, file.contentGeneration,
-        );
-        await manager.query(`
-          INSERT INTO viewer_capabilities
-            (id, "tokenHash", "userId", "fileId", "sessionVersion", "visibilityVersion",
-             epoch, identity, "mimeType", "expiresAt", "authFamilyId")
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp() + $10 * interval '1 millisecond',$11)
-        `, [
-          id, digest(token), user.userId, fileId, user.sessionVersion,
-          owner.previewVisibilityVersion, this.epoch, identity, mimeType, VIEWER_TTL_MS, authFamilyId,
-        ]);
+      assertLive();
+      await manager.query(`
+        INSERT INTO viewer_capabilities
+          (id, "tokenHash", "userId", "fileId", "sessionVersion", "visibilityVersion",
+           epoch, identity, "mimeType", "expiresAt", "authFamilyId")
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp() + $10 * interval '1 millisecond',$11)
+      `, [
+        id, digest(token), user.userId, fileId, user.sessionVersion,
+        visibility, this.epoch, identity, mimeType, VIEWER_TTL_MS, authFamilyId,
+      ]);
 
-        return { id, token, name: file.name, size, mimeType };
-      } finally {
-        closeSync(fd);
-      }
+      return { id, token, name: file.name, size, mimeType };
     });
+  }
+
+  private async prepareAuthority(manager: EntityManager, user: UserInfo) {
+    const [owner] = await manager.query(
+      'SELECT "sessionVersion", "previewVisibilityVersion" FROM users WHERE id=$1',
+      [user.userId],
+    );
+    if (!sessionVersionMatches(user.sessionVersion, owner?.sessionVersion)) throw unavailable();
+    return {
+      visibility: String(owner.previewVisibilityVersion),
+      authFamilyId: await this.requireAuthFamily(manager, user),
+    };
   }
 
   private scope(credential: ViewerCredential) {
     return [credential.id, credential.fileId, credential.tokenHash, this.epoch];
   }
 
+  private async queryCapability<T>(sql: string, credential: ViewerCredential): Promise<T> {
+    try {
+      return await this.db.transaction(async manager => {
+        await manager.query("SET LOCAL lock_timeout = '1500ms'");
+        await manager.query("SET LOCAL statement_timeout = '2500ms'");
+        return manager.query<T>(sql, this.scope(credential));
+      });
+    } catch (error) {
+      const failure = error as { driverError?: { code?: string }; code?: string };
+      const code = failure?.driverError?.code ?? failure?.code;
+      if (code === "55P03" || code === "57014") {
+        throw new ServiceUnavailableException("Viewer temporarily unavailable");
+      }
+      throw error;
+    }
+  }
+
   async access(credential: ViewerCredential): Promise<ViewerAccess> {
     // Discover the owner without holding a capability lock before the owner lock.
     // The full check is repeated while opening the descriptor.
-    const [capability] = await this.db.query(`
+    const [capability] = await this.queryCapability<Array<{ userId: number }>>(`
       SELECT "userId" FROM viewer_capabilities
       WHERE id=$1 AND "fileId"=$2 AND "tokenHash"=$3 AND epoch=$4
         AND "expiresAt" > clock_timestamp()
-    `, this.scope(credential));
+    `, credential);
     if (!capability) throw unavailable();
     return { ...credential, userId: capability.userId };
   }
@@ -179,10 +213,10 @@ export class ViewerService {
   }
 
   async end(credential: ViewerCredential) {
-    await this.db.query(`
+    await this.queryCapability(`
       DELETE FROM viewer_capabilities
       WHERE id=$1 AND "fileId"=$2 AND "tokenHash"=$3 AND epoch=$4
-    `, this.scope(credential));
+    `, credential);
   }
 
   private async check(access: ViewerAccess, manager: EntityManager, jwtVersion?: string) {

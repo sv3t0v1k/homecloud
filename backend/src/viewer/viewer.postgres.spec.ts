@@ -34,6 +34,7 @@ import { CreateViewerCapabilities1792831900000 } from "../migrations/17928319000
 import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { ViewerController } from "./viewer.controller";
+import { inspectViewerOriginal } from "./viewer-media";
 import { viewerCredential, ViewerService } from "./viewer.service";
 
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -95,6 +96,14 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     filename = path.join(directory, "fixture");
     storage = {
       resolveFilePath: (candidate: FileEntity) => candidate.storagePath,
+      async probeViewerOriginal(candidate: FileEntity) {
+        const fd = storage.openReadOnlyFileSecure(candidate.storagePath);
+        try {
+          return await inspectViewerOriginal(fd, candidate.contentGeneration);
+        } finally {
+          fs.closeSync(fd);
+        }
+      },
       openReadOnlyFileSecure: (name: string) => {
         // Test-only descriptor adapter. Production uses the pinned Linux storage boundary.
         if (name !== filename) throw new Error("Outside fixture");
@@ -255,6 +264,63 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     await expect(auth.refresh(owner.id, ownerTokens.refreshToken)).rejects.toThrow("Invalid refresh token");
     const siblingRotated = await auth.refresh(owner.id, sibling.refreshToken);
     await renew(second, siblingRotated.accessToken).expect(200);
+  });
+
+  it.each(["content", "end"])("bounds database lock waits for viewer %s", async action => {
+    const active = await session();
+    const blocker = db.createQueryRunner();
+    await blocker.connect();
+
+    try {
+      await blocker.startTransaction();
+      await blocker.query("LOCK TABLE viewer_capabilities IN ACCESS EXCLUSIVE MODE");
+      const call = action === "content"
+        ? content(active)
+        : request(origin).delete(route(active, "session")).set("Cookie", active.cookie);
+      expect((await call).status).toBe(503);
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction();
+      await blocker.release();
+    }
+
+    await content(active).expect(200);
+    await request(origin).delete(route(active, "session")).set("Cookie", active.cookie).expect(204);
+    await content(active).expect(404);
+  });
+
+  it.each(["logout", "replacement"])("rechecks %s after inspecting storage outside the issuance transaction", async change => {
+    let start!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { start = resolve; });
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    const inspect = storage.probeViewerOriginal.bind(storage);
+    const probe = jest.spyOn(storage, "probeViewerOriginal").mockImplementationOnce(async (...args) => {
+      const result = await inspect(...args);
+      start();
+      await paused;
+      return result;
+    });
+    const preparing = prepare().then(response => response);
+
+    try {
+      await entered;
+      const [gate] = await db.transaction(manager => manager.query(
+        "SELECT pg_try_advisory_xact_lock(1792831900) AS acquired",
+      ));
+      expect(gate.acquired).toBe(true);
+      if (change === "logout") {
+        await logout(ownerTokens).expect(200);
+      } else {
+        await db.getRepository(FileEntity).update(file.id, { contentGeneration: randomUUID() });
+      }
+      release();
+      expect((await preparing).status).toBe(change === "logout" ? 401 : 404);
+      expect(await db.query("SELECT id FROM viewer_capabilities")).toEqual([]);
+    } finally {
+      release();
+      await preparing;
+      probe.mockRestore();
+    }
   });
 
   it("serializes concurrent logout, prepare and renew on the same owner", async () => {

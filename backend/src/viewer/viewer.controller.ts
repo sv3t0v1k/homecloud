@@ -81,14 +81,25 @@ export class ViewerController {
   ) {
     res.set(PRIVATE_HEADERS);
     const fileId = parseFileId(id);
-    const { id: sessionId, token, ...metadata } = await this.viewer.prepare(req.user, fileId);
-    this.setCookie(res, fileId, sessionId, token);
-    return {
-      ...metadata,
-      sessionId,
-      contentPath: `/viewer/${fileId}/${sessionId}/content`,
-      expiresInSeconds: VIEWER_TTL_MS / 1000,
-    };
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once("close", abort);
+    if (res.destroyed) abort();
+    try {
+      const { id: sessionId, token, ...metadata } = await this.viewer.prepare(req.user, fileId, controller.signal);
+      if (controller.signal.aborted) return;
+      this.setCookie(res, fileId, sessionId, token);
+      return {
+        ...metadata,
+        sessionId,
+        contentPath: `/viewer/${fileId}/${sessionId}/content`,
+        expiresInSeconds: VIEWER_TTL_MS / 1000,
+      };
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      res.off("close", abort);
+    }
   }
 
   // Register HEAD before GET so Express does not dispatch HEAD via its GET fallback.

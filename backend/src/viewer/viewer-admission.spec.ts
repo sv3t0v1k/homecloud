@@ -88,6 +88,26 @@ describe("Viewer read admission", () => {
     expect(await read(1, 1).result).toBe(429);
   });
 
+  it("retains a read slot after HTTP closes until storage closes the stream", async () => {
+    const storageClosed = deferred<void>();
+    const streamStarted = deferred<void>();
+    const { read, reads, stream } = harness();
+    stream.mockImplementationOnce(async () => {
+      streamStarted.resolve(undefined);
+      await storageClosed.promise;
+    });
+
+    const first = read(1, 1);
+    await streamStarted.promise;
+    await Promise.all(reads(7, 1, 1).map(request => request.result));
+    first.res.close();
+    expect(await read(1, 1).result).toBe(429);
+
+    storageClosed.resolve(undefined);
+    await first.result;
+    expect(await read(1, 1).result).toBeUndefined();
+  });
+
   it("limits an owner across capabilities while allowing a different owner", async () => {
     const { read, reads } = harness();
     const full = [...reads(8, 1, 1), ...reads(8, 2, 1)];
