@@ -123,7 +123,7 @@ describe("AuthController refresh/logout validation (Phase 11.2B)", () => {
       const res = await post("logout", { refreshToken: "valid-rt" }, true);
       expect(res.status).toBe(200);
       expect(logout).toHaveBeenCalledTimes(1);
-      expect(logout).toHaveBeenCalledWith(1, "valid-rt", "1");
+      expect(logout).toHaveBeenCalledWith(1, "valid-rt", "1", undefined);
     });
 
     it("missing refreshToken -> 400", async () => {

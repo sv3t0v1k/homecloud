@@ -220,7 +220,13 @@ export class PreviewsService {
     fileId: number,
     signal: AbortSignal | undefined,
     sessionVersion: string,
-  ): Promise<{ type: string; content: string | Buffer; mimeType: string }> {
+  ): Promise<{
+    type: string;
+    content: string | Buffer;
+    mimeType: string;
+    truncated?: boolean;
+    reason?: "invalid-text";
+  }> {
     if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
     const deadline = new AbortController();
     const onAbort = () => deadline.abort();
@@ -298,8 +304,9 @@ export class PreviewsService {
           return { type: "media", content: "", mimeType };
         }
 
-        const isText = mimeType.startsWith("text/") ||
-          ["application/json", "application/javascript", "application/xml"].includes(mimeType);
+        const baseMime = mimeType.split(";", 1)[0].trim().toLowerCase();
+        const isText = baseMime.startsWith("text/") ||
+          ["application/json", "application/javascript", "application/xml"].includes(baseMime);
 
         if (!isText) {
           return {
@@ -337,12 +344,26 @@ export class PreviewsService {
 
         this.assertThumbnailActive(deadline.signal);
 
-        return {
-          type: "text",
-          content: data.toString("utf8") +
-            (truncated ? "\n... (truncated)" : ""),
-          mimeType,
-        };
+        let content: string | undefined;
+        try {
+          // При усечении декодер удерживает только незавершённый символ на границе.
+          content = new TextDecoder("utf-8", { fatal: true }).decode(data, { stream: truncated });
+        } catch (error) {
+          if ((error as { code?: string })?.code !== "ERR_ENCODING_INVALID_ENCODED_DATA") {
+            throw error;
+          }
+        }
+
+        if (content === undefined || /(?![\t\r\n])\p{Cc}/u.test(content)) {
+          return {
+            type: "unsupported",
+            content: "Preview requires UTF-8 text.",
+            mimeType: "text/plain",
+            reason: "invalid-text" as const,
+          };
+        }
+
+        return { type: "text", content, mimeType, truncated };
       }, deadline.signal);
       if (result.type !== "media") return result;
       const rendered = await this.media.get(userId, fileId, deadline.signal, sessionVersion);

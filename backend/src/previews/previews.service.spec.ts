@@ -202,76 +202,77 @@ describe("PreviewsService logical placement with the real storage resolver", () 
     await expect(service.getPreview(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
   });
 
-  it.each(["empty", "truncated", "registered"] as const)(
+  function registeredText(bytes: Buffer) {
+    const target = path.join(root, "text.txt");
+    fs.writeFileSync(target, bytes);
+
+    const file = {
+      id: 1,
+      userId: 1,
+      isDeleted: false,
+      isFolder: false,
+      mimeType: "text/plain",
+      size: bytes.length,
+      contentSize: String(bytes.length),
+      contentSha256: createHash("sha256")
+        .update(bytes).digest("hex"),
+      ...storage.placementForPath(target),
+    };
+
+    const repo = {
+      manager: {
+        transaction: async (
+          run: (manager: unknown) => Promise<unknown>,
+        ) => run({
+          findOne: async () => ({ ...file }),
+          query: async (sql: string, params?: unknown[]) =>
+            sql.includes("SELECT pg_backend_pid()")
+              ? [{ pid: 4321, marker: params?.[0] }]
+              : [{
+                  id: 1,
+                  sessionVersion: "1",
+                  previewVisibilityVersion: "0",
+                }],
+        }),
+      },
+    };
+
+    return { service: new PreviewsService(repo as never, storage), target };
+  }
+
+  it.each([
+    ["empty", () => Buffer.alloc(0), "", false],
+    ["truncated UTF-8", () => Buffer.concat([
+      Buffer.alloc(5 * 1024 * 1024 - 1, 65),
+      Buffer.from("🙂"),
+    ]), "A".repeat(5 * 1024 * 1024 - 1), true],
+    ["UTF-8 BOM and line breaks", () => Buffer.from("\uFEFFПривет\r\n東京\t🙂\n"), "Привет\r\n東京\t🙂\n", false],
+    ["malformed UTF-8", () => Buffer.from([0x61, 0xf0, 0x9f]), null, false],
+    ["UTF-16", () => Buffer.from("\uFEFFПривет", "utf16le"), null, false],
+    ["binary data", () => Buffer.from([0x41, 0x00, 0x42]), null, false],
+  ] as const)(
     "preserves bounded text preview contract: %s",
-    async scenario => {
-      const limit = 5 * 1024 * 1024;
-      const target = path.join(root, "text.txt");
+    async (_scenario, makeBytes, content, truncated) => {
+      const { service } = registeredText(makeBytes());
+      const expected = content === null
+        ? { type: "unsupported", reason: "invalid-text" }
+        : { type: "text", content, truncated };
 
-      const bytes = scenario === "empty"
-        ? Buffer.alloc(0)
-        : scenario === "truncated"
-          ? Buffer.alloc(limit + 1, 65)
-          : Buffer.from("original");
-
-      fs.writeFileSync(target, bytes);
-
-      const file = {
-        id: 1,
-        userId: 1,
-        isDeleted: false,
-        isFolder: false,
-        mimeType: "text/plain",
-        size: bytes.length,
-        contentSize: String(bytes.length),
-        contentSha256: createHash("sha256")
-          .update(bytes).digest("hex"),
-        ...storage.placementForPath(target),
-      };
-
-      const repo = {
-        manager: {
-          transaction: async (
-            run: (manager: unknown) => Promise<unknown>,
-          ) => run({
-            findOne: async () => ({ ...file }),
-            query: async (sql: string, params?: unknown[]) =>
-              sql.includes("SELECT pg_backend_pid()")
-                ? [{ pid: 4321, marker: params?.[0] }]
-                : [{
-                    id: 1,
-                    sessionVersion: "1",
-                    previewVisibilityVersion: "0",
-                  }],
-          }),
-        },
-      };
-
-      const service = new PreviewsService(repo as never, storage);
-
-      const result = await service.getPreview(1, 1, undefined, "1");
-
-      expect(result.type).toBe("text");
-
-      if (scenario === "truncated") {
-        const suffix = "\n... (truncated)";
-
-        expect(result.content).toHaveLength(limit + suffix.length);
-        expect(String(result.content).endsWith(suffix)).toBe(true);
-        expect(String(result.content).slice(0, limit))
-          .toBe("A".repeat(limit));
-      } else {
-        expect(result.content).toBe(bytes.toString("utf8"));
-      }
-
-      if (scenario === "registered") {
-        fs.writeFileSync(target, "replaced");
-
-        await expect(service.getPreview(1, 1, undefined, "1"))
-          .rejects.toBeInstanceOf(BadRequestException);
-      }
+      await expect(service.getPreview(1, 1, undefined, "1"))
+        .resolves.toMatchObject(expected);
     },
   );
+
+  it("rejects replaced text when its registered digest changes", async () => {
+    const { service, target } = registeredText(Buffer.from("original"));
+    await expect(service.getPreview(1, 1, undefined, "1"))
+      .resolves.toMatchObject({ type: "text", content: "original" });
+
+    fs.writeFileSync(target, "replaced");
+
+    await expect(service.getPreview(1, 1, undefined, "1"))
+      .rejects.toBeInstanceOf(BadRequestException);
+  });
 
   it("refuses mismatched image placement through real source capture", async () => {
     const target = path.join(root, "image.png");

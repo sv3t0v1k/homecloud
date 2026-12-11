@@ -1,8 +1,11 @@
 import {
   Injectable,
   Logger,
+  NotFoundException,
   OnModuleDestroy,
+  PayloadTooLargeException,
   ServiceUnavailableException,
+  UnsupportedMediaTypeException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as fs from "fs";
@@ -20,6 +23,9 @@ import type {
   PreviewIoAuthority,
   PreviewIoInput,
   PreviewIoResult,
+  ViewerProbe,
+  ViewerProbeInput,
+  ViewerProbeResult,
 } from "./preview-io-contract";
 import {
   PreviewIoFile,
@@ -41,6 +47,7 @@ export class StorageService implements OnModuleDestroy {
   private readonly secureReadIdentity?: { dev: number; ino: number };
   private activeSecureCopies = 0;
   private previewIo?: PreviewIoLane<PreviewIoInput, PreviewIoResult>;
+  private viewerIo?: PreviewIoLane<ViewerProbeInput, ViewerProbeResult>;
   private previewIoShutdown?: Promise<void>;
   private storageClosing = false;
 
@@ -102,8 +109,8 @@ export class StorageService implements OnModuleDestroy {
       }
     };
 
-    if (this.previewIo) {
-      this.previewIoShutdown = this.previewIo.close()
+    if (this.previewIo || this.viewerIo) {
+      this.previewIoShutdown = Promise.all([this.previewIo?.close(), this.viewerIo?.close()])
         .then(closeAuthority);
 
       return this.previewIoShutdown;
@@ -180,7 +187,7 @@ export class StorageService implements OnModuleDestroy {
   }
 
   /**
-   * All preview filesystem operations run in one dedicated thread.
+   * Preview filesystem operations run in bounded worker lanes.
    * Never retry through a synchronous storage fallback.
    */
   async readPreviewSnapshot(
@@ -188,26 +195,8 @@ export class StorageService implements OnModuleDestroy {
     mode: PreviewIoInput["mode"],
     signal?: AbortSignal,
   ): Promise<PreviewIoSnapshot> {
-    if (this.storageClosing || signal?.aborted) {
-      throw new ServiceUnavailableException("Preview unavailable");
-    }
-
-    if (!this.previewIo) {
-      try {
-        const worker = new Worker(
-          path.join(__dirname, "../previews/preview-io-worker.js"),
-          {
-            workerData: this.getPreviewIoAuthority(),
-            execArgv: [],
-            trackUnmanagedFds: true,
-          },
-        );
-
-        this.previewIo = new PreviewIoLane(worker);
-      } catch {
-        throw new ServiceUnavailableException("Preview unavailable");
-      }
-    }
+    this.assertPreviewIoAvailable(signal);
+    this.previewIo ??= this.createPreviewIoLane();
 
     const result = await this.previewIo.run(
       previewIoInput(file, mode),
@@ -215,6 +204,50 @@ export class StorageService implements OnModuleDestroy {
     );
 
     return previewIoSnapshot(result);
+  }
+
+  async probeViewerOriginal(
+    file: FilePlacement & { contentGeneration: string | null },
+    signal?: AbortSignal,
+  ): Promise<ViewerProbe> {
+    this.assertPreviewIoAvailable(signal);
+    this.viewerIo ??= this.createPreviewIoLane();
+    const result = await this.viewerIo.run({
+      mode: "viewer",
+      placement: {
+        storageLocationId: file.storageLocationId,
+        relativeObjectKey: file.relativeObjectKey,
+        storagePath: file.storagePath,
+      },
+      generation: file.contentGeneration,
+    }, signal);
+
+    if (result.ok) return result;
+    if (result.status === 413) throw new PayloadTooLargeException("Viewer content exceeds limits");
+    if (result.status === 415) throw new UnsupportedMediaTypeException("Viewer format unavailable");
+    if (result.status === 404) throw new NotFoundException("Viewer content unavailable");
+    throw new ServiceUnavailableException("Preview unavailable");
+  }
+
+  private assertPreviewIoAvailable(signal?: AbortSignal) {
+    if (this.storageClosing || signal?.aborted) {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
+  }
+
+  private createPreviewIoLane<I, O>(): PreviewIoLane<I, O> {
+    try {
+      return new PreviewIoLane(new Worker(
+        path.join(__dirname, "../previews/preview-io-worker.js"),
+        {
+          workerData: this.getPreviewIoAuthority(),
+          execArgv: [],
+          trackUnmanagedFds: true,
+        },
+      ));
+    } catch {
+      throw new ServiceUnavailableException("Preview unavailable");
+    }
   }
 
   getStoragePath(): string {

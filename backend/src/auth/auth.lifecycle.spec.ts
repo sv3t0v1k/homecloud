@@ -49,6 +49,7 @@ type TokenRecord = {
   userId: number;
   revoked: boolean;
   expiresAt: Date;
+  authFamilyId?: string;
 };
 
 function createManager(records: TokenRecord[]) {
@@ -94,8 +95,18 @@ function createManager(records: TokenRecord[]) {
       Object.assign(records[index], changes);
       return { affected: 1 };
     }),
-    create: jest.fn().mockReturnValue({}),
-    save: jest.fn().mockResolvedValue({}),
+    existsBy: jest.fn(async (
+      _entity: typeof RefreshTokenEntity,
+      criteria: { userId: number; authFamilyId: string; expiresAt: { value: Date } },
+    ) => records.some(record => record.userId === criteria.userId &&
+      record.authFamilyId === criteria.authFamilyId && !record.revoked &&
+      record.expiresAt.getTime() > criteria.expiresAt.value.getTime())),
+    create: jest.fn((_entity: typeof RefreshTokenEntity, data: Omit<TokenRecord, "id" | "revoked">) =>
+      ({ ...data, id: Math.max(0, ...records.map(record => record.id)) + 1, revoked: false })),
+    save: jest.fn(async (record: TokenRecord) => {
+      records.push(record);
+      return record;
+    }),
     createQueryBuilder: jest.fn(() => ({
       update: jest.fn(() => ({
         set: jest.fn(() => ({

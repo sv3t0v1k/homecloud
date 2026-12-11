@@ -494,7 +494,7 @@ fi
 # Phase 1: PostgreSQL dump → STAGING (not yet published)
 # ---------------------------------------------------------------------------
 echo "[1/6] Dumping PostgreSQL database to staging..."
-if docker compose exec -T db pg_dump -U "$DB_USER" -d "$DB_NAME" --clean --if-exists | gzip > "$STAGING_DB"; then
+if docker compose exec -T db pg_dump -U "$DB_USER" -d "$DB_NAME" --clean --if-exists --exclude-table-data=public.viewer_capabilities | gzip > "$STAGING_DB"; then
   log "  PostgreSQL dump staged: $STAGING_DB"
 else
   RC=$?

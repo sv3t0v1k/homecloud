@@ -97,6 +97,7 @@ export class AuthController {
       req.user.userId,
       dto.refreshToken,
       req.user.sessionVersion,
+      req.user.authFamilyId,
     );
     return { message: "Logged out successfully" };
   }

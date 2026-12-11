@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Request, Response } from "express";
@@ -182,6 +182,56 @@ describe("Download descriptor lifecycle", () => {
     )).resolves.toBeUndefined();
 
     assertClosed();
+    expect(res.listenerCount("close")).toBe(0);
+  });
+
+  it("keeps viewer streaming pending until the descriptor closes after disconnect", async () => {
+    const storage = storageService();
+    const files = {
+      withVisibleContentFile: async (
+        _userId: number,
+        _fileId: number,
+        access: (value: FileEntity) => unknown,
+      ) => access(file),
+    };
+    const res = Object.assign(response(), { set: jest.fn() });
+    let onPipe!: () => void;
+    const piped = new Promise<void>(resolve => { onPipe = resolve; });
+    const stream = Object.assign(new EventEmitter(), {
+      destroy: jest.fn(),
+      pipe: jest.fn(onPipe),
+    });
+    const createStream = jest.spyOn(fs, "createReadStream").mockReturnValue(stream as unknown as fs.ReadStream);
+    const completed = jest.fn();
+    const operation = streamOriginalDownload(
+      files as unknown as FilesService,
+      storage as unknown as StorageService,
+      request(),
+      "7",
+      res,
+      {
+        admit: async () => ({ mimeType: "video/mp4", verify: () => undefined }),
+        assertConnected: () => undefined,
+        monitor: () => undefined,
+      },
+    ).then(completed);
+
+    try {
+      await piped;
+      res.destroyed = true;
+      res.emit("close");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(stream.destroy).toHaveBeenCalledTimes(1);
+      expect(fs.fstatSync(openedFd!).isFile()).toBe(true);
+      expect(completed).not.toHaveBeenCalled();
+    } finally {
+      fs.closeSync(openedFd!);
+      openedFd = undefined;
+      stream.emit("close");
+      createStream.mockRestore();
+      await operation;
+    }
+    expect(completed).toHaveBeenCalledTimes(1);
     expect(res.listenerCount("close")).toBe(0);
   });
 });

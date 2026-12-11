@@ -44,6 +44,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   let imageRoot: string;
   let imagePath: string;
   let imageBytes: Buffer;
+  const textContent = "Текст для проверки\r\n";
   let render: jest.Mock;
   let sources: PreviewSources;
   let media: PreviewMedia;
@@ -131,6 +132,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       },
     }).png().toBuffer();
     fs.writeFileSync(imagePath, imageBytes);
+    fs.writeFileSync(path.join(imageRoot, "notes.txt"), textContent);
   }, 30_000);
 
   afterAll(async () => {
@@ -193,20 +195,30 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     return folder;
   }
 
-  async function createImage(parentId: number | null) {
+  async function createFixtureFile(
+    parentId: number | null, name: string, mimeType: string, size: number,
+  ) {
     const entries = db.getRepository(FileEntity);
     return entries.save(entries.create({
-      name: "image.png",
+      name,
       userId: owner.id,
       parentId,
-      mimeType: "image/png",
+      mimeType,
       isFolder: false,
       isDeleted: false,
-      size: imageBytes.length,
-      storagePath: imagePath,
+      size,
+      storagePath: path.join(imageRoot, name),
       storageLocationId: LEGACY_STORAGE_LOCATION.id,
       relativeObjectKey: randomUUID(),
     }));
+  }
+
+  function createImage(parentId: number | null) {
+    return createFixtureFile(parentId, "image.png", "image/png", imageBytes.length);
+  }
+
+  function createText() {
+    return createFixtureFile(null, "notes.txt", "text/plain", Buffer.byteLength(textContent));
   }
 
   async function assertThumbnail(fileId: number) {
@@ -300,11 +312,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   ] as const)(
     "text preview releases SQL locks during I/O: %s",
     async (mutation, status) => {
-      const image = await createImage(null);
-
-      await db.getRepository(FileEntity).update(
-        image.id, { mimeType: "text/plain" },
-      );
+      const text = await createText();
 
       const controller = new AbortController();
 
@@ -331,7 +339,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
         });
 
       const pending = previews.getPreview(
-        owner.id, image.id, controller.signal, "1",
+        owner.id, text.id, controller.signal, "1",
       );
 
       const observed = pending.then(
@@ -354,7 +362,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
 
           await manager.query(
             'SELECT id FROM files WHERE id=$1 FOR UPDATE',
-            [image.id],
+            [text.id],
           );
 
           if (mutation === "session") {
@@ -370,12 +378,12 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
           } else if (mutation === "mime") {
             await manager.query(
               'UPDATE files SET "mimeType"=$1 WHERE id=$2',
-              ["application/pdf", image.id],
+              ["application/pdf", text.id],
             );
           } else {
             await manager.query(
               'UPDATE files SET "isDeleted"=true WHERE id=$1',
-              [image.id],
+              [text.id],
             );
           }
         });
@@ -393,14 +401,13 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
           error: { status },
         });
 
-        if (mutation === "session") {
-          await expect(previews.getPreview(
-            owner.id, image.id, undefined, "2",
-          )).resolves.toMatchObject({
-            type: "text",
-            mimeType: "text/plain",
-          });
-        }
+        const renewedPreview = mutation === "session"
+          ? await previews.getPreview(owner.id, text.id, undefined, "2")
+          : undefined;
+        const expected = mutation === "session"
+          ? { type: "text", content: textContent, mimeType: "text/plain", truncated: false }
+          : undefined;
+        expect(renewedPreview).toEqual(expected);
       } finally {
         controller.abort();
         release();
@@ -660,8 +667,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
   });
 
   it("bounds blocked text PostgreSQL reads after abort signal", async () => {
-    const image = await createImage(null);
-    await db.getRepository(FileEntity).update(image.id, { mimeType: "text/plain" });
+    const text = await createText();
     const blocker = db.createQueryRunner();
     let pending: Promise<unknown> | undefined;
     let controller: AbortController | undefined;
@@ -680,7 +686,7 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
       expect(locked).toHaveLength(1);
 
       controller = new AbortController();
-      pending = previews.getPreview(owner.id, image.id, controller.signal, "1");
+      pending = previews.getPreview(owner.id, text.id, controller.signal, "1");
 
       const settled = pending.then(
         () => ({ ok: true as const, error: null }),
@@ -742,7 +748,8 @@ describePostgres("Thumbnail visibility — PostgreSQL", () => {
     }
 
     // Pool connection and text-processing slot recover.
-    await expect(previews.getPreview(owner.id, image.id, undefined, "1")).resolves.toMatchObject({ type: "text" });
+    await expect(previews.getPreview(owner.id, text.id, undefined, "1"))
+      .resolves.toMatchObject({ type: "text", content: textContent });
   }, 20_000);
 
   it("bounds blocked preview and download authorization", async () => {
