@@ -81,6 +81,12 @@ describe('PreviewModal', () => {
 
   beforeEach(() => {
     apiClient.defaults.adapter = undefined
+    vi.spyOn(HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => undefined)
+
+    vi.spyOn(HTMLMediaElement.prototype, 'load')
+      .mockImplementation(() => undefined)
+
     pdfRuntimeMock.create.mockReset().mockImplementation(
       (_session: unknown, signal: AbortSignal) => {
         void _session
@@ -120,6 +126,7 @@ describe('PreviewModal', () => {
     cleanup()
     await new Promise(resolve => setTimeout(resolve, 0))
     vi.unstubAllGlobals()
+    vi.restoreAllMocks()
     vi.clearAllMocks()
   })
 
@@ -217,24 +224,12 @@ describe('PreviewModal', () => {
   it.each(['image', 'video'] as const)(
     'L-01: reloads a completed %s when only content generation changes',
     async type => {
-      if (type === 'video') {
-        createObjectURL
-          .mockReturnValueOnce('blob:old-generation')
-          .mockReturnValueOnce('blob:new-generation')
-      }
       const released: string[] = []
 
       let calls = 0
-      let oldSignal: AbortSignal | undefined
       let release!: () => void
 
       const hold = new Promise<void>(resolve => { release = resolve })
-      const payload = {
-        type,
-        mimeType: 'image/png',
-        content: { type: 'Buffer', data: pngBytes() },
-      }
-
       const originalMetadata = {
         ...file(91, 'same-file', type === 'image' ? 'image/png' : 'video/mp4'),
         previewVersion: '00000000-0000-4000-8000-000000000001',
@@ -265,15 +260,17 @@ describe('PreviewModal', () => {
           })
         }
 
-        const expectedPath = type === 'image' ? '/viewer/91/prepare' : '/previews/91'
+        const expectedPath = '/viewer/91/prepare'
         if (config.url !== expectedPath) {
           throw new Error(`Unexpected request: ${config.url}`)
         }
 
-        if (++calls === 1) oldSignal = config.signal as AbortSignal
-        else await hold
+        if (++calls > 1) await hold
 
-        return ok(config, type === 'image' ? originalImageMetadata(91, calls) : payload)
+        return ok(config, {
+          ...originalImageMetadata(91, calls),
+          mimeType: type === 'image' ? 'image/png' : 'video/mp4',
+        })
       }
 
       const readMetadata = async () => type === 'image'
@@ -295,10 +292,16 @@ describe('PreviewModal', () => {
       />)
 
       try {
-        expect(await screen.findByRole('img'))
-          .toHaveAttribute('src', type === 'image' ? originalImageUrl(91, 1) : 'blob:old-generation')
+        const selector = type === 'image' ? 'img.preview-image' : 'video'
 
-        fireEvent.load(screen.getByRole('img'))
+        await waitFor(() => {
+          expect(view.container.querySelector(selector))
+            .toHaveAttribute('src', originalImageUrl(91, 1))
+        })
+
+        const previous = view.container.querySelector(selector)!
+
+        if (type === 'image') fireEvent.load(previous)
 
         // Новый объект с прежними примитивными полями не создаёт запрос.
         view.rerender(<PreviewModal
@@ -333,13 +336,14 @@ describe('PreviewModal', () => {
           onClose={onClose}
         />)
 
-        if (type === 'image') {
-          await waitFor(() => expect(released).toContain(originalImageEndUrl(91, 1)))
-        } else {
-          expect(oldSignal?.aborted).toBe(true)
-          expect(revokeObjectURL).toHaveBeenCalledWith('blob:old-generation')
+        await waitFor(() => expect(released).toContain(originalImageEndUrl(91, 1)))
+
+        expect(previous.isConnected).toBe(false)
+        expect(view.container.querySelector(selector)).toBeNull()
+
+        if (type === 'video') {
+          expect(previous).not.toHaveAttribute('src')
         }
-        expect(screen.queryByRole('img')).not.toBeInTheDocument()
 
         expect(screen.getByRole('status'))
           .toHaveTextContent('Загружаем предпросмотр')
@@ -348,26 +352,21 @@ describe('PreviewModal', () => {
 
         release()
 
-        expect(await screen.findByRole('img'))
-          .toHaveAttribute('src', type === 'image' ? originalImageUrl(91, 2) : 'blob:new-generation')
+        await waitFor(() => {
+          expect(view.container.querySelector(selector))
+            .toHaveAttribute('src', originalImageUrl(91, 2))
+        })
 
         expect(onClose).not.toHaveBeenCalled()
 
         view.unmount()
 
-        if (type === 'image') {
-          await waitFor(() => expect(released).toEqual([
-            originalImageEndUrl(91, 1),
-            originalImageEndUrl(91, 2),
-          ]))
-          expect(createObjectURL).not.toHaveBeenCalled()
-          expect(revokeObjectURL).not.toHaveBeenCalled()
-        } else {
-          expect(revokeObjectURL.mock.calls).toEqual([
-            ['blob:old-generation'],
-            ['blob:new-generation'],
-          ])
-        }
+        await waitFor(() => expect(released).toEqual([
+          originalImageEndUrl(91, 1),
+          originalImageEndUrl(91, 2),
+        ]))
+        expect(createObjectURL).not.toHaveBeenCalled()
+        expect(revokeObjectURL).not.toHaveBeenCalled()
       } finally {
         release()
       }
@@ -457,48 +456,165 @@ describe('PreviewModal', () => {
     expect(calls).toBe(2)
   })
 
-  it('revokes a completed private preview immediately when the owner changes', async () => {
-    apiClient.defaults.adapter = async config => ok(config, {
-      type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
-    })
-    render(<PreviewModal file={file(42, 'private.mp4', 'video/mp4')} onClose={() => undefined} />)
-    await screen.findByRole('img', { name: 'Предпросмотр: private.mp4' })
-    act(() => { tokenStorage.setIfCurrent({ accessToken: 'rotated', refreshToken: 'rotated' }, tokenStorage.getEpoch()) })
-    expect(screen.getByRole('img')).toBeInTheDocument()
-    expect(revokeObjectURL).not.toHaveBeenCalled()
-    act(() => tokenStorage.clear())
-    expect(screen.queryByRole('img')).not.toBeInTheDocument()
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
-    expect(screen.getByRole('alert')).toHaveTextContent('Сеанс завершён')
-  })
+  it('revokes a completed private media session on owner change', async () => {
+    const released: string[] = []
 
-  it('aborts an in-flight preview immediately on owner change', async () => {
-    let signal: AbortSignal | undefined
+    tokenStorage.set({
+      accessToken: 'media-owner',
+      refreshToken: 'media-refresh',
+    })
+
     apiClient.defaults.adapter = async config => {
-      signal = config.signal as AbortSignal
-      return await new Promise<AxiosResponse>(() => undefined)
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        expect(config.headers.Authorization).toBeUndefined()
+        return ok(config, undefined)
+      }
+
+      return ok(config, {
+        ...originalImageMetadata(42),
+        mimeType: 'video/mp4',
+      })
     }
-    render(<PreviewModal file={file(42, 'private.mp4', 'video/mp4')} onClose={() => undefined} />)
-    await waitFor(() => expect(signal).toBeDefined())
+
+    render(<PreviewModal
+      file={file(42, 'private.mp4', 'video/mp4')}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(document.querySelector('video'))
+        .toHaveAttribute('src', originalImageUrl(42))
+    })
+
+    const video = document.querySelector('video')!
+
+    act(() => {
+      tokenStorage.setIfCurrent({
+        accessToken: 'rotated',
+        refreshToken: 'rotated',
+      }, tokenStorage.getEpoch())
+    })
+
+    expect(video).toHaveAttribute('src', originalImageUrl(42))
+    expect(released).toEqual([])
+
     act(() => tokenStorage.clear())
-    expect(signal?.aborted).toBe(true)
+
+    expect(video).not.toHaveAttribute('src')
+    expect(video.isConnected).toBe(false)
+    expect(screen.getByRole('alert')).toHaveTextContent('Сеанс завершён')
+
+    await waitFor(() => expect(released).toEqual([
+      originalImageEndUrl(42),
+    ]))
   })
 
-  it('creates one video object URL and renders img for video preview', async () => {
-    apiClient.defaults.adapter = async (config) => ok(config, {
-      type: 'video', content: { type: 'Buffer', data: pngBytes() }, mimeType: 'image/png',
-    })
-    const view = render(<PreviewModal file={file(42, 'clip.mp4', 'video/mp4')} onClose={() => undefined} />)
+  it('revokes a late media grant after owner change', async () => {
+    let finish!: () => void
 
-    const poster = await screen.findByRole('img', { name: 'Предпросмотр: clip.mp4' })
-    expect(poster).toHaveAttribute('src', 'blob:preview')
-    fireEvent.load(poster)
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
-    expect(createObjectURL).toHaveBeenCalledOnce()
+    const hold = new Promise<void>(resolve => { finish = resolve })
+    const requests: InternalAxiosRequestConfig[] = []
+
+    tokenStorage.set({
+      accessToken: 'media-owner',
+      refreshToken: 'media-refresh',
+    })
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+
+      if (config.method === 'delete') return ok(config, undefined)
+
+      await hold
+
+      return ok(config, {
+        ...originalImageMetadata(42),
+        mimeType: 'video/mp4',
+      })
+    }
+
+    render(<PreviewModal
+      file={file(42, 'private.mp4', 'video/mp4')}
+      onClose={() => undefined}
+    />)
+
+    try {
+      await waitFor(() => expect(requests).toHaveLength(1))
+
+      act(() => tokenStorage.clear())
+
+      expect(screen.getByRole('alert'))
+        .toHaveTextContent('Сеанс завершён')
+
+      await act(async () => { finish() })
+
+      await waitFor(() => {
+        expect(requests.map(request => request.method))
+          .toEqual(['post', 'delete'])
+      })
+
+      expect(requests[1].url).toBe(originalImageEndUrl(42))
+      expect(document.querySelector('video')).toBeNull()
+      expect(createObjectURL).not.toHaveBeenCalled()
+    } finally {
+      finish()
+    }
+  })
+
+  it('streams original video without requesting a poster or Blob', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const requests: InternalAxiosRequestConfig[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+
+      if (config.method === 'delete') return ok(config, undefined)
+
+      expect(config.url).toBe('/viewer/42/prepare')
+
+      return ok(config, {
+        ...originalImageMetadata(42),
+        mimeType: 'video/mp4',
+        size: 5 * 1024 ** 3,
+      })
+    }
+
+    const view = render(<PreviewModal
+      file={{ ...file(42, 'clip.mp4', 'video/mp4'), size: 5 * 1024 ** 3 }}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(view.container.querySelector('video'))
+        .toHaveAttribute('src', originalImageUrl(42))
+    })
+
+    const video = view.container.querySelector('video')!
+
+    expect(video.controls).toBe(true)
+    expect(video.preload).toBe('metadata')
+    expect(view.container.querySelector('img.preview-image')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'На весь экран' }))
+
+    expect(view.container.querySelector('.preview-dialog'))
+      .toHaveAttribute('data-viewer-expanded', 'true')
+
+    expect(requests).toHaveLength(1)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
 
     view.unmount()
-    expect(revokeObjectURL).toHaveBeenCalledOnce()
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
+
+    expect(video).not.toHaveAttribute('src')
+
+    await waitFor(() => {
+      expect(requests.map(request => request.method))
+        .toEqual(['post', 'delete'])
+    })
   })
 
   it('leaves the loading state when the image cannot be displayed', async () => {
@@ -752,15 +868,251 @@ describe('PreviewModal', () => {
     })
   })
 
-  it('renders an audio player for audio files', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 })))
-    apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/native-downloads/31/prepare') return ok(config, { downloadPath: '/native-downloads/31' })
-      throw new Error(`Unexpected request: ${config.url}`)
-    }
-    render(<PreviewModal file={file(31, 'song.mp3', 'audio/mpeg')} onClose={() => undefined} />)
+  it('streams large audio without the old Blob download limit', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
 
-    await waitFor(() => expect(document.querySelector('audio')).toHaveAttribute('src', 'blob:preview'))
+    const requests: InternalAxiosRequestConfig[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+
+      if (config.method === 'delete') return ok(config, undefined)
+
+      expect(config.url).toBe('/viewer/31/prepare')
+
+      return ok(config, {
+        ...originalImageMetadata(31),
+        mimeType: 'audio/mpeg',
+        size: 256 * 1024 ** 2,
+      })
+    }
+
+    const view = render(<PreviewModal
+      file={{ ...file(31, 'song.mp3', 'audio/mpeg'), size: 256 * 1024 ** 2 }}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(document.querySelector('audio'))
+        .toHaveAttribute('src', originalImageUrl(31))
+    })
+
+    const audio = document.querySelector('audio')!
+
+    expect(audio.controls).toBe(true)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+
+    view.unmount()
+
+    expect(audio).not.toHaveAttribute('src')
+
+    await waitFor(() => {
+      expect(requests.map(request => request.method))
+        .toEqual(['post', 'delete'])
+    })
+  })
+
+  it('uses the authorized MIME instead of untrusted media metadata', async () => {
+    apiClient.defaults.adapter = async config => ok(
+      config,
+      config.method === 'delete' ? undefined : {
+        ...originalImageMetadata(32),
+        mimeType: 'audio/mp4',
+      },
+    )
+
+    render(<PreviewModal
+      file={file(32, 'clip.mp4', 'video/mp4')}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(document.querySelector('audio'))
+        .toHaveAttribute('src', originalImageUrl(32))
+    })
+
+    expect(document.querySelector('video')).toBeNull()
+  })
+
+  it('rejects a non-media capability returned for a media candidate', async () => {
+    const released: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+
+      return ok(config, originalImageMetadata(35))
+    }
+
+    render(<PreviewModal
+      file={file(35, 'clip.mp4', 'video/mp4')}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('недоступен')
+    expect(document.querySelector('video, audio')).toBeNull()
+
+    await waitFor(() => {
+      expect(released).toEqual([originalImageEndUrl(35)])
+    })
+  })
+
+  it('uses the old video preview only as a routing hint', async () => {
+    const requests: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.url!)
+
+      if (config.method === 'delete') return ok(config, undefined)
+
+      if (config.url === '/previews/36') {
+        return ok(config, {
+          type: 'video',
+          mimeType: 'image/png',
+          content: { type: 'Buffer', data: pngBytes() },
+        })
+      }
+
+      expect(config.url).toBe('/viewer/36/prepare')
+
+      return ok(config, {
+        ...originalImageMetadata(36),
+        mimeType: 'video/webm',
+      })
+    }
+
+    render(<PreviewModal
+      file={file(36, 'legacy', 'application/octet-stream')}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(document.querySelector('video'))
+        .toHaveAttribute('src', originalImageUrl(36))
+    })
+
+    expect(requests).toEqual(['/previews/36', '/viewer/36/prepare'])
+    expect(createObjectURL).not.toHaveBeenCalled()
+  })
+
+  it('releases the media session when the codec cannot be decoded', async () => {
+    const released: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+
+      return ok(config, {
+        ...originalImageMetadata(37),
+        mimeType: 'video/mp4',
+      })
+    }
+
+    render(<PreviewModal
+      file={file(37, 'broken.mp4', 'video/mp4')}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(document.querySelector('video'))
+        .toHaveAttribute('src', originalImageUrl(37))
+    })
+
+    const video = document.querySelector('video')!
+
+    Object.defineProperty(video, 'error', {
+      configurable: true,
+      value: { code: 4 },
+    })
+
+    fireEvent.error(video)
+
+    expect(video).not.toHaveAttribute('src')
+    expect(screen.getByRole('alert')).toHaveTextContent('кодек')
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeVisible()
+
+    await waitFor(() => {
+      expect(released).toEqual([originalImageEndUrl(37)])
+    })
+  })
+
+  it('keeps keyboard seeking inside media and stops playback when navigating', async () => {
+    const requests: string[] = []
+    const first = file(38, 'clip.mp4', 'video/mp4')
+    const second = file(39, 'notes.txt')
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.url!)
+
+      if (config.method === 'delete') return ok(config, undefined)
+
+      if (config.url === '/viewer/38/prepare') {
+        return ok(config, {
+          ...originalImageMetadata(38),
+          mimeType: 'video/mp4',
+        })
+      }
+
+      expect(config.url).toBe('/previews/39')
+
+      return ok(config, {
+        type: 'text',
+        mimeType: 'text/plain',
+        content: 'next file',
+      })
+    }
+
+    render(<PreviewModal
+      file={first}
+      siblings={[first, second]}
+      onClose={() => undefined}
+    />)
+
+    await waitFor(() => {
+      expect(document.querySelector('video'))
+        .toHaveAttribute('src', originalImageUrl(38))
+    })
+
+    const video = document.querySelector('video')!
+
+    fireEvent.keyDown(video, { key: 'ArrowRight' })
+
+    expect(requests).toEqual(['/viewer/38/prepare'])
+    expect(video).toHaveAttribute('src', originalImageUrl(38))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Следующий файл' }))
+
+    expect(await screen.findByText('next file')).toBeInTheDocument()
+    expect(video).not.toHaveAttribute('src')
+
+    await waitFor(() => {
+      expect(requests).toContain(originalImageEndUrl(38))
+    })
+  })
+
+  it('does not request a legacy thumbnail after media admission is denied', async () => {
+    const requests: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config.url!)
+      throw failure(config, 415, 'Unsupported viewer format')
+    }
+
+    render(<PreviewModal
+      file={file(41, 'unsupported.mov', 'video/quicktime')}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('недоступен')
+    expect(document.querySelector('video, audio')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeVisible()
+    expect(requests).toEqual(['/viewer/41/prepare'])
   })
 
   it('reports the PDF runtime resource limit and revokes its session', async () => {

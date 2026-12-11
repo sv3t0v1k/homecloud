@@ -3,7 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { apiClient } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
-import { isViewerImageMime, openViewerSession } from './viewerSession'
+import {
+  isViewerImageMime,
+  isViewerMediaMime,
+  openViewerSession,
+  viewerMediaKind,
+} from './viewerSession'
 
 const SESSION = '00000000-0000-4000-8000-000000000001'
 const ROOT = `/viewer/42/${SESSION}`
@@ -476,6 +481,115 @@ describe('Viewer session client', () => {
       .toEqual(['post', 'delete'])
 
     expect(invalidated).not.toHaveBeenCalled()
+  })
+
+  const mediaCases: Array<[string, 'video' | 'audio']> = [
+    ['video/mp4', 'video'],
+    ['video/webm', 'video'],
+    ['video/ogg', 'video'],
+    ['audio/mp4', 'audio'],
+    ['audio/webm', 'audio'],
+    ['audio/ogg', 'audio'],
+    ['audio/mpeg', 'audio'],
+    ['audio/wav', 'audio'],
+    ['audio/flac', 'audio'],
+  ]
+
+  it.each(mediaCases)(
+    'accepts media grant %s with renderer %s',
+    async (mimeType, kind) => {
+      const size = 5 * 1024 ** 3
+
+      apiClient.defaults.adapter = async config => {
+        requests.push(config)
+        return ok(config, { ...metadata, mimeType, size })
+      }
+
+      const session = await openViewerSession(42)
+
+      try {
+        expect(session.mimeType).toBe(mimeType)
+        expect(session.size).toBe(size)
+        expect(isViewerMediaMime(mimeType)).toBe(true)
+        expect(viewerMediaKind(mimeType)).toBe(kind)
+        expect(isViewerImageMime(mimeType)).toBe(false)
+        expect(requests).toHaveLength(1)
+
+        expect(new URL(session.contentUrl).pathname)
+          .toBe(`/api/v1${ROOT}/content`)
+
+        expect(new URL(session.contentUrl).origin)
+          .toBe(window.location.origin)
+
+        expect(session.contentUrl).not.toContain('secret')
+      } finally {
+        await session.close()
+      }
+
+      expect(requests.map(request => request.method))
+        .toEqual(['post', 'delete'])
+
+      expect(requests[1].headers.Authorization)
+        .toBeUndefined()
+    },
+  )
+
+  it.each([
+    'video/quicktime',
+    'video/x-matroska',
+    'video/x-msvideo',
+    'audio/x-unknown',
+    'video/mp4; charset=utf-8',
+    'audio/ogg; codecs=opus',
+    'VIDEO/MP4',
+    'application/octet-stream',
+    'application/pdf',
+    'text/html',
+    'image/svg+xml',
+    null,
+  ])('does not classify a noncanonical media MIME: %s', mime => {
+    expect(isViewerMediaMime(mime)).toBe(false)
+    expect(viewerMediaKind(mime)).toBeNull()
+  })
+
+  it.each([
+    'video/quicktime',
+    'video/x-matroska',
+    'audio/x-unknown',
+    'video/mp4; charset=utf-8',
+    'audio/ogg; codecs=opus',
+  ])('revokes an unsupported media grant: %s', async mimeType => {
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+      return ok(config, { ...metadata, mimeType })
+    }
+
+    await expect(openViewerSession(42))
+      .rejects.toThrow(TypeError)
+
+    expect(requests.map(request => request.method))
+      .toEqual(['post', 'delete'])
+
+    expect(requests[1].headers.Authorization)
+      .toBeUndefined()
+  })
+
+  it('rejects and releases an empty media grant', async () => {
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+
+      return ok(config, {
+        ...metadata,
+        mimeType: 'video/mp4',
+        size: 0,
+      })
+    }
+
+    await expect(openViewerSession(42))
+      .rejects.toThrow(TypeError)
+
+    expect(requests.map(request => request.method))
+      .toEqual(['post', 'delete'])
   })
 
   it('allows only the currently supported original image formats', () => {

@@ -14,7 +14,8 @@ import { sessionVersionMatches } from "../auth/session-token";
 import { FileEntity } from "../entities/file.entity";
 import { FilesService } from "../files/files.service";
 import { StorageService } from "../storage/storage.service";
-import { inspectViewerContent, viewerFingerprint } from "./viewer-content";
+import { viewerFingerprint } from "./viewer-content";
+import { inspectViewerOriginal } from "./viewer-media";
 
 export const VIEWER_TTL_MS = 15 * 60 * 1000;
 const MAX_USER_SESSIONS = 8;
@@ -93,7 +94,9 @@ export class ViewerService {
 
       const fd = this.open(file);
       try {
-        const { identity, mimeType, size } = inspectViewerContent(fd, file.contentGeneration);
+        const { identity, mimeType, size } = await inspectViewerOriginal(
+          fd, file.contentGeneration,
+        );
         await manager.query(`
           INSERT INTO viewer_capabilities
             (id, "tokenHash", "userId", "fileId", "sessionVersion", "visibilityVersion",

@@ -4,9 +4,15 @@ import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import type { FileItem } from '../types/files'
-import { getFilePreview, previewVideoBlob, type PreviewPayload } from './preview'
-import { isViewerImageMime, openViewerSession } from './viewerSession'
-import { BinaryPreviewTooLargeError, downloadOriginalFile, fetchFileBlob } from './download'
+import { getFilePreview, type PreviewPayload } from './preview'
+import {
+  isViewerImageMime,
+  openViewerSession,
+  viewerMediaKind,
+  type ViewerSession,
+} from './viewerSession'
+import { MediaViewer, MediaViewerError } from './MediaViewer'
+import { downloadOriginalFile } from './download'
 import { safeOperationError } from './operationErrors'
 import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
@@ -21,7 +27,7 @@ type PreviewState =
   | {
       status: 'ready'
       preview: PreviewPayload | {
-        type: 'original-image' | 'original-pdf'
+        type: 'original-image' | 'original-pdf' | 'original-media'
         mimeType: string
       }
       pdf?: PDFDocumentProxy
@@ -30,10 +36,12 @@ type PreviewState =
       naturalWidth?: number
       naturalHeight?: number
       closeOriginal?: () => Promise<void>
-      videoUrl?: string
       imageLoaded?: boolean
-      binaryUrl?: string
-      binaryKind?: 'audio'
+      media?: {
+        session: ViewerSession
+        signal: AbortSignal
+        onError: (error: MediaViewerError) => void
+      }
     }
   | { status: 'error'; message: string; action?: 'retry' | 'download' }
 
@@ -91,10 +99,6 @@ export function PreviewModal({
     state.preview.type === 'original-image' &&
     Boolean(state.imageUrl) &&
     !state.imageLoaded
-  const waitingForVideo =
-    state.status === 'ready' &&
-    state.preview.type === 'video' &&
-    Boolean(state.videoUrl) && !state.imageLoaded
   const closingAnimation = useRef<Animation | null>(null)
   const dialogRef = useDialogFocus(close, closeButtonRef)
 
@@ -112,7 +116,8 @@ export function PreviewModal({
     previewRequest.current?.abort()
 
     if (state.status === 'ready' &&
-        state.preview.type === 'original-pdf') {
+        (state.preview.type === 'original-pdf' ||
+         state.preview.type === 'original-media')) {
       setState({ status: 'loading' })
     }
 
@@ -185,6 +190,13 @@ export function PreviewModal({
 
   const originalPdf = state.status === 'ready' &&
     state.preview.type === 'original-pdf'
+
+  const originalMedia = state.status === 'ready' &&
+    state.preview.type === 'original-media'
+
+  const mediaKind = originalMedia && state.status === 'ready'
+    ? viewerMediaKind(state.preview.mimeType)
+    : null
 
   const dimensions = originalImage && state.status === 'ready'
     ? { width: state.naturalWidth ?? 0, height: state.naturalHeight ?? 0 }
@@ -264,6 +276,14 @@ export function PreviewModal({
     if (!siblings || siblings.length < 2) return
     function onKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented) return
+
+      // Native media controls own their keyboard navigation.
+      if (event.composedPath().some(target =>
+        target instanceof HTMLMediaElement ||
+        (target instanceof Element &&
+          Boolean(target.closest('.media-viewer')))
+      )) return
+
       if (event.key === 'ArrowLeft' && canNavigatePrev) {
         event.preventDefault()
         navigate(-1)
@@ -323,21 +343,15 @@ export function PreviewModal({
     return () => surface.removeEventListener('wheel', onWheel)
   }, [showZoomToolbar, adjustZoom])
 
-  // При смене поколения старое изображение убирается до отрисовки.
-  // Cleanup отменяет прежний запрос и отзывает его Blob URL.
+  // При смене поколения прежний просмотр отменяется до отрисовки.
+  // Cleanup завершает запросы и отзывает разрешение просмотра.
   useLayoutEffect(() => {
     const controller = new AbortController()
     previewRequest.current = controller
-    let objectUrl: string | undefined
     const ownerGeneration = tokenStorage.getOwnerGeneration()
-    const releaseUrl = () => {
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-      objectUrl = undefined
-    }
     const stopForOwnerChange = tokenStorage.onOwnerChange(() => {
       controller.abort()
       downloadRequest.current?.abort()
-      releaseUrl()
       setState({ status: 'error', message: 'Сеанс завершён. Войдите снова.' })
     })
     const stale = () => controller.signal.aborted ||
@@ -449,50 +463,94 @@ export function PreviewModal({
       })
     }
 
-    const binaryKind = detectBinaryKind(current)
+    function failMedia(error: unknown) {
+      if (stale()) return
+
+      controller.abort()
+
+      if (error instanceof MediaViewerError) {
+        const unsupported = error.reason === 'decode' ||
+          error.reason === 'unsupported'
+
+        setState({
+          status: 'error',
+          action: unsupported ? 'download' : 'retry',
+          message: unsupported
+            ? 'Не удалось воспроизвести медиафайл. Возможно, браузер не поддерживает его кодек.'
+            : 'Не удалось воспроизвести медиафайл. Попробуйте ещё раз.',
+        })
+
+        return
+      }
+
+      setState(previewFailure(error))
+    }
+
+    async function loadOriginalMedia() {
+      const session = await openViewerSession(
+        current.id,
+        controller.signal,
+        () => {
+          if (stale()) return
+
+          controller.abort()
+
+          setState({
+            status: 'error',
+            action: 'retry',
+            message: 'Сеанс просмотра завершён. Откройте файл повторно.',
+          })
+        },
+      )
+
+      if (stale()) {
+        void session.close()
+        return
+      }
+
+      // Only the MIME of the authorized original selects a renderer.
+      if (!viewerMediaKind(session.mimeType)) {
+        void session.close()
+        throw new ApiError('Unsupported media format', 'unknown', 415)
+      }
+
+      setState({
+        status: 'ready',
+        preview: {
+          type: 'original-media',
+          mimeType: session.mimeType,
+        },
+        media: {
+          session,
+          signal: controller.signal,
+          onError: failMedia,
+        },
+      })
+    }
 
     if (isPdfCandidate(current)) {
       void loadOriginalPdf().catch(failPdf)
     } else if (isImageCandidate(current)) {
       void loadOriginalImage().catch(fail)
-    } else if (binaryKind) {
-      fetchFileBlob(
-        { id: current.id, name: current.name, size: current.size ?? 0 },
-        current.mimeType ?? 'application/octet-stream',
-        controller.signal,
-      )
-        .then((blob) => {
-          if (stale()) return
-          objectUrl = URL.createObjectURL(blob)
-          setState({
-            status: 'ready',
-            preview: { type: 'unsupported', content: '', mimeType: current.mimeType ?? '' },
-            binaryUrl: objectUrl,
-            binaryKind,
-          })
-        })
-        .catch(fail)
+    } else if (isMediaCandidate(current)) {
+      void loadOriginalMedia().catch(failMedia)
     } else {
       getFilePreview(current.id, controller.signal)
-        .then(async (preview) => {
+        .then(async preview => {
           if (stale()) return
 
-          // Legacy files may have incomplete MIME metadata.
-          // An image preview is a routing hint, never the original.
+          // Legacy preview DTOs are routing hints only.
           if (preview.type === 'image') {
             await loadOriginalImage()
             return
           }
 
           if (preview.type === 'video') {
-            objectUrl = URL.createObjectURL(previewVideoBlob(preview))
+            await loadOriginalMedia()
+            return
           }
 
-          setState({
-            status: 'ready',
-            preview,
-            videoUrl: preview.type === 'video' ? objectUrl : undefined,
-          })
+          setState({ status: 'ready', preview })
         })
         .catch(fail)
     }
@@ -503,7 +561,6 @@ export function PreviewModal({
       if (previewRequest.current === controller) previewRequest.current = null
       downloadRequest.current?.abort()
       downloadRequest.current = null
-      releaseUrl()
     }
     // Зависимости — примитивные поля current: сам объект собирается заново каждый рендер.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -530,13 +587,14 @@ export function PreviewModal({
         className="dialog-surface preview-dialog"
         data-original-image={originalImage ? 'true' : undefined}
         data-original-pdf={originalPdf ? 'true' : undefined}
-        data-viewer-expanded={(originalImage || originalPdf) && expanded ? 'true' : undefined}
+        data-original-media={originalMedia ? 'true' : undefined}
+        data-viewer-expanded={(originalImage || originalPdf || mediaKind === 'video') && expanded ? 'true' : undefined}
         data-preview-image={
           current.mimeType?.startsWith('image/') ||
           current.mimeType?.startsWith('video/') ||
           (state.status === 'ready' &&
             (state.preview.type === 'original-image' ||
-              state.preview.type === 'video'))
+              state.preview.type === 'original-media'))
             ? 'true'
             : undefined
         }
@@ -579,8 +637,8 @@ export function PreviewModal({
             title="Закрыть просмотр"
           />
         </div>
-        <div className="dialog-body preview-content" data-recovery={state.status === 'error' || (state.status === 'ready' && state.preview.type === 'unsupported' && !state.binaryUrl) ? 'true' : undefined}>
-        {state.status === 'loading' || waitingForImage || waitingForVideo ? (
+        <div className="dialog-body preview-content" data-recovery={state.status === 'error' || (state.status === 'ready' && state.preview.type === 'unsupported') ? 'true' : undefined}>
+        {state.status === 'loading' || waitingForImage ? (
           <div className="preview-loader" role="status">
             <span className="preview-loader-orbit" aria-hidden="true">
               <Icon name="cloud" width={32} height={32} />
@@ -718,35 +776,6 @@ export function PreviewModal({
           </div>
           </div>
         ) : null}
-        {state.status === 'ready' && state.preview.type === 'video' && state.videoUrl ? (
-          <img
-            alt={`Предпросмотр: ${current.name}`}
-            key={state.videoUrl}
-            className="preview-image"
-            src={state.videoUrl}
-            data-image-pending={waitingForVideo ? 'true' : undefined}
-            onLoad={() => {
-              setState(current =>
-                current.status === 'ready' &&
-                current.videoUrl === state.videoUrl
-                  ? { ...current, imageLoaded: true }
-                  : current,
-              )
-            }}
-            onError={() => {
-              setState(current =>
-                current.status === 'ready' &&
-                current.videoUrl === state.videoUrl
-                  ? {
-                      status: 'error',
-                      action: 'download',
-                      message: 'Не удалось отобразить предпросмотр видео.',
-                    }
-                  : current,
-              )
-            }}
-          />
-        ) : null}
         {state.status === 'ready' &&
           state.preview.type === 'original-pdf' &&
           state.pdf && state.onPdfError ? (
@@ -777,20 +806,42 @@ export function PreviewModal({
             />
           </>
         ) : null}
-        {state.status === 'ready' && state.binaryKind === 'audio' && state.binaryUrl ? (
-          <div className="preview-audio-wrap">
-            <Icon name="file" width={48} height={48} />
-            <audio className="preview-audio" controls key={state.binaryUrl} src={state.binaryUrl}
-              onError={() => setState((latest) => latest.status === 'ready' && latest.binaryUrl === state.binaryUrl
-                ? { status: 'error', message: 'Не удалось воспроизвести аудио.', action: 'download' } : latest)}>
-              Ваш браузер не поддерживает воспроизведение аудио.
-            </audio>
-          </div>
+        {state.status === 'ready' &&
+          state.preview.type === 'original-media' &&
+          state.media ? (
+          <>
+            <div className="media-viewer-actions">
+              {mediaKind === 'video' ? (
+                <button
+                  className="preview-zoom-reset"
+                  aria-pressed={expanded}
+                  onClick={() => setExpanded(value => !value)}
+                  type="button"
+                >
+                  {expanded ? 'Свернуть' : 'На весь экран'}
+                </button>
+              ) : null}
+              <button
+                className="preview-zoom-reset"
+                disabled={downloadBusy}
+                onClick={() => void download()}
+                type="button"
+              >
+                {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+              </button>
+            </div>
+
+            <MediaViewer
+              session={state.media.session}
+              signal={state.media.signal}
+              onError={state.media.onError}
+            />
+          </>
         ) : null}
-        {state.status === 'ready' && state.preview.type === 'unsupported' && !state.binaryUrl ? (
+        {state.status === 'ready' && state.preview.type === 'unsupported' ? (
           <p className="empty-state preview-unsupported" role="status">Предпросмотр недоступен для этого типа файлов.</p>
         ) : null}
-        {(state.status === 'ready' && state.preview.type === 'unsupported' && !state.binaryUrl) ||
+        {(state.status === 'ready' && state.preview.type === 'unsupported') ||
           (state.status === 'error' && state.action === 'download') ? (
           <button className="button button--primary" type="button" disabled={downloadBusy} onClick={() => void download()}>
             {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
@@ -818,10 +869,17 @@ function isPdfCandidate(file: PreviewFile): boolean {
       file.name.toLowerCase().endsWith('.pdf'))
 }
 
-function detectBinaryKind(file: PreviewFile): 'audio' | null {
-  if (file.size === undefined) return null
-  if (file.mimeType?.startsWith('audio/')) return 'audio'
-  return null
+function isMediaCandidate(file: PreviewFile): boolean {
+  const mime = file.mimeType?.toLowerCase()
+
+  if (
+    mime?.startsWith('video/') ||
+    mime?.startsWith('audio/') ||
+    mime === 'application/ogg'
+  ) return true
+
+  return (!mime || mime === 'application/octet-stream') &&
+    /\.(?:mp4|m4v|webm|ogv|mp3|m4a|wav|wave|ogg|oga|opus|flac)$/i.test(file.name)
 }
 
 function pdfFailure(error: unknown): PreviewState {
@@ -855,7 +913,6 @@ function pdfFailure(error: unknown): PreviewState {
 }
 
 function previewFailure(error: unknown): PreviewState {
-  if (error instanceof BinaryPreviewTooLargeError) return { status: 'error', message: 'Файл слишком большой для предпросмотра.', action: 'download' }
   const status = error instanceof ApiError ? error.status : undefined
   const unavailable = status === 401 || status === 403 || status === 404 || status === 410
   return { status: 'error', message: previewErrorMessage(error), action: unavailable ? undefined : status === 400 || status === 413 || status === 415 ? 'download' : 'retry' }

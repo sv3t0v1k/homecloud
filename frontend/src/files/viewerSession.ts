@@ -20,6 +20,40 @@ export function isViewerImageMime(value: unknown): value is string {
   return typeof value === 'string' && IMAGE_MIMES.has(value)
 }
 
+const VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/ogg',
+])
+
+const AUDIO_MIMES = new Set([
+  'audio/mp4',
+  'audio/webm',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/flac',
+])
+
+export type ViewerMediaKind = 'video' | 'audio'
+
+export function viewerMediaKind(
+  value: unknown,
+): ViewerMediaKind | null {
+  if (typeof value !== 'string') return null
+
+  if (VIDEO_MIMES.has(value)) return 'video'
+  if (AUDIO_MIMES.has(value)) return 'audio'
+
+  return null
+}
+
+export function isViewerMediaMime(
+  value: unknown,
+): value is string {
+  return viewerMediaKind(value) !== null
+}
+
 export interface ViewerSession {
   readonly sessionId: string
   readonly contentUrl: string
@@ -140,11 +174,16 @@ export async function openViewerSession(
 
   if (
     metadata.contentPath !== contentPath ||
-    !(isViewerImageMime(mimeType) || mimeType === 'application/pdf') ||
+    !(
+      isViewerImageMime(mimeType) ||
+      mimeType === 'application/pdf' ||
+      isViewerMediaMime(mimeType)
+    ) ||
     typeof name !== 'string' ||
     typeof size !== 'number' ||
     !Number.isSafeInteger(size) ||
     size < 0 ||
+    (isViewerMediaMime(mimeType) && size === 0) ||
     typeof expiresInSeconds !== 'number' ||
     !Number.isSafeInteger(expiresInSeconds) ||
     expiresInSeconds <= 0 ||
