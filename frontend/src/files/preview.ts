@@ -2,10 +2,10 @@ import { apiRequest } from '../api/client'
 import { MAX_PREVIEW_BYTES, validatePreviewPng } from './previewPng'
 
 export type PreviewPayload =
-  | { type: 'text'; content: string; mimeType: string }
+  | { type: 'text'; content: string; mimeType: string; truncated?: boolean }
   | { type: 'image'; content: { type: 'Buffer'; data: number[] }; mimeType: string }
   | { type: 'video'; content: { type: 'Buffer'; data: number[] }; mimeType: string }
-  | { type: 'unsupported'; content: string; mimeType: string }
+  | { type: 'unsupported'; content: string; mimeType: string; reason?: 'invalid-text' }
 
 export function getFilePreview(fileId: number, signal?: AbortSignal) {
   return apiRequest<PreviewPayload>({

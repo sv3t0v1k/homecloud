@@ -163,9 +163,7 @@ describe("Ограниченный кеш и выдача изолированн
     expect(refused).toHaveLength(4);
 
     for (const result of refused) {
-      if (result.status === "rejected") {
-        expect(result.reason).toMatchObject({ status: 503 });
-      }
+      expect(result.reason).toMatchObject({ status: 503 });
     }
 
     expect(renders).toBe(1);

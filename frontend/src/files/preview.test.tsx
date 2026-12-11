@@ -142,6 +142,46 @@ describe('PreviewModal', () => {
     expect(onClose).toHaveBeenCalledOnce()
   })
 
+  it('renders active text literally and shows truncation outside the file contents', async () => {
+    const content = '<script>document.title = "changed"</script>\n' +
+      '<a href="https://example.test/">ссылка</a>\nhttps://example.test/'
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'text', content, mimeType: 'text/html', truncated: true,
+    })
+    const { container } = render(<PreviewModal file={file(3, 'notes.html', 'text/html')} onClose={() => undefined} />)
+
+    expect(await screen.findByText(/Показано начало файла/)).toBeVisible()
+    expect(container.querySelector('pre')?.textContent).toBe(content)
+    expect(container.querySelector('pre script, pre a')).toBeNull()
+  })
+
+  it('reports an empty text preview', async () => {
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'text', content: '', mimeType: 'text/plain', truncated: false,
+    })
+    render(<PreviewModal file={file(3, 'empty.txt')} onClose={() => undefined} />)
+
+    expect(await screen.findByText('Файл не содержит текста.')).toBeVisible()
+  })
+
+  it('downloads the original text through the authenticated download route', async () => {
+    const calls: string[] = []
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    apiClient.defaults.adapter = async config => {
+      calls.push(config.url!)
+      if (config.url === '/native-downloads/3/prepare') {
+        expect(config.skipAuth).not.toBe(true)
+        return ok(config, { downloadPath: '/native-downloads/3' })
+      }
+      return ok(config, { type: 'text', content: 'preview body', mimeType: 'text/plain' })
+    }
+    render(<PreviewModal file={file(3, 'notes.txt')} onClose={() => undefined} />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Скачать оригинал' }))
+    expect(calls).toEqual(['/previews/3', '/native-downloads/3/prepare'])
+    expect(click).toHaveBeenCalledOnce()
+  })
+
   it('moves focus inside, traps it in both directions, closes with Escape, and restores the trigger', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
       type: 'text', content: 'preview body', mimeType: 'text/plain',
@@ -154,10 +194,13 @@ describe('PreviewModal', () => {
     const close = screen.getByRole('button', { name: 'Закрыть просмотр' })
     expect(close).toHaveFocus()
 
+    const download = await screen.findByRole('button', { name: 'Скачать оригинал' })
+    await user.tab()
+    expect(download).toHaveFocus()
     await user.tab()
     expect(close).toHaveFocus()
     await user.tab({ shift: true })
-    expect(close).toHaveFocus()
+    expect(download).toHaveFocus()
 
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -686,6 +729,26 @@ describe('PreviewModal', () => {
     expect(screen.getByRole('heading')).toHaveTextContent('second.txt')
   })
 
+  it('cancels a pending text preview when the owner changes', async () => {
+    tokenStorage.set({ accessToken: 'text-owner', refreshToken: 'text-owner-refresh' })
+    let signal: AbortSignal | undefined
+    let complete!: () => void
+    apiClient.defaults.adapter = async config => await new Promise<AxiosResponse>(resolve => {
+      signal = config.signal as AbortSignal
+      complete = () => resolve(ok(config, { type: 'text', content: 'private text', mimeType: 'text/plain' }))
+    })
+    render(<PreviewModal file={file(6, 'private.txt')} onClose={() => undefined} />)
+    await waitFor(() => expect(signal).toBeDefined())
+
+    await act(async () => {
+      tokenStorage.clear()
+      complete()
+    })
+    expect(signal?.aborted).toBe(true)
+    expect(screen.getByRole('alert')).toHaveTextContent('Сеанс завершён')
+    expect(screen.queryByText('private text')).not.toBeInTheDocument()
+  })
+
   it('shows the backend unsupported result as an explicit bounded state', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
       type: 'unsupported', content: 'internal backend wording', mimeType: 'text/plain',
@@ -694,6 +757,16 @@ describe('PreviewModal', () => {
 
     expect(await screen.findByText('Предпросмотр недоступен для этого типа файлов.')).toBeInTheDocument()
     expect(screen.queryByText('internal backend wording')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeVisible()
+  })
+
+  it('offers the original download for unsupported text encoding', async () => {
+    apiClient.defaults.adapter = async config => ok(config, {
+      type: 'unsupported', content: '', mimeType: 'text/plain', reason: 'invalid-text',
+    })
+    render(<PreviewModal file={file(8, 'legacy.txt')} onClose={() => undefined} />)
+
+    expect(await screen.findByText(/нужен файл в кодировке UTF-8/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeVisible()
   })
 

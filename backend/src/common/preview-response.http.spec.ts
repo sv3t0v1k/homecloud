@@ -1,7 +1,7 @@
 import { CallHandler, ExecutionContext } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { NestExpressApplication } from "@nestjs/platform-express";
-import request = require("supertest");
+import request from "supertest";
 import { omitPreviewIdentity } from "./preview-response";
 import { TransformInterceptor } from "./interceptors/transform.interceptor";
 import { FileEntity } from "../entities/file.entity";
@@ -170,17 +170,10 @@ describe("HTTP: изоляция метаданных предпросмотра
       "/storage/internal-preview-object",
     );
 
-    if (route === "/files") {
-      expect(response.body.data[0].previewVersion)
-        .toBe(identity.contentGeneration);
-    } else if (route === "/files/search?q=photo") {
-      expect(response.body.data.files[0].previewVersion)
-        .toBe(identity.contentGeneration);
-    } else {
-      // Не добавляем версию в sharing, uploads, trash
-      // или прочие существующие HTTP-контракты.
-      expect(response.text).not.toContain('"previewVersion"');
-    }
+    const exposesVersion = route === "/files" || route === "/files/search?q=photo";
+    const entry = route === "/files" ? response.body.data[0] : response.body.data?.files?.[0];
+    expect(response.text.includes('"previewVersion"')).toBe(exposesVersion);
+    expect(entry?.previewVersion).toBe(exposesVersion ? identity.contentGeneration : undefined);
 
     expect(file).not.toHaveProperty("previewVersion");
     expect(file).toMatchObject(identity);

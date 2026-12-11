@@ -705,7 +705,17 @@ export function PreviewModal({
           </div>
         ) : null}
         {state.status === 'ready' && state.preview.type === 'text' ? (
-          <pre className="preview-text mono">{state.preview.content}</pre>
+          <div className="preview-text-document">
+            {state.preview.truncated ? (
+              <p role="status">Показано начало файла (до 5 МиБ). Полный текст доступен в оригинале.</p>
+            ) : null}
+            {state.preview.content === '' && !state.preview.truncated
+              ? <p className="empty-state" role="status">Файл не содержит текста.</p>
+              : <pre className="preview-text mono">{state.preview.content}</pre>}
+            <button className="button button--primary" type="button" disabled={downloadBusy} onClick={() => void download()}>
+              {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+            </button>
+          </div>
         ) : null}
         {state.status === 'ready' && state.preview.type === 'original-image' && state.imageUrl ? (
           <div
@@ -839,7 +849,11 @@ export function PreviewModal({
           </>
         ) : null}
         {state.status === 'ready' && state.preview.type === 'unsupported' ? (
-          <p className="empty-state preview-unsupported" role="status">Предпросмотр недоступен для этого типа файлов.</p>
+          <p className="empty-state preview-unsupported" role="status">
+            {state.preview.reason === 'invalid-text'
+              ? 'Для текстового предпросмотра нужен файл в кодировке UTF-8.'
+              : 'Предпросмотр недоступен для этого типа файлов.'}
+          </p>
         ) : null}
         {(state.status === 'ready' && state.preview.type === 'unsupported') ||
           (state.status === 'error' && state.action === 'download') ? (
