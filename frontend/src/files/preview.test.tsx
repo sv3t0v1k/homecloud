@@ -13,6 +13,14 @@ import { getFolderContents } from './api'
 import { searchFiles } from './searchApi'
 import { getFilePreview, previewImageBlob, previewVideoBlob } from './preview'
 
+const pdfRuntimeMock = vi.hoisted(() => ({
+  create: vi.fn(),
+}))
+
+vi.mock('./pdfRuntime', () => ({
+  createPdfDocument: pdfRuntimeMock.create,
+}))
+
 describe('file preview API', () => {
   beforeEach(() => {
     apiClient.defaults.adapter = undefined
@@ -73,6 +81,34 @@ describe('PreviewModal', () => {
 
   beforeEach(() => {
     apiClient.defaults.adapter = undefined
+    pdfRuntimeMock.create.mockReset().mockImplementation(
+      (_session: unknown, signal: AbortSignal) => {
+        void _session
+
+        const close = vi.fn()
+
+        signal.addEventListener('abort', close, { once: true })
+
+        return {
+          close,
+          ready: Promise.resolve({
+            numPages: 12,
+            getPage: async () => ({
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+              }),
+              render: () => ({
+                promise: Promise.resolve(),
+                cancel: vi.fn(),
+              }),
+              cleanup: vi.fn(),
+            }),
+          }),
+        }
+      },
+    )
+
     // Конструктор URL должен остаться рабочим: nativeDownloadUrl создаёт new URL().
     vi.stubGlobal('URL', class extends URL {
       static override createObjectURL(blob: Blob | MediaSource) { return createObjectURL(blob) }
@@ -643,20 +679,77 @@ describe('PreviewModal', () => {
     expect(screen.queryByText(/из \d+/)).not.toBeInTheDocument()
   })
 
-  it('renders a PDF inside a frame loaded through the native download capability', async () => {
-    const fetchMock = vi.fn(async () => new Response(new Uint8Array([37, 80, 68, 70]), { status: 200 }))
+  it('renders an original PDF larger than the old Blob limit', async () => {
+    const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    apiClient.defaults.adapter = async (config) => {
-      if (config.url === '/native-downloads/30/prepare') return ok(config, { downloadPath: '/native-downloads/30' })
-      throw new Error(`Unexpected request: ${config.url}`)
-    }
-    render(<PreviewModal file={file(30, 'doc.pdf', 'application/pdf')} onClose={() => undefined} />)
 
-    const frame = await screen.findByTitle('Предпросмотр: doc.pdf')
-    expect(frame.tagName).toBe('IFRAME')
-    expect(frame).toHaveAttribute('src', 'blob:preview')
-    expect(fetchMock).toHaveBeenCalledOnce()
-    expect(screen.queryByText('Предпросмотр недоступен для этого типа файлов.')).not.toBeInTheDocument()
+    const requests: InternalAxiosRequestConfig[] = []
+
+    apiClient.defaults.adapter = async config => {
+      requests.push(config)
+
+      if (config.method === 'delete') return ok(config, undefined)
+
+      expect(config.url).toBe('/viewer/30/prepare')
+
+      return ok(config, {
+        ...originalImageMetadata(30),
+        name: 'doc.pdf',
+        mimeType: 'application/pdf',
+      })
+    }
+
+    const view = render(<PreviewModal
+      file={{
+        ...file(30, 'doc.pdf', 'application/pdf'),
+        size: 72 * 1024 ** 2,
+      }}
+      onClose={() => undefined}
+    />)
+
+    const canvas = await screen.findByRole('img', {
+      name: 'Страница PDF 1',
+    }) as HTMLCanvasElement
+
+    expect(document.querySelector('iframe')).toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+
+    expect(pdfRuntimeMock.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contentUrl: originalImageUrl(30),
+        mimeType: 'application/pdf',
+        size: 72 * 1024 ** 2,
+      }),
+      expect.any(AbortSignal),
+      expect.any(Function),
+    )
+
+    fireEvent.click(screen.getByRole('button', {
+      name: 'Следующая страница',
+    }))
+
+    await screen.findByRole('img', {
+      name: 'Страница PDF 2',
+    })
+
+    expect(canvas.width).toBe(0)
+
+    fireEvent.click(screen.getByRole('button', {
+      name: 'На весь экран',
+    }))
+
+    expect(view.container.querySelector('.preview-dialog'))
+      .toHaveAttribute('data-viewer-expanded', 'true')
+
+    expect(requests).toHaveLength(1)
+
+    view.unmount()
+
+    await waitFor(() => {
+      expect(requests.map(request => request.method))
+        .toEqual(['post', 'delete'])
+    })
   })
 
   it('renders an audio player for audio files', async () => {
@@ -670,16 +763,156 @@ describe('PreviewModal', () => {
     await waitFor(() => expect(document.querySelector('audio')).toHaveAttribute('src', 'blob:preview'))
   })
 
-  it('rejects oversized PDF files before fetching them', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    apiClient.defaults.adapter = async (config) => { throw new Error(`Unexpected request: ${config.url}`) }
-    const oversized = { ...file(32, 'huge.pdf', 'application/pdf'), size: 60 * 1024 * 1024 }
-    render(<PreviewModal file={oversized} onClose={() => undefined} />)
+  it('reports the PDF runtime resource limit and revokes its session', async () => {
+    const released: string[] = []
+    const error = new Error('PDF exceeds viewer resource policy')
+    error.name = 'PdfViewerLimitError'
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('Файл слишком большой для предпросмотра.')
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeEnabled()
+    pdfRuntimeMock.create.mockImplementationOnce(() => {
+      throw error
+    })
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+
+      return ok(config, {
+        ...originalImageMetadata(32),
+        mimeType: 'application/pdf',
+        size: 257 * 1024 ** 2,
+      })
+    }
+
+    render(<PreviewModal
+      file={file(32, 'huge.pdf', 'application/pdf')}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByRole('alert'))
+      .toHaveTextContent('Файл слишком большой для предпросмотра.')
+
+    expect(screen.getByRole('button', {
+      name: 'Скачать оригинал',
+    })).toBeEnabled()
+
+    expect(document.querySelector('canvas')).toBeNull()
+
+    await waitFor(() => {
+      expect(released).toEqual([originalImageEndUrl(32)])
+    })
+  })
+
+  it('rejects an image capability returned for a PDF candidate', async () => {
+    const released: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+
+      return ok(config, originalImageMetadata(32))
+    }
+
+    render(<PreviewModal
+      file={file(32, 'wrong.pdf', 'application/pdf')}
+      onClose={() => undefined}
+    />)
+
+    expect(await screen.findByRole('alert'))
+      .toHaveTextContent('недоступен')
+
+    expect(pdfRuntimeMock.create).not.toHaveBeenCalled()
+
+    await waitFor(() => {
+      expect(released).toEqual([originalImageEndUrl(32)])
+    })
+  })
+
+  it('removes the PDF canvas and releases its session on owner change', async () => {
+    const released: string[] = []
+
+    tokenStorage.set({
+      accessToken: 'pdf-owner',
+      refreshToken: 'pdf-owner-refresh',
+    })
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        expect(config.headers.Authorization).toBeUndefined()
+        return ok(config, undefined)
+      }
+
+      return ok(config, {
+        ...originalImageMetadata(33),
+        mimeType: 'application/pdf',
+      })
+    }
+
+    render(<PreviewModal
+      file={file(33, 'private.pdf', 'application/pdf')}
+      onClose={() => undefined}
+    />)
+
+    const canvas = await screen.findByRole('img', {
+      name: 'Страница PDF 1',
+    }) as HTMLCanvasElement
+
+    act(() => tokenStorage.clear())
+
+    expect(canvas.width).toBe(0)
+    expect(canvas.height).toBe(0)
+    expect(canvas.isConnected).toBe(false)
+
+    expect(screen.getByRole('alert'))
+      .toHaveTextContent('Сеанс завершён')
+
+    await waitFor(() => {
+      expect(released).toEqual([originalImageEndUrl(33)])
+    })
+  })
+
+  it('closes the PDF renderer when its worker fails after readiness', async () => {
+    const released: string[] = []
+
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') {
+        released.push(config.url!)
+        return ok(config, undefined)
+      }
+
+      return ok(config, {
+        ...originalImageMetadata(34),
+        mimeType: 'application/pdf',
+      })
+    }
+
+    render(<PreviewModal
+      file={file(34, 'worker.pdf', 'application/pdf')}
+      onClose={() => undefined}
+    />)
+
+    const canvas = await screen.findByRole('img', {
+      name: 'Страница PDF 1',
+    }) as HTMLCanvasElement
+
+    const onFailure = pdfRuntimeMock.create.mock.calls[0][2]
+
+    act(() => onFailure(new Error('PDF parser worker unavailable')))
+
+    expect(canvas.width).toBe(0)
+    expect(canvas.isConnected).toBe(false)
+
+    expect(screen.getByRole('button', {
+      name: 'Повторить просмотр',
+    })).toBeEnabled()
+
+    await waitFor(() => {
+      expect(released).toEqual([originalImageEndUrl(34)])
+    })
   })
 
   it('removes the original when renewal fails and allows reopening', async () => {

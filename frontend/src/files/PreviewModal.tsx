@@ -10,6 +10,8 @@ import { BinaryPreviewTooLargeError, downloadOriginalFile, fetchFileBlob } from 
 import { safeOperationError } from './operationErrors'
 import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
+import type { PDFDocumentProxy } from 'pdfjs-dist'
+import { PdfViewer } from './PdfViewer'
 
 export type PreviewFile = Pick<FileItem, 'id' | 'name'> &
   Partial<Pick<FileItem, 'mimeType' | 'size' | 'updatedAt' | 'previewVersion'>>
@@ -18,7 +20,12 @@ type PreviewState =
   | { status: 'loading' }
   | {
       status: 'ready'
-      preview: PreviewPayload | { type: 'original-image'; mimeType: string }
+      preview: PreviewPayload | {
+        type: 'original-image' | 'original-pdf'
+        mimeType: string
+      }
+      pdf?: PDFDocumentProxy
+      onPdfError?: (error: unknown) => void
       imageUrl?: string
       naturalWidth?: number
       naturalHeight?: number
@@ -26,7 +33,7 @@ type PreviewState =
       videoUrl?: string
       imageLoaded?: boolean
       binaryUrl?: string
-      binaryKind?: 'pdf' | 'audio'
+      binaryKind?: 'audio'
     }
   | { status: 'error'; message: string; action?: 'retry' | 'download' }
 
@@ -104,6 +111,11 @@ export function PreviewModal({
     if (closingAnimation.current) return
     previewRequest.current?.abort()
 
+    if (state.status === 'ready' &&
+        state.preview.type === 'original-pdf') {
+      setState({ status: 'loading' })
+    }
+
     const overlay = dialogRef.current
 
     if (
@@ -170,6 +182,9 @@ export function PreviewModal({
 
   const originalImage = state.status === 'ready' &&
     state.preview.type === 'original-image'
+
+  const originalPdf = state.status === 'ready' &&
+    state.preview.type === 'original-pdf'
 
   const dimensions = originalImage && state.status === 'ready'
     ? { width: state.naturalWidth ?? 0, height: state.naturalHeight ?? 0 }
@@ -371,9 +386,74 @@ export function PreviewModal({
       })
     }
 
+    function failPdf(error: unknown) {
+      if (stale()) return
+
+      controller.abort()
+      setState(pdfFailure(error))
+    }
+
+    async function loadOriginalPdf() {
+      // PDF.js is not part of the initial application bundle.
+      const runtime = await import('./pdfRuntime')
+
+      if (stale()) return
+
+      const session = await openViewerSession(
+        current.id,
+        controller.signal,
+        () => {
+          if (stale()) return
+
+          controller.abort()
+
+          setState({
+            status: 'error',
+            action: 'retry',
+            message: 'Сеанс просмотра завершён. Откройте файл повторно.',
+          })
+        },
+      )
+
+      if (stale()) {
+        void session.close()
+        return
+      }
+
+      if (session.mimeType !== 'application/pdf') {
+        void session.close()
+        throw new ApiError('Unsupported PDF format', 'unknown', 415)
+      }
+
+      const handle = runtime.createPdfDocument(
+        session,
+        controller.signal,
+        failPdf,
+      )
+
+      const pdf = await handle.ready
+
+      if (stale()) {
+        handle.close()
+        return
+      }
+
+      setState({
+        status: 'ready',
+        preview: {
+          type: 'original-pdf',
+          mimeType: session.mimeType,
+        },
+        pdf,
+        onPdfError: failPdf,
+      })
+    }
+
     const binaryKind = detectBinaryKind(current)
 
-    if (isImageCandidate(current)) {
+    if (isPdfCandidate(current)) {
+      void loadOriginalPdf().catch(failPdf)
+    } else if (isImageCandidate(current)) {
       void loadOriginalImage().catch(fail)
     } else if (binaryKind) {
       fetchFileBlob(
@@ -449,7 +529,8 @@ export function PreviewModal({
       <div
         className="dialog-surface preview-dialog"
         data-original-image={originalImage ? 'true' : undefined}
-        data-viewer-expanded={originalImage && expanded ? 'true' : undefined}
+        data-original-pdf={originalPdf ? 'true' : undefined}
+        data-viewer-expanded={(originalImage || originalPdf) && expanded ? 'true' : undefined}
         data-preview-image={
           current.mimeType?.startsWith('image/') ||
           current.mimeType?.startsWith('video/') ||
@@ -666,13 +747,35 @@ export function PreviewModal({
             }}
           />
         ) : null}
-        {state.status === 'ready' && state.binaryKind === 'pdf' && state.binaryUrl ? (
-          <iframe
-            className="preview-frame"
-            key={state.binaryUrl}
-            src={state.binaryUrl}
-            title={`Предпросмотр: ${current.name}`}
-          />
+        {state.status === 'ready' &&
+          state.preview.type === 'original-pdf' &&
+          state.pdf && state.onPdfError ? (
+          <>
+            <div className="pdf-viewer-actions">
+              <button
+                className="preview-zoom-reset"
+                aria-pressed={expanded}
+                onClick={() => setExpanded(value => !value)}
+                type="button"
+              >
+                {expanded ? 'Свернуть' : 'На весь экран'}
+              </button>
+
+              <button
+                className="preview-zoom-reset"
+                disabled={downloadBusy}
+                onClick={() => void download()}
+                type="button"
+              >
+                {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+              </button>
+            </div>
+
+            <PdfViewer
+              pdf={state.pdf}
+              onError={state.onPdfError}
+            />
+          </>
         ) : null}
         {state.status === 'ready' && state.binaryKind === 'audio' && state.binaryUrl ? (
           <div className="preview-audio-wrap">
@@ -707,11 +810,48 @@ function isImageCandidate(file: PreviewFile): boolean {
     /\.(?:jpe?g|png|gif|webp)$/i.test(file.name)
 }
 
-function detectBinaryKind(file: PreviewFile): 'pdf' | 'audio' | null {
+function isPdfCandidate(file: PreviewFile): boolean {
+  const mime = file.mimeType?.toLowerCase()
+
+  return mime === 'application/pdf' ||
+    ((!mime || mime === 'application/octet-stream') &&
+      file.name.toLowerCase().endsWith('.pdf'))
+}
+
+function detectBinaryKind(file: PreviewFile): 'audio' | null {
   if (file.size === undefined) return null
-  if (file.mimeType === 'application/pdf') return 'pdf'
   if (file.mimeType?.startsWith('audio/')) return 'audio'
   return null
+}
+
+function pdfFailure(error: unknown): PreviewState {
+  if (error instanceof Error) {
+    if (error.name === 'PdfViewerLimitError') {
+      return {
+        status: 'error',
+        action: 'download',
+        message: 'Файл слишком большой для предпросмотра.',
+      }
+    }
+
+    if (error.name === 'PasswordException') {
+      return {
+        status: 'error',
+        action: 'download',
+        message: 'PDF защищён паролем. Скачайте оригинал для открытия.',
+      }
+    }
+
+    if (error.name === 'InvalidPDFException') {
+      return {
+        status: 'error',
+        action: 'download',
+        message: 'Не удалось прочитать PDF. Скачайте оригинал.',
+      }
+    }
+  }
+
+  return previewFailure(error)
 }
 
 function previewFailure(error: unknown): PreviewState {
