@@ -27,31 +27,33 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 37:
-        raise AssertionError('Expected 37 source migrations')
-    if rows[-7] != '1792831300000:FileCopyAdmission1792831300000':
+    if len(rows) != 38:
+        raise AssertionError('Expected 38 source migrations')
+    if rows[-8] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
-    if rows[-6] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
+    if rows[-7] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
         raise AssertionError('Unexpected admin migration')
-    if rows[-5] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
+    if rows[-6] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
         raise AssertionError('Unexpected session migration')
-    if rows[-4] != '1792831600000:NormalizeUserEmails1792831600000':
+    if rows[-5] != '1792831600000:NormalizeUserEmails1792831600000':
         raise AssertionError('Unexpected email migration')
-    if rows[-3] != '1792831700000:UserDeletionCleanup1792831700000':
+    if rows[-4] != '1792831700000:UserDeletionCleanup1792831700000':
         raise AssertionError('Unexpected user deletion migration')
-    if rows[-2] != '1792831800000:PreviewContentIdentity1792831800000':
+    if rows[-3] != '1792831800000:PreviewContentIdentity1792831800000':
         raise AssertionError('Unexpected preview identity migration')
-    if rows[-1] != '1792831900000:CreateViewerCapabilities1792831900000':
+    if rows[-2] != '1792831900000:CreateViewerCapabilities1792831900000':
         raise AssertionError('Unexpected viewer capability migration')
+    if rows[-1] != '1792832000000:BindViewerAuthFamilies1792832000000':
+        raise AssertionError('Unexpected viewer auth-family migration')
     return rows
 
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
 
 CURRENT_MIGRATIONS = [] if BASELINE else source_migrations()
-HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-7]
-COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-6]
-ADMIN_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
-SESSION_MIGRATIONS = CURRENT_MIGRATIONS[:-4]
+HISTORICAL_MIGRATIONS = CURRENT_MIGRATIONS[:-8]
+COPY_MIGRATIONS = CURRENT_MIGRATIONS[:-7]
+ADMIN_MIGRATIONS = CURRENT_MIGRATIONS[:-6]
+SESSION_MIGRATIONS = CURRENT_MIGRATIONS[:-5]
 COPY_EXTRA = {'file_copy_admission', 'file_copy_operations'}
 DELETION_EXTRA = {'user_deletion_operations'}
 COPY_TABLES = CORE | CURRENT_EXTRA | COPY_EXTRA
@@ -148,9 +150,17 @@ validation_psql() {
         self.assertNotEqual(self.gate(PREVIEW_TABLES, migrations=CURRENT_MIGRATIONS).returncode, 0)
 
     def test_accepts_previous_preview_schema_only_before_migration(self):
-        previous = CURRENT_MIGRATIONS[:-1]
+        previous = CURRENT_MIGRATIONS[:-2]
         self.assertEqual(self.gate(PREVIEW_TABLES, migrations=previous).returncode, 0)
         self.assertNotEqual(self.gate(PREVIEW_TABLES, migrations=previous, current=True).returncode, 0)
+
+    def test_requires_auth_family_migration_for_current_viewer_schema(self):
+        legacy_viewer = CURRENT_MIGRATIONS[:-1]
+        result = self.gate(CURRENT_TABLES, migrations=legacy_viewer)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=legacy_viewer, current=True).returncode, 0)
+        result = self.gate(CURRENT_TABLES, current=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_known_schema_generations(self):
         for extra in [set(), {'upload_chunks'}, {'upload_chunks', 'download_capabilities'}, {'upload_chunks', 'download_capabilities', 'storage_locations'}, {'upload_chunks', 'download_capabilities', 'storage_locations', 'upload_workspaces'}]:
@@ -188,7 +198,7 @@ validation_psql() {
                 )
 
     def test_previous_user_deletion_schema_only_allowed_before_migration(self):
-        old = CURRENT_MIGRATIONS[:-2]
+        old = CURRENT_MIGRATIONS[:-3]
         self.assertEqual(
             self.gate(PREVIEW_TABLES, migrations=old).returncode, 0
         )
@@ -238,7 +248,7 @@ validation_psql() {
                 self.assertIn('migration set differs', result.stderr)
 
     def test_migration_inventory_requires_physical_record_count(self):
-        for count in (36, 38):
+        for count in (37, 39):
             with self.subTest(count=count):
                 result = self.gate(
                     CURRENT_TABLES, current=True,
@@ -343,7 +353,9 @@ validation_psql() {
         current = source.index('validate_restored_database current', migration)
         reconciliation = source.index('echo "[6/6] Reconciling DB and storage..."', migration)
         self.assertLess(migration, current)
-        self.assertLess(current, reconciliation)
+        reset = source.index('clear_restored_viewer_auth_families', current)
+        self.assertLess(current, reset)
+        self.assertLess(reset, reconciliation)
 
     def test_unknown_schema_never_restarts_writers(self):
         result = self.gate(CORE | {'unexpected'}, count=12)

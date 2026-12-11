@@ -27,6 +27,7 @@ type TokenRecord = {
   tokenHash: string;
   userId: number;
   revoked: boolean;
+  authFamilyId?: string;
   expiresAt: Date;
   replacedBy?: string;
   revokedAt?: Date;
@@ -83,7 +84,8 @@ describe("AuthService - Phase 3", () => {
         }
 
         const record = records.find(
-          (candidate) => candidate.id === criteria.id,
+          (candidate) => criteria.id !== undefined ? candidate.id === criteria.id :
+            candidate.authFamilyId === criteria.authFamilyId && candidate.userId === criteria.userId,
         );
         if (!record || record.revoked !== criteria.revoked) {
           return { affected: 0 };
@@ -176,6 +178,10 @@ describe("AuthService - Phase 3", () => {
         find,
         findOne,
         query,
+        existsBy: jest.fn(async (_entity: unknown, criteria: Pick<TokenRecord, "userId" | "authFamilyId">) =>
+          records.some(record => record.userId === criteria.userId &&
+            record.authFamilyId === criteria.authFamilyId && !record.revoked &&
+            record.expiresAt.getTime() > Date.now())),
         update,
         create,
         save,
@@ -589,12 +595,10 @@ describe("AuthService - Phase 3", () => {
         { revoked: true, revokedAt: expect.any(Date) },
       );
       expect(harness.records[0].revoked).toBe(true);
-      expect(harness.query).toHaveBeenCalledWith(
-        'DELETE FROM viewer_capabilities WHERE "userId"=$1', [1],
-      );
+      expect(harness.query).not.toHaveBeenCalled();
     });
 
-    it("revokes viewer capabilities even when the refresh token no longer exists", async () => {
+    it("revokes the signed login family even when the refresh token no longer exists", async () => {
       const harness = useTransaction([
         {
           id: 1,
@@ -605,11 +609,15 @@ describe("AuthService - Phase 3", () => {
         },
       ]);
 
-      await service.logout(1, "token-a", "1");
+      const family = "a41e9702-33b9-4aea-9407-fc1b59002124";
+      await service.logout(1, "token-a", "1", family);
 
-      expect(harness.update).not.toHaveBeenCalled();
+      expect(harness.update).toHaveBeenCalledWith(
+        RefreshTokenEntity, { userId: 1, authFamilyId: family, revoked: false },
+        { revoked: true, revokedAt: expect.any(Date) },
+      );
       expect(harness.query).toHaveBeenCalledWith(
-        'DELETE FROM viewer_capabilities WHERE "userId"=$1', [1],
+        'DELETE FROM viewer_capabilities WHERE "authFamilyId"=$1 AND "userId"=$2', [family, 1],
       );
       expect(harness.records[0].revoked).toBe(false);
     });

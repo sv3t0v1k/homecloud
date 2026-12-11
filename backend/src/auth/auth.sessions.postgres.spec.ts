@@ -24,6 +24,7 @@ import { UploadWorkspaceEntity } from "../entities/upload-workspace.entity";
 import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { UploadChunkEntity } from "../entities/upload-chunk.entity";
 
+import { BindViewerAuthFamilies1792832000000 } from "../migrations/1792832000000-BindViewerAuthFamilies";
 import { CreateViewerCapabilities1792831900000 } from "../migrations/1792831900000-CreateViewerCapabilities";
 
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -85,6 +86,10 @@ postgres("Real PostgreSQL session concurrency", () => {
     const runner = db.createQueryRunner();
     try {
       await new CreateViewerCapabilities1792831900000().up(runner);
+      // synchronize creates the entity column, so return this fixture to the
+      // previous schema before exercising the real migration.
+      await runner.query('ALTER TABLE refresh_tokens DROP COLUMN "authFamilyId"');
+      await new BindViewerAuthFamilies1792832000000().up(runner);
     } finally {
       await runner.release();
     }

@@ -20,6 +20,7 @@ export interface UserInfo {
   userId: number;
   email: string;
   sessionVersion: string;
+  authFamilyId?: string;
 }
 
 @Injectable()
@@ -59,6 +60,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       userId: user.id,
       email: user.email,
       sessionVersion: user.sessionVersion,
+      ...(claims.sid === undefined ? {} : { authFamilyId: claims.sid }),
     };
   }
 }

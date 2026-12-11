@@ -26,6 +26,8 @@ import { assertViewerLease, monitorViewerStream } from "./viewer-stream-lease";
 
 const COOKIE = "hc_viewer";
 const MAX_ACTIVE_READS = 64;
+const MAX_CREDENTIAL_READS = 8;
+const MAX_USER_READS = 16;
 const PRIVATE_HEADERS = {
   "Cache-Control": "private, no-store",
   "Referrer-Policy": "no-referrer",
@@ -46,9 +48,21 @@ function cookieToken(req: Request) {
   return values.length === 1 ? values[0].slice(COOKIE.length + 1) : undefined;
 }
 
+function removeRead<Key>(reads: Map<Key, number>, key: Key) {
+  const count = reads.get(key) ?? 0;
+  if (count <= 1) reads.delete(key);
+  else reads.set(key, count - 1);
+}
+
+function tooManyViewerReads() {
+  return new HttpException("Too many viewer reads", HttpStatus.TOO_MANY_REQUESTS);
+}
+
 @Controller("viewer")
 export class ViewerController {
   private activeReads = 0;
+  private readonly credentialReads = new Map<string, number>();
+  private readonly userReads = new Map<number, number>();
 
   constructor(
     private readonly viewer: ViewerService,
@@ -93,22 +107,44 @@ export class ViewerController {
   ) {
     res.set(PRIVATE_HEADERS);
     const credential = viewerCredential(sessionId, parseFileId(id), cookieToken(req));
-    if (this.activeReads >= MAX_ACTIVE_READS) {
-      throw new HttpException("Too many viewer reads", HttpStatus.TOO_MANY_REQUESTS);
-    }
+    if (this.activeReads >= MAX_ACTIVE_READS) throw tooManyViewerReads();
+
+    // Include the token hash so a public route ID alone cannot reserve this quota.
+    const key = `${credential.id}:${credential.fileId}:${credential.tokenHash}`;
+    const credentialCount = this.credentialReads.get(key) ?? 0;
+    if (credentialCount >= MAX_CREDENTIAL_READS) throw tooManyViewerReads();
+
     this.activeReads++;
-    let admitting = true;
-    const onResponseEnd = () => {
+    this.credentialReads.set(key, credentialCount + 1);
+    let admissionSettled = false;
+    let responseEnded = res.destroyed || res.writableFinished;
+    let released = false;
+    let chargedUserId: number | undefined;
+    const releaseRead = () => {
+      if (released || !admissionSettled || !responseEnded) return;
+      released = true;
       res.off("finish", onResponseEnd);
       res.off("close", onResponseEnd);
-      if (!admitting) this.activeReads--;
+      this.activeReads--;
+      removeRead(this.credentialReads, key);
+      if (chargedUserId !== undefined) removeRead(this.userReads, chargedUserId);
+    };
+    const onResponseEnd = () => {
+      responseEnded = true;
+      releaseRead();
     };
     res.once("finish", onResponseEnd);
     res.once("close", onResponseEnd);
 
     try {
+      if (responseEnded) return;
       const started = performance.now();
       const access = await this.viewer.access(credential);
+      if (responseEnded || res.destroyed) return;
+      const userCount = this.userReads.get(access.userId) ?? 0;
+      if (userCount >= MAX_USER_READS) throw tooManyViewerReads();
+      this.userReads.set(access.userId, userCount + 1);
+      chargedUserId = access.userId;
       await streamOriginalDownload(
         this.files, this.storage,
         { method: req.method, headers: req.headers, user: { userId: access.userId } },
@@ -120,8 +156,9 @@ export class ViewerController {
         },
       );
     } finally {
-      admitting = false;
-      if (res.destroyed || res.writableFinished) onResponseEnd();
+      admissionSettled = true;
+      responseEnded ||= res.destroyed || res.writableFinished;
+      releaseRead();
     }
   }
 

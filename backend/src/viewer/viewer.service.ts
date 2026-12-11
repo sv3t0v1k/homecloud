@@ -3,10 +3,12 @@ import {
   HttpStatus,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { closeSync } from "node:fs";
 import { DataSource, EntityManager } from "typeorm";
+import { hasActiveAuthFamily } from "../auth/auth-family";
 import { UserInfo } from "../auth/jwt.strategy";
 import { sessionVersionMatches } from "../auth/session-token";
 import { FileEntity } from "../entities/file.entity";
@@ -65,6 +67,8 @@ export class ViewerService {
         throw unavailable();
       }
 
+      const authFamilyId = await this.requireAuthFamily(manager, user);
+
       // Serialize issuance across backend processes. Keep lock acquisition order:
       // owner, then issuance lock, then capability rows.
       await manager.query("SELECT pg_advisory_xact_lock(1792831900)");
@@ -93,11 +97,11 @@ export class ViewerService {
         await manager.query(`
           INSERT INTO viewer_capabilities
             (id, "tokenHash", "userId", "fileId", "sessionVersion", "visibilityVersion",
-             epoch, identity, "mimeType", "expiresAt")
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp() + $10 * interval '1 millisecond')
+             epoch, identity, "mimeType", "expiresAt", "authFamilyId")
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp() + $10 * interval '1 millisecond',$11)
         `, [
           id, digest(token), user.userId, fileId, user.sessionVersion,
-          owner.previewVisibilityVersion, this.epoch, identity, mimeType, VIEWER_TTL_MS,
+          owner.previewVisibilityVersion, this.epoch, identity, mimeType, VIEWER_TTL_MS, authFamilyId,
         ]);
 
         return { id, token, name: file.name, size, mimeType };
@@ -148,7 +152,9 @@ export class ViewerService {
   async renew(credential: ViewerCredential, user: UserInfo) {
     const access = { ...credential, userId: user.userId };
     await this.files.withVisibleContentFile(user.userId, access.fileId, async (file, manager) => {
+      const authFamilyId = await this.requireAuthFamily(manager, user);
       const capability = await this.check(access, manager, user.sessionVersion);
+      if (capability.authFamilyId !== authFamilyId) throw unavailable();
       const fd = this.open(file);
       try {
         this.assertIdentity(file, fd, capability.identity);
@@ -178,7 +184,7 @@ export class ViewerService {
 
   private async check(access: ViewerAccess, manager: EntityManager, jwtVersion?: string) {
     const [capability] = await manager.query(`
-      SELECT c.identity, c."mimeType", u."sessionVersion"
+      SELECT c.identity, c."mimeType", c."authFamilyId", u."sessionVersion"
       FROM viewer_capabilities c
       JOIN users u ON u.id=c."userId" AND u."sessionVersion"=c."sessionVersion"
         AND u."previewVisibilityVersion"=c."visibilityVersion"
@@ -190,7 +196,14 @@ export class ViewerService {
         (jwtVersion !== undefined && !sessionVersionMatches(jwtVersion, capability.sessionVersion))) {
       throw unavailable();
     }
-    return capability as { identity: string; mimeType: string; sessionVersion: string };
+    return capability as { identity: string; mimeType: string; sessionVersion: string; authFamilyId: string };
+  }
+
+  private async requireAuthFamily(manager: EntityManager, user: UserInfo): Promise<string> {
+    if (!user.authFamilyId || !await hasActiveAuthFamily(manager, user.userId, user.authFamilyId)) {
+      throw new UnauthorizedException("Viewer requires an active login");
+    }
+    return user.authFamilyId;
   }
 
   private assertIdentity(file: FileEntity, fd: number, identity: string) {

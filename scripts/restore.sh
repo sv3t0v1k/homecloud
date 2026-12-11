@@ -316,25 +316,92 @@ except (ValueError, TypeError):
 1792831800000:PreviewContentIdentity1792831800000"
         EXPECTED_VIEWER_MIGRATIONS="$EXPECTED_PREVIEW_MIGRATIONS
 1792831900000:CreateViewerCapabilities1792831900000"
+        local EXPECTED_BOUND_VIEWER_MIGRATIONS="$EXPECTED_VIEWER_MIGRATIONS
+1792832000000:BindViewerAuthFamilies1792832000000"
 
-        if [ "$TABLE_COUNT" = 19 ] && [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ]; then
-          local VIEWER_CATALOG
-          VIEWER_CATALOG=$(validation_psql -qAt -c "$(cat <<'VIEWER_SCHEMA_SQL'
+        if [ "$TABLE_COUNT" = 19 ] && {
+          [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] || {
+            [ "${1:-historical}" != current ] && [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ];
+          };
+        }; then
+          local VIEWER_CATALOG VIEWER_BOUND=false
+          if [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ]; then
+            VIEWER_BOUND=true
+          fi
+          VIEWER_CATALOG=$(validation_psql -qAt -c "WITH generation AS (SELECT $VIEWER_BOUND AS bound),
+$(cat <<'VIEWER_SCHEMA_SQL'
+viewer_columns AS (
+  SELECT attnum, attname, atttypid, atttypmod, attnotnull
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid = 'public.viewer_capabilities'::regclass
+    AND attnum > 0 AND NOT attisdropped
+), viewer_constraints AS (
+  SELECT * FROM pg_catalog.pg_constraint
+  WHERE conrelid = 'public.viewer_capabilities'::regclass AND convalidated
+), single_btree_indexes AS (
+  SELECT indrelid, indkey[0] AS attnum, indisunique, indpred
+  FROM pg_catalog.pg_index
+  JOIN pg_catalog.pg_class ON oid = indexrelid
+  JOIN pg_catalog.pg_am ON pg_am.oid = relam
+  WHERE indrelid IN ('public.viewer_capabilities'::regclass, 'public.refresh_tokens'::regclass)
+    AND amname = 'btree' AND indisvalid AND indisready AND indislive
+    AND indnatts = 1 AND indnkeyatts = 1 AND indexprs IS NULL
+), auth_family_refresh_column AS (
+  SELECT attnum, atttypid, attnotnull
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid = 'public.refresh_tokens'::regclass
+    AND attname = 'authFamilyId' AND NOT attisdropped
+)
 SELECT COALESCE((
   SELECT array_agg(attname::text || ':' || pg_catalog.format_type(atttypid, atttypmod)
-      ORDER BY attname::text COLLATE "C") = ARRAY[
+      ORDER BY attname::text COLLATE "C") =
+    CASE WHEN bound THEN ARRAY['authFamilyId:uuid'] ELSE ARRAY[]::text[] END || ARRAY[
     'epoch:uuid', 'expiresAt:timestamp with time zone', 'fileId:integer',
     'id:uuid', 'identity:character(64)', 'mimeType:text', 'sessionVersion:bigint',
     'tokenHash:character(64)', 'userId:integer', 'visibilityVersion:bigint'
   ] AND bool_and(attnotnull)
-  FROM pg_catalog.pg_attribute
-  WHERE attrelid = 'public.viewer_capabilities'::regclass
-    AND attnum > 0 AND NOT attisdropped
+  FROM viewer_columns
 ), false) AND EXISTS (
-  SELECT 1 FROM pg_catalog.pg_constraint
-  WHERE conrelid = 'public.viewer_capabilities'::regclass
-    AND contype = 'p' AND pg_catalog.pg_get_constraintdef(oid) = 'PRIMARY KEY (id)'
-);
+  SELECT 1 FROM viewer_constraints
+  WHERE contype = 'p' AND pg_catalog.pg_get_constraintdef(oid) = 'PRIMARY KEY (id)'
+) AND NOT EXISTS (
+  SELECT 1
+  FROM (VALUES ('userId', 'public.users'::regclass), ('fileId', 'public.files'::regclass))
+    AS required(column_name, referenced_table)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM viewer_constraints AS fk
+    JOIN viewer_columns AS source ON source.attname = required.column_name
+    JOIN pg_catalog.pg_attribute AS target
+      ON target.attrelid = required.referenced_table AND target.attname = 'id' AND NOT target.attisdropped
+    WHERE fk.contype = 'f' AND fk.confrelid = required.referenced_table AND fk.confdeltype = 'c'
+      AND fk.conkey = ARRAY[source.attnum] AND fk.confkey = ARRAY[target.attnum]
+  )
+) AND NOT EXISTS (
+  SELECT 1
+  FROM (VALUES ('("sessionVersion" > 0)'), ('("visibilityVersion" >= 0)')) AS required(expression)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM viewer_constraints
+    WHERE contype = 'c' AND pg_catalog.pg_get_expr(conbin, conrelid) = required.expression
+  )
+) AND NOT EXISTS (
+  SELECT 1 FROM unnest(
+    ARRAY['expiresAt', 'userId', 'fileId'] ||
+    CASE WHEN bound THEN ARRAY['authFamilyId'] ELSE ARRAY[]::text[] END
+  ) AS required(column_name)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM single_btree_indexes AS idx
+    JOIN viewer_columns AS col ON col.attnum = idx.attnum AND col.attname = required.column_name
+    WHERE idx.indrelid = 'public.viewer_capabilities'::regclass
+      AND NOT idx.indisunique AND idx.indpred IS NULL
+  )
+) AND CASE WHEN bound THEN EXISTS (
+  SELECT 1 FROM auth_family_refresh_column AS col
+  JOIN single_btree_indexes AS idx ON idx.attnum = col.attnum
+  WHERE col.atttypid = 'pg_catalog.uuid'::regtype AND NOT col.attnotnull
+    AND idx.indrelid = 'public.refresh_tokens'::regclass AND idx.indisunique
+    AND pg_catalog.pg_get_expr(idx.indpred, idx.indrelid) = '(("authFamilyId" IS NOT NULL) AND (revoked = false))'
+) ELSE NOT EXISTS (SELECT 1 FROM auth_family_refresh_column) END
+FROM generation;
 VIEWER_SCHEMA_SQL
           )") || die "Current schema viewer capability catalog unavailable"
           [ "$VIEWER_CATALOG" = t ] || die "Current schema viewer capability catalog differs"
@@ -347,7 +414,8 @@ VIEWER_SCHEMA_SQL
           die "Schema migration set differs from confirmed inventory"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ] ||
+        if [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_PREVIEW_MIGRATIONS" ]; then
           validation_psql -tAc 'SELECT "contentGeneration", "contentSha256", "contentSize", "previewBinding" FROM public.files WHERE false' >/dev/null \
             || die "Current schema preview identity columns are missing"
@@ -572,6 +640,15 @@ PREVIEW_SCHEMA_SQL
   log "  Database validation: OK (users=$USERS_COUNT; no unsupported pending SSD/copy state)"
 }
 
+clear_restored_viewer_auth_families() {
+  local cleared
+  cleared=$(validation_psql -qAt --single-transaction \
+    -c 'UPDATE public.refresh_tokens SET "authFamilyId" = NULL WHERE "authFamilyId" IS NOT NULL' \
+    -c 'SELECT NOT EXISTS (SELECT 1 FROM public.refresh_tokens WHERE "authFamilyId" IS NOT NULL)') \
+    || die "Could not clear restored viewer authorization families"
+  [ "$cleared" = t ] || die "Viewer authorization families must be cleared after database replay"
+}
+
 remove_restore_migration_container() {
   [ -n "${RESTORE_MIGRATION_CONTAINER:-}" ] || return 0
   local token
@@ -732,6 +809,7 @@ lines.on("close",()=>{
     die "Isolated backend migration replay failed; no target changes performed"
   fi
   validate_restored_database current
+  clear_restored_viewer_auth_families
   remove_validation_container || die "Could not remove isolated validation DB; refusing destructive restore"
   log "  Isolated PostgreSQL dump replay and compatibility checks: OK"
 }
@@ -1299,6 +1377,9 @@ python3 -B "$RESTORE_MAINTENANCE" acquire-after-migration "$RESTORE_TOKEN" \
 
 log "  Migrations: OK"
 validate_restored_database current
+# Keep restored refresh credentials usable, while invalidating viewer access
+# for previously issued access JWTs before lifting the writer fence.
+clear_restored_viewer_auth_families
 
 echo "[6/6] Reconciling DB and storage..."
 

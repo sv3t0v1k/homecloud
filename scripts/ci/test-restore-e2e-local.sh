@@ -679,7 +679,7 @@ require(
 )
 
 require(
-    sql("SELECT count(*) FROM public.migrations;") == "37",
+    sql("SELECT count(*) FROM public.migrations;") == "38",
     "fresh installation migration inventory mismatch",
 )
 
@@ -688,7 +688,7 @@ require(
     "fresh installation unexpectedly contains users",
 )
 
-passed("fresh database, 37 migrations, no automatic administrator")
+passed("fresh database, 38 migrations, no automatic administrator")
 
 email = "bootstrap-admin@example.invalid"
 password = secrets.token_hex(24)
@@ -901,7 +901,7 @@ require(
 )
 
 require(
-    sql("SELECT count(*) FROM public.migrations;") == "37",
+    sql("SELECT count(*) FROM public.migrations;") == "38",
     "bootstrap changed migration inventory",
 )
 

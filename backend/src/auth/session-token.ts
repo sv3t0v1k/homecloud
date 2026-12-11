@@ -12,6 +12,7 @@ export interface SessionIdentity {
 
 export interface AccessSessionClaims extends SessionIdentity {
   tokenUse: "access";
+  sid?: string;
   exp: number;
 }
 
@@ -117,7 +118,10 @@ export function parseAccessSessionClaims(
   const identity = sessionIdentity(claims);
   const exp = expiration(claims);
 
-  if (!identity || exp === null) {
+  const sid = claims.sid;
+  if (!identity || exp === null ||
+      (sid !== undefined &&
+       (typeof sid !== "string" || sid.length !== 36 || !REFRESH_JTI_PATTERN.test(sid)))) {
     return null;
   }
 
@@ -125,6 +129,7 @@ export function parseAccessSessionClaims(
     ...identity,
     tokenUse: "access",
     exp,
+    ...(sid === undefined ? {} : { sid }),
   };
 }
 

@@ -8,6 +8,7 @@ import {
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, EntityManager, LessThan } from "typeorm";
 import { UserEntity } from "../entities/user.entity";
+import { hasActiveAuthFamily } from "./auth-family";
 import { normalizeUserEmail } from "../users/user-email";
 import {
   isSessionVersion,
@@ -160,11 +161,18 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         }
 
         if (storedToken.revoked) {
+          // A replay of a rotated token in a live family retains the account-wide
+          // reuse response. A closed family cannot end the owner's other logins.
+          if (storedToken.authFamilyId &&
+              !await hasActiveAuthFamily(manager, userId, storedToken.authFamilyId)) {
+            throw new UnauthorizedException("Invalid refresh token");
+          }
           await revokeLockedUserSessions(manager, user);
           return { reused: true };
         }
 
-        const issued = await this.issueTokens(user);
+        const authFamilyId = storedToken.authFamilyId ?? randomUUID();
+        const issued = await this.issueTokens(user, authFamilyId);
         const newTokenHash = refreshTokenDigest(issued.tokens.refreshToken);
 
         const updated = await manager.update(
@@ -174,6 +182,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
             revoked: true,
             revokedAt: new Date(),
             replacedBy: newTokenHash,
+            authFamilyId,
           },
         );
 
@@ -186,6 +195,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           tokenHash: newTokenHash,
           expiresAt: issued.expiresAt,
           userId,
+          authFamilyId,
         });
 
         await manager.save(entity);
@@ -206,6 +216,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     userId: number,
     refreshToken: string,
     sessionVersion: string,
+    authFamilyId?: string,
   ): Promise<void> {
     if (!refreshToken) return;
 
@@ -220,12 +231,12 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         throw new UnauthorizedException();
       }
 
-      // The same owner lock serializes logout with viewer issuance and use.
-      await manager.query(
-        'DELETE FROM viewer_capabilities WHERE "userId"=$1',
-        [userId],
-      );
+      if (authFamilyId) {
+        await this.closeAuthFamily(manager, userId, authFamilyId);
+        return;
+      }
 
+      // Legacy access JWTs still use the refresh chain to resolve logout.
       const initialToken = await this.findAndLockRefreshToken(
         manager,
         userId,
@@ -253,6 +264,11 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         storedToken = replacement;
       }
 
+      if (storedToken.authFamilyId) {
+        await this.closeAuthFamily(manager, userId, storedToken.authFamilyId);
+        return;
+      }
+
       if (storedToken.revoked) return;
 
       await manager.update(
@@ -261,6 +277,20 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         { revoked: true, revokedAt: new Date() },
       );
     });
+  }
+
+  private async closeAuthFamily(
+    manager: EntityManager, userId: number, authFamilyId: string,
+  ): Promise<void> {
+    await manager.update(
+      RefreshTokenEntity,
+      { userId, authFamilyId, revoked: false },
+      { revoked: true, revokedAt: new Date() },
+    );
+    await manager.query(
+      'DELETE FROM viewer_capabilities WHERE "authFamilyId"=$1 AND "userId"=$2',
+      [authFamilyId, userId],
+    );
   }
 
   async revokeAllUserTokens(userId: number): Promise<void> {
@@ -403,6 +433,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
 
   private async issueTokens(
     user: UserEntity,
+    authFamilyId: string,
   ): Promise<{ tokens: Tokens; expiresAt: Date }> {
     if (!isSessionVersion(user.sessionVersion)) {
       throw new Error("Invalid stored session version");
@@ -415,7 +446,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     };
 
     const accessToken = this.jwtService.sign(
-      { ...identity, tokenUse: "access" },
+      { ...identity, tokenUse: "access", sid: authFamilyId },
       {
         secret: this.configService.get("JWT_SECRET"),
         expiresIn: this.configService.get("JWT_EXPIRES_IN") || "15m",
@@ -448,12 +479,14 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     manager: EntityManager,
     user: UserEntity,
   ): Promise<Tokens> {
-    const issued = await this.issueTokens(user);
+    const authFamilyId = randomUUID();
+    const issued = await this.issueTokens(user, authFamilyId);
 
     const entity = manager.create(RefreshTokenEntity, {
       tokenHash: refreshTokenDigest(issued.tokens.refreshToken),
       expiresAt: issued.expiresAt,
       userId: user.id,
+      authFamilyId,
     });
 
     await manager.save(entity);

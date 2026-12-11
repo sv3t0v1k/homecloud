@@ -1,4 +1,4 @@
-import { ExecutionContext, INestApplication, UnauthorizedException } from "@nestjs/common";
+import { INestApplication } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { JwtService } from "@nestjs/jwt";
 import { Test } from "@nestjs/testing";
@@ -10,9 +10,15 @@ import * as path from "node:path";
 import { NextFunction, Request, Response } from "express";
 import request from "supertest";
 import { DataSource } from "typeorm";
-import { AuthService } from "../auth/auth.service";
+import { AuthService, Tokens } from "../auth/auth.service";
+import { AuthController } from "../auth/auth.controller";
+import { JwtPayload, JwtStrategy } from "../auth/jwt.strategy";
+import { applySecurityMiddleware } from "../common/security.config";
+import { UploadRateLimitService } from "../uploads/upload-rate-limit";
+import { configureTrustedProxy } from "../common/trusted-proxy";
+import { NestExpressApplication } from "@nestjs/platform-express";
+import { hash } from "bcryptjs";
 import { JwtGuard } from "../auth/guards/jwt.guard";
-import { refreshTokenDigest } from "../auth/session-token";
 import { FileEntity } from "../entities/file.entity";
 import { FolderEntity } from "../entities/folder.entity";
 import { RefreshTokenEntity } from "../entities/refresh-token.entity";
@@ -23,6 +29,7 @@ import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { UploadWorkspaceEntity } from "../entities/upload-workspace.entity";
 import { UserEntity } from "../entities/user.entity";
 import { FilesService } from "../files/files.service";
+import { BindViewerAuthFamilies1792832000000 } from "../migrations/1792832000000-BindViewerAuthFamilies";
 import { CreateViewerCapabilities1792831900000 } from "../migrations/1792831900000-CreateViewerCapabilities";
 import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
@@ -50,6 +57,9 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
   let storage: StorageService;
   let auth: AuthService;
   let owner: UserEntity;
+  let ownerTokens: Tokens;
+  let otherTokens: Tokens;
+  const jwt = new JwtService({ secret: "viewer-test-access-secret" });
   let other: UserEntity;
   let file: FileEntity;
   let folder: FolderEntity;
@@ -64,7 +74,7 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     await admin.query(`CREATE SCHEMA "${schema}"`);
     db = await new DataSource({
       type: "postgres", url: databaseUrl, schema, synchronize: true,
-      extra: { options: `-c search_path=${schema}` },
+      extra: { application_name: schema, options: `-c search_path=${schema}` },
       entities: [
         UserEntity, FileEntity, FolderEntity, RefreshTokenEntity, ShareLinkEntity,
         StorageLocationEntity, UploadWorkspaceEntity, UploadSessionEntity, UploadChunkEntity,
@@ -73,6 +83,10 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     const runner = db.createQueryRunner();
     try {
       await new CreateViewerCapabilities1792831900000().up(runner);
+      // synchronize creates the entity column, so return this fixture to the
+      // previous schema before exercising the real migration.
+      await runner.query('ALTER TABLE refresh_tokens DROP COLUMN "authFamilyId"');
+      await new BindViewerAuthFamilies1792832000000().up(runner);
     } finally {
       await runner.release();
     }
@@ -92,30 +106,38 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     files = new FilesService(db.getRepository(FileEntity), db.getRepository(FolderEntity),
       storage, {} as UsersService);
     const config = new ConfigService();
-    jest.spyOn(config, "get").mockReturnValue("production");
-    auth = new AuthService(db.getRepository(UserEntity), db.getRepository(RefreshTokenEntity),
-      new JwtService(), config);
+    const settings: Record<string, string> = {
+      NODE_ENV: "production",
+      FRONTEND_URL: "https://viewer.example",
+      TRUSTED_PROXY_IP: "127.0.0.1",
+      JWT_SECRET: "viewer-test-access-secret",
+      JWT_REFRESH_SECRET: "viewer-test-refresh-secret",
+    };
+    jest.spyOn(config, "get").mockImplementation((name: string) => settings[name]);
+    const users = db.getRepository(UserEntity);
+    auth = new AuthService(users, db.getRepository(RefreshTokenEntity), jwt, config);
 
+    const jwtStrategy = new JwtStrategy(users, config);
     const module = await Test.createTestingModule({
-      controllers: [ViewerController],
+      controllers: [ViewerController, AuthController],
       providers: [
         { provide: ConfigService, useValue: config },
         { provide: FilesService, useValue: files },
         { provide: StorageService, useValue: storage },
         { provide: DataSource, useValue: db },
+        { provide: AuthService, useValue: auth },
+        { provide: JwtService, useValue: jwt },
+        { provide: JwtStrategy, useValue: jwtStrategy },
+        JwtGuard,
         ViewerService,
       ],
-    }).overrideGuard(JwtGuard).useValue({
-      canActivate(context: ExecutionContext) {
-        const req = context.switchToHttp().getRequest();
-        const user = req.headers.authorization === "Bearer owner" ? owner :
-          req.headers.authorization === "Bearer other" ? other : undefined;
-        if (!user) throw new UnauthorizedException();
-        req.user = { userId: user.id, email: user.email, sessionVersion: user.sessionVersion };
-        return true;
-      },
     }).compile();
-    app = module.createNestApplication();
+    const express = module.createNestApplication<NestExpressApplication>();
+    configureTrustedProxy(express, config);
+    applySecurityMiddleware(express, config, {
+      jwtService: jwt, jwtStrategy, uploads: new UploadRateLimitService(),
+    });
+    app = express;
     app.use((req: Request, res: Response, next: NextFunction) => {
       if (req.headers["x-viewer-test-stream"] === "1") res.once("close", () => serverClosed?.());
       next();
@@ -138,8 +160,11 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
   beforeEach(async () => {
     await db.query("TRUNCATE users, storage_locations RESTART IDENTITY CASCADE");
     const users = db.getRepository(UserEntity);
-    owner = await users.save({ email: "viewer@example.com", password: "fixture" });
-    other = await users.save({ email: "other@example.com", password: "fixture" });
+    const password = await hash("viewer-fixture", 4);
+    owner = await users.save({ email: "viewer@example.com", password });
+    other = await users.save({ email: "other@example.com", password });
+    ownerTokens = await auth.login(owner.email, "viewer-fixture");
+    otherTokens = await auth.login(other.email, "viewer-fixture");
     const [location] = await db.query(`
       INSERT INTO storage_locations (id, "displayName", type, "machineKey", "mountKey")
       VALUES ($1, 'fixture', 'legacy', 'fixture', 'fixture')
@@ -158,17 +183,24 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     opened = [];
   });
 
+  const accessToken = (token: string) =>
+    token === "owner" ? ownerTokens.accessToken :
+      token === "other" ? otherTokens.accessToken : token;
   const prepare = (token = "owner") =>
-    request(origin).post(`${prefix}/${file.id}/prepare`).set("Authorization", `Bearer ${token}`);
+    request(origin).post(`${prefix}/${file.id}/prepare`).set("Authorization", `Bearer ${accessToken(token)}`);
   const route = (session: Session, tail = "content") =>
     `${prefix}/${file.id}/${session.sessionId}/${tail}`;
   const content = (session: Session) => request(origin).get(route(session)).set("Cookie", session.cookie);
   const renew = (session: Session, token: string) =>
     request(origin).post(route(session, "renew")).set("Cookie", session.cookie)
-      .set("Authorization", `Bearer ${token}`);
+      .set("Authorization", `Bearer ${accessToken(token)}`);
 
-  async function session(): Promise<Session> {
-    const response = await prepare().expect(200);
+  const logout = (tokens: Tokens, refreshToken = tokens.refreshToken) =>
+    request(origin).post("/api/v1/auth/logout")
+      .set("Authorization", `Bearer ${tokens.accessToken}`).send({ refreshToken });
+
+  async function session(token = "owner"): Promise<Session> {
+    const response = await prepare(token).expect(200);
     const { sessionId } = response.body;
     expect(response.body).toEqual({
       sessionId, contentPath: `/viewer/${file.id}/${sessionId}/content`,
@@ -204,6 +236,73 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     await content(second).expect(200);
   });
 
+  it("blocks a logged-out JWT after rotation and preserves another login from the same IP", async () => {
+    const sibling = await auth.login(owner.email, "viewer-fixture");
+    const first = await session();
+    const second = await session(sibling.accessToken);
+    const rotated = await auth.refresh(owner.id, ownerTokens.refreshToken);
+    await renew(first, sibling.accessToken).expect(404);
+    await renew(first, rotated.accessToken).expect(200);
+    // The signed session is authoritative even when the submitted refresh
+    // token has already been removed or belongs to a different login.
+    await logout(ownerTokens, sibling.refreshToken).expect(200);
+    await prepare(ownerTokens.accessToken).expect(401);
+    await prepare(rotated.accessToken).expect(401);
+    await renew(first, rotated.accessToken).expect(401);
+    await content(first).expect(404);
+    await content(second).expect(200);
+    await expect(auth.refresh(owner.id, rotated.refreshToken)).rejects.toThrow("Invalid refresh token");
+    await expect(auth.refresh(owner.id, ownerTokens.refreshToken)).rejects.toThrow("Invalid refresh token");
+    const siblingRotated = await auth.refresh(owner.id, sibling.refreshToken);
+    await renew(second, siblingRotated.accessToken).expect(200);
+  });
+
+  it("serializes concurrent logout, prepare and renew on the same owner", async () => {
+    const first = await session();
+    const blocker = db.createQueryRunner();
+    await blocker.connect();
+    await blocker.startTransaction();
+    await blocker.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [owner.id]);
+    const pending = Promise.all([logout(ownerTokens), prepare(), renew(first, "owner")]);
+
+    let waiting = 0;
+    try {
+      const deadline = Date.now() + 3000;
+      do {
+        const [result] = await admin.query(
+          "SELECT count(*)::int AS count FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'",
+          [schema],
+        );
+        waiting = result.count;
+        if (waiting >= 3) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      } while (Date.now() < deadline);
+    } finally {
+      await blocker.rollbackTransaction();
+      await blocker.release();
+    }
+
+    const [closed, prepared, renewed] = await pending;
+    expect(waiting).toBeGreaterThanOrEqual(3);
+    expect(closed.status).toBe(200);
+    expect([200, 401]).toContain(prepared.status);
+    expect([200, 401]).toContain(renewed.status);
+    await prepare().expect(401);
+    await renew(first, "owner").expect(401);
+    expect(await db.query("SELECT id FROM viewer_capabilities")).toEqual([]);
+  });
+
+  it("rejects expired, unsigned-for-this-server and legacy access credentials", async () => {
+    const { sub, email, sv, sid } = jwt.verify<JwtPayload>(ownerTokens.accessToken);
+    const claims = { sub, email, sv, tokenUse: "access" };
+    await prepare(jwt.sign({ ...claims, sid }, { expiresIn: -1 })).expect(401);
+    await prepare(jwt.sign({ ...claims, sid }, { secret: "incorrect", expiresIn: 60 })).expect(401);
+    await prepare(jwt.sign(claims, { expiresIn: 60 })).expect(401);
+    const unknownFamily = jwt.sign({ ...claims, sid: randomUUID() }, { expiresIn: 60 });
+    const denied = await prepare(unknownFamily);
+    expect(denied.status).toBe(401);
+  });
+
   it("renews only an unexpired capability with JWT from its owner and rejects another backend epoch", async () => {
     const first = await session();
     const [stored] = await db.query('SELECT "expiresAt", "tokenHash" FROM viewer_capabilities');
@@ -232,6 +331,7 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
     const restarted = new ViewerService(files, storage, db);
     await expect(restarted.prepare({
       userId: owner.id, email: owner.email, sessionVersion: owner.sessionVersion,
+      authFamilyId: jwt.verify<JwtPayload>(ownerTokens.accessToken).sid,
     }, file.id)).resolves.toMatchObject({ mimeType: "application/pdf" });
   });
 
@@ -320,11 +420,7 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
       expect(response.statusCode).toBe(200);
       expect(response.headers["content-length"]).toBe(String(size));
       if (reason === "logout") {
-        await db.getRepository(RefreshTokenEntity).save({
-          userId: owner.id, tokenHash: refreshTokenDigest("viewer-fixture-refresh"),
-          expiresAt: new Date(Date.now() + 60_000),
-        });
-        await auth.logout(owner.id, "viewer-fixture-refresh", owner.sessionVersion);
+        await logout(ownerTokens).expect(200);
       } else {
         response.destroy();
       }
@@ -338,4 +434,36 @@ postgres("Viewer Core HTTP admission and streaming with PostgreSQL", () => {
       response.destroy();
     }
   }, 9_000);
+
+  it("shares the viewer IP budget across route spelling and keeps ordinary API limits", async () => {
+    const peer = "192.0.2.41";
+    const first = await session();
+    const ipRequest = (url: string) => request(origin).get(url).set("X-Forwarded-For", peer);
+    const alias = route(first).replace("/v1/viewer/", "/V1/Viewer/") + "/";
+    const secondFile = await db.getRepository(FileEntity).save({
+      name: file.name, size: file.size, storagePath: filename, mimeType: file.mimeType,
+      userId: other.id, storageLocationId: file.storageLocationId, relativeObjectKey: "other-fixture",
+    });
+    const otherPrepared = await request(origin).post(`${prefix}/${secondFile.id}/prepare`)
+      .set("X-Forwarded-For", peer).set("Authorization", `Bearer ${otherTokens.accessToken}`)
+      .set("Origin", "https://viewer.example").expect("Access-Control-Allow-Origin", "https://viewer.example")
+      .expect(200);
+    expect(otherPrepared.body.mimeType).toBe("application/pdf");
+
+    for (let index = 0; index < 299; index++) {
+      const url = index % 2 === 0 ? alias : route(first);
+      await ipRequest(`${url}?view=${index}`).set("Cookie", first.cookie)
+        .set("Range", "bytes=0-0").expect(206);
+    }
+    await ipRequest(route(first)).expect("Cache-Control", "private, no-store")
+      .expect("Retry-After", /^[1-9]\d*$/).expect(429);
+    await ipRequest(alias + "?again=1").expect(429);
+    await request(origin).get(route(first)).set("X-Forwarded-For", "192.0.2.42")
+      .set("Cookie", first.cookie).set("Range", "bytes=0-0").expect(206);
+    for (let index = 0; index < 100; index++) {
+      await ipRequest("/api/v1/files").expect(404);
+    }
+    await ipRequest("/api/v1/files").expect(429);
+  }, 20_000);
+
 });
