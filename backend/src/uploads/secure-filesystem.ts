@@ -178,6 +178,19 @@ export class SecureFilesystem {
       fs.closeSync(fd);
     }
   }
+  async syncDirectory(absolute: string): Promise<void> {
+    // Keep the original directory pinned until the kernel finishes the flush.
+    const fd = this.directory(absolute);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        fs.fsync(fd, error => error ? reject(error) : resolve());
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        fs.close(fd, error => error ? reject(error) : resolve());
+      });
+    }
+  }
   mkdir(absolute: string): void {
     native().mkdir(this.capability, this.key(absolute));
   }

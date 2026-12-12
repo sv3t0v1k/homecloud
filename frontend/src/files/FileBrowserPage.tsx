@@ -18,7 +18,7 @@ import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from '
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
 import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem } from './uploadQueue'
-import { formatEta, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, UploadSpeedTracker } from './uploadSpeed'
 import {
   ShareDialog,
   type ShareDialogTarget,
@@ -1562,11 +1562,18 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
   const speedTrackerRef = useRef<UploadSpeedTracker | null>(null)
   if (speedTrackerRef.current === null) speedTrackerRef.current = new UploadSpeedTracker()
   const trackingSpeed = item.state === 'uploading'
+  const [reading, setReading] = useState<ReturnType<UploadSpeedTracker['read']>>(null)
   useEffect(() => {
-    if (trackingSpeed) speedTrackerRef.current?.record(item.committedBytes, Date.now())
-  }, [trackingSpeed, item.committedBytes])
-  useEffect(() => () => speedTrackerRef.current?.reset(), [])
-  const speedReading = trackingSpeed ? speedTrackerRef.current.read(item.size) : null
+    const tracker = speedTrackerRef.current!
+    if (trackingSpeed) {
+      tracker.record(item.committedBytes, Date.now())
+      setReading(tracker.read(item.size))
+    } else {
+      tracker.reset()
+      setReading(null)
+    }
+  }, [trackingSpeed, item.committedBytes, item.size])
+  const speedReading = trackingSpeed ? reading : null
 
   const completed = item.state === 'completed'
   const percent = item.state === 'hashing'
@@ -1626,7 +1633,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         {item.state === 'hashing'
           ? `${formatBytes(item.hashedBytes ?? 0)} из ${formatBytes(item.size)} проверено`
           : `${formatBytes(item.committedBytes)} из ${formatBytes(item.size)}`}
-        {speedReading ? ` · ${formatBytes(Math.round(speedReading.bytesPerSecond))}/с` : ''}
+        {speedReading ? ` · ${formatUploadSpeed(speedReading.bytesPerSecond)}` : ''}
         {speedReading?.etaSeconds != null ? ` · осталось ${formatEta(speedReading.etaSeconds)}` : ''}
       </p>
     ) : null}

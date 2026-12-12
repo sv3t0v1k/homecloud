@@ -30,7 +30,10 @@ export class UploadSpeedTracker {
     if (last && at <= last.at && bytes === last.bytes) return
     this.samples.push({ at, bytes })
     const cutoff = at - WINDOW_MS
-    while (this.samples.length > MIN_SAMPLES && this.samples[0].at < cutoff) this.samples.shift()
+    // Two parallel requests can finish almost together after a long transfer.
+    // Keep an earlier reference until the remaining samples span a full second.
+    while (this.samples.length > MIN_SAMPLES && this.samples[0].at < cutoff &&
+      at - this.samples[1].at >= 1000) this.samples.shift()
   }
 
   /** Возвращает оценку или null, если данных пока недостаточно либо скорость нулевая. */
@@ -50,6 +53,14 @@ export class UploadSpeedTracker {
   reset(): void {
     this.samples = []
   }
+}
+
+const megabitFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
+
+export function formatUploadSpeed(bytesPerSecond: number): string {
+  const megabits = bytesPerSecond * 8 / 1_000_000
+  if (megabits > 0 && megabits < 0.1) return '< 0,1 Мбит/с'
+  return `${megabitFormat.format(megabits)} Мбит/с`
 }
 
 /** Человекочитаемое оставшееся время: «≈ 45 с», «≈ 3 мин», «≈ 1 ч 5 мин». */

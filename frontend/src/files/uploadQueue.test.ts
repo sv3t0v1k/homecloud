@@ -15,19 +15,34 @@ interface TestSession {
   chunks: { chunkIndex: number; byteSize: number; sha256: string }[]
 }
 
-function fixture() {
+const mib = 1024 ** 2
+
+// Avoid allocating hundreds of MiB in scheduling tests. Keep slice boundaries
+// and digest reads, while replacing each payload with a single marker byte.
+function largeFile(name = 'large.bin', size = 100 * mib) {
+  const input = file(name)
+  Object.defineProperty(input, 'size', { value: size })
+  vi.spyOn(input, 'slice').mockImplementation((start = 0, end = size) => {
+    const blob = new Blob([Uint8Array.of(Math.floor(start / mib))])
+    Object.defineProperty(blob, 'size', { value: end - start })
+    return blob
+  })
+  return input
+}
+
+function fixture(large = false) {
   const sessions = new Map<string, TestSession>()
   const calls: AxiosRequestConfig[] = []
   let onChunk: ((session: TestSession, index: number) => Promise<void>) | undefined
   let onDelete: (() => Promise<void>) | undefined
   let onCreate: (() => Promise<void>) | undefined
-  let onComplete: (() => Promise<void>) | undefined
+  let onComplete: ((session: TestSession) => Promise<void>) | undefined
   let onDetail: (() => Promise<void>) | undefined
   let onDiscovery: (() => Promise<void>) | undefined
   let sequence = 0
   async function handler(config: AxiosRequestConfig): Promise<unknown> {
     calls.push(config)
-    if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000 }
+    if (config.url === '/uploads/limits') return large ? { effectiveMaxFileBytes: 300 * mib, maxChunkBytes: 50 * mib, maxChunks: 1000 } : { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000 }
     if (config.url === '/uploads/sessions') { const captured: unknown = JSON.parse(JSON.stringify([...sessions.values()])); await onDiscovery?.(); return captured }
     if (config.url === '/uploads/session') {
       const data = config.data as { filename: string; totalSize: number; chunkSize: number; parentId?: number }
@@ -44,7 +59,7 @@ function fixture() {
     if (!match[2]) { await onDetail?.(); return { ...session, chunks: [...session.chunks], ...(session.status === 'completed' ? { file: { id: 7, name: session.filename, size: session.totalSize, mimeType: 'application/octet-stream', isDeleted: false, isStarred: false, parentId: session.parentId ?? null, updatedAt: '2026-01-01T00:00:00Z' } } : {}) } }
     if (match[2] === '/complete') {
       session.status = 'completed'
-      await onComplete?.()
+      await onComplete?.(session)
       return { id: 7, name: session.filename, size: session.totalSize, mimeType: 'application/octet-stream',
         isDeleted: false, isStarred: false, parentId: session.parentId ?? null, updatedAt: '2026-01-01T00:00:00Z' }
     }
@@ -55,8 +70,9 @@ function fixture() {
     const bytes = await read(blob)
     const sha256 = await hash(bytes)
     if (!session.chunks.some((chunk) => chunk.chunkIndex === index)) {
-      session.chunks.push({ chunkIndex: index, byteSize: blob.size, sha256 })
-      session.uploadedSize += blob.size
+      const byteSize = large ? Math.min(session.chunkSize, session.totalSize - index * session.chunkSize) : blob.size
+      session.chunks.push({ chunkIndex: index, byteSize, sha256 })
+      session.uploadedSize += byteSize
     }
     session.status = 'uploading'
     return {}
@@ -85,24 +101,108 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
-  it('uses the adaptive size for a new session and respects the last partial chunk', async () => {
-    const mib = 1024 ** 2
-    const size = 201 * mib
-    const input = file()
-    Object.defineProperty(input, 'size', { value: size })
-    const slice = vi.spyOn(input, 'slice').mockImplementation((start = 0, end = size) => {
-      const blob = new Blob()
-      Object.defineProperty(blob, 'size', { value: end - start })
-      return blob
+  it('overlaps two finalizations with transfers while bounding both network calls and staged files', async () => {
+    const server = fixture(true)
+    const completions = deferred()
+    const transfers = deferred()
+    const handler = request.getMockImplementation()!
+    let active = 0
+    let peak = 0
+    request.mockImplementation(async config => {
+      active++
+      peak = Math.max(peak, active)
+      try { return await handler(config) } finally { active-- }
     })
+    server.onComplete = () => completions.promise
+    server.onChunk = async session => {
+      if (!['a', 'b'].includes(session.filename)) await transfers.promise
+    }
+    const q = queue()
+    q.enqueue(['a', 'b', 'c', 'd', 'e', 'f'].map(name => largeFile(name)))
+    await vi.waitFor(() => {
+      expect(q.getSnapshot().filter(item => item.state === 'completing')).toHaveLength(2)
+      expect(active).toBe(4)
+    })
+    expect(peak).toBe(4)
+    transfers.resolve()
+    await vi.waitFor(() => expect(q.getSnapshot().filter(item => item.committedBytes === item.size)).toHaveLength(4))
+    expect(server.creates()).toBe(4)
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(2)
+    expect(q.getSnapshot().every(item => item.percent < 100)).toBe(true)
+    completions.resolve()
+    await vi.waitFor(() => expect(q.getSnapshot().every(item => item.state === 'completed')).toBe(true))
+    expect(peak).toBe(4)
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(6)
+  })
+
+  it('cancels a staged file without publishing it, then drains the queue after a finalizer error', async () => {
     const server = fixture()
-    request.mockResolvedValueOnce({ effectiveMaxFileBytes: size, maxChunkBytes: 50 * mib, maxChunks: 1000 })
+    const gate = deferred()
+    server.onComplete = async session => {
+      await gate.promise
+      if (session.filename === 'a') throw new ApiError('invalid', 'validation', 400)
+    }
+    const q = queue()
+    const ids = q.enqueue(['a', 'b', 'c', 'd', 'e'].map(name => file(name, 3)))
+    await vi.waitFor(() => expect(state(q, ids[2]).committedBytes).toBe(3))
+    const uploadId = state(q, ids[2]).uploadId
+    q.cancel(ids[2])
+    await vi.waitFor(() => expect(state(q, ids[2]).state).toBe('cancelled'))
+    expect(server.sessions.has(uploadId!)).toBe(false)
+    gate.resolve()
+    await vi.waitFor(() => expect(state(q, ids[4]).state).toBe('completed'))
+    expect(server.calls.some(call => call.url === `/uploads/session/${uploadId}/complete`)).toBe(false)
+    expect(state(q, ids[0])).toMatchObject({ state: 'error', percent: 99 })
+    expect(server.creates()).toBe(5)
+  })
+
+  it('can pause a staged job and resume it without sending accepted chunks twice', async () => {
+    const server = fixture()
+    const gate = deferred()
+    server.onComplete = () => gate.promise
+    const q = queue()
+    const ids = q.enqueue(['a', 'b', 'c'].map(name => file(name, 3)))
+    const id = ids[2]
+    await vi.waitFor(() => expect(state(q, id)).toMatchObject({ state: 'queued', percent: 99 }))
+    q.pause(id)
+    await vi.waitFor(() => expect(state(q, id).state).toBe('paused'))
+    gate.resolve()
+    await vi.waitFor(() => expect(q.getSnapshot().filter(item => item.state === 'completed')).toHaveLength(2))
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(2)
+    q.resume(id)
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(server.creates()).toBe(3)
+    expect(server.chunkIndexes()).toEqual([0, 0, 0])
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(3)
+  })
+
+  it('does not start waiting finalizations after disposal and retains resumable sessions', async () => {
+    const server = fixture()
+    const gate = deferred()
+    server.onComplete = () => gate.promise
+    const q = queue(window.localStorage)
+    const ids = q.enqueue(['a', 'b', 'c', 'd', 'e'].map(name => file(name, 3)))
+    await vi.waitFor(() => expect(state(q, ids[3]).committedBytes).toBe(3))
+    q.dispose()
+    gate.resolve()
+    await vi.waitFor(() => expect(q.getSnapshot().filter(item => item.state === 'completed')).toHaveLength(2))
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(2)
+    expect(server.creates()).toBe(4)
+    expect(server.calls.some(call => call.method === 'DELETE')).toBe(false)
+    const restored = queue(window.localStorage)
+    expect(restored.getSnapshot().map(item => item.id)).toEqual(ids.slice(2, 4))
+  })
+
+  it('uses the adaptive size for a new session and respects the last partial chunk', async () => {
+    const size = 201 * mib
+    const input = largeFile('adaptive.bin', size)
+    const server = fixture(true)
     const q = queue()
     const [id] = q.enqueue([input])
     await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
     expect(server.sessions.get('u1')?.chunkSize).toBe(50 * mib)
     expect(server.chunkIndexes()).toEqual([0, 1, 2, 3, 4])
-    expect(slice).toHaveBeenLastCalledWith(200 * mib, size)
+    expect(input.slice).toHaveBeenLastCalledWith(200 * mib, size)
     expect(server.calls.filter(call => call.url?.endsWith('/chunk')).map(call => call.timeout))
       .toEqual([600000, 600000, 600000, 600000, 120000])
   })
@@ -122,8 +222,8 @@ describe('UploadQueue', () => {
     expect(server.calls.some(call => call.url === '/uploads/limits')).toBe(false)
   })
 
-  it('bounds requests to two files and one chunk per file; failures and targets are isolated', async () => {
-    const server = fixture()
+  it('bounds requests to two files and two chunks per file; failures and targets are isolated', async () => {
+    const server = fixture(true)
     const gate = deferred()
     let active = 0
     let maximum = 0
@@ -134,16 +234,91 @@ describe('UploadQueue', () => {
       if (session.filename === 'bad.bin') throw new ApiError('raw internal error', 'validation', 400)
     }
     const q = queue()
-    const ids = q.enqueue(['good.bin', 'bad.bin', 'unknown.weird', 'noextension', 'photo.jpg'].map((name) => file(name)), 19)
-    await vi.waitFor(() => expect(active).toBe(2))
+    const ids = q.enqueue(['good.bin', 'bad.bin', 'unknown.weird', 'noextension', 'photo.jpg'].map((name) => largeFile(name)), 19)
+    await vi.waitFor(() => expect(active).toBe(4))
     expect(server.creates()).toBe(2)
     gate.resolve()
     await vi.waitFor(() => expect(q.getSnapshot().filter((item) => item.state === 'completed')).toHaveLength(4))
-    expect(maximum).toBe(2)
+    expect(maximum).toBe(4)
     expect(state(q, ids[1])).toMatchObject({ state: 'error', committedBytes: 0 })
     expect(state(q, ids[1]).error).not.toContain('raw internal error')
     expect(q.getSnapshot().every((item) => item.parentId === 19)).toBe(true)
     expect(server.calls.filter((call) => call.url === '/uploads/session').every((call) => call.data.parentId === 19)).toBe(true)
+  })
+
+  it('fills a free slot after an out-of-order acknowledgement but waits for every part before completing', async () => {
+    const server = fixture(true)
+    const first = deferred()
+    server.onChunk = async (_, index) => { if (index === 0) await first.promise }
+    const q = queue()
+    const [id] = q.enqueue([largeFile()])
+    await vi.waitFor(() => expect(state(q, id).committedBytes).toBe(75 * mib))
+    expect(server.chunkIndexes()).toEqual([0, 1, 2, 3])
+    expect(server.calls.some(call => call.url?.endsWith('/complete'))).toBe(false)
+    first.resolve()
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(1)
+  })
+
+  it('drains an outstanding sibling after a permanent failure and reconciles the gap on resume', async () => {
+    const server = fixture(true)
+    const second = deferred()
+    server.onChunk = async (_, index) => {
+      if (index === 0) throw new ApiError('invalid', 'validation', 400)
+      await second.promise
+    }
+    const q = queue()
+    const [id] = q.enqueue([largeFile()])
+    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0, 1]))
+    expect(state(q, id).state).toBe('uploading')
+    second.resolve()
+    await vi.waitFor(() => expect(state(q, id).state).toBe('error'))
+    expect(state(q, id).committedBytes).toBe(25 * mib)
+    expect(server.chunkIndexes()).toEqual([0, 1])
+    expect(server.calls.some(call => call.url?.endsWith('/complete'))).toBe(false)
+    server.onChunk = undefined
+    q.resume(id)
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(server.chunkIndexes()).toEqual([0, 1, 0, 2, 3])
+  })
+
+  it('retains the retry deadline when a sibling succeeds during pause', async () => {
+    const server = fixture(true)
+    const second = deferred()
+    server.onChunk = async (_, index) => {
+      if (index === 0) throw new ApiError('limit', 'rate-limit', 429, '30')
+      await second.promise
+    }
+    const q = queue(window.localStorage)
+    const start = Date.now()
+    const [id] = q.enqueue([largeFile()])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('retrying'))
+    q.pause(id)
+    second.resolve()
+    await vi.waitFor(() => expect(state(q, id).state).toBe('paused'))
+    expect(server.chunkIndexes()).toEqual([0, 1])
+    expect(state(q, id).committedBytes).toBe(25 * mib)
+    const [saved] = JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!)
+    expect(saved.notBefore).toBeGreaterThanOrEqual(start + 30_000)
+  })
+
+  it('does not delete a cancelled session while either chunk request is outstanding', async () => {
+    const server = fixture(true)
+    const gates = [deferred(), deferred()]
+    server.onChunk = async (_, index) => gates[index].promise
+    const q = queue()
+    const [id] = q.enqueue([largeFile()])
+    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0, 1]))
+    q.cancel(id)
+    gates[1].resolve()
+    await vi.waitFor(() => expect(state(q, id).committedBytes).toBe(25 * mib))
+    expect(state(q, id).state).toBe('cancelling')
+    expect(server.calls.some(call => call.method === 'DELETE')).toBe(false)
+    gates[0].resolve()
+    await vi.waitFor(() => expect(state(q, id).state).toBe('cancelled'))
+    expect(server.chunkIndexes()).toEqual([0, 1])
+    expect(server.calls.filter(call => call.method === 'DELETE')).toHaveLength(1)
+    expect(server.calls.some(call => call.url?.endsWith('/complete'))).toBe(false)
   })
 
   it('supports manual selection/start; rejects empty files without affecting siblings', async () => {
@@ -158,28 +333,28 @@ describe('UploadQueue', () => {
     expect(server.creates()).toBe(1)
   })
 
-  it('settles an in-flight chunk before paused; committed progress resumes the same session', async () => {
-    const server = fixture()
+  it('settles both in-flight chunks before paused; committed progress resumes the same session', async () => {
+    const server = fixture(true)
     const gate = deferred()
-    server.onChunk = async (_, index) => { if (index === 1) await gate.promise }
+    server.onChunk = async (_, index) => { if (index >= 1) await gate.promise }
     const q = queue()
-    const [id] = q.enqueue([file()])
-    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0, 1]))
-    expect(state(q, id).committedBytes).toBe(3)
+    const [id] = q.enqueue([largeFile()])
+    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0, 1, 2]))
+    expect(state(q, id).committedBytes).toBe(25 * mib)
     q.pause(id)
     expect(state(q, id).state).toBe('pausing')
-    expect(state(q, id).committedBytes).toBe(3)
+    expect(state(q, id).committedBytes).toBe(25 * mib)
     gate.resolve()
     await vi.waitFor(() => expect(state(q, id).state).toBe('paused'))
-    expect(state(q, id)).toMatchObject({ committedBytes: 6, percent: 60 })
+    expect(state(q, id)).toMatchObject({ committedBytes: 75 * mib, percent: 75 })
     expect(server.calls.some((call) => call.method === 'DELETE')).toBe(false)
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(server.chunkIndexes()).toEqual([0, 1])
+    expect(server.chunkIndexes()).toEqual([0, 1, 2])
     q.resume(id)
     await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
     expect(server.creates()).toBe(1)
     expect(server.chunkIndexes()).toEqual([0, 1, 2, 3])
-    expect(state(q, id)).toMatchObject({ percent: 100, committedBytes: 10 })
+    expect(state(q, id)).toMatchObject({ percent: 100, committedBytes: 100 * mib })
   })
 
   it('paused jobs release slots so queued siblings finish', async () => {
@@ -349,6 +524,32 @@ describe('UploadQueue', () => {
     expect(state(q, id)).toMatchObject({ percent: 100, completedFile: { id: 7 } })
     expect(server.creates()).toBe(1)
     expect(server.calls.filter((call) => call.url?.endsWith('/complete'))).toHaveLength(4)
+  })
+
+  it('sends DELETE and checks a rejected cancellation while four other chunks remain in flight', async () => {
+    const server = fixture(true)
+    const paused = deferred()
+    const transferring = deferred()
+    server.onChunk = session => session.filename === 'paused' ? paused.promise : transferring.promise
+    const q = queue()
+    const [id] = q.enqueue([largeFile('paused')])
+    await vi.waitFor(() => expect(server.chunkIndexes()).toHaveLength(2))
+    q.pause(id)
+    paused.resolve()
+    await vi.waitFor(() => expect(state(q, id).state).toBe('paused'))
+    const url = `/uploads/session/${state(q, id).uploadId}`
+    const others = q.enqueue([largeFile('a'), largeFile('b')])
+    await vi.waitFor(() => expect(server.chunkIndexes()).toHaveLength(6))
+    server.onDelete = async () => { throw new ApiError('denied', 'authorization', 403) }
+    q.cancel(id)
+    await vi.waitFor(() => expect(state(q, id).state).toBe('error'))
+    expect(server.calls.filter(call => call.url === url).map(call => call.method)).toEqual(['DELETE', 'GET'])
+    server.onDelete = undefined
+    q.cancel(id)
+    await vi.waitFor(() => expect(state(q, id).state).toBe('cancelled'))
+    expect(others.every(other => state(q, other).committedBytes === 0)).toBe(true)
+    transferring.resolve()
+    await vi.waitFor(() => expect(others.every(other => state(q, other).state === 'completed')).toBe(true))
   })
 
   it('stuck DELETE is bounded and remains unconfirmed instead of falsely cancelled', async () => {

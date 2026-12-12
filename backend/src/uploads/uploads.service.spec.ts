@@ -72,9 +72,9 @@ describe("UploadsService - Post-Review Fixes", () => {
         try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
         finally { fs.closeSync(fd); }
       },
-      sync: (target: string, directory = false) => {
-        const fd = fs.openSync(target, directory ? "r" : "r+");
-        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      syncDirectory: async (target: string) => {
+        const handle = await fs.promises.open(target, "r");
+        try { await handle.sync(); } finally { await handle.close(); }
       },
       mkdir: (target: string) => { fs.mkdirSync(target, { recursive: true }); },
       rename: (source: string, destination: string) => fs.renameSync(source, destination),

@@ -404,7 +404,7 @@ describe('uploadFile', () => {
       if (config.url?.endsWith('/chunk')) {
         const bytes = Math.min(part * mib, file.size - sent)
         expect(config.timeout).toBe(Math.max(120_000, bytes / mib * 12_000))
-        expect(file.slice).toHaveBeenLastCalledWith(sent, sent + bytes)
+        expect(file.slice).toHaveBeenCalledWith(sent, sent + bytes)
         sent += bytes
         return ok(config, {})
       }

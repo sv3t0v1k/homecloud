@@ -13,9 +13,43 @@ describe("Linux descriptor filesystem", () => {
     boundary = new SecureFilesystem(root, fs.statSync(root));
   });
   afterEach(() => {
+    jest.restoreAllMocks();
     boundary.close();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
+  });
+  it("flushes a pinned directory and closes its descriptor before resolving", async () => {
+    const directory = path.join(root, "session");
+    boundary.mkdir(directory);
+    const opened = jest.spyOn(boundary, "directory");
+    await boundary.syncDirectory(directory);
+    expect(opened).toHaveBeenCalledWith(directory);
+    const fd = opened.mock.results[0].value;
+    expect(() => fs.fstatSync(fd)).toThrow(/EBADF/);
+  });
+  it("retains the directory across replacement and closes it on asynchronous sync failure", async () => {
+    const directory = path.join(root, "session");
+    boundary.mkdir(directory);
+    const original = fs.statSync(directory);
+    let descriptor!: number;
+    let finish!: Parameters<typeof fs.fsync>[1];
+    jest.spyOn(jest.requireActual<typeof fs>("node:fs"), "fsync")
+      .mockImplementationOnce((fd, callback) => {
+        descriptor = fd;
+        finish = callback;
+      });
+    const pending = boundary.syncDirectory(directory);
+    fs.renameSync(directory, root + "/old");
+    fs.symlinkSync(outside, directory);
+    expect(fs.fstatSync(descriptor).ino).toBe(original.ino);
+    const failure = new Error("sync failed");
+    finish(failure);
+    await expect(pending).rejects.toBe(failure);
+    expect(() => fs.fstatSync(descriptor)).toThrow(/EBADF/);
+    await expect(boundary.syncDirectory(directory)).rejects.toThrow();
+    await expect(boundary.syncDirectory(outside)).rejects.toThrow("escapes root");
+    boundary.close();
+    await expect(boundary.syncDirectory(root)).rejects.toThrow("closed");
   });
   it("creates, syncs, reads, publishes without overwriting, enumerates and removes", () => {
     const directory = path.join(root, "session");

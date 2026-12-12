@@ -24,7 +24,7 @@ import {
   ConflictException,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { In, MoreThan, Repository, QueryRunner } from "typeorm";
+import { Between, In, MoreThan, Repository, QueryRunner } from "typeorm";
 import * as fs from "fs";
 import * as path from "path";
 import { createHash, randomUUID } from "crypto";
@@ -751,7 +751,7 @@ export class UploadsService {
 
   private async hashDescriptor(fd: number, expectedBytes: number): Promise<string> {
     const hash = createHash("sha256");
-    const buffer = Buffer.alloc(64 * 1024);
+    const buffer = Buffer.alloc(Math.min(expectedBytes + 1, 256 * 1024));
     let offset = 0;
     for (;;) {
       const count = await new Promise<number>((resolve, reject) => {
@@ -769,7 +769,7 @@ export class UploadsService {
 
   private async syncDirectory(directory: string): Promise<void> {
     if (directory === this.storageService.getTempPath() || directory.startsWith(this.storageService.getTempPath() + path.sep)) {
-      this.workspaceResolver.filesystem().sync(directory, true);
+      await this.workspaceResolver.filesystem().syncDirectory(directory);
       return;
     }
     this.assertUploadPath(directory, true, true);
@@ -1005,7 +1005,21 @@ export class UploadsService {
 
         try {
           async function* chunkSequence() {
+            // The finalization fence excludes chunk writers. Keep metadata bounded
+            // and key by index because historical sessions may have sparse rows.
+            const pageSize = 64;
+            const records = new Map<number, UploadChunkEntity>();
             for (let i = 0; i < totalChunks; i++) {
+              if (i % pageSize === 0) {
+                records.clear();
+                const page = await manager.getRepository(UploadChunkEntity).find({
+                  where: {
+                    sessionId: completedSession.id,
+                    chunkIndex: Between(i, Math.min(i + pageSize, totalChunks) - 1),
+                  },
+                });
+                for (const row of page) records.set(row.chunkIndex, row);
+              }
               const chunkPath = path.join(tempPath, String(i));
               assertUploadPath(chunkPath, false);
               const expectedSize =
@@ -1024,11 +1038,7 @@ export class UploadsService {
                   `Chunk ${i} size does not match expected ${expectedSize}`,
                 );
               }
-              const record = await manager
-                .getRepository(UploadChunkEntity)
-                .findOne({
-                  where: { sessionId: completedSession.id, chunkIndex: i },
-                });
+              const record = records.get(i);
               const hash = createHash("sha256");
               for await (const bytes of chunkStream) {
                 hash.update(bytes);

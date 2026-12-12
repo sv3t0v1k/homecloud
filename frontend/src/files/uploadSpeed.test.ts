@@ -1,8 +1,29 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatEta, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, UploadSpeedTracker } from './uploadSpeed'
+
+describe('formatUploadSpeed', () => {
+  it.each([
+    [125_000, '1 Мбит/с'],
+    [1_048_576, '8,4 Мбит/с'],
+    [2_500_000, '20 Мбит/с'],
+    [125_000_000, '1 000 Мбит/с'],
+    [12_500, '0,1 Мбит/с'],
+    [1_000, '< 0,1 Мбит/с'],
+  ])('converts %i bytes per second to decimal megabits', (bytes, expected) => {
+    expect(formatUploadSpeed(bytes).replace(/\s/g, ' ')).toBe(expected)
+  })
+})
 
 describe('UploadSpeedTracker', () => {
+  it('includes transfer time when parallel acknowledgements arrive in a burst', () => {
+    const tracker = new UploadSpeedTracker()
+    tracker.record(0, 0)
+    tracker.record(50 * 1024 ** 2, 20_000)
+    tracker.record(100 * 1024 ** 2, 20_100)
+    expect(tracker.read(200 * 1024 ** 2)?.bytesPerSecond).toBeCloseTo(100 * 1024 ** 2 / 20.1)
+  })
+
   it('returns null until two samples are recorded', () => {
     const tracker = new UploadSpeedTracker()
     expect(tracker.read(1000)).toBeNull()

@@ -3,7 +3,7 @@ import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
 import { ApiError, isUploadCapacityError, isUploadBusyError } from '../api/errors'
 import type { FileItem } from '../types/files'
-import { getUploadLimits, selectChunkSize, chunkTimeoutMs, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
+import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
 
 import { hashFileSha256 } from './wholeSha256'
 
@@ -12,7 +12,7 @@ export type UploadQueueState = 'selected' | 'queued' | 'preparing' | 'hashing' |
 
 export const uploadStateLabels: Record<UploadQueueState, string> = {
   selected: 'Ожидает запуска', queued: 'В очереди', preparing: 'Подготовка загрузки…', hashing: 'Проверяем файл…', uploading: 'Загрузка…',
-  pausing: 'Приостанавливаем после текущей части…', paused: 'Приостановлено', retrying: 'Ожидание повторной попытки…',
+  pausing: 'Ждём завершения отправленных частей…', paused: 'Приостановлено', retrying: 'Ожидание повторной попытки…',
   completing: 'Завершаем сохранение…', completed: 'Файл загружен', error: 'Требуется действие', cancelling: 'Отменяем загрузку…',
   cancelled: 'Загрузка отменена.', 'needs-file': 'Для докачки выберите исходный файл',
 }
@@ -76,6 +76,7 @@ interface Job {
   view: UploadQueueItem
   file?: File
   session?: Session
+  concurrency?: number
   expectedSha256?: string
   fingerprint?: string
   lastModified?: number
@@ -96,12 +97,51 @@ const STORAGE_VERSION = 1
 const REQUEST_TIMEOUT_MS = 120_000
 const SAMPLE_SIZE = 64 * 1024
 
-/** Two files, one bounded chunk per file. Pause settles in-flight requests; Cancel deletes the session. */
+/** FIFO admission. Cancellation removes waiting work, never releases a running operation early. */
+class UploadSlots {
+  private readonly waiting = new Set<() => void>()
+
+  constructor(private free: number) {}
+
+  async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted()
+    if (this.free > 0) this.free--
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const cancel = () => {
+          this.waiting.delete(admit)
+          reject(signal?.reason)
+        }
+        const admit = () => {
+          signal?.removeEventListener('abort', cancel)
+          resolve()
+        }
+        this.waiting.add(admit)
+        signal?.addEventListener('abort', cancel, { once: true })
+      })
+    }
+    try {
+      signal?.throwIfAborted()
+      return await task()
+    } finally {
+      const next = this.waiting.values().next().value
+      if (next) {
+        this.waiting.delete(next)
+        next()
+      } else this.free++
+    }
+  }
+}
+
+/** Transfers and finalizers share four slots. Cancellation has an independent control slot. */
 export class UploadQueue {
   private jobs = new Map<string, Job>()
   private listeners = new Set<() => void>()
   private snapshot: readonly UploadQueueItem[] = []
-  private active = 0
+  private readonly transfers = new Set<Job>()
+  private readonly requests = new UploadSlots(4)
+  private readonly cancellationRequests = new UploadSlots(1)
+  private readonly finalizers = new UploadSlots(2)
   private disposed = false
   private storage: Storage | null
   private storageKey: string
@@ -239,7 +279,7 @@ export class UploadQueue {
     // Explicit authenticated remount reactivates the instance after StrictMode effect replay.
     this.disposed = false
     if (this.discovery) return this.discovery
-    this.discovery = apiRequest<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' })
+    this.discovery = this.requests.run(() => apiRequest<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' }))
       .then((result) => {
         if (this.disposed) return
         const sessions = Array.isArray(result) ? result : result.sessions
@@ -288,15 +328,15 @@ export class UploadQueue {
   private pump() {
     if (this.disposed) return
     for (const job of this.jobs.values()) {
-      if (this.active >= CONCURRENT_FILES) break
+      if (this.transfers.size >= CONCURRENT_FILES) break
       if (job.view.state !== 'queued' || job.busy || !job.file) continue
       job.busy = true
-      this.active++
+      this.transfers.add(job)
       job.control = new AbortController()
       void this.run(job).finally(async () => {
         job.busy = false
         job.control = undefined
-        this.active--
+        this.transfers.delete(job)
         if (job.cancellationPending && job.view.state !== 'completed') await this.finishCancellation(job)
         this.publish()
         this.pump()
@@ -313,17 +353,20 @@ export class UploadQueue {
         job.fingerprint = await sampleFingerprint(file)
         job.lastModified = file.lastModified
         if (this.stopped(job)) return
-        const limits = await withChunkRetry(() => this.transport ? this.transport.limits() : getUploadLimits(), job.control?.signal, 250, job.budget)
+        const limits = await withChunkRetry(() => this.requests.run(
+          () => this.transport ? this.transport.limits() : getUploadLimits(), job.control?.signal,
+        ), job.control?.signal, 250, job.budget)
         if (this.stopped(job)) return
         if (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes) {
           throw new Error('Размер файла превышает доступную квоту или предел загрузки.')
         }
         const chunkSize = selectChunkSize(file.size, limits)
+        job.concurrency = this.transport ? 1 : chunkConcurrency(file.size, limits)
         if (limits.wholeSha256Required || limits.storageMode === 'ssd') {
           await this.hashWholeFile(job)
           if (this.stopped(job)) return
         }
-        const session = await withAdmissionRetry(async () => {
+        const session = await withAdmissionRetry(() => this.requests.run(async () => {
           if (this.transport) {
             job.createDeadline ??= Date.now() + 23 * 60 * 60_000
             if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
@@ -342,7 +385,7 @@ export class UploadQueue {
               !['network', 'server'].includes(error.kind))) job.creationUncertain = false
             throw error
           }
-        }, job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
+        }, job.control?.signal), job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
         job.creationUncertain = false
         if (!this.transport) notifyStorageChanged()
         job.view.uploadId = session.uploadId
@@ -375,40 +418,51 @@ export class UploadQueue {
         }
       }
       const accepted = new Set((session.chunks ?? []).map((chunk) => chunk.chunkIndex))
-      for (let index = 0; index < session.totalChunks; index++) {
-        if (this.stopped(job)) return
-        if (accepted.has(index)) continue
+      // Restored sessions may belong to SSD storage. Keep them serial until their mode is known.
+      await runChunkPipeline(session.totalChunks, job.concurrency ?? 1, async (index, scheduling) => {
+        if (accepted.has(index)) return
         const start = index * session.chunkSize
         const chunk = file.slice(start, Math.min(start + session.chunkSize, file.size))
-        job.view.state = 'uploading'
-        this.publish()
-        await withChunkRetry(async () => {
-          if (this.stopped(job)) throw new DOMException('Upload paused', 'AbortError')
-          job.view.state = 'uploading'
-          this.publish()
+        await this.requests.run(() => withChunkRetry(async () => {
+          if (job.view.state !== 'uploading') {
+            job.view.state = 'uploading'
+            this.publish()
+          }
+          if (scheduling.aborted) throw new DOMException('Upload paused', 'AbortError')
           const form = new FormData()
           form.append('chunkIndex', String(index))
           form.append('chunk', chunk, file.name)
           await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: chunkTimeoutMs(chunk.size) })
-        }, job.control?.signal, 250, job.budget, () => {
+        }, scheduling, 250, job.budget, () => {
+          if (scheduling.aborted) return
           job.view.state = 'retrying'
           this.publish()
-        })
-        accepted.add(index)
-        // The successful server response is the first point at which bytes become durable progress.
+        }), scheduling)
+        // Out-of-order acknowledgements count only the bytes actually confirmed.
         job.view.committedBytes += chunk.size
         this.publish()
-      }
+      }, job.control?.signal)
       if (this.stopped(job)) return
-      job.view.state = 'completing'
+      // Keep the transfer slot until a finalizer accepts the file. Otherwise
+      // slow disks could leave an entire batch staged but unpublished.
+      job.view.state = 'queued'
       this.publish()
-      const completed = await withChunkRetry(
-        () => this.complete(session.uploadId, undefined, (receipt) => {
-          if (!this.transport) notifyStorageChanged()
-          job.view.completedFile = receipt
-          this.publish()
-        }), undefined, 250, job.budget,
-        () => { job.view.state = 'completing'; this.publish() })
+      const completed = await this.finalizers.run(() => {
+        job.view.state = 'completing'
+        this.publish()
+        // Keep the existing public and SSD admission bounds, including recovered sessions of unknown mode.
+        if (!this.transport && job.concurrency && !job.expectedSha256) {
+          this.transfers.delete(job)
+          this.pump()
+        }
+        return withChunkRetry(
+          () => this.requests.run(() => this.complete(session.uploadId, undefined, (receipt) => {
+            if (!this.transport) notifyStorageChanged()
+            job.view.completedFile = receipt
+            this.publish()
+          }), job.control?.signal), job.control?.signal, 250, job.budget,
+        )
+      }, job.control?.signal)
       // A late Pause/Cancel cannot pretend that a successfully finalized file is still an upload.
       job.cancellationPending = false
       job.view.state = 'completed'
@@ -468,7 +522,13 @@ export class UploadQueue {
     const control = timeout === undefined ? undefined : new AbortController()
     const timer = timeout === undefined ? undefined : window.setTimeout(() => control?.abort(), timeout)
     try {
-      const session = await this.request<Session>({ method: 'GET', url: sessionUrl(job.view.uploadId!), timeout: timeout ?? REQUEST_TIMEOUT_MS, signal: control?.signal })
+      const scheduling = control?.signal ?? job.control?.signal
+      // Only cancellation reconciliation has its own short deadline. Do not
+      // queue its GET or publication replay behind the transfers it must unblock.
+      const requests = control ? this.cancellationRequests : this.requests
+      const session = await requests.run(() => this.request<Session>({
+        method: 'GET', url: sessionUrl(job.view.uploadId!), timeout: timeout ?? REQUEST_TIMEOUT_MS, signal: control?.signal,
+      }), scheduling)
       if (!validSession(session) || session.filename !== job.view.name || session.totalSize !== job.view.size ||
         (session.parentId ?? undefined) !== job.view.parentId) throw new Error('Параметры серверной сессии не совпадают с файлом.')
       if (session.status === 'completed' && session.file) {
@@ -479,9 +539,10 @@ export class UploadQueue {
         this.publish()
         const replayBudget = deadline === undefined ? job.budget : { remainingWaitMs: timeout!,
           deadline, notBefore: job.budget.notBefore }
-        const completed = await withChunkRetry(() => this.complete(session.uploadId, control?.signal, undefined,
-          deadline === undefined ? undefined : Math.max(1, deadline - Date.now())),
-          control?.signal, 250, replayBudget)
+        const completed = await this.finalizers.run(() => withChunkRetry(() => requests.run(
+          () => this.complete(session.uploadId, control?.signal, undefined,
+            deadline === undefined ? undefined : Math.max(1, deadline - Date.now())), scheduling,
+        ), scheduling, 250, replayBudget), scheduling)
         job.view.state = 'completed'
         if (!this.transport) notifyStorageChanged()
         job.view.completedFile = completed
@@ -530,17 +591,19 @@ export class UploadQueue {
         let timeout: ReturnType<typeof window.setTimeout> | undefined
         const deadline = Date.now() + 10_000
         try {
-          await Promise.race([
-            withChunkRetry(() => this.request({ method: 'DELETE', url: sessionUrl(job.view.uploadId!),
-              signal: control.signal, timeout: Math.max(1, deadline - Date.now()) }), control.signal, 250,
-            { remainingWaitMs: 10_000, deadline }),
-            new Promise<never>((_resolve, reject) => {
-              timeout = window.setTimeout(() => {
-                control.abort()
-                reject(new Error('Сервер не подтвердил отмену за отведённое время.'))
-              }, 10_000)
-            }),
-          ])
+          // Bound admission and each attempt, even if a transport ignores abort.
+          const expired = new Promise<never>((_resolve, reject) => {
+            timeout = window.setTimeout(() => {
+              control.abort()
+              reject(new Error('Сервер не подтвердил отмену за отведённое время.'))
+            }, 10_000)
+          })
+          const send = () => this.cancellationRequests.run(() => Promise.race([
+            this.request({ method: 'DELETE', url: sessionUrl(job.view.uploadId!),
+              signal: control.signal, timeout: Math.max(1, deadline - Date.now()) }),
+            expired,
+          ]), control.signal)
+          await Promise.race([withChunkRetry(send, control.signal, 250, { remainingWaitMs: 10_000, deadline }), expired])
         } finally { window.clearTimeout(timeout); control.abort() }
       }
       if (job.view.uploadId && !this.transport) notifyStorageChanged()

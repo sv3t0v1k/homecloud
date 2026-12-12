@@ -588,6 +588,42 @@ describePostgres("UploadsService — реальный PostgreSQL", () => {
     expect(fs.readFileSync(file.storagePath).toString()).toBe("data");
   });
 
+  it("hashes ingress through the last byte beyond the descriptor buffer", async () => {
+    const user = await makeUser();
+    const bytes = randomBytes(256 * 1024 + 1);
+    const session = await service.createUploadSession(user.id, "boundary.bin", bytes.length, bytes.length);
+    const root = path.join(storageRoot, ".tmp", "multipart-ingress");
+    fs.mkdirSync(root, { recursive: true });
+    const ingress = path.join(root, randomUUID());
+    fs.writeFileSync(ingress, bytes);
+    await service.uploadChunk(user.id, session.uploadId, 0, { path: ingress, size: bytes.length });
+    const record = await dataSource.getRepository(UploadChunkEntity).findOneByOrFail({ sessionId: session.id, chunkIndex: 0 });
+    expect(record.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    await service.abortUpload(user.id, session.uploadId);
+  });
+
+  it("checks the last partial metadata page and retries without losing confirmed parts", async () => {
+    const user = await makeUser();
+    const session = await service.createUploadSession(user.id, "pages.bin", 65, 1);
+    const contents = Buffer.from(Array.from({ length: 65 }, (_, i) => i));
+    for (let i = 64; i >= 0; i--) {
+      await service.uploadChunk(user.id, session.uploadId, i, contents.subarray(i, i + 1));
+    }
+    const last = path.join(session.tempPath, "64");
+    fs.writeFileSync(last, Buffer.from([255]));
+    const queries = jest.spyOn(dataSource.logger, "logQuery");
+    try {
+      await expect(service.completeUpload(user.id, session.uploadId)).rejects.toThrow("Chunk 64 integrity mismatch");
+      const reads = queries.mock.calls.filter(([sql]) => sql.startsWith("SELECT ") && sql.includes('"upload_chunks"'));
+      expect(reads).toHaveLength(2);
+    } finally {
+      queries.mockRestore();
+    }
+    fs.writeFileSync(last, contents.subarray(64));
+    const file = await service.completeUpload(user.id, session.uploadId);
+    expect(fs.readFileSync(file.storagePath)).toEqual(contents);
+  }, 30000);
+
   it("detects durable chunk corruption at finalization while preserving retryable chunks and quota", async () => {
     const user = await makeUser();
     const session = await service.createUploadSession(
