@@ -7,9 +7,9 @@ target=$2
 
 case "$tool" in
   trivy)
-    image='ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb'
+    image='ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c'
     binary='/usr/local/bin/trivy'
-    expected_sha256=''
+    expected_sha256='ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37'
     ;;
   gitleaks)
     image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539'
@@ -75,7 +75,7 @@ fi
 case "$tool" in
   trivy)
     version=$("$target" --version)
-    test "$version" = 'Version: 0.76.2'
+    test "$version" = 'Version: 0.77.0'
     ;;
   gitleaks)
     version=$("$target" version)
