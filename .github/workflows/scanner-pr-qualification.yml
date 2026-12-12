@@ -186,7 +186,7 @@ jobs:
             source = step.fetch('run')
 
             raise "Unexpected workflow expression: #{name}" if
-              source.include?('${{')
+              source.include?('$' + '{' * 2)
 
             target = File.join(destination, "#{index + 1}.sh")
 
