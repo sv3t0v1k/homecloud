@@ -383,6 +383,39 @@ describe('uploadFile', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it.each([
+    [99, 50, 10],
+    [100, 50, 25],
+    [199, 50, 25],
+    [200, 80, 50],
+    [201, 32, 32],
+    [201, 8, 8],
+  ])('uploads %i MiB under a %i MiB cap in %i MiB parts', async (size, cap, part) => {
+    const mib = 1024 ** 2
+    const file = fakeFile(size * mib)
+    const count = Math.ceil(size / part)
+    let sent = 0
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/uploads/limits') return ok(config, { effectiveMaxFileBytes: file.size, maxChunkBytes: cap * mib, maxChunks: 1000 })
+      if (config.url === '/uploads/session') {
+        expect(JSON.parse(config.data as string).chunkSize).toBe(part * mib)
+        return ok(config, { uploadId: 'adaptive', totalChunks: count }, 201)
+      }
+      if (config.url?.endsWith('/chunk')) {
+        const bytes = Math.min(part * mib, file.size - sent)
+        expect(config.timeout).toBe(Math.max(120_000, bytes / mib * 12_000))
+        expect(file.slice).toHaveBeenLastCalledWith(sent, sent + bytes)
+        sent += bytes
+        return ok(config, {})
+      }
+      if (config.url?.endsWith('/complete')) return ok(config, uploadedFile(file.size))
+      throw new Error('Unexpected request')
+    }
+    await uploadFile({ file })
+    expect(file.slice).toHaveBeenCalledTimes(count)
+    expect(sent).toBe(file.size)
+  })
+
   it('negotiates a larger bounded chunk when the explicit count limit requires it', async () => {
     const size = 3 * UPLOAD_CHUNK_SIZE
     const selectedChunk = Math.ceil(size / 2)

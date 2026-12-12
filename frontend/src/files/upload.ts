@@ -30,6 +30,24 @@ export interface UploadLimits {
   effectiveMaxFileBytes: number
 }
 
+// Choose once at admission. Resumed uploads retain the server's original offsets.
+export function selectChunkSize(size: number, { maxChunkBytes, maxChunks }: Pick<UploadLimits, 'maxChunkBytes' | 'maxChunks'>): number {
+  if (!Number.isSafeInteger(maxChunks) || maxChunks <= 0 ||
+      !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes <= 0) {
+    throw new RangeError('Недопустимые ограничения загрузки.')
+  }
+  const mib = 1024 ** 2
+  const preferred = size >= 200 * mib ? 50 * mib : size >= 100 * mib ? 25 * mib : UPLOAD_CHUNK_SIZE
+  const minimum = Math.ceil(size / maxChunks)
+  if (minimum > maxChunkBytes) throw new RangeError('Размер файла превышает число допустимых частей.')
+  return Math.min(maxChunkBytes, Math.max(preferred, minimum))
+}
+
+export function chunkTimeoutMs(bytes: number): number {
+  // Preserve the original two minutes per 10 MiB, capped at ten minutes.
+  return Math.ceil(120_000 * Math.min(5, Math.max(1, bytes / UPLOAD_CHUNK_SIZE)))
+}
+
 export function getUploadLimits(signal?: AbortSignal): Promise<UploadLimits> {
   return apiRequest<UploadLimits>({ method: 'GET', url: '/uploads/limits', signal, timeout: 120_000 })
 }
@@ -73,13 +91,8 @@ export async function uploadFile({
   if (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || limits.effectiveMaxFileBytes < file.size) {
     throw new RangeError('Размер файла превышает доступное ограничение загрузки.')
   }
-  if (!Number.isSafeInteger(limits.maxChunks) || limits.maxChunks <= 0 ||
-      !Number.isSafeInteger(limits.maxChunkBytes) || limits.maxChunkBytes <= 0) {
-    throw new RangeError('Недопустимые ограничения загрузки.')
-  }
-  const chunkSize = Math.min(limits.maxChunkBytes, Math.max(UPLOAD_CHUNK_SIZE, Math.ceil(file.size / limits.maxChunks)))
+  const chunkSize = selectChunkSize(file.size, limits)
   const totalChunks = Math.ceil(file.size / chunkSize)
-  if (totalChunks > limits.maxChunks) throw new RangeError('Размер файла превышает число допустимых частей.')
   emit(onProgress, 'preparing', 0, file.size, null, totalChunks)
 
   const retryBudget: RetryBudget = { remainingWaitMs: UPLOAD_RETRY_WAIT_BUDGET_MS }
@@ -120,7 +133,7 @@ export async function uploadFile({
             method: 'POST',
             url: `/uploads/session/${encodeURIComponent(session.uploadId)}/chunk`,
             data: form,
-            signal, timeout: 120_000,
+            signal, timeout: chunkTimeoutMs(chunk.size),
           })
         },
         signal,

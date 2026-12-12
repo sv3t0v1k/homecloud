@@ -85,6 +85,43 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  it('uses the adaptive size for a new session and respects the last partial chunk', async () => {
+    const mib = 1024 ** 2
+    const size = 201 * mib
+    const input = file()
+    Object.defineProperty(input, 'size', { value: size })
+    const slice = vi.spyOn(input, 'slice').mockImplementation((start = 0, end = size) => {
+      const blob = new Blob()
+      Object.defineProperty(blob, 'size', { value: end - start })
+      return blob
+    })
+    const server = fixture()
+    request.mockResolvedValueOnce({ effectiveMaxFileBytes: size, maxChunkBytes: 50 * mib, maxChunks: 1000 })
+    const q = queue()
+    const [id] = q.enqueue([input])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(server.sessions.get('u1')?.chunkSize).toBe(50 * mib)
+    expect(server.chunkIndexes()).toEqual([0, 1, 2, 3, 4])
+    expect(slice).toHaveBeenLastCalledWith(200 * mib, size)
+    expect(server.calls.filter(call => call.url?.endsWith('/chunk')).map(call => call.timeout))
+      .toEqual([600000, 600000, 600000, 600000, 120000])
+  })
+
+  it('resumes with original offsets even when new sessions would use a different size', async () => {
+    const server = fixture()
+    server.sessions.set('existing', { uploadId: 'existing', filename: 'artifact.bin', totalSize: 10, chunkSize: 4,
+      totalChunks: 3, uploadedSize: 4, status: 'uploading', expiresAt: '2030-01-01T00:00:00Z',
+      chunks: [{ chunkIndex: 0, byteSize: 4, sha256: await hash(Uint8Array.from([0, 1, 2, 3]).buffer) }] })
+    const q = queue()
+    await q.discover()
+    const id = q.getSnapshot()[0].id
+    await q.reselect(id, file())
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'))
+    expect(server.chunkIndexes()).toEqual([1, 2])
+    expect(server.sessions.get('existing')?.chunks.map(chunk => chunk.byteSize)).toEqual([4, 4, 2])
+    expect(server.calls.some(call => call.url === '/uploads/limits')).toBe(false)
+  })
+
   it('bounds requests to two files and one chunk per file; failures and targets are isolated', async () => {
     const server = fixture()
     const gate = deferred()

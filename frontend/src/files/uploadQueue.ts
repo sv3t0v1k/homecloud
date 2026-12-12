@@ -3,7 +3,7 @@ import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
 import { ApiError, isUploadCapacityError, isUploadBusyError } from '../api/errors'
 import type { FileItem } from '../types/files'
-import { getUploadLimits, UPLOAD_CHUNK_SIZE, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
+import { getUploadLimits, selectChunkSize, chunkTimeoutMs, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
 
 import { hashFileSha256 } from './wholeSha256'
 
@@ -318,10 +318,7 @@ export class UploadQueue {
         if (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes) {
           throw new Error('Размер файла превышает доступную квоту или предел загрузки.')
         }
-        if (!Number.isSafeInteger(limits.maxChunkBytes) || limits.maxChunkBytes <= 0 ||
-          !Number.isSafeInteger(limits.maxChunks) || limits.maxChunks <= 0) throw new Error('Некорректные ограничения загрузки.')
-        const chunkSize = Math.min(limits.maxChunkBytes, Math.max(UPLOAD_CHUNK_SIZE, Math.ceil(file.size / limits.maxChunks)))
-        if (Math.ceil(file.size / chunkSize) > limits.maxChunks) throw new Error('Файл превышает предел числа частей.')
+        const chunkSize = selectChunkSize(file.size, limits)
         if (limits.wholeSha256Required || limits.storageMode === 'ssd') {
           await this.hashWholeFile(job)
           if (this.stopped(job)) return
@@ -392,7 +389,7 @@ export class UploadQueue {
           const form = new FormData()
           form.append('chunkIndex', String(index))
           form.append('chunk', chunk, file.name)
-          await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: REQUEST_TIMEOUT_MS })
+          await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: chunkTimeoutMs(chunk.size) })
         }, job.control?.signal, 250, job.budget, () => {
           job.view.state = 'retrying'
           this.publish()
