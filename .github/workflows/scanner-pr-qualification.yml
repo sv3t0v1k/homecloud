@@ -166,19 +166,19 @@ jobs:
 
       - name: Minimize hosted runner
         shell: bash
-        run: bash -eo pipefail "$RUNNER_TEMP/canonical-release-qualification/1.sh"
+        run: exec bash -e "$RUNNER_TEMP/canonical-release-qualification/1.sh"
 
       - name: Minimize standalone publication environment
         shell: bash
-        run: bash -eo pipefail "$RUNNER_TEMP/canonical-release-qualification/2.sh"
+        run: exec bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/canonical-release-qualification/2.sh"
 
       - name: Install checksum-pinned publication tools
         shell: bash
-        run: bash -eo pipefail "$RUNNER_TEMP/canonical-release-qualification/3.sh"
+        run: exec bash -e "$RUNNER_TEMP/canonical-release-qualification/3.sh"
 
       - name: Qualify actual static publication environment
         shell: bash
-        run: bash -eo pipefail "$RUNNER_TEMP/canonical-release-qualification/4.sh"
+        run: exec bash -e "$RUNNER_TEMP/canonical-release-qualification/4.sh"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -193,7 +193,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          bash -eo pipefail \
-            "$RUNNER_TEMP/canonical-release-qualification/5.sh"
+          bash -e "$RUNNER_TEMP/canonical-release-qualification/5.sh"
 
           echo "PUBLICATION_ENVIRONMENT_PR_PASS"

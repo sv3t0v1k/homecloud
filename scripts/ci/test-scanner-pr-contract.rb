@@ -305,4 +305,225 @@ reject('Duplicate YAML key') do
 end
 count += 1
 
+# Preserve all earlier R-01 and R-02 tests.
+# Exercise every step in both PR jobs.
+%w[scanner images].each do |job_name|
+  original = pr.fetch('jobs').fetch(job_name).fetch('steps')
+
+  original.each_with_index do |step, index|
+    label = "#{job_name}/#{index + 1}"
+
+    altered = clone(pr)
+    altered['jobs'][job_name]['steps'].delete_at(index)
+
+    reject("PR step removed: #{label}") do
+      C.validate_pr(altered)
+    end
+    count += 1
+
+    {
+      'if' => false,
+      'continue-on-error' => true,
+      'env' => {'PATH' => '/tmp'},
+      'working-directory' => '/tmp'
+    }.each do |key, value|
+      altered = clone(pr)
+      altered['jobs'][job_name]['steps'][index][key] = value
+
+      reject("PR step override: #{label}/#{key}") do
+        C.validate_pr(altered)
+      end
+      count += 1
+    end
+
+    altered = clone(pr)
+    changed = altered['jobs'][job_name]['steps'][index]
+
+    if step.key?('run')
+      changed['run'] = 'true'
+    else
+      changed['uses'] =
+        step.fetch('uses').split('@').first + '@' + '0' * 40
+    end
+
+    reject("PR step behavior changed: #{label}") do
+      C.validate_pr(altered)
+    end
+    count += 1
+
+    if index + 1 < original.length
+      altered = clone(pr)
+      list = altered['jobs'][job_name]['steps']
+
+      list[index], list[index + 1] =
+        list[index + 1], list[index]
+
+      reject("PR steps reordered: #{label}") do
+        C.validate_pr(altered)
+      end
+      count += 1
+    end
+  end
+end
+
+altered = clone(pr)
+altered['defaults'] = {'run' => {'shell' => 'sh'}}
+
+reject('PR inherited shell override') do
+  C.validate_pr(altered)
+end
+count += 1
+
+altered = clone(pr)
+altered['jobs']['images']['defaults'] = {
+  'run' => {'shell' => 'sh'}
+}
+
+reject('PR inherited job shell override') do
+  C.validate_pr(altered)
+end
+count += 1
+
+# Check every omitted RELEASE step, including action
+# pins, inputs, shell commands and environment.
+original = steps(release).take(C.release_prefix.length)
+
+original.each_with_index do |step, index|
+  next if C::SELECTED.include?(step['name'])
+
+  label = C.identity(step)
+
+  altered = clone(release)
+  changed = steps(altered)[index]
+
+  changed['env'] = changed.fetch('env', {}).merge(
+    'PATH' => '/tmp'
+  )
+
+  reject("RELEASE omitted step environment: #{label}") do
+    C.release_steps(altered)
+  end
+  count += 1
+
+  altered = clone(release)
+  changed = steps(altered)[index]
+
+  if step.key?('run')
+    changed['run'] = 'false'
+  else
+    changed['uses'] =
+      step.fetch('uses').split('@').first + '@' + '0' * 40
+  end
+
+  reject("RELEASE omitted step behavior: #{label}") do
+    C.release_steps(altered)
+  end
+  count += 1
+
+  if step.key?('with')
+    step.fetch('with').keys.each do |key|
+      altered = clone(release)
+      steps(altered)[index]['with'][key] = 'unexpected'
+
+      reject("RELEASE action input: #{label}/#{key}") do
+        C.release_steps(altered)
+      end
+      count += 1
+    end
+  end
+end
+
+# Both directions of the RELEASE shell-mode change
+# must be rejected, even if the script body is unchanged.
+C::SELECTED.each do |name|
+  altered = clone(release)
+  changed = find_step(altered, name)
+
+  if changed.key?('shell')
+    changed.delete('shell')
+  else
+    changed['shell'] = 'bash'
+  end
+
+  reject("RELEASE shell mode changed: #{name}") do
+    C.release_steps(altered)
+  end
+  count += 1
+end
+
+# Exercise the actual PR wrapper commands without running
+# production scripts or creating a second checkout.
+wrappers = [
+  'Minimize hosted runner',
+  'Minimize standalone publication environment',
+  'Install checksum-pinned publication tools',
+  'Qualify actual static publication environment',
+  'Verify qualified publication environment'
+]
+
+wrappers.each_with_index do |name, index|
+  run = find_step(pr, name).fetch('run')
+
+  target = '"$RUNNER_TEMP/canonical-release-qualification/' +
+    (index + 1).to_s + '.sh"'
+
+  expected_shell = if index == 1
+                     'bash --noprofile --norc -eo pipefail'
+                   else
+                     'bash -e'
+                   end
+
+  raise "Unexpected shell invocation: #{name}" unless
+    run.include?(expected_shell + ' ' + target)
+
+  raise "Ambiguous shell target: #{name}" unless
+    run.scan(Regexp.new(Regexp.escape(target))).length == 1
+
+  [
+    ['false | true', index != 1],
+    ['false', false]
+  ].each do |fixture, expected_success|
+    command = run.sub(target) { "-c '#{fixture}'" }
+
+    output, status = Open3.capture2e(
+      {
+        'SHELLOPTS' => nil,
+        'BASHOPTS' => nil,
+        'BASH_ENV' => nil
+      },
+      'bash',
+      '--noprofile',
+      '--norc',
+      '-eo',
+      'pipefail',
+      '-c',
+      command
+    )
+
+    raise "Shell semantics mismatch: #{name}" unless
+      status.success? == expected_success
+
+    if index == 4
+      raise 'Invalid final PASS marker' unless
+        output.include?('PUBLICATION_ENVIRONMENT_PR_PASS') ==
+          expected_success
+    end
+
+    puts "PASS: actual shell wrapper #{name}: #{fixture}"
+    count += 1
+  end
+end
+
+# Verify that normalization is independent of mapping
+# key order, but preserves execution sequence.
+reversed = pr.to_a.reverse.to_h
+
+raise 'Canonical map ordering mismatch' unless
+  C.contract_sha256(reversed) == C.contract_sha256(pr)
+
+C.validate_pr(reversed)
+count += 1
+
+puts 'COMPLETE_EXECUTION_CONTRACT_TESTS_PASS'
+
 puts "SCANNER_PR_CONTRACT_TESTS_PASS: #{count}"

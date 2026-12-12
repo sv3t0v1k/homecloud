@@ -2,6 +2,7 @@
 
 require 'psych'
 require 'digest'
+require 'json'
 
 module ScannerPRContract
   ROOT = File.expand_path('../..', __dir__)
@@ -24,6 +25,59 @@ module ScannerPRContract
     'packages' => 'read',
     'attestations' => 'read'
   }.freeze
+
+  # Reviewed execution authority; update only through review.
+  # Each digest covers the complete normalized step mapping.
+  RELEASE_PREFIX_SHA256 = [
+    '454a5fffdd70943135328debe5a6ebb5de8e7f20d6fceac6003a8acaca6c35f6', # actions/checkout
+    'fed66458c9c7a4b680880e03d602db345b4364b71f56fbf7c40d15d31487d0eb', # Remove unused hosted .NET SDK before release workload; retain evidence
+    'e88664baf73f9760533cf9fb7c5245bb3658d28ee0dc6a2d9f9802d19cca9734', # Minimize standalone publication environment
+    'f3776cd34ae59e8061408c8c3b1dc0f4f01be04530b62a15252dd8c9661f5d17', # download:production-qualification-${{ github.run_attempt }}
+    '45bc03ff7c67e51ff45e2da98cccfb8049f5d27aa05b129a821e06846c839485', # download:production-oci-backend-${{ github.run_attempt }}
+    '80c1d6563641d8cdcf9dbcbb3266444f5ba87c0cde66f15499d501451202ce6c', # download:production-oci-frontend-${{ github.run_attempt }}
+    '286f2205bbc4910fe557478ec2e60741c57ad4412015fd430421da41bcc96a7d', # download:offline-provenance-backend-${{ github.run_attempt }}
+    '61fba9244a12d7b596bfa519aca5c503d78024e00526467135351458c65f33b3', # download:offline-provenance-frontend-${{ github.run_attempt }}
+    '4b5b6023011b9ce4245b170f3a1f9381418b76455454f30367666915078ec44c', # id:names
+    '1067839cd2baede6b9c6a96eb0eccccfbc29d718688bd3a2f3b249edce1115a0', # download:image-scan-backend-${{ github.run_attempt }}
+    'c1fbc5a16eed8d6bee6473f808889bc1780a6f778fb2a259ec4805cd11446985', # download:image-scan-frontend-${{ github.run_attempt }}
+    '5dfba50e0a05a9e53fabb0237f05780423fff79f4eff6a00fca5d037380575bb', # download:production-binding-backend-${{ github.run_attempt }}
+    '0bf8b53a0ecae0c21e4cffa948fd4c55782ee8655550ca179f5b78e5af3ccb95', # download:production-binding-frontend-${{ github.run_attempt }}
+    '2e1f193f33f11f673fe50b7e9f81903e90e998b5a7dd9262ea05ca60999c287e', # download:support-image-postgres-${{ github.run_attempt }}
+    '9ab203fc9f0d200c73499c21015229d72e4e55cf8bc863f9bfd4048fbd198cc6', # download:support-image-ingress-${{ github.run_attempt }}
+    'b4194493e63a06a7e90712535d18993d82a0b8d526f276d9fae18eec1fc2265c', # download:support-image-buildkit-${{ github.run_attempt }}
+    '5666a481b7edf61851770e845d3228ccad7c74d73c16fbae7ef01fdbddcc7062', # Require RELEASE qualification v3
+    '8e06bbdd86ae4fce16e9a5ad642d00a9c32853a59277a32794769f74a03a7e00', # Verify same-run qualified archives before registry access
+    '783846301d900ceb35934adeba7e02d13e16a77738f0f0d9a9077e3817d15069', # Проверить происхождение support-образов до публикации
+    'cb411b109410dc80d6a95f17c6146b5447d8a360e531a390e7937a9aa096794c', # Install checksum-pinned publication tools
+    '314602f2ccc59fcfc6be8aaee4d84eff40b672228d4a4afb0c3fa2406c19b882', # Qualify actual static publication environment
+    '07325bd2523e0a06dabb431a577052863f8a917ffd39e84b5d150f4de2525688', # upload:release-publication-environment-${{ github.run_attempt }}
+    'a6fa49c1cf31bb79e956bd3029aac33ad8eb69e1a56b8e6e86f0ee648b6e56fd', # Recheck qualified publication environment before registry access
+    '23e01b3b926f86f39043ea59268b06c957adc808915e80420ca66695fe548b44', # Recheck tag immediately before registry writes
+    '8fed92ff8117bbeb0025ccf511004c21ce8e276e86995556829d47651a4bc9a9', # docker/login-action
+    '53d882de75e87b584aff86c3937396e094110f51dab96a2e31b2eeedbff4a74c', # Publish the qualified archives without rebuilding
+  ].freeze
+
+  PR_WORKFLOW_SHA256 = 'a8a49ff03b0b9a510d2b2e1f285dd918112c3ec2a7d270dbeb944f0abe41a34d'.freeze
+
+
+  def self.canonical_contract(value)
+    case value
+    when Hash
+      value.keys.sort.each_with_object({}) do |key, result|
+        result[key] = canonical_contract(value.fetch(key))
+      end
+    when Array
+      value.map { |item| canonical_contract(item) }
+    else
+      value
+    end
+  end
+
+  def self.contract_sha256(value)
+    Digest::SHA256.hexdigest(
+      JSON.generate(canonical_contract(value))
+    )
+  end
 
   def self.require_contract(condition, message)
     raise ArgumentError, message unless condition
@@ -219,6 +273,18 @@ module ScannerPRContract
       'RELEASE publication sequence mismatch'
     )
 
+    require_contract(
+      RELEASE_PREFIX_SHA256.length == prefix.length,
+      'Incomplete RELEASE execution authority'
+    )
+
+    steps.take(prefix.length).each_with_index do |step, index|
+      require_contract(
+        contract_sha256(step) == RELEASE_PREFIX_SHA256.fetch(index),
+        "RELEASE step execution drift: #{prefix.fetch(index)}"
+      )
+    end
+
     SELECTED.each do |name|
       require_contract(
         ids.count(name) == 1,
@@ -309,6 +375,10 @@ module ScannerPRContract
   end
 
   def self.validate_pr(workflow)
+    require_contract(
+      contract_sha256(workflow) == PR_WORKFLOW_SHA256,
+      'PR qualification execution contract mismatch'
+    )
     require_contract(
       workflow.fetch('permissions') == PERMISSIONS,
       'PR qualification must remain read-only'
