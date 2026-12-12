@@ -143,6 +143,19 @@ describe("SSD upload service portable API orchestration", () => {
     expect(storage.getPreparedSsdRoot).not.toHaveBeenCalled();
     expect(db.transaction).not.toHaveBeenCalled();
   });
+  it("limits the pre-hash estimate by both volumes and rechecks on admission", async () => {
+    const stat = jest.spyOn(mutableFs, "statfsSync");
+    const space = (available: bigint) => ({ bavail: available, bsize: 1n }) as fs.BigIntStatsFs;
+    stat.mockImplementationOnce(() => space(150n)).mockImplementationOnce(() => space(300n));
+    await expect(service.availableUploadBytes()).resolves.toBe(22);
+    stat.mockImplementationOnce(() => space(300n)).mockImplementationOnce(() => space(140n));
+    await expect(service.availableUploadBytes()).resolves.toBe(12);
+    free = 127n;
+    await expect(service.availableUploadBytes()).resolves.toBe(0);
+    await expect(service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256))
+      .rejects.toThrow("capacity");
+    expect(sessions).toHaveLength(0);
+  });
   it("rejects a SHA256 with trailing newline before opening the filesystem", async () => {
     await expect(service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, `${expectedSha256}\n`)).rejects.toThrow("whole-file SHA256");
     expect(storage.getPreparedSsdRoot).not.toHaveBeenCalled();

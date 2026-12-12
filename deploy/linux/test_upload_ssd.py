@@ -1,0 +1,129 @@
+"""Offline volume checks with synthetic findmnt, lsblk and stat responses."""
+import importlib.util
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('upload_ssd', Path(__file__).with_name('upload_ssd.py'))
+ssd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ssd)
+p = ssd.preflight
+
+
+def disk(name):
+    root = '/srv/' + name
+    return dict(mount=root, data=root + '/homecloud-' + name, uuid='uuid-' + name,
+                serial='serial-' + name, min_free_bytes=4096, min_free_inodes=10)
+
+
+class VolumeTests(unittest.TestCase):
+    def setUp(self):
+        self.inventory = dict(ssd=disk('db'), hdd=disk('data'), postgres_uid=70, postgres_gid=70)
+        self.volume = disk('upload')
+        self.rows = {'/srv/' + name: dict(target='/srv/' + name, source='/dev/' + name, uuid='uuid-' + name,
+                                         fstype='ext4', options='rw,noatime', fsroot='/')
+                     for name in ('db', 'data', 'upload')}
+        self.targets = list(self.rows)
+        self.rotational = '0'
+        self.device = 'upload'
+        self.st_dev = 3
+        self.mode = 0o700
+        self.uid = 1001
+        self.parent_mode = 0o755
+        self.exists = False
+
+    def findmnt(self, *args):
+        if '--list' in args:
+            return json.dumps({'filesystems': [{'target': path} for path in self.targets]})
+        target = args[args.index('--target') + 1]
+        root = '/'.join(target.split('/')[:3])
+        return json.dumps({'filesystems': [self.rows[root]]})
+
+    def command(self, tool, *args):
+        self.assertEqual(tool, 'lsblk')
+        if '--nodeps' in args:
+            return self.rotational
+        name = Path(args[-1]).name
+        device = self.device if name == 'upload' else name
+        return json.dumps({'blockdevices': [dict(type='disk', path='/dev/' + device, serial='serial-' + device)]})
+
+    def metadata(self, path, **kwargs):
+        if path.name == '.homecloud-storage-identity':
+            return SimpleNamespace(st_mode=0o100600, st_dev=3, st_ino=42)
+        if str(path) == self.volume['data'] and not self.exists:
+            raise FileNotFoundError
+        dev = {'db': 1, 'data': 2, 'upload': self.st_dev}.get(path.parts[2] if len(path.parts) > 2 else '')
+        if path.name.startswith('homecloud-'):
+            uid, gid = (70, 70) if dev == 1 else (self.uid, 65533)
+            return SimpleNamespace(st_uid=uid, st_gid=gid, st_dev=dev, st_mode=0o40000 | self.mode)
+        return SimpleNamespace(st_uid=0, st_gid=0, st_dev=dev, st_mode=0o40000 | self.parent_mode)
+
+    def check(self, prepared=False):
+        usage = SimpleNamespace(f_bavail=1, f_frsize=4096, f_favail=10)
+        with patch.object(p, 'ordinary_directory', side_effect=Path), \
+                patch.object(p, 'host_findmnt', side_effect=self.findmnt), \
+                patch.object(p, 'command', side_effect=self.command), \
+                patch.object(p.os, 'statvfs', return_value=usage), \
+                patch.object(Path, 'lstat', autospec=True, side_effect=self.metadata), \
+                patch.object(Path, 'stat', autospec=True, side_effect=self.metadata):
+            return ssd.check_volume(self.inventory, self.volume, prepared)
+
+    def test_existing_installation_and_fresh_volume(self):
+        for fs in ('ext4', 'xfs'):
+            self.rows['/srv/upload']['fstype'] = fs
+            self.assertEqual(self.check(), dict(host_directory='/srv/upload/homecloud-upload',
+                                                container_path='/ssd', filesystem_root='/homecloud-upload',
+                                                prepared=False))
+        self.device = 'db'
+        self.volume['serial'] = 'serial-db'
+        self.assertFalse(self.check()['prepared'])
+        self.device = 'data'
+        self.volume['serial'] = 'serial-data'
+        with self.assertRaises(p.Refusal):
+            self.check()
+
+    def test_refuses_untrusted_mount_or_missing_capacity(self):
+        for changes in (dict(serial='other'), dict(uuid='uuid-db'), dict(uuid='other'),
+                        dict(min_free_bytes=4097), dict(min_free_inodes=11),
+                        dict(identity_mode='system-root-lvm')):
+            with self.subTest(changes=changes), patch.dict(self.volume, changes), self.assertRaises(p.Refusal):
+                self.check()
+        for changes in (dict(target='/'), dict(options='ro'), dict(fstype='tmpfs'),
+                        dict(fsroot='/subdir'), dict(source='server:/share')):
+            with self.subTest(changes=changes), patch.dict(self.rows['/srv/upload'], changes), self.assertRaises(p.Refusal):
+                self.check()
+        for changes in (dict(st_dev=1), dict(st_dev=2), dict(device='data'), dict(rotational='1'),
+                        dict(rotational=''), dict(parent_mode=0o777), dict(exists=True),
+                        dict(targets=self.targets + ['/srv/upload']),
+                        dict(targets=self.targets + ['/srv/upload/hidden'])):
+            with self.subTest(changes=changes), patch.dict(vars(self), changes), self.assertRaises(p.Refusal):
+                self.check()
+
+    def test_marker_and_owner_required_for_prepared_mode(self):
+        self.exists = True
+        marker = dict(st_uid=1001, st_gid=65533, st_dev=3, st_ino=42, st_nlink=1, st_mode=0o100600)
+
+        def verify(content=ssd.MARKER, **changes):
+            with patch.object(ssd.os, 'open', return_value=42) as opened, \
+                    patch.object(ssd.os, 'fdopen', return_value=io.BytesIO(content)), \
+                    patch.object(ssd.os, 'fstat', return_value=SimpleNamespace(**{**marker, **changes})):
+                result = self.check(prepared=True)
+                opened.assert_called_once_with(Path(self.volume['data']) / '.homecloud-storage-identity',
+                                               ssd.os.O_RDONLY | ssd.os.O_NOFOLLOW | ssd.os.O_NONBLOCK)
+                return result
+
+        self.assertTrue(verify()['prepared'])
+        for changes in (dict(st_nlink=2), dict(st_dev=1), dict(st_ino=8), dict(st_mode=0o100644),
+                        dict(st_uid=0), dict(content=ssd.MARKER + b'x')):
+            with self.subTest(changes=changes), self.assertRaises(p.Refusal):
+                verify(**changes)
+        self.mode = 0o755
+        with self.assertRaises(p.Refusal):
+            verify()
+
+
+if __name__ == '__main__':
+    unittest.main()

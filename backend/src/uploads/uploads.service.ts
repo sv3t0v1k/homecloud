@@ -851,6 +851,9 @@ export class UploadsService {
         ? Math.max(0, this.maxTotalSize - activeTotal)
         : null;
     const maxFileBytes = this.maxFileSize > 0 ? this.maxFileSize : null;
+    const physicalLimit = this.ssdUploads?.enabled
+      ? await this.ssdUploads.availableUploadBytes()
+      : Number.MAX_SAFE_INTEGER;
     return {
       ...(this.ssdUploads?.enabled ? { storageMode: "ssd", wholeSha256Required: true } : {}),
       maxFileBytes,
@@ -864,7 +867,7 @@ export class UploadsService {
         remainingActiveBytes ?? Number.MAX_SAFE_INTEGER,
         quotaRemainingBytes,
         this.maxUploadChunks * this.maxChunkSize,
-        Number.MAX_SAFE_INTEGER,
+        physicalLimit,
       ),
     };
   }

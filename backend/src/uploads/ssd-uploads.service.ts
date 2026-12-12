@@ -125,11 +125,22 @@ export class SsdUploadsService {
     this.prepared.resolve(session, record);
     return session;
   }
-  private async capacity(root: string, additional: number): Promise<void> {
+  private async headroom(root: string): Promise<bigint> {
     const [totals] = await this.db.query(`SELECT COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"=$1),0)::text remaining, COALESCE(SUM("totalSize"),0)::text hdd FROM upload_sessions WHERE status IN ('pending','uploading')`, [SSD_UPLOAD_WORKSPACE.id]);
     const free = (target: string): bigint => { const stat = fs.statfsSync(target, { bigint: true }); return stat.bavail * stat.bsize; };
-    if (free(root) < BigInt(totals.remaining) + BigInt(additional) + BigInt(this.maxChunkSize) ||
-      free(this.storage.getStoragePath()) < BigInt(totals.hdd) + BigInt(additional) + BigInt(this.maxChunkSize))
+    const staging = free(root) - BigInt(totals.remaining);
+    const destination = free(this.storage.getStoragePath()) - BigInt(totals.hdd);
+    return (staging < destination ? staging : destination) - BigInt(this.maxChunkSize);
+  }
+  // Advisory only. Admission rechecks both filesystems under the SSD lock.
+  async availableUploadBytes(): Promise<number> {
+    const record = await this.workspace();
+    const remaining = await this.headroom(this.prepared.root(record));
+    if (remaining <= 0n) return 0;
+    return remaining > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(remaining);
+  }
+  private async capacity(root: string, additional: number): Promise<void> {
+    if (await this.headroom(root) < BigInt(additional))
       throw new ServiceUnavailableException("Insufficient SSD or HDD capacity");
   }
   private async durable(manager: EntityManager): Promise<void> {

@@ -961,7 +961,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 38
+    "SELECT count(*) FROM migrations;")" = 39
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1221,6 +1221,8 @@ echo "=== MIGRATION INVENTORY NEWLINE FORGERY ==="
 
 # Одна физическая запись не должна имитировать
 # две строки прежнего текстового inventory.
+PREVIEW_MIGRATION_ID=$(validator_sql -c 'SELECT id FROM public.migrations WHERE timestamp=1792831800000')
+[[ "$PREVIEW_MIGRATION_ID" =~ ^[0-9]+$ ]]
 
 validator_sql -c "
   BEGIN;
@@ -1234,7 +1236,7 @@ validator_sql -c "
 " >/dev/null
 
 test "$(validator_sql -c \
-  'SELECT count(*) FROM public.migrations')" = 37
+  'SELECT count(*) FROM public.migrations')" = 38
 
 validator_refuses historical \
   "Schema migration set differs from confirmed inventory"
@@ -1247,14 +1249,41 @@ validator_sql -c "
   UPDATE public.migrations
     SET name='UserDeletionCleanup1792831700000'
     WHERE timestamp=1792831700000;
-  INSERT INTO public.migrations(timestamp,name)
-    VALUES (1792831800000,'PreviewContentIdentity1792831800000');
+  INSERT INTO public.migrations(id,timestamp,name)
+    VALUES ($PREVIEW_MIGRATION_ID,1792831800000,'PreviewContentIdentity1792831800000');
   COMMIT;
 " >/dev/null
 
 validate_restored_database current
 
 echo "MIGRATION_INVENTORY_NEWLINE_FORGERY_REJECTED"
+
+echo "=== VALIDATOR: HISTORICAL 1.0.0 WITH ORIGINAL UPLOAD GUARD ==="
+
+# Reconstruct the old guard on the disposable validator copy before
+# removing the viewer and preview columns for the older replay fixture.
+test "$VALIDATION_DB" = hc_validator
+docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
+  --user 1001:1001 --entrypoint node \
+  -e STORAGE_PATH=/storage -e DATABASE_URL="${DB_URL%/*}/hc_validator" \
+  "$IMAGE" -e '
+    const assert = require("node:assert/strict");
+    const { DataSource } = require("typeorm");
+    const db = new DataSource(require("./dist/data-source.js").default.options);
+    async function prepareFixture() {
+      await db.initialize();
+      try {
+        const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(row.db, "hc_validator");
+        assert.equal(row.name, "EnableSsdUploadBinding1792832100000");
+        await db.undoLastMigration({ transaction: "all" });
+      } finally { await db.destroy(); }
+    }
+    prepareFixture().catch(error => { console.error(error.message); process.exitCode = 1; });
+  '
+test "$(validator_sql -c 'SELECT count(*) FROM public.migrations')" = 38
+validate_restored_database historical
+validator_refuses current "Schema migration set differs from confirmed inventory"
 
 echo "=== VALIDATOR PREVIEW: HISTORICAL 35 MIGRATIONS ==="
 
@@ -1341,7 +1370,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 38
+    'SELECT count(*) FROM public.migrations')" = 39
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1363,7 +1392,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_38_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_39_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1391,7 +1420,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 38
+  "SELECT count(*) FROM migrations")" = 39
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

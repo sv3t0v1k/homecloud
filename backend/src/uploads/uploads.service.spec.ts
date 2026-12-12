@@ -965,6 +965,27 @@ describe("UploadsService - Post-Review Fixes", () => {
   });
 
   describe("getUploadLimits — shared accounting hint", () => {
+    it.each([[0, 0], [120, 120], [1000, 400]])(
+      "caps advertised SSD uploads by physical space (%i) and quota",
+      async (available, expected) => {
+        mockUsersService.findById.mockResolvedValue({ id: 1 });
+        mockQueryRunner.manager.findOne.mockResolvedValue({
+          id: 1, isActive: true, storageQuota: "1000", storageUsed: "600",
+        });
+        await mockQueryRunner.manager.findOne(UserEntity, { where: { id: 1 } });
+        mockQueryBuilder.getRawOne.mockResolvedValue({ activeTotal: "0" });
+        const target = new UploadsService(
+          mockUploadSessionRepository, mockFileRepository, mockFolderRepository,
+          mockStorageService, mockUsersService, mockConfigService,
+          { enabled: true, availableUploadBytes: async () => available } as import("./ssd-uploads.service").SsdUploadsService,
+        );
+        await expect(target.getUploadLimits(1)).resolves.toMatchObject({
+          storageMode: "ssd", wholeSha256Required: true,
+          quotaRemainingBytes: 400, effectiveMaxFileBytes: expected,
+        });
+      },
+    );
+
     it("reduces the remaining-quota hint by upload and copy reservations", async () => {
       mockUsersService.findById.mockResolvedValue({ id: 1 });
       mockQueryRunner.manager.findOne.mockResolvedValue({
