@@ -6,15 +6,8 @@ on:
       - test
       - main
     paths:
-      - 'scripts/ci/install-trivy.sh'
-      - 'scripts/ci/install-oci-scanner.sh'
-      - 'scripts/ci/verify-trivy-archive.sh'
-      - 'scripts/ci/scan-evidence.py'
-      - 'scripts/ci/environment-evidence.py'
-      - 'scripts/ci/qualify-apt-tool.sh'
-      - 'scripts/ci/scan-environment.sh'
-      - 'scripts/ci/scan-policy.py'
-      - '.github/workflows/scanner-pr-qualification.yml'
+      - '.github/workflows/**'
+      - 'scripts/ci/**'
 
 permissions:
   contents: read
@@ -23,10 +16,21 @@ permissions:
 
 jobs:
   scanner:
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Require trusted same-repository PR
+        shell: bash
+        env:
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          test "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" || {
+            echo "BLOCKED: fork PR requires maintainer integration branch" >&2
+            exit 1
+          }
+          echo "SAME_REPOSITORY_PR_PASS"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.sha }}
@@ -107,15 +111,27 @@ jobs:
             echo "SUITE_PASS: $suite"
           done
 
+          ruby scripts/ci/test-scanner-pr-contract.rb
           ruby scripts/ci/test-signing-workflows.rb
 
           echo "SCANNER_SECURITY_REGRESSION_PASS"
 
   images:
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 85
     steps:
+      - name: Require trusted same-repository PR
+        shell: bash
+        env:
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          test "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" || {
+            echo "BLOCKED: fork PR requires maintainer integration branch" >&2
+            exit 1
+          }
+          echo "SAME_REPOSITORY_PR_PASS"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.sha }}
@@ -145,59 +161,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          ruby -rpsych -rfileutils -rdigest <<'RUBY'
-          release = Psych.safe_load(
-            File.read('.github/workflows/release.yml')
-          )
-
-          steps = release.fetch('jobs').fetch('images').fetch('steps')
-
-          selected = [
-            'Remove unused hosted .NET SDK before release workload; retain evidence',
-            'Minimize standalone publication environment',
-            'Install checksum-pinned publication tools',
-            'Qualify actual static publication environment',
-            'Recheck qualified publication environment before registry access'
-          ]
-
-          destination = File.join(
-            ENV.fetch('RUNNER_TEMP'),
-            'canonical-release-qualification'
-          )
-
-          Dir.mkdir(destination, 0700)
-
-          selected.each_with_index do |name, index|
-            matches = steps.select { |step| step['name'] == name }
-
-            raise "Missing or ambiguous step: #{name}" unless matches.length == 1
-
-            step = matches.first
-
-            allowed_keys = ['name', 'run', 'shell']
-
-            raise "Unexpected step attributes: #{name}" unless
-              (step.keys - allowed_keys).empty?
-
-            raise "Unexpected shell: #{name}" unless
-              !step.key?('shell') || step['shell'] == 'bash'
-
-            source = step.fetch('run')
-
-            raise "Unexpected workflow expression: #{name}" if
-              source.include?('$' + '{' * 2)
-
-            target = File.join(destination, "#{index + 1}.sh")
-
-            File.write(target, source)
-            File.chmod(0700, target)
-
-            puts "#{Digest::SHA256.hexdigest(source)} #{name}"
-          end
-
-          puts 'CANONICAL_RELEASE_STEPS_PASS'
-          RUBY
+          ruby scripts/ci/scanner-pr-contract.rb \
+            --extract "$RUNNER_TEMP/canonical-release-qualification"
 
       - name: Minimize hosted runner
         shell: bash
@@ -215,6 +180,14 @@ jobs:
         shell: bash
         run: bash -eo pipefail "$RUNNER_TEMP/canonical-release-qualification/4.sh"
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: publication-pr-environment-${{ github.run_attempt }}
+          path: release-environment
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Verify qualified publication environment
         shell: bash
         run: |
@@ -224,11 +197,3 @@ jobs:
             "$RUNNER_TEMP/canonical-release-qualification/5.sh"
 
           echo "PUBLICATION_ENVIRONMENT_PR_PASS"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: publication-pr-environment-${{ github.run_attempt }}
-          path: release-environment
-          if-no-files-found: warn
-          retention-days: 30
