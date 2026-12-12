@@ -59,7 +59,7 @@ if (db.get('Version') != 2 or not now - timedelta(hours=24) <= updated <= now + 
 expected_name = Path('/etc/hostname').read_text().strip() or '/'
 if (report.get('ArtifactType') not in ('rootfs', 'filesystem')
         or report.get('ArtifactName') != expected_name
-        or report.get('Trivy', {}).get('Version') != '0.76.2'):
+        or report.get('Trivy', {}).get('Version') != '0.77.0'):
     raise ValueError('Apt closure scan target or scanner mismatch')
 context = dict(tool=tool, source_commit=source, run_id=os.environ['GITHUB_RUN_ID'],
                attempt=os.environ['GITHUB_RUN_ATTEMPT'], image_os=os.environ['ImageOS'],
