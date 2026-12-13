@@ -83,9 +83,10 @@ describe('UsersSection mutations', () => {
     await user.type(screen.getByLabelText('Email'), ' NEW@EXAMPLE.INVALID ')
     await user.type(screen.getByLabelText('Пароль', { exact: true }), 'strong-password')
     await user.type(screen.getByLabelText('Повторите пароль'), 'strong-password')
-    const quota = screen.getByRole('textbox', { name: /^Квота, байты/ })
+    const quota = screen.getByRole('textbox', { name: /^Квота, МБ/ })
+    expect(quota).toHaveValue('10240')
     await user.clear(quota)
-    await user.type(quota, '9007199254740991')
+    await user.type(quota, '9007199254740991 Б')
 
     const submit = screen.getByRole('button', { name: /^Создать$/ })
     fireEvent.click(submit)
@@ -123,11 +124,11 @@ describe('UsersSection mutations', () => {
 
     await user.clear(screen.getByLabelText('Повторите пароль'))
     await user.type(screen.getByLabelText('Повторите пароль'), 'strong-password')
-    const quota = screen.getByRole('textbox', { name: /^Квота, байты/ })
+    const quota = screen.getByRole('textbox', { name: /^Квота, МБ/ })
     await user.clear(quota)
     await user.type(quota, '0900')
     fireEvent.submit(screen.getByRole('button', { name: /^Создать$/ }).closest('form')!)
-    expect(screen.getByRole('alert')).toHaveTextContent('Введите целую квоту')
+    expect(screen.getByRole('alert')).toHaveTextContent('Введите квоту')
     expect(mutationCalls()).toHaveLength(0)
   })
 
@@ -140,16 +141,17 @@ describe('UsersSection mutations', () => {
     render(<UsersSection />)
     await screen.findByRole('table')
     await user.click(screen.getByRole('button', { name: 'Редактировать Мария' }))
-    const quota = screen.getByRole('textbox', { name: /^Квота, байты/ })
+    const quota = screen.getByRole('textbox', { name: /^Квота, МБ/ })
+    expect(quota).toHaveValue('8589934591,99999904632568359375')
     await user.clear(quota)
-    await user.type(quota, '9007199254740990')
+    await user.type(quota, '1,5 ГБ')
     await user.selectOptions(screen.getByLabelText('Роль'), 'ADMIN')
     await user.click(screen.getByRole('button', { name: 'Сохранить изменения' }))
 
     await waitFor(() => expect(mutationCalls()).toHaveLength(1))
     expect(mutationCalls()[0]).toEqual(expect.objectContaining({
       method: 'PATCH', url: '/admin/users/8',
-      data: { name: 'Мария', email: 'maria@example.invalid', role: 'ADMIN', storageQuota: '9007199254740990' },
+      data: { name: 'Мария', email: 'maria@example.invalid', role: 'ADMIN', storageQuota: '1610612736' },
     }))
     expect(await screen.findByText('Данные пользователя maria@example.invalid обновлены.')).toBeInTheDocument()
     expect(vi.mocked(apiRequest).mock.calls.filter(([config]) => config.method === 'GET')).toHaveLength(2)

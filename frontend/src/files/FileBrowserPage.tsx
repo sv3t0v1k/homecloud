@@ -18,7 +18,7 @@ import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from '
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
 import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem } from './uploadQueue'
-import { formatEta, formatUploadSpeed, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, QueueEta, UploadSpeedTracker } from './uploadSpeed'
 import {
   ShareDialog,
   type ShareDialogTarget,
@@ -1477,7 +1477,13 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const problems = items.filter((item) => item.state === 'error' || item.needsFile).length
   const terminalCount = items.filter((item) => item.state === 'completed' || item.state === 'cancelled').length
   const outstanding = items.length - terminalCount
-  const summary = `Завершено: ${terminalCount} · Осталось: ${outstanding}`
+  const [estimate] = useState(() => new QueueEta())
+  const [eta, setEta] = useState<number | null>(null)
+  useEffect(() => {
+    setEta(estimate.update(items, Date.now()))
+  }, [estimate, items])
+  const summary = `Завершено: ${terminalCount} · Осталось: ${outstanding}` +
+    (eta !== null ? ` · До конца передачи ${formatEta(eta)}` : '')
   const destinations = useUploadDestinations(items)
   return <>
     {items.length ? <div

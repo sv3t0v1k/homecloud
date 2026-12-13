@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatEta, formatUploadSpeed, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, QueueEta, UploadSpeedTracker } from './uploadSpeed'
 
 describe('formatUploadSpeed', () => {
   it.each([
@@ -99,5 +99,19 @@ describe('formatEta', () => {
     expect(formatEta(3540)).toBe('≈ 59 мин')
     expect(formatEta(3600)).toBe('≈ 1 ч')
     expect(formatEta(3900)).toBe('≈ 1 ч 5 мин')
+  })
+})
+
+describe('queue ETA', () => {
+  it('combines parallel confirmations, counts queued work and excludes paused bytes', () => {
+    const eta = new QueueEta()
+    const first = { id: 'a', size: 1000, state: 'uploading' as const, committedBytes: 500 }
+    const second = { ...first, id: 'b', committedBytes: 0 }
+    const waiting = { ...second, id: 'c', state: 'queued' as const }
+    expect(eta.update([first, second], 0)).toBeNull()
+    const active = [{ ...first, committedBytes: 600 }, { ...second, committedBytes: 100 }]
+    expect(eta.update([...active, waiting, { ...second, id: 'd', state: 'paused' }], 1000)).toBe(11.5)
+    expect(eta.update([waiting], 2000)).toBeNull()
+    expect(eta.update(active, 3000)).toBeNull()
   })
 })

@@ -72,3 +72,33 @@ export function formatEta(seconds: number): string {
   const rest = minutes % 60
   return rest ? `≈ ${hours} ч ${rest} мин` : `≈ ${hours} ч`
 }
+
+type Transfer = Pick<import('./uploadQueue').UploadQueueItem, 'id' | 'state' | 'size' | 'committedBytes'>
+
+// Count only new confirmations, never bytes recovered from earlier sessions.
+export class QueueEta {
+  private tracker = new UploadSpeedTracker()
+  private active = new Map<string, number>()
+  private transferred = 0
+
+  update(items: readonly Transfer[], at: number): number | null {
+    const next = new Map<string, number>()
+    let remaining = 0
+    for (const item of items) {
+      if (['queued', 'preparing', 'hashing', 'uploading', 'retrying'].includes(item.state)) {
+        remaining += Math.max(0, item.size - item.committedBytes)
+      }
+      const previous = this.active.get(item.id)
+      if (previous !== undefined) this.transferred += Math.max(0, item.committedBytes - previous)
+      if (item.state === 'uploading') next.set(item.id, item.committedBytes)
+    }
+    this.active = next
+    if (!next.size) {
+      this.tracker.reset()
+      this.transferred = 0
+      return null
+    }
+    this.tracker.record(this.transferred, at)
+    return remaining ? this.tracker.read(this.transferred + remaining)?.etaSeconds ?? null : null
+  }
+}
