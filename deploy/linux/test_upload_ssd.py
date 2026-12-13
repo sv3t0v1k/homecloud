@@ -27,6 +27,7 @@ class VolumeTests(unittest.TestCase):
                                          fstype='ext4', options='rw,noatime', fsroot='/')
                      for name in ('db', 'data', 'upload')}
         self.targets = list(self.rows)
+        self.devices = {'/srv/db': '0:1', '/srv/data': '0:2', '/srv/upload': '0:3'}
         self.rotational = '0'
         self.device = 'upload'
         self.st_dev = 3
@@ -37,7 +38,11 @@ class VolumeTests(unittest.TestCase):
 
     def findmnt(self, *args):
         if '--list' in args:
-            return json.dumps({'filesystems': [{'target': path} for path in self.targets]})
+            result = [{'target': path} for path in self.targets]
+            if 'TARGET,MAJ:MIN' in args:
+                for row in result:
+                    row['maj:min'] = self.devices.get(row['target'], '0:4')
+            return json.dumps({'filesystems': result})
         target = args[args.index('--target') + 1]
         root = '/'.join(target.split('/')[:3])
         return json.dumps({'filesystems': [self.rows[root]]})
@@ -61,7 +66,7 @@ class VolumeTests(unittest.TestCase):
             return SimpleNamespace(st_uid=uid, st_gid=gid, st_dev=dev, st_mode=0o40000 | self.mode)
         return SimpleNamespace(st_uid=0, st_gid=0, st_dev=dev, st_mode=0o40000 | self.parent_mode)
 
-    def check(self, prepared=False):
+    def check(self, prepared=False, plan=None):
         usage = SimpleNamespace(f_bavail=1, f_frsize=4096, f_favail=10)
         with patch.object(p, 'ordinary_directory', side_effect=Path), \
                 patch.object(p, 'host_findmnt', side_effect=self.findmnt), \
@@ -69,7 +74,34 @@ class VolumeTests(unittest.TestCase):
                 patch.object(p.os, 'statvfs', return_value=usage), \
                 patch.object(Path, 'lstat', autospec=True, side_effect=self.metadata), \
                 patch.object(Path, 'stat', autospec=True, side_effect=self.metadata):
+            if plan is not None:
+                options = [str(self.volume[key]) for key in
+                           ('mount', 'uuid', 'serial', 'min_free_bytes', 'min_free_inodes')]
+                return ssd.installer.assess_upload_disk(p, self.inventory, plan, options)
             return ssd.check_volume(self.inventory, self.volume, prepared)
+
+    def test_install_checks_volume_before_data_directories_exist(self):
+        plan = dict(dirs={}, files={}, tls=dict(cert='/opt/tls/crt', key='/opt/tls/key'))
+        with patch.object(p.os.path, 'samefile', return_value=True) as host, \
+                patch.object(p, 'check_data_directory') as existing, \
+                patch.object(p.os, 'open', side_effect=AssertionError), \
+                patch.object(p.sys, 'stderr', new_callable=io.StringIO) as output:
+            self.check(plan=plan)
+            host.assert_called_once_with('/proc/self/ns/mnt', '/proc/1/ns/mnt')
+            existing.assert_not_called()
+            self.assertIn('4096 байт и 10 inode', output.getvalue())
+            self.assertIn('выключенным', output.getvalue())
+            for changes in (dict(serial='other'), dict(uuid='uuid-db'), dict(min_free_bytes=4097),
+                            dict(min_free_inodes=0)):
+                with self.subTest(changes=changes), patch.dict(self.volume, changes), self.assertRaises(p.Refusal):
+                    self.check(plan=plan)
+            with patch.object(self, 'exists', True), self.assertRaises(p.Refusal):
+                self.check(plan=plan)
+            with patch.dict(plan['dirs'], {'/srv/upload/.runtime': None}), self.assertRaises(ssd.installer.Refusal):
+                self.check(plan=plan)
+            host.return_value = False
+            with self.assertRaises(ssd.installer.Refusal):
+                self.check(plan=plan)
 
     def test_existing_installation_and_fresh_volume(self):
         for fs in ('ext4', 'xfs'):
@@ -100,6 +132,13 @@ class VolumeTests(unittest.TestCase):
                         dict(targets=self.targets + ['/srv/upload']),
                         dict(targets=self.targets + ['/srv/upload/hidden'])):
             with self.subTest(changes=changes), patch.dict(vars(self), changes), self.assertRaises(p.Refusal):
+                self.check()
+
+    def test_refuses_alias_mount_and_changed_device(self):
+        self.targets.append('/srv/other')
+        self.assertFalse(self.check()['prepared'])
+        for changes in ({'/srv/other': '0:3'}, {'/srv/upload': '0:5'}):
+            with self.subTest(changes=changes), patch.dict(self.devices, changes), self.assertRaises(p.Refusal):
                 self.check()
 
     def test_marker_and_owner_required_for_prepared_mode(self):

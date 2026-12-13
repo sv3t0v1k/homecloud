@@ -24,6 +24,7 @@ START=1
 ANSWERS_OVERRIDE=''
 IMAGES=''
 SIGNED=0
+CHECK_UPLOAD_SSD=0
 
 signed_installation() {
   [ "$CHANNEL" = release ] || [ -e "$project_root/.homecloud-release" ] || [ -L "$project_root/.homecloud-release" ]
@@ -39,6 +40,15 @@ while [ "$#" -gt 0 ]; do
     --answers) ANSWERS_OVERRIDE=${2:?}; shift;;
     --images) IMAGES=${2:?}; shift;;
     --no-start) START=0;;
+    --check-upload-ssd)
+      [ "$CHECK_UPLOAD_SSD" = 0 ] || fail 'повтор --check-upload-ssd'
+      [ "$#" -ge 6 ] || fail '--check-upload-ssd MOUNT UUID SERIAL MIN_BYTES MIN_INODES'
+      for option in "$2" "$3" "$4" "$5" "$6"; do
+        case "$option" in ''|--*) fail 'некорректные параметры --check-upload-ssd';; esac
+      done
+      CHECK_UPLOAD_SSD=1
+      upload_mount=$2 upload_uuid=$3 upload_serial=$4 upload_bytes=$5 upload_inodes=$6
+      shift 5;;
     *) fail "неизвестный аргумент: $1";;
   esac
   shift
@@ -312,7 +322,11 @@ fi
 # --- Фаза 3: генерация -------------------------------------------------------
 if signed_installation; then SIGNED=1; fi
 say '==> Генерирую конфигурацию (секреты, /etc/homecloud, worker обновлений, TLS)'
-py "$installer_dir/generate.py" --answers "$work/answers.json" --mode apply || fail 'генерация отклонена'
+set --
+if [ "$CHECK_UPLOAD_SSD" = 1 ]; then
+  set -- --check-upload-ssd "$upload_mount" "$upload_uuid" "$upload_serial" "$upload_bytes" "$upload_inodes"
+fi
+py "$installer_dir/generate.py" --answers "$work/answers.json" --mode apply "$@" || fail 'генерация отклонена'
 
 compose() {
   env -i HOME=/root PATH="$clean_path" \

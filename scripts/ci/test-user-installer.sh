@@ -88,6 +88,7 @@ if [ -n "${HOMECLOUD_EXPECT_COMPOSE:-}" ]; then
 fi
 
 run_tests deploy/linux/test_preflight.py
+run_tests deploy/linux/test_upload_ssd.py
 run_tests scripts/ci/test-release.py
 run_tests scripts/ci/test-release-sign.py
 run_tests scripts/ci/test-sign-update-catalog.py

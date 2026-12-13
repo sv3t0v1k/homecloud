@@ -11,7 +11,7 @@
 # должен быть стабильным, на него ссылаются compose-проект и worker
 # обновлений) и запускает оттуда пользовательский установщик install.sh.
 # Все незнакомые аргументы передаются в install.sh (--root, --channel,
-# --images, --defaults, --answers, --no-start, --name).
+# --images, --defaults, --answers, --no-start, --name, --check-upload-ssd).
 #
 # Доверие: сам bootstrap.sh (+ bootstrap.py при запуске по pipe) доставляются
 # по HTTPS и являются единственной TOFU-точкой; весь остальной носитель
@@ -42,6 +42,7 @@ CHANNEL_GIVEN=0
 IMAGES_GIVEN=0
 LOCAL_BOOTSTRAP=0
 NO_START=0
+CHECK_UPLOAD_SSD=0
 
 # Обрабатываем только исходные аргументы.
 # Аргументы install.sh добавляются в конец "$@".
@@ -90,6 +91,17 @@ while [ "$remaining" -gt 0 ]; do
           set -- "$@" "$opt" "$value"
           ;;
       esac
+      ;;
+    --check-upload-ssd)
+      [ "$CHECK_UPLOAD_SSD" = 0 ] || fail 'повтор --check-upload-ssd'
+      [ "$remaining" -ge 5 ] || fail '--check-upload-ssd MOUNT UUID SERIAL MIN_BYTES MIN_INODES'
+      for option in "$1" "$2" "$3" "$4" "$5"; do
+        case "$option" in ''|--*) fail 'некорректные параметры --check-upload-ssd';; esac
+      done
+      CHECK_UPLOAD_SSD=1
+      set -- "$@" "$opt" "$1" "$2" "$3" "$4" "$5"
+      shift 5
+      remaining=$((remaining - 5))
       ;;
     --local-bootstrap)
       [ "$LOCAL_BOOTSTRAP" = 0 ] || fail 'повторный --local-bootstrap'

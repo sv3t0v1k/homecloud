@@ -34,6 +34,7 @@ HEX_SECRET = 32
 CHANNELS = ('release', 'test')
 RELEASE_PUBLIC_KEY_PATH = Path(__file__).with_name('release-public.b64')
 ETC = '/etc/homecloud'
+UPLOAD_DIRECTORY = 'homecloud-upload'
 UPDATE_BASE = '/var/lib/homecloud-update'
 WORKER_TARGET = '/usr/local/sbin/homecloud-user-update'
 SYSTEMD_TARGET = '/etc/systemd/system'
@@ -564,7 +565,70 @@ def check_host_disks(inventory, preflight):
                 + str(data))
 
 
-def assert_host_admission(answers, plan):
+def check_upload_mount(preflight, inventory, disk):
+    """Shared by the signed installer and the standalone installed-host check."""
+    preflight.require(preflight.check_inventory_layout(inventory) == '/etc/homecloud'
+                      and 'project_root' not in inventory, 'Нужна обычная установка HomeCloud')
+    preflight.require(disk.get('identity_mode', 'dedicated') == 'dedicated', 'Требуется отдельный том')
+    db, storage = inventory['ssd'], inventory['hdd']
+    root = preflight.ordinary_directory(disk['mount'])
+    for path in (root, *root.parents):
+        meta = path.lstat()
+        preflight.require(meta.st_uid == 0 and not meta.st_mode & 0o022, 'Ненадёжный родитель каталога SSD')
+    preflight.require(len({db['uuid'], storage['uuid'], disk['uuid']}) == 3, 'Повторный UUID')
+    db_device = preflight.check_disk(db, 'db')
+    storage_device = preflight.check_disk(storage, 'backend')
+    device = preflight.check_disk(disk, 'upload')
+    preflight.require(storage_device not in (device, db_device), 'Диск постоянного хранилища занят')
+    # A distinct partition on the DB SSD is allowed, but never its filesystem.
+    for existing in (db, storage):
+        path = Path(existing['data'])
+        preflight.require(root != path and root not in path.parents and path not in root.parents,
+                          'Пересечение с данными установки')
+        preflight.require(root.stat().st_dev != Path(existing['mount']).stat().st_dev, 'Общая файловая система')
+    rota = preflight.command('lsblk', '--nodeps', '--noheadings', '--output', 'ROTA', device)
+    preflight.require(rota == '0', 'Нужен диск с ROTA=0')
+    targets = json.loads(preflight.host_findmnt(
+        '--json', '--list', '--output', 'TARGET,MAJ:MIN'))['filesystems']
+    paths = [Path(row['target']) for row in targets]
+    dev = root.stat().st_dev
+    identity = f'{os.major(dev)}:{os.minor(dev)}'
+    mounts = [Path(row['target']) for row in targets if row['maj:min'] == identity]
+    preflight.require(mounts == [root] and paths.count(root) == 1
+                      and not any(root in path.parents for path in paths),
+                      'Повторное или вложенное монтирование')
+    return root / UPLOAD_DIRECTORY
+
+
+def require_unused_upload_directory(preflight, data):
+    try:
+        data.lstat()
+    except FileNotFoundError:
+        return
+    raise preflight.Refusal('Каталог буфера загрузок уже существует')
+
+
+def assess_upload_disk(preflight, inventory, plan, options):
+    """Only after check_host_disks confirms the future DB and file locations."""
+    require(os.path.samefile('/proc/self/ns/mnt', '/proc/1/ns/mnt'),
+            'Нужна проверка в пространстве монтирования хоста')
+    mount, uuid, serial, min_bytes, min_inodes = options
+    require(all(re.fullmatch(r'[0-9]{1,20}', n) for n in (min_bytes, min_inodes)),
+            'Пороги свободного места и inode должны быть целыми числами')
+    disk = dict(mount=canonical_dir(mount, 'upload mount'), uuid=uuid, serial=serial,
+                min_free_bytes=int(min_bytes), min_free_inodes=int(min_inodes))
+    data = check_upload_mount(preflight, inventory, disk)
+    require_unused_upload_directory(preflight, data)
+    targets = set(plan['dirs']) | set(plan['files']) | {plan['tls']['cert'], plan['tls']['key']}
+    for target in map(Path, targets):
+        require(target != data.parent and data.parent not in target.parents,
+                'Том буфера занят установкой')
+    usage = os.statvfs(data.parent)
+    print('Проверен том для загрузок. Свободно {} байт и {} inode. Буфер останется выключенным.'.format(
+        usage.f_bavail * usage.f_frsize, usage.f_favail), file=sys.stderr)
+
+
+def assert_host_admission(answers, plan, upload_disk=None):
     """Read-only admission before any persistent artifact is created."""
     require(platform.system() == 'Linux'
             and platform.machine() == 'x86_64',
@@ -576,7 +640,10 @@ def assert_host_admission(answers, plan):
     preflight = load_host_preflight()
 
     try:
-        check_host_disks(disk_inventory(answers), preflight)
+        inventory = disk_inventory(answers)
+        check_host_disks(inventory, preflight)
+        if upload_disk is not None:
+            assess_upload_disk(preflight, inventory, plan, upload_disk)
     except (preflight.Refusal, OSError, ValueError,
             KeyError, TypeError, subprocess.SubprocessError) as error:
         raise Refusal('host disk admission failed: ' + str(error))
@@ -757,19 +824,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--answers', required=True, help='JSON answers file')
     parser.add_argument('--mode', choices=('plan', 'apply'), required=True)
+    parser.add_argument('--check-upload-ssd', nargs=5,
+                        metavar=('MOUNT', 'UUID', 'SERIAL', 'MIN_BYTES', 'MIN_INODES'),
+                        help='Проверить отдельный том без активации до записи конфигурации')
     args = parser.parse_args()
     try:
         with open(args.answers, 'r', encoding='utf-8') as handle:
             answers = json.load(handle)
         plan = build(answers)
         if args.mode == 'plan':
+            require(args.check_upload_ssd is None, 'Проверка тома требует --mode apply')
             print(json.dumps(redact_plan(plan), indent=2, sort_keys=True))
         else:
             if os.geteuid() != 0:
                 raise Refusal('apply требует root')
             assert_install_identity(
                 answers, Path(__file__).resolve().parents[2])
-            assert_host_admission(answers, plan)
+            assert_host_admission(answers, plan, args.check_upload_ssd)
             apply_plan(plan)
             create_tls(plan['tls'])
             print(json.dumps({'format': FORMAT, 'status': 'APPLIED',

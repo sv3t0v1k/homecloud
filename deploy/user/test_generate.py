@@ -416,6 +416,11 @@ py() {
       printf '%s\n' "$HC_TEST_RELEASE_INFO"
       ;;
     */generate.py)
+      if [ "$#" = 11 ]; then
+        shift 5
+        "$HC_TEST_PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"
+        exit $?
+      fi
       test "$#" = 5 || exit 98
       test "$2" = --answers || exit 98
       test "$4" = --mode || exit 98
@@ -560,6 +565,42 @@ py() {
                     "DB_PASSWORD=<generated>\n",
                     runtime,
                 )
+
+                if root == "/opt/homecloud":
+                    option = ["--check-upload-ssd", "/srv/upload", "uuid", "SSD123", "4096", "100"]
+                    check = subprocess.run(args + option, env=env, cwd=installer.parents[2],
+                                           capture_output=True, text=True, timeout=30)
+                    self.assertEqual(check.returncode, 0, check.stderr)
+                    self.assertEqual(json.loads(check.stdout.splitlines()[-1]), option)
+                    for invalid in [option[:-1], option * 2, option[:-1] + ['--no-start']]:
+                        refused = subprocess.run(args + invalid, env=env, cwd=installer.parents[2],
+                                                 capture_output=True, text=True, timeout=30)
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertIn('--check-upload-ssd', refused.stderr)
+
+    def test_upload_check_rejection_prevents_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'answers.json'
+            path.write_text(json.dumps(answers()))
+            argv = ['generate.py', '--answers', str(path), '--mode', 'apply']
+            options = ['/srv/upload', 'uuid', 'SSD123', '4096', '100']
+            with mock.patch.object(sys, 'argv', argv + ['--check-upload-ssd'] + options), \
+                    mock.patch.object(generate.os, 'geteuid', return_value=0), \
+                    mock.patch.object(generate.platform, 'machine', return_value='x86_64'), \
+                    mock.patch.object(generate.platform, 'system', return_value='Linux'), \
+                    mock.patch.object(generate, 'assert_install_identity'), \
+                    mock.patch.object(generate, 'assert_fresh_install'), \
+                    mock.patch.object(generate, 'check_trusted_parents'), \
+                    mock.patch.object(generate, 'check_host_disks') as base, \
+                    mock.patch.object(generate, 'assess_upload_disk', side_effect=generate.Refusal('volume')) as check, \
+                    mock.patch.object(generate, 'apply_plan') as apply, \
+                    mock.patch.object(generate, 'create_tls') as tls, mock.patch.object(sys, 'stderr'):
+                self.assertEqual(generate.main(), 2)
+                base.assert_called_once()
+                check.assert_called_once()
+                self.assertEqual(check.call_args[0][3], options)
+                apply.assert_not_called()
+                tls.assert_not_called()
 
 
 class InstallerE2ERegressionTests(unittest.TestCase):
@@ -854,6 +895,22 @@ py() {
         self.assertEqual(args[args.index("--channel") + 1], "release")
         self.assertNotIn("--images", args)
         self.assertIn("--defaults", args)
+
+    def test_upload_volume_options_reach_only_installer(self):
+        option = ['--check-upload-ssd', '/srv/upload', 'uuid', 'SSD123', '4096', '100']
+        result = self.run_bootstrap('--defaults', *option, '--no-start')
+        args = self.successful_args(result)
+        start = args.index(option[0])
+        self.assertEqual(args[start:start + len(option)], option)
+        self.assertIn('--defaults', args)
+        self.assertIn('--no-start', args)
+        self.assertEqual(self.fetch_args(result),
+                         ['fetch', '--latest-release', '--dest', '/opt/homecloud/repo'])
+        for invalid in [option[:-1], option * 2, option[:-1] + ['--no-start']]:
+            refused = self.run_bootstrap(*invalid)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('--check-upload-ssd', refused.stderr)
+            self.assertNotIn('FETCH ', refused.stderr)
 
     def test_explicit_tag(self):
         result = self.run_bootstrap("--tag", "v2.0.0")

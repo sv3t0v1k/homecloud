@@ -16,6 +16,8 @@ import { SharingModule } from "./sharing.module";
 import { SharingService } from "./sharing.service";
 import { PublicFolderService } from "./public-folder.service";
 import { PublicUploadsService } from "./public-uploads.service";
+import { SsdUploadsService } from "../uploads/ssd-uploads.service";
+import { LEGACY_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { UploadsService } from "../uploads/uploads.service";
 import { FilesService } from "../files/files.service";
 import { FileEntity } from "../entities/file.entity";
@@ -23,7 +25,7 @@ import { UserEntity } from "../entities/user.entity";
 import { UploadSessionEntity } from "../entities/upload-session.entity";
 import { ShareLinkEntity } from "../entities/share-link.entity";
 import { FolderEntity } from "../entities/folder.entity";
-import { UploadRateLimitService } from "../uploads/upload-rate-limit";
+import { UPLOAD_RATE_POLICY, UploadRateLimitService } from "../uploads/upload-rate-limit";
 import { applySecurityMiddleware } from "../common/security.config";
 
 const url = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -145,6 +147,33 @@ pg(
       fs.rmSync(root, { recursive: true, force: true });
       if (oldRoot === undefined) delete process.env.STORAGE_PATH;
       else process.env.STORAGE_PATH = oldRoot;
+    });
+
+    it("serializes public reservations across owners at the exact HDD limit and permits replay", async () => {
+      const owners = await Promise.all([fixture(), fixture()]);
+      const keys = [randomUUID(), randomUUID()];
+      const ssd = app.get(SsdUploadsService);
+      const enabled = ssd.enabled;
+      const stat = jest.spyOn(ssd as unknown as { freeBytes(target: string): bigint }, "freeBytes");
+      // Parallel ingress margin plus exactly one legacy file and its assembly.
+      stat.mockReturnValue(BigInt(64 * UPLOAD_RATE_POLICY.maxConcurrent + 2 * bytes.length));
+      Object.assign(ssd, { enabled: true });
+      try {
+        const results = await Promise.allSettled(owners.map((f, index) => start(f, keys[index])));
+        expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+        const winner = results.findIndex(result => result.status === "fulfilled");
+        expect(results[1 - winner]).toMatchObject({ status: "rejected", reason: { status: 503 } });
+        const f = owners[winner];
+        const replay = await start(f, keys[winner]);
+        expect(results[winner]).toMatchObject({ value: { uploadId: replay.uploadId } });
+        await uploads.abort(f.link.token, f.proof, replay.uploadId);
+        const other = owners[1 - winner];
+        const retry = await start(other, keys[1 - winner]);
+        await uploads.abort(other.link.token, other.proof, retry.uploadId);
+      } finally {
+        stat.mockRestore();
+        Object.assign(ssd, { enabled });
+      }
     });
 
     async function fixture(password?: string) {
@@ -937,6 +966,48 @@ pg(
       expect((await core.getUploadLimits(f.user.id)).quotaRemainingBytes).toBe(
         128,
       );
+    });
+
+    it("keeps public receipts, chunks and authorization on legacy storage across owner SSD activation", async () => {
+      const f = await fixture();
+      const key = randomUUID();
+      const prior = await start(f, key);
+      const ssd = app.get(SsdUploadsService);
+      const enabled = ssd.enabled;
+      const ownerCreate = jest.spyOn(ssd, "createUploadSession");
+      Object.assign(ssd, { enabled: true });
+      try {
+        expect((await start(f, key)).uploadId).toBe(prior.uploadId);
+        const next = await staged(f, { filename: "next.bin" });
+        expect(ownerCreate).not.toHaveBeenCalled();
+        for (const { uploadId } of [prior, next]) {
+          const { session } = await uploads.admit(f.link.token, f.proof, uploadId);
+          expect(session).toMatchObject({
+            workspaceId: LEGACY_UPLOAD_WORKSPACE_ID,
+            origin: "public",
+            shareLinkId: f.link.id,
+          });
+          await expect(core.getUploadSession(f.user.id, uploadId)).rejects.toMatchObject({ status: 404 });
+        }
+        await uploads.chunk(f.link.token, f.proof, prior.uploadId, 0, bytes.subarray(0, 2));
+        expect((await uploads.status(f.link.token, f.proof, prior.uploadId)).chunks).toHaveLength(1);
+        const file = await uploads.complete(f.link.token, f.proof, next.uploadId);
+        expect(file.checksum).toBe(sha);
+        expect((await uploads.complete(f.link.token, f.proof, next.uploadId)).id).toBe(file.id);
+        await db.getRepository(ShareLinkEntity).update(f.link.id, { isActive: false });
+        await expect(uploads.admit(f.link.token, f.proof, prior.uploadId)).rejects.toThrow();
+        await expect(uploads.complete(f.link.token, f.proof, next.uploadId)).rejects.toThrow();
+        const sessions = db.getRepository(UploadSessionEntity);
+        const abandoned = await sessions.findOneByOrFail({ uploadId: prior.uploadId });
+        expect(fs.existsSync(abandoned.tempPath)).toBe(true);
+        await sessions.update(abandoned.id, { expiresAt: new Date(0) });
+        await core.cleanupExpiredSessions();
+        expect(await sessions.findOneBy({ id: abandoned.id })).toBeNull();
+        expect(fs.existsSync(abandoned.tempPath)).toBe(false);
+        expect(await used(f)).toBe(bytes.length);
+      } finally {
+        Object.assign(ssd, { enabled });
+      }
     });
 
     it("serves all public HTTP operations without a JWT, with bounded disk multipart and safe projections", async () => {

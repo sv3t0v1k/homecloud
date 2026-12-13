@@ -277,20 +277,15 @@ export class UploadsService {
       [chain.map(folder => folder.id)]);
   }
 
-  assertPublicLegacy(): void {
-    if (this.ssdUploads?.enabled) throw new ServiceUnavailableException("Public uploads require legacy storage");
-  }
-
   private sessionWhere(userId: number, uploadId: string, access?: PublicUploadAccess) {
     return access
-      ? { userId, uploadId, origin: "public" as const, shareLinkId: access.shareLinkId, shareRootFolderId: access.shareRootFolderId }
+      ? { userId, uploadId, origin: "public" as const, workspaceId: LEGACY_UPLOAD_WORKSPACE_ID, shareLinkId: access.shareLinkId, shareRootFolderId: access.shareRootFolderId }
       : { userId, uploadId, origin: "owner" as const };
   }
 
   private async authorizeSession(manager: EntityManager, session: UploadSessionEntity, access?: PublicUploadAccess, lock = false): Promise<void> {
     if (!access) return;
-    this.assertPublicLegacy();
-    if (session.origin !== "public" || session.userId !== access.userId ||
+    if (session.workspaceId !== LEGACY_UPLOAD_WORKSPACE_ID || session.origin !== "public" || session.userId !== access.userId ||
         session.shareLinkId !== access.shareLinkId || session.shareRootFolderId !== access.shareRootFolderId || !session.parentId)
       throw new NotFoundException("Upload session unavailable");
     await access.authorize(manager, session.parentId, lock);
@@ -305,7 +300,6 @@ export class UploadsService {
     expectedSha256?: string,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (access) this.assertPublicLegacy();
     if (!access && this.ssdUploads?.enabled)
       return this.ssdUploads.createUploadSession(userId, filename, totalSize, chunkSize, parentId, expectedSha256);
     if (expectedSha256 !== undefined && !/^[0-9a-f]{64}$/.test(expectedSha256))
@@ -416,6 +410,9 @@ export class UploadsService {
         throw new ForbiddenException("Storage quota exceeded");
       }
 
+      if (access && this.ssdUploads?.enabled)
+        await this.ssdUploads.reserveLegacyCapacity(manager, totalSize);
+
       const session = manager.create(UploadSessionEntity, {
         uploadId,
         filename,
@@ -471,7 +468,6 @@ export class UploadsService {
     uploadId: string,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (access) this.assertPublicLegacy();
     if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.getUploadSession(userId, uploadId);
     const session = await this.uploadSessionRepository.findOne({
       where: this.sessionWhere(userId, uploadId, access),
@@ -499,7 +495,6 @@ export class UploadsService {
     capability?: import("./ssd-uploads.service").SsdIngressCapability,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (access) this.assertPublicLegacy();
     if (!access && await this.isSsdSession(userId, uploadId))
       return this.ssdUploads!.uploadChunk(userId, uploadId, chunkIndex, chunkData, capability);
     // Validate chunkIndex as a finite safe nonnegative integer.
@@ -897,7 +892,6 @@ export class UploadsService {
   }
 
   async completeUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<FileEntity> {
-    if (access) this.assertPublicLegacy();
     if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.completeUpload(userId, uploadId);
     const result = await this.withAssemblyFence(uploadId, async (runner) => {
       const manager = runner.manager;
@@ -1195,7 +1189,6 @@ export class UploadsService {
   }
 
   async abortUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<void> {
-    if (access) this.assertPublicLegacy();
     if (!access && await this.isSsdSession(userId, uploadId)) { await this.ssdUploads!.abortUpload(userId, uploadId); return; }
     await this.withTransaction(async (manager) => {
       const session = await manager.findOne(UploadSessionEntity, {
@@ -1259,7 +1252,6 @@ export class UploadsService {
   }
 
   async reconcileUploadSession(userId: number, uploadId: string, access?: PublicUploadAccess) {
-    if (access) this.assertPublicLegacy();
     if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.reconcileUploadSession(userId, uploadId);
     return this.withTransaction(async (manager) => {
       // Serializes with chunk commit, finalization, abort, and expiry cleanup.

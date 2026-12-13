@@ -22,7 +22,10 @@ spec.loader.exec_module(preflight)
 require = preflight.require
 
 INVENTORY = Path('/etc/homecloud/host-disks.json')
-DIRECTORY = 'homecloud-upload'
+spec = importlib.util.spec_from_file_location('generate', Path(__file__).resolve().parents[1] / 'user/generate.py')
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+DIRECTORY = installer.UPLOAD_DIRECTORY
 MARKER = b'{"version":1,"storageLocationId":"99ca4521-b94d-4d54-94a8-7c207af52202","machineKey":"ssd-upload-workspace","mountKey":"ssd-upload-storage"}\n'
 
 
@@ -42,44 +45,17 @@ def check_marker(data):
 
 def check_volume(inventory, disk, prepared=False):
     """Report a snapshot only. A container must independently validate its own mountinfo."""
-    require(preflight.check_inventory_layout(inventory) == '/etc/homecloud'
-            and 'project_root' not in inventory, 'Нужна обычная установка HomeCloud')
-    require(disk.get('identity_mode', 'dedicated') == 'dedicated', 'Требуется отдельный том')
-    db, storage = inventory['ssd'], inventory['hdd']
-    root = preflight.ordinary_directory(disk['mount'])
-    data = root / DIRECTORY
-    for path in (root, *root.parents):
-        meta = path.lstat()
-        require(meta.st_uid == 0 and not meta.st_mode & 0o022, 'Ненадёжный родитель каталога SSD')
-    require(len({db['uuid'], storage['uuid'], disk['uuid']}) == 3, 'Повторный UUID')
-    db_device = preflight.check_disk(db, 'db')
-    storage_device = preflight.check_disk(storage, 'backend')
-    device = preflight.check_disk(disk, 'upload')
-    require(storage_device not in (device, db_device), 'Диск постоянного хранилища занят')
-    # A distinct partition on the DB SSD is allowed, but never its filesystem.
-    for existing, uid, gid in ((db, inventory['postgres_uid'], inventory['postgres_gid']),
-                               (storage, 1001, 65533)):
+    data = installer.check_upload_mount(preflight, inventory, disk)
+    for existing, uid, gid in ((inventory['ssd'], inventory['postgres_uid'], inventory['postgres_gid']),
+                               (inventory['hdd'], 1001, 65533)):
         preflight.check_data_directory(existing['data'], existing, uid, gid)
-        path = Path(existing['data'])
-        require(root != path and root not in path.parents and path not in root.parents,
-                'Пересечение с данными установки')
-        require(root.stat().st_dev != path.stat().st_dev, 'Общая файловая система')
-    rota = preflight.command('lsblk', '--nodeps', '--noheadings', '--output', 'ROTA', device)
-    require(rota == '0', 'Нужен диск с ROTA=0')
-    targets = json.loads(preflight.host_findmnt('--json', '--list', '--output', 'TARGET'))['filesystems']
-    paths = [Path(row['target']) for row in targets]
-    require(paths.count(root) == 1 and not any(root in path.parents for path in paths),
-            'Повторное или вложенное монтирование')
+        require(data.parent.stat().st_dev != Path(existing['data']).stat().st_dev,
+                'Общая файловая система')
     if prepared:
         preflight.check_data_directory(str(data), disk, 1001, 65533)
         check_marker(data)
     else:
-        try:
-            data.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise preflight.Refusal('Каталог уже существует, используйте --prepared')
+        installer.require_unused_upload_directory(preflight, data)
     return {'host_directory': str(data), 'container_path': '/ssd',
             'filesystem_root': '/' + DIRECTORY, 'prepared': prepared}
 

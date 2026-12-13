@@ -36,7 +36,6 @@ export class PublicUploadsService {
   private access(token: string, proof: string | undefined): PublicUploadAccess {
     if (!/^[A-Za-z0-9-]{1,128}$/.test(token))
       throw new NotFoundException("Share unavailable");
-    this.uploads.assertPublicLegacy();
     const auth = this.folders.uploadProof(proof);
     return {
       userId: auth.userId,

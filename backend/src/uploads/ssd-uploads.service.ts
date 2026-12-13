@@ -22,6 +22,7 @@ import { PostgresSsdFinalizationStore } from "./ssd-finalization-store";
 import { IsolatedSsdFinalizationFilesystem } from "./ssd-finalization-filesystem";
 import { SsdCrossFsFinalizer } from "./ssd-cross-fs-finalizer";
 import { SsdFinalizationRecovery } from "./ssd-finalization-recovery";
+import { UPLOAD_RATE_POLICY } from "./upload-rate-limit";
 import { checkpointSsdMime } from "./ssd-mime";
 
 export interface SsdIngressCapability {
@@ -125,13 +126,44 @@ export class SsdUploadsService {
     this.prepared.resolve(session, record);
     return session;
   }
-  private async headroom(root: string): Promise<bigint> {
-    const [totals] = await this.db.query(`SELECT COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"=$1),0)::text remaining, COALESCE(SUM("totalSize"),0)::text hdd FROM upload_sessions WHERE status IN ('pending','uploading')`, [SSD_UPLOAD_WORKSPACE.id]);
-    const free = (target: string): bigint => { const stat = fs.statfsSync(target, { bigint: true }); return stat.bavail * stat.bsize; };
-    const staging = free(root) - BigInt(totals.remaining);
-    const destination = free(this.storage.getStoragePath()) - BigInt(totals.hdd);
-    return (staging < destination ? staging : destination) - BigInt(this.maxChunkSize);
+  private freeBytes(target: string): bigint {
+    const stat = fs.statfsSync(target, { bigint: true });
+    return stat.bavail * stat.bsize;
   }
+
+  private async headroom(root: string | null, manager = this.db.manager): Promise<bigint> {
+    // All uploads need a final file on HDD. Legacy sessions also need space
+    // there for chunks that have not yet been written.
+    const [totals] = await manager.query(
+      `SELECT bool_or("workspaceId"<>$1) AS legacy,
+              COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"=$1),0)::text remaining,
+              (COALESCE(SUM("totalSize"),0) +
+               COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"<>$1),0))::text hdd
+       FROM upload_sessions WHERE status IN ('pending','uploading')`,
+      [SSD_UPLOAD_WORKSPACE.id],
+    );
+    const chunk = BigInt(this.maxChunkSize);
+    // Duplicate multipart requests also consume ingress space. Only SSD
+    // ingress is serialized by the native root lock.
+    const slots = root === null || totals.legacy ? UPLOAD_RATE_POLICY.maxConcurrent : 1;
+    const destination = this.freeBytes(this.storage.getStoragePath()) - BigInt(totals.hdd) - BigInt(slots) * chunk;
+    if (root === null) return destination;
+    const staging = this.freeBytes(root) - BigInt(totals.remaining) - chunk;
+    return staging < destination ? staging : destination;
+  }
+
+  // Both admission paths hold the owner row first. Serialize the physical
+  // reservation across owners until the new session becomes visible at commit.
+  private async lockAdmission(manager: EntityManager): Promise<void> {
+    await manager.query("SELECT pg_advisory_xact_lock(1792832100)");
+  }
+
+  async reserveLegacyCapacity(manager: EntityManager, bytes: number): Promise<void> {
+    await this.lockAdmission(manager);
+    if (await this.headroom(null, manager) < 2n * BigInt(bytes))
+      throw new ServiceUnavailableException("Insufficient HDD capacity");
+  }
+
   // Advisory only. Admission rechecks both filesystems under the SSD lock.
   async availableUploadBytes(): Promise<number> {
     const record = await this.workspace();
@@ -139,8 +171,8 @@ export class SsdUploadsService {
     if (remaining <= 0n) return 0;
     return remaining > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(remaining);
   }
-  private async capacity(root: string, additional: number): Promise<void> {
-    if (await this.headroom(root) < BigInt(additional))
+  private async capacity(root: string, additional: number, manager = this.db.manager): Promise<void> {
+    if (await this.headroom(root, manager) < BigInt(additional))
       throw new ServiceUnavailableException("Insufficient SSD or HDD capacity");
   }
   private async durable(manager: EntityManager): Promise<void> {
@@ -166,8 +198,8 @@ export class SsdUploadsService {
           throw new ForbiddenException("User not found");
         }
 
-        // Keep the same owner lock and native capacity/fence
-        // checks; only unify logical storage accounting.
+        await this.lockAdmission(manager);
+        await this.capacity(capability.root, totalSize, manager);
         const accounting = await readStorageCommitments(
           manager,
           userId,
