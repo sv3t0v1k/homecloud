@@ -6,12 +6,22 @@
 
 Храните файлы дома, открывайте их в браузере и делитесь папками по ссылке.
 
-[Установка](#установка) · [Возможности](#возможности) · [Документация](#документация) · [Выпуски](https://github.com/sv3t0v1k/homecloud/releases)
+[Установка](#установка) · [Интерфейс](#интерфейс) · [Возможности](#возможности) · [Документация](#документация) · [Выпуски](https://github.com/sv3t0v1k/homecloud/releases)
 
 [![Стабильный выпуск](https://img.shields.io/github/v/release/sv3t0v1k/homecloud?label=release&color=9fbe63&labelColor=263e34)](https://github.com/sv3t0v1k/homecloud/releases/latest)
 [![Лицензия MIT](https://img.shields.io/badge/license-MIT-9fbe63?labelColor=263e34)](LICENSE)
 
 </div>
+
+## Интерфейс
+
+![Мои файлы в HomeCloud на компьютере — папки, фильтр, размеры файлов и свободное место](docs/screenshots/files.png)
+
+| Файлы на телефоне | Добавление файлов и папок | Использование хранилища |
+| :---: | :---: | :---: |
+| ![Мобильный список файлов](docs/screenshots/mobile.png) | ![Меню загрузки в режиме плитки](docs/screenshots/add.png) | ![Занятое и свободное место в настройках](docs/screenshots/account.png) |
+
+<sub>HomeCloud 1.0.0 · Демонстрационные данные · Нажмите на снимок, чтобы открыть его в полном размере.</sub>
 
 ## Возможности
 
