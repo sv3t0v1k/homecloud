@@ -27,8 +27,8 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 40:
-        raise AssertionError('Expected 40 source migrations')
+    if len(rows) != 41:
+        raise AssertionError('Expected 41 source migrations')
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
     if rows[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
@@ -49,6 +49,8 @@ def source_migrations():
         raise AssertionError('Unexpected SSD upload binding migration')
     if rows[39] != '1792832200000:EnablePublicSsdUploadBinding1792832200000':
         raise AssertionError('Unexpected public SSD upload binding migration')
+    if rows[40] != '1792832300000:CancelPublicSsdFinalization1792832300000':
+        raise AssertionError('Unexpected public SSD cancellation migration')
     return rows
 
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
@@ -190,10 +192,18 @@ validation_psql() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=rows, current=True).returncode, 0)
 
+    def test_public_ssd_inventory_before_cancellation_is_historical(self):
+        rows = CURRENT_MIGRATIONS[:40]
+        result = self.gate(CURRENT_TABLES, migrations=rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=rows, current=True).returncode, 0)
+
     def test_ssd_binding_migration_requires_exact_inventory(self):
         for rows in (
             CURRENT_MIGRATIONS[:37] + CURRENT_MIGRATIONS[38:],
             CURRENT_MIGRATIONS[:38] + CURRENT_MIGRATIONS[39:],
+            CURRENT_MIGRATIONS[:39] + CURRENT_MIGRATIONS[40:],
+            CURRENT_MIGRATIONS[:40] + ['1792832300000:Unexpected1792832300000'],
             CURRENT_MIGRATIONS[:39] + ['1792832200000:Unexpected1792832200000'],
             CURRENT_MIGRATIONS[:38] + ['1792832100000:Unexpected1792832100000'],
             CURRENT_MIGRATIONS[:38] + ['1792832100001:EnableSsdUploadBinding1792832100000'],
@@ -290,7 +300,7 @@ validation_psql() {
                 self.assertIn('migration set differs', result.stderr)
 
     def test_migration_inventory_requires_physical_record_count(self):
-        for count in (37, 38, 39, 41):
+        for count in (37, 38, 39, 40, 42):
             with self.subTest(count=count):
                 result = self.gate(
                     CURRENT_TABLES, current=True,

@@ -391,6 +391,31 @@ export class IsolatedSsdFinalizationFilesystem
     this.assertBinding(binding);
   }
 
+  // The caller has persisted cancellation and verified the content through
+  // a second descriptor. Unlink only the inode pinned at reopen, never a path
+  // substituted since verification. A retry must sync even after ENOENT.
+  removeCancelledTarget(binding: FinalizationBinding, observed: ArtifactIdentity | null): void {
+    this.assertBinding(binding);
+    const pin = this.temporaryPin;
+    if (pin) {
+      if (!observed || !this.recoveryIdentity ||
+          pin.device !== observed.device || pin.inode !== observed.inode ||
+          pin.device !== this.recoveryIdentity.device || pin.inode !== this.recoveryIdentity.inode)
+        throw new Error("Unverified cancellation target");
+      this.target!.removeOwned(pin.path, pin.fd);
+      this.temporaryPin = undefined;
+      fs.closeSync(pin.fd);
+    } else if (observed) throw new Error("Cancellation target pin missing");
+    this.target!.sync(path.dirname(binding.storagePath), true);
+    for (const final of [false, true]) {
+      const remaining = this.inspectTarget(binding, final);
+      if (remaining) {
+        fs.closeSync(remaining.fd);
+        throw new Error("Unexpected remaining cancellation target");
+      }
+    }
+  }
+
   removeChunk(
     binding: FinalizationBinding,
     part: FinalizationChunk,

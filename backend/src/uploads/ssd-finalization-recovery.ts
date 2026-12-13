@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { FileEntity } from "../entities/file.entity";
 import { FinalizationChunk, FinalizationOperation } from "./ssd-finalization-contract";
 import {
   ArtifactIdentity,
+  PublicCancellationStore,
   RecoveryFilesystem,
   RecoveryOperation,
   RecoveryStore,
@@ -29,6 +31,79 @@ export class SsdFinalizationRecovery {
     private readonly filesystem: RecoveryFilesystem,
     private readonly checkpointMetadata?: (fd: number, operation: FinalizationOperation) => Promise<void>,
   ) {}
+
+  static async cancelPublic(
+    id: string,
+    store: RecoveryStore & PublicCancellationStore,
+    filesystem: RecoveryFilesystem & {
+      removeCancelledTarget(binding: FinalizationOperation["binding"], observed: ArtifactIdentity | null): void;
+    },
+  ): Promise<void> {
+    const release = acquireFinalizationSlot();
+    try {
+      const operation = await store.inspectCancellation(id);
+      validateLayout(operation);
+      filesystem.reopen(operation);
+      const recovery = new SsdFinalizationRecovery(store, filesystem);
+      const target = await recovery.verifyCancellation(operation);
+      // Recheck the journal and revocation under row locks *after* obtaining
+      // the native fence. No destructive operation precedes a durable intent.
+      const checkpoint = await store.beginCancellation(operation, target?.size ?? null);
+      filesystem.removeCancelledTarget(operation.binding, target?.identity ?? null);
+      for await (const part of recovery.manifest(operation)) {
+        const observed = await recovery.verifyChunk(operation, part);
+        if (observed) filesystem.removeChunk(operation.binding, part, observed);
+      }
+      filesystem.syncSource(operation.binding);
+      filesystem.assertBinding(operation.binding);
+      await store.finishCancellation(checkpoint);
+    } finally {
+      try { filesystem.close(); } finally { release(); }
+    }
+  }
+
+  private async verifyCancellation(operation: RecoveryOperation): Promise<{ identity: ArtifactIdentity; size: number } | null> {
+    const { binding, state } = operation;
+    const temporary = this.filesystem.inspectTarget(binding, false);
+    let final: ReturnType<RecoveryFilesystem["inspectTarget"]> = null;
+    try {
+      final = this.filesystem.inspectTarget(binding, true);
+      const target = temporary ?? final;
+      if ((temporary && final) || (final && (state === "assembling" || state === "verified")) ||
+          (temporary && state === "published") ||
+          (!target && operation.targetIdentity && state !== "cancelling"))
+        throw new Error("Unexpected cancellation artifacts");
+      if (target) this.requireIdentity(operation, target.identity);
+      const size = target ? fs.fstatSync(target.fd).size : 0;
+      if (state === "cancelling" && target && size !== operation.cancellationBytes)
+        throw new Error("Cancellation target size changed after checkpoint");
+      const partial = temporary && size < operation.totalSize;
+      if (partial && state !== "assembling" && state !== "cancelling")
+        throw new Error("Unexpected partial cancellation target");
+
+      // For an interrupted assembly verify the exact prefix against verified
+      // chunks. Never infer ownership from a matching name or length alone.
+      const prefix = partial ? createHash("sha256") : undefined;
+      let remaining = size;
+      for await (const part of this.manifest(operation)) {
+        const observed = await this.verifyChunk(operation, part, prefix ? block => {
+          const length = Math.min(remaining, block.length);
+          if (length) prefix.update(block.subarray(0, length));
+          remaining -= length;
+        } : undefined);
+        if (!observed && (state !== "cancelling" || target))
+          throw new Error("Missing source before cancellation");
+      }
+      if (!target) return null;
+      const identity = prefix
+        ? await verify(target.fd, size, prefix.digest("hex"))
+        : await verify(target.fd, operation.totalSize, operation.expectedSha256);
+      return { identity, size };
+    } finally {
+      if (temporary) await close(temporary.fd);
+      if (final) await close(final.fd);
+    }
+  }
 
   async recover(operationId: string): Promise<FileEntity | null> {
     if (!uuid.test(operationId))
@@ -228,6 +303,7 @@ export class SsdFinalizationRecovery {
   private async verifyChunk(
     operation: RecoveryOperation,
     part: FinalizationChunk,
+    observe?: (block: Buffer) => void,
   ): Promise<ArtifactIdentity | null> {
     this.filesystem.assertBinding(operation.binding);
     let fd: number;
@@ -238,7 +314,7 @@ export class SsdFinalizationRecovery {
       throw error;
     }
     try {
-      return await verify(fd, part.byteSize, part.sha256);
+      return await verify(fd, part.byteSize, part.sha256, observe);
     } finally {
       await close(fd);
     }

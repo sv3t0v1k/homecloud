@@ -746,6 +746,56 @@ guard_refuses \
   "UPDATE migrations SET name='InvalidCopyMigration' WHERE timestamp=1792831300000;" \
   "Invalid file copy migration identity"
 
+echo "=== PUBLIC SSD CANCELLATION GUARD ==="
+
+# Model inconsistent archives without disabling any triggers on the real
+# fixtures. The stand-ins only exist inside the rollback-only guard calls.
+cancelled_fixture=$(cat <<'CANCEL_SQL'
+UPDATE file_copy_operations SET state='released' WHERE state='reserved';
+ALTER TABLE public.ssd_finalization_operations RENAME TO original_ssd_operations;
+ALTER TABLE public.upload_sessions RENAME TO original_sessions;
+ALTER TABLE public.upload_chunks RENAME TO original_chunks;
+ALTER TABLE public.files RENAME TO original_files;
+CREATE TABLE public.ssd_finalization_operations AS
+  SELECT 'cancelled'::text AS state, 'cleaned'::text AS "cleanupState",
+    pg_current_xact_id() AS "cancellationTransaction", '12345678-9999-4444-bbbb-222222222222'::uuid AS id,
+    NULL::int AS "fileId", 1 AS "sessionId", 2 AS "userId", 'cancelled-test'::text AS "uploadId",
+    repeat('a',64) AS "expectedSha256",
+    '{"sourceWorkspaceId":"99ca4521-b94d-4d54-94a8-7c207af52202","sourcePath":"/ssd/cancelled-test",
+      "targetStorageId":"f2f5c4b0-8d57-4c49-9f8c-0d095b344601","targetRoot":"/storage",
+      "relativeObjectKey":"2/12345678-9999-4444-bbbb-222222222222.ssd-finalized",
+      "storagePath":"/storage/2/12345678-9999-4444-bbbb-222222222222.ssd-finalized",
+      "temporaryPath":"/storage/2/.12345678-9999-4444-bbbb-222222222222.assembling"}'::jsonb AS binding;
+CREATE TABLE public.upload_sessions AS
+  SELECT 1 AS id, 2 AS "userId", 'cancelled-test'::text AS "uploadId",
+    '/ssd/cancelled-test'::text AS "tempPath",
+    '99ca4521-b94d-4d54-94a8-7c207af52202'::uuid AS "workspaceId",
+    'aborted'::text AS status, 'public'::text AS origin, repeat('a',64) AS "expectedSha256";
+CREATE TABLE public.upload_chunks ("sessionId" int);
+CREATE TABLE public.files ("userId" int, "uploadId" text, "storagePath" text,
+  "storageLocationId" uuid, "relativeObjectKey" text);
+CANCEL_SQL
+)
+guard_allows "$cancelled_fixture"
+for mutation in \
+  "UPDATE ssd_finalization_operations SET state='cancelling', \"cleanupState\"='pending';" \
+  "UPDATE ssd_finalization_operations SET \"cleanupState\"='pending';" \
+  "UPDATE ssd_finalization_operations SET \"fileId\"=1;" \
+  "UPDATE ssd_finalization_operations SET \"cancellationTransaction\"=NULL;" \
+  "UPDATE ssd_finalization_operations SET binding='{}';" \
+  "UPDATE upload_sessions SET status='completed';" \
+  "UPDATE upload_sessions SET origin='owner';" \
+  "UPDATE upload_sessions SET \"workspaceId\"='87798389-88af-4ea5-a3e7-8e69a3c7bb01';" \
+  "INSERT INTO upload_chunks VALUES (1);" \
+  "INSERT INTO files (\"userId\",\"uploadId\") VALUES (2,'cancelled-test');" \
+  "INSERT INTO files (\"storagePath\") SELECT binding->>'storagePath' FROM ssd_finalization_operations;" \
+  "INSERT INTO files (\"relativeObjectKey\") VALUES ('2/.12345678-9999-4444-bbbb-222222222222.assembling');" \
+  "DELETE FROM migrations WHERE timestamp=1792832300000;"
+do
+  guard_refuses "$cancelled_fixture $mutation" "Unsupported pending SSD finalization/cleanup"
+done
+echo "PASS: public SSD cancellation accepted only after cleanup"
+
 echo "=== VERIFY GUARD TESTS LEFT FIXTURES UNCHANGED ==="
 
 test "$(sql \
@@ -761,7 +811,7 @@ test "$(sql \
   "SELECT count(*) FROM migrations WHERE timestamp=1792831300000 AND name='FileCopyAdmission1792831300000'")" = 1
 
 echo "PASS: all guard-test transactions rolled back"
-echo "=== PASS: 8/8 SHARED RECOVERY GUARD SCENARIOS ==="
+echo "=== PASS: 22/22 SHARED RECOVERY GUARD SCENARIOS ==="
 
 echo "=== REAL RESTORE VALIDATOR SCENARIOS ==="
 
@@ -961,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 40
+    "SELECT count(*) FROM migrations;")" = 41
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1236,7 +1286,7 @@ validator_sql -c "
 " >/dev/null
 
 test "$(validator_sql -c \
-  'SELECT count(*) FROM public.migrations')" = 39
+  'SELECT count(*) FROM public.migrations')" = 40
 
 validator_refuses historical \
   "Schema migration set differs from confirmed inventory"
@@ -1275,7 +1325,10 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "EnablePublicSsdUploadBinding1792832200000");
+        assert.equal(row.name, "CancelPublicSsdFinalization1792832300000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [publicSsd] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(publicSsd.name, "EnablePublicSsdUploadBinding1792832200000");
         await db.undoLastMigration({ transaction: "all" });
         const [owner] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(owner.name, "EnableSsdUploadBinding1792832100000");
@@ -1373,7 +1426,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 40
+    'SELECT count(*) FROM public.migrations')" = 41
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1395,7 +1448,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_40_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_41_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1423,7 +1476,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 40
+  "SELECT count(*) FROM migrations")" = 41
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

@@ -322,10 +322,13 @@ except (ValueError, TypeError):
 1792832100000:EnableSsdUploadBinding1792832100000"
         local EXPECTED_PUBLIC_SSD_MIGRATIONS="$EXPECTED_SSD_BINDING_MIGRATIONS
 1792832200000:EnablePublicSsdUploadBinding1792832200000"
+        local EXPECTED_CANCEL_SSD_MIGRATIONS="$EXPECTED_PUBLIC_SSD_MIGRATIONS
+1792832300000:CancelPublicSsdFinalization1792832300000"
 
         if [ "$TABLE_COUNT" = 19 ] && {
-          [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] || {
+          [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] || {
             [ "${1:-historical}" != current ] && {
+              [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ];
@@ -333,7 +336,8 @@ except (ValueError, TypeError):
           };
         }; then
           local VIEWER_CATALOG VIEWER_BOUND=false
-          if [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
+          if [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
+             [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
              [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
              [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ]; then
             VIEWER_BOUND=true
@@ -424,7 +428,8 @@ VIEWER_SCHEMA_SQL
           die "Schema migration set differs from confirmed inventory"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
+        if [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ] ||
@@ -640,7 +645,7 @@ PREVIEW_SCHEMA_SQL
       || die "Current schema required share columns are missing"
     validation_psql -tAc 'SELECT id, status, "workspaceId", "tempPath", "expectedSha256" FROM public.upload_sessions WHERE false' >/dev/null \
       || die "Current schema required upload columns are missing"
-    validation_psql -tAc 'SELECT id, state, "cleanupState", "mimeType", "mimeTypeCheckpointed", "targetArtifactDevice", "targetArtifactInode" FROM public.ssd_finalization_operations WHERE false' >/dev/null \
+    validation_psql -tAc 'SELECT id, state, "cleanupState", "cancellationTransaction", "cancellationBytes", "mimeType", "mimeTypeCheckpointed", "targetArtifactDevice", "targetArtifactInode" FROM public.ssd_finalization_operations WHERE false' >/dev/null \
       || die "Current schema required journal columns are missing"
     validation_psql -tAc 'SELECT id FROM public.file_copy_admission WHERE false' >/dev/null \
       || die "Current schema copy admission columns are missing"

@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { DataSource, EntityManager } from "typeorm";
 import { ConflictException, NotFoundException } from "@nestjs/common";
 import type { PublicUploadAccess } from "./public-upload-access";
@@ -21,6 +22,7 @@ import {
 } from "./ssd-finalization-contract";
 import {
   ArtifactIdentity,
+  PublicCancellationStore,
   RecoveryOperation,
   RecoveryStore,
 } from "./ssd-recovery-contract";
@@ -28,6 +30,8 @@ import {
 interface JournalRow extends Omit<FinalizationOperation, "totalSize"> {
   totalSize: string;
   state: string;
+  cancellationTransaction?: string | null;
+  cancellationBytes?: string | null;
   fileId: number | null;
   targetArtifactDevice: string | null;
   targetArtifactInode: string | null;
@@ -40,7 +44,7 @@ const hash = /^[0-9a-f]{64}$/;
 const sessionColumns = `origin,id,"userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","uploadedCount","uploadedSize","accountingInitialized","workspaceId",status,"expiresAt"`;
 
 /** Payload I/O never enters a transaction. Production mode accepts only durable SSD sessions. */
-export class PostgresSsdFinalizationStore implements RecoveryStore {
+export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancellationStore {
   constructor(
     private readonly db: DataSource,
     private readonly mode: "isolated" | "ssd" = "isolated",
@@ -183,7 +187,10 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
   private async outcome(
     manager: EntityManager,
     row: JournalRow,
+    cancellation = false,
   ): Promise<{ operation: RecoveryOperation; file: FileEntity | null }> {
+    if (this.access && (row.state === "cancelling" || row.state === "cancelled"))
+      throw new ConflictException("Public upload cancelled");
     const operation = this.operation(row);
     this.validateBinding(operation.binding);
     if (
@@ -193,6 +200,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         "publishing",
         "published",
         "committed",
+        ...(cancellation ? ["cancelling"] : []),
       ].includes(row.state) ||
       !["pending", "cleaned"].includes(row.cleanupState) ||
       (row.state === "committed") !== (row.fileId !== null) ||
@@ -211,7 +219,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         (!/^(0|[1-9][0-9]*)$/.test(targetIdentity.device) ||
           !/^(0|[1-9][0-9]*)$/.test(targetIdentity.inode) ||
           targetIdentity.device !== row.binding.targetDevice)) ||
-      (row.state !== "assembling" && targetIdentity === null)
+      (!["assembling", "cancelling"].includes(row.state) && targetIdentity === null)
     )
       throw new Error("Ambiguous finalization target identity");
     const recovery = {
@@ -272,7 +280,10 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       throw new Error("Ambiguous finalization session outcome");
     // Startup recovery has no proof. It can only clean an already committed
     // public operation. Resuming publication requires a fresh scoped request.
-    if (this.access || row.state !== "committed")
+    if (cancellation) {
+      if (this.access || this.mode !== "ssd" || session.origin !== "public" || row.state === "committed")
+        throw new Error("Not a pending public SSD operation");
+    } else if (this.access || row.state !== "committed")
       await this.authorize(manager, session, false);
     if (row.state !== "committed") {
       if (files.length) throw new Error("Ambiguous uncommitted File outcome");
@@ -385,6 +396,96 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         `UPDATE ssd_finalization_operations SET "mimeType"=$2,"mimeTypeCheckpointed"=true,"updatedAt"=now() WHERE id=$1`,
         [id, mimeType],
       );
+    });
+  }
+
+  // Maintenance only. The API store cannot convert an authorization failure
+  // (for example an expired proof) into permission to erase a pending upload.
+  private async cancellationSnapshot(manager: EntityManager, id: string): Promise<RecoveryOperation> {
+    if (this.access || this.mode !== "ssd" || !uuid.test(id))
+      throw new Error("Invalid cancellation context");
+    const [row]: JournalRow[] = await manager.query(
+      `SELECT * FROM ssd_finalization_operations WHERE id=$1 FOR UPDATE`, [id],
+    );
+    if (!row || row.cleanupState !== "pending" || row.fileId !== null || row.state === "committed")
+      throw new Error("Finalization is not cancellable");
+    if ((row.state === "cancelling") !== (row.cancellationTransaction != null))
+      throw new Error("Ambiguous cancellation checkpoint");
+    const [session] = await manager.query(
+      `SELECT "shareLinkId", "expiresAt" <= clock_timestamp() AS expired
+       FROM upload_sessions WHERE id=$1 AND origin='public' AND "workspaceId"=$2 FOR UPDATE`,
+      [row.sessionId, SSD_UPLOAD_WORKSPACE_ID],
+    );
+    if (!session) throw new Error("Public SSD session unavailable");
+    if (row.state !== "cancelling" && !session.expired) {
+      const [share] = await manager.query(
+        `SELECT id FROM share_links WHERE id=$1 AND "userId"=$2
+         AND (NOT "isActive" OR "expiresAt" <= clock_timestamp()) FOR UPDATE`,
+        [session.shareLinkId, row.userId],
+      );
+      if (!share) throw new Error("Public upload may still resume");
+    }
+    const { operation } = await this.outcome(manager, row, true);
+    const { binding } = operation;
+    const references = await manager.query(
+      `SELECT id FROM files WHERE "storagePath" IN ($1,$2)
+         OR ("storageLocationId"=$3 AND "relativeObjectKey" IN ($4,$5)) LIMIT 1 FOR SHARE`,
+      [binding.storagePath, binding.temporaryPath, binding.targetStorageId,
+        binding.relativeObjectKey, path.relative(binding.targetRoot, binding.temporaryPath)],
+    );
+    if (references.length) throw new Error("Cancellation target is referenced");
+    if (row.state === "cancelling") {
+      const bytes = row.cancellationBytes == null ? null : Number(row.cancellationBytes);
+      if ((bytes === null) !== (operation.targetIdentity === null) ||
+          (bytes !== null && (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > operation.totalSize)))
+        throw new Error("Invalid cancellation size checkpoint");
+      operation.cancellationBytes = bytes;
+    }
+    return operation;
+  }
+
+  inspectCancellation(id: string): Promise<RecoveryOperation> {
+    return this.db.transaction(manager => this.cancellationSnapshot(manager, id));
+  }
+
+  async beginCancellation(operation: RecoveryOperation, bytes: number | null): Promise<RecoveryOperation> {
+    return this.db.transaction(async manager => {
+      await this.requireDurability(manager);
+      const current = await this.cancellationSnapshot(manager, operation.id);
+      if (!isDeepStrictEqual(current, operation))
+        throw new Error("Cancellation journal changed during acquisition");
+      if (current.state !== "cancelling") {
+        const [checkpoint] = await manager.query(
+          `WITH changed AS (
+             UPDATE ssd_finalization_operations SET state='cancelling',"cancellationBytes"=$2,"updatedAt"=now()
+             WHERE id=$1 RETURNING state,"cancellationTransaction","cleanupState"
+           ) SELECT 1 FROM changed WHERE state='cancelling' AND "cleanupState"='pending'
+             AND "cancellationTransaction"=pg_current_xact_id()`,
+          [operation.id, bytes],
+        );
+        if (!checkpoint) throw new Error("Missing durable cancellation checkpoint");
+        return { ...operation, state: "cancelling" as const, cancellationBytes: bytes };
+      }
+      return current;
+    });
+  }
+
+  async finishCancellation(operation: RecoveryOperation): Promise<void> {
+    // Cleanup has synced both directories. Release the reservation and
+    // discard the active manifest atomically, without touching storageUsed.
+    await this.db.transaction(async manager => {
+      await this.requireDurability(manager);
+      const current = await this.cancellationSnapshot(manager, operation.id);
+      if (current.state !== "cancelling" || !isDeepStrictEqual(current, operation))
+        throw new Error("Cancellation intent is missing or changed");
+      await manager.query(
+        `UPDATE ssd_finalization_operations SET state='cancelled',"cleanupState"='cleaned',"updatedAt"=now() WHERE id=$1`,
+        [operation.id],
+      );
+      await manager.query(
+        `UPDATE upload_sessions SET status='aborted',"updatedAt"=now() WHERE id=$1`, [operation.sessionId],
+      );
+      await manager.query('DELETE FROM upload_chunks WHERE "sessionId"=$1', [operation.sessionId]);
     });
   }
 

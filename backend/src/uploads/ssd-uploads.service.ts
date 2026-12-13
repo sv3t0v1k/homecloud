@@ -532,8 +532,28 @@ export class SsdUploadsService {
   }
   async cleanupExpiredSessions(): Promise<number> {
     if (!this.enabled) return 0;
-    const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
     let cleaned = 0;
+    // The global journal has at most one pending entry. Revocation is
+    // authoritative only after a second check inside beginCancellation.
+    const [candidate] = await this.db.query(
+      `SELECT op.id FROM ssd_finalization_operations op
+       JOIN upload_sessions s ON s.id=op."sessionId"
+       LEFT JOIN share_links l ON l.id=s."shareLinkId" AND l."userId"=s."userId"
+       WHERE op."cleanupState"='pending' AND op.state <> 'committed'
+         AND s.origin='public' AND s."workspaceId"=$1
+         AND (op.state='cancelling' OR s."expiresAt" <= clock_timestamp()
+              OR l."isActive"=false OR l."expiresAt" <= clock_timestamp()) LIMIT 1`,
+      [SSD_UPLOAD_WORKSPACE.id],
+    );
+    if (candidate) {
+      try {
+        await SsdFinalizationRecovery.cancelPublic(candidate.id, this.store, this.filesystem());
+        cleaned++;
+      } catch {
+        this.logger.warn("Public SSD cancellation retained; busy or inspection required");
+      }
+    }
+    const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
     for (const session of sessions) {
       try { await this.abortUpload(session.userId, session.uploadId, true); cleaned++; }
       catch { this.logger.warn("Expired SSD upload retained; busy or recovery required"); }

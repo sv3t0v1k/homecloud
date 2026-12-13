@@ -16,8 +16,10 @@ import { SharingModule } from "./sharing.module";
 import { SharingService } from "./sharing.service";
 import { PublicFolderService } from "./public-folder.service";
 import { PublicUploadsService } from "./public-uploads.service";
+import { IsolatedSsdFinalizationFilesystem } from "../uploads/ssd-finalization-filesystem";
 import { PostgresSsdFinalizationStore } from "../uploads/ssd-finalization-store";
 import { SsdUploadsService } from "../uploads/ssd-uploads.service";
+import { readStorageCommitments } from "../storage/storage-accounting";
 import { StorageService } from "../storage/storage.service";
 import { LEGACY_UPLOAD_WORKSPACE_ID, SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { UploadsService } from "../uploads/uploads.service";
@@ -1160,6 +1162,144 @@ pg(
           Object.assign(ssd, { enabled });
         }
       }, 15000);
+
+      it("only discards a partial assembly matching the verified source prefix after link expiry", async () => {
+        const f = await fixture();
+        const ssd = app.get(SsdUploadsService);
+        const enabled = ssd.enabled;
+        jest.spyOn(app.get(StorageService), "getPreparedSsdRoot").mockReturnValue(ssdRoot);
+        Object.assign(ssd, { enabled: true });
+        try {
+          const { uploadId } = await staged(f);
+          jest.spyOn(PostgresSsdFinalizationStore.prototype, "transition")
+            .mockRejectedValueOnce(new Error("Assembly interrupted"));
+          await expect(uploads.complete(f.link.token, f.proof, uploadId)).rejects.toThrow("Assembly interrupted");
+          const journal = async () => (await db.query(
+            `SELECT state,"cleanupState",binding->>'temporaryPath' AS target
+             FROM ssd_finalization_operations WHERE "uploadId"=$1`, [uploadId],
+          ))[0];
+          const operation = await journal();
+          expect(operation.state).toBe("assembling");
+          const target = operation.target as string;
+          const prefix = bytes.subarray(0, 3);
+          fs.truncateSync(target, prefix.length);
+          // A live share is resumable. An unrelated cleanup pass cannot cancel it.
+          await ssd.cleanupExpiredSessions();
+          expect(await journal()).toEqual(operation);
+          expect(fs.readFileSync(target)).toEqual(prefix);
+
+          await db.getRepository(ShareLinkEntity).update(f.link.id, { expiresAt: new Date(0) });
+          fs.writeFileSync(target, Buffer.alloc(prefix.length, 1));
+          await ssd.cleanupExpiredSessions();
+          expect(await journal()).toEqual(operation);
+          expect(fs.existsSync(path.join(ssdRoot, uploadId, "0"))).toBe(true);
+          fs.writeFileSync(target, prefix);
+          const removal = jest.spyOn(IsolatedSsdFinalizationFilesystem.prototype, "removeCancelledTarget")
+            .mockImplementationOnce(() => { throw new Error("Interrupted after cancellation checkpoint"); });
+          await ssd.cleanupExpiredSessions();
+          removal.mockRestore();
+          expect(await journal()).toMatchObject({ state: "cancelling", cleanupState: "pending" });
+          fs.truncateSync(target, 1);
+          await ssd.cleanupExpiredSessions();
+          expect(fs.readFileSync(target)).toEqual(prefix.subarray(0, 1));
+          expect(await journal()).toMatchObject({ state: "cancelling", cleanupState: "pending" });
+          fs.writeFileSync(target, prefix);
+          await ssd.cleanupExpiredSessions();
+          expect(await journal()).toMatchObject({ state: "cancelled", cleanupState: "cleaned" });
+          expect(fs.existsSync(target)).toBe(false);
+          expect(await used(f)).toBe(0);
+        } finally {
+          Object.assign(ssd, { enabled });
+        }
+      }, 15000);
+
+      it.each(["revoked", "interrupted cleanup", "corrupt HDD target", "corrupt last chunk"] as const)(
+        "cancels a revoked public SSD publication without consuming quota or the next journal slot (%s)",
+        async (scenario) => {
+          const f = await fixture();
+          const ssd = app.get(SsdUploadsService);
+          const enabled = ssd.enabled;
+          jest.spyOn(app.get(StorageService), "getPreparedSsdRoot").mockReturnValue(ssdRoot);
+          Object.assign(ssd, { enabled: true });
+          try {
+            const { uploadId } = await staged(f);
+            const links = db.getRepository(ShareLinkEntity);
+            const prototype = PostgresSsdFinalizationStore.prototype;
+            const commit = prototype.commit;
+            jest.spyOn(prototype, "commit").mockImplementationOnce(async function (
+              this: PostgresSsdFinalizationStore, operationId: string,
+            ) {
+              await links.update(f.link.id, { isActive: false });
+              return commit.call(this, operationId);
+            });
+            await expect(uploads.complete(f.link.token, f.proof, uploadId)).rejects.toMatchObject({ status: 404 });
+            const journal = async () => (await db.query(
+              `SELECT state, "cleanupState", "fileId", binding->>'storagePath' AS target
+               FROM ssd_finalization_operations WHERE "uploadId"=$1`, [uploadId],
+            ))[0];
+            const operation = await journal();
+            expect(operation).toMatchObject({ state: "published", cleanupState: "pending", fileId: null });
+            const target = operation.target as string;
+            const chunks = [0, 1, 2].map(index => path.join(ssdRoot, uploadId, String(index)));
+            expect(fs.readFileSync(target)).toEqual(bytes);
+            const reserved = async () => (await readStorageCommitments(db.manager, f.user.id)).uploadBytes;
+            expect(await reserved()).toBe(BigInt(bytes.length));
+
+            const interruptCleanup = async () => {
+              const remove = jest.spyOn(IsolatedSsdFinalizationFilesystem.prototype, "removeChunk")
+                .mockImplementationOnce(() => { throw new Error("Interrupted after target removal"); });
+              await ssd.cleanupExpiredSessions();
+              expect(remove).toHaveBeenCalledTimes(1);
+              remove.mockRestore();
+              expect(fs.existsSync(target)).toBe(false);
+              expect(chunks.every(part => fs.existsSync(part))).toBe(true);
+              expect(await journal()).toMatchObject({ state: "cancelling", cleanupState: "pending" });
+              expect(await reserved()).toBe(BigInt(bytes.length));
+              await links.update(f.link.id, { isActive: true });
+              const { proof } = await folders.authorize(f.link.token);
+              await expect(uploads.complete(f.link.token, proof, uploadId)).rejects.toMatchObject({ status: 409 });
+            };
+            const checkCorruption = async (damaged: string) => {
+              const original = fs.readFileSync(damaged);
+              const corrupt = Buffer.from(original);
+              corrupt[0] ^= 0xff;
+              fs.writeFileSync(damaged, corrupt);
+              try {
+                await ssd.cleanupExpiredSessions();
+                expect(await journal()).toEqual(operation);
+                expect(fs.readFileSync(damaged)).toEqual(corrupt);
+                expect(fs.existsSync(target)).toBe(true);
+                expect(chunks.every(part => fs.existsSync(part))).toBe(true);
+                expect(await reserved()).toBe(BigInt(bytes.length));
+              } finally {
+                fs.writeFileSync(damaged, original);
+              }
+            };
+            if (scenario === "interrupted cleanup") await interruptCleanup();
+            if (scenario === "corrupt HDD target") await checkCorruption(target);
+            if (scenario === "corrupt last chunk") await checkCorruption(chunks[2]);
+
+            await ssd.cleanupExpiredSessions();
+            expect(await journal()).toMatchObject({ state: "cancelled", cleanupState: "cleaned", fileId: null });
+            const session = await db.getRepository(UploadSessionEntity).findOneByOrFail({ uploadId });
+            expect(session.status).toBe("aborted");
+            expect(await db.query('SELECT 1 FROM upload_chunks WHERE "sessionId"=$1', [session.id])).toEqual([]);
+            expect(await db.getRepository(FileEntity).countBy({ uploadId })).toBe(0);
+            expect(await used(f)).toBe(0);
+            expect(await reserved()).toBe(0n);
+            expect(fs.existsSync(target)).toBe(false);
+            expect(chunks.some(part => fs.existsSync(part))).toBe(false);
+
+            const next = await fixture();
+            const later = await staged(next);
+            const file = await uploads.complete(next.link.token, next.proof, later.uploadId);
+            expect(file.checksum).toBe(sha);
+            expect(await used(next)).toBe(bytes.length);
+          } finally {
+            Object.assign(ssd, { enabled });
+          }
+        }, 15000,
+      );
 
       it("finishes SSD cleanup if the link is revoked immediately after commit", async () => {
         const f = await fixture();

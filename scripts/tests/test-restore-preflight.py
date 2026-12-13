@@ -27,8 +27,8 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 40:
-    raise AssertionError('Expected 40 source migrations')
+if len(MIGRATIONS) != 41:
+    raise AssertionError('Expected 41 source migrations')
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
     raise AssertionError('Unexpected copy migration')
 if MIGRATIONS[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
@@ -49,6 +49,8 @@ if MIGRATIONS[38] != '1792832100000:EnableSsdUploadBinding1792832100000':
     raise AssertionError('Unexpected SSD upload binding migration')
 if MIGRATIONS[39] != '1792832200000:EnablePublicSsdUploadBinding1792832200000':
     raise AssertionError('Unexpected public SSD upload binding migration')
+if MIGRATIONS[40] != '1792832300000:CancelPublicSsdFinalization1792832300000':
+    raise AssertionError('Unexpected public SSD cancellation migration')
 
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
 
@@ -90,7 +92,7 @@ class RestorePreflight(unittest.TestCase):
                        TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
                        TEST_TABLES=(COPY_CURRENT if legacy_copy or legacy_admin or
                                     legacy_session else tables),
-                       TEST_MIGRATIONS=inventory(MIGRATIONS[:39] if missing_ssd_migration else MIGRATIONS),
+                       TEST_MIGRATIONS=inventory(MIGRATIONS[:40] if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
