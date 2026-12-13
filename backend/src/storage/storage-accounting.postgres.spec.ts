@@ -113,9 +113,9 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
 
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
-    if (applied.length !== 39) {
+    if (applied.length !== 40) {
       throw new Error(
-        `Expected 39 migrations, applied ${applied.length}`,
+        `Expected 40 migrations, applied ${applied.length}`,
       );
     }
 

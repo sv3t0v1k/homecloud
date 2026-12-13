@@ -305,6 +305,9 @@ export class UploadsService {
     if (expectedSha256 !== undefined && !/^[0-9a-f]{64}$/.test(expectedSha256))
       throw new BadRequestException("Invalid whole SHA256");
     this.validateFilename(filename);
+    if (access && expectedSha256 && this.ssdUploads?.enabled &&
+        await access.existingWorkspace?.(this.uploadSessionRepository.manager) !== LEGACY_UPLOAD_WORKSPACE_ID)
+      return this.ssdUploads.createUploadSession(userId, filename, totalSize, chunkSize, parentId, expectedSha256, access);
     if (
       parentId !== undefined &&
       parentId !== null &&
@@ -457,9 +460,12 @@ export class UploadsService {
     return savedSession!;
   }
 
-  private async isSsdSession(userId: number, uploadId: string): Promise<boolean> {
+  private async isSsdSession(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<boolean> {
     if (!this.ssdUploads?.enabled) return false;
-    const session = await this.uploadSessionRepository.findOne({ where: { userId, uploadId, origin: "owner" } });
+    const where = access
+      ? { ...this.sessionWhere(userId, uploadId, access), workspaceId: SSD_UPLOAD_WORKSPACE_ID }
+      : { userId, uploadId, origin: "owner" as const };
+    const session = await this.uploadSessionRepository.findOne({ where });
     return session?.workspaceId === SSD_UPLOAD_WORKSPACE_ID;
   }
 
@@ -468,7 +474,7 @@ export class UploadsService {
     uploadId: string,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.getUploadSession(userId, uploadId);
+    if (await this.isSsdSession(userId, uploadId, access)) return this.ssdUploads!.getUploadSession(userId, uploadId, access);
     const session = await this.uploadSessionRepository.findOne({
       where: this.sessionWhere(userId, uploadId, access),
     });
@@ -495,8 +501,8 @@ export class UploadsService {
     capability?: import("./ssd-uploads.service").SsdIngressCapability,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (!access && await this.isSsdSession(userId, uploadId))
-      return this.ssdUploads!.uploadChunk(userId, uploadId, chunkIndex, chunkData, capability);
+    if (await this.isSsdSession(userId, uploadId, access))
+      return this.ssdUploads!.uploadChunk(userId, uploadId, chunkIndex, chunkData, capability, access);
     // Validate chunkIndex as a finite safe nonnegative integer.
     if (
       typeof chunkIndex !== "number" ||
@@ -892,7 +898,7 @@ export class UploadsService {
   }
 
   async completeUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<FileEntity> {
-    if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.completeUpload(userId, uploadId);
+    if (await this.isSsdSession(userId, uploadId, access)) return this.ssdUploads!.completeUpload(userId, uploadId, access);
     const result = await this.withAssemblyFence(uploadId, async (runner) => {
       const manager = runner.manager;
       const session = await manager.findOne(UploadSessionEntity, {
@@ -1189,7 +1195,7 @@ export class UploadsService {
   }
 
   async abortUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<void> {
-    if (!access && await this.isSsdSession(userId, uploadId)) { await this.ssdUploads!.abortUpload(userId, uploadId); return; }
+    if (await this.isSsdSession(userId, uploadId, access)) { await this.ssdUploads!.abortUpload(userId, uploadId, false, access); return; }
     await this.withTransaction(async (manager) => {
       const session = await manager.findOne(UploadSessionEntity, {
         where: this.sessionWhere(userId, uploadId, access),
@@ -1252,7 +1258,7 @@ export class UploadsService {
   }
 
   async reconcileUploadSession(userId: number, uploadId: string, access?: PublicUploadAccess) {
-    if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.reconcileUploadSession(userId, uploadId);
+    if (await this.isSsdSession(userId, uploadId, access)) return this.ssdUploads!.reconcileUploadSession(userId, uploadId, access);
     return this.withTransaction(async (manager) => {
       // Serializes with chunk commit, finalization, abort, and expiry cleanup.
       const session = await manager.findOne(UploadSessionEntity, {

@@ -1,5 +1,8 @@
 import * as path from "node:path";
 import { DataSource, EntityManager } from "typeorm";
+import { ConflictException, NotFoundException } from "@nestjs/common";
+import type { PublicUploadAccess } from "./public-upload-access";
+import type { UploadSessionEntity } from "../entities/upload-session.entity";
 import { FileEntity } from "../entities/file.entity";
 import { allocateNamespaceName } from "../files/namespace-name";
 import {
@@ -34,19 +37,49 @@ interface JournalRow extends Omit<FinalizationOperation, "totalSize"> {
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const hash = /^[0-9a-f]{64}$/;
-const sessionColumns = `id,"userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","uploadedCount","uploadedSize","accountingInitialized","workspaceId",status,"expiresAt"`;
+const sessionColumns = `origin,id,"userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","uploadedCount","uploadedSize","accountingInitialized","workspaceId",status,"expiresAt"`;
 
 /** Payload I/O never enters a transaction. Production mode accepts only durable SSD sessions. */
 export class PostgresSsdFinalizationStore implements RecoveryStore {
   constructor(
     private readonly db: DataSource,
     private readonly mode: "isolated" | "ssd" = "isolated",
+    private readonly access?: PublicUploadAccess,
   ) {}
+
+  withPublicAccess(access: PublicUploadAccess): PostgresSsdFinalizationStore {
+    if (this.mode !== "ssd" || !access)
+      throw new Error("Public finalization requires the SSD store");
+    return new PostgresSsdFinalizationStore(this.db, "ssd", access);
+  }
+
+  private async authorize(
+    manager: EntityManager,
+    session: UploadSessionEntity,
+    lock: boolean,
+  ): Promise<void> {
+    const access = this.access;
+    if (!access && session.origin === "owner") return;
+    if (
+      !access || this.mode !== "ssd" || session.origin !== "public" ||
+      session.workspaceId !== SSD_UPLOAD_WORKSPACE_ID ||
+      session.userId !== access.userId ||
+      !session.shareLinkId || session.shareLinkId !== access.shareLinkId ||
+      !session.shareRootFolderId || session.shareRootFolderId !== access.shareRootFolderId ||
+      !session.parentId
+    )
+      throw new NotFoundException("Upload session unavailable");
+    await access.authorize(manager, session.parentId, lock);
+    if (session.status !== "completed" &&
+        !(session.expiresAt && session.expiresAt.getTime() > Date.now()))
+      throw new NotFoundException("Upload session unavailable");
+  }
 
   private get selectedSessionColumns(): string {
     return (
       sessionColumns +
-      (this.mode === "ssd" ? ',"expectedSha256","tempPath"' : "")
+      (this.mode === "ssd" ? ',"expectedSha256","tempPath"' : "") +
+      (this.access ? ',"shareLinkId","shareRootFolderId"' : "")
     );
   }
 
@@ -194,6 +227,19 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
     // Once cleaned, ordinary file lifecycle is released. The retained journal remains the commit receipt.
     if (row.cleanupState === "cleaned") {
       const file = files.find((value: FileEntity) => value.id === row.fileId);
+      if (this.access) {
+        const [session] = await manager.query(
+          `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE id=$1 FOR SHARE`,
+          [row.sessionId],
+        );
+        if (!session || session.status !== "completed" ||
+            session.userId !== row.userId || session.uploadId !== row.uploadId ||
+            session.parentId !== row.parentId || !file || file.isDeleted || file.isFolder ||
+            file.userId !== row.userId || file.uploadId !== row.uploadId ||
+            file.parentId !== row.parentId)
+          throw new NotFoundException("Uploaded file unavailable");
+        await this.authorize(manager, session, false);
+      }
       return {
         operation: recovery,
         file: file
@@ -224,6 +270,10 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         : !["pending", "uploading"].includes(session.status))
     )
       throw new Error("Ambiguous finalization session outcome");
+    // Startup recovery has no proof. It can only clean an already committed
+    // public operation. Resuming publication requires a fresh scoped request.
+    if (this.access || row.state !== "committed")
+      await this.authorize(manager, session, false);
     if (row.state !== "committed") {
       if (files.length) throw new Error("Ambiguous uncommitted File outcome");
       return { operation: recovery, file: null };
@@ -413,8 +463,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
     return this.db.transaction(async (manager) => {
       await this.requireDurability(manager);
       const sessions = await manager.query(
-        `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE "userId"=$1 AND "uploadId"=$2 AND origin='owner' FOR UPDATE`,
-        [input.userId, input.uploadId],
+        `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE "userId"=$1 AND "uploadId"=$2 AND origin=$3 FOR UPDATE`,
+        [input.userId, input.uploadId, this.access ? "public" : "owner"],
       );
       if (sessions.length !== 1)
         throw new Error("Unique owned upload session required");
@@ -470,8 +520,15 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       await this.validateOwnerAndParent(
         manager,
         input.userId,
-        session.parentId,
+        session,
       );
+      if (this.access) {
+        const name = await allocateNamespaceName(
+          manager, input.userId, session.parentId, session.filename, "file",
+        );
+        if (name !== session.filename)
+          throw new ConflictException("Upload destination already exists");
+      }
       const [row] = await manager.query(
         `INSERT INTO ssd_finalization_operations
         (id,"sessionId","userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","expectedSha256",binding)
@@ -543,14 +600,16 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
   private async validateOwnerAndParent(
     manager: EntityManager,
     userId: number,
-    parentId: number | null,
-  ): Promise<{ storageUsed: string; storageQuota: string }> {
+    session: UploadSessionEntity,
+  ): Promise<void> {
     const [owner] = await manager.query(
       `SELECT "storageUsed","storageQuota","isActive" FROM users WHERE id=$1 FOR UPDATE`,
       [userId],
     );
     if (!owner || !owner.isActive)
       throw new Error("Finalization owner unavailable");
+    await this.authorize(manager, session, true);
+    const parentId = session.parentId;
     if (parentId !== null) {
       const [parent] = await manager.query(
         `SELECT "userId","isDeleted" FROM folders WHERE id=$1 FOR UPDATE`,
@@ -559,7 +618,6 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       if (!parent || parent.userId !== userId || parent.isDeleted)
         throw new Error("Finalization parent unavailable");
     }
-    return owner;
   }
 
   async commit(operationId: string): Promise<FileEntity> {
@@ -604,7 +662,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       await this.validateOwnerAndParent(
         manager,
         row.userId,
-        row.parentId,
+        session,
       );
       // The session reservation is already part of the shared accounting;
       // commit only transfers it into storageUsed, so the guard checks
@@ -624,6 +682,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       const chosenName = await allocateNamespaceName(
         manager, row.userId, row.parentId, row.filename, "file",
       );
+      if (this.access && chosenName !== session.filename)
+        throw new ConflictException("Upload destination already exists");
       const [{ id }]: Array<{ id: number }> = await manager.query(
         `SELECT nextval(pg_get_serial_sequence('files','id'))::int AS id`,
       );
@@ -657,6 +717,9 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         `UPDATE upload_sessions SET status='completed',"updatedAt"=now() WHERE id=$1`,
         [row.sessionId],
       );
+      // Locks prevent revocation and moves, but a proof or link can still
+      // expire while waiting for namespace allocation or quota updates.
+      if (this.access) await this.authorize(manager, session, false);
       return Object.assign(new FileEntity(), file, {
         size: operation.totalSize,
       });

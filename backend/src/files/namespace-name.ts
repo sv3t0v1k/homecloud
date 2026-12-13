@@ -9,6 +9,7 @@ export async function allocateNamespaceName(
   requested: string,
   kind: "file" | "folder",
   exclude?: { fileId?: number; folderId?: number },
+  reserved: readonly string[] = [],
 ): Promise<string> {
   if (parentId != null) {
     const [parent] = await manager.query(
@@ -25,6 +26,7 @@ export async function allocateNamespaceName(
     [userId, parentId ?? null, exclude?.fileId ?? null, exclude?.folderId ?? null],
   );
   const occupied = new Set(names.map((row) => row.name));
+  for (const name of reserved) occupied.add(name);
   if (!occupied.has(requested)) return requested;
   const dot = kind === "file" ? requested.lastIndexOf(".") : -1;
   const extension = dot > 0 ? requested.slice(dot) : "";

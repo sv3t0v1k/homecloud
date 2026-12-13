@@ -117,6 +117,6 @@ export class SecureUploadMulterOptions implements MulterOptionsFactory {
     UploadRateLimitInterceptor,
   ],
   controllers: [UploadsController],
-  exports: [UploadsService, UploadRateLimitService, UploadRateLimitInterceptor, IngressFileCleanupInterceptor, MulterModule],
+  exports: [SsdUploadsModule, UploadsService, UploadRateLimitService, UploadRateLimitInterceptor, IngressFileCleanupInterceptor, MulterModule],
 })
 export class UploadsModule {}

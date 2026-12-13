@@ -320,17 +320,21 @@ except (ValueError, TypeError):
 1792832000000:BindViewerAuthFamilies1792832000000"
         local EXPECTED_SSD_BINDING_MIGRATIONS="$EXPECTED_BOUND_VIEWER_MIGRATIONS
 1792832100000:EnableSsdUploadBinding1792832100000"
+        local EXPECTED_PUBLIC_SSD_MIGRATIONS="$EXPECTED_SSD_BINDING_MIGRATIONS
+1792832200000:EnablePublicSsdUploadBinding1792832200000"
 
         if [ "$TABLE_COUNT" = 19 ] && {
-          [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] || {
+          [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] || {
             [ "${1:-historical}" != current ] && {
+              [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ];
             };
           };
         }; then
           local VIEWER_CATALOG VIEWER_BOUND=false
-          if [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
+          if [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
+             [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
              [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ]; then
             VIEWER_BOUND=true
           fi
@@ -420,7 +424,8 @@ VIEWER_SCHEMA_SQL
           die "Schema migration set differs from confirmed inventory"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
+        if [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_PREVIEW_MIGRATIONS" ]; then

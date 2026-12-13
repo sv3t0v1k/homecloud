@@ -7,6 +7,7 @@ import {
   LEGACY_UPLOAD_WORKSPACE_ID as legacy,
   SSD_UPLOAD_WORKSPACE_ID as ssd,
 } from "../entities/upload-workspace.entity";
+import { EnablePublicSsdUploadBinding1792832200000 } from "../migrations/1792832200000-EnablePublicSsdUploadBinding";
 import { EnableSsdUploadBinding1792832100000 } from "../migrations/1792832100000-EnableSsdUploadBinding";
 import { DurableUploadWholeSha2561746825200000 } from "../migrations/1746825200000-DurableUploadWholeSha256";
 import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
@@ -73,6 +74,11 @@ postgres("SSD admission after the 1.0.0 migration history", () => {
     return db.transaction(manager => migration[direction](manager.queryRunner!));
   }
 
+  function publicChange(direction: "up" | "down" = "up") {
+    const next = new EnablePublicSsdUploadBinding1792832200000();
+    return db.transaction(manager => next[direction](manager.queryRunner!));
+  }
+
   async function insert(workspace = ssd, base = "/ssd", sha: string | null = digest, isPublic = false) {
     const id = randomUUID();
     const [session] = await db.query(`
@@ -111,15 +117,63 @@ postgres("SSD admission after the 1.0.0 migration history", () => {
     await change();
   });
 
-  it("accepts public legacy sessions but never grants SSD admission via a valid share", async () => {
-    await baseline();
-    await change();
+  async function share() {
     await db.query(`INSERT INTO folders (id,name,"userId") VALUES (1,'root',1)`);
     await db.query(`INSERT INTO files (id,name,"userId","isFolder","folderId") VALUES (1,'root',1,true,1)`);
     await db.query(`INSERT INTO share_links (id,token,"userId","fileId","isFolder","allowUpload")
       VALUES (1,'test',1,1,true,true)`);
+  }
+
+  it("keeps SSD owner-only until migration 40 and restores that guard on rollback", async () => {
+    await baseline();
+    await change();
+    await share();
+    const before = await guard();
+    await insert();
     await insert(legacy, root + "/.tmp", digest, true);
     await expect(insert(ssd, "/ssd", digest, true)).rejects.toThrow("workspace binding");
+    await publicChange();
+    await publicChange("down");
+    expect(await guard()).toBe(before);
+    await expect(insert(ssd, "/ssd", digest, true)).rejects.toThrow("workspace binding");
+  });
+
+  it.each([undefined, "/custom/operator's-ssd"])("checks SSD public scope, invalidation and rollback at %s", async custom => {
+    await baseline(custom);
+    delete process.env.UPLOAD_SSD_PATH;
+    await change();
+    await share();
+    await publicChange();
+    const base = custom ?? "/ssd";
+    const row = await insert(ssd, base, digest, true);
+    await expect(insert(ssd, base, null, true)).rejects.toThrow("workspace binding");
+    await expect(insert(ssd, "/wrong", digest, true)).rejects.toThrow("workspace binding");
+    await expect(db.query(`UPDATE upload_sessions SET "parentId"=NULL`)).rejects.toThrow("immutable");
+    await expect(db.query(`UPDATE upload_sessions SET origin='owner'`)).rejects.toThrow("immutable");
+    await db.query(`UPDATE share_links SET "allowUpload"=false`);
+    await expect(insert(ssd, base, digest, true)).rejects.toThrow("Invalid public upload");
+    await db.query("DELETE FROM share_links");
+    await db.query("DELETE FROM files");
+    await db.query("DELETE FROM folders");
+    await db.query("UPDATE upload_sessions SET status='aborted'");
+    await publicChange();
+    await expect(publicChange("down")).rejects.toThrow("retained public SSD");
+    expect(await db.query('SELECT * FROM upload_sessions')).toMatchObject([{
+      id: row.id, origin: "public", parentId: null, shareLinkId: null, shareRootFolderId: null,
+    }]);
+  });
+
+  it.each([
+    'ALTER TABLE upload_sessions DISABLE TRIGGER "TR_public_upload_binding"',
+    'ALTER TABLE upload_sessions DISABLE TRIGGER "TR_upload_session_binding"',
+    'CREATE OR REPLACE FUNCTION guard_public_upload_binding() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$',
+  ])("rejects untrusted guards before public SSD admission: %s", async sql => {
+    await baseline();
+    await change();
+    const before = await guard();
+    await db.query(sql);
+    await expect(publicChange()).rejects.toThrow("guard");
+    expect(await guard()).toBe(before);
   });
 
   it.each(["/ssd", "/custom/operator's-ssd"])("keeps an existing mapping %s across upgrade and rollback", async custom => {
@@ -157,6 +211,8 @@ postgres("SSD admission after the 1.0.0 migration history", () => {
     const before = await guard();
     await insert(legacy, legacyRoot + "/.tmp", null);
     await change();
+    await publicChange();
+    await publicChange("down");
     expect(await guard()).toBe(before);
     await expect(insert()).rejects.toThrow("workspace binding");
     await change("down");
