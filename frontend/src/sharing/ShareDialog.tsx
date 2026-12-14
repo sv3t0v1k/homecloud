@@ -8,11 +8,14 @@ import { QrCodeImage } from '../ui/QrCodeImage'
 import { FileThumbnail } from '../files/FileThumbnail'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { createShare, listShares, publicShareUrl, revokeShare, type OwnerShare, type ShareTarget } from './api'
+import { prepareShareCover, SHARE_COVER_ACCEPT, ShareCoverImageError } from './shareCoverImage'
 
 export type ShareDialogTarget = ShareTarget & {
   mimeType?: string | null
   updatedAt?: string
 }
+
+type CoverDraft = { kind: 'idle' | 'encoding' } | { kind: 'ready'; image: string } | { kind: 'failed'; message: string }
 
 export function ShareDialog({ target, onClose }: {
   target: ShareDialogTarget
@@ -30,6 +33,8 @@ export function ShareDialog({ target, onClose }: {
   const [expiresInDays, setExpiresInDays] = useState('7')
   const [maxDownloads, setMaxDownloads] = useState('')
   const [qrShareId, setQrShareId] = useState<number | null>(null)
+  const [cover, setCover] = useState<CoverDraft>({ kind: 'idle' })
+  const coverJob = useRef<AbortController | null>(null)
   const mutationLock = useRef(false)
   const listRequest = useRef<AbortController | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
@@ -66,9 +71,40 @@ export function ShareDialog({ target, onClose }: {
 
   useEffect(() => { if (createdId !== null) copyRef.current?.focus() }, [createdId])
 
+  useEffect(() => {
+    setCover({ kind: 'idle' })
+    return () => { coverJob.current?.abort(); coverJob.current = null }
+  }, [target.fileId])
+
+  async function selectCover(file: File) {
+    if (mutationLock.current) return
+    coverJob.current?.abort()
+    const controller = new AbortController()
+    coverJob.current = controller
+    setCover({ kind: 'encoding' })
+    try {
+      const image = await prepareShareCover(file, controller.signal)
+      if (!controller.signal.aborted) setCover({ kind: 'ready', image })
+    } catch (cause) {
+      if (!controller.signal.aborted) setCover({
+        kind: 'failed',
+        message: cause instanceof ShareCoverImageError ? cause.message : 'Не удалось подготовить обложку. Попробуйте другое фото.',
+      })
+    } finally {
+      if (coverJob.current === controller) coverJob.current = null
+    }
+  }
+
+  function removeCover() {
+    if (mutationLock.current) return
+    coverJob.current?.abort()
+    coverJob.current = null
+    setCover({ kind: 'idle' })
+  }
+
   async function submit(event: React.FormEvent) {
     event.preventDefault()
-    if (mutationLock.current) return
+    if (mutationLock.current || coverJob.current || cover.kind === 'encoding' || cover.kind === 'failed') return
     const expiry = Number(expiresInDays)
     const limit = maxDownloads === '' ? undefined : Number(maxDownloads)
     if (!Number.isInteger(expiry) || expiry < 1 || expiry > 36500) {
@@ -91,11 +127,13 @@ export function ShareDialog({ target, onClose }: {
         expiresInDays: expiry,
         ...(password ? { password } : {}),
         ...(limit === undefined ? {} : { maxDownloads: limit }),
+        ...(cover.kind === 'ready' ? { coverImage: cover.image } : {}),
       })
       setShares((current) => [created, ...current.filter((share) => share.id !== created.id)])
       setCreatedId(created.id)
       setPassword('')
       setAllowUpload(false)
+      setCover({ kind: 'idle' })
       setNotice('Ссылка создана.')
       if (listRequest.current) void refresh()
     } catch (cause) {
@@ -242,7 +280,24 @@ export function ShareDialog({ target, onClose }: {
             <label className="field">Лимит скачиваний (необязательно)<input className="input mono" min={1} onChange={(event) => setMaxDownloads(event.target.value)} placeholder="Без ограничений" type="number" value={maxDownloads} /></label>
             <label className="field">Пароль (необязательно)<input autoComplete="new-password" className="input" maxLength={1024} onChange={(event) => setPassword(event.target.value)} type="password" value={password} /></label>
             {target.isFolder ? <label className="field"><span><input type="checkbox" checked={allowUpload} disabled={busy} onChange={(event) => setAllowUpload(event.target.checked)} /> Разрешить загрузку</span><small>Все обладатели ссылки смогут создавать папки и загружать файлы за счёт вашей квоты. Для изменения прав отзовите ссылку и создайте новую.</small></label> : null}
-            <button className={`button ${created ? 'button--ghost' : 'button--primary'} share-create`} disabled={busy} type="submit">{busy ? 'Сохраняем…' : 'Создать ссылку'}</button>
+            <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <label className="field">Своя обложка (необязательно)
+                <input type="file" className="input" accept={SHARE_COVER_ACCEPT} disabled={busy}
+                  aria-invalid={cover.kind === 'failed' || undefined}
+                  aria-describedby={cover.kind === 'failed' ? 'share-cover-hint share-cover-error' : 'share-cover-hint'}
+                  onChange={(event) => {
+                    const file = event.currentTarget.files?.[0]
+                    event.currentTarget.value = ''
+                    if (file) void selectCover(file)
+                  }} />
+              </label>
+              <small id="share-cover-hint">JPG, PNG или WebP до 20 МБ. Без фото используется системная обложка.</small>
+              {cover.kind === 'encoding' ? <p role="status">Подготавливаем обложку…</p> : null}
+              {cover.kind === 'ready' ? <img src={cover.image} alt="Предпросмотр обложки" style={{ display: 'block', maxWidth: '100%', maxHeight: 160, borderRadius: 'var(--radius-sm)' }} /> : null}
+              {cover.kind === 'failed' ? <p className="alert alert--danger" id="share-cover-error" role="alert">{cover.message}</p> : null}
+              {cover.kind !== 'idle' ? <button className="button button--ghost" disabled={busy} onClick={removeCover} type="button" style={{ justifySelf: 'start' }}>Убрать обложку</button> : null}
+            </div>
+            <button className={`button ${created ? 'button--ghost' : 'button--primary'} share-create`} disabled={busy || cover.kind === 'encoding' || cover.kind === 'failed'} type="submit">{busy ? 'Сохраняем…' : 'Создать ссылку'}</button>
           </form>
           {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
           {notice ? <p className="alert alert--success" role="status">{notice}</p> : null}
@@ -276,6 +331,10 @@ function shareStatus(share: OwnerShare): string {
 function shareErrorMessage(cause: unknown): string {
   if (!(cause instanceof ApiError)) return 'Не удалось обновить доступ. Попробуйте ещё раз.'
   const message = cause.message.toLowerCase()
+  if (cause.code === 'SHARE_COVER_UNAVAILABLE' || cause.code === 'INVALID_SHARE_COVER' ||
+      message === 'share cover could not be processed' || message === 'invalid share cover image') {
+    return 'Не удалось обработать обложку. Попробуйте другое фото или создайте ссылку без обложки.'
+  }
   if (cause.kind === 'authentication') return 'Сеанс завершён. Войдите снова.'
   if (cause.kind === 'authorization') return 'У вас нет разрешения открыть доступ к этому объекту.'
   if (cause.status === 404) return 'Объект или ссылка больше недоступны.'

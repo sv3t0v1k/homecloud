@@ -62,6 +62,7 @@ export class SharingController {
         maxDownloads: dto.maxDownloads,
         isFolder: dto.isFolder,
         allowUpload: dto.allowUpload,
+        ...(dto.coverImage !== undefined ? { coverImage: dto.coverImage } : {}),
       },
     );
     return toOwnerShareResponse(share);
@@ -91,7 +92,7 @@ export class SharingController {
   @Get("public/:token")
   @Header("Cache-Control", "no-store")
   async getPublicShare(@Param("token") token: string) {
-    const share = await this.sharingService.findShareByToken(token);
+    const share = await this.sharingService.findShareByToken(token, true);
 
     return {
       token: share.token,
@@ -101,7 +102,9 @@ export class SharingController {
       downloadCount: share.downloadCount,
       createdAt: share.createdAt,
       requiresPassword: !!share.password,
-      ...(!share.password ? { resource: publicResource(share) } : {}),
+      ...(!share.password ? { resource: publicResource(share),
+        ...(share.presentation ? { presentation: share.presentation } : {}),
+      } : {}),
     };
   }
 
@@ -111,8 +114,10 @@ export class SharingController {
     @Param("token") token: string,
     @Body() dto: VerifyPasswordDto,
   ) {
-    const share = await this.sharingService.verifyPublicShare(token, dto.password);
-    return { success: true, resource: publicResource(share) };
+    const share = await this.sharingService.verifyPublicShare(token, dto.password, true);
+    return { success: true, resource: publicResource(share),
+      ...(share.presentation ? { presentation: share.presentation } : {}),
+    };
   }
 
   @Post("public/:token/download")

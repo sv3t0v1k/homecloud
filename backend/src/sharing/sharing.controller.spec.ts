@@ -196,7 +196,7 @@ describe("Public display metadata boundary", () => {
     const service = { verifyPublicShare: jest.fn().mockResolvedValue(share("hash")) };
     const controller = new SharingController(service as any);
     expect(await controller.verifyPassword("tok", { password: "fixture" })).toEqual({ success: true, resource: { name: "safe.pdf", size: "12698", mimeType: "application/pdf" } });
-    expect(service.verifyPublicShare).toHaveBeenCalledWith("tok", "fixture");
+    expect(service.verifyPublicShare).toHaveBeenCalledWith("tok", "fixture", true);
     service.verifyPublicShare.mockRejectedValueOnce(new NotFoundException());
     await expect(controller.verifyPassword("tok", { password: "fixture" })).rejects.toBeInstanceOf(NotFoundException);
   });
@@ -204,7 +204,7 @@ describe("Public display metadata boundary", () => {
     const service = { verifyPublicShare: jest.fn().mockRejectedValue(new BadRequestException()) };
     const controller = new SharingController(service as any);
     await expect(controller.verifyPassword("tok", { password: "wrong" })).rejects.toBeInstanceOf(BadRequestException);
-    expect(service.verifyPublicShare).toHaveBeenCalledWith("tok", "wrong");
+    expect(service.verifyPublicShare).toHaveBeenCalledWith("tok", "wrong", true);
   });
   it("never presents folder mirror size or MIME as aggregate metadata", async () => {
     const controller = new SharingController({ findShareByToken: jest.fn().mockResolvedValue(share(null, true)) } as any);

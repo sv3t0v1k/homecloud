@@ -58,6 +58,10 @@ import {
   SHARE_POLICY_KEYS,
 } from "./public-share-policy";
 
+import { normalizeShareCover, readSharePresentation, saveShareCover, SharePresentation } from "./share-appearance";
+
+type PublicShareWithPresentation = ShareLinkEntity & { presentation?: SharePresentation };
+
 const MAX_ACTIVE_PUBLIC_ARCHIVES = 2;
 
 @Injectable()
@@ -81,6 +85,8 @@ export class SharingService {
     ));
   }
 
+  private activeCoverRender = false;
+
   async createShareLink(
     userId: number,
     fileId: number,
@@ -90,29 +96,33 @@ export class SharingService {
       maxDownloads?: number | null; // null/undefined = unlimited
       isFolder?: boolean;
       allowUpload?: boolean;
+      coverImage?: string;
     },
   ) {
-    const passwordHash = options.password ? await bcrypt.hash(options.password, 10) : undefined;
     try {
+      let cover: Buffer | undefined;
+      if (options.coverImage !== undefined) {
+        // Do not admit work to the shared media worker for an inaccessible share.
+        // Release DB locks before IPC; everything is checked again on insert.
+        await this.shareLinkRepository.manager.transaction((manager) =>
+          this.validateShareCreation(manager, userId, fileId, options),
+        );
+        if (this.activeCoverRender) {
+          throw new HttpException(
+            { code: "SHARE_COVER_BUSY", message: "Share cover worker is busy" },
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+        this.activeCoverRender = true;
+        try {
+          cover = await normalizeShareCover(options.coverImage);
+        } finally {
+          this.activeCoverRender = false;
+        }
+      }
+      const passwordHash = options.password ? await bcrypt.hash(options.password, 10) : undefined;
       return await this.shareLinkRepository.manager.transaction(async (manager) => {
-        await lockDownloadOwner(manager, userId);
-        const file = await lockDownloadTarget(manager, userId, fileId);
-        await assertVisibleShareTarget(manager, file);
-
-        if (file.isFolder && options.isFolder === false)
-          throw new BadRequestException("Cannot share folder as file");
-        if (!file.isFolder && options.isFolder === true)
-          throw new BadRequestException("Cannot share file as folder");
-        if (options.allowUpload && !file.isFolder)
-          throw new BadRequestException("Only folders can allow public uploads");
-        if (!file.isFolder && !isPublicSizeAllowed(this.policy, Number(file.size)))
-          throw new BadRequestException("File exceeds maximum shareable size");
-        if (!file.isFolder && !isPublicMimeAllowed(this.policy, file.mimeType))
-          throw new BadRequestException("File type is not allowed for sharing");
-
-        const user = await manager.withRepository(this.userRepository).findOne({ where: { id: userId } });
-        if (!user || !user.isActive || user.id !== userId) throw unavailable();
-
+        const { file, user } = await this.validateShareCreation(manager, userId, fileId, options);
         const expiresAt = new Date();
         expiresAt.setDate(expiresAt.getDate() + (options.expiresInDays ?? 7));
         const repository = manager.getRepository(ShareLinkEntity);
@@ -131,12 +141,37 @@ export class SharingService {
           file,
         });
         await repository.save(shareLink);
+        if (cover) await saveShareCover(manager, shareLink.id, cover);
         return shareLink;
       });
     } catch (error) {
       if (error instanceof NotFoundException) throw new NotFoundException("File not found");
       return throwDownloadError(error);
     }
+  }
+
+  private async validateShareCreation(
+    manager: EntityManager, userId: number, fileId: number,
+    options: { isFolder?: boolean; allowUpload?: boolean },
+  ): Promise<{ file: FileEntity; user: UserEntity }> {
+    await lockDownloadOwner(manager, userId);
+    const file = await lockDownloadTarget(manager, userId, fileId);
+    await assertVisibleShareTarget(manager, file);
+
+    if (file.isFolder && options.isFolder === false)
+      throw new BadRequestException("Cannot share folder as file");
+    if (!file.isFolder && options.isFolder === true)
+      throw new BadRequestException("Cannot share file as folder");
+    if (options.allowUpload && !file.isFolder)
+      throw new BadRequestException("Only folders can allow public uploads");
+    if (!file.isFolder && !isPublicSizeAllowed(this.policy, Number(file.size)))
+      throw new BadRequestException("File exceeds maximum shareable size");
+    if (!file.isFolder && !isPublicMimeAllowed(this.policy, file.mimeType))
+      throw new BadRequestException("File type is not allowed for sharing");
+
+    const user = await manager.withRepository(this.userRepository).findOne({ where: { id: userId } });
+    if (!user || !user.isActive || user.id !== userId) throw unavailable();
+    return { file, user };
   }
 
   private async withVisibleShare<T>(
@@ -177,14 +212,20 @@ export class SharingService {
     }
   }
 
-  async findShareByToken(token: string): Promise<ShareLinkEntity> {
-    return this.withVisibleShare(token, false, async (share) => share);
+  async findShareByToken(token: string, presentation = false): Promise<PublicShareWithPresentation> {
+    return this.withVisibleShare(token, false, async (share, manager) =>
+      presentation && !share.password
+        ? Object.assign(share, { presentation: await readSharePresentation(manager, share.id) })
+        : share,
+    );
   }
 
-  async verifyPublicShare(token: string, password: string): Promise<ShareLinkEntity> {
+  async verifyPublicShare(token: string, password: string, presentation = false): Promise<PublicShareWithPresentation> {
     return this.withVisibleShare(token, true, async (share, manager) => {
       await this.checkSharePassword(share, password, manager.getRepository(ShareLinkEntity));
-      return share;
+      return presentation
+        ? Object.assign(share, { presentation: await readSharePresentation(manager, share.id) })
+        : share;
     });
   }
 

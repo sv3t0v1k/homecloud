@@ -1,13 +1,13 @@
 import { StorageLocationEntity } from "../entities/storage-location.entity";
 import { randomUUID } from "node:crypto";
-import { NotFoundException } from "@nestjs/common";
+import { ForbiddenException, NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { DataSource, QueryRunner } from "typeorm";
 import { FileEntity } from "../entities/file.entity";
 import { FolderEntity } from "../entities/folder.entity";
 import { RefreshTokenEntity } from "../entities/refresh-token.entity";
 import { ShareLinkEntity } from "../entities/share-link.entity";
-import { UserEntity } from "../entities/user.entity";
+import { UserEntity, UserRole } from "../entities/user.entity";
 import { AddMissingIndexes1746825010000 } from "../migrations/1746825010000-AddMissingIndexes";
 import { AddShareFailedAttempts1746825100000 } from "../migrations/1746825100000-AddShareFailedAttempts";
 import { AddShareMaxDownloads1746825090000 } from "../migrations/1746825090000-AddShareMaxDownloads";
@@ -22,6 +22,10 @@ import { ShareLinksTokenUnique1746825040000 } from "../migrations/1746825040000-
 import { ShareLockedUntilTimestamptz1746825120000 } from "../migrations/1746825120000-ShareLockedUntilTimestamptz";
 import { AddUserRolesAndSessionVersion1792831400000 } from "../migrations/1792831400000-AddUserRolesAndSessionVersion";
 import { PreviewContentIdentity1792831800000 } from "../migrations/1792831800000-PreviewContentIdentity";
+import sharp from "sharp";
+import * as decoder from "../previews/isolated-preview/client";
+import { PublicShareAppearance1792832400000 } from "../migrations/1792832400000-PublicShareAppearance";
+import { ShareAppearanceController } from "./share-appearance.controller";
 import { SharingService } from "./sharing.service";
 import { StorageService } from "../storage/storage.service";
 import * as bcrypt from "bcryptjs";
@@ -92,6 +96,7 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
       await migrationRunner.rollbackTransaction();
       throw error;
     }
+    await new PublicShareAppearance1792832400000().up(migrationRunner);
     await dataSource.query(
       `INSERT INTO "${schema}"."users" ("id", "email", "password", "isActive") VALUES ($1, $2, $3, $4)`,
       [testUserId, "test@test", "test-password", true],
@@ -124,9 +129,60 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
 
   beforeEach(async () => {
     try {
-      await dataSource.query(`TRUNCATE TABLE ${table}`);
+      await dataSource.query(`TRUNCATE TABLE ${table}, "${schema}".public_share_appearance`);
     } catch {
       // Table doesn't exist yet (migration not applied in this schema). Skip cleanup.
+    }
+  });
+
+  it("не отправляет обложку в worker, если файл недоступен владельцу ссылки", async () => {
+    const worker = jest.spyOn(decoder, "renderIsolatedPreview");
+    try {
+      await expect(service.createShareLink(testUserId, testFileId + 1, {
+        coverImage: "data:image/jpeg;base64,",
+      })).rejects.toBeInstanceOf(NotFoundException);
+      expect(worker).not.toHaveBeenCalled();
+    } finally { worker.mockRestore(); }
+  });
+
+  it("закрывает собственную обложку паролем, не расходует скачивание и проверяет отзыв", async () => {
+    const jpeg = await sharp({ create: { width: 40, height: 40, channels: 3, background: "green" } }).jpeg().toBuffer();
+    const png = await sharp(jpeg).png().toBuffer();
+    const worker = jest.spyOn(decoder, "renderIsolatedPreview").mockResolvedValueOnce(png);
+    const link = await service.createShareLink(testUserId, testFileId, {
+      coverImage: "data:image/jpeg;base64," + jpeg.toString("base64"), password: "example-fixture", maxDownloads: 1,
+    }).finally(() => worker.mockRestore());
+    expect((await service.findShareByToken(link.token, true)).presentation).toBeUndefined();
+    await expect(service.verifyPublicShare(link.token, "bad-password", true)).rejects.toBeInstanceOf(ForbiddenException);
+    const opened = await service.verifyPublicShare(link.token, "example-fixture", true);
+    expect(opened.presentation?.systemCover).toBe("bay");
+    expect(opened.presentation?.coverImage).toMatch(/^data:image\/png;base64,/);
+    expect(await counters()).toEqual({ [link.token]: 0 });
+    await service.revokeShare(testUserId, link.id);
+    await expect(service.findShareByToken(link.token, true)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.verifyPublicShare(link.token, "example-fixture", true)).rejects.toBeInstanceOf(NotFoundException);
+    await dataSource.query(`DELETE FROM ${table} WHERE id = $1`, [link.id]);
+    expect(await dataSource.query("SELECT cover FROM public_share_appearance WHERE id = $1", [link.id])).toEqual([]);
+  });
+
+  it("ограничивает глобальный фон актуальной сессией администратора", async () => {
+    const controller = new ShareAppearanceController(dataSource);
+    const users = dataSource.getRepository(UserEntity);
+    const current = await users.findOneByOrFail({ id: testUserId });
+    const request = { user: { userId: current.id, email: current.email, sessionVersion: current.sessionVersion } } as
+      Parameters<ShareAppearanceController["getAppearance"]>[0];
+    const old = await service.createShareLink(testUserId, testFileId, {});
+    try {
+      await users.update({ id: current.id }, { role: UserRole.USER });
+      await expect(controller.getAppearance(request)).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(controller.patchAppearance(request, { defaultCover: "graphite" })).rejects.toBeInstanceOf(ForbiddenException);
+      await users.update({ id: current.id }, { role: UserRole.ADMIN });
+      await expect(controller.getAppearance(request)).resolves.toEqual({ defaultCover: "bay" });
+      await expect(controller.patchAppearance(request, { defaultCover: "night-city" })).resolves.toEqual({ defaultCover: "night-city" });
+      await expect(service.findShareByToken(old.token, true)).resolves.toMatchObject({ presentation: { systemCover: "night-city" } });
+      await expect(controller.patchAppearance({ user: { ...request.user, sessionVersion: "999" } } as typeof request, { defaultCover: "graphite" })).rejects.toBeInstanceOf(UnauthorizedException);
+    } finally {
+      await users.update({ id: current.id }, { role: current.role });
     }
   });
 

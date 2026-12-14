@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type ComponentProps, type FormEvent } from 'react'
+import { Ellipsis, EyeOff, ShieldCheck } from 'lucide-react'
 import { useParams, useSearchParams } from 'react-router-dom'
+import { PublicShareCover } from './PublicShareCover'
+import './PublicShareCover.css'
 import { PublicUploadPanel } from './PublicUploadPanel'
 import { Icon } from '../ui/Icon'
 import { HolidayDecorAuto, HolidayGarlandFrame, HolidayLogoDecor } from '../holidays/HolidayDecor'
@@ -19,6 +22,8 @@ function PublicShareContent({ token }: { token: string }) {
   const redirectedError = browserDownloadError(searchParams.get('downloadError'))
   const [share, setShare] = useState<PublicShare | null>(null)
   const [password, setPassword] = useState('')
+  const [passwordVisible, setPasswordVisible] = useState(false)
+  const [fileView, setFileView] = useState<'list' | 'grid'>('list')
   const [verifiedPassword, setVerifiedPassword] = useState<string | null>(null)
   const [children, setChildren] = useState<SharedChildren | null>(null)
   const [trail, setTrail] = useState<{ id: number; name: string }[]>([])
@@ -53,10 +58,10 @@ function PublicShareContent({ token }: { token: string }) {
     const controller = new AbortController()
     requestEpoch.current += 1
     mutationController.current?.abort(); lock.current = false; setVerifying(false); setDownloadTarget(null); setDownloadFailure(null); setVerifyError(''); setChildren(null)
-    setShare(null); setVerifiedPassword(null); setPassword(''); setTrail([]); setOffset(0); setLoading(true); setError(null)
+    setShare(null); setVerifiedPassword(null); setPassword(''); setPasswordVisible(false); setTrail([]); setOffset(0); setLoading(true); setError(null)
     getPublicShare(token, controller.signal).then((data) => {
       if (controller.signal.aborted) return
-      setShare(data)
+      setShare(data.requiresPassword ? { ...data, resource: undefined, presentation: undefined } : data)
       if (!data.requiresPassword) setVerifiedPassword('')
     }).catch((cause: unknown) => { if (!controller.signal.aborted) setError(publicError(cause)) })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
@@ -112,7 +117,7 @@ function PublicShareContent({ token }: { token: string }) {
       const result = await verifyPublicShare(token, password, controller.signal)
       if (epoch !== requestEpoch.current) return
       if (!result.success) { setVerifyError('Неверный пароль. Попробуйте ещё раз.'); return }
-      setShare((current) => current ? { ...current, ...(result.resource ? { resource: result.resource } : {}) } : current)
+      setShare((current) => current ? { ...current, resource: result.resource, presentation: result.presentation } : current)
       focusAfterUnlock.current = true
       setVerifiedPassword(password); setPassword('')
     } catch (cause) { if (epoch === requestEpoch.current) setVerifyError(publicError(cause)) }
@@ -140,68 +145,131 @@ function PublicShareContent({ token }: { token: string }) {
     focusFolder.current = true
   }
 
-  const rootName = share?.resource?.name ?? 'Общая папка'
+  const authorized = share !== null && verifiedPassword !== null
+  const protectedResource = share?.requiresPassword && !authorized
+  const rootName = authorized ? share.resource?.name ?? 'Общая папка' : 'Общая папка'
   const folderPath = [rootName, ...trail.map((entry) => entry.name)].join(' / ')
-
-  const protectedResource = share?.requiresPassword && verifiedPassword === null
-  const expiration = share?.expiresAt ? new Date(share.expiresAt) : null
   const holiday = useHolidayTheme()
-  const title = protectedResource ? 'Доступ защищён паролем' : share?.resource?.name || (share?.isFolder ? 'Общая папка' : !share && !loading ? 'Ссылка недоступна' : 'Файл по ссылке')
-  return <main className="public-share-page">
+  const title = protectedResource ? 'Доступ защищён паролем'
+    : authorized ? share.resource?.name || (share.isFolder ? 'Общая папка' : 'Файл по ссылке')
+    : loading ? 'Открываем ссылку…' : 'Ссылка недоступна'
+  const busyRoot = downloadTarget === 'root'
+
+  return <main className="public-share-screen">
     <HolidayDecorAuto />
-    <div className="public-share-layout">
-      <header className="public-share-brand"><span className="holiday-mark"><Icon name="cloud" width="28" height="28" />{holiday && holiday.id !== 'new-year' ? <HolidayLogoDecor theme={holiday} /> : null}</span><span>HomeCloud</span></header>
-      <section className="public-share-card" aria-labelledby="share-title" aria-busy={loading}>
+    <div className="public-share-shell">
+      <PublicShareCover
+        title={title} titleRef={titleRef}
+        kicker={protectedResource ? 'Защищённая ссылка' : authorized && share.isFolder ? 'Общая папка' : 'Общий доступ'}
+        kind={protectedResource ? 'lock' : authorized ? (share.isFolder ? 'folder' : 'file') : 'link'}
+        authorized={authorized} locked={protectedResource}
+        presentation={authorized ? share.presentation : undefined}
+        expiresAt={authorized ? share.expiresAt : undefined}
+        brandDecoration={holiday && holiday.id !== 'new-year' ? <HolidayLogoDecor theme={holiday} /> : null}
+      />
+      <section className="public-share-cover-card" aria-labelledby="share-title" aria-busy={loading}>
         {holiday?.id === 'new-year' ? <HolidayGarlandFrame sides={[8, 4, 8, 4]} /> : null}
-        <div className="public-share-symbol"><Icon name={protectedResource ? 'lock' : share?.isFolder ? 'folder' : 'file'} width="32" height="32" /></div>
-        <p className="public-share-kicker">{protectedResource ? 'Защищённая ссылка' : share?.isFolder ? 'Общая папка' : 'Общий доступ'}</p>
-        <h1 ref={titleRef} tabIndex={-1} id="share-title" className="public-share-title" title={title}>{title}</h1>
-        {share?.resource && !protectedResource && !share.isFolder ? <p className="public-share-metadata">{share.resource.size !== null ? formatBytes(share.resource.size) : 'Размер не указан'}{share.resource.mimeType ? <> · <span>{fileTypeLabel(share.resource.mimeType)}</span></> : null}</p> : null}
-        {verifiedPassword !== null && expiration && Number.isFinite(expiration.getTime()) ? <p className="public-share-metadata">Доступ до <time dateTime={expiration.toISOString()}>{expiration.toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })}</time></p> : null}
         {loading ? <p className="muted" role="status">Загружаем…</p> : null}
         {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
         {redirectedError ? <p className="alert alert--danger" role="alert">{redirectedError}</p> : null}
-        {!share && !loading ? <button className="button button--ghost" type="button" onClick={() => { clearRedirectError(); setRetry((value) => value + 1) }}>Повторить</button> : null}
-        {protectedResource ? <form className="public-share-password" onSubmit={(event) => void verify(event)}>
-          <p className="muted">Введите пароль, который передал владелец ссылки.</p>
-          <label className="field">Пароль ссылки<input className="input" type="password" autoComplete="current-password" aria-invalid={verifyError ? true : undefined} aria-describedby={verifyError ? 'verify-error' : undefined} required maxLength={1024} disabled={busy} value={password} onChange={(event) => setPassword(event.target.value)} /></label>
-          {verifyError ? <p id="verify-error" className="alert alert--danger" role="alert">{verifyError}</p> : null}
-          <button className="button button--primary" type="submit" disabled={busy}>{verifying ? 'Проверяем…' : 'Открыть доступ'}</button>
+        {!share && !loading ? <button className="button button--ghost public-share-retry" type="button" onClick={() => { clearRedirectError(); setRetry((value) => value + 1) }}>
+          <Icon name="refresh" />Повторить
+        </button> : null}
+        {protectedResource ? <form className="public-share-unlock" onSubmit={(event) => void verify(event)}>
+          <div className="public-share-feature-icon"><Icon name="lock" width={33} height={33} /></div>
+          <div className="public-share-panel-copy">
+            <h2>Введите пароль</h2>
+            <p className="muted">Используйте пароль, который передал владелец ссылки.</p>
+          </div>
+          <div>
+            <label htmlFor="public-share-password" className="field">Пароль ссылки</label>
+            <div className="public-share-password-field">
+              <input id="public-share-password" type={passwordVisible ? 'text' : 'password'} autoComplete="current-password"
+                aria-invalid={verifyError ? true : undefined} aria-describedby={verifyError ? 'verify-error' : undefined}
+                required maxLength={1024} disabled={busy} value={password} onChange={(event) => setPassword(event.target.value)} />
+              <button className="public-share-util" type="button" disabled={busy}
+                aria-label={passwordVisible ? 'Скрыть пароль' : 'Показать пароль'} onClick={() => setPasswordVisible((value) => !value)}>
+                {passwordVisible ? <EyeOff size={20} aria-hidden="true" /> : <Icon name="preview" />}
+              </button>
+            </div>
+            {verifyError ? <p id="verify-error" className="alert alert--danger" role="alert">{verifyError}</p> : null}
+          </div>
+          <button className="button button--primary public-share-primary" type="submit" disabled={busy}>{verifying ? 'Проверяем…' : 'Открыть доступ'}</button>
         </form> : null}
         {share && verifiedPassword !== null ? <>
-          {share.isFolder && trail.length > 0 ? <nav aria-label="Путь общей папки" aria-describedby="public-current-folder" className="public-share-navigation" tabIndex={-1} ref={pathRef}>
-            <button className="button button--ghost" type="button" disabled={busy} onClick={() => changeFolder([])}>{rootName}</button>
-            {trail.map((entry, index) => index === trail.length - 1
-              ? <span className="public-current-folder" id="public-current-folder" aria-current="location" key={entry.id}>{entry.name}</span>
-              : <button className="button button--ghost" key={entry.id} type="button" disabled={busy} onClick={() => changeFolder(trail.slice(0, index + 1))}>{entry.name}</button>)}
-          </nav> : null}
-          <div className="public-share-actions"><button className="button button--primary" type="button" disabled={busy} onClick={() => void download()}><Icon name="download" />{downloadTarget === 'root' ? 'Готовим скачивание…' : share.isFolder ? 'Скачать всю общую папку ZIP' : 'Скачать файл'}</button></div>
-          {downloadFailure?.target === 'root' ? <p className="alert alert--danger" role="alert">{downloadFailure.message}</p> : null}
-          <p className="public-share-limit">{'Файлы и архивы сохраняет браузер. Состояние смотрите в его загрузках.'}</p>
-          {share.isFolder ? <PublicUploadPanel token={token} password={verifiedPassword} parentId={children?.parentId}
-            targetName={folderPath} onCommit={refreshListing} /> : null}
-          {share.isFolder ? <div className="public-share-folder">
-            {listingBusy ? <p className="muted" role="status">Загружаем содержимое папки…</p> : null}
-            {listingError ? <div className="alert alert--danger"><p role="alert">{listingError}</p><button className="button button--ghost" type="button" onClick={() => setListingRevision((value) => value + 1)}>Повторить загрузку</button></div> : null}
-            {children?.items.length === 0 ? <p className="muted">Папка пуста.</p> : null}
-            <ul className="public-share-items">{children?.items.map((item) => <li key={`${item.kind}-${item.id}`} className="public-share-item">
-              <Icon name={item.kind === 'folder' ? 'folder' : 'file'} />
-              <div className="public-share-item-copy"><span title={item.name}>{item.name}</span><small>{item.kind === 'folder' ? 'Папка' : item.size === null ? 'Размер не указан' : formatBytes(item.size)}</small></div>
-              {item.kind === 'folder' ? <button className="button button--ghost" aria-label={`Открыть ${item.name}`} type="button" disabled={busy || listingBusy} onClick={() => changeFolder([...trail, { id: item.id, name: item.name }])}>Открыть</button>
-                : <button className="button button--ghost" aria-label={`${downloadTarget === item.id ? 'Готовим скачивание' : 'Скачать'} ${item.name}`} type="button" disabled={busy} onClick={() => void download(item.id, item.name)}>{downloadTarget === item.id ? 'Готовим скачивание…' : 'Скачать'}</button>}
-              {downloadFailure?.target === item.id ? <p className="alert alert--danger" role="alert">{downloadFailure.message}</p> : null}
-            </li>)}</ul>
-            {children ? <nav aria-label="Страницы общей папки" className="public-share-navigation">
-              <button className="button button--ghost" type="button" disabled={busy || listingBusy || offset === 0} onClick={() => changePage(Math.max(0, offset - 50))}>Предыдущая страница</button>
-              <button className="button button--ghost" type="button" disabled={busy || listingBusy || !children.hasMore} onClick={() => changePage(offset + 50)}>Следующая страница</button>
-            </nav> : null}
-          </div> : null}
+          {share.isFolder ? null : <div className="public-share-panel-copy">
+            <div className="public-share-feature-icon"><Icon name={fileAppearance(share.resource?.name ?? '').icon} width={34} height={34} /></div>
+            <h2>{share.resource?.mimeType ? fileTypeLabel(share.resource.mimeType) : 'Файл'}</h2>
+            {share.resource ? <p className="muted public-share-size">{share.resource.size !== null ? formatBytes(share.resource.size) : 'Размер не указан'}</p> : null}
+          </div>}
+          <div className={share.isFolder ? 'public-share-download public-share-download-folder' : 'public-share-download'}>
+            <button className="button button--primary public-share-primary" type="button" disabled={busy}
+              aria-label={share.isFolder && !busyRoot ? 'Скачать всю общую папку ZIP' : undefined}
+              onClick={() => void download()}>
+              <Icon name="download" />
+              {busyRoot ? 'Готовим скачивание…' : share.isFolder ? <>Скачать всю папку <span className="public-share-zip" aria-hidden="true">ZIP</span></> : 'Скачать файл'}
+            </button>
+            {downloadFailure?.target === 'root' ? <p className="alert alert--danger" role="alert">{downloadFailure.message}</p> : null}
+            <p className="public-share-browser-note">Файлы и архивы сохраняет браузер. Состояние смотрите в его загрузках.</p>
+          </div>
+          {share.isFolder ? <>
+            <div className="public-share-contents" aria-busy={listingBusy}>
+              <div className="public-share-folder-heading">
+                <h2>Содержимое</h2>
+                <div className="public-share-view-options" role="group" aria-label="Вид папки">
+                  <button type="button" className="public-share-util" aria-label="Список" title="Список" aria-pressed={fileView === 'list'} onClick={() => setFileView('list')}><Icon name="list" /></button>
+                  <button type="button" className="public-share-util" aria-label="Плитка" title="Плитка" aria-pressed={fileView === 'grid'} onClick={() => setFileView('grid')}><Icon name="grid" /></button>
+                </div>
+              </div>
+              {trail.length > 0 ? <nav aria-label="Путь общей папки" aria-describedby="public-current-folder" className="public-share-navigation public-share-breadcrumbs" tabIndex={-1} ref={pathRef}>
+                <button className="button button--ghost" type="button" disabled={busy} onClick={() => changeFolder([])}>{rootName}</button>
+                {trail.map((entry, index) => index === trail.length - 1
+                  ? <span className="public-current-folder" id="public-current-folder" aria-current="location" key={entry.id}><Icon name="chevron" width={15} height={15} />{entry.name}</span>
+                  : <button className="button button--ghost" key={entry.id} type="button" disabled={busy} onClick={() => changeFolder(trail.slice(0, index + 1))}>
+                      <Icon name="chevron" width={15} height={15} />{entry.name}
+                    </button>)}
+              </nav> : null}
+              {listingBusy ? <p className="muted" role="status">Загружаем содержимое папки…</p> : null}
+              {listingError ? <div className="alert alert--danger"><p role="alert">{listingError}</p><button className="button button--ghost" type="button" onClick={() => setListingRevision((value) => value + 1)}>Повторить загрузку</button></div> : null}
+              {children?.items.length === 0 ? <p className="muted public-share-empty">Папка пуста.</p> : null}
+              {children?.items.length ? <ul className="public-share-file-list" data-layout={fileView}>{children.items.map((item) => {
+                const folder = item.kind === 'folder'
+                const appearance = folder ? { icon: 'folder' as const, type: 'folder' } : fileAppearance(item.name)
+                const pending = downloadTarget === item.id
+                return <li key={item.kind + '-' + item.id} className="public-share-file-row">
+                  <span className="public-share-file-icon" data-type={appearance.type}><Icon name={appearance.icon} width={23} height={23} /></span>
+                  <div className="public-share-file-copy"><span title={item.name}>{item.name}</span><small>{folder ? 'Папка' : item.size === null ? 'Размер не указан' : formatBytes(item.size)}</small></div>
+                  {folder ? <button className="public-share-util public-share-file-action" aria-label={'Открыть ' + item.name} title={'Открыть ' + item.name} type="button" disabled={busy || listingBusy}
+                    onClick={() => changeFolder([...trail, { id: item.id, name: item.name }])}><Icon name="chevron" /></button>
+                    : <button className="public-share-util public-share-file-action" aria-label={(pending ? 'Готовим скачивание ' : 'Скачать ') + item.name} title={(pending ? 'Готовим скачивание ' : 'Скачать ') + item.name} type="button" disabled={busy}
+                        onClick={() => void download(item.id, item.name)}>{pending ? <Ellipsis size={20} aria-hidden="true" /> : <Icon name="download" />}</button>}
+                  {downloadFailure?.target === item.id ? <p className="alert alert--danger public-share-row-error" role="alert">{downloadFailure.message}</p> : null}
+                </li>
+              })}</ul> : null}
+              {children && (offset > 0 || children.hasMore) ? <nav aria-label="Страницы общей папки" className="public-share-navigation public-share-pagination">
+                <button className="button button--ghost" type="button" disabled={busy || listingBusy || offset === 0} onClick={() => changePage(Math.max(0, offset - 50))}>Предыдущая страница</button>
+                <button className="button button--ghost" type="button" disabled={busy || listingBusy || !children.hasMore} onClick={() => changePage(offset + 50)}>Следующая страница</button>
+              </nav> : null}
+            </div>
+            <div className="public-share-cover-upload">
+              <PublicUploadPanel token={token} password={verifiedPassword} parentId={children?.parentId} targetName={folderPath} onCommit={refreshListing} />
+            </div>
+          </> : null}
         </> : null}
       </section>
-      <footer className="public-share-footer">Безопасный доступ через HomeCloud</footer>
     </div>
+    <footer className="public-share-cover-footer"><ShieldCheck size={17} aria-hidden="true" strokeWidth={1.6} />Безопасный доступ через HomeCloud</footer>
   </main>
 }
+
+function fileAppearance(name: string): { icon: ComponentProps<typeof Icon>['name']; type: string } {
+  if (/\.(jpe?g|png|gif|webp|tiff?|heic|avif)$/i.test(name)) return { icon: 'image', type: 'image' }
+  if (/\.pdf$/i.test(name)) return { icon: 'text', type: 'pdf' }
+  if (/\.(wav|mp3|m4a|aac|ogg|flac)$/i.test(name)) return { icon: 'file', type: 'audio' }
+  if (/\.(txt|md|log|csv)$/i.test(name)) return { icon: 'text', type: 'text' }
+  return { icon: 'file', type: 'file' }
+}
+
 
 function publicError(cause: unknown): string {
   if (cause instanceof ApiError) {
