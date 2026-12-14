@@ -103,7 +103,8 @@ class VolumeTests(unittest.TestCase):
             host.assert_called_once_with('/proc/self/ns/mnt', '/proc/1/ns/mnt')
             existing.assert_not_called()
             self.assertIn('4096 байт и 10 inode', output.getvalue())
-            self.assertIn('выключенным', output.getvalue())
+            self.assertNotIn('выключенным', output.getvalue())
+            self.assertNotIn('включённым', output.getvalue())
             for changes in (dict(serial='other'), dict(uuid='uuid-db'), dict(min_free_bytes=4097),
                             dict(min_free_inodes=0)):
                 with self.subTest(changes=changes), patch.dict(self.volume, changes), self.assertRaises(p.Refusal):

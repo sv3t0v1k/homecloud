@@ -256,7 +256,7 @@ def upload_configuration(disk):
     gate = ' '.join((
         'upload', disk['uuid'], mount, data,
         '1001', '65533', source, fs_type,
-    )) + '\\n'
+    )) + '\n'
 
     override = {
         'services': {
@@ -353,6 +353,99 @@ def check_update_directory(source, mode):
             'Неверный владелец или права update directory')
 
 
+def upload_contract(inventory):
+    if 'upload' not in inventory:
+        return None
+    require(check_inventory_layout(inventory) == '/etc/homecloud'
+            and 'project_root' not in inventory,
+            'SSD требует обычную установку HomeCloud')
+    disk = inventory['upload']
+    override, gate = upload_configuration(disk)
+    require(len({inventory['ssd']['uuid'], inventory['hdd']['uuid'],
+                 disk['uuid']}) == 3, 'Повторный UUID SSD')
+    return override['services']['backend'], gate
+
+
+def read_upload_artifact(path, mode):
+    require(path.is_absolute() and path.resolve(strict=True) == path,
+            'Неканонический SSD artifact')
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode), 'Требуется обычный SSD artifact')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and os.path.samestat(before, meta)
+                and meta.st_nlink == 1
+                and (meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode))
+                    == (0, 0, mode)
+                and meta.st_size <= 16384
+                and not os.listxattr(fd), 'Небезопасный SSD artifact')
+        raw = handle.read(16385)
+        after = os.fstat(fd)
+        require(len(raw) == meta.st_size and len(raw) <= 16384
+                and os.path.samestat(meta, path.lstat())
+                and (meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+                    == (after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                'SSD artifact изменился или превышает предел')
+        return raw
+
+
+def check_upload_config_directory(config_dir):
+    directory = ordinary_directory(config_dir)
+    meta = directory.stat()
+    require((meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode))
+            == (0, 0, 0o700)
+            and not os.listxattr(directory, follow_symlinks=False),
+            'Небезопасный SSD config directory')
+    for parent in directory.parents:
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                and not info.st_mode & 0o022
+                and not os.listxattr(parent, follow_symlinks=False),
+                'Небезопасный родитель SSD config directory')
+
+
+def check_upload_artifacts(inventory, config_dir):
+    root = Path(config_dir)
+    override_path = root / 'upload-ssd.compose.json'
+    gate_path = root / 'startup-upload.gate'
+    contract = upload_contract(inventory)
+    if contract is None:
+        for path in (override_path, gate_path):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise Refusal('SSD OFF: обнаружен лишний artifact')
+        return None
+    check_upload_config_directory(config_dir)
+    backend, gate = contract
+    expected = (json.dumps({'services': {'backend': backend}}, indent=2)
+                + '\n').encode('utf-8')
+    require(read_upload_artifact(override_path, 0o600) == expected,
+            'SSD override не совпадает с inventory')
+    require(read_upload_artifact(gate_path, 0o644) == gate.encode('ascii'),
+            'SSD startup gate не совпадает с inventory')
+    return override_path
+
+
+def check_prepared_upload(inventory):
+    if 'upload' not in inventory:
+        return
+    upload_contract(inventory)
+    disk = inventory['upload']
+    binding = check_upload_mount(inventory, disk)
+    require(binding == {
+        'host_directory': disk['data'],
+        'container_path': '/ssd',
+        'mount_source': disk['mount_source'],
+        'filesystem_root': '/' + UPLOAD_DIRECTORY,
+        'filesystem_type': disk['filesystem_type'],
+    }, 'Фактическая привязка SSD отличается от inventory')
+    check_data_directory(disk['data'], disk, 1001, 65533)
+    check_upload_marker(Path(disk['data']))
+
+
 def check_config(config, inventory):
     config_dir = check_inventory_layout(inventory)
     services = config['services']
@@ -370,11 +463,45 @@ def check_config(config, inventory):
             raise Refusal('Неверная граница preview-worker')
     backend = services['backend']
     env = backend['environment']
-    require(env.get('UPLOAD_SSD_ENABLED') == 'false' and env.get('UPLOAD_SSD_RECOVERY_MODE') == 'manual',
-            'SSD должен оставаться OFF/manual')
-    require(not any(key in env for key in ('UPLOAD_SSD_PATH', 'UPLOAD_SSD_MOUNT_SOURCE',
-                                         'UPLOAD_SSD_MOUNT_ROOT', 'UPLOAD_SSD_FS_TYPE')),
-            'SSD mapping должен отсутствовать целиком')
+    contract = upload_contract(inventory)
+    upload_mounts = {}
+    if contract is None:
+        require(env.get('UPLOAD_SSD_ENABLED') == 'false'
+                and env.get('UPLOAD_SSD_RECOVERY_MODE') == 'manual',
+                'SSD должен оставаться OFF/manual')
+        expected_ssd_env = {'UPLOAD_SSD_ENABLED': 'false',
+                            'UPLOAD_SSD_RECOVERY_MODE': 'manual'}
+    else:
+        expected_upload, _ = contract
+        expected_ssd_env = expected_upload['environment']
+        upload_mounts = {m['target']: m for m in expected_upload['volumes']}
+    require({k: v for k, v in env.items() if k.startswith('UPLOAD_SSD_')}
+            == expected_ssd_env, 'SSD environment не совпадает с inventory')
+
+    reserved_targets = ('/ssd', '/run/homecloud/startup-upload.gate')
+    for service_name, service in services.items():
+        if service_name == 'backend':
+            continue
+        require(not any(k.startswith('UPLOAD_SSD_')
+                        for k in service.get('environment', {})),
+                'SSD environment разрешён только backend')
+        for mount in service.get('volumes', []):
+            destination = Path(mount['target'])
+            require(not any(destination == Path(target)
+                            or Path(target) in destination.parents
+                            for target in reserved_targets),
+                    'SSD mount разрешён только backend')
+            if contract is not None and mount.get('type') == 'bind':
+                origin = Path(os.path.normpath(mount['source']))
+                protected = (Path(inventory['upload']['mount']),
+                             Path(config_dir) / 'startup-upload.gate',
+                             Path(config_dir) / 'upload-ssd.compose.json')
+                require(not any(origin == path or origin in path.parents
+                                or path in origin.parents for path in protected),
+                        'SSD source доступен другому сервису')
+        if contract is not None:
+            require(not service.get('volumes_from'),
+                    'SSD volumes_from запрещён')
     require(env.get('STORAGE_PATH') == '/storage' and env.get('NODE_ENV') == 'production',
             'Некорректный storage root/NODE_ENV')
     require(backend.get('user') == '1001:65533', 'Требуется backend UID/GID 1001:65533')
@@ -438,7 +565,8 @@ def check_config(config, inventory):
             '/run/homecloud-update/inbox': ('/var/lib/homecloud-update/inbox', False, 0o770),
             '/run/homecloud-update/status': ('/var/lib/homecloud-update/status', True, 0o750),
         } if name == 'backend' and (test_updates or release_updates) else {}
-        require(len(mounts) == 6 + (1 if name == 'backend' else 0) + len(extra) + (1 if name == 'backend' and 'preview-worker' in services else 0) and len(by_target) == len(mounts) and target in by_target,
+        optional = upload_mounts if name == 'backend' else {}
+        require(len(mounts) == len(optional) + 6 + (1 if name == 'backend' else 0) + len(extra) + (1 if name == 'backend' and 'preview-worker' in services else 0) and len(by_target) == len(mounts) and target in by_target,
                 'Неверное число уникальных mount targets')
         data_mount = by_target[target]
         require(data_mount['type'] == 'bind' and data_mount['source'] == source and
@@ -458,7 +586,12 @@ def check_config(config, inventory):
         }
         if name == 'backend':
             expected['/run/homecloud/maintenance'] = config_dir + '/maintenance'
-        require(set(by_target) == set(expected) | {target} | set(extra) | ({'/run/homecloud-preview'} if name == 'backend' and 'preview-worker' in services else set()), 'Неверный набор gate mounts')
+        require(set(by_target) == set(expected) | {target} | set(extra) | set(optional) | ({'/run/homecloud-preview'} if name == 'backend' and 'preview-worker' in services else set()), 'Неверный набор gate mounts')
+        for upload_target, expected_upload_mount in optional.items():
+            actual_upload_mount = dict(by_target[upload_target])
+            actual_upload_mount.setdefault('read_only', False)
+            require(actual_upload_mount == expected_upload_mount,
+                    'SSD bind отличается от квалифицированного')
         for gate_target in expected:
             mount = by_target[gate_target]
             require(mount['type'] == 'bind' and
@@ -526,6 +659,11 @@ def check_gate_files(role, disk, uid, gid, config_dir='/etc/homecloud'):
             record[0]['uuid'] == disk['uuid'], 'Marker не на ожидаемом диске')
 
 
+def check_legacy_systemd(inventory, legacy_systemd):
+    require(not legacy_systemd or 'upload' not in inventory,
+            'SSD ON: legacy systemd unit не поддерживается')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inventory', default='/etc/homecloud/host-disks.json')
@@ -534,6 +672,8 @@ def main():
                         help='release update bridge override (docker-compose.production-updates.yml)')
     parser.add_argument('--user-installer', action='store_true',
                         help='use dedicated user installer Docker authority')
+    parser.add_argument('--legacy-systemd', action='store_true',
+                        help='optional legacy systemd unit; SSD ON is not supported by this unit')
     args = parser.parse_args()
     require(platform.system() == 'Linux' and platform.machine() == 'x86_64',
             'D3 рассчитан на native Linux amd64; Desktop/эмуляция не подходят')
@@ -549,6 +689,7 @@ def main():
             'Inventory обязан быть canonical root:0600')
     inventory = json.loads(inventory_file.read_text())
     config_dir = check_inventory_layout(inventory)
+    check_legacy_systemd(inventory, args.legacy_systemd)
     require(inventory_file.parent == Path(config_dir) and env_file.parent == Path(config_dir),
             'Inventory/runtime.env обязаны находиться в validated config_dir')
     # Приоритет shell environment способен подменить значения --env-file. Отказ до config.
@@ -556,6 +697,9 @@ def main():
                 'SSD_', 'HDD_', 'PUBLIC_', 'TLS_', 'ACME_', 'BACKEND_', 'FRONTEND_',
                 'INGRESS_', 'REDIS_', 'STORAGE_', 'HTTP_', 'METRICS_')
     require(not any(key.startswith(reserved) for key in os.environ), 'Очистите override environment через env -i')
+    upload_override = check_upload_artifacts(inventory, config_dir)
+    check_prepared_upload(inventory)
+
     docker_prefix = docker_command_prefix(
         inventory, user_installer=args.user_installer)
     info = json.loads(command(*docker_prefix, 'info', '--format', '{{json .}}'))
@@ -582,6 +726,8 @@ def main():
         spec.loader.exec_module(profile)
         if profile.enabled():
             compose_args += ['-f', 'docker-compose.project-test-updates.yml']
+    if upload_override is not None:
+        compose_args += ['-f', str(upload_override)]
     config = json.loads(command(*compose_args, 'config', '--format', 'json'))
     check_config(config, inventory)
     ssd_device = check_disk(inventory['ssd'], 'db')
@@ -602,7 +748,8 @@ def main():
         image = config['services'][name]['image']
         result = json.loads(command(*docker_prefix, 'image', 'inspect', image, '--format', '{{json .}}'))
         require(result['Os'] == 'linux' and result['Architecture'] == 'amd64', 'Image не linux/amd64')
-    print('PASS: host mounts/UUID/serial, bind mapping, owner/mode, SSD OFF, RAM floor, local amd64 images')
+    print('PASS: host mounts/UUID/serial, bind mapping, owner/mode, SSD {}, RAM floor, local amd64 images'.format(
+        'ON' if upload_override is not None else 'OFF'))
     print('Не квалифицирует logical storage marker/SQL journals/native syscalls/health/TLS/backup/physical outages.')
 
 

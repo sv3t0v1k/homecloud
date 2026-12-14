@@ -1,6 +1,7 @@
 # Опциональный boot-order helper: Docker-first запуск НЕ требует установки unit.
 # Не supervisor; restart policies и per-start gate находятся в Compose.
 # Шаблон для /opt/homecloud и exact mountpoints; имена .mount сверить systemd-escape.
+# SSD ON: используйте штатный Docker-first установщик; этот legacy unit не допускается.
 # Автоматическое восстановление после ошибки не настроено: оператор разбирает STOP.
 [Unit]
 Description=HomeCloud — запуск после проверки физических дисков
@@ -13,7 +14,7 @@ RequiresMountsFor=/srv/homecloud-ssd /srv/homecloud-hdd
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/opt/homecloud
-ExecStartPre=/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /usr/bin/python3 deploy/linux/preflight.py
+ExecStartPre=/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /usr/bin/python3 deploy/linux/preflight.py --legacy-systemd
 ExecStart=/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /usr/bin/docker compose --env-file /etc/homecloud/runtime.env -f docker-compose.yml -f docker-compose.production.yml up -d --no-build --pull never --wait --wait-timeout 180
 # ExecStopPost работает также при частично неудавшемся ExecStart. Volumes/CID сохраняются.
 ExecStopPost=/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /usr/bin/docker compose --env-file /etc/homecloud/runtime.env -f docker-compose.yml -f docker-compose.production.yml stop

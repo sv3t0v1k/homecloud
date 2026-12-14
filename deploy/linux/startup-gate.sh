@@ -112,6 +112,185 @@ fi
 }
 check
 
+# Optional upload SSD: independent of permanent storage.
+# Never create paths or enroll a replacement volume here.
+check_upload() {
+  upload_data=/ssd
+  upload_config=/run/homecloud/startup-upload.gate
+
+  [ "${UPLOAD_SSD_RECOVERY_MODE-manual}" = manual ] || stop
+
+  case "${UPLOAD_SSD_ENABLED-false}" in
+    false)
+      [ -z "${UPLOAD_SSD_PATH+x}${UPLOAD_SSD_MOUNT_SOURCE+x}${UPLOAD_SSD_MOUNT_ROOT+x}${UPLOAD_SSD_FS_TYPE+x}" ] || stop
+      [ ! -e "$upload_config" ] && [ ! -L "$upload_config" ] || stop
+      awk -v root="$upload_data" -v gate="$upload_config" '
+        $5==root || index($5,root "/")==1 || $5==gate {bad=1}
+        END {exit bad}
+      ' /proc/self/mountinfo || stop
+      return 0
+      ;;
+    true) ;;
+    *) stop;;
+  esac
+
+  [ "${UPLOAD_SSD_PATH-}" = /ssd ] || stop
+  [ "${UPLOAD_SSD_MOUNT_ROOT-}" = /homecloud-upload ] || stop
+
+  [ -f "$upload_config" ] && [ ! -L "$upload_config" ] || stop
+  [ "$(stat -c '%u:%g:%a:%h' "$upload_config")" = '0:0:644:1' ] || stop
+
+  # Exact readonly file mount, not an image-local configuration.
+  awk -v target="$upload_config" '
+    $5==target {
+      n++
+      if ($6 !~ /(^|,)ro(,|$)/) bad=1
+    }
+    END {exit (n!=1 || bad)}
+  ' /proc/self/mountinfo || stop
+
+  IFS=' ' read -r upload_role upload_uuid upload_mount upload_host_data upload_uid upload_gid upload_source upload_fs extra < "$upload_config" || stop
+
+  [ "$upload_role" = upload ] && [ -z "$extra" ] || stop
+  [ "$upload_uid:$upload_gid" = '1001:65533' ] || stop
+
+  case "$upload_uuid" in
+    ''|*[!a-zA-Z0-9-]*) stop;;
+  esac
+
+  case "$upload_mount" in
+    /|*/|[!/]*) stop;;
+  esac
+
+  case "$upload_mount" in
+    *[!a-zA-Z0-9_./-]*|*..*|*//*|*/./*|*/.) stop;;
+  esac
+
+  [ "$upload_host_data" = "$upload_mount/homecloud-upload" ] || stop
+
+  case "$upload_source" in
+    /dev/*) ;;
+    *) stop;;
+  esac
+
+  upload_node=${upload_source#/dev/}
+  case "$upload_node" in
+    ''|*[!a-zA-Z0-9_-]*) stop;;
+  esac
+
+  case "$upload_fs" in
+    ext4|xfs) ;;
+    *) stop;;
+  esac
+
+  [ "${UPLOAD_SSD_MOUNT_SOURCE-}" = "$upload_source" ] || stop
+  [ "${UPLOAD_SSD_FS_TYPE-}" = "$upload_fs" ] || stop
+
+  # Reject trailing data, extra lines and noncanonical spacing.
+  printf '%s %s %s %s %s %s %s %s\n' \
+    "$upload_role" "$upload_uuid" "$upload_mount" \
+    "$upload_host_data" "$upload_uid" "$upload_gid" \
+    "$upload_source" "$upload_fs" |
+    cmp -s - "$upload_config" || stop
+
+  device=/run/homecloud/dev/disk/by-uuid/$upload_uuid
+
+  [ -L "$device" ] && [ -b "$device" ] || stop
+  [ "$(readlink "$device")" = "../../$upload_node" ] || stop
+
+  major_hex=$(stat -L -c '%t' "$device") || stop
+  minor_hex=$(stat -L -c '%T' "$device") || stop
+
+  upload_device="$((0x$major_hex)):$((0x$minor_hex))"
+
+  # Check the exact kernel mount records, including superblock rw.
+  upload_record() {
+    awk -v target="$2" -v expected_root="$3" \
+        -v dev="$upload_device" -v source="$upload_source" \
+        -v fs="$upload_fs" '
+      $5==target {
+        n++
+        if ($3!=dev || $4!=expected_root ||
+            $6 !~ /(^|,)rw(,|$)/) bad=1
+        found=0
+        for(i=7;i<=NF;i++) if($i=="-") {
+          found++
+          if ($(i+1)!=fs || $(i+2)!=source ||
+              $(i+3) !~ /(^|,)rw(,|$)/) bad=1
+        }
+        if(found!=1) bad=1
+      }
+      index($5,target "/")==1 {bad=1}
+      END {exit (n!=1 || bad)}
+    ' "$1"
+  }
+
+  upload_record /run/homecloud/host-mountinfo "$upload_mount" / || stop
+
+  # The host filesystem must not be mounted at a second target.
+  awk -v dev="$upload_device" '
+    $3==dev {n++}
+    END {exit (n!=1)}
+  ' /run/homecloud/host-mountinfo || stop
+
+  upload_record /proc/self/mountinfo "$upload_data" /homecloud-upload || stop
+
+  [ -d "$upload_data" ] && [ ! -L "$upload_data" ] || stop
+  [ "$(readlink -f "$upload_data")" = "$upload_data" ] || stop
+  [ "$(stat -c '%u:%g:%a' "$upload_data")" = '1001:65533:700' ] || stop
+
+  # Do not let the staging bind share the permanent-storage device.
+  [ "$(stat -c '%d' "$upload_data")" != "$(stat -c '%d' "$data")" ] || stop
+
+  # Bounded nonblocking marker read. No symlink or hardlink admission.
+  node -e '
+    const fs = require("node:fs");
+    const root = process.argv[1];
+    const marker = root + "/.homecloud-storage-identity";
+    const expected = Buffer.from(
+      "{\"version\":1,\"storageLocationId\":\"99ca4521-b94d-4d54-94a8-7c207af52202\",\"machineKey\":\"ssd-upload-workspace\",\"mountKey\":\"ssd-upload-storage\"}\n"
+    );
+
+    let fd;
+    try {
+      const parent = fs.lstatSync(root);
+      const before = fs.lstatSync(marker);
+      fd = fs.openSync(marker,
+        fs.constants.O_RDONLY |
+        fs.constants.O_NOFOLLOW |
+        fs.constants.O_NONBLOCK);
+
+      const info = fs.fstatSync(fd);
+      const same = (a,b) => a.dev === b.dev && a.ino === b.ino;
+
+      if (!info.isFile() ||
+          !same(before,info) ||
+          info.nlink !== 1 ||
+          info.dev !== parent.dev ||
+          info.uid !== parent.uid ||
+          info.gid !== parent.gid ||
+          (info.mode & 0o7777) !== 0o600 ||
+          info.size !== expected.length) throw Error();
+
+      const buf = Buffer.alloc(expected.length+1);
+      const n = fs.readSync(fd,buf,0,buf.length,0);
+
+      if (n !== expected.length ||
+          !buf.subarray(0,n).equals(expected) ||
+          !same(info,fs.lstatSync(marker))) throw Error();
+
+    } catch {
+      process.exitCode = 1;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  ' "$upload_data" || stop
+}
+
+if [ "$role" = backend ]; then
+  check_upload
+fi
+
 # Durable host maintenance inhibitor. DB has a separate startup role.
 # The check uses Node already present in both old and new backend images.
 if [ "$role" = backend ]; then
