@@ -653,6 +653,50 @@ class UploadCheckpointReceiptTests(unittest.TestCase):
         self.assertEqual(self.capture_calls, 0)
 
 
+    def transaction_admission(self, validate, commit):
+        return backup.qualify_ssd_checkpoint_restore(
+            self.storage, self.snapshot, 10, self.marker, self.environment,
+            self.directory, operation_id=self.record['operation_id'],
+            validate=validate, commit=commit)
+
+    def test_transaction_callbacks_run_before_fence_exit(self):
+        self.setup_restore_admission()
+        events = []
+        def validate(plan):
+            events.append('sql')
+            self.assertEqual(self.final_checks, 0)
+        def commit(plan, confirm):
+            events.append('publish')
+            self.assertEqual(self.final_checks, 0)
+            self.assertEqual(confirm(), self.evidence)
+        self.final_action = lambda: events.append('final-check')
+        result = self.transaction_admission(validate, commit)
+        self.assertEqual(result['backup_id'], BACKUP_ID)
+        self.assertEqual(events, ['sql', 'final-check', 'publish'])
+        self.assertEqual(self.final_checks, 1)
+
+    def test_transaction_sql_failure_never_calls_publication(self):
+        self.setup_restore_admission()
+        publish = mock.Mock()
+        validate = mock.Mock(side_effect=RuntimeError('isolated SQL refused'))
+        with self.assertRaisesRegex(RuntimeError, 'isolated SQL refused'):
+            self.transaction_admission(validate, publish)
+        publish.assert_not_called()
+        self.assertEqual(self.final_checks, 0)
+
+    def test_transaction_final_fence_failure_never_calls_publication(self):
+        self.setup_restore_admission()
+        self.exit_error = True
+        validate = mock.Mock()
+        publish = mock.Mock()
+        with self.assertRaises(recovery_storage.StorageError):
+            self.transaction_admission(validate, publish)
+        validate.assert_called_once()
+        publish.assert_not_called()
+        self.assertEqual(self.final_checks, 0)
+
+
+
 class CheckpointInterruptionTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -962,6 +1006,175 @@ class CheckpointInterruptionTests(unittest.TestCase):
         self.assertTrue(self.marker.exists())
         self.stop.assert_not_called()
         self.restart.assert_not_called()
+
+
+    def _prepare_operational_ssd(self):
+        import recovery_config
+
+        contract = {
+            'mode': 'on', 'inventory_sha256': '1' * 64,
+            'override': '/etc/homecloud/upload-ssd.compose.json',
+            'override_sha256': '2' * 64, 'gate_sha256': '3' * 64,
+        }
+        device = self.snapshot['bind_identity'][0] + 1
+        physical = {
+            'uuid': 'abcd-1234', 'mount_source': '/dev/sdb1',
+            'filesystem_type': 'ext4',
+            'mount_identity': [device, 4],
+            'workspace_identity': [device, 5],
+            'marker_identity': [device, 6],
+            'marker_sha256': '4' * 64,
+        }
+        self.ssd_plan = {
+            'upload_contract': contract,
+            'upload_physical': physical,
+            'upload_mount': '/fixture/upload',
+        }
+
+        self.snapshot['container_id'] = SERVICES['backend'][0]
+        self.snapshot['share_policy'] = {
+            'version': 1,
+            'configuration': {
+                'SHARE_MIME_POLICY': 'allowlist',
+                'ALLOWED_SHARE_MIME_TYPES': 'text/plain',
+            },
+        }
+
+        for name, item in self.inventory.items():
+            item['State'] = {
+                'Running': name == 'db',
+                'Paused': False,
+                'Restarting': False,
+                'Status': 'running' if name == 'db' else 'exited',
+                **({'Health': {'Status': 'healthy'}} if name == 'db' else {}),
+            }
+
+        self.environment.update(
+            HOMECLOUD_CONFIG_MODE='user-recovery-v1',
+            HOMECLOUD_RECOVERY_ROOT=str(self.root),
+            HOMECLOUD_UPDATE_CHECKPOINT_DIR=str(self.directory),
+            HOMECLOUD_RECOVERY_UPLOAD_CONTRACT=json.dumps(
+                contract, sort_keys=True, separators=(',', ':')),
+        )
+
+        self.ssd_fail = False
+        self.ssd_fence_count = 0
+
+        @contextmanager
+        def fence(snapshot, fd, marker, *, publish):
+            self.assertEqual(snapshot, self.snapshot)
+            self.assertEqual(fd, 10)
+            self.assertTrue(self.marker.exists())
+
+            evidence = {
+                'format': 'homecloud-ssd-quiescence-v1',
+                'manifest_sha256': IDENTITY,
+                'runtime_sha256': RUNTIME_IDENTITY,
+                'marker_identity': marker,
+                'container_id': self.snapshot['container_id'],
+                'storage_identity': self.snapshot['bind_identity'],
+                'workspace_inventory_sha256': 'e' * 64,
+                'pending_guard_sha256': 'f' * 64,
+                'upload_contract': contract,
+                'upload_physical': physical,
+            }
+
+            self.ssd_fence_count += 1
+            yield evidence, lambda: evidence
+
+            self.assertTrue(self.marker.exists())
+            if self.ssd_fail:
+                raise recovery_storage.StorageError('fixture SSD final fence refused')
+            publish(evidence)
+
+        for guard in (
+            mock.patch.dict(os.environ, self.environment),
+            mock.patch.object(
+                recovery_config, 'qualify_user_upload_recovery_config',
+                return_value=self.ssd_plan),
+            mock.patch.object(
+                recovery_storage, 'upload_checkpoint_fence',
+                side_effect=fence),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def _ssd_backup_artifacts(self, *args, **kwargs):
+        self.assertTrue(self.marker.exists())
+        self.assertTrue((self.directory / backup.SSD_INTENT_FILE).exists())
+        self.assertFalse((self.directory / backup.CONTROL_FILE).exists())
+
+        return subprocess.CompletedProcess(
+            args, 0,
+            json.dumps(write_backup(
+                self.directory, format_version='2',
+                share_policy=self.snapshot['share_policy'],
+            )).encode(),
+        )
+
+    def test_operational_ssd_capture_retains_marker_and_qualifies_restore(self):
+        self._prepare_operational_ssd()
+        with mock.patch.object(
+            backup.subprocess, 'run', side_effect=self._ssd_backup_artifacts,
+        ):
+            receipt = self.capture()
+
+        self.assertEqual(receipt['format'], backup.SSD_RECEIPT_FORMAT)
+        self.assertEqual(receipt['backup_id'], BACKUP_ID)
+        self.assertEqual(self.ssd_fence_count, 2)
+        self.assertTrue(self.marker.exists())
+        self.assertFalse((self.directory / backup.CONTROL_FILE).exists())
+        self.restart.assert_not_called()
+        recovery_storage.verify_backup_completion_data.assert_not_called()
+
+        output = subprocess.CompletedProcess(
+            [], 0, backup.ssd_record_bytes(receipt))
+        with mock.patch.object(backup, 'run_helper_process', return_value=output):
+            verified = backup.run_helper(
+                'capture', {'compose_project_dir': str(self.root)},
+                (10, 11), self.environment, self.directory,
+            )
+        self.assertEqual(verified, receipt)
+
+    def test_operational_ssd_capture_failure_keeps_inhibitor(self):
+        self._prepare_operational_ssd()
+        self.ssd_fail = True
+
+        with mock.patch.object(
+            backup.subprocess, 'run', side_effect=self._ssd_backup_artifacts,
+        ):
+            with self.assertRaisesRegex(
+                recovery_storage.StorageError, 'fixture SSD final fence refused',
+            ):
+                self.capture()
+
+        self.assertTrue(self.marker.exists())
+        self.assertTrue((self.directory / backup.SSD_INTENT_FILE).exists())
+        self.assertFalse((self.directory / backup.SSD_RECEIPT_FILE).exists())
+        self.assertFalse((self.directory / backup.CONTROL_FILE).exists())
+        self.restart.assert_not_called()
+
+    def test_operational_ssd_handoff_cannot_use_legacy_recovery(self):
+        self._prepare_operational_ssd()
+
+        with self.assertRaisesRegex(
+            backup.CheckpointError, 'cannot use legacy recovery',
+        ):
+            self.resume()
+
+        with mock.patch.object(backup, 'run_helper_process') as process:
+            with self.assertRaisesRegex(
+                backup.CheckpointError, 'cannot use legacy recovery',
+            ):
+                backup.run_helper(
+                    'recover', {'compose_project_dir': str(self.root)},
+                    (10, 11), self.environment, self.directory,
+                )
+            process.assert_not_called()
+
+        self.stop.assert_not_called()
+        self.restart.assert_not_called()
+
 
 
 

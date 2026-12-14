@@ -338,6 +338,13 @@ if [ "$role" = backend ]; then
   maintenance_mode=normal
   restore_token=""
 
+  # Only the normal SSD API entrypoint may consume a root-issued
+  # transaction startup grant. Operator CLI and offline helpers never do.
+  if [ "$upload_required" = true ] && [ "$#" = 2 ] &&
+     [ "$1" = node ] && [ "$2" = dist/main.js ]; then
+    maintenance_mode=ssd-update-startup
+  fi
+
   if [ "$#" = 3 ] && [ "$1" = node ] &&
      [ "$2" = dist/files/file-copy-recovery-cli.js ]; then
     maintenance_mode=offline-copy-recovery
@@ -378,6 +385,35 @@ if [ "$role" = backend ]; then
         );
         if (!privateMarker(marker) || !privateMarker(permit)) {
           throw new Error("invalid restore authorization");
+        }
+        process.exit(0);
+      }
+
+      if (mode === "ssd-update-startup") {
+        let marker;
+        try {
+          marker = fs.lstatSync(filename, { bigint: true });
+        } catch (error) {
+          if (error.code === "ENOENT") process.exit(0);
+          throw error;
+        }
+        const hostname = require("node:os").hostname();
+        if (!/^[a-f0-9]{12}$/.test(hostname) || !privateMarker(marker)) {
+          throw new Error("invalid SSD update startup identity");
+        }
+        let permit;
+        try {
+          permit = fs.lstatSync(
+            require("node:path").join(
+              require("node:path").dirname(filename),
+              "ssd-update-start." + hostname + "." + marker.dev + "." + marker.ino
+            ), { bigint: true }
+          );
+        } catch {
+          throw new Error("SSD update startup grant missing or inaccessible");
+        }
+        if (!privateMarker(permit)) {
+          throw new Error("invalid SSD update startup grant");
         }
         process.exit(0);
       }

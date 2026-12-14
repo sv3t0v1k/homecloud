@@ -282,4 +282,193 @@ echo "PASS: next phase denied after maintenance race"
 docker rm "$CID" >/dev/null
 CID=""
 
-echo "=== PASS: 5/5 MAINTENANCE SUPERVISOR SCENARIOS ==="
+# No production directories, no production database, no deployment.
+# Exercise the exact embedded host-gate admission and the real supervisor
+# in the already built production image. Only the migration/API payloads
+# are replaced by the test preload, which verifies the inherited flock.
+GATE_JS="$(python3 -B - <<'PY_GATE'
+from pathlib import Path
+s = Path('deploy/linux/startup-gate.sh').read_text()
+start = s.index('  # Distinguish ENOENT from EACCES')
+part = s[start:]
+a = part.index("  node -e '\n") + len("  node -e '\n")
+b = part.index("\n  ' \"$maintenance/maintenance.inhibit\"", a)
+print(part[a:b])
+PY_GATE
+)"
+
+root_action '
+  cat > /state/ssd-startup-test.cjs <<"JS"
+const target = process.argv[1] || "";
+const phase = target.endsWith("/node_modules/typeorm/cli.js") ? "MIGRATIONS" :
+  target.endsWith("/dist/main.js") ? "API" : null;
+if (phase) {
+  const {assertInheritedRootFence} = require("/app/dist/uploads/inherited-root-fence.js");
+  assertInheritedRootFence();
+  if (phase === "MIGRATIONS" && process.env.HC_TEST_WAIT === "1") {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const marker = fs.lstatSync("/run/homecloud/maintenance/maintenance.inhibit", {bigint: true});
+    const permit = "/run/homecloud/maintenance/ssd-update-start." +
+      os.hostname() + "." + marker.dev + "." + marker.ino;
+    // NODE_OPTIONS preload must not return to the real TypeORM CLI.
+    // Block this test child until the host revokes the grant, then exit.
+    if (!fs.existsSync(permit)) process.exit(93);
+    fs.writeSync(1, "SSD_MIGRATIONS_FENCED\n");
+    const deadline = Date.now() + 30000;
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    while (fs.existsSync(permit)) {
+      if (Date.now() >= deadline) process.exit(92);
+      Atomics.wait(sleeper, 0, 0, 50);
+    }
+    fs.writeSync(1, "SSD_GRANT_REVOKED\n");
+    process.exit(0);
+  } else {
+    require("node:fs").writeSync(1, "SSD_" + phase + "_FENCED\n");
+    process.exit(0);
+  }
+}
+JS
+  chmod 644 /state/ssd-startup-test.cjs
+'
+
+create_ssd_actor() {
+  local mode="$1" wait="$2"
+  shift 2
+  CID="$(docker create --init --pull never --platform "$PLATFORM" \
+    --network none --user 1001:65533 \
+    --mount "$MOUNT,readonly" \
+    --tmpfs /storage:rw,nosuid,nodev,mode=700,uid=1001,gid=65533 \
+    -e HOMECLOUD_MAINTENANCE_REQUIRED=1 -e UPLOAD_SSD_ENABLED=true \
+    -e STORAGE_PATH=/storage -e "HC_TEST_WAIT=$wait" \
+    -e NODE_OPTIONS=--require=/run/homecloud/maintenance/ssd-startup-test.cjs \
+    -e "HC_GATE_JS=$GATE_JS" -e "HC_GATE_MODE=$mode" \
+    --entrypoint sh "$IMAGE" -ec '
+      if [ "$HC_GATE_MODE" != supervisor-only ]; then
+        node -e "$HC_GATE_JS" /run/homecloud/maintenance/maintenance.inhibit "$HC_GATE_MODE" "" || { echo SSD_GATE_REFUSED >&2; exit 1; }
+      fi
+      exec sh docker/entrypoint.sh "$@"
+    ' sh "$@")"
+  test "${#CID}" = 64
+  HOSTNAME_ID="$(docker inspect --format '{{.Config.Hostname}}' "$CID")"
+  [[ "$CID" =~ ^[a-f0-9]{64}$ ]]
+  test "$HOSTNAME_ID" = "${CID:0:12}"
+}
+
+issue_fixture_grant() {
+  # The test volume and container are disposable and were created above.
+  GRANT="$(root_action "set -eu; umask 077;
+    name=ssd-update-start.$HOSTNAME_ID.\$(stat -c '%d.%i' /state/maintenance.inhibit);
+    (set -C; : > /state/\"\$name\"); printf '%s\\n' \"\$name\"")"
+  [[ "$GRANT" =~ ^ssd-update-start\.[a-f0-9]{12}\.[0-9]+\.[0-9]+$ ]]
+}
+
+run_ssd_actor() {
+  docker start "$CID" >/dev/null
+  local running=1
+  for i in $(seq 1 300); do
+    running="$(docker inspect --format '{{.State.Running}}' "$CID")"
+    [ "$running" = false ] && break
+    sleep 0.1
+  done
+  test "$running" = false
+  OUT="$(docker logs "$CID" 2>&1)"
+  printf '%s\n' "$OUT"
+  EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' "$CID")"
+}
+
+refused_ssd_actor() {
+  test "$EXIT_CODE" = 1
+  printf '%s\n' "$OUT" | grep -Fq "$1"
+  if printf '%s\n' "$OUT" | grep -Eq '^SSD_(MIGRATIONS|API)_FENCED$'; then
+    echo "BLOCKER: unauthorized phase executed" >&2
+    exit 1
+  fi
+}
+
+echo "=== CASE 6: SSD API / NORMAL START WITHOUT INHIBITOR ==="
+root_action 'rm -- /state/maintenance.inhibit'
+create_ssd_actor ssd-update-startup 0 node dist/main.js
+run_ssd_actor
+test "$EXIT_CODE" = 0
+printf '%s\n' "$OUT" | grep -Fxq SSD_MIGRATIONS_FENCED
+printf '%s\n' "$OUT" | grep -Fxq SSD_API_FENCED
+docker rm "$CID" >/dev/null
+CID=""
+root_action 'umask 077; printf "homecloud-maintenance-v1\n" > /state/maintenance.inhibit'
+
+echo "=== CASE 7: SSD API / MATCHING GRANT / REAL INHERITED FLOCK ==="
+create_ssd_actor ssd-update-startup 0 node dist/main.js
+issue_fixture_grant
+FIRST_GRANT="$GRANT"
+run_ssd_actor
+test "$EXIT_CODE" = 0
+printf '%s\n' "$OUT" | grep -Fxq SSD_MIGRATIONS_FENCED
+printf '%s\n' "$OUT" | grep -Fxq SSD_API_FENCED
+# Keep the old grant to prove it cannot authorize a different container.
+docker rm "$CID" >/dev/null
+CID=""
+
+echo "=== CASE 8: SSD API / FOREIGN CONTAINER GRANT REFUSED BY GATE ==="
+create_ssd_actor ssd-update-startup 0 node dist/main.js
+run_ssd_actor
+refused_ssd_actor SSD_GATE_REFUSED
+docker rm "$CID" >/dev/null
+CID=""
+
+echo "=== CASE 9: SSD API / FOREIGN GRANT REFUSED BY SUPERVISOR ==="
+create_ssd_actor supervisor-only 0 node dist/main.js
+run_ssd_actor
+refused_ssd_actor "Maintenance startup is inhibited"
+docker rm "$CID" >/dev/null
+CID=""
+root_action "rm -- /state/$FIRST_GRANT"
+
+echo "=== CASE 10: OPERATOR CLI / MATCHING GRANT DOES NOT AUTHORIZE ==="
+create_ssd_actor supervisor-only 0 node ./node_modules/typeorm/cli.js migration:run -d dist/data-source.js --transaction all
+issue_fixture_grant
+run_ssd_actor
+refused_ssd_actor "Maintenance startup is inhibited"
+docker rm "$CID" >/dev/null
+CID=""
+root_action "rm -- /state/$GRANT"
+
+echo "=== CASE 11: GRANT FOR REPLACED INHIBITOR REFUSED ==="
+create_ssd_actor ssd-update-startup 0 node dist/main.js
+issue_fixture_grant
+root_action 'umask 077; printf "homecloud-maintenance-v1\n" > /state/maintenance.next; mv /state/maintenance.next /state/maintenance.inhibit'
+run_ssd_actor
+refused_ssd_actor SSD_GATE_REFUSED
+docker rm "$CID" >/dev/null
+CID=""
+root_action "rm -- /state/$GRANT"
+
+echo "=== CASE 12: GRANT REVOKED BETWEEN MIGRATIONS AND API ==="
+create_ssd_actor ssd-update-startup 1 node dist/main.js
+issue_fixture_grant
+docker start "$CID" >/dev/null
+READY=0
+for i in $(seq 1 100); do
+  if docker logs "$CID" 2>&1 | grep -Fxq SSD_MIGRATIONS_FENCED; then
+    READY=1
+    break
+  fi
+  sleep 0.1
+done
+test "$READY" = 1
+root_action "rm -- /state/$GRANT"
+EXIT_CODE="$(docker wait "$CID")"
+OUT="$(docker logs "$CID" 2>&1)"
+printf '%s\n' "$OUT"
+test "$EXIT_CODE" = 1
+printf '%s\n' "$OUT" | grep -Fq "Maintenance startup is inhibited"
+printf '%s\n' "$OUT" | grep -Fxq SSD_MIGRATIONS_FENCED
+printf '%s\n' "$OUT" | grep -Fxq SSD_GRANT_REVOKED
+if printf '%s\n' "$OUT" | grep -Fxq SSD_API_FENCED; then
+  echo "BLOCKER: API started after revocation" >&2
+  exit 1
+fi
+docker rm "$CID" >/dev/null
+CID=""
+
+echo "=== PASS: 12/12 MAINTENANCE SUPERVISOR SCENARIOS ==="

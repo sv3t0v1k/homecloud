@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Explicit recovery configuration; never executes env-file contents."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -167,6 +168,9 @@ def load_config():
             raise ConfigError('conflicting recovery configuration')
 
         try:
+            if ('HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in env
+                    and 'HOMECLOUD_UPDATE_CHECKPOINT_DIR' not in env):
+                raise ConfigError('SSD handoff requires an update checkpoint')
             if ('HOMECLOUD_UPDATE_CHECKPOINT_DIR' in env or
                     'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT' in env):
                 return load_user_update_checkpoint_config(env)
@@ -322,6 +326,9 @@ def compose_command():
     root = verified_user_recovery_root()
 
     if root is not None:
+        if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
+            return qualify_user_upload_recovery_config(
+                os.environ)['compose_argv']
         return user_compose_command(root)
 
     return ['docker', 'compose', '--env-file', '/dev/null']
@@ -439,6 +446,27 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 or inventory['ssd']['data'] != runtime['SSD_DB_DIR']
                 or inventory['hdd']['data'] != runtime['HDD_STORAGE_DIR']):
             raise ConfigError('SSD recovery inventory/runtime mismatch')
+
+        if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment:
+            handoff = environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT']
+            raw_dir = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR', '')
+            checkpoint = Path(raw_dir)
+            parent = storage.RELEASE_UPDATER_ROOT / 'checkpoints'
+
+            if (environment.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1'
+                    or contract['mode'] != 'on'
+                    or handoff != json.dumps(contract, sort_keys=True,
+                                             separators=(',', ':'))
+                    or str(checkpoint) != raw_dir
+                    or checkpoint.parent != parent
+                    or not re.fullmatch(r'[a-f0-9]{64}', checkpoint.name)
+                    or environment.get('BACKUP_DIR') != raw_dir):
+                raise ConfigError('SSD checkpoint handoff mismatch')
+
+            for candidate in (parent, checkpoint):
+                storage.qualified_state_path(candidate)
+                if stat.S_IMODE(candidate.lstat().st_mode) != 0o700:
+                    raise ConfigError('SSD checkpoint destination is not private')
 
         argv = user_compose_command(root)
         for name in USER_COMPOSE_FILES:
@@ -738,6 +766,12 @@ def load_user_update_checkpoint_config(environment):
             raise ConfigError('update checkpoint overlaps protected deployment data')
 
     values = user_recovery_runtime_config(runtime, root)
+    if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment:
+        plan = qualify_user_upload_recovery_config(environment)
+        mount = Path(plan['upload_mount'])
+        if mount == path or mount in path.parents or path in mount.parents:
+            raise ConfigError('checkpoint overlaps SSD upload storage')
+        values['COMPOSE_FILE'] += ':' + plan['upload_contract']['override']
     values['BACKUP_DIR'] = raw
     storage.verify_user_recovery_locks(environment)
     return values

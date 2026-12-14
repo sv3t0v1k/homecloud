@@ -629,6 +629,66 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
                 self.physical_plan()
 
 
+    def _checkpoint_handoff(self):
+        import json
+        self.set_mode(True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        parent = root / 'checkpoints'
+        parent.mkdir(mode=0o700)
+        directory = parent / ('a' * 64)
+        directory.mkdir(mode=0o700)
+
+        for guard in (
+            patch.object(self.storage, 'RELEASE_UPDATER_ROOT', root),
+            patch.object(self.storage, 'qualified_state_path'),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+        self.runtime.update(
+            COMPOSE_PROJECT_NAME='homecloud-user',
+            RELEASE_BACKEND_IMAGE='fixture-backend',
+            RELEASE_FRONTEND_IMAGE='fixture-frontend',
+        )
+        self.identity.side_effect = (
+            lambda environment, include_manifest=False:
+            (self.runtime, self.manifest) if include_manifest else self.runtime
+        )
+        self.env.update(
+            HOMECLOUD_CONFIG_MODE='user-recovery-v1',
+            HOMECLOUD_UPDATE_CHECKPOINT_DIR=str(directory),
+            BACKUP_DIR=str(directory),
+            HOMECLOUD_RECOVERY_UPLOAD_CONTRACT=json.dumps(
+                self.receipt.return_value, sort_keys=True, separators=(',', ':')),
+        )
+
+    def test_operational_checkpoint_uses_signed_ssd_compose(self):
+        self._checkpoint_handoff()
+        override = '/etc/homecloud/upload-ssd.compose.json'
+
+        values = self.config.load_user_update_checkpoint_config(self.env)
+        self.assertEqual(values['COMPOSE_FILE'].split(':')[-1], override)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(
+                self.config.compose_command(),
+                self.command + ['-f', override],
+            )
+
+    def test_operational_checkpoint_refuses_changed_handoff(self):
+        self._checkpoint_handoff()
+        self.env['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'] = '{}'
+
+        with patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(
+                ConfigError, 'SSD checkpoint handoff mismatch',
+            ):
+                self.config.compose_command()
+
+
+
 class UploadPhysicalIdentityTests(unittest.TestCase):
     def setUp(self):
         import stat

@@ -62,8 +62,9 @@ class GateTests(unittest.TestCase):
         self.script = self.root / 'gate.sh'
         self.script.write_text(script)
 
-    def run_gate(self, allowed=False):
-        result = subprocess.run(['sh', str(self.script), self.role, 'node', 'dist/main.js', 'literal arg'],
+    def run_gate(self, allowed=False, *, args=None):
+        args = ['node', 'dist/main.js', 'literal arg'] if args is None else list(args)
+        result = subprocess.run(['sh', str(self.script), self.role, *args],
                                 capture_output=True, text=True,
                                 env={**{k: v for k, v in os.environ.items()
                                             if not k.startswith('UPLOAD_SSD_')},
@@ -72,7 +73,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.returncode == 0, allowed, result.stderr)
         self.assertEqual(self.proof.exists(), allowed)
         if allowed:
-            self.assertEqual(self.proof.read_text(), 'node\ndist/main.js\nliteral arg\n')
+            self.assertEqual(self.proof.read_text(), ''.join(arg + '\n' for arg in args))
 
     def test_correct_bind_and_literal_argv(self): self.run_gate(True)
     def test_missing_host_mount_existing_directory(self):
@@ -345,6 +346,20 @@ class UploadSSDGateTests(unittest.TestCase):
 
     def test_enabled(self):
         self.run_gate(True)
+
+    def test_ssd_api_without_inhibitor_needs_no_grant(self):
+        self.run_gate(True, args=['node', 'dist/main.js'])
+
+    def test_ssd_api_with_inhibitor_requires_grant(self):
+        marker = self.maintenance / 'maintenance.inhibit'
+        marker.write_text('homecloud-maintenance-v1\n')
+        marker.chmod(0o600)
+        self.run_gate(False, args=['node', 'dist/main.js'])
+
+    def test_ssd_api_with_dangling_inhibitor_fails_closed(self):
+        marker = self.maintenance / 'maintenance.inhibit'
+        marker.symlink_to(self.maintenance / 'missing')
+        self.run_gate(False, args=['node', 'dist/main.js'])
 
     def test_required_upload_refuses_missing_override(self):
         self.ssd_env = {'UPLOAD_SSD_ENABLED': 'false',

@@ -20,6 +20,8 @@ CONTROL_FILE = 'checkpoint.json'
 FORMAT = 'homecloud-update-checkpoint-v1'
 CAPTURE_FILE = 'capture.json'
 CAPTURE_FORMAT = 'homecloud-update-capture-v2'
+SSD_CHECKPOINT_HANDOFF = 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'
+SSD_CHECKPOINT_TRANSACTION = 'fenced-sql-and-journal-v1'
 SSD_INTENT_FILE = 'ssd-checkpoint.intent.json'
 SSD_RECEIPT_FILE = 'ssd-checkpoint.json'
 SSD_INTENT_FORMAT = 'homecloud-update-ssd-intent-v1'
@@ -306,6 +308,16 @@ def capture_active(storage, root, inherited_fds, environment, directory):
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
     operation_id = secrets.token_hex(32)
 
+    upload_plan = None
+    if SSD_CHECKPOINT_HANDOFF in environment:
+        from recovery_config import qualify_user_upload_recovery_config
+        upload_plan = qualify_user_upload_recovery_config(
+            environment, verify_physical=True)
+        require(upload_plan['upload_contract']['mode'] == 'on',
+                'SSD checkpoint requires ON authority')
+        require(str(directory) == environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR'),
+                'SSD checkpoint destination differs from handoff')
+
     capture_timeout = configured_timeout(
         environment, 'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT',
         MAX_WORK_SECONDS,
@@ -323,10 +335,12 @@ def capture_active(storage, root, inherited_fds, environment, directory):
         }
         write_control(directory, record, CAPTURE_FILE)
 
+    options = {} if upload_plan is None else {'upload_plan': upload_plan}
     with storage.release_backup_window(
         restart=False,
         before_stop=record_capture,
         checkpoint_operation=operation_id,
+        **options,
     ) as window:
         operation_fd = window['operation_fd']
         marker_identity = window['marker_identity']
@@ -336,14 +350,35 @@ def capture_active(storage, root, inherited_fds, environment, directory):
             'HOMECLOUD_BACKUP_OPERATION_FD': str(operation_fd),
             'HOMECLOUD_BACKUP_MARKER_IDENTITY': json.dumps(marker_identity),
         }
-        process = subprocess.run(
-            ['/bin/bash', str(root / 'scripts/backup.sh'), '--yes'],
-            cwd=root, env=backup_environment, pass_fds=inherited_fds,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=capture_timeout, check=False,
-        )
-        require(process.returncode == 0, 'checkpoint backup failed')
-        backup_id = completed_backup(process.stdout)
+        def produce_backup():
+            process = subprocess.run(
+                ['/bin/bash', str(root / 'scripts/backup.sh'), '--yes'],
+                cwd=root, env=backup_environment, pass_fds=inherited_fds,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=capture_timeout, check=False,
+            )
+            require(process.returncode == 0, 'checkpoint backup failed')
+            return completed_backup(process.stdout)
+
+        if upload_plan is not None:
+            snapshot = window['snapshot']
+            receipt = capture_ssd_checkpoint(
+                storage, snapshot, operation_fd, marker_identity,
+                environment, directory, produce_backup)
+            admission = qualify_ssd_checkpoint_restore(
+                storage, snapshot, operation_fd, marker_identity,
+                environment, directory, operation_id=operation_id)
+            require(
+                admission['backup_id'] == receipt['backup_id']
+                and admission['operation_id'] == receipt['operation_id']
+                and admission['metadata_sha256'] == receipt['metadata_sha256']
+                and admission['upload_contract'] == upload_plan['upload_contract']
+                and admission['upload_physical'] == upload_plan['upload_physical'],
+                'SSD checkpoint restore admission differs from capture',
+            )
+            return receipt
+
+        backup_id = produce_backup()
         metadata = verify_backup(directory, backup_id, identity)
         if metadata['format_version'] == '2':
             check_checkpoint_policy(metadata, storage.resolve_storage())
@@ -528,15 +563,18 @@ def capture_ssd_checkpoint(storage, snapshot, operation_fd, marker_identity,
 
 
 def qualify_ssd_checkpoint_restore(storage, snapshot, operation_fd, marker_identity,
-                                   environment, directory, *, operation_id):
-    """Read-only admission of the original inhibited SSD capture generation.
+                                   environment, directory, *, operation_id,
+                                   validate=None, commit=None):
+    """Admit the original inhibited capture, optionally publish a transaction.
 
-    This is not a restore or restart permit. The SSD lock is released before
-    returning. A new restore transaction must establish its own durable fence;
-    it cannot borrow this diagnostic result or reinterpret it as a legacy
-    backup. In particular, do not call the ordinary restore workflow inside
-    the backup fence (it rejects an existing restore journal).
+    The paired internal callbacks run inside the live SSD fence. Validation
+    may restore SQL only into an isolated probe; commit may publish rollback
+    evidence and the durable journal, never remove maintenance or start writers.
+    Without callbacks this remains the existing read-only admission.
     """
+    require((validate is None and commit is None)
+            or (callable(validate) and callable(commit)),
+            'SSD transaction requires paired validation and publication')
     require(type(operation_id) is str and HASH.fullmatch(operation_id),
             'invalid expected SSD restore operation')
     directory = Path(directory)
@@ -596,10 +634,12 @@ def qualify_ssd_checkpoint_restore(storage, snapshot, operation_fd, marker_ident
                 and ssd_artifact_identity(directory, names) == identities
                 and not os.path.lexists(directory / CONTROL_FILE),
                 'SSD restore checkpoint artifacts changed')
+        if commit is not None:
+            commit(json.loads(ssd_record_bytes(plan)), confirm)
         result = json.loads(ssd_record_bytes(plan))
 
     with storage.upload_checkpoint_fence(snapshot, operation_fd, marker_identity,
-                                         publish=finalize) as (evidence, _):
+                                         publish=finalize) as (evidence, confirm):
         verify_services()
         receipt, receipt_sha = read_ssd_record(directory, SSD_RECEIPT_FILE)
         names = {**artifact_names(receipt.get('backup_id')),
@@ -633,11 +673,15 @@ def qualify_ssd_checkpoint_restore(storage, snapshot, operation_fd, marker_ident
                 'upload_physical': evidence['upload_physical']}
         prepared = (json.loads(ssd_record_bytes(plan)), ssd_record_bytes(evidence),
                     names, identities)
+        if validate is not None:
+            validate(json.loads(ssd_record_bytes(plan)))
     require(result is not None, 'SSD restore final qualification missing')
     return result
 
 
 def recover_active(storage, environment, directory):
+    require(SSD_CHECKPOINT_HANDOFF not in environment,
+            'SSD checkpoint cannot use legacy recovery')
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
     with storage.release_backup_operation_lock(environment) as operation_fd:
         storage.assert_no_release_foreign_transaction()
@@ -689,6 +733,9 @@ def recover_active(storage, environment, directory):
 
 
 def run_helper(action, config, inherited_fds, environment, directory):
+    ssd = SSD_CHECKPOINT_HANDOFF in environment
+    require(not ssd or action == 'capture',
+            'SSD checkpoint cannot use legacy recovery')
     root = Path(config['compose_project_dir'])
     require(root.is_absolute() and str(root) == environment['HOMECLOUD_RECOVERY_ROOT'], 'checkpoint helper identity mismatch')
     code = Path(config.get('checkpoint_helper_root', root))
@@ -722,6 +769,18 @@ def run_helper(action, config, inherited_fds, environment, directory):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=helper_timeout,
     )
     require(process.returncode == 0 and len(process.stdout) <= 4096, 'checkpoint helper failed')
+    if ssd:
+        intent, _ = read_ssd_record(directory, SSD_INTENT_FILE)
+        evidence = intent['evidence']
+        require(environment[SSD_CHECKPOINT_HANDOFF] == json.dumps(
+                    evidence['upload_contract'], sort_keys=True, separators=(',', ':')),
+                'SSD checkpoint helper handoff differs from retained evidence')
+        # Transport/artifact verification only, never restart authorization.
+        receipt, _ = verify_ssd_checkpoint(directory, child_env, evidence)
+        require(process.stdout == ssd_record_bytes(receipt),
+                'SSD checkpoint helper receipt mismatch')
+        return receipt
+
     return parse_control(process.stdout, environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256'],
                          allow_incomplete=action == 'recover')
 

@@ -31,7 +31,11 @@ function validRestoreToken(token) {
     /^[a-f0-9]{32}$/.test(token);
 }
 
-function assertMaintenanceAllowed(restoreToken = null) {
+function assertMaintenanceAllowed(restoreToken = null, updateStartup = false) {
+  if (typeof updateStartup !== "boolean" ||
+      (updateStartup && restoreToken !== null)) {
+    throw new Error("Invalid update startup admission");
+  }
   if (restoreToken !== null &&
       (!validRestoreToken(restoreToken) ||
        process.env.HOMECLOUD_MAINTENANCE_REQUIRED !== "1" ||
@@ -122,6 +126,22 @@ function assertMaintenanceAllowed(restoreToken = null) {
   }
 
   if (marker !== null) {
+    // The host may authorize only the already verified, newly created
+    // backend container. This is not a general maintenance bypass.
+    if (updateStartup && requiredFlag === "1" &&
+        process.env.UPLOAD_SSD_ENABLED === "true" &&
+        (process.env.STORAGE_PATH || "/storage") === "/storage") {
+      const hostname = require("node:os").hostname();
+      const privateMarker = (entry) =>
+        entry !== null && entry.isFile() && !entry.isSymbolicLink() &&
+        entry.uid === 0n && entry.gid === 0n &&
+        (entry.mode & 0o7777n) === 0o600n && entry.nlink === 1n;
+      if (/^[a-f0-9]{12}$/.test(hostname) && privateMarker(marker)) {
+        const permit = lstatOrMissing(path.join(MAINTENANCE_ROOT,
+          `ssd-update-start.${hostname}.${marker.dev}.${marker.ino}`), true);
+        if (privateMarker(permit)) return;
+      }
+    }
     throw new Error("Maintenance startup is inhibited");
   }
 }
@@ -130,7 +150,7 @@ async function runWithRootFence(root, phases) {
   return runFenced(root, phases, null);
 }
 
-async function runFenced(root, phases, restoreToken) {
+async function runFenced(root, phases, restoreToken, updateStartup = false) {
   if (
     process.platform !== "linux" ||
     process.geteuid?.() === 0
@@ -191,7 +211,7 @@ async function runFenced(root, phases, restoreToken) {
 
     // Recheck AFTER the exclusive kernel lock was acquired.
     // The outer startup gate alone cannot close this race.
-    assertMaintenanceAllowed(restoreToken);
+    assertMaintenanceAllowed(restoreToken, updateStartup);
 
     process.on("SIGTERM", onTerm);
     process.on("SIGINT", onInt);
@@ -213,7 +233,7 @@ async function runFenced(root, phases, restoreToken) {
 
       // A maintenance request may arrive during migrations.
       // Never admit the next phase on a stale decision.
-      assertMaintenanceAllowed(restoreToken);
+      assertMaintenanceAllowed(restoreToken, updateStartup);
 
       current = spawn(phase[0], phase[1], {
         shell: false,
@@ -384,7 +404,7 @@ if (require.main === module) {
     [process.execPath, ["dist/main.js"]],
   ];
 
-  runFenced(root, phases, restoreToken).then(
+  runFenced(root, phases, restoreToken, args.length === 0).then(
     (code) => {
       process.exitCode = code;
     },

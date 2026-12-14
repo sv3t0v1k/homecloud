@@ -2328,6 +2328,7 @@ def release_backup_operation_lock(environment=None):
 @contextmanager
 def release_backup_window(
     *, restart=True, before_stop=None, checkpoint_operation=None,
+    upload_plan=None,
 ):
     """Capture one immutable backup; never clear another operation's marker."""
     backup_local_daemon()
@@ -2354,6 +2355,23 @@ def release_backup_window(
 
     with release_backup_operation_lock(environment) as operation_fd:
         assert_no_release_foreign_transaction()
+
+        requested = (environment is not None
+                     and 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment)
+        backup_require(requested == (upload_plan is not None),
+                       'SSD backup window handoff mismatch')
+
+        upload_root = None
+        if upload_plan is not None:
+            from recovery_config import qualify_user_upload_recovery_config
+            backup_require(not restart and checkpoint_operation is not None,
+                           'SSD requires a retained update checkpoint window')
+            backup_require(
+                qualify_user_upload_recovery_config(
+                    environment, verify_physical=True) == upload_plan,
+                'SSD physical authority changed before maintenance',
+            )
+            upload_root = Path(clean_path(upload_plan['upload_mount'])) / 'homecloud-upload'
 
         snapshot = resolve_storage()
 
@@ -2438,11 +2456,23 @@ def release_backup_window(
         )
 
         checked_storage(snapshot)
-        verify_backup_writers(snapshot)
+        if upload_plan is None:
+            verify_backup_writers(snapshot)
+        else:
+            backup_require(
+                qualify_user_upload_recovery_config(
+                    environment, verify_physical=True) == upload_plan,
+                'SSD physical authority changed after stopping writers',
+            )
+            verify_backup_capture(snapshot, operation_fd, marker_identity,
+                                  upload_root=upload_root)
 
-        # backup.sh owns the actual storage-root flock.
-        # Do not take a second conflicting host flock here.
-        yield {"operation_fd": operation_fd, "marker_identity": marker_identity}
+        # backup.sh owns the permanent storage flock; the SSD capture
+        # primitive separately owns the upload workspace flock.
+        window = {"operation_fd": operation_fd, "marker_identity": marker_identity}
+        if upload_plan is not None:
+            window["snapshot"] = snapshot
+        yield window
 
         # Only the successful path reaches this completion.
         # It reacquires the root flock, verifies the journal,
@@ -2454,6 +2484,18 @@ def release_backup_window(
                 ),
                 'Owned checkpoint marker disappeared',
             )
+
+        if upload_plan is not None:
+            backup_require(
+                qualify_user_upload_recovery_config(
+                    environment, verify_physical=True) == upload_plan,
+                'SSD physical authority changed at backup completion',
+            )
+            verify_backup_capture(snapshot, operation_fd, marker_identity,
+                                  upload_root=upload_root)
+            # Do not release maintenance or start writers. The SSD
+            # rollback/cutover transaction owns the next admission.
+            return
 
         finish_backup_maintenance(
             snapshot, marker_identity
@@ -2534,12 +2576,19 @@ def main():
                 os.environ['RECOVERY_STORAGE_SNAPSHOT']
             )
             marker_identity = json.loads(os.environ['HOMECLOUD_BACKUP_MARKER_IDENTITY'])
-            verify_backup_capture(snapshot, 8, marker_identity)
+            options = {}
+            if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
+                from recovery_config import qualify_user_upload_recovery_config
+                plan = qualify_user_upload_recovery_config(
+                    os.environ, verify_physical=True)
+                options['upload_root'] = (
+                    Path(clean_path(plan['upload_mount'])) / 'homecloud-upload')
+            verify_backup_capture(snapshot, 8, marker_identity, **options)
             backup_fence(
                 snapshot, 9,
                 acquire=(action == 'backup-fence-acquire'),
             )
-            verify_backup_capture(snapshot, 8, marker_identity)
+            verify_backup_capture(snapshot, 8, marker_identity, **options)
         elif action == 'verify-restore-share-policy':
             verify_restore_share_policy(
                 Path(sys.argv[2]), sys.argv[3], json.loads(os.environ['RECOVERY_STORAGE_SNAPSHOT']),
