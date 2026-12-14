@@ -16,12 +16,29 @@ config=/run/homecloud/startup.gate
 [ "$(stat -c '%u:%g:%a' "$config")" = '0:0:644' ] || stop
 # Единственная строка без shell interpolation; пути с пробелами не поддерживаются.
 [ "$(wc -l < "$config" | tr -d ' ')" = 1 ] || stop
-IFS=' ' read -r configured_role uuid host_mount host_data uid gid identity_mode extra < "$config" || stop
+IFS=' ' read -r configured_role uuid host_mount host_data uid gid identity_mode required_upload_uuid extra < "$config" || stop
 [ "$configured_role" = "$role" ] && [ -z "$extra" ] || stop
 identity_mode=${identity_mode:-dedicated}
+upload_required=false
 case "$identity_mode" in
-  dedicated) :;;
-  system-root-lvm) [ "$role" = db ] && [ "$host_mount" = / ] || stop;;
+  dedicated) [ -z "$required_upload_uuid" ] || stop;;
+  system-root-lvm)
+    [ "$role" = db ] && [ "$host_mount" = / ] && [ -z "$required_upload_uuid" ] || stop;;
+  dedicated-upload-on)
+    [ "$role" = backend ] || stop
+    case "$required_upload_uuid" in ''|*[!a-zA-Z0-9-]*) stop;; esac
+    [ "$required_upload_uuid" != "$uuid" ] || stop
+    [ "$(stat -c '%u:%g:%a:%h' "$config")" = '0:0:644:1' ] || stop
+    # This gate is mandatory even when the optional Compose override is lost.
+    awk -v target="$config" '
+      $5==target {n++; if ($6 !~ /(^|,)ro(,|$)/) bad=1}
+      END {exit (n!=1 || bad)}
+    ' /proc/self/mountinfo || stop
+    printf '%s %s %s %s %s %s dedicated-upload-on %s\n' \
+      "$configured_role" "$uuid" "$host_mount" "$host_data" \
+      "$uid" "$gid" "$required_upload_uuid" | cmp -s - "$config" || stop
+    upload_required=true
+    identity_mode=dedicated;;
   *) stop;;
 esac
 case "$uuid" in ''|*[!a-zA-Z0-9-]*) stop;; esac
@@ -119,6 +136,8 @@ check_upload() {
   upload_config=/run/homecloud/startup-upload.gate
 
   [ "${UPLOAD_SSD_RECOVERY_MODE-manual}" = manual ] || stop
+  # Runtime ENV cannot choose a different mode from the mandatory host gate.
+  [ "${UPLOAD_SSD_ENABLED-false}" = "$upload_required" ] || stop
 
   case "${UPLOAD_SSD_ENABLED-false}" in
     false)
@@ -157,6 +176,7 @@ check_upload() {
   case "$upload_uuid" in
     ''|*[!a-zA-Z0-9-]*) stop;;
   esac
+  [ "$upload_uuid" = "$required_upload_uuid" ] || stop
 
   case "$upload_mount" in
     /|*/|[!/]*) stop;;
@@ -240,7 +260,11 @@ check_upload() {
   [ "$(stat -c '%u:%g:%a' "$upload_data")" = '1001:65533:700' ] || stop
 
   # Do not let the staging bind share the permanent-storage device.
-  [ "$(stat -c '%d' "$upload_data")" != "$(stat -c '%d' "$data")" ] || stop
+  upload_dev=$(stat -c '%d' "$upload_data") || stop
+  storage_dev=$(stat -c '%d' "$data") || stop
+  case "$upload_dev" in ''|*[!0-9]*) stop;; esac
+  case "$storage_dev" in ''|*[!0-9]*) stop;; esac
+  [ "$upload_dev" != "$storage_dev" ] || stop
 
   # Bounded nonblocking marker read. No symlink or hardlink admission.
   node -e '

@@ -661,6 +661,18 @@ def add_upload_artifacts(plan, preflight, disk, binding):
     require(not {data, marker, override_path, gate_path}
             & targets, 'Конфликт артефактов SSD')
 
+    # Bind mode and UUID to the existing mandatory backend startup gate.
+    # The optional override cannot remove or change this authority.
+    backend_gate = files[ETC + '/startup-backend.gate']
+    require(backend_gate == {
+        'content': preflight.startup_gate_bytes(
+            'backend', inventory['hdd'], 1001, 65533).decode('utf-8'),
+        'mode': 0o644, 'owner': (0, 0),
+    }, 'Неверный исходный backend startup gate')
+    backend_gate['content'] = preflight.startup_gate_bytes(
+        'backend', inventory['hdd'], 1001, 65533,
+        upload_uuid=entry['uuid']).decode('utf-8')
+
     inventory['upload'] = entry
 
     files[inventory_path]['content'] = (

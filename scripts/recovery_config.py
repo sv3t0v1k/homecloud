@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Explicit recovery configuration; never executes env-file contents."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -378,6 +379,121 @@ def user_compose_command(project_root):
         command.extend(('-f', str(path)))
 
     return command
+
+def signed_recovery_source(storage, root, manifest, relative):
+    """Use the manifest bound to the verified worker handoff, not ambient code."""
+    sources = manifest.get('source_files')
+    digest = sources.get(relative) if type(sources) is dict else None
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ConfigError('missing signed recovery source')
+    path = root / relative
+    raw = storage.read_user_recovery_file(
+        path, 0o644, storage.BACKUP_STATE_GID, 2 * 1024 * 1024,
+    )
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ConfigError('signed recovery source changed')
+    return raw
+
+
+def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
+    """Read-only plan, not permission to run backup, restore or Compose.
+
+    The caller's verified locks and manifest handoff remain mandatory. Use
+    the installed signed worker's SSD contract, including its preflight
+    renderer; do not make a second independent interpretation of SSD ON.
+    """
+    import recovery_storage as storage
+
+    try:
+        runtime, manifest = storage.verify_user_recovery_identity(
+            environment, include_manifest=True,
+        )
+        root = storage.user_recovery_runtime_root(environment)
+        config_dir = storage.RELEASE_MAINTENANCE_ROOT.parent
+        if str(config_dir / 'runtime.env') != USER_RUNTIME_ENV:
+            raise ConfigError('unexpected recovery configuration authority')
+        relative = 'deploy/user/update-worker.py'
+        raw = signed_recovery_source(storage, root, manifest, relative)
+        worker = {'__name__': 'homecloud_signed_recovery_worker',
+                  '__file__': str(root / relative)}
+        exec(compile(raw, str(root / relative), 'exec'), worker)
+        if (worker.get('CONFIG_PATH') != config_dir / 'update-worker.json'
+                or not callable(worker.get('read_upload_lifecycle_contract'))
+                or not callable(worker.get('read_upload_lifecycle_inventory'))
+                or not isinstance(worker.get('Refusal'), type)
+                or not issubclass(worker['Refusal'], Exception)):
+            raise ConfigError('installed worker lacks SSD recovery capability')
+
+        config = {'compose_project_dir': str(root),
+                  'runtime_env': USER_RUNTIME_ENV}
+        read_contract = worker['read_upload_lifecycle_contract']
+        read_inventory = worker['read_upload_lifecycle_inventory']
+        try:
+            contract = read_contract(config, manifest)
+            inventory_root, inventory, inventory_raw = read_inventory()
+        except worker['Refusal']:
+            raise ConfigError('SSD recovery contract refused') from None
+        if (inventory_root != config_dir
+                or hashlib.sha256(inventory_raw).hexdigest()
+                    != contract['inventory_sha256']
+                or inventory['ssd']['data'] != runtime['SSD_DB_DIR']
+                or inventory['hdd']['data'] != runtime['HDD_STORAGE_DIR']):
+            raise ConfigError('SSD recovery inventory/runtime mismatch')
+
+        argv = user_compose_command(root)
+        for name in USER_COMPOSE_FILES:
+            signed_recovery_source(storage, root, manifest, name)
+        upload_mount = None
+        physical = None
+        if contract['mode'] == 'on':
+            if contract['override'] != str(config_dir / 'upload-ssd.compose.json'):
+                raise ConfigError('unexpected SSD recovery override')
+            upload_mount = inventory['upload']['mount']
+            argv.extend(('-f', contract['override']))
+            if verify_physical:
+                relative = 'deploy/linux/preflight.py'
+                raw = signed_recovery_source(storage, root, manifest, relative)
+                preflight = {'__name__': 'homecloud_signed_recovery_preflight',
+                             '__file__': str(root / relative)}
+                exec(compile(raw, str(root / relative), 'exec'), preflight)
+                if (not callable(preflight.get('check_prepared_upload'))
+                        or not isinstance(preflight.get('Refusal'), type)
+                        or not issubclass(preflight['Refusal'], Exception)):
+                    raise ConfigError('signed preflight lacks physical SSD qualification')
+                preflight['command'] = storage.upload_host_probe
+                try:
+                    physical = storage.qualify_upload_physical(inventory, preflight)
+                except (preflight['Refusal'], storage.StorageError):
+                    raise ConfigError('SSD physical qualification refused') from None
+        elif contract['mode'] != 'off' or 'upload' in inventory or contract['override'] is not None:
+            raise ConfigError('invalid SSD recovery mode')
+
+        # Re-read local authority after the signed Compose files and the plan
+        # have been checked. No Compose or host mutation is performed here.
+        try:
+            if read_contract(config, manifest) != contract:
+                raise ConfigError('SSD recovery contract changed')
+        except worker['Refusal']:
+            raise ConfigError('SSD recovery contract refused') from None
+        if storage.verify_user_recovery_identity(environment, include_manifest=True) != (runtime, manifest):
+            raise ConfigError('recovery handoff changed during qualification')
+        storage.verify_user_recovery_locks(environment)
+        plan = {
+            'format': 'homecloud-upload-recovery-plan-v1',
+            'manifest_sha256': manifest['manifest_sha256'],
+            'runtime_sha256': environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+            'upload_contract': contract,
+            'upload_mount': upload_mount,
+            'compose_argv': argv,
+        }
+        if verify_physical:
+            plan['upload_physical'] = physical
+        return plan
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
+        if isinstance(error, ConfigError):
+            raise
+        raise ConfigError('SSD recovery configuration refused') from None
+
 
 USER_BACKUP_POLICY_REQUIRED = frozenset((
     'BACKUP_PRODUCTION_DIR',

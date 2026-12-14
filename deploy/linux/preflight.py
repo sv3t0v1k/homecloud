@@ -634,16 +634,27 @@ def check_postgres_layout(value):
             'External PostgreSQL tablespaces не поддерживаются')
 
 
-def check_gate_files(role, disk, uid, gid, config_dir='/etc/homecloud'):
+def startup_gate_bytes(role, disk, uid, gid, *, upload_uuid=None):
     # Строгий line format читается без source/eval и на host, и внутри контейнера.
     values = (role, disk['uuid'], disk['mount'], disk['data'], str(uid), str(gid))
     mode = disk.get('identity_mode', 'dedicated')
     require(mode in ('dedicated', 'system-root-lvm') and
             (mode != 'system-root-lvm' or role == 'db'), 'Неверный gate identity mode')
-    if mode != 'dedicated':
+    if upload_uuid is not None:
+        require(role == 'backend' and mode == 'dedicated'
+                and type(upload_uuid) is str
+                and re.fullmatch(r'[A-Za-z0-9-]+', upload_uuid)
+                and upload_uuid != disk['uuid'], 'Неверная SSD startup authority')
+        values += ('dedicated-upload-on', upload_uuid)
+    elif mode != 'dedicated':
         values += (mode,)
     require(all(value and not any(c.isspace() for c in value) for value in values),
             'Пробелы в gate identity/path не поддерживаются')
+    return (' '.join(values) + '\n').encode('utf-8')
+
+
+def check_gate_files(role, disk, uid, gid, config_dir='/etc/homecloud', *, upload_uuid=None):
+    expected = startup_gate_bytes(role, disk, uid, gid, upload_uuid=upload_uuid)
     gate = Path(config_dir) / ('startup-' + role + '.gate')
     marker = Path(disk['data']).parent / ('.homecloud-' + role)
     for path, owner, mode in ((gate, (0, 0), 0o644), (marker, (uid, gid), 0o400)):
@@ -651,7 +662,9 @@ def check_gate_files(role, disk, uid, gid, config_dir='/etc/homecloud'):
         meta = path.stat()
         require((meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode)) == (*owner, mode),
                 'Неверный owner/mode gate/marker')
-    require(gate.read_text() == ' '.join(values) + '\n', 'Gate не совпадает с inventory')
+    actual = (read_upload_artifact(gate, 0o644) if upload_uuid is not None
+              else gate.read_bytes())
+    require(actual == expected, 'Gate не совпадает с inventory')
     require(marker.read_text() == f'homecloud-v1 {role} {disk["uuid"]}\n', 'Marker не совпадает с inventory')
     record = json.loads(host_findmnt('--json', '--target', str(marker),
                                 '--output', 'TARGET,UUID'))['filesystems']
@@ -743,7 +756,8 @@ def main():
     check_data_directory(inventory['hdd']['data'], inventory['hdd'], 1001, 65533)
     check_data_directory(str(Path(inventory['hdd']['data']) / '.tmp'), inventory['hdd'], 1001, 65533)
     check_gate_files('db', inventory['ssd'], pg_uid, pg_gid, config_dir)
-    check_gate_files('backend', inventory['hdd'], 1001, 65533, config_dir)
+    check_gate_files('backend', inventory['hdd'], 1001, 65533, config_dir,
+                     upload_uuid=inventory['upload']['uuid'] if 'upload' in inventory else None)
     for name in ('db', 'backend', 'frontend', 'ingress'):
         image = config['services'][name]['image']
         result = json.loads(command(*docker_prefix, 'image', 'inspect', image, '--format', '{{json .}}'))

@@ -998,5 +998,33 @@ class UploadHostAdmissionTests(unittest.TestCase):
             mount.assert_not_called()
 
 
+class UploadStartupAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.disk = {'uuid': 'storage-uuid', 'mount': '/srv/data',
+                     'data': '/srv/data/storage'}
+
+    def test_off_and_db_gate_bytes_unchanged(self):
+        self.assertEqual(p.startup_gate_bytes('backend', self.disk, 1001, 65533),
+                         b'backend storage-uuid /srv/data /srv/data/storage 1001 65533\n')
+        self.assertEqual(p.startup_gate_bytes('db', self.disk, 70, 70),
+                         b'db storage-uuid /srv/data /srv/data/storage 70 70\n')
+        root = dict(self.disk, mount='/', identity_mode='system-root-lvm')
+        self.assertEqual(p.startup_gate_bytes('db', root, 70, 70),
+                         b'db storage-uuid / /srv/data/storage 70 70 system-root-lvm\n')
+
+    def test_on_binds_exact_upload_uuid(self):
+        self.assertEqual(p.startup_gate_bytes('backend', self.disk, 1001, 65533,
+                                             upload_uuid='upload-uuid'),
+                         b'backend storage-uuid /srv/data /srv/data/storage '
+                         b'1001 65533 dedicated-upload-on upload-uuid\n')
+
+    def test_invalid_upload_authority_refused(self):
+        for role, uuid in (('db', 'upload-uuid'), ('backend', ''),
+                           ('backend', 'storage-uuid'), ('backend', 'two fields'),
+                           ('backend', 'x\ny'), ('backend', 1)):
+            with self.subTest(role=role, uuid=uuid), self.assertRaises(p.Refusal):
+                p.startup_gate_bytes(role, self.disk, 1001, 65533, upload_uuid=uuid)
+
+
 if __name__=='__main__':
     unittest.main()

@@ -269,6 +269,15 @@ class UploadSSDGateTests(unittest.TestCase):
     def setUp(self):
         GateTests.setUp(self)
 
+        self.off_gate = self.config.read_text()
+        self.config.write_text(self.off_gate.rstrip('\n') +
+                               ' dedicated-upload-on upload-uuid\n')
+        self.metadata[str(self.config) + ':%u:%g:%a:%h'] = '0:0:644:1'
+        with self.mounts.open('a') as f:
+            f.write(f'9 0 8:2 /startup-backend.gate {self.config} '
+                    'ro - ext4 /dev/sda2 rw\n')
+        self.base_mounts = self.mounts.read_text()
+
         self.upload = self.root / 'upload'
         self.upload.mkdir(mode=0o700)
 
@@ -337,15 +346,67 @@ class UploadSSDGateTests(unittest.TestCase):
     def test_enabled(self):
         self.run_gate(True)
 
+    def test_required_upload_refuses_missing_override(self):
+        self.ssd_env = {'UPLOAD_SSD_ENABLED': 'false',
+                        'UPLOAD_SSD_RECOVERY_MODE': 'manual'}
+        self.upload_gate.unlink()
+        self.mounts.write_text(self.base_mounts)
+        self.run_gate()
+
+    def test_required_upload_refuses_missing_environment(self):
+        self.ssd_env = {}
+        self.upload_gate.unlink()
+        self.mounts.write_text(self.base_mounts)
+        self.run_gate()
+
+    def test_legacy_off_gate_refuses_on(self):
+        self.config.write_text(self.off_gate)
+        self.run_gate()
+
+    def test_required_upload_uuid_mismatch(self):
+        self.config.write_text(self.config.read_text().replace(
+            'upload-uuid', 'different-uuid'))
+        self.run_gate()
+
+    def test_required_gate_mount_missing(self):
+        self.mounts.write_text(''.join(line for line in
+            self.mounts.read_text().splitlines(keepends=True)
+            if f' {self.config} ' not in line))
+        self.run_gate()
+
+    def test_required_gate_mount_writable(self):
+        self.mounts.write_text(self.mounts.read_text().replace(
+            f'{self.config} ro', f'{self.config} rw'))
+        self.run_gate()
+
+    def test_required_gate_link_count(self):
+        self.metadata[str(self.config) + ':%u:%g:%a:%h'] = '0:0:644:2'
+        self.run_gate()
+
+    def test_required_gate_noncanonical_spacing(self):
+        self.config.write_text(self.config.read_text().replace(
+            ' dedicated-upload-on', '  dedicated-upload-on'))
+        self.run_gate()
+
+    def test_upload_device_metadata_unavailable(self):
+        del self.metadata[str(self.upload) + ':%d']
+        self.run_gate()
+
+    def test_storage_device_metadata_unavailable(self):
+        del self.metadata[str(self.data) + ':%d']
+        self.run_gate()
+
     def test_wrong_mode(self):
         self.ssd_env['UPLOAD_SSD_ENABLED'] = 'yes'
         self.run_gate()
 
     def test_off_with_mapping(self):
+        self.config.write_text(self.off_gate)
         self.ssd_env['UPLOAD_SSD_ENABLED'] = 'false'
         self.run_gate()
 
     def test_off_with_stale_mounts(self):
+        self.config.write_text(self.off_gate)
         self.ssd_env = {'UPLOAD_SSD_ENABLED': 'false'}
         self.upload_gate.unlink()
         self.run_gate()

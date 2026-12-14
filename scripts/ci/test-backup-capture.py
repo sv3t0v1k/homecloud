@@ -615,6 +615,15 @@ class UserRecoveryIdentityTests(unittest.TestCase):
 
         self.fixture.assert_both_held()
 
+    def test_verified_manifest_available_only_on_explicit_internal_request(self):
+        values, manifest = storage.verify_user_recovery_identity(
+            self.env, include_manifest=True,
+        )
+        self.assertEqual(values, self.values)
+        self.assertEqual(manifest, self.lock)
+        self.assertEqual(self.verify(), self.values)
+        self.fixture.assert_both_held()
+
     def test_valid_receiver_identity(self):
         self.assertEqual(self.verify(), self.values)
         self.fixture.assert_both_held()

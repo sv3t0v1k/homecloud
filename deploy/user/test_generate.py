@@ -110,6 +110,22 @@ class GenerateContractTests(unittest.TestCase):
         self.assertEqual(files[override_path]['owner'], (0, 0))
         self.assertEqual(files[override_path]['mode'], 0o600)
         self.assertEqual(files[gate_path]['content'], gate)
+        backend_gate = '/etc/homecloud/startup-backend.gate'
+        self.assertEqual(original['files'][backend_gate]['content'],
+                         'backend hdd-uuid-1 /srv/data /srv/data/mycloud/storage 1001 65533\n')
+        self.assertEqual(files[backend_gate], {
+            'content': 'backend hdd-uuid-1 /srv/data /srv/data/mycloud/storage '
+                       '1001 65533 dedicated-upload-on upload-uuid\n',
+            'owner': (0, 0), 'mode': 0o644,
+        })
+        self.assertEqual(files['/etc/homecloud/startup-db.gate'],
+                         original['files']['/etc/homecloud/startup-db.gate'])
+        for replacement in ('wrong\n', files[backend_gate]['content']):
+            from copy import deepcopy
+            tampered = deepcopy(original)
+            tampered['files'][backend_gate]['content'] = replacement
+            with self.assertRaises(generate.Refusal):
+                generate.add_upload_artifacts(tampered, p, disk, binding)
 
         self.assertEqual(
             gate,
