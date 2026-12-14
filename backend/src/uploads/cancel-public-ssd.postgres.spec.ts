@@ -91,6 +91,17 @@ postgres("Public SSD cancellation guards", () => {
     return store;
   }
 
+  async function moveToCancellationRollbackBoundary() {
+    const newest = async () => (await db.query(
+      'SELECT name FROM migrations ORDER BY "timestamp" DESC LIMIT 1',
+    ))[0]?.name;
+    // These cases test the down() of cancellation, not the unrelated cover
+    // migration now installed after it. Use TypeORM's real rollback sequence.
+    expect(await newest()).toBe("PublicShareAppearance1792832400000");
+    await db.undoLastMigration();
+    expect(await newest()).toBe("CancelPublicSsdFinalization1792832300000");
+  }
+
   const revoke = () => db.query('UPDATE share_links SET "isActive"=false WHERE id=1');
   const checkpoint = `UPDATE ssd_finalization_operations SET state='cancelling',
     "cancellationBytes"=CASE WHEN "targetArtifactInode" IS NOT NULL THEN "totalSize" END WHERE id=$1`;
@@ -119,6 +130,7 @@ postgres("Public SSD cancellation guards", () => {
       await manager.query(finish, [operation]);
       await manager.query("DELETE FROM upload_chunks");
     })).rejects.toThrow("Incomplete SSD cancellation");
+    await moveToCancellationRollbackBoundary();
     await expect(db.undoLastMigration()).rejects.toThrow("prevent rollback");
     await db.query('UPDATE share_links SET "isActive"=true WHERE id=1');
     await terminal();
@@ -216,6 +228,7 @@ postgres("Public SSD cancellation guards", () => {
 
   it("restores the original update trigger on rollback with no cancellations", async () => {
     await reserve();
+    await moveToCancellationRollbackBoundary();
     await db.undoLastMigration();
     await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelling'`))
       .rejects.toThrow("Invalid finalization transition");
