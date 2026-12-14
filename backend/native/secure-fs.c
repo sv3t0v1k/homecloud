@@ -5,6 +5,9 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/vfs.h>
+#include <sys/xattr.h>
+#include <linux/magic.h>
 #include <linux/openat2.h>
 #include <dirent.h>
 #include <errno.h>
@@ -155,6 +158,202 @@ static napi_value open_file(napi_env e,napi_callback_info info) {
   if(flags<0){errno=EINVAL;return fail(e);}int fd=safe_open(c->fd,s,flags);if(fd<0)return fail(e);
   if(owned(fd,0)<0){int err=errno;close(fd);errno=err;return fail(e);}return number(e,fd);
 }
+/* Empty finalization objects are created anonymously, sealed via their FD and
+ * linked without replacement. Privileged AT_EMPTY_PATH is deliberately not
+ * used: an ordinary runtime can link its own live /proc/self/fd descriptor. */
+static const char ssd_seal_xattr[] = "user.homecloud.ssd-empty-temporary-v1";
+
+static int same_inode(const struct stat *a,const struct stat *b) {
+  return a->st_dev==b->st_dev && a->st_ino==b->st_ino;
+}
+
+static int ssd_seal_hex(const char *seal) {
+  if(strlen(seal)!=64) return 0;
+  for(size_t i=0;i<64;i++)
+    if(!((seal[i]>='0' && seal[i]<='9') || (seal[i]>='a' && seal[i]<='f'))) return 0;
+  return 1;
+}
+
+static int exact_descriptor(napi_env e,napi_value v,int32_t *fd) {
+  double number;
+  if(napi_get_value_double(e,v,&number)!=napi_ok
+     || napi_get_value_int32(e,v,fd)!=napi_ok || number!=(double)*fd || *fd<3) {
+    errno=EINVAL;
+    return -1;
+  }
+  return 0;
+}
+
+static int ssd_temporary_parent(int rootfd,char *key,char **leaf,int anchor) {
+  int dir=parent(rootfd,key,leaf);
+  if(dir<0) return -1;
+  struct stat expected,actual;
+  struct statfs disk;
+  if(fstat(anchor,&expected)<0 || fstat(dir,&actual)<0 || fstatfs(dir,&disk)<0) {
+    int err=errno;close(dir);errno=err;return -1;
+  }
+  if(!same_inode(&expected,&actual) || !S_ISDIR(actual.st_mode)
+     || actual.st_uid!=geteuid() || (actual.st_mode&0022)
+     || (disk.f_type!=EXT4_SUPER_MAGIC && disk.f_type!=XFS_SUPER_MAGIC)) {
+    close(dir);errno=EPERM;return -1;
+  }
+  const char *name=*leaf;
+  if(strlen(name)!=48 || name[0]!='.' || strcmp(name+37,".assembling")) {
+    close(dir);errno=EINVAL;return -1;
+  }
+  for(size_t i=1;i<=36;i++) {
+    char x=name[i];
+    int ok=(i==9 || i==14 || i==19 || i==24) ? x=='-'
+      : ((x>='0' && x<='9') || (x>='a' && x<='f'));
+    if(!ok){close(dir);errno=EINVAL;return -1;}
+  }
+  return dir;
+}
+
+static int ssd_temporary_inode(int dir,int fd,nlink_t links,int empty,struct stat *result) {
+  struct stat parent_stat;
+  if(fstat(dir,&parent_stat)<0 || fstat(fd,result)<0) return -1;
+  if(!S_ISREG(result->st_mode) || result->st_uid!=geteuid()
+     || (result->st_mode&07777)!=0600 || result->st_nlink!=links
+     || (empty && result->st_size!=0) || result->st_dev!=parent_stat.st_dev) {
+    errno=EPERM;return -1;
+  }
+  return 0;
+}
+
+static napi_value open_anonymous_ssd_temporary(napi_env e,napi_callback_info info) {
+  napi_value v[3];
+  root_cap *c=args(e,info,v,3);
+  char key[4096],*leaf;
+  int32_t anchor;
+  if(!c) return fail(e);
+  if(text_arg(e,v[1],key,sizeof(key))<0 || !key_ok(key)
+     || exact_descriptor(e,v[2],&anchor)<0){errno=EINVAL;return fail(e);}
+  int dir=ssd_temporary_parent(c->fd,key,&leaf,anchor);
+  if(dir<0) return fail(e);
+  int fd=openat(dir,".",O_TMPFILE|O_RDWR|O_CLOEXEC,0600);
+  struct stat object;
+  if(fd<0 || fchmod(fd,0600)<0 || ssd_temporary_inode(dir,fd,0,1,&object)<0) {
+    int err=errno;if(fd>=0)close(fd);close(dir);errno=err;return fail(e);
+  }
+  close(dir);
+  return number(e,fd);
+}
+
+static napi_value seal_ssd_temporary(napi_env e,napi_callback_info info) {
+  napi_value v[5];
+  root_cap *c=args(e,info,v,5);
+  char key[4096],*leaf,seal[65];
+  int32_t anchor,fd;
+  if(!c) return fail(e);
+  if(text_arg(e,v[1],key,sizeof(key))<0 || !key_ok(key)
+     || exact_descriptor(e,v[2],&anchor)<0 || exact_descriptor(e,v[3],&fd)<0
+     || text_arg(e,v[4],seal,sizeof(seal))<0 || !ssd_seal_hex(seal)) {
+    errno=EINVAL;return fail(e);
+  }
+  int dir=ssd_temporary_parent(c->fd,key,&leaf,anchor);
+  if(dir<0) return fail(e);
+  struct stat object;
+  int flags=fcntl(fd,F_GETFL),rc=-1;
+  if(flags>=0) {
+    if((flags&O_TMPFILE)!=O_TMPFILE || (flags&O_ACCMODE)!=O_RDWR) errno=EPERM;
+    else if(ssd_temporary_inode(dir,fd,0,1,&object)==0
+            && fsetxattr(fd,ssd_seal_xattr,seal,64,XATTR_CREATE)==0)
+      rc=fsync(fd);
+  }
+  int err=errno;close(dir);errno=err;
+  return rc<0?fail(e):nothing(e);
+}
+
+static napi_value link_ssd_temporary(napi_env e,napi_callback_info info) {
+  napi_value v[5];
+  root_cap *c=args(e,info,v,5);
+  char key[4096],*leaf,seal[65],actual[64],proc_name[32];
+  int32_t anchor,fd;
+  if(!c) return fail(e);
+  if(text_arg(e,v[1],key,sizeof(key))<0 || !key_ok(key)
+     || exact_descriptor(e,v[2],&anchor)<0 || exact_descriptor(e,v[3],&fd)<0
+     || text_arg(e,v[4],seal,sizeof(seal))<0 || !ssd_seal_hex(seal)) {
+    errno=EINVAL;return fail(e);
+  }
+  int dir=ssd_temporary_parent(c->fd,key,&leaf,anchor);
+  if(dir<0) return fail(e);
+  int rc=-1,procfd=-1;
+  struct stat object,descriptor,linked;
+  struct statfs proc;
+  int flags=fcntl(fd,F_GETFL);
+  if(flags<0) goto done;
+  if((flags&O_TMPFILE)!=O_TMPFILE || (flags&O_ACCMODE)!=O_RDWR){errno=EPERM;goto done;}
+  if(ssd_temporary_inode(dir,fd,0,1,&object)<0) goto done;
+  ssize_t size=fgetxattr(fd,ssd_seal_xattr,actual,sizeof(actual));
+  if(size<0) goto done;
+  if(size!=64 || memcmp(seal,actual,64)){errno=EPERM;goto done;}
+  procfd=open("/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if(procfd<0 || fstatfs(procfd,&proc)<0) goto done;
+  if(proc.f_type!=PROC_SUPER_MAGIC){errno=EPERM;goto done;}
+  int length=snprintf(proc_name,sizeof(proc_name),"%d",fd);
+  if(length<=0 || length>=(int)sizeof(proc_name)){errno=EINVAL;goto done;}
+  if(fstatat(procfd,proc_name,&descriptor,0)<0) goto done;
+  if(!same_inode(&object,&descriptor)){errno=EPERM;goto done;}
+  if(linkat(procfd,proc_name,dir,leaf,AT_SYMLINK_FOLLOW)<0
+     || ssd_temporary_inode(dir,fd,1,1,&descriptor)<0
+     || fstatat(dir,leaf,&linked,AT_SYMLINK_NOFOLLOW)<0) goto done;
+  if(!same_inode(&object,&descriptor) || !same_inode(&descriptor,&linked)
+     || linked.st_nlink!=1){errno=EPERM;goto done;}
+  if(fsync(fd)<0 || fsync(dir)<0) goto done;
+  rc=0;
+done:;
+  int err=errno;
+  if(procfd>=0) close(procfd);
+  close(dir);
+  errno=err;
+  return rc<0?fail(e):nothing(e);
+}
+
+/* Do not use a libc/runtime fallback to mtime or ctime: linking and writing
+ * xattrs change ctime, and mere positivity does not prove a birth time. */
+static napi_value ssd_temporary_birth(napi_env e,napi_callback_info info) {
+  napi_value v[2],value;
+  root_cap *c=args(e,info,v,2);
+  int32_t fd;
+  struct stat observed;
+  struct statx identity={0};
+  char token[64];
+  if(!c) return fail(e);
+  if(exact_descriptor(e,v[1],&fd)<0 || fstat(fd,&observed)<0) return fail(e);
+  if(observed.st_nlink>1){errno=EPERM;return fail(e);}
+  if(ssd_temporary_inode(c->fd,fd,observed.st_nlink,0,&observed)<0) return fail(e);
+  if(syscall(SYS_statx,fd,"",AT_EMPTY_PATH|AT_STATX_SYNC_AS_STAT,STATX_BTIME,&identity)<0)
+    return fail(e);
+  if(!(identity.stx_mask&STATX_BTIME) || identity.stx_btime.tv_sec<=0
+     || identity.stx_btime.tv_nsec>=1000000000U){errno=EPERM;return fail(e);}
+  int count=snprintf(token,sizeof(token),"%lld:%u",
+                     (long long)identity.stx_btime.tv_sec,identity.stx_btime.tv_nsec);
+  if(count<=0 || count>=(int)sizeof(token)
+     || napi_create_string_utf8(e,token,(size_t)count,&value)!=napi_ok) {
+    errno=EINVAL;return fail(e);
+  }
+  return value;
+}
+
+static napi_value read_ssd_temporary_seal(napi_env e,napi_callback_info info) {
+  napi_value v[2],value;
+  root_cap *c=args(e,info,v,2);
+  int32_t fd;
+  struct stat object;
+  char seal[65];
+  if(!c) return fail(e);
+  if(exact_descriptor(e,v[1],&fd)<0 || ssd_temporary_inode(c->fd,fd,1,0,&object)<0)
+    return fail(e);
+  ssize_t size=fgetxattr(fd,ssd_seal_xattr,seal,64);
+  if(size<0 && errno==ENODATA) return nothing(e);
+  if(size<0) return fail(e);
+  seal[size]=0;
+  if(size!=64 || !ssd_seal_hex(seal)){errno=EPERM;return fail(e);}
+  if(napi_create_string_utf8(e,seal,64,&value)!=napi_ok){errno=EINVAL;return fail(e);}
+  return value;
+}
+
 /* Read-only native lease. JS borrows its descriptor, never closes it. */
 static napi_value open_read_lease(napi_env e,napi_callback_info info) {
   napi_value v[2];
@@ -283,7 +482,7 @@ static napi_value remove_owned(napi_env e,napi_callback_info info) {
 }
 static napi_value init(napi_env e,napi_value exports) {
  napi_property_descriptor props[]={
- {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
+ {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
  napi_define_properties(e,exports,sizeof(props)/sizeof(props[0]),props);return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

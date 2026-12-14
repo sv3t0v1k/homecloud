@@ -49,6 +49,7 @@ export class SsdCrossFsFinalizer {
       // journal creation. A bad client digest must not occupy the global slot.
       if (beforeReservation)
         await beforeReservation(index => this.filesystem.openChunk(binding, index));
+      this.filesystem.prepareTemporary?.(binding);
       const operation = await this.store.begin({ ...input, id, binding });
       validateLayout(operation);
       if (

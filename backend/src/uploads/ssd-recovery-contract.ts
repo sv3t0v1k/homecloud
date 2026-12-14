@@ -33,7 +33,8 @@ export interface RecoveryStore extends FinalizationStore {
 }
 export interface RecoveryFilesystem {
   // Also holds a kernel nonblocking exclusive lock until close. Never steal a live lock.
-  reopen(operation: RecoveryOperation): void;
+  // Return an attested, empty, not-yet-checkpointed temporary, if present.
+  reopen(operation: RecoveryOperation): ArtifactIdentity | undefined | void;
   assertBinding(binding: FinalizationBinding): void;
   inspectTarget(
     binding: FinalizationBinding,

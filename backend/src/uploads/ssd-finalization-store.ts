@@ -103,6 +103,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
 
   private validateBinding(binding: FinalizationBinding): void {
     if (
+      binding.temporaryOwnershipKey !== undefined &&
+      (typeof binding.temporaryOwnershipKey !== "string" ||
+        !hash.test(binding.temporaryOwnershipKey))
+    )
+      throw new Error("Invalid temporary ownership key");
+    if (
       binding.sourceWorkspaceId !== SSD_UPLOAD_WORKSPACE_ID ||
       binding.targetStorageId !== LEGACY_STORAGE_ID
     )
@@ -630,6 +636,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         if (name !== session.filename)
           throw new ConflictException("Upload destination already exists");
       }
+      // TypeORM query errors retain their parameters. Never surface the
+      // private temporary-ownership key through an exception or an API.
       const [row] = await manager.query(
         `INSERT INTO ssd_finalization_operations
         (id,"sessionId","userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","expectedSha256",binding)
@@ -647,7 +655,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
           input.expectedSha256,
           JSON.stringify(input.binding),
         ],
-      );
+      ).catch((error: unknown) => {
+        if (input.binding.temporaryOwnershipKey !== undefined)
+          throw new Error("SSD finalization reservation was not confirmed");
+        throw error;
+      });
       await manager.query(
         `INSERT INTO ssd_finalization_chunks ("operationId","chunkIndex","byteSize",sha256)
         SELECT $1,"chunkIndex","byteSize",sha256 FROM upload_chunks WHERE "sessionId"=$2`,

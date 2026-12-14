@@ -41,10 +41,13 @@ export class SsdFinalizationRecovery {
   ): Promise<void> {
     const release = acquireFinalizationSlot();
     try {
-      const operation = await store.inspectCancellation(id);
+      let operation = await store.inspectCancellation(id);
       validateLayout(operation);
-      filesystem.reopen(operation);
+      const prepared = filesystem.reopen(operation);
       const recovery = new SsdFinalizationRecovery(store, filesystem);
+      if (prepared) operation = await recovery.checkpointPreparedTemporary(
+        operation, prepared, () => store.inspectCancellation(id),
+      );
       const target = await recovery.verifyCancellation(operation);
       // Recheck the journal and revocation under row locks *after* obtaining
       // the native fence. No destructive operation precedes a durable intent.
@@ -116,10 +119,13 @@ export class SsdFinalizationRecovery {
       if (operation.cleanupState === "cleaned") return outcome.file;
       // Kernel lock cannot be stolen from a paused/live worker, including one
       // that lost its DB connection. A real process exit releases it.
-      this.filesystem.reopen(operation);
+      const prepared = this.filesystem.reopen(operation);
       const current = await this.store.lookup(operationId);
       if (JSON.stringify(current.operation) !== JSON.stringify(operation))
         throw new Error("Recovery journal changed during acquisition");
+      if (prepared) operation = await this.checkpointPreparedTemporary(
+        operation, prepared, async () => (await this.store.lookup(operationId)).operation,
+      );
       if (operation.state === "assembling") {
         const final = this.filesystem.inspectTarget(operation.binding, true);
         if (final) {
@@ -245,6 +251,23 @@ export class SsdFinalizationRecovery {
         release();
       }
     }
+  }
+
+  private async checkpointPreparedTemporary(
+    operation: RecoveryOperation,
+    identity: ArtifactIdentity,
+    readJournal: () => Promise<RecoveryOperation>,
+  ): Promise<RecoveryOperation> {
+    if (operation.state !== "assembling" || operation.targetIdentity ||
+        !operation.binding.temporaryOwnershipKey || identity.device !== operation.binding.targetDevice)
+      throw new Error("Unexpected prepared finalization target");
+    this.filesystem.assertBinding(operation.binding);
+    await this.store.recordTarget(operation.id, identity);
+    const current = await readJournal();
+    if (JSON.stringify(current) !== JSON.stringify({ ...operation, targetIdentity: identity }))
+      throw new Error("Recovery journal changed during target checkpoint");
+    this.filesystem.assertBinding(operation.binding);
+    return current;
   }
 
   private requireIdentity(
