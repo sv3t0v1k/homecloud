@@ -1286,7 +1286,7 @@ validator_sql -c "
 " >/dev/null
 
 test "$(validator_sql -c \
-  'SELECT count(*) FROM public.migrations')" = 40
+  'SELECT count(*) FROM public.migrations')" = 41
 
 validator_refuses historical \
   "Schema migration set differs from confirmed inventory"
@@ -1325,7 +1325,11 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "CancelPublicSsdFinalization1792832300000");
+        assert.equal(row.name, "PublicShareAppearance1792832400000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [cancel] = await db.query("SELECT name, to_regclass($$public_share_appearance$$) AS cover FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(cancel.name, "CancelPublicSsdFinalization1792832300000");
+        assert.equal(cancel.cover, null);
         await db.undoLastMigration({ transaction: "all" });
         const [publicSsd] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(publicSsd.name, "EnablePublicSsdUploadBinding1792832200000");
@@ -1360,9 +1364,9 @@ validator_sql -c '
     DROP COLUMN "contentSha256",
     DROP COLUMN "contentSize",
     DROP COLUMN "previewBinding";
-  DROP TABLE public_share_appearance, viewer_capabilities;
+  DROP TABLE viewer_capabilities;
   ALTER TABLE refresh_tokens DROP COLUMN "authFamilyId";
-  DELETE FROM migrations WHERE timestamp IN (1792831800000, 1792831900000, 1792832000000, 1792832400000);
+  DELETE FROM migrations WHERE timestamp IN (1792831800000, 1792831900000, 1792832000000);
   COMMIT;
 ' >/dev/null
 
