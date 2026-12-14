@@ -5725,6 +5725,93 @@ def verify_ssd_forward_startup(config, deps, public_der, entry, descriptors, *,
     return proof
 
 
+def stop_original_ssd_database(config, deps, public_der, entry, descriptors):
+    """Quiesce only the captured DB, after the irreversible boundary is durable."""
+    require(type(entry) is dict and entry.get('step') == 'DATABASE',
+            'SSD original database stop requires the DATABASE boundary')
+    proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors)
+    capture_raw = read_upload_config_bytes(checkpoint_directory(entry['candidate']) / 'capture.json',
+                                           0o600, 4096)
+    require(hashlib.sha256(capture_raw).hexdigest() == proof['capture_sha256'],
+            'SSD original database capture changed')
+    identity, image = json.loads(capture_raw, object_pairs_hook=unique_upload_json)['service_identities']['db']
+    require(type(identity) is str and HASH.fullmatch(identity)
+            and type(image) is str and DIGEST.fullmatch(image), 'invalid captured original database')
+    docker = docker_prefix(config)
+    def present():
+        observed = check_output(config, deps, docker + [
+            'container', 'ls', '--all', '--quiet', '--no-trunc', '--filter', 'id=' + identity,
+        ], timeout=15)
+        require(observed in ('', identity), 'SSD original database selection changed')
+        return bool(observed)
+
+    if not present():
+        return
+
+    with ssd_deployment_fence(config, deps, public_der, entry, descriptors, proof) as confirm:
+        runtime = read_runtime_values(config)
+        project = runtime.get('COMPOSE_PROJECT_NAME')
+        database = runtime.get('SSD_DB_DIR')
+        require(type(project) is str and project and type(database) is str and Path(database).is_absolute(),
+                'SSD original database runtime mapping invalid')
+
+        def observe():
+            selected = compose_command(config, 'ps', '--all', '-q', 'db',
+                                       upload_receipt=proof['upload_contract'])
+            require(check_output(config, deps, selected, timeout=15) == identity,
+                    'SSD original database is not the selected Compose DB')
+            items = json.loads(check_output(config, deps, docker + [
+                'container', 'inspect', identity,
+            ], timeout=15))
+            require(type(items) is list and len(items) == 1 and type(items[0]) is dict,
+                    'invalid SSD original database inspection')
+            item = items[0]
+            labels = item.get('Config', {}).get('Labels', {})
+            mounts = item.get('Mounts', [])
+            selected_mount = [m for m in mounts if m.get('Destination') == '/var/lib/postgresql/data']
+            state = item.get('State', {})
+            policy = item.get('HostConfig', {}).get('RestartPolicy', {})
+            require(item.get('Id') == identity and item.get('Image') == image
+                    and labels.get('com.docker.compose.project') == project
+                    and labels.get('com.docker.compose.service') == 'db'
+                    and labels.get('com.docker.compose.oneoff') == 'False'
+                    and len(selected_mount) == 1
+                    and selected_mount[0].get('Type') == 'bind'
+                    and selected_mount[0].get('Source') == database
+                    and selected_mount[0].get('RW') is True
+                    and all(state.get(key) is False for key in ('Paused', 'Restarting', 'Dead'))
+                    and policy in ({'Name': 'no', 'MaximumRetryCount': 0},
+                                   {'Name': 'unless-stopped', 'MaximumRetryCount': 0}),
+                    'SSD original database identity or mount changed')
+            require((state.get('Running') is True and state.get('Status') == 'running'
+                     and state.get('Health', {}).get('Status') == 'healthy') or
+                    (state.get('Running') is False and state.get('Status') == 'exited'
+                     and type(state.get('ExitCode')) is int and state['ExitCode'] == 0),
+                    'SSD original database is not healthy or cleanly stopped')
+            return state['Running'], policy['Name']
+
+        def verify():
+            confirm()
+            require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
+                    'SSD DATABASE journal changed before quiescing originals')
+
+        verify()
+        running, policy = observe()
+        if policy != 'no':
+            verify()
+            require(check_output(config, deps, docker + [
+                'update', '--restart=no', identity,
+            ], timeout=30) == identity, 'SSD original database disarm failed')
+        verify()
+        require(observe() == (running, 'no'), 'SSD original database changed before stop')
+        if running:
+            require(check_output(config, deps, docker + [
+                'stop', '--time', '60', identity,
+            ], timeout=75) == identity, 'SSD original database stop identity changed')
+        verify()
+        require(observe() == (False, 'no'), 'SSD original database did not stop cleanly')
+
+
 def qualify_ssd_database_authority(config, deps, public_der, entry, descriptors):
     """Revalidate the captured inhibition and existing PostgreSQL data directory."""
     proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors)
@@ -6131,6 +6218,7 @@ def drive_ssd_forward_with_database(config, deps, public_der, entry, descriptors
     """
     def database(current, _proof):
         if not os.path.lexists(ssd_forward_db_binding_path(current)):
+            stop_original_ssd_database(config, deps, public_der, current, descriptors)
             prepare_bound_ssd_database(config, deps, public_der, current, descriptors)
         return bool(reconcile_bound_ssd_database(config, deps, public_der, current, descriptors))
 
@@ -6399,6 +6487,7 @@ def qualify_ssd_terminal_state(config, deps, public_der, entry, descriptors, *, 
         return report['containers']
 
     services = visible()
+    signed_ssd_terminal_restart_policies(config, deps, project, upload, set(services))
     _, inventory, inventory_raw = read_upload_lifecycle_inventory()
     pgdata = Path(inventory['ssd']['data'])
     observed = pgdata.lstat()
@@ -6431,17 +6520,25 @@ def qualify_ssd_terminal_state(config, deps, public_der, entry, descriptors, *, 
             payload, previous, candidate, old_payload)
 
 
+def signed_ssd_terminal_restart_policies(config, deps, project, upload, roles):
+    argv = compose_command(config, upload_receipt=upload)
+    rendered = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
+    require(type(rendered) is dict and rendered.get('name') == project
+            and type(rendered.get('services')) is dict
+            and set(rendered['services']) == roles, 'SSD terminal restart topology changed')
+    policies = {role: service.get('restart', 'no') for role, service in rendered['services'].items()}
+    require(all(value in ('no', 'unless-stopped') for value in policies.values()),
+            'unqualified SSD terminal restart policy')
+    return policies
+
+
 def restore_ssd_terminal_restart_policies(config, deps, binding, candidate):
     """Only restore policies from the signed Compose model, never recreate."""
     project = binding['project']
     upload = binding['upload_contract']
     services = binding['services']
     docker = docker_prefix(config)
-    argv = compose_command(config, upload_receipt=upload)
-    rendered = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
-    require(type(rendered) is dict and rendered.get('name') == project
-            and type(rendered.get('services')) is dict
-            and set(rendered['services']) == set(services), 'SSD terminal restart topology changed')
+    policies = signed_ssd_terminal_restart_policies(config, deps, project, upload, set(services))
 
     def verify():
         require(qualify_upload_runtime(config, deps, candidate, project, expected_receipt=upload)
@@ -6457,9 +6554,7 @@ def restore_ssd_terminal_restart_policies(config, deps, binding, candidate):
             continue
         service = services[role]
         container = service['container_id']
-        desired = rendered['services'][role].get('restart', 'no')
-        require(desired in ('no', 'unless-stopped') and (role != 'preview-worker' or desired == 'no'),
-                'unqualified SSD terminal restart policy')
+        desired = policies[role]
         expected = {'Name': desired, 'MaximumRetryCount': 0}
         verify()
         actual = read_policy(container)
@@ -8852,9 +8947,10 @@ def verify_upload_container_env(config, deps, docker, role, container, service, 
         runtime = {}
         for item in entries:
             key, separator, value = item.partition('=')
-            require(separator and key and key not in runtime,
-                    'invalid prepared backend startup environment')
-            runtime[key] = value
+            require(key and key not in runtime and (separator or (
+                key in SHARE_POLICY_KEYS and key in declared and declared[key] is None)),
+                'invalid prepared backend startup environment')
+            runtime[key] = value if separator else None
         require(all(runtime.get(key) == value for key, value in declared.items())
                 and not (set(runtime) & {
                     'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH',

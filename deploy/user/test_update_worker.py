@@ -7484,6 +7484,23 @@ class UploadRuntimeQualificationTests(UploadLifecycleContractFixture):
         self.assertEqual(deps.verified_mount_roles, {'backend'})
         self.assertTrue(all(call.args[-1] == 'backend' for call in observe.call_args_list))
 
+    def test_prepared_backend_allows_only_declared_unset_optional_share_policy(self):
+        self.prepare_on()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        deps.overrides['state', 'backend'] = 'created false false'
+        declared = dict(deps.environments['backend'], MAX_SHARE_SIZE=None)
+        deps.overrides['declared_env', 'backend'] = declared
+        entries = [key + '=' + value for key, value in deps.environments['backend'].items()]
+        def admit(values):
+            deps.overrides['env', 'backend'] = entries + values
+            return worker.qualify_upload_runtime(
+                self.worker_config, deps, self.lock, self.values['COMPOSE_PROJECT_NAME'],
+                roles=('backend',), expected_receipt=self.contract(), prepared_backend=True)
+        self.assertIn('backend', admit(['MAX_SHARE_SIZE'])['containers'])
+        for values in (['MAX_SHARE_SIZE='], ['MAX_SHARE_SIZE', 'MAX_SHARE_SIZE'], ['NODE_OPTIONS']):
+            with self.subTest(values=values), self.assertRaises(worker.Refusal):
+                admit(values)
+
     def test_created_backend_is_exact_pinned_nonrestarting_and_read_only(self):
         self.prepare_on()
         deps = UploadRuntimeDeps(self, enabled=True)
@@ -9122,7 +9139,8 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             events.append(entry['step'])
             return False
 
-        with mock.patch.object(worker, 'prepare_bound_ssd_database', side_effect=prepare), \
+        with mock.patch.object(worker, 'stop_original_ssd_database'), \
+             mock.patch.object(worker, 'prepare_bound_ssd_database', side_effect=prepare), \
              mock.patch.object(worker, 'reconcile_bound_ssd_database', side_effect=reconcile):
             with self.assertRaisesRegex(worker.Refusal, 'phase not confirmed: APPLICATION'):
                 worker.drive_ssd_forward_with_database(
@@ -9344,6 +9362,77 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         start.assert_not_called()
         self.assertEqual(finalize.call_count, 2)
         self.assertEqual(finalize.call_args.args[3], entry)
+
+    def test_original_ssd_database_stop_is_exact_and_replay_safe(self):
+        self.directory.parent.chmod(0o700)
+        from contextlib import contextmanager
+        entry = dict(self.prepare_forward_journal(), step='DATABASE')
+        self.publish_recovery_journal(entry)
+        db_id, image = self.capture['service_identities']['db']
+        running = True
+        restart = 'unless-stopped'
+        calls = []
+        @contextmanager
+        def fence(*args):
+            yield lambda: self.assertEqual(worker.read_bundle_journal(
+                ssd_recovery=True, dispatch_only=True), entry)
+        def output(config, deps, args, **kw):
+            nonlocal running, restart
+            if args[-4:] == ['ps', '--all', '-q', 'db']:
+                return db_id
+            cmd = args[len(worker.docker_prefix(config)):]
+            if cmd[:2] == ['container', 'ls']:
+                return db_id
+            if cmd[:2] == ['container', 'inspect']:
+                return json.dumps([{
+                    'Id': db_id, 'Image': image,
+                    'Config': {'Labels': {'com.docker.compose.project': 'fixture-project',
+                        'com.docker.compose.service': 'db', 'com.docker.compose.oneoff': 'False'}},
+                    'HostConfig': {'RestartPolicy': {'Name': restart, 'MaximumRetryCount': 0}},
+                    'State': {'Running': running, 'Paused': False, 'Restarting': False, 'Dead': False,
+                              'Status': 'running' if running else 'exited',
+                              'ExitCode': 0, 'Health': {'Status': 'healthy'}},
+                    'Mounts': [{'Type': 'bind', 'Source': '/fixture/db',
+                                'Destination': '/var/lib/postgresql/data', 'RW': True}],
+                }])
+            if cmd == ['update', '--restart=no', db_id]:
+                calls.append('disarm')
+                restart = 'no'
+                return db_id
+            if cmd == ['stop', '--time', '60', db_id]:
+                self.assertEqual(restart, 'no')
+                calls.append('stop')
+                running = False
+                return db_id
+            raise AssertionError(cmd)
+        with mock.patch.object(worker, 'ssd_deployment_fence', side_effect=fence), \
+             mock.patch.object(worker, 'check_output', side_effect=output), \
+             mock.patch.object(worker, 'read_runtime_values', return_value={
+                 'COMPOSE_PROJECT_NAME': 'fixture-project', 'SSD_DB_DIR': '/fixture/db'}), \
+             mock.patch.object(worker, 'verify_ssd_forward_startup',
+                               return_value={'upload_contract': self.contract(), 'capture_sha256': hashlib.sha256(
+                                   (self.directory / 'capture.json').read_bytes()).hexdigest()}):
+            worker.stop_original_ssd_database(
+                self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
+            worker.stop_original_ssd_database(
+                self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
+        self.assertEqual(calls, ['disarm', 'stop'])
+
+    def test_ssd_terminal_accepts_signed_preview_restart_policy_before_publication(self):
+        candidate = {'services': {
+            'db': {'restart': 'unless-stopped'}, 'backend': {'restart': 'unless-stopped'},
+            'frontend': {'restart': 'unless-stopped'}, 'preview-worker': {'restart': 'unless-stopped'},
+            'ingress': {'restart': 'unless-stopped'}}, 'name': 'fixture-project'}
+        roles = set(candidate['services'])
+        with mock.patch.object(worker, 'check_output', return_value=json.dumps(candidate)):
+            self.assertEqual(worker.signed_ssd_terminal_restart_policies(
+                self.worker_config, mock.Mock(), 'fixture-project', self.contract(), roles)
+                ['preview-worker'], 'unless-stopped')
+        candidate['services']['preview-worker']['restart'] = 'always'
+        with mock.patch.object(worker, 'check_output', return_value=json.dumps(candidate)):
+            with self.assertRaisesRegex(worker.Refusal, 'restart policy'):
+                worker.signed_ssd_terminal_restart_policies(
+                    self.worker_config, mock.Mock(), 'fixture-project', self.contract(), roles)
 
     def test_ssd_database_boundary_is_written_under_fence_before_any_start(self):
         from contextlib import contextmanager

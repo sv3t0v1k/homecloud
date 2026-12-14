@@ -689,6 +689,39 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
 
 
 
+class SsdEmptyWorkspaceInventoryTests(unittest.TestCase):
+    def test_reserved_multipart_directory_is_bound_and_only_allowed_when_empty(self):
+        import json
+        import hashlib
+        import recovery_storage as storage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            marker = root / '.homecloud-storage-identity'
+            marker.touch()
+            ingress = root / 'multipart-ingress'
+            ingress.mkdir(mode=0o700)
+            stat = root.stat()
+            meta = marker.stat()
+            physical = {'workspace_identity': [stat.st_dev, stat.st_ino],
+                        'marker_identity': [meta.st_dev, meta.st_ino]}
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                entry = ingress.stat()
+                expected = hashlib.sha256(json.dumps(
+                    [[ingress.name, entry.st_dev, entry.st_ino]], separators=(',', ':')).encode()).hexdigest()
+                self.assertEqual(storage.upload_empty_inventory(fd, root, physical), expected)
+                (ingress / 'incoming.part').touch()
+                with self.assertRaisesRegex(storage.StorageError, 'nonempty SSD'):
+                    storage.upload_empty_inventory(fd, root, physical)
+                (ingress / 'incoming.part').unlink()
+                ingress.rmdir()
+                ingress.symlink_to(root, target_is_directory=True)
+                with self.assertRaisesRegex(storage.StorageError, 'SSD payload'):
+                    storage.upload_empty_inventory(fd, root, physical)
+            finally:
+                os.close(fd)
+
+
 class UploadPhysicalIdentityTests(unittest.TestCase):
     def setUp(self):
         import stat

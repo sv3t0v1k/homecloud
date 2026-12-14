@@ -1411,7 +1411,8 @@ def upload_empty_inventory(fd, root, physical):
         if name == marker:
             continue
         backup_require(
-            re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', name),
+            name == 'multipart-ingress'
+            or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', name),
             'Unknown SSD workspace entry prevents backup',
         )
         before = os.stat(name, dir_fd=fd, follow_symlinks=False)
