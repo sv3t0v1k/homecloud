@@ -5845,6 +5845,7 @@ def qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
     try:
         storage['assert_no_restore_in_progress'](CONFIG_PATH.parent / 'maintenance')
         preflight['check_disk'](disk, 'db')
+        preflight['check_data_directory'](str(pgdata), disk, uid, gid)
         preflight['check_gate_files']('db', disk, uid, gid, str(CONFIG_PATH.parent))
         preflight['check_postgres_layout'](str(pgdata))
     except (storage['StorageError'], preflight['Refusal']) as error:
