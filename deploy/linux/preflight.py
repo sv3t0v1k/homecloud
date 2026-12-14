@@ -6,9 +6,19 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import stat
 import subprocess
 import sys
+
+
+UPLOAD_DIRECTORY = 'homecloud-upload'
+UPLOAD_MARKER = (
+    b'{"version":1,'
+    b'"storageLocationId":"99ca4521-b94d-4d54-94a8-7c207af52202",'
+    b'"machineKey":"ssd-upload-workspace",'
+    b'"mountKey":"ssd-upload-storage"}\n'
+)
 
 
 class Refusal(Exception):
@@ -79,7 +89,7 @@ def docker_command_prefix(inventory, user_installer=False):
     return ['docker']
 
 
-def check_disk(spec, role=None):
+def check_disk(spec, role=None, *, return_binding=False):
     root = ordinary_directory(spec['mount'])
     mode = spec.get('identity_mode', 'dedicated')
     require(mode in ('dedicated', 'system-root-lvm'), 'Неизвестный disk identity mode')
@@ -133,7 +143,70 @@ def check_disk(spec, role=None):
             usage.f_bavail * usage.f_frsize >= spec['min_free_bytes'], 'Недостаточно места/нет capacity budget')
     require(type(spec['min_free_inodes']) is int and spec['min_free_inodes'] > 0 and
             usage.f_favail >= spec['min_free_inodes'], 'Недостаточно inodes')
+    if return_binding:
+        return {
+            'physical_device': disks[0]['path'],
+            'mount_source': source,
+            'filesystem_type': record['fstype'],
+        }
     return disks[0]['path']
+
+
+def check_upload_mount(inventory, disk):
+    """Shared by the signed installer and the standalone installed-host check."""
+    require(check_inventory_layout(inventory) == '/etc/homecloud'
+                      and 'project_root' not in inventory, 'Нужна обычная установка HomeCloud')
+    require(disk.get('identity_mode', 'dedicated') == 'dedicated', 'Требуется отдельный том')
+    db, storage = inventory['ssd'], inventory['hdd']
+    root = ordinary_directory(disk['mount'])
+    for path in (root, *root.parents):
+        meta = path.lstat()
+        require(meta.st_uid == 0 and not meta.st_mode & 0o022, 'Ненадёжный родитель каталога SSD')
+    require(len({db['uuid'], storage['uuid'], disk['uuid']}) == 3, 'Повторный UUID')
+    db_device = check_disk(db, 'db')
+    storage_device = check_disk(storage, 'backend')
+    binding = check_disk(
+        disk, 'upload', return_binding=True)
+    device = binding['physical_device']
+    source = binding['mount_source']
+    require(re.fullmatch(r'/dev/[A-Za-z0-9_-]+', source),
+            'Неканонический источник монтирования SSD')
+    require(storage_device not in (device, db_device), 'Диск постоянного хранилища занят')
+    # A distinct partition on the DB SSD is allowed, but never its filesystem.
+    for existing in (db, storage):
+        path = Path(existing['data'])
+        require(root != path and root not in path.parents and path not in root.parents,
+                          'Пересечение с данными установки')
+        require(root.stat().st_dev != Path(existing['mount']).stat().st_dev, 'Общая файловая система')
+    rota = command('lsblk', '--nodeps', '--noheadings', '--output', 'ROTA', device)
+    require(rota == '0', 'Нужен диск с ROTA=0')
+    targets = json.loads(host_findmnt(
+        '--json', '--list', '--output',
+        'TARGET,MAJ:MIN,SOURCE,FSTYPE,UUID,FSROOT,OPTIONS'
+    ))['filesystems']
+    paths = [Path(row['target']) for row in targets]
+    dev = root.stat().st_dev
+    identity = f'{os.major(dev)}:{os.minor(dev)}'
+    mounts = [Path(row['target']) for row in targets if row['maj:min'] == identity]
+    require(mounts == [root] and paths.count(root) == 1
+                      and not any(root in path.parents for path in paths),
+                      'Повторное или вложенное монтирование')
+    current = next(row for row in targets
+                   if Path(row['target']) == root)
+    require(current['source'] == source
+            and current['fstype'] == binding['filesystem_type']
+            and current['uuid'] == disk['uuid']
+            and current['fsroot'] == '/'
+            and 'rw' in current['options'].split(','),
+            'Привязка SSD изменилась во время проверки')
+
+    return {
+        'host_directory': str(root / UPLOAD_DIRECTORY),
+        'container_path': '/ssd',
+        'mount_source': source,
+        'filesystem_root': '/' + UPLOAD_DIRECTORY,
+        'filesystem_type': binding['filesystem_type'],
+    }
 
 
 def check_data_directory(value, disk, uid, gid):
@@ -151,6 +224,20 @@ def check_data_directory(value, disk, uid, gid):
     meta = p.stat()
     require((meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode)) == (uid, gid, 0o700),
             'Owner/mode data directory не совпадают с service UID/GID и 0700')
+
+
+def check_upload_marker(data):
+    marker = data / '.homecloud-storage-identity'
+    before = marker.lstat()
+    require(stat.S_ISREG(before.st_mode), 'Требуется обычный файл маркера SSD')
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                and os.path.samestat(before, meta)
+                and meta.st_dev == data.stat().st_dev
+                and (meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode)) == (1001, 65533, 0o600)
+                and handle.read(len(UPLOAD_MARKER) + 1) == UPLOAD_MARKER, 'Некорректный маркер SSD')
 
 
 def check_maintenance_directory(value):

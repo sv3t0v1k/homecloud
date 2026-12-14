@@ -34,7 +34,6 @@ HEX_SECRET = 32
 CHANNELS = ('release', 'test')
 RELEASE_PUBLIC_KEY_PATH = Path(__file__).with_name('release-public.b64')
 ETC = '/etc/homecloud'
-UPLOAD_DIRECTORY = 'homecloud-upload'
 UPDATE_BASE = '/var/lib/homecloud-update'
 WORKER_TARGET = '/usr/local/sbin/homecloud-user-update'
 SYSTEMD_TARGET = '/etc/systemd/system'
@@ -565,40 +564,6 @@ def check_host_disks(inventory, preflight):
                 + str(data))
 
 
-def check_upload_mount(preflight, inventory, disk):
-    """Shared by the signed installer and the standalone installed-host check."""
-    preflight.require(preflight.check_inventory_layout(inventory) == '/etc/homecloud'
-                      and 'project_root' not in inventory, 'Нужна обычная установка HomeCloud')
-    preflight.require(disk.get('identity_mode', 'dedicated') == 'dedicated', 'Требуется отдельный том')
-    db, storage = inventory['ssd'], inventory['hdd']
-    root = preflight.ordinary_directory(disk['mount'])
-    for path in (root, *root.parents):
-        meta = path.lstat()
-        preflight.require(meta.st_uid == 0 and not meta.st_mode & 0o022, 'Ненадёжный родитель каталога SSD')
-    preflight.require(len({db['uuid'], storage['uuid'], disk['uuid']}) == 3, 'Повторный UUID')
-    db_device = preflight.check_disk(db, 'db')
-    storage_device = preflight.check_disk(storage, 'backend')
-    device = preflight.check_disk(disk, 'upload')
-    preflight.require(storage_device not in (device, db_device), 'Диск постоянного хранилища занят')
-    # A distinct partition on the DB SSD is allowed, but never its filesystem.
-    for existing in (db, storage):
-        path = Path(existing['data'])
-        preflight.require(root != path and root not in path.parents and path not in root.parents,
-                          'Пересечение с данными установки')
-        preflight.require(root.stat().st_dev != Path(existing['mount']).stat().st_dev, 'Общая файловая система')
-    rota = preflight.command('lsblk', '--nodeps', '--noheadings', '--output', 'ROTA', device)
-    preflight.require(rota == '0', 'Нужен диск с ROTA=0')
-    targets = json.loads(preflight.host_findmnt(
-        '--json', '--list', '--output', 'TARGET,MAJ:MIN'))['filesystems']
-    paths = [Path(row['target']) for row in targets]
-    dev = root.stat().st_dev
-    identity = f'{os.major(dev)}:{os.minor(dev)}'
-    mounts = [Path(row['target']) for row in targets if row['maj:min'] == identity]
-    preflight.require(mounts == [root] and paths.count(root) == 1
-                      and not any(root in path.parents for path in paths),
-                      'Повторное или вложенное монтирование')
-    return root / UPLOAD_DIRECTORY
-
 
 def require_unused_upload_directory(preflight, data):
     try:
@@ -617,7 +582,8 @@ def assess_upload_disk(preflight, inventory, plan, options):
             'Пороги свободного места и inode должны быть целыми числами')
     disk = dict(mount=canonical_dir(mount, 'upload mount'), uuid=uuid, serial=serial,
                 min_free_bytes=int(min_bytes), min_free_inodes=int(min_inodes))
-    data = check_upload_mount(preflight, inventory, disk)
+    binding = preflight.check_upload_mount(inventory, disk)
+    data = Path(binding['host_directory'])
     require_unused_upload_directory(preflight, data)
     targets = set(plan['dirs']) | set(plan['files']) | {plan['tls']['cert'], plan['tls']['key']}
     for target in map(Path, targets):
@@ -626,6 +592,7 @@ def assess_upload_disk(preflight, inventory, plan, options):
     usage = os.statvfs(data.parent)
     print('Проверен том для загрузок. Свободно {} байт и {} inode. Буфер останется выключенным.'.format(
         usage.f_bavail * usage.f_frsize, usage.f_favail), file=sys.stderr)
+    return binding
 
 
 def assert_host_admission(answers, plan, upload_disk=None):

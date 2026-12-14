@@ -11,6 +11,10 @@ spec = importlib.util.spec_from_file_location('upload_ssd', Path(__file__).with_
 ssd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ssd)
 p = ssd.preflight
+installer_spec = importlib.util.spec_from_file_location(
+    'generate', Path(__file__).resolve().parents[1] / 'user/generate.py')
+installer = importlib.util.module_from_spec(installer_spec)
+installer_spec.loader.exec_module(installer)
 
 
 def disk(name):
@@ -27,6 +31,7 @@ class VolumeTests(unittest.TestCase):
                                          fstype='ext4', options='rw,noatime', fsroot='/')
                      for name in ('db', 'data', 'upload')}
         self.targets = list(self.rows)
+        self.binding_changes = {}
         self.devices = {'/srv/db': '0:1', '/srv/data': '0:2', '/srv/upload': '0:3'}
         self.rotational = '0'
         self.device = 'upload'
@@ -39,9 +44,14 @@ class VolumeTests(unittest.TestCase):
     def findmnt(self, *args):
         if '--list' in args:
             result = [{'target': path} for path in self.targets]
-            if 'TARGET,MAJ:MIN' in args:
+            columns = args[args.index('--output') + 1]
+            if 'MAJ:MIN' in columns.split(','):
                 for row in result:
-                    row['maj:min'] = self.devices.get(row['target'], '0:4')
+                    target = row['target']
+                    row.update(self.rows.get(target, {}))
+                    row['maj:min'] = self.devices.get(target, '0:4')
+                    if target == '/srv/upload':
+                        row.update(self.binding_changes)
             return json.dumps({'filesystems': result})
         target = args[args.index('--target') + 1]
         root = '/'.join(target.split('/')[:3])
@@ -77,7 +87,7 @@ class VolumeTests(unittest.TestCase):
             if plan is not None:
                 options = [str(self.volume[key]) for key in
                            ('mount', 'uuid', 'serial', 'min_free_bytes', 'min_free_inodes')]
-                return ssd.installer.assess_upload_disk(p, self.inventory, plan, options)
+                return installer.assess_upload_disk(p, self.inventory, plan, options)
             return ssd.check_volume(self.inventory, self.volume, prepared)
 
     def test_install_checks_volume_before_data_directories_exist(self):
@@ -86,7 +96,10 @@ class VolumeTests(unittest.TestCase):
                 patch.object(p, 'check_data_directory') as existing, \
                 patch.object(p.os, 'open', side_effect=AssertionError), \
                 patch.object(p.sys, 'stderr', new_callable=io.StringIO) as output:
-            self.check(plan=plan)
+            binding = self.check(plan=plan)
+            self.assertEqual(binding['mount_source'], '/dev/upload')
+            self.assertEqual(binding['filesystem_type'], 'ext4')
+            self.assertEqual(binding['filesystem_root'], '/homecloud-upload')
             host.assert_called_once_with('/proc/self/ns/mnt', '/proc/1/ns/mnt')
             existing.assert_not_called()
             self.assertIn('4096 байт и 10 inode', output.getvalue())
@@ -97,10 +110,10 @@ class VolumeTests(unittest.TestCase):
                     self.check(plan=plan)
             with patch.object(self, 'exists', True), self.assertRaises(p.Refusal):
                 self.check(plan=plan)
-            with patch.dict(plan['dirs'], {'/srv/upload/.runtime': None}), self.assertRaises(ssd.installer.Refusal):
+            with patch.dict(plan['dirs'], {'/srv/upload/.runtime': None}), self.assertRaises(installer.Refusal):
                 self.check(plan=plan)
             host.return_value = False
-            with self.assertRaises(ssd.installer.Refusal):
+            with self.assertRaises(installer.Refusal):
                 self.check(plan=plan)
 
     def test_existing_installation_and_fresh_volume(self):
@@ -108,7 +121,7 @@ class VolumeTests(unittest.TestCase):
             self.rows['/srv/upload']['fstype'] = fs
             self.assertEqual(self.check(), dict(host_directory='/srv/upload/homecloud-upload',
                                                 container_path='/ssd', filesystem_root='/homecloud-upload',
-                                                prepared=False))
+                                                mount_source='/dev/upload', filesystem_type=fs, prepared=False))
         self.device = 'db'
         self.volume['serial'] = 'serial-db'
         self.assertFalse(self.check()['prepared'])
@@ -140,6 +153,19 @@ class VolumeTests(unittest.TestCase):
         for changes in ({'/srv/other': '0:3'}, {'/srv/upload': '0:5'}):
             with self.subTest(changes=changes), patch.dict(self.devices, changes), self.assertRaises(p.Refusal):
                 self.check()
+
+    def test_refuses_changed_binding_after_disk_admission(self):
+        for changes in (
+            dict(source='/dev/other'),
+            dict(fstype='xfs'),
+            dict(uuid='other-uuid'),
+            dict(fsroot='/other'),
+            dict(options='ro'),
+        ):
+            with self.subTest(changes=changes):
+                with patch.dict(self.binding_changes, changes):
+                    with self.assertRaises(p.Refusal):
+                        self.check()
 
     def test_marker_and_owner_required_for_prepared_mode(self):
         self.exists = True

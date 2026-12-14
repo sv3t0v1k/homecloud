@@ -22,30 +22,13 @@ spec.loader.exec_module(preflight)
 require = preflight.require
 
 INVENTORY = Path('/etc/homecloud/host-disks.json')
-spec = importlib.util.spec_from_file_location('generate', Path(__file__).resolve().parents[1] / 'user/generate.py')
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
-DIRECTORY = installer.UPLOAD_DIRECTORY
-MARKER = b'{"version":1,"storageLocationId":"99ca4521-b94d-4d54-94a8-7c207af52202","machineKey":"ssd-upload-workspace","mountKey":"ssd-upload-storage"}\n'
-
-
-def check_marker(data):
-    marker = data / '.homecloud-storage-identity'
-    before = marker.lstat()
-    require(stat.S_ISREG(before.st_mode), 'Требуется обычный файл маркера SSD')
-    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as handle:
-        meta = os.fstat(fd)
-        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
-                and os.path.samestat(before, meta)
-                and meta.st_dev == data.stat().st_dev
-                and (meta.st_uid, meta.st_gid, stat.S_IMODE(meta.st_mode)) == (1001, 65533, 0o600)
-                and handle.read(len(MARKER) + 1) == MARKER, 'Некорректный маркер SSD')
+MARKER = preflight.UPLOAD_MARKER
 
 
 def check_volume(inventory, disk, prepared=False):
     """Report a snapshot only. A container must independently validate its own mountinfo."""
-    data = installer.check_upload_mount(preflight, inventory, disk)
+    binding = preflight.check_upload_mount(inventory, disk)
+    data = Path(binding['host_directory'])
     for existing, uid, gid in ((inventory['ssd'], inventory['postgres_uid'], inventory['postgres_gid']),
                                (inventory['hdd'], 1001, 65533)):
         preflight.check_data_directory(existing['data'], existing, uid, gid)
@@ -53,11 +36,16 @@ def check_volume(inventory, disk, prepared=False):
                 'Общая файловая система')
     if prepared:
         preflight.check_data_directory(str(data), disk, 1001, 65533)
-        check_marker(data)
+        preflight.check_upload_marker(data)
     else:
-        installer.require_unused_upload_directory(preflight, data)
-    return {'host_directory': str(data), 'container_path': '/ssd',
-            'filesystem_root': '/' + DIRECTORY, 'prepared': prepared}
+        try:
+            data.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise preflight.Refusal(
+                'Каталог буфера загрузок уже существует')
+    return {**binding, 'prepared': prepared}
 
 
 def main():
