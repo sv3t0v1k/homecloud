@@ -209,6 +209,88 @@ def check_upload_mount(inventory, disk):
     }
 
 
+def upload_configuration(disk):
+    """Render the optional SSD contract from an admitted inventory entry."""
+    require(type(disk) is dict and set(disk) == {
+        'mount', 'uuid', 'serial', 'min_free_bytes',
+        'min_free_inodes', 'data', 'mount_source',
+        'filesystem_type',
+    }, 'Неполная конфигурация SSD')
+
+    mount = disk['mount']
+    require(isinstance(mount, str)
+            and re.fullmatch(r'/[A-Za-z0-9_./-]+', mount)
+            and str(Path(mount)) == mount
+            and not mount.startswith('//')
+            and not mount.endswith('/')
+            and '..' not in mount,
+            'Неканонический mountpoint SSD')
+
+    data = mount + '/' + UPLOAD_DIRECTORY
+    require(disk['data'] == data, 'Некорректный каталог SSD')
+
+    require(isinstance(disk['uuid'], str)
+            and re.fullmatch(r'[A-Za-z0-9-]+', disk['uuid']),
+            'Некорректный UUID SSD')
+
+    require(isinstance(disk['serial'], str)
+            and disk['serial']
+            and not any(ch.isspace() or ord(ch) < 32
+                        or ord(ch) == 127 for ch in disk['serial']),
+            'Некорректный serial SSD')
+
+    for key in ('min_free_bytes', 'min_free_inodes'):
+        require(type(disk[key]) is int and disk[key] > 0,
+                'Некорректный резерв SSD')
+
+    source = disk['mount_source']
+    fs_type = disk['filesystem_type']
+
+    require(isinstance(source, str)
+            and re.fullmatch(r'/dev/[A-Za-z0-9_-]+', source),
+            'Некорректный источник SSD')
+
+    require(fs_type in ('ext4', 'xfs'),
+            'Некорректная файловая система SSD')
+
+    gate = ' '.join((
+        'upload', disk['uuid'], mount, data,
+        '1001', '65533', source, fs_type,
+    )) + '\\n'
+
+    override = {
+        'services': {
+            'backend': {
+                'environment': {
+                    'UPLOAD_SSD_ENABLED': 'true',
+                    'UPLOAD_SSD_RECOVERY_MODE': 'manual',
+                    'UPLOAD_SSD_PATH': '/ssd',
+                    'UPLOAD_SSD_MOUNT_SOURCE': source,
+                    'UPLOAD_SSD_MOUNT_ROOT': '/' + UPLOAD_DIRECTORY,
+                    'UPLOAD_SSD_FS_TYPE': fs_type,
+                },
+                'volumes': [
+                    {
+                        'type': 'bind',
+                        'source': data,
+                        'target': '/ssd',
+                        'read_only': False,
+                        'bind': {'create_host_path': False},
+                    },
+                    {
+                        'type': 'bind',
+                        'source': '/etc/homecloud/startup-upload.gate',
+                        'target': '/run/homecloud/startup-upload.gate',
+                        'read_only': True,
+                        'bind': {'create_host_path': False},
+                    },
+                ],
+            },
+        },
+    }
+
+    return override, gate
+
 def check_data_directory(value, disk, uid, gid):
     p = ordinary_directory(value)
     require(p != Path(disk['mount']) and Path(disk['mount']) in p.parents,

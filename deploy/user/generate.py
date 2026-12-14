@@ -595,6 +595,96 @@ def assess_upload_disk(preflight, inventory, plan, options):
     return binding
 
 
+def add_upload_artifacts(plan, preflight, disk, binding):
+    """Prepare optional SSD artifacts after read-only host admission."""
+    from copy import deepcopy
+
+    result = deepcopy(plan)
+
+    require(type(disk) is dict and set(disk) == {
+        'mount', 'uuid', 'serial',
+        'min_free_bytes', 'min_free_inodes',
+    }, 'Неверный SSD disk spec')
+
+    require(type(binding) is dict and set(binding) == {
+        'host_directory', 'container_path', 'mount_source',
+        'filesystem_root', 'filesystem_type',
+    }, 'Неверный SSD binding')
+
+    require(binding['container_path'] == '/ssd'
+            and binding['filesystem_root']
+                == '/' + preflight.UPLOAD_DIRECTORY,
+            'Некорректная привязка SSD')
+
+    entry = {
+        **disk,
+        'data': binding['host_directory'],
+        'mount_source': binding['mount_source'],
+        'filesystem_type': binding['filesystem_type'],
+    }
+
+    override, gate = preflight.upload_configuration(entry)
+
+    files = result['files']
+    dirs = result['dirs']
+    inventory_path = ETC + '/host-disks.json'
+    inventory = json.loads(files[inventory_path]['content'])
+
+    require('upload' not in inventory,
+            'SSD уже присутствует в inventory')
+
+    require(len({
+        inventory['ssd']['uuid'],
+        inventory['hdd']['uuid'],
+        entry['uuid'],
+    }) == 3, 'Повторный UUID SSD')
+
+    root = Path(entry['mount'])
+    targets = set(dirs) | set(files) | {
+        result['tls']['cert'], result['tls']['key'],
+    }
+
+    require(not any(
+        Path(value) == root or root in Path(value).parents
+        for value in targets
+    ), 'Том SSD занят установкой')
+
+    data = entry['data']
+    marker = data + '/.homecloud-storage-identity'
+    override_path = ETC + '/upload-ssd.compose.json'
+    gate_path = ETC + '/startup-upload.gate'
+
+    require(not {data, marker, override_path, gate_path}
+            & targets, 'Конфликт артефактов SSD')
+
+    inventory['upload'] = entry
+
+    files[inventory_path]['content'] = (
+        json.dumps(inventory, indent=2, ensure_ascii=False) + '\n'
+    )
+
+    dirs[data] = (0o700, (1001, 65533))
+
+    files[marker] = {
+        'content': preflight.UPLOAD_MARKER.decode('ascii'),
+        'mode': 0o600,
+        'owner': (1001, 65533),
+    }
+
+    files[override_path] = {
+        'content': json.dumps(override, indent=2) + '\n',
+        'mode': 0o600,
+        'owner': (0, 0),
+    }
+
+    files[gate_path] = {
+        'content': gate,
+        'mode': 0o644,
+        'owner': (0, 0),
+    }
+
+    return result
+
 def assert_host_admission(answers, plan, upload_disk=None):
     """Read-only admission before any persistent artifact is created."""
     require(platform.system() == 'Linux'

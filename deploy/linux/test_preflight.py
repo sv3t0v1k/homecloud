@@ -104,6 +104,85 @@ class ConfigTests(unittest.TestCase):
         cls.config = cls.compose_merge(cls.ENV_VALUES)
         cls.inventory=json.loads(Path(__file__).with_name('host-disks.example.json').read_text())
 
+    def test_optional_upload_override_render(self):
+        disk = {
+            'mount': '/srv/upload',
+            'uuid': 'upload-uuid',
+            'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096,
+            'min_free_inodes': 100,
+            'data': '/srv/upload/homecloud-upload',
+            'mount_source': '/dev/sdc1',
+            'filesystem_type': 'ext4',
+        }
+        override, _ = p.upload_configuration(disk)
+
+        for extra in (
+            (),
+            (ROOT / 'docker-compose.production-updates.yml',),
+        ):
+            with self.subTest(extra=extra):
+                original = self.compose_merge(self.ENV_VALUES, *extra)
+
+                with tempfile.NamedTemporaryFile(
+                    mode='w', suffix='.json'
+                ) as fragment:
+                    json.dump(override, fragment)
+                    fragment.flush()
+                    rendered = self.compose_merge(
+                        self.ENV_VALUES, *extra, fragment.name)
+
+                backend = rendered['services']['backend']
+                old_backend = original['services']['backend']
+
+                expected_env = {
+                    **old_backend['environment'],
+                    **override['services']['backend']['environment'],
+                }
+                self.assertEqual(backend['environment'], expected_env)
+
+                old_mounts = {
+                    v['target']: v for v in old_backend['volumes']
+                }
+                mounts = {v['target']: v for v in backend['volumes']}
+
+                self.assertEqual(
+                    set(mounts),
+                    set(old_mounts) | {
+                        '/ssd', '/run/homecloud/startup-upload.gate',
+                    })
+
+                for target, value in old_mounts.items():
+                    self.assertEqual(mounts[target], value)
+
+                self.assertEqual(
+                    mounts['/ssd']['source'], disk['data'])
+                self.assertFalse(
+                    mounts['/ssd'].get('read_only', False))
+                self.assertFalse(
+                    mounts['/ssd']['bind']['create_host_path'])
+
+                gate = mounts['/run/homecloud/startup-upload.gate']
+                self.assertEqual(
+                    gate['source'], '/etc/homecloud/startup-upload.gate')
+                self.assertTrue(gate['read_only'])
+                self.assertFalse(gate['bind']['create_host_path'])
+
+                # No unrelated service or project setting may change.
+                comparison = copy.deepcopy(rendered)
+                comparison['services']['backend']['environment'] = (
+                    old_backend['environment'])
+                comparison['services']['backend']['volumes'] = (
+                    old_backend['volumes'])
+
+                self.assertEqual(comparison, original)
+
+                # Activation remains fail-closed at this checkpoint.
+                with self.assertRaisesRegex(
+                    p.Refusal, 'SSD должен оставаться OFF/manual'
+                ):
+                    p.check_config(rendered, self.inventory)
+
     def test_minimal_user_deployment_compose_merge(self):
         checkout = Path(__file__).resolve().parents[2]
 

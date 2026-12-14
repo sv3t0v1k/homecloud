@@ -55,6 +55,98 @@ class GenerateContractTests(unittest.TestCase):
     def build(self, **over):
         return generate.build(answers(**over))
 
+    def test_optional_upload_artifacts(self):
+        p = generate.load_host_preflight()
+        original = self.build()
+        disk = {
+            'mount': '/srv/upload',
+            'uuid': 'upload-uuid',
+            'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096,
+            'min_free_inodes': 100,
+        }
+        binding = {
+            'host_directory': '/srv/upload/homecloud-upload',
+            'container_path': '/ssd',
+            'mount_source': '/dev/sdc1',
+            'filesystem_root': '/homecloud-upload',
+            'filesystem_type': 'ext4',
+        }
+
+        plan = generate.add_upload_artifacts(
+            original, p, disk, binding)
+
+        data = binding['host_directory']
+        files = plan['files']
+        inventory_path = '/etc/homecloud/host-disks.json'
+        override_path = '/etc/homecloud/upload-ssd.compose.json'
+        gate_path = '/etc/homecloud/startup-upload.gate'
+
+        self.assertNotIn(data, original['dirs'])
+        self.assertNotIn(override_path, original['files'])
+
+        self.assertEqual(
+            files['/etc/homecloud/runtime.env'],
+            original['files']['/etc/homecloud/runtime.env'])
+
+        self.assertEqual(plan['dirs'][data],
+                         (0o700, (1001, 65533)))
+
+        self.assertEqual(
+            files[data + '/.homecloud-storage-identity'],
+            {'content': p.UPLOAD_MARKER.decode('ascii'),
+             'mode': 0o600, 'owner': (1001, 65533)})
+
+        inventory = json.loads(files[inventory_path]['content'])
+        self.assertNotIn(
+            'upload',
+            json.loads(original['files'][inventory_path]['content']))
+
+        expected, gate = p.upload_configuration(inventory['upload'])
+
+        self.assertEqual(
+            json.loads(files[override_path]['content']), expected)
+
+        self.assertEqual(files[override_path]['owner'], (0, 0))
+        self.assertEqual(files[override_path]['mode'], 0o600)
+        self.assertEqual(files[gate_path]['content'], gate)
+
+        self.assertEqual(
+            gate,
+            'upload upload-uuid /srv/upload '
+            '/srv/upload/homecloud-upload 1001 65533 '
+            '/dev/sdc1 ext4\\n')
+
+        self.assertEqual(set(expected['services']), {'backend'})
+
+        for changed in (
+            {'container_path': '/storage'},
+            {'filesystem_root': '/wrong'},
+            {'filesystem_type': 'tmpfs'},
+            {'mount_source': '/dev/../bad'},
+            {'host_directory': '/srv/data/storage'},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaises((generate.Refusal, p.Refusal)):
+                    generate.add_upload_artifacts(
+                        original, p, disk,
+                        {**binding, **changed})
+
+        for changed in (
+            {'uuid': 'ssd-uuid'},
+            {'min_free_bytes': 0},
+            {'min_free_inodes': -1},
+            {'serial': ''},
+            {'mount': '/srv/../upload'},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaises((generate.Refusal, p.Refusal)):
+                    generate.add_upload_artifacts(
+                        original, p, {**disk, **changed}, binding)
+
+        with self.assertRaises(generate.Refusal):
+            generate.add_upload_artifacts(plan, p, disk, binding)
+
     def test_env_has_all_compose_keys(self):
         plan = self.build()
         env = plan['files']['/etc/homecloud/runtime.env']['content']
