@@ -7275,5 +7275,834 @@ class UploadRuntimeQualificationTests(UploadLifecycleContractFixture):
         self.assertEqual(deps.verified_mount_roles, set())
 
 
+class UploadRollbackBindingTests(UploadLifecycleContractFixture):
+    def setUp(self):
+        super().setUp()
+        self.off['hdd']['mount'] = '/fixture'
+        self.prepare_on()
+        self.previous = 'b' * 64
+        self.candidate = 'a' * 64
+        self.operation = 'd' * 64
+        self.backup_id = '20261214_120000_12345678'
+        active = self.root / 'active'
+        self.stage = self.root / '.homecloud-updater' / self.candidate
+        pending = self.stage / 'repo'
+        self.stage.mkdir(parents=True, mode=0o700)
+        active.mkdir()
+        pending.mkdir()
+        self.worker_config['compose_project_dir'] = str(active)
+        self.staged = dict(self.worker_config, compose_project_dir=str(pending),
+                           runtime_env=str(self.stage / 'runtime.env'))
+        self.preflight = worker.load_signed_module(dict(self.worker_config, compose_project_dir=str(self.root)),
+                                                    self.lock, 'preflight.py', directory='deploy/linux')
+        self.backend_gate = self.root / 'startup-backend.gate'
+        self.put(self.backend_gate, self.preflight['startup_gate_bytes'](
+            'backend', self.off['hdd'], 1001, 65533, upload_uuid=self.disk['uuid']), 0o644)
+        raw = self.preflight_path.read_bytes()
+        for path in (active, pending):
+            target = path / 'deploy/linux/preflight.py'
+            target.parent.mkdir(parents=True)
+            self.put(target, raw, 0o644)
+        helper = Path(__file__).with_name('update-backup.py').read_bytes()
+        helper_path = active / 'deploy/user/update-backup.py'
+        helper_path.parent.mkdir(parents=True)
+        self.put(helper_path, helper, 0o644)
+        def generation(manifest):
+            return {'manifest_sha256': manifest,
+                    'source_files': {**self.lock['source_files'], 'deploy/user/update-backup.py': hashlib.sha256(helper).hexdigest()},
+                    'images': {role: {'repository': 'ghcr.io/acme/' + role, 'digest': 'sha256:' + manifest}
+                               for role in ('backend', 'frontend')}}
+        self.lock = generation(self.previous)
+        self.candidate_lock = generation(self.candidate)
+        self.payload = b'previous signed payload'
+        self.candidate_payload = b'candidate signed payload'
+        def verified(config, deps, public_der):
+            if config['compose_project_dir'] == str(active):
+                return self.lock, self.payload
+            self.assertEqual(config['compose_project_dir'], str(pending))
+            return self.candidate_lock, self.candidate_payload
+        self.verify_deployment = mock.patch.object(worker, 'verify_local_deployment', side_effect=verified)
+        self.verify_deployment.start()
+        self.addCleanup(self.verify_deployment.stop)
+        installed = mock.patch.object(worker, 'read_installed_lock', side_effect=lambda: (self.lock, self.payload))
+        installed.start()
+        self.addCleanup(installed.stop)
+        def runtime(manifest):
+            return (f'RELEASE_BACKEND_IMAGE=ghcr.io/acme/backend@sha256:{manifest}\n'
+                    f'RELEASE_FRONTEND_IMAGE=ghcr.io/acme/frontend@sha256:{manifest}\n'
+                    'SHARE_MIME_POLICY=all\n').encode()
+        self.original = runtime(self.previous)
+        self.desired = runtime(self.candidate)
+        self.put(Path(self.worker_config['runtime_env']), self.original)
+        self.put(Path(self.staged['runtime_env']), self.desired)
+        self.state = self.root / 'state'
+        (self.state / 'status').mkdir(parents=True)
+        self.directory = self.state / 'checkpoints' / self.candidate
+        self.directory.mkdir(parents=True, mode=0o700)
+        guard = mock.patch.object(worker, 'BASE_DIR', self.state)
+        guard.start()
+        self.addCleanup(guard.stop)
+        maintenance = self.root / 'maintenance'
+        maintenance.mkdir(mode=0o711)
+        self.lock_paths = (maintenance / 'release-operation.lock', self.state / 'status/install.lock')
+        descriptors = []
+        for path in self.lock_paths:
+            self.put(path, b'lock\n')
+            fd = os.open(path, os.O_RDWR)
+            self.addCleanup(os.close, fd)
+            worker.fcntl.flock(fd, worker.fcntl.LOCK_EX | worker.fcntl.LOCK_NB)
+            descriptors.append(fd)
+        self.descriptors = tuple(descriptors)
+        self.helper = worker.load_signed_module(self.worker_config, self.lock, 'update-backup.py')
+        # The signed receipt requires the production absolute override path.
+        # Read and validate real fixture bytes, then translate only this path.
+        read_contract = worker.read_upload_lifecycle_contract
+        guard = mock.patch.object(worker, 'read_upload_lifecycle_contract',
+                                  side_effect=lambda *args: dict(read_contract(*args),
+                                      override='/etc/homecloud/upload-ssd.compose.json'))
+        guard.start()
+        self.addCleanup(guard.stop)
+        self.environment = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': self.previous,
+                            'HOMECLOUD_RECOVERY_RUNTIME_SHA256': hashlib.sha256(self.original).hexdigest()}
+        self.capture = {'format': self.helper['CAPTURE_FORMAT'], 'operation_id': self.operation,
+                        'installed_manifest_sha256': self.previous,
+                        'runtime_sha256': self.environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+                        'marker_identity': [1, 2], 'storage_identity': [3, 4],
+                        'service_identities': {role: ['1' * 64, 'sha256:' + '2' * 64]
+                                               for role in ('db', 'backend', 'frontend', 'ingress')}}
+        self.evidence = {'format': 'homecloud-ssd-quiescence-v1',
+                         'manifest_sha256': self.previous, 'runtime_sha256': self.capture['runtime_sha256'],
+                         'upload_contract': self.contract(), 'marker_identity': [1, 2],
+                         'storage_identity': [3, 4], 'container_id': '1' * 64,
+                         'workspace_inventory_sha256': '3' * 64, 'pending_guard_sha256': '4' * 64,
+                         'upload_physical': {'uuid': self.disk['uuid'], 'mount_source': self.disk['mount_source'],
+                                             'filesystem_type': 'ext4', 'mount_identity': [5, 6],
+                                             'workspace_identity': [5, 7], 'marker_identity': [5, 8],
+                                             'marker_sha256': '5' * 64}}
+        self.put(self.directory / 'capture.json', self.helper['ssd_record_bytes'](self.capture))
+        self.intent = self.helper['ssd_capture_intent'](self.directory, self.environment, self.evidence)
+        self.intent_raw = self.helper['ssd_record_bytes'](self.intent)
+        self.put(self.directory / 'ssd-checkpoint.intent.json', self.intent_raw)
+        self.names = worker.rollback_names(self.backup_id)
+        self.metadata = {'format_version': '2', 'backup_id': self.backup_id,
+                         'app_version': 'manifest:' + self.previous,
+                         'share_policy': {'version': 1, 'configuration': {'SHARE_MIME_POLICY': 'all'}}}
+        for role in ('db_dump', 'storage_archive'):
+            payload = role.encode()
+            self.put(self.directory / self.names[role], payload)
+            self.metadata.update({role: self.names[role], role + '_size': len(payload),
+                                  role + '_sha256': hashlib.sha256(payload).hexdigest()})
+        meta = json.dumps(self.metadata).encode()
+        self.put(self.directory / self.names['meta'], meta)
+        self.put(self.directory / self.names['meta_sha256'],
+                 (hashlib.sha256(meta).hexdigest() + '  ' + self.names['meta'] + '\n').encode())
+        self.receipt = {'format': self.helper['SSD_RECEIPT_FORMAT'], 'operation_id': self.operation,
+                        'intent_sha256': hashlib.sha256(self.intent_raw).hexdigest(),
+                        'backup_id': self.backup_id, 'metadata_sha256': hashlib.sha256(meta).hexdigest()}
+        receipt_raw = self.helper['ssd_record_bytes'](self.receipt)
+        self.put(self.directory / 'ssd-checkpoint.json', receipt_raw)
+        self.put(worker.checkpoint_intent(), json.dumps(
+            {'candidate': self.candidate, 'previous': self.previous}).encode())
+        self.entry = {'format': 'homecloud-update-bundle-v1', 'candidate': self.candidate,
+                      'previous': self.previous, 'step': 'DEPLOY', 'backup_id': self.backup_id,
+                      'runtime_sha256': hashlib.sha256(self.original).hexdigest(),
+                      'candidate_runtime_sha256': hashlib.sha256(self.desired).hexdigest(),
+                      'ssd_operation_id': self.operation,
+                      'ssd_checkpoint_sha256': hashlib.sha256(receipt_raw).hexdigest()}
+
+    @staticmethod
+    def put(path, data, mode=0o600):
+        path.write_bytes(data)
+        path.chmod(mode)
+
+    def record(self, entry=None, descriptors=None):
+        return worker.record_ssd_rollback_binding(self.worker_config, mock.Mock(), b'key',
+                                                  self.entry if entry is None else entry,
+                                                  self.descriptors if descriptors is None else descriptors)
+
+    def verify(self, entry):
+        return worker.verify_ssd_rollback_binding(self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
+
+    def test_record_and_verify_exact_binding_without_cutover(self):
+        with mock.patch.object(worker, 'compose') as compose:
+            proposed = self.record()
+            proof = self.verify(proposed)
+        compose.assert_not_called()
+        self.assertEqual(proof['candidate'], self.candidate)
+        self.assertEqual(proof['previous'], self.previous)
+        self.assertEqual(proof['ssd_operation_id'], self.operation)
+        self.assertEqual(proof['checkpoint_intent_sha256'], hashlib.sha256(worker.checkpoint_intent().read_bytes()).hexdigest())
+        self.assertEqual(proof['startup_gate_sha256'], hashlib.sha256(self.backend_gate.read_bytes()).hexdigest())
+        self.assertEqual(proof['upload_contract'], self.evidence['upload_contract'])
+        self.assertEqual(proof['upload_physical'], self.evidence['upload_physical'])
+        self.assertEqual(proposed['ssd_rollback_sha256'], hashlib.sha256((self.directory / worker.SSD_ROLLBACK_PROOF).read_bytes()).hexdigest())
+        self.assertEqual((self.stage / worker.ROLLBACK_RUNTIME).read_bytes(), self.original)
+        self.assertFalse(worker.journal_exists())
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+
+    def test_missing_or_changed_mandatory_gate_refused(self):
+        raw = self.backend_gate.read_bytes()
+        self.backend_gate.unlink()
+        with self.assertRaises(worker.Refusal):
+            self.record()
+        self.put(self.backend_gate, raw.replace(b'upload-uuid', b'foreign-uuid'), 0o644)
+        with self.assertRaises(worker.Refusal):
+            self.record()
+        self.assertFalse((self.stage / worker.ROLLBACK_RUNTIME).exists())
+
+    def test_candidate_without_signed_startup_capability_refused(self):
+        target = Path(self.staged['compose_project_dir']) / 'deploy/linux/preflight.py'
+        raw = target.read_bytes() + b'\nstartup_gate_bytes = None\n'
+        self.put(target, raw, 0o644)
+        self.candidate_lock['source_files'] = {**self.candidate_lock['source_files'],
+                                              'deploy/linux/preflight.py': hashlib.sha256(raw).hexdigest()}
+        with self.assertRaisesRegex(worker.Refusal, 'mandatory startup authority'):
+            self.record()
+
+    def test_wrong_operation_receipt_or_runtime_refused(self):
+        for key in ('ssd_operation_id', 'ssd_checkpoint_sha256', 'runtime_sha256', 'candidate_runtime_sha256'):
+            with self.subTest(key=key), self.assertRaises(worker.Refusal):
+                self.record(dict(self.entry, **{key: 'f' * 64}))
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_captured_physical_device_must_match_local_inventory(self):
+        self.evidence['upload_physical']['uuid'] = 'foreign-uuid'
+        intent = self.helper['ssd_capture_intent'](self.directory, self.environment, self.evidence)
+        raw = self.helper['ssd_record_bytes'](intent)
+        self.put(self.directory / 'ssd-checkpoint.intent.json', raw)
+        receipt = dict(self.receipt, intent_sha256=hashlib.sha256(raw).hexdigest())
+        raw = self.helper['ssd_record_bytes'](receipt)
+        self.put(self.directory / 'ssd-checkpoint.json', raw)
+        with self.assertRaisesRegex(worker.Refusal, 'capture binding mismatch'):
+            self.record(dict(self.entry, ssd_checkpoint_sha256=hashlib.sha256(raw).hexdigest()))
+
+    def test_archive_corruption_refused(self):
+        self.put(self.directory / self.names['db_dump'], b'X' * self.metadata['db_dump_size'])
+        with self.assertRaisesRegex(worker.Refusal, 'content integrity'):
+            self.record()
+
+    def test_missing_and_foreign_locks_refused(self):
+        contender = os.open(self.lock_paths[0], os.O_RDWR)
+        self.addCleanup(os.close, contender)
+        with self.assertRaises(BlockingIOError):
+            self.record(descriptors=(contender, self.descriptors[1]))
+        worker.fcntl.flock(self.descriptors[0], worker.fcntl.LOCK_UN)
+        with self.assertRaisesRegex(worker.Refusal, 'lock is not held'):
+            self.record()
+
+    def test_changed_authority_during_archive_check_refused(self):
+        verify = worker.verify_rollback_metadata
+        def changed(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            self.backend_gate.write_bytes(self.backend_gate.read_bytes() + b'\n')
+            return result
+        with mock.patch.object(worker, 'verify_rollback_metadata', side_effect=changed):
+            with self.assertRaises(worker.Refusal):
+                self.record()
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_retained_proof_and_runtime_never_overwritten(self):
+        proposed = self.record()
+        path = self.directory / worker.SSD_ROLLBACK_PROOF
+        saved = path.read_bytes()
+        with self.assertRaises(worker.Refusal):
+            self.record()
+        self.assertEqual(path.read_bytes(), saved)
+        self.put(self.stage / worker.ROLLBACK_RUNTIME, b'changed')
+        with self.assertRaises(worker.Refusal):
+            self.verify(proposed)
+
+    def test_tampered_proof_or_proposed_journal_refused(self):
+        proposed = self.record()
+        with self.assertRaisesRegex(worker.Refusal, 'differs from proposed journal'):
+            self.verify(dict(proposed, ssd_rollback_sha256='f' * 64))
+        path = self.directory / worker.SSD_ROLLBACK_PROOF
+        self.put(path, path.read_bytes() + b'\n')
+        with self.assertRaisesRegex(worker.Refusal, 'differs from proposed journal'):
+            self.verify(proposed)
+
+    def test_foreign_checkpoint_intent_refused(self):
+        self.put(worker.checkpoint_intent(), json.dumps(
+            {'candidate': 'f' * 64, 'previous': self.previous}).encode())
+        with self.assertRaisesRegex(worker.Refusal, 'checkpoint intent mismatch'):
+            self.record()
+        self.assertFalse((self.stage / worker.ROLLBACK_RUNTIME).exists())
+
+    def test_duplicate_checkpoint_intent_refused(self):
+        raw = worker.checkpoint_intent().read_text().rstrip('}')
+        self.put(worker.checkpoint_intent(), (raw + ',"candidate":"' + self.candidate + '"}').encode())
+        with self.assertRaises(worker.Refusal):
+            self.record()
+
+    def test_interruption_after_original_runtime_retains_evidence(self):
+        publish = worker.publish_ssd_rollback_file
+        def interrupted(path, raw):
+            if path.name == worker.SSD_ROLLBACK_PROOF:
+                raise OSError('simulated interruption')
+            publish(path, raw)
+        with mock.patch.object(worker, 'publish_ssd_rollback_file', side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.record()
+        self.assertEqual((self.stage / worker.ROLLBACK_RUNTIME).read_bytes(), self.original)
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+        self.assertFalse(worker.journal_exists())
+        with self.assertRaises(worker.Refusal):
+            worker.reject_ssd_rollback_evidence(self.candidate)
+        with self.assertRaises(worker.Refusal):
+            self.record()
+
+    def test_existing_journal_refused_without_mutation(self):
+        worker.write_private_file(worker.journal_path(), b'{}', gid=worker.ROOT_GID)
+        with self.assertRaisesRegex(worker.Refusal, 'existing update journal'):
+            self.record()
+        self.assertEqual(worker.journal_path().read_bytes(), b'{}')
+        self.assertFalse((self.stage / worker.ROLLBACK_RUNTIME).exists())
+
+    def test_legacy_recovery_refuses_ssd_artifacts_and_new_journal(self):
+        proposed = self.record()
+        legacy = {key: value for key, value in proposed.items() if not key.startswith('ssd_')}
+        for journal, reason in ((legacy, 'SSD checkpoint requires qualified rollback'),
+                                (proposed, 'invalid bundle transaction')):
+            raw = json.dumps(journal).encode()
+            worker.write_private_file(worker.journal_path(), raw, gid=worker.ROOT_GID)
+            with mock.patch.object(worker, 'compose') as compose:
+                with self.assertRaisesRegex(worker.Refusal, reason):
+                    worker.recover_bundle(self.worker_config, mock.Mock())
+            compose.assert_not_called()
+            self.assertEqual(worker.journal_path().read_bytes(), raw)
+        with self.assertRaises(worker.Refusal):
+            worker.require_bound_rollback_kit(self.worker_config, mock.Mock(), b'key',
+                                               {key: value for key, value in legacy.items() if not key.endswith('runtime_sha256')})
+        with self.assertRaises(worker.Refusal):
+            worker.record_verified_rollback(self.worker_config, self.candidate, self.previous, self.backup_id)
+
+    def publish_recovery_journal(self, entry):
+        worker.write_private_file(worker.journal_path(), json.dumps(entry).encode(), gid=worker.ROOT_GID)
+
+    def verify_recovery(self, entry):
+        return worker.verify_ssd_pre_database_recovery(
+            self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
+
+    def moved_generations(self, state):
+        active = Path(self.worker_config['compose_project_dir'])
+        pending = self.stage / 'repo'
+        prior = self.stage / 'previous'
+        previous_inode = active.stat().st_ino
+        candidate_inode = pending.stat().st_ino
+        if state != 'PREVIOUS_ACTIVE':
+            active.rename(prior)
+        if state == 'CANDIDATE_ACTIVE':
+            pending.rename(active)
+        def verified(config, deps, public_der):
+            identity = Path(config['compose_project_dir']).stat().st_ino
+            if identity == previous_inode:
+                return self.lock, self.payload
+            if identity == candidate_inode:
+                return self.candidate_lock, self.candidate_payload
+            raise worker.Refusal('foreign deployment fixture')
+        guard = mock.patch.object(worker, 'verify_local_deployment', side_effect=verified)
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def test_recovery_requires_durable_journal(self):
+        proposed = self.record()
+        with self.assertRaises((worker.Refusal, FileNotFoundError)):
+            self.verify_recovery(proposed)
+        self.publish_recovery_journal(dict(proposed, step='ROLLBACK_DEPLOY'))
+        with self.assertRaisesRegex(worker.Refusal, 'durable journal mismatch'):
+            self.verify_recovery(proposed)
+
+    def test_recovery_before_move_is_readonly(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        raw = worker.journal_path().read_bytes()
+        with mock.patch.object(worker, 'compose') as compose:
+            self.assertEqual(self.verify_recovery(proposed), self.verify(proposed))
+        compose.assert_not_called()
+        self.assertEqual(worker.journal_path().read_bytes(), raw)
+
+    def test_recovery_after_previous_move(self):
+        proposed = self.record()
+        expected = self.verify(proposed)
+        self.publish_recovery_journal(proposed)
+        self.moved_generations('PREVIOUS_MOVED')
+        self.assertEqual(self.verify_recovery(proposed), expected)
+        self.assertFalse(Path(self.worker_config['compose_project_dir']).exists())
+
+    def test_recovery_after_candidate_move_before_runtime_switch(self):
+        proposed = self.record()
+        expected = self.verify(proposed)
+        self.publish_recovery_journal(proposed)
+        self.moved_generations('CANDIDATE_ACTIVE')
+        self.assertEqual(self.verify_recovery(proposed), expected)
+
+    def test_recovery_after_candidate_runtime_switch(self):
+        proposed = self.record()
+        expected = self.verify(proposed)
+        self.publish_recovery_journal(proposed)
+        self.moved_generations('CANDIDATE_ACTIVE')
+        self.put(Path(self.worker_config['runtime_env']), self.desired)
+        self.assertEqual(self.verify_recovery(proposed), expected)
+
+    def test_recovery_rollback_step_original_active_candidate_runtime(self):
+        proposed = self.record()
+        expected = self.verify(proposed)
+        proposed['step'] = 'ROLLBACK_DEPLOY'
+        self.publish_recovery_journal(proposed)
+        self.put(Path(self.worker_config['runtime_env']), self.desired)
+        self.assertEqual(self.verify_recovery(proposed), expected)
+        self.assertEqual(Path(self.worker_config['runtime_env']).read_bytes(), self.desired)
+
+    def test_recovery_refuses_candidate_runtime_before_cutover(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        self.moved_generations('PREVIOUS_MOVED')
+        self.put(Path(self.worker_config['runtime_env']), self.desired)
+        with self.assertRaisesRegex(worker.Refusal, 'active runtime differs from layout'):
+            self.verify_recovery(proposed)
+
+    def test_recovery_refuses_database_boundary(self):
+        proposed = self.record()
+        for step in ('DATABASE', 'APPLICATION', 'INGRESS', 'COMPLETE'):
+            with self.subTest(step=step):
+                entry = dict(proposed, step=step)
+                self.publish_recovery_journal(entry)
+                with self.assertRaisesRegex(worker.Refusal, 'invalid SSD rollback transaction'):
+                    self.verify_recovery(entry)
+
+    def test_recovery_refuses_ambiguous_and_linked_layout(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        prior = self.stage / 'previous'
+        prior.mkdir()
+        with self.assertRaisesRegex(worker.Refusal, 'ambiguous SSD rollback layout'):
+            self.verify_recovery(proposed)
+        prior.rmdir()
+        prior.symlink_to(self.stage / 'repo')
+        with self.assertRaises(worker.Refusal):
+            self.verify_recovery(proposed)
+
+    def test_recovery_refuses_foreign_active_runtime(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        self.moved_generations('CANDIDATE_ACTIVE')
+        self.put(Path(self.worker_config['runtime_env']), b'foreign')
+        with self.assertRaisesRegex(worker.Refusal, 'active runtime differs from layout'):
+            self.verify_recovery(proposed)
+
+    def test_recovery_refuses_journal_change_during_verification(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        verify = worker.verify_rollback_metadata
+        def changed(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            self.publish_recovery_journal(dict(proposed, step='ROLLBACK_DEPLOY'))
+            return result
+        with mock.patch.object(worker, 'verify_rollback_metadata', side_effect=changed):
+            with self.assertRaisesRegex(worker.Refusal, 'durable journal mismatch'):
+                self.verify_recovery(proposed)
+
+    def test_recovery_refuses_missing_intent(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        worker.checkpoint_intent().unlink()
+        with self.assertRaises((worker.Refusal, FileNotFoundError)):
+            self.verify_recovery(proposed)
+
+    def test_recovery_refuses_changed_installed_manifest(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        self.moved_generations('CANDIDATE_ACTIVE')
+        with mock.patch.object(worker, 'read_installed_lock', return_value=(self.candidate_lock, self.candidate_payload)):
+            with self.assertRaisesRegex(worker.Refusal, 'manifest pair mismatch'):
+                self.verify_recovery(proposed)
+
+    def resume_publication(self, entry=None, descriptors=None):
+        return worker.resume_ssd_rollback_binding(
+            self.worker_config, mock.Mock(), b'key',
+            self.entry if entry is None else entry,
+            self.descriptors if descriptors is None else descriptors)
+
+    def interrupt_publication(self):
+        publish = worker.publish_ssd_rollback_file
+        def interrupted(path, raw):
+            if path.name == worker.SSD_ROLLBACK_PROOF:
+                raise OSError('simulated interruption')
+            publish(path, raw)
+        with mock.patch.object(worker, 'publish_ssd_rollback_file', side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.record()
+
+    def test_resume_partial_publication_preserves_original_runtime(self):
+        self.interrupt_publication()
+        path = self.stage / worker.ROLLBACK_RUNTIME
+        identity = path.stat().st_ino
+        with mock.patch.object(worker, 'compose') as compose:
+            proposed = self.resume_publication()
+            self.verify(proposed)
+        compose.assert_not_called()
+        self.assertEqual(path.stat().st_ino, identity)
+        self.assertEqual(path.read_bytes(), self.original)
+        self.assertFalse(worker.journal_exists())
+
+    def test_resume_complete_publication_is_idempotent(self):
+        proposed = self.record()
+        path = self.directory / worker.SSD_ROLLBACK_PROOF
+        identity = path.stat().st_ino
+        with mock.patch.object(worker, 'publish_ssd_rollback_file') as publish:
+            self.assertEqual(self.resume_publication(), proposed)
+            self.assertEqual(self.resume_publication(), proposed)
+        publish.assert_not_called()
+        self.assertEqual(path.stat().st_ino, identity)
+        self.assertFalse(worker.journal_exists())
+
+    def test_resume_without_retained_runtime_refused(self):
+        with self.assertRaisesRegex(worker.Refusal, 'missing retained SSD rollback runtime'):
+            self.resume_publication()
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_resume_proof_without_runtime_refused(self):
+        self.record()
+        (self.stage / worker.ROLLBACK_RUNTIME).unlink()
+        proof = self.directory / worker.SSD_ROLLBACK_PROOF
+        raw = proof.read_bytes()
+        with self.assertRaisesRegex(worker.Refusal, 'missing retained SSD rollback runtime'):
+            self.resume_publication()
+        self.assertEqual(proof.read_bytes(), raw)
+
+    def test_resume_changed_retained_runtime_refused(self):
+        self.interrupt_publication()
+        self.put(self.stage / worker.ROLLBACK_RUNTIME, b'foreign')
+        with self.assertRaisesRegex(worker.Refusal, 'runtime binding mismatch'):
+            self.resume_publication()
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_resume_unknown_temporary_artifacts_refused(self):
+        self.interrupt_publication()
+        path = self.directory / '.ssd-rollback-interrupted'
+        self.put(path, b'partial')
+        with self.assertRaisesRegex(worker.Refusal, 'artifact inventory mismatch'):
+            self.resume_publication()
+        self.assertEqual(path.read_bytes(), b'partial')
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_resume_tampered_complete_proof_refused_without_replacement(self):
+        self.record()
+        path = self.directory / worker.SSD_ROLLBACK_PROOF
+        self.put(path, b'{}')
+        with self.assertRaisesRegex(worker.Refusal, 'proof differs'):
+            self.resume_publication()
+        self.assertEqual(path.read_bytes(), b'{}')
+
+    def test_resume_existing_journal_refused(self):
+        proposed = self.record()
+        self.publish_recovery_journal(proposed)
+        raw = worker.journal_path().read_bytes()
+        with self.assertRaisesRegex(worker.Refusal, 'existing update journal'):
+            self.resume_publication()
+        self.assertEqual(worker.journal_path().read_bytes(), raw)
+
+    def test_resume_moved_deployment_without_journal_refused(self):
+        self.interrupt_publication()
+        self.moved_generations('PREVIOUS_MOVED')
+        with self.assertRaisesRegex(worker.Refusal, 'pre-cutover layout'):
+            self.resume_publication()
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_resume_invalid_identity_or_missing_locks_refused(self):
+        self.interrupt_publication()
+        with self.assertRaisesRegex(worker.Refusal, 'invalid SSD rollback transaction'):
+            self.resume_publication(dict(self.entry, candidate='../foreign'))
+        with self.assertRaises(worker.Refusal):
+            self.resume_publication(descriptors=[])
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def test_resume_interrupted_after_final_link_can_be_repeated(self):
+        self.interrupt_publication()
+        publish = worker.publish_ssd_rollback_file
+        def interrupted(path, raw):
+            publish(path, raw)
+            raise OSError('simulated interruption after publication')
+        with mock.patch.object(worker, 'publish_ssd_rollback_file', side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.resume_publication()
+        path = self.directory / worker.SSD_ROLLBACK_PROOF
+        identity = path.stat().st_ino
+        proposed = self.resume_publication()
+        self.verify(proposed)
+        self.assertEqual(path.stat().st_ino, identity)
+
+    def test_resume_changed_backup_refused(self):
+        self.interrupt_publication()
+        path = self.directory / self.names['db_dump']
+        self.put(path, b'x' * path.stat().st_size)
+        with self.assertRaises(worker.Refusal):
+            self.resume_publication()
+        self.assertFalse((self.directory / worker.SSD_ROLLBACK_PROOF).exists())
+
+    def prepare_restart(self):
+        import base64
+        active = Path(self.worker_config['compose_project_dir'])
+        self.hdd = self.root / 'hdd' / 'storage'
+        self.db = self.root / 'db' / 'postgres'
+        for path in (self.hdd, self.db):
+            path.mkdir(parents=True, mode=0o700)
+        self.off['hdd'].update(mount=str(self.hdd.parent), data=str(self.hdd))
+        self.off['ssd'].update(mount=str(self.db.parent), data=str(self.db))
+        self.prepare_on()
+        self.put(self.backend_gate, self.preflight['startup_gate_bytes'](
+            'backend', self.off['hdd'], 1001, 65533, upload_uuid=self.disk['uuid']), 0o644)
+        checkout = Path(__file__).resolve().parents[2]
+        for relative in ('scripts/recovery_config.py', 'scripts/recovery_storage.py',
+                         'deploy/user/update-compatibility.py'):
+            raw = (checkout / relative).read_bytes()
+            path = active / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.put(path, raw, 0o644)
+            self.lock['source_files'][relative] = hashlib.sha256(raw).hexdigest()
+        self.lock['source_files']['backend/src/migrations/1760000000000-Initial.ts'] = '8' * 64
+        self.lock['schema_migrations'] = ['Initial1760000000000']
+        self.project = 'homecloud-user'
+        def runtime(manifest):
+            values = dict.fromkeys(worker.RECOVERY_RUNTIME_KEYS, 'fixture')
+            values.update(COMPOSE_PROJECT_NAME=self.project,
+                          PUBLIC_HOST=self.worker_config['public_host'],
+                          PUBLIC_HTTPS_PORT=str(self.worker_config['https_port']),
+                          UPDATE_RELEASE_PUBLIC_KEY=base64.b64encode(b'key').decode(),
+                          UPDATE_CHANNEL='test', UPDATE_INSTALL_BRIDGE_ENABLED='false',
+                          UPDATE_ADMIN_USER_ID='1', HDD_STORAGE_DIR=str(self.hdd),
+                          SSD_DB_DIR=str(self.db), SHARE_MIME_POLICY='all',
+                          RELEASE_BACKEND_IMAGE='ghcr.io/acme/backend@sha256:' + manifest,
+                          RELEASE_FRONTEND_IMAGE='ghcr.io/acme/frontend@sha256:' + manifest)
+            return ''.join(k + '=' + v + '\n' for k, v in sorted(values.items())).encode()
+        self.original = runtime(self.previous)
+        self.desired = runtime(self.candidate)
+        self.put(Path(self.worker_config['runtime_env']), self.original)
+        self.put(Path(self.staged['runtime_env']), self.desired)
+        self.marker = self.root / 'maintenance' / 'maintenance.inhibit'
+        self.marker.parent.chmod(0o711)
+        self.put(self.marker, b'homecloud-maintenance-v1\n')
+        def identity(path):
+            info = path.stat()
+            return [info.st_dev, info.st_ino]
+        self.capture.update(runtime_sha256=hashlib.sha256(self.original).hexdigest(),
+                            marker_identity=identity(self.marker), storage_identity=identity(self.hdd))
+        self.environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'] = self.capture['runtime_sha256']
+        self.evidence.update(runtime_sha256=self.capture['runtime_sha256'],
+                             marker_identity=self.capture['marker_identity'],
+                             storage_identity=self.capture['storage_identity'], upload_contract=self.contract())
+        self.put(self.directory / 'capture.json', self.helper['ssd_record_bytes'](self.capture))
+        self.intent = self.helper['ssd_capture_intent'](self.directory, self.environment, self.evidence)
+        self.intent_raw = self.helper['ssd_record_bytes'](self.intent)
+        self.put(self.directory / 'ssd-checkpoint.intent.json', self.intent_raw)
+        self.receipt['intent_sha256'] = hashlib.sha256(self.intent_raw).hexdigest()
+        receipt_raw = self.helper['ssd_record_bytes'](self.receipt)
+        self.put(self.directory / 'ssd-checkpoint.json', receipt_raw)
+        self.entry.update(runtime_sha256=self.capture['runtime_sha256'],
+                          candidate_runtime_sha256=hashlib.sha256(self.desired).hexdigest(),
+                          ssd_checkpoint_sha256=hashlib.sha256(receipt_raw).hexdigest())
+        proposed = self.record()
+        proposed['step'] = 'ROLLBACK_DEPLOY'
+        self.publish_recovery_journal(proposed)
+        self.proposed = proposed
+        self.restart_storage_loader = worker.load_ssd_restart_storage
+        self.storage = self.restart_storage_loader(self.worker_config, self.lock)
+        self.physical = mock.Mock(return_value=self.evidence['upload_physical'])
+        self.storage['qualify_upload_physical'] = self.physical
+        self.preflight_check = mock.Mock()
+        load = worker.load_signed_module
+        def module(config, lock, name, directory='deploy/user'):
+            result = load(config, lock, name, directory=directory)
+            if name == 'preflight.py':
+                result['check_config'] = self.preflight_check
+            return result
+        self.rendered = {'name': self.project, 'services': {}}
+        self.migration_rows = '1760000000000|Initial1760000000000'
+        self.commands = []
+        def command(config, deps, argv, **kwargs):
+            self.commands.append(argv)
+            prefix = worker.compose_command(self.worker_config) + [
+                '-f', '/etc/homecloud/upload-ssd.compose.json']
+            self.assertEqual(argv[:len(prefix)], prefix)
+            tail = argv[len(prefix):]
+            if tail == ['config', '--format', 'json']:
+                return json.dumps(self.rendered)
+            self.assertEqual(tail[:5], ['exec', '-T', 'db', 'sh', '-ec'])
+            self.assertIn('SELECT', tail[5])
+            return self.migration_rows
+        self.live = {'manifest_sha256': self.previous, 'runtime_sha256': self.entry['runtime_sha256'],
+                     'project': self.project, 'upload': self.contract(), 'containers': {'backend': {'container_id': 'a' * 64}}}
+        self.live_check = mock.Mock(return_value=self.live)
+        for guard in (mock.patch.object(worker, 'load_signed_module', side_effect=module),
+                      mock.patch.object(worker, 'load_ssd_restart_storage', return_value=self.storage),
+                      mock.patch.object(worker, 'check_output', side_effect=command),
+                      mock.patch.object(worker, 'qualify_upload_runtime', self.live_check)):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def restart(self, *, running=False):
+        return worker.qualify_ssd_rollback_restart(self.worker_config, mock.Mock(), b'key',
+                                                   self.proposed, self.descriptors, running=running)
+
+    def test_restart_inhibited_original_is_readonly(self):
+        self.prepare_restart()
+        before = self.marker.stat().st_ino
+        with mock.patch.object(worker, 'compose') as compose:
+            receipt = self.restart()
+        compose.assert_not_called()
+        self.assertEqual(receipt['phase'], 'inhibited')
+        self.assertEqual(receipt['maintenance_identity'], self.capture['marker_identity'])
+        self.assertEqual(receipt['upload_physical'], self.evidence['upload_physical'])
+        self.assertIsNone(receipt['runtime'])
+        self.assertEqual(self.marker.stat().st_ino, before)
+        self.assertEqual(self.physical.call_count, 2)
+        self.assertEqual(len(self.commands), 2)
+        self.live_check.assert_not_called()
+
+    def test_restart_running_validates_migrations_and_live_runtime(self):
+        self.prepare_restart()
+        self.marker.unlink()
+        receipt = self.restart(running=True)
+        self.assertEqual(receipt['phase'], 'running')
+        self.assertEqual(receipt['runtime'], self.live)
+        self.assertIsNone(receipt['maintenance_identity'])
+        self.assertEqual(self.live_check.call_count, 2)
+        self.assertEqual(len(self.commands), 3)
+        self.assertFalse(self.marker.exists())
+
+    def test_restart_refuses_wrong_phase_before_probes(self):
+        self.prepare_restart()
+        self.proposed['step'] = 'DATABASE'
+        with self.assertRaisesRegex(worker.Refusal, 'phase'):
+            self.restart()
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_candidate_active(self):
+        self.prepare_restart()
+        self.moved_generations('CANDIDATE_ACTIVE')
+        self.put(Path(self.worker_config['runtime_env']), self.desired)
+        with self.assertRaisesRegex(worker.Refusal, 'restored previous'):
+            self.restart()
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_wrong_runtime(self):
+        self.prepare_restart()
+        self.put(Path(self.worker_config['runtime_env']), self.desired)
+        with self.assertRaisesRegex(worker.Refusal, 'original runtime'):
+            self.restart()
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_foreign_or_missing_marker(self):
+        self.prepare_restart()
+        with self.assertRaisesRegex(worker.Refusal, 'still inhibited'):
+            self.restart(running=True)
+        self.marker.rename(self.marker.with_name('old-marker'))
+        self.put(self.marker, b'homecloud-maintenance-v1\n')
+        with self.assertRaisesRegex(worker.Refusal, 'differs from capture'):
+            self.restart()
+        self.marker.unlink()
+        with self.assertRaisesRegex(worker.Refusal, 'requires original'):
+            self.restart()
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_dangling_marker_running(self):
+        self.prepare_restart()
+        self.marker.unlink()
+        self.marker.symlink_to(self.root / 'missing')
+        with self.assertRaisesRegex(worker.Refusal, 'still inhibited'):
+            self.restart(running=True)
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_changed_permanent_storage(self):
+        self.prepare_restart()
+        self.hdd.rename(self.hdd.with_name('old-storage'))
+        self.hdd.mkdir()
+        with self.assertRaisesRegex(worker.Refusal, 'permanent storage identity'):
+            self.restart()
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_restore_journal(self):
+        self.prepare_restart()
+        self.put(self.marker.parent / 'restore.pending.json', b'{}')
+        with self.assertRaisesRegex(worker.Refusal, 'physical qualification refused'):
+            self.restart()
+        self.physical.assert_not_called()
+
+    def test_restart_refuses_changed_physical_evidence(self):
+        self.prepare_restart()
+        self.physical.side_effect = [self.evidence['upload_physical'],
+                                     dict(self.evidence['upload_physical'], marker_sha256='0' * 64)]
+        with self.assertRaisesRegex(worker.Refusal, 'physical identity changed'):
+            self.restart()
+        self.assertTrue(self.marker.exists())
+
+    def test_restart_refuses_failed_compose_validation(self):
+        self.prepare_restart()
+        self.preflight_check.side_effect = self.preflight['Refusal']('fixture refuses')
+        # Each signed exec defines a separate Refusal type; use the actual one
+        # returned for the check rather than a class from the fixture module.
+        original = worker.load_signed_module.side_effect
+        def module(config, lock, name, directory='deploy/user'):
+            result = original(config, lock, name, directory=directory)
+            if name == 'preflight.py':
+                result['check_config'] = mock.Mock(side_effect=result['Refusal']('fixture refuses'))
+            return result
+        with mock.patch.object(worker, 'load_signed_module', side_effect=module):
+            with self.assertRaisesRegex(worker.Refusal, 'Compose admission refused'):
+                self.restart()
+        self.assertTrue(self.marker.exists())
+
+    def test_restart_refuses_migration_mismatch(self):
+        self.prepare_restart()
+        self.marker.unlink()
+        self.migration_rows = '1760000000000|Foreign1760000000000'
+        with self.assertRaisesRegex(ValueError, 'APPLIED_MIGRATION_HISTORY_MISMATCH'):
+            self.restart(running=True)
+
+    def test_restart_refuses_changed_live_runtime(self):
+        self.prepare_restart()
+        self.marker.unlink()
+        self.live_check.side_effect = [self.live, dict(self.live, containers={})]
+        with self.assertRaisesRegex(worker.Refusal, 'live containers changed'):
+            self.restart(running=True)
+
+    def test_restart_refuses_lost_lock_at_final_verification(self):
+        self.prepare_restart()
+        def physical(*args):
+            worker.fcntl.flock(self.descriptors[0], worker.fcntl.LOCK_UN)
+            return self.evidence['upload_physical']
+        self.physical.side_effect = physical
+        with self.assertRaises(worker.Refusal):
+            self.restart()
+        self.assertTrue(self.marker.exists())
+
+    def test_restart_signed_storage_rejects_unsigned_and_ambient_modules(self):
+        import sys
+        import types
+        self.prepare_restart()
+        # Restore the actual loader in this test, then prove it resolves the
+        # signed sibling, not the ambient object named recovery_config.
+        path = Path(self.worker_config['compose_project_dir']) / 'scripts/recovery_config.py'
+        loader = self.restart_storage_loader
+        with mock.patch.dict(sys.modules, {'recovery_config': types.ModuleType('recovery_config')}):
+            self.assertTrue(callable(loader(self.worker_config, self.lock)['qualify_upload_physical']))
+        raw = path.read_bytes()
+        self.put(path, raw + b'\n', 0o644)
+        with self.assertRaisesRegex(worker.Refusal, 'source is not signed'):
+            loader(self.worker_config, self.lock)
+
+    def test_partial_or_dangling_ssd_record_blocks_legacy(self):
+        for path in tuple(self.directory.iterdir()):
+            path.unlink()
+        for name in worker.SSD_CHECKPOINT_FILES:
+            path = self.directory / name
+            path.symlink_to(self.directory / 'missing')
+            with self.assertRaises(worker.Refusal):
+                worker.reject_ssd_rollback_evidence(self.candidate)
+            path.unlink()
+        worker.reject_ssd_rollback_evidence(self.candidate)
+
+
 if __name__ == '__main__':
     unittest.main()
