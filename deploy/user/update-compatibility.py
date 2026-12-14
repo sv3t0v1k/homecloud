@@ -271,6 +271,29 @@ def without_preview(project):
     return clean
 
 
+def require_upload_lifecycle_off(project):
+    # This candidate function also runs inside older signed workers.
+    # Matching ON configurations do not prove backup/rollback compatibility.
+    code = 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'
+    for role, service in project.get('services', {}).items():
+        environment = service.get('environment', {})
+        upload = {k: v for k, v in environment.items()
+                  if k.startswith('UPLOAD_SSD_')}
+        allowed = ({'UPLOAD_SSD_ENABLED': 'false',
+                    'UPLOAD_SSD_RECOVERY_MODE': 'manual'}
+                   if role == 'backend' else {})
+        require(all(k in allowed and allowed[k] == v
+                    for k, v in upload.items()), code)
+        for mount in service.get('volumes', []):
+            target = mount.get('target', '')
+            source = mount.get('source', '')
+            reserved = ('/ssd', '/run/homecloud/startup-upload.gate')
+            require(not any(target == path or target.startswith(path + '/')
+                            for path in reserved), code)
+            require(source not in ('/etc/homecloud/startup-upload.gate',
+                                   '/etc/homecloud/upload-ssd.compose.json'), code)
+
+
 def check_compose(
     installed, candidate, *, installed_root, candidate_root,
     installed_lock, candidate_lock, share_policy_verified=False,
@@ -284,6 +307,8 @@ def check_compose(
     to the qualified installed project. Read-only signed program/config files
     retain their container targets when the deployment source moves.
     """
+    require_upload_lifecycle_off(installed)
+    require_upload_lifecycle_off(candidate)
     next_preview = PREVIEW_ROLE in candidate.get('services', {})
     preview = any(PREVIEW_ROLE in p.get('services', {}) for p in (installed, candidate))
     if preview:

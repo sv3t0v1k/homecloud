@@ -243,6 +243,32 @@ def read_json_root(path, mode, gid, limit=65536, links=(1,)):
         os.close(descriptor)
 
 
+def assert_upload_lifecycle_off():
+    """Temporary barrier until update/checkpoint/recovery support SSD ON.
+
+    Inventory, not Compose defaults or an optional override's presence, is
+    the host authority. Missing or unsafe evidence is not an OFF decision.
+    """
+    root = CONFIG_PATH.parent
+    verify_deployment_parents(root)
+    verify_deployment_directory(root, evidence=True)
+    try:
+        inventory = read_json_root(root / 'host-disks.json', 0o600, ROOT_GID)
+    except (OSError, ValueError, TypeError) as error:
+        raise Refusal('upload lifecycle inventory unavailable') from error
+    require(all(type(inventory.get(role)) is dict and inventory[role]
+                for role in ('ssd', 'hdd')),
+            'invalid upload lifecycle inventory')
+    require('upload' not in inventory,
+            'SSD ON: update/recovery lifecycle is not qualified')
+    for name in ('upload-ssd.compose.json', 'startup-upload.gate'):
+        try:
+            (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise Refusal('SSD OFF: unexpected upload artifact')
+
+
 def load_config():
     config = read_json_root(CONFIG_PATH, 0o600, ROOT_GID)
     require(config.get('format') == 'homecloud-user-update-worker-v1', 'invalid worker config')
@@ -5291,6 +5317,7 @@ def explicit_bridge_source(installed):
 def migrate_legacy_bundle(deps, source):
     """One-time transition from a signed deployment that predates bundles."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'migration requires root Linux host')
+    assert_upload_lifecycle_off()
     config = load_config()
     descriptors = acquire_operation_locks()
     try:
@@ -5362,6 +5389,7 @@ def migrate_legacy_bundle(deps, source):
 
 
 def refresh_release_candidate(deps):
+    assert_upload_lifecycle_off()
     config = load_config()
     descriptors = acquire_operation_locks()
     try:
@@ -5420,6 +5448,7 @@ def refresh_release_candidate(deps):
 
 def install(deps):
     require(os.geteuid() == 0, 'requires root')
+    assert_upload_lifecycle_off()
     config = load_config()
     lock_fds = acquire_operation_locks()
     try:
@@ -5700,6 +5729,7 @@ def bootstrap(deps):
     lock already exists or no published signed release matches — updates stay
     unavailable rather than guessing the deployment evidence."""
     require(os.geteuid() == 0, 'requires root')
+    assert_upload_lifecycle_off()
     config = load_config()
     lock_fds = acquire_operation_locks()
     try:
@@ -5781,6 +5811,7 @@ def archive(deps):
     archive_dir = status_dir / 'archive'
     lock_fds = acquire_operation_locks()
     try:
+        assert_upload_lifecycle_off()
         if checkpoint_intent().exists():
             if recover_checkpoint(load_config(), deps, lock_fds):
                 return
@@ -6479,6 +6510,7 @@ def recovery_operation_window(deps):
             'unsafe recovery configuration directory',
         )
 
+        assert_upload_lifecycle_off()
         config = load_config()
 
         require(
@@ -6723,6 +6755,7 @@ def approve_share_policy_migration(deps, choice):
     require(choice in ('preserve', 'all'),
             'invalid share policy migration choice')
 
+    assert_upload_lifecycle_off()
     config = load_config()
     descriptors = acquire_operation_locks()
 
@@ -6855,6 +6888,7 @@ def main(argv=None, deps=None):
         print('RECOVERY_IDENTITY_PREFLIGHT_PASS')
     elif args.mode == 'resume':
         require(os.geteuid() == 0, 'requires root')
+        assert_upload_lifecycle_off()
         config = load_config()
         descriptors = acquire_operation_locks()
         try:

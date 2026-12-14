@@ -208,6 +208,40 @@ class CompatibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(compatibility.Incompatible, reason):
                     self.check_compose()
 
+    def test_ssd_explicit_off_preserves_compatibility(self):
+        for project in (self.installed, self.candidate):
+            project['services']['backend']['environment'].update(
+                UPLOAD_SSD_ENABLED='false', UPLOAD_SSD_RECOVERY_MODE='manual')
+        self.assertEqual(self.check_compose(), self.candidate_refs)
+
+    def test_matching_ssd_on_is_not_lifecycle_qualification(self):
+        for project in (self.installed, self.candidate):
+            project['services']['backend']['environment'].update(
+                UPLOAD_SSD_ENABLED='true', UPLOAD_SSD_RECOVERY_MODE='manual')
+            project['services']['backend']['volumes'].append(
+                bind('/srv/upload/homecloud-upload', '/ssd'))
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+            self.check_compose()
+
+    def test_ssd_mapping_or_gate_in_either_generation_refused(self):
+        for project in (self.installed, self.candidate):
+            with self.subTest(project=project['name']):
+                backend = project['services']['backend']
+                backend['environment']['UPLOAD_SSD_PATH'] = ''
+                with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+                    self.check_compose()
+                del backend['environment']['UPLOAD_SSD_PATH']
+                backend['volumes'].append(bind('/etc/homecloud/startup-upload.gate',
+                                               '/run/homecloud/startup-upload.gate', True))
+                with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+                    self.check_compose()
+                backend['volumes'].pop()
+
+    def test_ssd_environment_on_other_service_refused(self):
+        self.candidate['services']['db']['environment']['UPLOAD_SSD_ENABLED'] = 'false'
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+            self.check_compose()
+
     def test_postgres_requires_observed_same_major_and_no_downgrade(self):
         compatibility.check_postgres_compatibility('16\n', '16.15', '16.16')
         for current, candidate in (('16.15', '17.1'), ('16.15', '16.14'), ('15.9', '16.16')):

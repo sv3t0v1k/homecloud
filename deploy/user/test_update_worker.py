@@ -391,6 +391,10 @@ class WorkerCase(unittest.TestCase):
         self.maintenance = etc / 'maintenance'
         self.maintenance.mkdir(mode=0o711)
         self.maintenance.chmod(0o711)
+        inventory = etc / 'host-disks.json'
+        inventory.write_text(json.dumps({'ssd': {'data': '/fixture/db'},
+                                         'hdd': {'data': '/fixture/storage'}}))
+        inventory.chmod(0o600)
         self.env_path = etc / 'runtime.env'
         self.config_path = etc / 'update-worker.json'
         self.key_path = etc / 'release-public.b64'
@@ -6734,6 +6738,111 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
         ):
             with self.assertRaises(json.JSONDecodeError):
                 worker.live_share_policy({}, object())
+
+
+class UploadLifecycleBarrierTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.root.chmod(0o700)
+        self.inventory = self.root / 'host-disks.json'
+        self.config = self.root / 'update-worker.json'
+        self.config.write_text(json.dumps({
+            'format': 'homecloud-user-update-worker-v1',
+            'compose_project_dir': '/fixture/project',
+            'runtime_env': str(self.root / 'runtime.env'),
+            'docker_config': str(self.root / 'docker'),
+            'public_host': 'cloud.example.invalid', 'https_port': 443,
+            'repositories': ['acme/homecloud'],
+        }))
+        self.config.chmod(0o600)
+        self.off = {'ssd': {'data': '/fixture/db'},
+                    'hdd': {'data': '/fixture/storage'}}
+        self.write_inventory(self.off)
+        for guard in (
+            mock.patch.object(worker, 'CONFIG_PATH', self.config),
+            mock.patch.object(worker, 'ROOT_UID', os.getuid()),
+            mock.patch.object(worker, 'ROOT_GID', os.getgid()),
+            mock.patch.object(worker, 'verify_deployment_parents'),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def write_inventory(self, value):
+        self.inventory.write_text(json.dumps(value))
+        self.inventory.chmod(0o600)
+
+    def test_explicit_off_preserves_worker_config(self):
+        worker.assert_upload_lifecycle_off()
+        self.assertEqual(worker.load_config(), json.loads(self.config.read_text()))
+
+    def test_signed_launcher_configuration_can_select_new_generation(self):
+        self.write_inventory(dict(self.off, upload={}))
+        self.assertEqual(worker.load_config(), json.loads(self.config.read_text()))
+
+    def test_upload_entry_never_defaults_to_off(self):
+        for value in (None, {}, {'data': '/fixture/upload'}):
+            with self.subTest(value=value):
+                self.write_inventory(dict(self.off, upload=value))
+                with self.assertRaisesRegex(worker.Refusal, 'SSD ON'):
+                    worker.assert_upload_lifecycle_off()
+
+    def test_missing_or_invalid_inventory_refused(self):
+        self.inventory.unlink()
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+        self.write_inventory({})
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+        self.inventory.write_text('{broken')
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+
+    def test_unsafe_inventory_refused(self):
+        self.inventory.chmod(0o644)
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+        self.inventory.unlink()
+        self.inventory.symlink_to(self.config)
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+
+    def test_stale_artifacts_and_dangling_symlinks_refused(self):
+        for name in ('upload-ssd.compose.json', 'startup-upload.gate'):
+            with self.subTest(name=name):
+                artifact = self.root / name
+                artifact.write_text('stale')
+                with self.assertRaisesRegex(worker.Refusal, 'unexpected upload artifact'):
+                    worker.assert_upload_lifecycle_off()
+                artifact.unlink()
+                artifact.symlink_to(self.root / 'missing')
+                with self.assertRaisesRegex(worker.Refusal, 'unexpected upload artifact'):
+                    worker.assert_upload_lifecycle_off()
+                artifact.unlink()
+
+    def test_install_refuses_before_operation_lock_or_request(self):
+        self.write_inventory(dict(self.off, upload={}))
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), \
+                mock.patch.object(worker, 'acquire_operation_locks') as locks, \
+                mock.patch.object(worker, 'read_request') as request:
+            with self.assertRaisesRegex(worker.Refusal, 'SSD ON'):
+                worker.install(mock.Mock())
+            locks.assert_not_called()
+            request.assert_not_called()
+
+    def test_archive_refuses_before_recovery_and_releases_locks(self):
+        self.write_inventory(dict(self.off, upload={}))
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), \
+                mock.patch.object(worker, 'acquire_operation_locks', return_value=(3, 4)), \
+                mock.patch.object(worker, 'release_operation_locks') as release, \
+                mock.patch.object(worker, 'recover_checkpoint') as checkpoint, \
+                mock.patch.object(worker, 'recover_bundle') as recover:
+            with self.assertRaisesRegex(worker.Refusal, 'SSD ON'):
+                worker.archive(mock.Mock())
+            checkpoint.assert_not_called()
+            recover.assert_not_called()
+            release.assert_called_once_with((3, 4))
 
 
 if __name__ == '__main__':
