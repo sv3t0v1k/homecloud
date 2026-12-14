@@ -129,7 +129,7 @@ class SharePolicyContract(unittest.TestCase):
 
 class Contract(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir='/private/tmp')
+        self.tmp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve(strict=True))
         self.root = Path(self.tmp.name)
         self.compose = self.root/'compose.yml'; self.compose.write_text('services: {}\n')
         self.file = self.root/'recovery.env'
