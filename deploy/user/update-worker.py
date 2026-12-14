@@ -37,7 +37,7 @@ import inspect
 import urllib.request
 import urllib.error
 import ssl
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone, timedelta
 
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
@@ -1561,7 +1561,10 @@ def restore_images(config, previous):
 def smoke(config, deps, lock):
     verify_running_images(config, deps, lock)
     verify_database_migrations(config, deps, lock)
+    smoke_https(config, deps)
 
+
+def smoke_https(config, deps):
     values = read_runtime_values(config)
 
     bind = ipaddress.IPv4Address(
@@ -3118,21 +3121,31 @@ def check_staged_postgres(config, deps, compatibility, refs):
     compatibility['check_postgres_compatibility'](marker, version, candidate)
 
 
-def check_applied_history(config, deps, compatibility, lock, *, upload_receipt=None):
+def check_applied_history(config, deps, compatibility, lock, *, upload_receipt=None,
+                          candidate_authority=None, database_container=None):
+    authority = lock if candidate_authority is None else candidate_authority
+    require((candidate_authority is None and database_container is None) or (
+        type(candidate_authority) is dict and type(database_container) is str
+        and HASH.fullmatch(database_container) and type(upload_receipt) is dict
+        and upload_receipt.get('mode') == 'on'), 'invalid exact database history authority')
     if upload_receipt is not None:
         require(upload_receipt['mode'] == 'on'
-                and read_upload_lifecycle_contract(config, lock) == upload_receipt,
+                and read_upload_lifecycle_contract(config, authority) == upload_receipt,
                 'SSD migration history authority changed')
-    argv = compose_command(config, upload_receipt=upload_receipt)
+    argv = (compose_command(config, 'exec', '-T', 'db', upload_receipt=upload_receipt)
+            if database_container is None else docker_prefix(config) + ['exec', database_container])
     output = check_output(config, deps, argv + [
-        'exec', '-T', 'db', 'sh', '-ec',
+        'sh', '-ec',
         'psql -X -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
         '-c \'SELECT "timestamp", name FROM public.migrations ORDER BY id\'',
     ])
     compatibility['check_applied_migrations'](lock, [line.split('|') for line in output.splitlines()])
     if upload_receipt is not None:
-        require(read_upload_lifecycle_contract(config, lock) == upload_receipt,
+        require(read_upload_lifecycle_contract(config, authority) == upload_receipt,
                 'SSD migration history authority changed')
+
+
+SSD_FORWARD_PHASES = ('DATABASE', 'APPLICATION', 'INGRESS', 'COMPLETE')
 
 
 def read_bundle_journal(*, ssd_recovery=False, dispatch_only=False):
@@ -4143,11 +4156,16 @@ def recover_checkpoint(
         try:
             # Durable SSD recovery is separate from the legacy activator.
             if journal_exists():
-                pending = read_bundle_journal(ssd_recovery=True)
+                pending = read_bundle_journal(ssd_recovery=True, dispatch_only=True)
                 require(pending is not None
                         and pending['candidate'] == identity
                         and pending['previous'] == entry['previous'],
                         'SSD checkpoint and transaction differ')
+                if pending['step'] in SSD_FORWARD_PHASES:
+                    # Dispatching the signed worker is not operational forward
+                    # admission. Never send these phases through the pre-DB
+                    # rollback or the legacy installer.
+                    raise RecoveryRequired('SSD post-DATABASE startup requires qualified forward recovery')
                 key = load_public_key()
                 verify_ssd_pre_database_recovery(
                     config, deps, key, pending, descriptors)
@@ -4230,6 +4248,8 @@ def recover_checkpoint(
         except Exception as error:
             publish_status(identity, 'MANUAL_RECOVERY_REQUIRED',
                            'RECOVER', deps, 'RECOVERY_REQUIRED')
+            if isinstance(error, RecoveryRequired):
+                raise
             raise RecoveryRequired(
                 'SSD checkpoint publication recovery refused') from error
 
@@ -4960,7 +4980,7 @@ def ssd_rollback_entry_keys(entry, *, published, recovery=False, dispatch_only=F
     steps = ('DEPLOY', 'ROLLBACK_DEPLOY') if recovery else ('DEPLOY',)
     if dispatch_only:
         # Selecting signed code is not admission to roll back or start it.
-        steps += ('DATABASE', 'APPLICATION', 'INGRESS', 'COMPLETE')
+        steps += SSD_FORWARD_PHASES
     keys = {'format', 'candidate', 'previous', 'step', 'backup_id', 'runtime_sha256',
             'candidate_runtime_sha256', 'ssd_operation_id', 'ssd_checkpoint_sha256'}
     require(type(entry) is dict and set(entry) == keys | ({'ssd_rollback_sha256'} if published else set())
@@ -4973,17 +4993,30 @@ def ssd_rollback_entry_keys(entry, *, published, recovery=False, dispatch_only=F
 
 
 def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *,
-                                 published, recovery=False, retained_runtime=False):
+                                 published, recovery=False, retained_runtime=False,
+                                 forward=False, finalizing=False, retired=False):
     """Historical capture validation, not live restore or restart permission."""
     require(not retained_runtime or (not published and not recovery),
             'invalid SSD rollback preparation state')
-    keys = ssd_rollback_entry_keys(entry, published=published, recovery=recovery)
+    require(type(forward) is bool and (not forward or (published and recovery
+            and type(entry) is dict and entry.get('step') in SSD_FORWARD_PHASES)),
+            'invalid SSD forward proof state')
+    require(type(finalizing) is bool and type(retired) is bool
+            and (not retired or finalizing)
+            and (not finalizing or (forward and entry['step'] == 'COMPLETE'
+                 and os.path.lexists(ssd_terminal_receipt_path(entry)))),
+            'invalid SSD terminal historical proof state')
+    keys = ssd_rollback_entry_keys(entry, published=published, recovery=recovery,
+                                  dispatch_only=forward)
     entry = dict(entry)
     names = rollback_names(entry['backup_id'])
     verify_ssd_rollback_locks(descriptors)
+    journal = ssd_retired_journal_path(entry) if retired else journal_path()
     def journal_authority():
-        verify_deployment_parents(journal_path())
-        raw = read_upload_config_bytes(journal_path(), 0o600, 16384)
+        if retired:
+            require(not journal_exists(), 'active journal conflicts with retired SSD journal')
+        verify_deployment_parents(journal)
+        raw = read_upload_config_bytes(journal, 0o600, 16384)
         require(json.loads(raw, object_pairs_hook=unique_upload_json) == entry,
                 'SSD rollback durable journal mismatch')
         return raw
@@ -5008,6 +5041,8 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
         require(path.resolve(strict=True) == path, 'noncanonical SSD rollback directory')
     layout = ssd_rollback_layout(root, stage)
     require(recovery or layout[0] == 'PREVIOUS_ACTIVE', 'SSD rollback requires pre-cutover layout')
+    require(not forward or layout[0] == 'CANDIDATE_ACTIVE',
+            'SSD forward proof requires active candidate deployment')
     _, previous_root, candidate_root = layout
     previous_authority = dict(config, compose_project_dir=str(previous_root))
     original_path = (stage / ROLLBACK_RUNTIME if published or retained_runtime
@@ -5035,15 +5070,30 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
                  *(stage / n for n in sorted(stage_names - {'repo', 'previous'})),
                  *(directory / n for n in sorted(checkpoint_names)))
         if recovery:
-            paths += (journal_path(),)
+            paths += (journal,)
         return {str(p): identity(p) for p in paths}
 
     before = inventory()
     previous, payload = verify_local_deployment(previous_config, deps, public_der)
     candidate, candidate_payload = verify_local_deployment(staged, deps, public_der)
+    installed = read_installed_lock()
+    allowed_locks = ((previous, payload),)
+    terminal_raw = None
+    if finalizing:
+        terminal = ssd_terminal_receipt_path(entry)
+        terminal_raw = read_upload_config_bytes(terminal, 0o600, 16384)
+        saved = json.loads(terminal_raw, object_pairs_hook=unique_upload_json)
+        require(type(saved) is dict and set(saved) == {
+                    'format', 'entry', 'project', 'services', 'marker', 'upload_contract',
+                    'candidate_payload_sha256', 'proof_sha256'}
+                and saved['format'] == 'homecloud-ssd-terminal-v1' and saved['entry'] == entry
+                and saved['candidate_payload_sha256'] == hashlib.sha256(candidate_payload).hexdigest(),
+                'SSD terminal receipt does not bind candidate generation')
+        allowed_locks = ((candidate, candidate_payload),) if retired else (
+            (previous, payload), (candidate, candidate_payload))
     require(previous['manifest_sha256'] == entry['previous']
             and candidate['manifest_sha256'] == entry['candidate']
-            and read_installed_lock() == (previous, payload), 'SSD rollback manifest pair mismatch')
+            and installed in allowed_locks, 'SSD rollback manifest pair mismatch')
     current = read_upload_config_bytes(Path(config['runtime_env']), 0o600, 65536)
     original = read_upload_config_bytes(original_path, 0o600, 65536)
     desired = read_upload_config_bytes(Path(staged['runtime_env']), 0o600, 65536)
@@ -5055,6 +5105,8 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
     # remain while the original directory is being restored.
     allowed = (original, desired) if recovery and (
         layout[0] == 'CANDIDATE_ACTIVE' or entry['step'] == 'ROLLBACK_DEPLOY') else (original,)
+    if forward:
+        allowed = (desired,)
     require(current in allowed, 'SSD rollback active runtime differs from layout')
     assert_runtime_identity(previous_config, previous)
     assert_runtime_identity(staged, candidate)
@@ -5105,9 +5157,13 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
         require(raw_proof == (canonical(proof) + '\n').encode()
                 and hashlib.sha256(raw_proof).hexdigest() == entry['ssd_rollback_sha256'],
                 'SSD rollback proof differs from proposed journal')
+    if finalizing:
+        require(saved['proof_sha256'] == hashlib.sha256(canonical(proof).encode()).hexdigest()
+                and read_upload_config_bytes(terminal, 0o600, 16384) == terminal_raw,
+                'SSD terminal receipt differs from signed historical proof')
     require(verify_local_deployment(previous_config, deps, public_der) == (previous, payload)
             and verify_local_deployment(staged, deps, public_der) == (candidate, candidate_payload)
-            and read_installed_lock() == (previous, payload)
+            and read_installed_lock() == installed
             and read_upload_config_bytes(Path(config['runtime_env']), 0o600, 65536) == current
             and read_upload_config_bytes(original_path, 0o600, 65536) == original
             and read_upload_config_bytes(Path(staged['runtime_env']), 0o600, 65536) == desired
@@ -5290,6 +5346,110 @@ def verify_ssd_restart_inhibitor(path, expected, *, running):
         result = expected
     require(os.path.samestat(before, directory.lstat()), 'SSD restart maintenance directory changed')
     return result
+
+
+@contextmanager
+def ssd_backend_startup_lease(marker, expected, container_id, *, reclaim_pristine=False):
+    """Offer a non-replayable kernel lease while the host updater is alive.
+
+    The caller must first qualify the exact stopped candidate container, hold
+    both operation locks, and enforce the durable DATABASE/APPLICATION phase.
+    This primitive does not authorize cutover, start Docker, or remove the
+    inhibitor. A crash may leave an inode but cannot leave its OFD locked.
+    """
+    require(type(reclaim_pristine) is bool
+            and type(container_id) is str and HASH.fullmatch(container_id)
+            and marker.name == 'maintenance.inhibit'
+            and type(expected) is list and len(expected) == 2
+            and all(type(value) is int and value >= 0 for value in expected),
+            'invalid SSD startup lease identity')
+    directory = marker.parent
+    verify_deployment_parents(directory)
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close, dir_fd)
+        opened_dir = os.fstat(dir_fd)
+
+        def confirm_marker():
+            require(directory.is_absolute() and directory.resolve(strict=True) == directory
+                    and os.path.samestat(opened_dir, directory.lstat())
+                    and (opened_dir.st_uid, opened_dir.st_gid, stat.S_IMODE(opened_dir.st_mode))
+                        == (ROOT_UID, ROOT_GID, 0o711), 'SSD startup lease directory changed')
+            observed = os.stat(marker.name, dir_fd=dir_fd, follow_symlinks=False)
+            require([observed.st_dev, observed.st_ino] == expected
+                    and stat.S_ISREG(observed.st_mode)
+                    and (observed.st_uid, observed.st_gid, stat.S_IMODE(observed.st_mode), observed.st_nlink)
+                        == (ROOT_UID, ROOT_GID, 0o600, 1)
+                    and read_upload_config_bytes(marker, 0o600, 128) == b'homecloud-maintenance-v1\n'
+                    and os.path.samestat(observed, os.stat(marker.name, dir_fd=dir_fd,
+                                                          follow_symlinks=False)),
+                    'SSD startup lease inhibitor changed')
+
+        confirm_marker()
+        name = f'ssd-update-start.{container_id[:12]}.{expected[0]}.{expected[1]}'
+        def create():
+            return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                           0o600, dir_fd=dir_fd)
+
+        try:
+            fd = create()
+        except FileExistsError as error:
+            require(reclaim_pristine, 'SSD startup lease already exists')
+            try:
+                stale = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                dir_fd=dir_fd)
+                try:
+                    # An exclusive lock would make the in-container probe
+                    # briefly see a live permit. A shared lock excludes an already
+                    # live exclusive holder without creating that condition.
+                    fcntl.flock(stale, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    info = os.fstat(stale)
+                    confirm_marker()
+                    require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID
+                            and info.st_gid == ROOT_GID and info.st_nlink == 1
+                            and info.st_size == 0 and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+                            and os.path.samestat(info, os.stat(name, dir_fd=dir_fd,
+                                                              follow_symlinks=False)),
+                            'SSD stale startup lease identity changed')
+                    os.unlink(name, dir_fd=dir_fd)
+                    os.fsync(dir_fd)
+                    fd = create()
+                finally:
+                    os.close(stale)
+            except OSError as refusal:
+                raise Refusal('SSD startup lease is live or cannot be safely reclaimed') from refusal
+        stack.callback(os.close, fd)
+        opened = os.fstat(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            confirm_marker()
+            require(os.path.samestat(opened, os.stat(name, dir_fd=dir_fd, follow_symlinks=False)),
+                    'SSD startup lease replaced before publication')
+            os.fchown(fd, ROOT_UID, ROOT_GID)
+            # Readable only after locking; no token or private bytes are stored.
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+            os.fsync(dir_fd)
+            confirm_marker()
+            visible = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            require(os.path.samestat(opened, visible)
+                    and (visible.st_uid, visible.st_gid, stat.S_IMODE(visible.st_mode),
+                         visible.st_nlink, visible.st_size) == (ROOT_UID, ROOT_GID, 0o644, 1, 0),
+                    'SSD startup lease changed after publication')
+            yield directory / name
+        finally:
+            # Remove only this inode, and do so before dropping the lock.
+            # Missing is harmless (early revocation); replacement is refused.
+            try:
+                current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                require(os.path.samestat(opened, current), 'SSD startup lease replaced during cleanup')
+                os.unlink(name, dir_fd=dir_fd)
+                os.fsync(dir_fd)
 
 
 @contextmanager
@@ -5509,6 +5669,950 @@ def transition_ssd_pre_database_deployment(
             'SSD cutover final binding mismatch')
         confirm()
     return entry
+
+
+def advance_ssd_forward_journal(entry, next_step, descriptors):
+    """A compare-and-advance under both operation locks; never edit the caller."""
+    require(type(entry) is dict and entry.get('step') in ('DEPLOY', *SSD_FORWARD_PHASES[:-1]),
+            'invalid SSD forward journal phase')
+    chain = ('DEPLOY', *SSD_FORWARD_PHASES)
+    require(next_step == chain[chain.index(entry['step']) + 1],
+            'SSD forward journal cannot jump or rewind')
+    verify_ssd_rollback_locks(descriptors)
+    require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
+            'SSD forward journal changed before write')
+    updated = dict(entry)
+    advance_bundle(updated, next_step)
+    require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == updated,
+            'SSD forward journal changed after write')
+    verify_ssd_rollback_locks(descriptors)
+    return updated
+
+
+def publish_ssd_database_boundary(config, deps, public_der, entry, descriptors):
+    """Write the irreversible DATABASE boundary before any new DB operation.
+
+    The caller must be ready to reconcile the candidate forward. Keep both
+    writer flocks and the original inhibitor through durable publication;
+    no service may start inside this fence or inside this function.
+    """
+    require(type(entry) is dict and entry.get('step') == 'DEPLOY',
+            'SSD database boundary requires DEPLOY journal')
+    proof = verify_ssd_pre_database_recovery(config, deps, public_der, entry, descriptors)
+    root = Path(config['compose_project_dir'])
+    stage = root.parent / '.homecloud-updater' / entry['candidate']
+    with ssd_deployment_fence(config, deps, public_der, entry, descriptors, proof) as confirm:
+        require(ssd_rollback_layout(root, stage)[0] == 'CANDIDATE_ACTIVE',
+                'SSD database boundary requires active candidate deployment')
+        verify_bound_runtime_receipt(config, entry)
+        require(verify_ssd_pre_database_recovery(
+            config, deps, public_der, entry, descriptors) == proof,
+            'SSD database boundary proof changed')
+        confirm()
+        verify_bound_runtime_receipt(config, entry)
+        updated = advance_ssd_forward_journal(entry, 'DATABASE', descriptors)
+        confirm()
+        return updated
+
+
+def verify_ssd_forward_startup(config, deps, public_der, entry, descriptors, *,
+                               finalizing=False, retired=False):
+    """Match the current durable journal to exact signed forward authority."""
+    proof, _, _, _ = inspect_ssd_rollback_binding(
+        config, deps, public_der, entry, descriptors,
+        published=True, recovery=True, forward=True, finalizing=finalizing, retired=retired,
+    )
+    return proof
+
+
+def qualify_ssd_database_authority(config, deps, public_der, entry, descriptors):
+    """Revalidate the captured inhibition and existing PostgreSQL data directory."""
+    proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors)
+    candidate, _ = verify_local_deployment(config, deps, public_der)
+    previous, _ = read_installed_lock()
+    project, runtime_hash = verify_recovery_runtime(config, public_der, signed_updates=True)
+    require(candidate['manifest_sha256'] == entry['candidate']
+            and previous['manifest_sha256'] == entry['previous']
+            and runtime_hash == entry['candidate_runtime_sha256'],
+            'SSD database generation changed')
+    raw = read_upload_config_bytes(checkpoint_directory(entry['candidate']) / 'capture.json',
+                                   0o600, 4096)
+    require(hashlib.sha256(raw).hexdigest() == proof['capture_sha256'],
+            'SSD database capture changed')
+    capture = json.loads(raw, object_pairs_hook=unique_upload_json)
+    verify_ssd_restart_inhibitor(CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit',
+                                 capture['marker_identity'], running=False)
+    _, inventory, inventory_raw = read_upload_lifecycle_inventory()
+    receipt = proof['upload_contract']
+    require(hashlib.sha256(inventory_raw).hexdigest() == receipt['inventory_sha256'],
+            'SSD database storage inventory changed')
+    disk = inventory['ssd']
+    pgdata = Path(disk['data'])
+    require(read_runtime_values(config).get('SSD_DB_DIR') == str(pgdata)
+            and pgdata.is_absolute() and pgdata.resolve(strict=True) == pgdata,
+            'SSD database data path changed')
+    preflight = load_signed_module(config, candidate, 'preflight.py', directory='deploy/linux')
+    storage = load_ssd_restart_storage(config, candidate)
+    preflight['command'] = storage['upload_host_probe']
+    uid, gid = inventory['postgres_uid'], inventory['postgres_gid']
+    try:
+        storage['assert_no_restore_in_progress'](CONFIG_PATH.parent / 'maintenance')
+        preflight['check_disk'](disk, 'db')
+        preflight['check_gate_files']('db', disk, uid, gid, str(CONFIG_PATH.parent))
+        preflight['check_postgres_layout'](str(pgdata))
+    except (storage['StorageError'], preflight['Refusal']) as error:
+        raise Refusal('SSD database physical qualification refused') from error
+    with ExitStack() as stack:
+        fd = os.open(pgdata, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        require((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (uid, gid, 0o700)
+                and os.path.samestat(info, pgdata.lstat()), 'SSD database directory identity changed')
+        version_fd = os.open('PG_VERSION', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                             | os.O_CLOEXEC, dir_fd=fd)
+        stack.callback(os.close, version_fd)
+        version = os.fstat(version_fd)
+        require(stat.S_ISREG(version.st_mode) and version.st_nlink == 1
+                and version.st_dev == info.st_dev and version.st_uid == uid
+                and re.fullmatch(rb'[1-9][0-9]*(?:\.[0-9]+)?\n', os.read(version_fd, 32))
+                and os.path.samestat(info, pgdata.lstat()),
+                'SSD database is not an existing PostgreSQL cluster')
+    docker = docker_prefix(config)
+    original, original_image = capture['service_identities']['db']
+    for old_id, _ in capture['service_identities'].values():
+        require(type(old_id) is str and HASH.fullmatch(old_id),
+                'invalid SSD database captured container identity')
+        require(check_output(config, deps, docker + [
+            'ps', '--quiet', '--no-trunc', '--filter', 'id=' + old_id,
+        ], timeout=10) == '', 'captured service is still running at SSD database boundary')
+    return candidate, previous, project, receipt, (info.st_dev, info.st_ino, original, original_image)
+
+
+def inspect_bound_ssd_database(config, deps, entry, candidate, project, receipt, disk, *,
+                               allow_prepared_restart=False):
+    report = qualify_upload_runtime(
+        config, deps, candidate, project, roles=('db',), expected_receipt=receipt,
+        forward_database="prepare" if allow_prepared_restart else "reconcile",
+    )
+    require(report['manifest_sha256'] == entry['candidate']
+            and report['runtime_sha256'] == entry['candidate_runtime_sha256']
+            and report['project'] == project and report['upload'] == receipt
+            and set(report['containers']) == {'db'}, 'SSD database runtime report changed')
+    database = dict(report['containers']['db'])
+    state = database.pop('forward_state')
+    require(database['container_id'] != disk[2], 'captured original DB is not the candidate')
+    return state, database
+
+
+def ssd_forward_db_binding_path(entry):
+    return BASE_DIR / 'status' / ('ssd-forward-db-' + entry['candidate'] + '.json')
+
+
+def ssd_forward_db_binding_bytes(entry, project, disk, database):
+    return (canonical({'format': 'homecloud-ssd-forward-db-v1',
+                       'entry': dict(entry, step='DATABASE'),
+                       'project': project, 'disk': list(disk),
+                       'database': database}) + '\n').encode()
+
+
+def prepare_bound_ssd_database(config, deps, public_der, entry, descriptors):
+    """Create but do not start the candidate DB; never recreate a bound DB."""
+    require(type(entry) is dict and entry.get('step') == 'DATABASE',
+            'SSD database preparation requires durable DATABASE journal')
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    candidate, _, project, receipt, disk = authority
+    path = ssd_forward_db_binding_path(entry)
+    verify_deployment_parents(path)
+    argv = compose_command(config, upload_receipt=receipt)
+    docker = docker_prefix(config)
+    old_id, old_image = disk[2:]
+
+    def selected():
+        result = check_output(config, deps, argv + ['ps', '--all', '-q', 'db'], timeout=15)
+        require(not result or HASH.fullmatch(result), 'SSD database Compose selection ambiguous')
+        return result
+
+    def verify_unbound(expected):
+        require(not os.path.lexists(path), 'SSD database binding already exists')
+        require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+                == authority and selected() == expected, 'SSD database preparation authority changed')
+
+    present = selected()
+    verify_unbound(present)
+    if present in ('', old_id):
+        if present:
+            original = check_output(config, deps, docker + [
+                'container', 'inspect', '--format',
+                '{{.Id}}\n{{.Image}}\n{{.State.Status}} {{.State.Running}} '
+                '{{.State.Paused}} {{.State.Restarting}}', old_id,
+            ], timeout=15).splitlines()
+            require(original == [old_id, old_image, 'exited false false false'],
+                    'SSD database captured original is not the exact stopped container')
+        verify_unbound(present)
+        check_output(config, deps, argv + [
+            'up', '--no-start', '--no-build', '--pull', 'never', '--no-deps',
+            '--force-recreate' if present else '--no-recreate', 'db',
+        ], timeout=120)
+
+    state, database = inspect_bound_ssd_database(
+        config, deps, entry, candidate, project, receipt, disk, allow_prepared_restart=True)
+    require(state in ('created', 'created-armed'),
+            'SSD database preparation refuses a previously started container')
+    verify_unbound(database['container_id'])
+    if state == 'created-armed':
+        result = check_output(config, deps, docker + [
+            'update', '--restart=no', database['container_id'],
+        ], timeout=30)
+        require(result == database['container_id'], 'SSD database disarm identity mismatch')
+    require(inspect_bound_ssd_database(
+        config, deps, entry, candidate, project, receipt, disk) == ('created', database),
+        'SSD database preparation differs after disabling restarts')
+    verify_unbound(database['container_id'])
+    return database
+
+
+def reconcile_bound_ssd_database(config, deps, public_der, entry, descriptors):
+    """Start a qualified prepared DB or re-observe the same DB after restart.
+
+    Persist the exact Docker configuration and physical directory identity before
+    the first start. A lost response or unexpected container replacement must
+    not cause another start, a recreation, or a rollback.
+    """
+    require(type(entry) is dict and entry.get('step') == 'DATABASE',
+            'SSD database start requires durable DATABASE journal')
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    candidate, previous, project, receipt, disk = authority
+    state, database = inspect_bound_ssd_database(
+        config, deps, entry, candidate, project, receipt, disk)
+    path = ssd_forward_db_binding_path(entry)
+    verify_deployment_parents(path)
+    body = ssd_forward_db_binding_bytes(entry, project, disk, database)
+    if not os.path.lexists(path):
+        require(state == 'created', 'SSD database running without a durable binding')
+        publish_ssd_rollback_file(path, body)
+
+    def verify_binding():
+        verify_ssd_rollback_locks(descriptors)
+        require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
+                'SSD database journal changed')
+        require(read_upload_config_bytes(path, 0o600, 4096) == body,
+                'SSD database binding differs from the observed candidate')
+
+    verify_binding()
+    if state == 'created':
+        require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+                == authority and inspect_bound_ssd_database(
+                    config, deps, entry, candidate, project, receipt, disk) == ('created', database),
+                'SSD database startup identity changed before start')
+        verify_binding()
+        result = check_output(config, deps, docker_prefix(config) + [
+            'start', database['container_id'],
+        ], timeout=60)
+        require(result == database['container_id'], 'SSD database Docker start identity mismatch')
+        state = 'starting'
+    deadline = time.monotonic() + 300
+    while state != 'healthy':
+        verify_binding()
+        require(state == 'starting' and time.monotonic() < deadline,
+                'SSD database readiness deadline exceeded or unexpected state')
+        state, observed = inspect_bound_ssd_database(
+            config, deps, entry, candidate, project, receipt, disk)
+        require(observed == database, 'SSD database binding differs during readiness')
+        if state != 'healthy':
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+    compatibility = load_signed_module(config, candidate, 'update-compatibility.py')
+    require(callable(compatibility.get('check_applied_migrations')),
+            'SSD database candidate lacks migration inventory check')
+    check_applied_history(config, deps, compatibility, previous, upload_receipt=receipt,
+                          candidate_authority=candidate, database_container=database['container_id'])
+    require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+            == authority and inspect_bound_ssd_database(
+                config, deps, entry, candidate, project, receipt, disk) == ('healthy', database),
+            'SSD database qualification changed after reading migration history')
+    verify_binding()
+    return database
+
+
+def qualify_bound_ssd_backend_start(config, deps, public_der, entry, descriptors):
+    """Select the isolated candidate backend; return authority, never start it."""
+    require(type(entry) is dict and entry.get('step') == 'APPLICATION',
+            'SSD backend startup requires durable APPLICATION journal')
+    proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors)
+    candidate, _ = verify_local_deployment(config, deps, public_der)
+    require(candidate['manifest_sha256'] == entry['candidate'],
+            'SSD backend startup candidate deployment changed')
+    project, runtime_hash = verify_recovery_runtime(config, public_der, signed_updates=True)
+    require(runtime_hash == entry['candidate_runtime_sha256'],
+            'SSD backend startup runtime changed')
+    report = qualify_upload_runtime(
+        config, deps, candidate, project, roles=('backend',),
+        expected_receipt=proof['upload_contract'], prepared_backend=True,
+    )
+    require(report['manifest_sha256'] == entry['candidate']
+            and report['runtime_sha256'] == runtime_hash and report['project'] == project
+            and report['upload'] == proof['upload_contract']
+            and set(report['containers']) == {'backend'},
+            'SSD backend startup report differs from candidate')
+    capture_path = checkpoint_directory(entry['candidate']) / 'capture.json'
+    raw = read_upload_config_bytes(capture_path, 0o600, 4096)
+    require(hashlib.sha256(raw).hexdigest() == proof['capture_sha256'],
+            'SSD backend startup capture changed')
+    capture = json.loads(raw, object_pairs_hook=unique_upload_json)
+    require(verify_ssd_forward_startup(config, deps, public_der, entry, descriptors) == proof,
+            'SSD backend startup authority changed')
+    return {'container': dict(report['containers']['backend']),
+            'marker_identity': list(capture['marker_identity'])}
+
+
+@contextmanager
+def ssd_candidate_backend_start_window(config, deps, public_der, entry, descriptors):
+    """Expose the exact backend ID with a live lease for the checked caller.
+
+    This is not a general maintenance bypass. Do not mix with the stopped
+    writer-storage fence: the backend supervisor must acquire its own flock.
+    The caller must wait for healthy API and migration inventory before
+    leaving this window and must not start a different container on retry.
+    """
+    admission = qualify_bound_ssd_backend_start(config, deps, public_der, entry, descriptors)
+    container = admission['container']['container_id']
+    marker = CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit'
+    with ssd_backend_startup_lease(marker, admission['marker_identity'], container,
+                                   reclaim_pristine=True):
+        require(qualify_bound_ssd_backend_start(config, deps, public_der, entry, descriptors)
+                == admission, 'SSD prepared backend changed while issuing startup lease')
+        yield container
+        verify_ssd_rollback_locks(descriptors)
+        require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
+                'SSD backend startup journal changed before revocation')
+
+
+def start_bound_ssd_backend_once(config, deps, public_der, entry, descriptors, *,
+                                 expected_database=None, expected_backend=None):
+    """Start only the fresh candidate backend under its verified live lease.
+
+    Not a replay operation: a previously started container must be reconciled
+    by a separate reader of live state, never by starting it again. Keep the
+    grant through readiness and exact post-migration inventory checks. This
+    helper does not publish ingress or clear the maintenance inhibitor.
+    """
+    require(type(entry) is dict and entry.get('step') == 'APPLICATION',
+            'SSD backend start requires durable APPLICATION journal')
+    proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors)
+    candidate, _ = verify_local_deployment(config, deps, public_der)
+    require(candidate['manifest_sha256'] == entry['candidate'],
+            'SSD application deployment changed')
+    project, runtime_hash = verify_recovery_runtime(config, public_der, signed_updates=True)
+    require(runtime_hash == entry['candidate_runtime_sha256'],
+            'SSD application runtime changed')
+    receipt = proof['upload_contract']
+    before = qualify_upload_runtime(
+        config, deps, candidate, project, roles=('db',), expected_receipt=receipt)
+    require(before['manifest_sha256'] == entry['candidate']
+            and before['runtime_sha256'] == runtime_hash and before['project'] == project
+            and before['upload'] == receipt and set(before['containers']) == {'db'},
+            'SSD application database admission changed')
+    if expected_database is not None:
+        require(before['containers']['db'] == expected_database,
+                'SSD application cannot start against a different database')
+    compatibility = load_signed_module(config, candidate, 'update-compatibility.py')
+    require(callable(compatibility.get('check_applied_migrations')),
+            'SSD application candidate lacks migration inventory check')
+
+    with ssd_candidate_backend_start_window(config, deps, public_der, entry, descriptors) as container:
+        if expected_backend is not None:
+            require(container == expected_backend['container_id']
+                    and qualify_bound_ssd_backend_start(config, deps, public_der, entry, descriptors)
+                        ['container'] == expected_backend, 'SSD forward backend differs from its binding')
+        if expected_database is not None:
+            require(qualify_upload_runtime(
+                config, deps, candidate, project, roles=('db',), expected_receipt=receipt)
+                == before, 'bound database changed while issuing startup lease')
+        docker = docker_prefix(config)
+        deadline = time.monotonic() + 300
+        result = check_output(config, deps, docker + ['start', container], timeout=60)
+        require(result == container, 'SSD backend Docker start identity mismatch')
+        while True:
+            verify_ssd_rollback_locks(descriptors)
+            require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
+                    'SSD backend journal changed during startup')
+            require(time.monotonic() < deadline, 'SSD backend readiness deadline exceeded')
+            state = check_output(config, deps, docker + [
+                'container', 'inspect', '--format',
+                '{{.Id}}\n{{.State.Status}} {{.State.Health.Status}} '
+                '{{.State.Restarting}} {{.State.Paused}}', container,
+            ], timeout=10).splitlines()
+            if state == [container, 'running healthy false false']:
+                break
+            require(state == [container, 'running starting false false'],
+                    'SSD backend startup failed or identity changed')
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        healthy = qualify_upload_runtime(
+            config, deps, candidate, project, roles=('db', 'backend'), expected_receipt=receipt)
+        require(healthy['manifest_sha256'] == entry['candidate']
+                and healthy['runtime_sha256'] == runtime_hash and healthy['project'] == project
+                and healthy['upload'] == receipt and set(healthy['containers']) == {'db', 'backend'}
+                and healthy['containers']['db'] == before['containers']['db']
+                and healthy['containers']['backend']['container_id'] == container,
+                'SSD readiness does not match the authorized database and backend')
+        exact = {} if expected_database is None else {
+            'candidate_authority': candidate, 'database_container': expected_database['container_id'],
+        }
+        check_applied_history(config, deps, compatibility, candidate, upload_receipt=receipt, **exact)
+        if expected_database is not None:
+            require(qualify_upload_runtime(config, deps, candidate, project, roles=('db', 'backend'),
+                                           expected_receipt=receipt) == healthy,
+                    'bound database/backend changed while reading migrations')
+        require(verify_ssd_forward_startup(config, deps, public_der, entry, descriptors) == proof,
+                'SSD backend startup authority changed after migrations')
+        return healthy['containers']
+
+
+def start_ssd_application_with_bound_database(config, deps, public_der, entry, descriptors, *,
+                                               expected_backend=None):
+    """Use only the database durably confirmed by DATABASE for a fresh backend."""
+    require(type(entry) is dict and entry.get('step') == 'APPLICATION',
+            'SSD database handoff requires durable APPLICATION journal')
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    candidate, _, project, receipt, disk = authority
+    state, database = inspect_bound_ssd_database(
+        config, deps, entry, candidate, project, receipt, disk)
+    path = ssd_forward_db_binding_path(entry)
+    verify_deployment_parents(path)
+    body = ssd_forward_db_binding_bytes(entry, project, disk, database)
+    require(state == 'healthy' and read_upload_config_bytes(path, 0o600, 4096) == body,
+            'SSD application database binding differs from the DATABASE receipt')
+    expected = {} if expected_backend is None else {'expected_backend': expected_backend}
+    result = start_bound_ssd_backend_once(
+        config, deps, public_der, entry, descriptors, expected_database=database, **expected)
+    require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+            == authority and inspect_bound_ssd_database(
+                config, deps, entry, candidate, project, receipt, disk) == ('healthy', database)
+            and read_upload_config_bytes(path, 0o600, 4096) == body and result['db'] == database,
+            'SSD application database identity changed after backend startup')
+    return result
+
+
+def drive_ssd_forward_startup(config, deps, public_der, entry, descriptors, reconcile):
+    """Drive recorded phases with trusted, idempotent reconciliations.
+
+    Each adapter must inspect the exact candidate before acting and return
+    True only after verification, including when a previous run already
+    completed its side effect. A journal phase is not proof of that side
+    effect: recovery re-enters the current phase, never the preceding one.
+    COMPLETE records startup qualification only. Publication, installed-lock
+    changes and inhibitor removal are a separate finalization.
+    """
+    require(type(entry) is dict and entry.get('step') in SSD_FORWARD_PHASES
+            and type(reconcile) is dict and set(reconcile) == set(SSD_FORWARD_PHASES[:-1])
+            and all(callable(action) for action in reconcile.values()),
+            'invalid SSD forward reconciliation contract')
+    current = dict(entry)
+    for phase in SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(current['step']):]:
+        require(current['step'] == phase, 'SSD forward phase changed')
+        proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
+        if phase == 'COMPLETE':
+            return current
+        require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
+                'SSD forward phase not confirmed: ' + phase)
+        require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
+                'SSD forward authority changed during phase: ' + phase)
+        current = advance_ssd_forward_journal(
+            current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
+    raise Refusal('SSD forward transaction ended without COMPLETE')
+
+
+def drive_ssd_forward_with_database(config, deps, public_der, entry, descriptors, *,
+                                    application, ingress):
+    """Use the concrete DB adapter and explicitly supplied later-phase adapters.
+
+    The install/resume entry points must not use this until application,
+    ingress and durable finalization are all qualified.
+    """
+    def database(current, _proof):
+        if not os.path.lexists(ssd_forward_db_binding_path(current)):
+            prepare_bound_ssd_database(config, deps, public_der, current, descriptors)
+        return bool(reconcile_bound_ssd_database(config, deps, public_der, current, descriptors))
+
+    return drive_ssd_forward_startup(config, deps, public_der, entry, descriptors, {
+        'DATABASE': database,
+        'APPLICATION': application,
+        'INGRESS': ingress,
+    })
+
+
+SSD_APP_ROLES = ('preview-worker', 'backend', 'frontend')
+
+
+def ssd_forward_role_path(entry, role):
+    require(role in (*SSD_APP_ROLES, 'ingress'), 'invalid SSD forward role')
+    return BASE_DIR / 'status' / ('ssd-forward-' + role + '-' + entry['candidate'] + '.json')
+
+
+def ssd_forward_role_bytes(entry, role, project, service):
+    return (canonical({'format': 'homecloud-ssd-forward-service-v1',
+                       'entry': dict(entry, step='INGRESS' if role == 'ingress' else 'APPLICATION'),
+                       'project': project, 'role': role, 'service': service}) + '\n').encode()
+
+
+def inspect_bound_ssd_service(config, deps, entry, authority, role, *, mode='reconcile'):
+    candidate, _, project, receipt, _ = authority
+    report = qualify_upload_runtime(
+        config, deps, candidate, project, roles=(role,), expected_receipt=receipt,
+        forward_service=mode,
+    )
+    require(report['manifest_sha256'] == entry['candidate']
+            and report['runtime_sha256'] == entry['candidate_runtime_sha256']
+            and report['project'] == project and report['upload'] == receipt
+            and set(report['containers']) == {role}, 'SSD forward service runtime changed')
+    service = dict(report['containers'][role])
+    return service.pop('forward_state'), service
+
+
+def prepare_bound_ssd_service(config, deps, public_der, entry, descriptors, role, authority):
+    candidate, _, _, upload, _ = authority
+    proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors)
+    capture_raw = read_upload_config_bytes(checkpoint_directory(entry['candidate']) / 'capture.json',
+                                           0o600, 4096)
+    require(hashlib.sha256(capture_raw).hexdigest() == proof['capture_sha256'],
+            'SSD forward service capture changed')
+    old = json.loads(capture_raw, object_pairs_hook=unique_upload_json)['service_identities'].get(role)
+    path = ssd_forward_role_path(entry, role)
+    verify_deployment_parents(path)
+    argv = compose_command(config, upload_receipt=upload)
+    docker = docker_prefix(config)
+
+    def selected():
+        result = check_output(config, deps, argv + ['ps', '--all', '-q', role], timeout=15)
+        require(not result or HASH.fullmatch(result), 'SSD forward Compose selection ambiguous')
+        return result
+
+    def confirm(expected):
+        require(not os.path.lexists(path), 'SSD forward service already bound')
+        require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+                == authority and selected() == expected, 'SSD forward preparation authority changed')
+
+    present = selected()
+    confirm(present)
+    if not present or (old and present == old[0]):
+        if present:
+            original = check_output(config, deps, docker + [
+                'container', 'inspect', '--format',
+                '{{.Id}}\n{{.Image}}\n{{.State.Status}} {{.State.Running}} '
+                '{{.State.Paused}} {{.State.Restarting}}', present,
+            ], timeout=15).splitlines()
+            require(original == [*old, 'exited false false false'],
+                    'SSD forward original is not the exact stopped service')
+        confirm(present)
+        check_output(config, deps, argv + [
+            'up', '--no-start', '--no-build', '--pull', 'never', '--no-deps',
+            '--force-recreate' if present else '--no-recreate', role,
+        ], timeout=120)
+    state, service = inspect_bound_ssd_service(config, deps, entry, authority, role, mode='prepare')
+    require(state in ('created', 'created-armed') and (not old or old[0] != service['container_id']),
+            'SSD forward service must be new and never started')
+    confirm(service['container_id'])
+    if state == 'created-armed':
+        result = check_output(config, deps, docker + [
+            'update', '--restart=no', service['container_id'],
+        ], timeout=30)
+        require(result == service['container_id'], 'SSD forward service disarm identity mismatch')
+    require(inspect_bound_ssd_service(config, deps, entry, authority, role) == ('created', service),
+            'SSD forward preparation differs after disabling restarts')
+    confirm(service['container_id'])
+    return service
+
+
+def reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role):
+    require(type(entry) is dict and ((entry.get('step') == 'APPLICATION' and role in SSD_APP_ROLES)
+            or (entry.get('step') == 'INGRESS' and role == 'ingress')),
+            'SSD forward service phase does not permit this role')
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    _, _, project, _, _ = authority
+    path = ssd_forward_role_path(entry, role)
+    verify_deployment_parents(path)
+    if not os.path.lexists(path):
+        prepare_bound_ssd_service(config, deps, public_der, entry, descriptors, role, authority)
+    state, service = inspect_bound_ssd_service(config, deps, entry, authority, role)
+    body = ssd_forward_role_bytes(entry, role, project, service)
+    if not os.path.lexists(path):
+        require(state == 'created', 'SSD forward service started without a durable binding')
+        publish_ssd_rollback_file(path, body)
+
+    def confirm():
+        verify_ssd_rollback_locks(descriptors)
+        require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
+                'SSD forward service journal changed')
+        require(read_upload_config_bytes(path, 0o600, 4096) == body,
+                'SSD forward service binding differs')
+
+    confirm()
+    if state == 'created':
+        require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+                == authority and inspect_bound_ssd_service(config, deps, entry, authority, role)
+                == ('created', service), 'SSD forward service changed before start')
+        confirm()
+        if role == 'backend':
+            report = start_ssd_application_with_bound_database(
+                config, deps, public_der, entry, descriptors, expected_backend=service)
+            require(report['backend'] == service, 'SSD forward backend start changed binding')
+        else:
+            result = check_output(config, deps, docker_prefix(config) + [
+                'start', service['container_id'],
+            ], timeout=60)
+            require(result == service['container_id'], 'SSD forward Docker start identity mismatch')
+        state = 'starting'
+    deadline = time.monotonic() + 300
+    while state != 'healthy':
+        confirm()
+        require(state == 'starting' and time.monotonic() < deadline,
+                'SSD forward service startup deadline exceeded or unexpected state')
+        state, observed = inspect_bound_ssd_service(config, deps, entry, authority, role)
+        require(observed == service, 'SSD forward service identity changed during startup')
+        if state != 'healthy':
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors) == authority
+            and inspect_bound_ssd_service(config, deps, entry, authority, role) == ('healthy', service),
+            'SSD forward service changed after readiness')
+    confirm()
+    return service
+
+
+def ssd_candidate_app_roles(config, deps, authority):
+    _, _, project, upload, _ = authority
+    argv = compose_command(config, upload_receipt=upload)
+    rendered = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
+    require(type(rendered) is dict and rendered.get('name') == project
+            and type(rendered.get('services')) is dict, 'invalid SSD forward project')
+    roles = set(rendered['services'])
+    base = {'db', 'backend', 'frontend', 'ingress'}
+    require(roles in (base, base | {'preview-worker'}), 'invalid SSD forward service topology')
+    return tuple(role for role in SSD_APP_ROLES if role in roles)
+
+
+def verify_ssd_application_ready(config, deps, public_der, entry, descriptors):
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    candidate, _, project, upload, disk = authority
+    state, database = inspect_bound_ssd_database(config, deps, entry, candidate, project, upload, disk)
+    require(state == 'healthy' and read_upload_config_bytes(
+        ssd_forward_db_binding_path(entry), 0o600, 4096) ==
+        ssd_forward_db_binding_bytes(entry, project, disk, database),
+        'SSD forward application database does not match the DATABASE binding')
+    services = {'db': database}
+
+    def observe(role):
+        state, service = inspect_bound_ssd_service(config, deps, entry, authority, role)
+        require(state == 'healthy' and read_upload_config_bytes(
+            ssd_forward_role_path(entry, role), 0o600, 4096) ==
+            ssd_forward_role_bytes(entry, role, project, service),
+            'SSD forward application service does not match its durable binding: ' + role)
+        return service
+
+    roles = ssd_candidate_app_roles(config, deps, authority)
+    for role in roles:
+        services[role] = observe(role)
+    compatibility = load_signed_module(config, candidate, 'update-compatibility.py')
+    require(callable(compatibility.get('check_applied_migrations')),
+            'SSD forward application lacks signed migration inventory check')
+    check_applied_history(config, deps, compatibility, candidate, upload_receipt=upload,
+                          candidate_authority=candidate, database_container=database['container_id'])
+    require(qualify_ssd_database_authority(config, deps, public_der, entry, descriptors) == authority
+            and inspect_bound_ssd_database(config, deps, entry, candidate, project, upload, disk)
+                == ('healthy', database)
+            and all(observe(role) == services[role] for role in roles),
+            'SSD forward application changed while checking migrations')
+    return services
+
+
+def reconcile_ssd_forward_application(config, deps, public_der, entry, descriptors):
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    roles = ssd_candidate_app_roles(config, deps, authority)
+    for role in roles:
+        reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
+    return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
+
+
+def reconcile_ssd_forward_ingress(config, deps, public_der, entry, descriptors):
+    before = verify_ssd_application_ready(config, deps, public_der, entry, descriptors)
+    ingress = reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, 'ingress')
+    smoke_https(config, deps)
+    authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+    require(verify_ssd_application_ready(config, deps, public_der, entry, descriptors) == before
+            and inspect_bound_ssd_service(config, deps, entry, authority, 'ingress')
+                == ('healthy', ingress), 'SSD forward ingress changed during HTTPS qualification')
+    return True
+
+
+def drive_ssd_candidate_to_completion(config, deps, public_der, entry, descriptors):
+    """Qualification-only forward driver: COMPLETE is not installation."""
+    def application(current, _):
+        return reconcile_ssd_forward_application(config, deps, public_der, current, descriptors)
+
+    def ingress(current, _):
+        return reconcile_ssd_forward_ingress(config, deps, public_der, current, descriptors)
+
+    return drive_ssd_forward_with_database(
+        config, deps, public_der, entry, descriptors, application=application, ingress=ingress)
+
+
+def ssd_terminal_receipt_path(entry):
+    return BASE_DIR / 'status' / ('ssd-forward-final-' + entry['candidate'] + '.json')
+
+
+def ssd_retired_journal_path(entry):
+    return BASE_DIR / 'status' / ('ssd-forward-completed-' + entry['candidate'] + '.json')
+
+
+def qualify_ssd_terminal_state(config, deps, public_der, entry, descriptors, *, retired, published):
+    """Match live services and both signed generations to the completed journal."""
+    proof = verify_ssd_forward_startup(config, deps, public_der, entry, descriptors,
+                                       finalizing=published, retired=retired)
+    candidate, payload = verify_local_deployment(config, deps, public_der)
+    root = Path(config['compose_project_dir'])
+    stage = root.parent / '.homecloud-updater' / entry['candidate']
+    old_config = dict(config, compose_project_dir=str(stage / 'previous'),
+                      runtime_env=str(stage / ROLLBACK_RUNTIME))
+    previous, old_payload = verify_local_deployment(old_config, deps, public_der)
+    project, runtime_hash = verify_recovery_runtime(config, public_der, signed_updates=True)
+    require(candidate['manifest_sha256'] == entry['candidate']
+            and previous['manifest_sha256'] == entry['previous']
+            and runtime_hash == entry['candidate_runtime_sha256'],
+            'SSD terminal signed generation changed')
+    upload = proof['upload_contract']
+    raw = read_upload_config_bytes(checkpoint_directory(entry['candidate']) / 'capture.json',
+                                   0o600, 4096)
+    require(hashlib.sha256(raw).hexdigest() == proof['capture_sha256'],
+            'SSD terminal capture changed')
+    capture = json.loads(raw, object_pairs_hook=unique_upload_json)
+    marker = capture['marker_identity']
+    if not published:
+        verify_ssd_application_ready(config, deps, public_der, entry, descriptors)
+        authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
+        observed, _ = inspect_bound_ssd_service(config, deps, entry, authority, 'ingress')
+        require(observed == 'healthy', 'SSD terminal ingress is not qualified')
+
+    def visible():
+        report = qualify_upload_runtime(config, deps, candidate, project, expected_receipt=upload)
+        require(report['manifest_sha256'] == entry['candidate'] and report['runtime_sha256'] == runtime_hash
+                and report['project'] == project and report['upload'] == upload,
+                'SSD terminal live runtime changed')
+        return report['containers']
+
+    services = visible()
+    _, inventory, inventory_raw = read_upload_lifecycle_inventory()
+    pgdata = Path(inventory['ssd']['data'])
+    observed = pgdata.lstat()
+    require(hashlib.sha256(inventory_raw).hexdigest() == upload['inventory_sha256']
+            and pgdata.resolve(strict=True) == pgdata and stat.S_ISDIR(observed.st_mode),
+            'SSD terminal database location changed')
+    disk = (observed.st_dev, observed.st_ino, *capture['service_identities']['db'])
+    require(read_upload_config_bytes(ssd_forward_db_binding_path(entry), 0o600, 4096)
+            == ssd_forward_db_binding_bytes(entry, project, disk, services['db']),
+            'SSD terminal database differs from its forward binding')
+    for role, service in services.items():
+        if role != 'db':
+            require(read_upload_config_bytes(ssd_forward_role_path(entry, role), 0o600, 4096)
+                    == ssd_forward_role_bytes(entry, role, project, service),
+                    'SSD terminal service differs from its forward binding: ' + role)
+    compatibility = load_signed_module(config, candidate, 'update-compatibility.py')
+    require(callable(compatibility.get('check_applied_migrations')),
+            'SSD terminal lacks signed migration inventory check')
+    check_applied_history(config, deps, compatibility, candidate, upload_receipt=upload,
+                          candidate_authority=candidate, database_container=services['db']['container_id'])
+    smoke_https(config, deps)
+    require(visible() == services and os.path.samestat(observed, pgdata.lstat())
+            and verify_ssd_forward_startup(config, deps, public_der, entry, descriptors,
+                                           finalizing=published, retired=retired) == proof,
+            'SSD terminal authority changed during qualification')
+    return ({'format': 'homecloud-ssd-terminal-v1', 'entry': entry, 'project': project,
+             'services': services, 'marker': marker, 'upload_contract': upload,
+             'candidate_payload_sha256': hashlib.sha256(payload).hexdigest(),
+             'proof_sha256': hashlib.sha256(canonical(proof).encode()).hexdigest()},
+            payload, previous, candidate, old_payload)
+
+
+def restore_ssd_terminal_restart_policies(config, deps, binding, candidate):
+    """Only restore policies from the signed Compose model, never recreate."""
+    project = binding['project']
+    upload = binding['upload_contract']
+    services = binding['services']
+    docker = docker_prefix(config)
+    argv = compose_command(config, upload_receipt=upload)
+    rendered = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
+    require(type(rendered) is dict and rendered.get('name') == project
+            and type(rendered.get('services')) is dict
+            and set(rendered['services']) == set(services), 'SSD terminal restart topology changed')
+
+    def verify():
+        require(qualify_upload_runtime(config, deps, candidate, project, expected_receipt=upload)
+                ['containers'] == services, 'SSD terminal restart container identity changed')
+
+    def read_policy(container):
+        return json.loads(check_output(config, deps, docker + [
+            'container', 'inspect', '--format', '{{json .HostConfig.RestartPolicy}}', container,
+        ], timeout=15))
+
+    for role in ('db', *SSD_APP_ROLES, 'ingress'):
+        if role not in services:
+            continue
+        service = services[role]
+        container = service['container_id']
+        desired = rendered['services'][role].get('restart', 'no')
+        require(desired in ('no', 'unless-stopped') and (role != 'preview-worker' or desired == 'no'),
+                'unqualified SSD terminal restart policy')
+        expected = {'Name': desired, 'MaximumRetryCount': 0}
+        verify()
+        actual = read_policy(container)
+        if actual != expected:
+            require(actual == {'Name': 'no', 'MaximumRetryCount': 0},
+                    'foreign SSD terminal restart policy')
+            result = check_output(config, deps, docker + [
+                'update', '--restart=' + desired, container,
+            ], timeout=30)
+            require(result == container and read_policy(container) == expected,
+                    'SSD terminal restart policy publication failed')
+    verify()
+
+
+def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
+    """Replay terminal writes, without making install/resume operational.
+
+    COMPLETE proves startup, not installation. Persist the finalization
+    authority before changing the lock or lifting the inhibitor. Keep the
+    retired journal and receipt as evidence; never erase the rollback kit.
+    """
+    ssd_rollback_entry_keys(entry, published=True, recovery=True, dispatch_only=True)
+    require(entry['step'] == 'COMPLETE', 'SSD terminal finalization requires COMPLETE')
+    verify_ssd_rollback_locks(descriptors)
+    terminal = ssd_terminal_receipt_path(entry)
+    retired_path = ssd_retired_journal_path(entry)
+    status_path = BASE_DIR / 'status' / 'current.json'
+    for path in (terminal, retired_path, status_path):
+        verify_deployment_parents(path)
+    active = journal_exists()
+    retired = os.path.lexists(retired_path)
+    published = os.path.lexists(terminal)
+    require((active ^ retired) and (not retired or published),
+            'SSD terminal journal authority ambiguous')
+    record = read_upload_config_bytes(journal_path() if active else retired_path, 0o600, 16384)
+    require(json.loads(record, object_pairs_hook=unique_upload_json) == entry,
+            'SSD terminal journal differs')
+    if not os.path.lexists(checkpoint_intent()):
+        # After retirement there is no permission to mutate a newer installation.
+        require(retired, 'SSD terminal checkpoint intent disappeared before retirement')
+        receipt = json.loads(read_upload_config_bytes(terminal, 0o600, 16384),
+                             object_pairs_hook=unique_upload_json)
+        current, current_payload = verify_local_deployment(config, deps, public_der)
+        status = read_json_root(status_path, 0o640, GID, 4096)
+        require(receipt.get('entry') == entry and current['manifest_sha256'] == entry['candidate']
+                and receipt.get('candidate_payload_sha256') == hashlib.sha256(current_payload).hexdigest()
+                and read_installed_lock() == (current, current_payload)
+                and status.get('manifestSha256') == entry['candidate']
+                and status.get('status') == 'INSTALLED' and status.get('phase') == 'COMPLETE',
+                'SSD historical terminal receipt does not match installed generation')
+        return True
+
+    binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
+        config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    marker = CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit'
+    body = (canonical(binding) + '\n').encode()
+    original_result = (previous, old_payload)
+    candidate_result = (candidate, payload)
+
+    def verify_journal():
+        verify_ssd_rollback_locks(descriptors)
+        require(journal_exists() is active and os.path.lexists(retired_path) is retired
+                and read_upload_config_bytes(journal_path() if active else retired_path, 0o600, 16384)
+                    == record, 'SSD terminal journal changed')
+        intent, _ = read_checkpoint_intent()
+        require(intent['candidate'] == entry['candidate'] and intent['previous'] == entry['previous'],
+                'SSD terminal checkpoint intent changed')
+
+    def current_status():
+        if not os.path.lexists(status_path):
+            return {}
+        status = read_json_root(status_path, 0o640, GID, 4096)
+        require(status.get('format') == STATUS_FORMAT
+                and status.get('manifestSha256') == entry['candidate'],
+                'foreign SSD terminal status')
+        return status
+
+    verify_journal()
+    current_status()
+    installed = read_installed_lock()
+    if not published:
+        require(installed == original_result and not retired,
+                'SSD terminal receipt required before installed lock changes')
+        verify_ssd_restart_inhibitor(marker, binding['marker'], running=False)
+        publish_ssd_rollback_file(terminal, body)
+    require(read_upload_config_bytes(terminal, 0o600, 16384) == body,
+            'SSD terminal receipt differs')
+    if os.path.lexists(marker):
+        verify_ssd_restart_inhibitor(marker, binding['marker'], running=False)
+    else:
+        require(published and installed == candidate_result,
+                'SSD terminal inhibitor disappeared before candidate binding')
+    if installed == original_result:
+        verify_journal()
+        write_installed_lock(payload)
+    require(read_installed_lock() == candidate_result, 'SSD terminal candidate lock not durable')
+
+    if os.path.lexists(marker):
+        verify_journal()
+        verify_ssd_restart_inhibitor(marker, binding['marker'], running=False)
+        marker.unlink()
+        fsync_dir(marker.parent)
+    verify_ssd_restart_inhibitor(marker, binding['marker'], running=True)
+    restore_ssd_terminal_restart_policies(config, deps, binding, candidate)
+    verify_journal()
+    require(read_upload_config_bytes(terminal, 0o600, 16384) == body
+            and read_installed_lock() == candidate_result, 'SSD terminal binding changed')
+    status = current_status()
+    if (status.get('status'), status.get('phase')) != ('INSTALLED', 'COMPLETE'):
+        require(active, 'SSD terminal status missing after journal retirement')
+        publish_status(entry['candidate'], 'INSTALLED', 'COMPLETE', deps)
+    status = current_status()
+    require((status.get('status'), status.get('phase')) == ('INSTALLED', 'COMPLETE'),
+            'SSD terminal status not durable')
+    verify_journal()
+    if active:
+        os.rename(journal_path(), retired_path)
+        fsync_dir(retired_path.parent)
+    require(not journal_exists() and read_upload_config_bytes(retired_path, 0o600, 16384) == record,
+            'SSD terminal journal retirement differs')
+    clear_checkpoint_intent()
+    require(not os.path.lexists(checkpoint_intent()), 'SSD terminal checkpoint retirement failed')
+    return True
+
+
+def execute_bound_ssd_forward_transaction(config, deps, public_der, identity, descriptors):
+    """Exercise all concrete forward stages on a qualified, isolated instance.
+
+    This is not an install/resume entry point. Production SSD ON stays closed
+    until real Docker and disk crash tests qualify the exact signed worker
+    and the permanent launcher's terminal handoff together.
+    """
+    require(type(identity) is str and HASH.fullmatch(identity), 'invalid SSD transaction identity')
+    verify_ssd_rollback_locks(descriptors)
+    if journal_exists():
+        entry = read_bundle_journal(ssd_recovery=True, dispatch_only=True)
+    else:
+        retired = ssd_retired_journal_path({'candidate': identity})
+        verify_deployment_parents(retired)
+        entry = json.loads(read_upload_config_bytes(retired, 0o600, 16384),
+                           object_pairs_hook=unique_upload_json)
+        require(type(entry) is dict and entry.get('step') == 'COMPLETE',
+                'SSD retired transaction is not COMPLETE')
+    ssd_rollback_entry_keys(entry, published=True, recovery=True, dispatch_only=True)
+    require(entry['candidate'] == identity and entry['step'] != 'ROLLBACK_DEPLOY',
+            'SSD forward driver refuses foreign or rolling-back transaction')
+    if not os.path.lexists(ssd_terminal_receipt_path(entry)):
+        if entry['step'] == 'DEPLOY':
+            entry = transition_ssd_pre_database_deployment(
+                config, deps, public_der, entry, descriptors)
+            entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
+        entry = drive_ssd_candidate_to_completion(config, deps, public_der, entry, descriptors)
+    return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
 
 
 def qualify_ssd_rollback_restart(config, deps, public_der, entry, descriptors, *, running=False):
@@ -7680,12 +8784,28 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
 
 
 def qualify_upload_runtime(config, deps, installed, project, *,
-                           roles=None, expected_receipt=None):
+                           roles=None, expected_receipt=None, prepared_backend=False,
+                           forward_database=None, forward_service=None):
     """Read-only runtime evidence; caller must hold a verified installed lock.
 
     This is not a recovery or update admission and does not probe kernel binds.
     No receipt is persisted and the operational SSD ON barrier stays in force.
     """
+    require(type(prepared_backend) is bool and (not prepared_backend or (
+        type(roles) in (tuple, list) and tuple(roles) == ('backend',)
+        and type(expected_receipt) is dict and expected_receipt.get('mode') == 'on')),
+        'prepared backend inspection requires a bound SSD ON receipt')
+    require(forward_database is None or (
+        forward_database in ("prepare", "reconcile") and
+        not prepared_backend and roles in (('db',), ['db'])
+        and type(expected_receipt) is dict and expected_receipt.get('mode') == 'on'),
+        'forward DB inspection requires a bound SSD ON receipt')
+    require(forward_service is None or (
+        forward_service in ('prepare', 'reconcile') and forward_database is None
+        and not prepared_backend and type(roles) in (tuple, list) and len(roles) == 1
+        and roles[0] in (*SSD_APP_ROLES, 'ingress')
+        and type(expected_receipt) is dict and expected_receipt.get('mode') == 'on'),
+        'invalid SSD forward service inspection bound SSD ON receipt')
     root = Path(config['compose_project_dir'])
     require(root.is_absolute() and str(root) == config['compose_project_dir']
             and root.resolve(strict=True) == root and root.is_dir(),
@@ -7704,7 +8824,10 @@ def qualify_upload_runtime(config, deps, installed, project, *,
     require(parse_runtime_values(raw).get('COMPOSE_PROJECT_NAME') == project,
             'upload runtime project mismatch')
     evidence = _inspect_recovery_services(
-        config, deps, installed, project, roles, upload_receipt=receipt)
+        config, deps, installed, project, roles, upload_receipt=receipt,
+        **({"prepared_backend": True} if prepared_backend else {}),
+        **({"forward_database": forward_database} if forward_database else {}),
+        **({"forward_service": forward_service} if forward_service else {}))
     require(read_upload_lifecycle_contract(config, installed) == receipt
             and read_deployment_file(env_path(config), 0o600) == raw,
             'upload runtime authority changed during inspection')
@@ -7713,7 +8836,8 @@ def qualify_upload_runtime(config, deps, installed, project, *,
             'project': project, 'upload': receipt, 'containers': evidence}
 
 
-def verify_upload_container_env(config, deps, docker, role, container, service):
+def verify_upload_container_env(config, deps, docker, role, container, service, *,
+                                prepared_backend=False):
     """Inspect SSD variables only; never return the container's secret env."""
     expected = service.get('environment', {})
     require(type(expected) is dict, 'invalid upload runtime environment contract')
@@ -7723,6 +8847,19 @@ def verify_upload_container_env(config, deps, docker, role, container, service):
         'container', 'inspect', '--format', '{{json .Config.Env}}', container]))
     require(type(entries) is list and all(type(item) is str for item in entries),
             'invalid actual upload runtime environment: ' + role)
+    if prepared_backend:
+        declared = service.get('environment', {})
+        runtime = {}
+        for item in entries:
+            key, separator, value = item.partition('=')
+            require(separator and key and key not in runtime,
+                    'invalid prepared backend startup environment')
+            runtime[key] = value
+        require(all(runtime.get(key) == value for key, value in declared.items())
+                and not (set(runtime) & {
+                    'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
+                    'HOMECLOUD_ROOT_FENCE_FD', 'HOMECLOUD_MAINTENANCE_REQUIRED',
+                }), 'prepared backend startup environment does not match signed Compose')
     actual = {}
     for item in entries:
         key, separator, value = item.partition('=')
@@ -7733,10 +8870,115 @@ def verify_upload_container_env(config, deps, docker, role, container, service):
     require(actual == expected, 'actual upload environment mismatch: ' + role)
 
 
+def verify_prepared_ssd_backend_state(config, deps, docker, container):
+    """Qualify exact command, identity, zero previous starts and restart=no."""
+    template = '\n'.join('{{json .' + field + '}}' for field in (
+        'Id', 'Config.Hostname', 'Config.User', 'Config.Entrypoint', 'Config.Cmd',
+        'HostConfig.RestartPolicy', 'HostConfig.Privileged', 'RestartCount',
+        'State.Status', 'State.Running', 'State.Paused', 'State.Restarting',
+        'State.Dead', 'State.Pid', 'State.StartedAt',
+    ))
+    lines = check_output(config, deps, docker + [
+        'container', 'inspect', '--format', template, container,
+    ]).splitlines()
+    try:
+        values = [json.loads(line) for line in lines]
+    except (ValueError, RecursionError) as error:
+        raise Refusal('invalid prepared backend inspection') from error
+    require(len(values) == 15, 'incomplete prepared backend inspection')
+    expected = [
+        container, container[:12], '1001:65533',
+        ['sh', '/run/homecloud/startup-gate.sh', 'backend'], ['node', 'dist/main.js'],
+        {'Name': 'no', 'MaximumRetryCount': 0}, False, 0,
+        'created', False, False, False, False, 0,
+    ]
+    require(type(values[7]) is int and type(values[13]) is int
+            and all(type(values[index]) is bool for index in (6, 9, 10, 11, 12))
+            and type(values[5]) is dict and type(values[5].get('MaximumRetryCount')) is int
+            and values[:14] == expected
+            and type(values[14]) is str
+            and re.fullmatch(r'0001-01-01T00:00:00(?:\.0+)?Z', values[14]),
+            'prepared SSD backend is not the exact never-started nonrestarting container')
+
+
+def verify_ssd_forward_db_state(config, deps, docker, container, *, allow_prepared_restart=False):
+    return verify_ssd_forward_service_state(
+        config, deps, docker, container, 'db', allow_prepared_restart=allow_prepared_restart)
+
+
+def verify_ssd_forward_service_state(config, deps, docker, container, role, *,
+                                     allow_prepared_restart=False):
+    """Accept only never-started or uninterrupted running candidates."""
+    require(role in ('db', *SSD_APP_ROLES, 'ingress'), 'invalid SSD process role')
+    template = '\n'.join('{{json .' + field + '}}' for field in (
+        'Id', 'Config.Entrypoint', 'Config.Cmd', 'HostConfig.RestartPolicy',
+        'HostConfig.Privileged', 'RestartCount', 'State',
+    ))
+    lines = check_output(config, deps, docker + [
+        'container', 'inspect', '--format', template, container,
+    ], timeout=10).splitlines()
+    try:
+        identity, entrypoint, command, restart, privileged, count, state = [
+            json.loads(line) for line in lines]
+    except (ValueError, RecursionError) as error:
+        raise Refusal('invalid SSD forward database inspection') from error
+    if role in ('db', 'backend'):
+        require(entrypoint == ['sh', '/run/homecloud/startup-gate.sh', role]
+                and command == (['postgres'] if role == 'db' else ['node', 'dist/main.js']),
+                'SSD forward storage service command differs')
+    if role == 'backend':
+        target = check_output(config, deps, docker + [
+            'container', 'inspect', '--format', '{{.Config.Hostname}} {{.Config.User}}', container,
+        ], timeout=10)
+        require(target == container[:12] + ' 1001:65533', 'SSD forward backend user or host differs')
+    require(identity == container and privileged is False
+            and type(count) is int and count == 0
+            and type(restart) is dict and set(restart) == {'Name', 'MaximumRetryCount'}
+            and restart['Name'] in ('no', 'unless-stopped')
+            and type(restart['MaximumRetryCount']) is int and restart['MaximumRetryCount'] == 0
+            and type(state) is dict
+            and all(state.get(key) is False for key in ('Paused', 'Restarting', 'Dead')),
+            'SSD forward database command or restart state differs')
+    started = state.get('StartedAt')
+    require(type(started) is str and type(state.get('Pid')) is int
+            and type(state.get('ExitCode')) is int and state['ExitCode'] == 0
+            and state.get('Error') == '', 'SSD forward database state invalid')
+    never_started = re.fullmatch(r'0001-01-01T00:00:00(?:\.0+)?Z', started)
+    if state.get('Status') == 'created':
+        require(state.get('Running') is False and state['Pid'] == 0 and never_started,
+                'SSD forward database is not a never-started candidate')
+        if allow_prepared_restart and restart['Name'] == 'unless-stopped':
+            return 'created-armed'
+        require(restart['Name'] == 'no', 'SSD forward database restart policy is enabled')
+        return 'created'
+    require(restart['Name'] == 'no', 'SSD forward database restart policy is enabled')
+    health = state.get('Health', {})
+    require(state.get('Status') == 'running' and state.get('Running') is True
+            and state['Pid'] > 0 and bool(started) and not never_started
+            and type(health) is dict and health.get('Status') in ('starting', 'healthy'),
+            'SSD forward database is not an uninterrupted healthy or starting candidate')
+    return health['Status']
+
+
 def _inspect_recovery_services(config, deps, installed, project, roles,
-                               *, upload_receipt=None):
+                               *, upload_receipt=None, prepared_backend=False,
+                               forward_database=None, forward_service=None):
     # A qualified receipt binds inspection to the effective Compose list.
     # Operational callers currently admit OFF only; ON remains proof-only.
+    require(type(prepared_backend) is bool and (not prepared_backend or (
+        roles in (('backend',), ['backend']) and type(upload_receipt) is dict
+        and upload_receipt.get('mode') == 'on')), 'invalid prepared backend inspection scope')
+    require(forward_database is None or (
+        forward_database in ("prepare", "reconcile") and
+        not prepared_backend and roles in (('db',), ['db'])
+        and type(upload_receipt) is dict and upload_receipt.get('mode') == 'on'),
+        'invalid forward DB inspection scope')
+    require(forward_service is None or (
+        forward_service in ('prepare', 'reconcile') and forward_database is None
+        and not prepared_backend and type(roles) in (tuple, list) and len(roles) == 1
+        and roles[0] in (*SSD_APP_ROLES, 'ingress')
+        and type(upload_receipt) is dict and upload_receipt.get('mode') == 'on'),
+        'invalid SSD forward service inspection scope')
     if roles is None and upload_receipt is None:
         roles = runtime_roles(config, deps)
     assert_runtime_identity(config, installed)
@@ -7860,9 +9102,8 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
                 '{{.Config.Image}}\n'
                 '{{.Image}}\n'
                 '{{.State.Status}} '
-                '{{.State.Health.Status}} '
-                '{{.State.Restarting}} '
-                '{{.State.Paused}}',
+                + ('' if prepared_backend or forward_database or forward_service else '{{.State.Health.Status}} ')
+                + '{{.State.Restarting}} {{.State.Paused}}',
                 container,
             ],
         ).splitlines()
@@ -7922,10 +9163,19 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             'invalid recovery container image ID: ' + role,
         )
 
-        require(
-            fields[4] == 'running healthy false false',
-            'recovery container is not healthy: ' + role,
-        )
+        if forward_database:
+            state = verify_ssd_forward_db_state(config, deps, docker, container,
+                                                allow_prepared_restart=forward_database == "prepare")
+        elif forward_service:
+            state = verify_ssd_forward_service_state(config, deps, docker, container, role,
+                                                     allow_prepared_restart=forward_service == 'prepare')
+        elif prepared_backend:
+            require(fields[4] == 'created false false',
+                    'prepared SSD backend is not created')
+            verify_prepared_ssd_backend_state(config, deps, docker, container)
+        else:
+            require(fields[4] == 'running healthy false false',
+                    'recovery container is not healthy: ' + role)
 
         local = check_output(
             config, deps,
@@ -7946,9 +9196,14 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             container, service, runtime,
         )
         if upload_receipt is not None:
-            verify_upload_container_env(config, deps, docker, role, container, service)
+            verify_upload_container_env(
+                config, deps, docker, role, container, service,
+                **({'prepared_backend': True} if prepared_backend or (forward_service and role == 'backend') else {}),
+            )
             evidence[role] = {'container_id': container, 'image_id': fields[3],
                               'config_hash': config_hash[1]}
+            if forward_database or forward_service:
+                evidence[role]['forward_state'] = state
 
     if upload_receipt is not None:
         # Catch replacement of containers while another role was inspected.
@@ -7957,6 +9212,24 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
                     'upload runtime container changed during inspection: ' + role)
             require(readonly('config', '--hash', role).split() == [role, proof['config_hash']],
                     'upload runtime config changed during inspection: ' + role)
+        if forward_database:
+            after = verify_ssd_forward_db_state(
+                config, deps, docker, evidence['db']['container_id'],
+                allow_prepared_restart=forward_database == "prepare")
+            require(after == state or (state, after) == ('starting', 'healthy'),
+                    'SSD DB state changed during inspection')
+            evidence['db']['forward_state'] = after
+        if forward_service:
+            role = roles[0]
+            after = verify_ssd_forward_service_state(
+                config, deps, docker, evidence[role]['container_id'], role,
+                allow_prepared_restart=forward_service == 'prepare')
+            require(after == state or (state, after) == ('starting', 'healthy'),
+                    'SSD forward service state changed during inspection')
+            evidence[role]['forward_state'] = after
+        if prepared_backend:
+            verify_prepared_ssd_backend_state(
+                config, deps, docker, evidence['backend']['container_id'])
     return evidence
 
 
@@ -8492,7 +9765,30 @@ def select_signed_worker():
     if os.path.lexists(checkpoint_intent()):
         intent, intent_raw = read_checkpoint_intent()
     ssd = intent is not None and 'upload_contract' in intent
+    active_config = config
+    terminal_raw = None
+    retired_raw = None
     entry = read_bundle_journal(ssd_recovery=True, dispatch_only=True) if ssd else read_bundle_journal()
+    if ssd:
+        terminal = ssd_terminal_receipt_path(intent)
+        retired_path = ssd_retired_journal_path(intent)
+        if os.path.lexists(terminal):
+            verify_deployment_parents(terminal)
+            terminal_raw = read_upload_config_bytes(terminal, 0o600, 16384)
+            trust = json.loads(terminal_raw, object_pairs_hook=unique_upload_json)
+            if entry is None:
+                verify_deployment_parents(retired_path)
+                retired_raw = read_upload_config_bytes(retired_path, 0o600, 16384)
+                entry = json.loads(retired_raw, object_pairs_hook=unique_upload_json)
+                ssd_rollback_entry_keys(entry, published=True, recovery=True, dispatch_only=True)
+            else:
+                require(not os.path.lexists(retired_path), 'SSD launcher journal retirement ambiguous')
+            require(entry['step'] == 'COMPLETE' and type(trust) is dict
+                    and trust.get('format') == 'homecloud-ssd-terminal-v1'
+                    and trust.get('entry') == entry and trust.get('upload_contract') == intent['upload_contract'],
+                    'SSD launcher terminal authority mismatch')
+        else:
+            require(not os.path.lexists(retired_path), 'SSD launcher retired journal lacks a terminal receipt')
 
     expected = None
     if ssd:
@@ -8518,9 +9814,8 @@ def select_signed_worker():
         if previous.exists():
             config = dict(config, compose_project_dir=str(previous))
 
-    deployment, signed_payload = verify_local_deployment(
-        config, Deps(), load_public_key(),
-    )
+    key = load_public_key()
+    deployment, signed_payload = verify_local_deployment(config, Deps(), key)
     identity = deployment['manifest_sha256']
     if expected is not None:
         require(identity == expected,
@@ -8529,8 +9824,15 @@ def select_signed_worker():
     if ssd:
         # A previous-generation worker is the recovery authority until the
         # transaction is durably retired. Never execute an unsigned fallback.
-        require(read_installed_lock() == (deployment, signed_payload),
-                'SSD launcher installed authority mismatch')
+        installed = read_installed_lock()
+        allowed = ((deployment, signed_payload),)
+        if terminal_raw is not None:
+            candidate, candidate_payload = verify_local_deployment(active_config, Deps(), key)
+            require(candidate['manifest_sha256'] == intent['candidate']
+                    and trust.get('candidate_payload_sha256') == hashlib.sha256(candidate_payload).hexdigest(),
+                    'SSD launcher terminal candidate differs from the signed active deployment')
+            allowed = ((candidate, candidate_payload),) if retired_raw is not None else allowed + ((candidate, candidate_payload),)
+        require(installed in allowed, 'SSD launcher installed authority mismatch')
         require(all(path in deployment['source_files'] for path in UPGRADE_PATHS),
                 'SSD recovery requires signed worker generation')
 
@@ -8545,10 +9847,22 @@ def select_signed_worker():
             'active worker bytes changed')
 
     if ssd:
+        journal = read_bundle_journal(ssd_recovery=True, dispatch_only=True)
         require(read_checkpoint_intent() == (intent, intent_raw)
-                and read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry
-                and read_installed_lock() == (deployment, signed_payload),
+                and read_installed_lock() == installed,
                 'SSD launcher authority changed during selection')
+        if retired_raw is not None:
+            require(journal is None and read_upload_config_bytes(retired_path, 0o600, 16384) == retired_raw,
+                    'SSD launcher retired journal changed')
+        else:
+            require(journal == entry and not os.path.lexists(retired_path),
+                    'SSD launcher journal changed')
+        if terminal_raw is not None:
+            require(read_upload_config_bytes(terminal, 0o600, 16384) == terminal_raw
+                    and verify_local_deployment(active_config, Deps(), key) == (candidate, candidate_payload),
+                    'SSD launcher terminal candidate changed')
+        else:
+            require(not os.path.lexists(terminal), 'SSD launcher terminal receipt appeared during selection')
     return (identity, digest), path, payload
 
 

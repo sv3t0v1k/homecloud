@@ -243,6 +243,31 @@ static napi_value lock_root(napi_env e,napi_callback_info info) {
  if(a.st_dev!=b.st_dev || a.st_ino!=b.st_ino || (a.st_mode&0022)){errno=EPERM;return fail(e);}
  return flock(fd,LOCK_EX|LOCK_NB)<0?fail(e):nothing(e);
 }
+/* A read-side probe cannot acquire a retained grant or convert a shared
+ * observer lock into authority. Only the root fixture/issuer may take it. */
+static napi_value ssd_startup_lease(napi_env e,napi_callback_info info) {
+ napi_value v[2],result; size_t argc=2; int fd,flags; double descriptor;
+ bool acquire=false,held=false; struct stat st;
+ if(napi_get_cb_info(e,info,&argc,v,NULL,NULL)!=napi_ok || argc!=2
+    || napi_get_value_double(e,v[0],&descriptor)!=napi_ok
+    || napi_get_value_int32(e,v[0],&fd)!=napi_ok || fd<3 || descriptor!=(double)fd
+    || napi_get_value_bool(e,v[1],&acquire)!=napi_ok){errno=EINVAL;return fail(e);}
+ flags=fcntl(fd,F_GETFL);if(flags<0)return fail(e);
+ if((flags&O_ACCMODE)!=(acquire?O_RDWR:O_RDONLY)){errno=EPERM;return fail(e);}
+ if(fstat(fd,&st)<0)return fail(e);
+ if(!S_ISREG(st.st_mode) || st.st_nlink!=1 || (st.st_mode&0022)
+    || (acquire && (geteuid()!=0 || st.st_uid!=0 || st.st_gid!=0
+                    || (st.st_mode&07777)!=0644 || st.st_size!=0))){errno=EPERM;return fail(e);}
+ if(acquire){
+   if(flock(fd,LOCK_EX|LOCK_NB)<0)return fail(e);
+   return nothing(e);
+ }
+ if(flock(fd,LOCK_SH|LOCK_NB)<0){
+   if(errno!=EAGAIN && errno!=EWOULDBLOCK)return fail(e);
+   held=true;
+ }else if(flock(fd,LOCK_UN)<0)return fail(e);
+ napi_get_boolean(e,held,&result);return result;
+}
 static napi_value remove_owned(napi_env e,napi_callback_info info) {
  napi_value v[3];root_cap *c=args(e,info,v,3);char s[4096],*leaf;int anchor;struct stat a,b;if(!c)return fail(e);
  if(text_arg(e,v[1],s,sizeof(s))<0 || !key_ok(s) || napi_get_value_int32(e,v[2],&anchor)!=napi_ok){errno=EINVAL;return fail(e);}
@@ -258,7 +283,7 @@ static napi_value remove_owned(napi_env e,napi_callback_info info) {
 }
 static napi_value init(napi_env e,napi_value exports) {
  napi_property_descriptor props[]={
- {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
+ {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
  napi_define_properties(e,exports,sizeof(props)/sizeof(props[0]),props);return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

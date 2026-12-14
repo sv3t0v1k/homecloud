@@ -412,7 +412,12 @@ if [ "$role" = backend ]; then
         } catch {
           throw new Error("SSD update startup grant missing or inaccessible");
         }
-        if (!privateMarker(permit)) {
+        // This is a shape check only. The supervisor must prove the live
+        // host kernel lease after taking the writer fence and before both phases.
+        if (!permit.isFile() || permit.isSymbolicLink() ||
+            permit.uid !== 0n || permit.gid !== 0n ||
+            (permit.mode & 0o7777n) !== 0o644n || permit.nlink !== 1n ||
+            permit.size !== 0n) {
           throw new Error("invalid SSD update startup grant");
         }
         process.exit(0);

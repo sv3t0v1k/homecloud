@@ -132,17 +132,47 @@ function assertMaintenanceAllowed(restoreToken = null, updateStartup = false) {
         process.env.UPLOAD_SSD_ENABLED === "true" &&
         (process.env.STORAGE_PATH || "/storage") === "/storage") {
       const hostname = require("node:os").hostname();
-      const privateMarker = (entry) =>
-        entry !== null && entry.isFile() && !entry.isSymbolicLink() &&
-        entry.uid === 0n && entry.gid === 0n &&
-        (entry.mode & 0o7777n) === 0o600n && entry.nlink === 1n;
-      if (/^[a-f0-9]{12}$/.test(hostname) && privateMarker(marker)) {
-        const permit = lstatOrMissing(path.join(MAINTENANCE_ROOT,
-          `ssd-update-start.${hostname}.${marker.dev}.${marker.ino}`), true);
-        if (privateMarker(permit)) return;
-      }
+      if (/^[a-f0-9]{12}$/.test(hostname) && validSsdInhibitor(marker) &&
+          liveSsdStartupLease(hostname, marker)) return;
     }
     throw new Error("Maintenance startup is inhibited");
+  }
+}
+
+function validSsdInhibitor(entry) {
+  return entry !== null && entry.isFile() && !entry.isSymbolicLink() &&
+    entry.uid === 0n && entry.gid === 0n &&
+    (entry.mode & 0o7777n) === 0o600n && entry.nlink === 1n;
+}
+
+function liveSsdStartupLease(hostname, marker) {
+  const grant = path.join(MAINTENANCE_ROOT,
+    `ssd-update-start.${hostname}.${marker.dev}.${marker.ino}`);
+  const valid = entry => entry !== null && entry.isFile() &&
+    !entry.isSymbolicLink() && entry.uid === 0n && entry.gid === 0n &&
+    (entry.mode & 0o7777n) === 0o644n && entry.nlink === 1n && entry.size === 0n;
+  const same = (left, right) => left !== null && right !== null &&
+    left.dev === right.dev && left.ino === right.ino;
+  let fd;
+  try {
+    const visible = lstatOrMissing(grant, true);
+    if (!valid(visible)) return false;
+    fd = fs.openSync(grant, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW |
+      fs.constants.O_NONBLOCK);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const native = require("../native/secure-fs.node");
+    if (!valid(opened) || !same(visible, opened) ||
+        native.ssdStartupLease(fd, false) !== true) return false;
+    // Shared contention proves a live exclusive owner. Re-read both paths
+    // after probing so unlink/replacement cannot leave stale authority.
+    const currentGrant = lstatOrMissing(grant, true);
+    const currentMarker = lstatOrMissing(path.join(MAINTENANCE_ROOT, MAINTENANCE_MARKER), true);
+    return valid(currentGrant) && same(opened, currentGrant) &&
+      validSsdInhibitor(currentMarker) && same(marker, currentMarker);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

@@ -8,6 +8,7 @@ PLATFORM="${2:-linux/arm64}"
 VOL="hc-maintenance-supervisor-$$"
 CREATED=0
 CID=""
+LEASE_CID=""
 
 cleanup() {
   rc=$?
@@ -15,6 +16,10 @@ cleanup() {
 
   if [ -n "$CID" ]; then
     docker rm -f "$CID" >/dev/null 2>&1 || true
+  fi
+
+  if [ -n "$LEASE_CID" ]; then
+    docker rm -f "$LEASE_CID" >/dev/null 2>&1 || true
   fi
 
   if [ "$CREATED" = 1 ]; then
@@ -312,12 +317,23 @@ if (phase) {
     const permit = "/run/homecloud/maintenance/ssd-update-start." +
       os.hostname() + "." + marker.dev + "." + marker.ino;
     // NODE_OPTIONS preload must not return to the real TypeORM CLI.
-    // Block this test child until the host revokes the grant, then exit.
-    if (!fs.existsSync(permit)) process.exit(93);
+    // Wait for either explicit removal or abrupt lease-owner loss.
+    const native = require("/app/native/secure-fs.node");
+    const leaseLive = () => {
+      let fd;
+      try {
+        fd = fs.openSync(permit, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        return native.ssdStartupLease(fd, false) === true;
+      } catch (error) {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      } finally { if (fd !== undefined) fs.closeSync(fd); }
+    };
+    if (!leaseLive()) process.exit(93);
     fs.writeSync(1, "SSD_MIGRATIONS_FENCED\n");
     const deadline = Date.now() + 30000;
     const sleeper = new Int32Array(new SharedArrayBuffer(4));
-    while (fs.existsSync(permit)) {
+    while (leaseLive()) {
       if (Date.now() >= deadline) process.exit(92);
       Atomics.wait(sleeper, 0, 0, 50);
     }
@@ -355,12 +371,38 @@ create_ssd_actor() {
   test "$HOSTNAME_ID" = "${CID:0:12}"
 }
 
+stop_fixture_holder() {
+  test -n "$LEASE_CID"
+  docker rm -f "$LEASE_CID" >/dev/null
+  LEASE_CID=""
+}
+
 issue_fixture_grant() {
-  # The test volume and container are disposable and were created above.
+  # Only this disposable volume, actor and root fixture may participate.
+  test -z "$LEASE_CID"
   GRANT="$(root_action "set -eu; umask 077;
     name=ssd-update-start.$HOSTNAME_ID.\$(stat -c '%d.%i' /state/maintenance.inhibit);
-    (set -C; : > /state/\"\$name\"); printf '%s\\n' \"\$name\"")"
+    (set -C; : > /state/\"\$name\"); chmod 644 /state/\"\$name\";
+    printf '%s\\n' \"\$name\"")"
   [[ "$GRANT" =~ ^ssd-update-start\.[a-f0-9]{12}\.[0-9]+\.[0-9]+$ ]]
+  LEASE_CID="$(docker run -d --init --pull never --platform "$PLATFORM" \
+    --network none --user 0:0 --mount "type=volume,src=$VOL,dst=/state" \
+    --entrypoint node "$IMAGE" -e '
+      const fs = require("node:fs");
+      const native = require("/app/native/secure-fs.node");
+      const fd = fs.openSync(process.argv[1], fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
+      native.ssdStartupLease(fd, true);
+      console.log("SSD_LEASE_HELD");
+      setInterval(() => {}, 1000);
+    ' "/state/$GRANT")"
+  local i
+  for i in $(seq 1 100); do
+    if docker logs "$LEASE_CID" 2>&1 | grep -Fxq SSD_LEASE_HELD; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
 }
 
 run_ssd_actor() {
@@ -405,7 +447,8 @@ run_ssd_actor
 test "$EXIT_CODE" = 0
 printf '%s\n' "$OUT" | grep -Fxq SSD_MIGRATIONS_FENCED
 printf '%s\n' "$OUT" | grep -Fxq SSD_API_FENCED
-# Keep the old grant to prove it cannot authorize a different container.
+# Keep the old inode to prove it cannot authorize a different container.
+stop_fixture_holder
 docker rm "$CID" >/dev/null
 CID=""
 
@@ -431,6 +474,7 @@ run_ssd_actor
 refused_ssd_actor "Maintenance startup is inhibited"
 docker rm "$CID" >/dev/null
 CID=""
+stop_fixture_holder
 root_action "rm -- /state/$GRANT"
 
 echo "=== CASE 11: GRANT FOR REPLACED INHIBITOR REFUSED ==="
@@ -441,34 +485,53 @@ run_ssd_actor
 refused_ssd_actor SSD_GATE_REFUSED
 docker rm "$CID" >/dev/null
 CID=""
+stop_fixture_holder
 root_action "rm -- /state/$GRANT"
+
+verify_refusal_after_first_phase() {
+  local way="$1" ready=0 i
+  create_ssd_actor ssd-update-startup 1 node dist/main.js
+  issue_fixture_grant
+  docker start "$CID" >/dev/null
+  for i in $(seq 1 100); do
+    if docker logs "$CID" 2>&1 | grep -Fxq SSD_MIGRATIONS_FENCED; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  test "$ready" = 1
+  if [ "$way" = unlink ]; then
+    root_action "rm -- /state/$GRANT"
+  else
+    # The same container sees exactly the same inode, but no host holder.
+    stop_fixture_holder
+    root_action "test -f /state/$GRANT"
+  fi
+  EXIT_CODE="$(docker wait "$CID")"
+  OUT="$(docker logs "$CID" 2>&1)"
+  printf '%s\n' "$OUT"
+  test "$EXIT_CODE" = 1
+  printf '%s\n' "$OUT" | grep -Fq "Maintenance startup is inhibited"
+  printf '%s\n' "$OUT" | grep -Fxq SSD_MIGRATIONS_FENCED
+  printf '%s\n' "$OUT" | grep -Fxq SSD_GRANT_REVOKED
+  if printf '%s\n' "$OUT" | grep -Fxq SSD_API_FENCED; then
+    echo "BLOCKER: API started after revocation" >&2
+    exit 1
+  fi
+  docker rm "$CID" >/dev/null
+  CID=""
+  if [ "$way" = unlink ]; then
+    stop_fixture_holder
+  else
+    root_action "rm -- /state/$GRANT"
+  fi
+}
 
 echo "=== CASE 12: GRANT REVOKED BETWEEN MIGRATIONS AND API ==="
-create_ssd_actor ssd-update-startup 1 node dist/main.js
-issue_fixture_grant
-docker start "$CID" >/dev/null
-READY=0
-for i in $(seq 1 100); do
-  if docker logs "$CID" 2>&1 | grep -Fxq SSD_MIGRATIONS_FENCED; then
-    READY=1
-    break
-  fi
-  sleep 0.1
-done
-test "$READY" = 1
-root_action "rm -- /state/$GRANT"
-EXIT_CODE="$(docker wait "$CID")"
-OUT="$(docker logs "$CID" 2>&1)"
-printf '%s\n' "$OUT"
-test "$EXIT_CODE" = 1
-printf '%s\n' "$OUT" | grep -Fq "Maintenance startup is inhibited"
-printf '%s\n' "$OUT" | grep -Fxq SSD_MIGRATIONS_FENCED
-printf '%s\n' "$OUT" | grep -Fxq SSD_GRANT_REVOKED
-if printf '%s\n' "$OUT" | grep -Fxq SSD_API_FENCED; then
-  echo "BLOCKER: API started after revocation" >&2
-  exit 1
-fi
-docker rm "$CID" >/dev/null
-CID=""
+verify_refusal_after_first_phase unlink
 
-echo "=== PASS: 12/12 MAINTENANCE SUPERVISOR SCENARIOS ==="
+echo "=== CASE 13: HOST DIED WITHOUT REMOVING GRANT BETWEEN MIGRATIONS AND API ==="
+verify_refusal_after_first_phase crash
+
+echo "=== PASS: 13/13 MAINTENANCE SUPERVISOR SCENARIOS ==="
