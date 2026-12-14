@@ -21,6 +21,7 @@ FORMAT = 'homecloud-update-checkpoint-v1'
 CAPTURE_FILE = 'capture.json'
 CAPTURE_FORMAT = 'homecloud-update-capture-v2'
 SSD_CHECKPOINT_HANDOFF = 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'
+SSD_SIGNED_POLICY_HANDOFF = '__homecloud_signed_recovery_config__'
 SSD_CHECKPOINT_TRANSACTION = 'fenced-sql-and-journal-v1'
 SSD_INTENT_FILE = 'ssd-checkpoint.intent.json'
 SSD_RECEIPT_FILE = 'ssd-checkpoint.json'
@@ -97,7 +98,13 @@ def verify_backup(directory, backup_id, installed_manifest):
         require('share_policy' not in meta,
                 'unexpected legacy backup policy')
     else:
-        from recovery_config import validate_share_policy_snapshot, ConfigError
+        policy = globals().get(SSD_SIGNED_POLICY_HANDOFF)
+        if policy is None:
+            # The isolated helper CLI binds sys.path to its signed source tree.
+            from recovery_config import validate_share_policy_snapshot, ConfigError
+        else:
+            validate_share_policy_snapshot = policy['validate_share_policy_snapshot']
+            ConfigError = policy['ConfigError']
         try:
             validate_share_policy_snapshot(meta.get('share_policy'))
         except ConfigError:

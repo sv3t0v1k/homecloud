@@ -60,6 +60,35 @@ def write_backup(directory, identity=IDENTITY, *,
     }
 
 
+class CheckpointProducerContractTests(unittest.TestCase):
+    def test_ssd_checkpoint_success_has_no_ordinary_backup_marker(self):
+        source = (Path(__file__).resolve().parents[2] / 'scripts/backup.sh').read_text()
+        block = source.split('# Success marker\n', 1)[1].split('# Structured one-line JSON summary', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker = directory / '.last-success'
+            data = dict(os.environ, BACKUP_DIR=str(directory), LAST_SUCCESS_FILE=str(marker), TIMESTAMP='1')
+            subprocess.run(['bash','-ec',block], env=data, check=True)
+            self.assertTrue(marker.exists())
+            marker.unlink()
+            subprocess.run(['bash','-ec',block], env=dict(
+                data, HOMECLOUD_CONFIG_MODE='user-recovery-v1',
+                HOMECLOUD_UPDATE_CHECKPOINT_DIR=str(directory),
+                HOMECLOUD_RECOVERY_UPLOAD_CONTRACT='{"mode":"on"}'), check=True)
+            self.assertFalse(marker.exists())
+
+    def test_parent_uses_injected_exact_policy_validator_not_an_ambient_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_backup(directory, format_version='2', share_policy={'fixture': True})
+            check = mock.Mock()
+            with mock.patch.object(backup, '__homecloud_signed_recovery_config__',
+                                   {'validate_share_policy_snapshot': check,
+                                    'ConfigError': ValueError}, create=True):
+                backup.verify_backup(directory, BACKUP_ID, IDENTITY)
+            check.assert_called_once_with({'fixture': True})
+
+
 class CheckpointTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

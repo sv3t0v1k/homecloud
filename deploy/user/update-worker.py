@@ -4057,6 +4057,12 @@ def checkpoint_call(config, public_der, deployment, installed,
         require(backup.get('SSD_CHECKPOINT_HANDOFF')
                 == 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
                 'installed helper lacks SSD checkpoint handoff')
+        require(backup.get('SSD_SIGNED_POLICY_HANDOFF') == '__homecloud_signed_recovery_config__',
+                'installed helper lacks signed SSD policy handoff')
+        policy = load_signed_module(helper_config, helper_lock, 'recovery_config.py', directory='scripts')
+        require(callable(policy.get('validate_share_policy_snapshot'))
+                and isinstance(policy.get('ConfigError'), type), 'signed SSD recovery policy unavailable')
+        backup['__homecloud_signed_recovery_config__'] = policy
     with recovery_handoff_descriptors(descriptors) as inherited:
         environment = recovery_child_environment(config, {
             'project': project,
@@ -7400,7 +7406,7 @@ BOUND_LAUNCHER_LEGACY_SHA256 = (
     '8614cceb30d38fb197a9f2e7bec24154755c7f6be5aabebf44951b17b52dd0f9'
 )
 BOUND_LAUNCHER_PROTOCOL = 'homecloud-bound-worker-v1'
-SSD_LAUNCHER_PROTOCOL = 'homecloud-ssd-bound-worker-v1'
+SSD_LAUNCHER_PROTOCOL = 'homecloud-ssd-bound-worker-v2'
 
 
 

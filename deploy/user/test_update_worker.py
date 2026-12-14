@@ -4614,7 +4614,7 @@ from homecloud_dispatch_fixture import (
 
 def main(argv):
     assert __homecloud_launcher_protocol__ == 'homecloud-bound-worker-v1'
-    assert __homecloud_ssd_launcher_protocol__ == 'homecloud-ssd-bound-worker-v1'
+    assert __homecloud_ssd_launcher_protocol__ == 'homecloud-ssd-bound-worker-v2'
     for operation in argv:
         descriptors = acquire_operation_locks()
         try:
@@ -6953,15 +6953,21 @@ class UploadLifecycleFixture(unittest.TestCase):
         capture = mock.Mock(return_value={'backup_id': 'fixture'})
         module = {
             'SSD_CHECKPOINT_HANDOFF': 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
+            'SSD_SIGNED_POLICY_HANDOFF': '__homecloud_signed_recovery_config__',
             'capture': capture,
         }
+        def signed(config, lock, name, directory='deploy/user'):
+            if (directory, name) == ('scripts', 'recovery_config.py'):
+                return {'validate_share_policy_snapshot': mock.Mock(), 'ConfigError': ValueError}
+            self.assertEqual(name, 'update-backup.py')
+            return module
         guards = {
             'BASE_DIR': state,
             'verify_ssd_rollback_locks': mock.Mock(),
             'read_upload_lifecycle_contract': mock.Mock(return_value=contract),
             'checkpoint_directory': mock.Mock(return_value=directory),
             'verify_recovery_runtime': mock.Mock(return_value=('homecloud-user', 'c' * 64)),
-            'load_signed_module': mock.Mock(return_value=module),
+            'load_signed_module': mock.Mock(side_effect=signed),
             'recovery_handoff_descriptors': mock.Mock(
                 return_value=nullcontext((10, 11))),
         }
@@ -10184,6 +10190,8 @@ class UploadCheckpointDispatchTests(UploadLifecycleFixture):
         self.assertEqual(
             env['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'],
             worker.canonical(contract))
+        self.assertEqual(worker.load_signed_module.call_args.args[2], 'recovery_config.py')
+        self.assertEqual(worker.load_signed_module.call_args.kwargs['directory'], 'scripts')
         self.assertEqual(worker.read_upload_lifecycle_contract.call_count, 2)
 
     def test_checkpoint_on_refuses_old_helper_capability(self):
