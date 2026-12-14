@@ -57,6 +57,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     return new PostgresSsdFinalizationStore(this.db, "ssd", access);
   }
 
+  private canFinalizeOwnerName(session: { origin?: string; workspaceId?: string }): boolean {
+    return this.mode === "ssd" && !this.access &&
+      session.origin === "owner" && session.workspaceId === SSD_UPLOAD_WORKSPACE_ID;
+  }
+
   private async authorize(
     manager: EntityManager,
     session: UploadSessionEntity,
@@ -270,7 +275,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       sessions.length !== 1 ||
       session.userId !== row.userId ||
       session.uploadId !== row.uploadId ||
-      session.filename !== row.filename ||
+      (session.filename !== row.filename &&
+        (row.state !== "committed" || !this.canFinalizeOwnerName(session))) ||
       session.parentId !== row.parentId ||
       String(session.totalSize) !== String(row.totalSize) ||
       session.chunkSize !== row.chunkSize ||
@@ -795,14 +801,14 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       const chosenName = await allocateNamespaceName(
         manager, row.userId, row.parentId, row.filename, "file",
       );
-      if (this.access && chosenName !== session.filename)
+      if (chosenName !== session.filename && !this.canFinalizeOwnerName(session))
         throw new ConflictException("Upload destination already exists");
       const [{ id }]: Array<{ id: number }> = await manager.query(
         `SELECT nextval(pg_get_serial_sequence('files','id'))::int AS id`,
       );
       await manager.query(
-        `UPDATE ssd_finalization_operations SET state='committed',"fileId"=$2,"updatedAt"=now() WHERE id=$1`,
-        [operationId, id],
+        `UPDATE ssd_finalization_operations SET state='committed',"fileId"=$2,filename=$3,"updatedAt"=now() WHERE id=$1`,
+        [operationId, id, chosenName],
       );
       const [file] = await manager.query(
         `INSERT INTO files

@@ -28,8 +28,11 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 42 or MIGRATIONS[-1] != "1792832400000:PublicShareAppearance1792832400000":
-    raise AssertionError("Expected 41 source migrations plus public share appearance")
+if len(MIGRATIONS) != 43 or MIGRATIONS[-2:] != [
+    "1792832400000:PublicShareAppearance1792832400000",
+    "1792832500000:FinalizeOwnerSsdFilename1792832500000",
+]:
+    raise AssertionError("Expected cover and SSD final filename after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
     raise AssertionError('Unexpected copy migration')
 if MIGRATIONS[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
@@ -165,6 +168,7 @@ docker() {
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
+        *"Exact SSD final filename guard"*) printf 't\n' ;;
         *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*) printf 't\n' ;;
         *"SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)"*) printf 't\n' ;;
         *'UPDATE public.refresh_tokens SET "authFamilyId" = NULL'*)

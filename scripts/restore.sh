@@ -330,8 +330,13 @@ except (ValueError, TypeError):
 
         local EXPECTED_COVER_MIGRATIONS="$EXPECTED_CANCEL_SSD_MIGRATIONS
 1792832400000:PublicShareAppearance1792832400000"
+        local EXPECTED_SSD_FILENAME_MIGRATIONS="$EXPECTED_COVER_MIGRATIONS
+1792832500000:FinalizeOwnerSsdFilename1792832500000"
 
-        if { [ "$TABLE_COUNT" = 20 ] && [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ]; } || {
+        if { [ "$TABLE_COUNT" = 20 ] && {
+          [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ] ||
+          { [ "${1:-historical}" != current ] && [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ]; };
+        }; } || {
           [ "$TABLE_COUNT" = 19 ] && [ "${1:-historical}" != current ] && {
               [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
@@ -430,7 +435,8 @@ VIEWER_SCHEMA_SQL
           die "Schema migration set differs from confirmed inventory"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ]; then
           local COVER_CATALOG
           COVER_CATALOG=$(validation_psql -qAt -f - <<'COVER_SCHEMA_SQL'
 -- Exact catalog contract for PublicShareAppearance1792832400000.
@@ -478,7 +484,28 @@ COVER_SCHEMA_SQL
           [ "$COVER_CATALOG" = t ] || die "Public share appearance catalog differs from confirmed schema"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ] ||
+        if [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ]; then
+          local SSD_FILENAME_CATALOG
+          SSD_FILENAME_CATALOG=$(validation_psql -qAt -c "
+-- Exact SSD final filename guard.
+SELECT EXISTS (
+  SELECT 1 FROM pg_catalog.pg_trigger t
+  JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+  WHERE t.tgrelid='public.ssd_finalization_operations'::regclass
+    AND t.tgname='TR_ssd_finalization_update' AND t.tgenabled='O'
+    AND t.tgtype=19 AND NOT t.tgisinternal AND t.tgnargs=0
+    AND p.oid='public.guard_ssd_finalization_operation()'::regprocedure
+    AND NOT p.prosecdef AND p.proconfig IS NULL
+    AND p.prorettype='trigger'::regtype
+    AND p.prolang=(SELECT oid FROM pg_catalog.pg_language WHERE lanname='plpgsql')
+    AND encode(sha256(convert_to(p.prosrc, 'UTF8')), 'hex') =
+      '4ec5922319bc6e22f1e711c895d3243869bde689dcc7d2051fb045405648855e'
+);") || die "SSD final filename catalog check failed"
+          [ "$SSD_FILENAME_CATALOG" = t ] || die "SSD final filename guard differs from confirmed schema"
+        fi
+
+        if [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||

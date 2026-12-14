@@ -91,12 +91,61 @@ postgres("Public SSD cancellation guards", () => {
     return store;
   }
 
+  it("chooses one durable owner SSD filename even when an existing file takes the name after publication", async () => {
+    const store = await reserve("published", true);
+    const requested = "test.bin";
+    const finalName = "test (2).bin";
+    const [existing] = await db.query(
+      `INSERT INTO files(name,"userId","parentId","storagePath","storageLocationId","relativeObjectKey")
+       VALUES ($1,1,1,$2,$3,'1/existing-object') RETURNING id`,
+      [requested, path.join(root, "1/existing-object"), LEGACY_STORAGE_ID],
+    );
+    await db.query(`INSERT INTO folders(id,name,"userId","parentId") VALUES (2,'test (1).bin',1,1)`);
+    const created = await store.commit(operation);
+    expect(created.name).toBe(finalName);
+    expect((await store.commit(operation)).id).toBe(created.id);
+    expect((await store.lookup(operation)).file?.name).toBe(finalName);
+    expect(await db.query('SELECT filename FROM upload_sessions WHERE id=$1', [session]))
+      .toEqual([{ filename: requested }]);
+    expect(await db.query('SELECT filename FROM ssd_finalization_operations WHERE id=$1', [operation]))
+      .toEqual([{ filename: finalName }]);
+    await expect(db.query(
+      `UPDATE ssd_finalization_operations SET filename='renamed-later.bin' WHERE id=$1`,
+      [operation],
+    )).rejects.toThrow("Finalization bindings are immutable");
+    await expect(db.undoLastMigration()).rejects.toThrow("Pending renamed SSD finalizations prevent rollback");
+    await store.finishCleanup(operation);
+    const clean = await store.lookup(operation);
+    expect(clean.operation.cleanupState).toBe("cleaned");
+    expect(clean.file?.id).toBe(created.id);
+    expect(await db.query('SELECT name FROM files WHERE id=$1', [existing.id])).toEqual([{ name: requested }]);
+    expect(await db.query('SELECT "storageUsed" FROM users WHERE id=1'))
+      .toEqual([{ storageUsed: "6" }]);
+    const old = operation;
+    await reserve("assembling", true);
+    expect(operation).not.toBe(old);
+  });
+
+  it("keeps the journal name immutable on a public commit and outside an owner commit", async () => {
+    await reserve("published", false);
+    await expect(db.query(
+      `UPDATE ssd_finalization_operations SET state='committed',"fileId"=999,filename='arbitrary.bin' WHERE id=$1`,
+      [operation],
+    )).rejects.toThrow("Finalization bindings are immutable");
+    await expect(db.query(
+      `UPDATE ssd_finalization_operations SET filename='arbitrary.bin' WHERE id=$1`,
+      [operation],
+    )).rejects.toThrow("Finalization bindings are immutable");
+  });
+
   async function moveToCancellationRollbackBoundary() {
     const newest = async () => (await db.query(
       'SELECT name FROM migrations ORDER BY "timestamp" DESC LIMIT 1',
     ))[0]?.name;
     // These cases test the down() of cancellation, not the unrelated cover
     // migration now installed after it. Use TypeORM's real rollback sequence.
+    expect(await newest()).toBe("FinalizeOwnerSsdFilename1792832500000");
+    await db.undoLastMigration();
     expect(await newest()).toBe("PublicShareAppearance1792832400000");
     await db.undoLastMigration();
     expect(await newest()).toBe("CancelPublicSsdFinalization1792832300000");

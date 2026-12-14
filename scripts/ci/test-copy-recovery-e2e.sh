@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 42
+    "SELECT count(*) FROM migrations;")" = 43
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1286,7 +1286,7 @@ validator_sql -c "
 " >/dev/null
 
 test "$(validator_sql -c \
-  'SELECT count(*) FROM public.migrations')" = 41
+  'SELECT count(*) FROM public.migrations')" = 42
 
 validator_refuses historical \
   "Schema migration set differs from confirmed inventory"
@@ -1325,7 +1325,10 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "PublicShareAppearance1792832400000");
+        assert.equal(row.name, "FinalizeOwnerSsdFilename1792832500000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [cover] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(cover.name, "PublicShareAppearance1792832400000");
         await db.undoLastMigration({ transaction: "all" });
         const [cancel] = await db.query("SELECT name, to_regclass($$public_share_appearance$$) AS cover FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(cancel.name, "CancelPublicSsdFinalization1792832300000");
@@ -1430,7 +1433,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 42
+    'SELECT count(*) FROM public.migrations')" = 43
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1480,7 +1483,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 42
+  "SELECT count(*) FROM migrations")" = 43
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="
