@@ -13,7 +13,7 @@ set -euo pipefail
 #   - Old storage data is NEVER deleted before new data is verified in staging.
 #   - Storage switch uses atomic rename (mv) on the same filesystem.
 #   - DB restore is fail-closed: ON_ERROR_STOP=1, schema wipe, post-restore
-#     validation (known 7/8/9/10/11/13/15/17/18/19-table schemas, column and pending-SSD checks).
+#     validation (known 7/8/9/10/11/13/15/17/18/19/20-table schemas, column and pending-SSD checks).
 #   - Checksum/size mismatches, malformed .meta, unsupported format_version
 #     all abort BEFORE any destructive operation.
 #   - Migration failure aborts restore (no WARNING+continue).
@@ -193,11 +193,14 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18|19) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19-table schema, found $TABLE_COUNT" ;;
+    18|19|20) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20-table schema, found $TABLE_COUNT" ;;
   esac
-  if [ "$TABLE_COUNT" = 19 ]; then
+  if [ "$TABLE_COUNT" -ge 19 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
+  fi
+  if [ "$TABLE_COUNT" = 20 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES public_share_appearance"
   fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
@@ -325,21 +328,20 @@ except (ValueError, TypeError):
         local EXPECTED_CANCEL_SSD_MIGRATIONS="$EXPECTED_PUBLIC_SSD_MIGRATIONS
 1792832300000:CancelPublicSsdFinalization1792832300000"
 
-        if [ "$TABLE_COUNT" = 19 ] && {
-          [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] || {
-            [ "${1:-historical}" != current ] && {
+        local EXPECTED_COVER_MIGRATIONS="$EXPECTED_CANCEL_SSD_MIGRATIONS
+1792832400000:PublicShareAppearance1792832400000"
+
+        if { [ "$TABLE_COUNT" = 20 ] && [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ]; } || {
+          [ "$TABLE_COUNT" = 19 ] && [ "${1:-historical}" != current ] && {
+              [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
               [ "$MIGRATIONS" = "$EXPECTED_VIEWER_MIGRATIONS" ];
-            };
           };
         }; then
           local VIEWER_CATALOG VIEWER_BOUND=false
-          if [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
-             [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
-             [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
-             [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ]; then
+          if [ "$MIGRATIONS" != "$EXPECTED_VIEWER_MIGRATIONS" ]; then
             VIEWER_BOUND=true
           fi
           VIEWER_CATALOG=$(validation_psql -qAt -c "WITH generation AS (SELECT $VIEWER_BOUND AS bound),
@@ -428,7 +430,56 @@ VIEWER_SCHEMA_SQL
           die "Schema migration set differs from confirmed inventory"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
+        if [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ]; then
+          local COVER_CATALOG
+          COVER_CATALOG=$(validation_psql -qAt -f - <<'COVER_SCHEMA_SQL'
+-- Exact catalog contract for PublicShareAppearance1792832400000.
+WITH cover_columns AS (
+  SELECT attnum, attname, atttypid, atttypmod, attnotnull, atthasdef, attidentity, attgenerated
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid = 'public.public_share_appearance'::regclass
+    AND attnum > 0 AND NOT attisdropped
+), cover_constraints AS (
+  SELECT * FROM pg_catalog.pg_constraint
+  WHERE conrelid = 'public.public_share_appearance'::regclass
+)
+SELECT COALESCE((
+  SELECT array_agg(attname::text || ':' || pg_catalog.format_type(atttypid, atttypmod)
+      || ':' || attnotnull::text ORDER BY attnum) =
+    ARRAY['id:integer:true', 'shareId:integer:false', 'preset:text:false', 'cover:bytea:false']
+    AND bool_and(NOT atthasdef AND attidentity = '' AND attgenerated = '')
+  FROM cover_columns
+), false)
+AND (SELECT count(*) = 4 AND bool_and(convalidated AND NOT condeferrable) FROM cover_constraints)
+AND EXISTS (
+  SELECT 1 FROM cover_constraints WHERE contype = 'p'
+    AND pg_catalog.pg_get_constraintdef(oid, false) = 'PRIMARY KEY (id)'
+)
+AND EXISTS (
+  SELECT 1 FROM cover_constraints WHERE contype = 'u'
+    AND pg_catalog.pg_get_constraintdef(oid, false) = 'UNIQUE ("shareId")'
+)
+AND EXISTS (
+  SELECT 1 FROM cover_constraints AS fk
+  JOIN cover_columns AS source ON source.attname = 'shareId'
+  JOIN pg_catalog.pg_attribute AS target ON target.attrelid = 'public.share_links'::regclass
+    AND target.attname = 'id' AND NOT target.attisdropped
+  WHERE fk.contype = 'f' AND fk.confrelid = target.attrelid
+    AND fk.confdeltype = 'c' AND fk.confupdtype = 'a' AND fk.confmatchtype = 's'
+    AND fk.conkey = ARRAY[source.attnum] AND fk.confkey = ARRAY[target.attnum]
+)
+AND EXISTS (
+  SELECT 1 FROM cover_constraints WHERE contype = 'c'
+    AND pg_catalog.pg_get_constraintdef(oid, false) =
+    $expected$CHECK ((((id = 0) AND ("shareId" IS NULL) AND (preset IS NOT NULL) AND (preset = ANY (ARRAY['bay'::text, 'night-city'::text, 'graphite'::text])) AND (cover IS NULL)) OR ((id > 0) AND ("shareId" IS NOT NULL) AND ("shareId" = id) AND (preset IS NULL) AND (cover IS NOT NULL) AND ((octet_length(cover) >= 1) AND (octet_length(cover) <= 1048576)))))$expected$
+);
+COVER_SCHEMA_SQL
+          ) || die "Public share appearance catalog check failed"
+          [ "$COVER_CATALOG" = t ] || die "Public share appearance catalog differs from confirmed schema"
+        fi
+
+        if [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_CANCEL_SSD_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_PUBLIC_SSD_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SSD_BINDING_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_BOUND_VIEWER_MIGRATIONS" ] ||
@@ -632,7 +683,7 @@ PREVIEW_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$TABLE_COUNT" = 19 ] || die "Migration compatibility failed: expected current 19-table schema"
+    [ "$TABLE_COUNT" = 20 ] || die "Migration compatibility failed: expected current 20-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \

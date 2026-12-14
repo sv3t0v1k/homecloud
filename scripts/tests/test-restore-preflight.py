@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CORE = 'users files folders share_links upload_sessions refresh_tokens migrations'
 COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations'
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
-CURRENT = PREVIEW + ' viewer_capabilities'
+VIEWER = PREVIEW + ' viewer_capabilities'
+CURRENT = VIEWER + ' public_share_appearance'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -27,8 +28,8 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 41:
-    raise AssertionError('Expected 41 source migrations')
+if len(MIGRATIONS) != 42 or MIGRATIONS[-1] != "1792832400000:PublicShareAppearance1792832400000":
+    raise AssertionError("Expected 41 source migrations plus public share appearance")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
     raise AssertionError('Unexpected copy migration')
 if MIGRATIONS[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
@@ -73,7 +74,7 @@ class RestorePreflight(unittest.TestCase):
                     missing_ssd_migration=False,
                     preview_catalog_fail=False, viewer_reset_fail=False):
         if tables is None:
-            tables = PREVIEW if legacy_preview else CURRENT
+            tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else CURRENT
         source = (ROOT / 'scripts/restore.sh').read_text()
         start = source.index('# The dump is SQL, not a list of table names.')
         end = source.index('# Security: scan a storage', start)
@@ -92,7 +93,7 @@ class RestorePreflight(unittest.TestCase):
                        TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
                        TEST_TABLES=(COPY_CURRENT if legacy_copy or legacy_admin or
                                     legacy_session else tables),
-                       TEST_MIGRATIONS=inventory(MIGRATIONS[:40] if missing_ssd_migration else MIGRATIONS),
+                       TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
@@ -163,6 +164,7 @@ docker() {
         *"WHERE false"*) [ "$TEST_COLUMNS_FAIL" = 0 ] || return 10 ;;
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
+        *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
         *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*) printf 't\n' ;;
         *"SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)"*) printf 't\n' ;;
         *'UPDATE public.refresh_tokens SET "authFamilyId" = NULL'*)

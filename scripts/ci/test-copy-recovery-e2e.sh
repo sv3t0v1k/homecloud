@@ -930,7 +930,7 @@ validator_sql -c "
 test "$(validator_sql -c \
   "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
-echo "=== VALIDATOR CASE 2: CURRENT 19-TABLE SCHEMA ==="
+echo "=== VALIDATOR CASE 2: CURRENT 20-TABLE SCHEMA ==="
 
 validate_restored_database current
 
@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 41
+    "SELECT count(*) FROM migrations;")" = 42
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1360,9 +1360,9 @@ validator_sql -c '
     DROP COLUMN "contentSha256",
     DROP COLUMN "contentSize",
     DROP COLUMN "previewBinding";
-  DROP TABLE viewer_capabilities;
+  DROP TABLE public_share_appearance, viewer_capabilities;
   ALTER TABLE refresh_tokens DROP COLUMN "authFamilyId";
-  DELETE FROM migrations WHERE timestamp IN (1792831800000, 1792831900000, 1792832000000);
+  DELETE FROM migrations WHERE timestamp IN (1792831800000, 1792831900000, 1792832000000, 1792832400000);
   COMMIT;
 ' >/dev/null
 
@@ -1426,7 +1426,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 41
+    'SELECT count(*) FROM public.migrations')" = 42
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1448,7 +1448,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_41_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_42_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1465,7 +1465,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 19-table schema"
+  "Migration compatibility failed: expected current 20-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1476,7 +1476,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 41
+  "SELECT count(*) FROM migrations")" = 42
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

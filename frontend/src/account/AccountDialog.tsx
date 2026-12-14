@@ -2,7 +2,7 @@ import { Icon } from '../ui/Icon'
 import { InitialsAvatar } from '../ui/InitialsAvatar'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { formatBytes, remainingBytes, storagePercent } from '../ui/formatBytes'
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { useSession } from '../auth/SessionContext'
 import { ApiError } from '../api/errors'
@@ -11,8 +11,9 @@ import { observeStorageChanges } from './storageChanges'
 import { changePassword, getStorageInfo, updateProfile, type StorageInfo } from './api'
 import { UpdatesSection } from './UpdatesSection'
 import { UsersSection } from './UsersSection'
+import { ShareAppearanceSection } from './ShareAppearanceSection'
 
-type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users'
+type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance'
 
 const personalSections = [
   { id: 'profile', label: 'Профиль', icon: 'user' },
@@ -26,7 +27,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
   const [canUpdate, setCanUpdate] = useState(false)
   const isAdmin = session.user?.role === 'ADMIN'
   const activeSection =
-    (section === 'updates' && !canUpdate) || (section === 'users' && !isAdmin) ? 'profile' : section
+    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance') && !isAdmin) ? 'profile' : section
   const lock = useRef(false)
   const close = () => { if (!lock.current) onClose() }
   const dialogRef = useDialogFocus(close)
@@ -51,10 +52,10 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
     return () => controller.abort()
   }, [refresh])
   useEffect(() => observeStorageChanges(() => setRefresh((value) => value + 1)), [])
-  function setMutationBusy(value: boolean) {
+  const setMutationBusy = useCallback((value: boolean) => {
     lock.current = value
     setBusy(value)
-  }
+  }, [])
   async function save(event: FormEvent, password: boolean) {
     event.preventDefault()
     if (lock.current) return
@@ -79,7 +80,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
   }
   function selectSection(next: SettingsSection) {
     if (lock.current || next === activeSection) return
-    if ((next === 'updates' && !canUpdate) || (next === 'users' && !isAdmin)) return
+    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance') && !isAdmin)) return
 
     setError(null)
     setNotice(null)
@@ -151,6 +152,19 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
                 <Icon name="user" />
                 <span>Пользователи</span>
               </button> : null}
+              {isAdmin ? <button
+                aria-pressed={activeSection === 'share-appearance'}
+                className="settings-nav-button"
+                disabled={busy}
+                onClick={(event) => {
+                  event.currentTarget.focus()
+                  selectSection('share-appearance')
+                }}
+                type="button"
+              >
+                <Icon name="link" />
+                <span>Публичные ссылки</span>
+              </button> : null}
             </div>
           ) : null}
         </nav>
@@ -180,6 +194,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
             session.updateUser({ ...session.user, ...updated, avatar: session.user.avatar })
           }}
         /> : null}
+        {activeSection === 'share-appearance' && isAdmin ? <ShareAppearanceSection onMutationBusyChange={setMutationBusy} /> : null}
 
         {activeSection === 'security' ? (
         <form className="account-section" aria-labelledby="account-security-title" onSubmit={(event) => void save(event, true)}><h3 id="account-security-title">Безопасность</h3><p className="account-hint">Смена пароля завершит все сеансы аккаунта. Вам потребуется войти заново на каждом устройстве.</p><label className="field">Текущий пароль<input autoComplete="current-password" className="input" disabled={busy} onChange={(event) => setOldPassword(event.target.value)} required type="password" value={oldPassword} /></label><label className="field">Новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setNewPassword(event.target.value)} required type="password" value={newPassword} /></label><label className="field">Повторите новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label><button className="button button--primary" disabled={busy} type="submit">Изменить пароль</button></form>

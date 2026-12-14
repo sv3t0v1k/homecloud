@@ -27,8 +27,8 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 41:
-        raise AssertionError('Expected 41 source migrations')
+    if len(rows) != 42 or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
+        raise AssertionError("Expected 41 source migrations plus public share appearance")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
     if rows[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
@@ -64,12 +64,14 @@ COPY_EXTRA = {'file_copy_admission', 'file_copy_operations'}
 DELETION_EXTRA = {'user_deletion_operations'}
 COPY_TABLES = CORE | CURRENT_EXTRA | COPY_EXTRA
 PREVIEW_TABLES = COPY_TABLES | DELETION_EXTRA
-CURRENT_TABLES = PREVIEW_TABLES | {'viewer_capabilities'}
+VIEWER_TABLES = PREVIEW_TABLES | {'viewer_capabilities'}
+CURRENT_TABLES = VIEWER_TABLES | {'public_share_appearance'}
+COVER_MIGRATIONS = CURRENT_MIGRATIONS + ['1792832400000:PublicShareAppearance1792832400000']
 
 class RestoreSchema(unittest.TestCase):
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
              migrations=None, missing_columns='', pending=False, trigger_count=6,
-             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True):
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -81,7 +83,7 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                CURRENT_MIGRATIONS if len(tables) == 19
+                COVER_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),
@@ -92,6 +94,7 @@ class RestoreSchema(unittest.TestCase):
                        len(migrations) if inventory_count is None else inventory_count,
                        [row.split(':', 1) for row in migrations]
                    ]),
+                   TEST_COVER_CATALOG='t' if cover_catalog else 'f',
                    TEST_VIEWER_EMPTY='t' if viewer_empty else 'f',
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
@@ -130,6 +133,7 @@ validation_psql() {
         done
       fi ;;
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
+    "-qAt -f -") cat >/dev/null; printf '%s\n' "$TEST_COVER_CATALOG" ;;
     *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*)
       [[ "$*" == *"SELECT $TEST_VIEWER_BOUND AS bound"* ]] || return 1
       printf '%s\n' "$TEST_VIEWER_CATALOG" ;;
@@ -165,15 +169,15 @@ validation_psql() {
 
     def test_requires_auth_family_migration_for_current_viewer_schema(self):
         legacy_viewer = CURRENT_MIGRATIONS[:37]
-        result = self.gate(CURRENT_TABLES, migrations=legacy_viewer)
+        result = self.gate(VIEWER_TABLES, migrations=legacy_viewer)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=legacy_viewer, current=True).returncode, 0)
+        self.assertNotEqual(self.gate(VIEWER_TABLES, migrations=legacy_viewer, current=True).returncode, 0)
         result = self.gate(CURRENT_TABLES, current=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bound_viewer_schema_only_before_ssd_binding_migration(self):
         bound = CURRENT_MIGRATIONS[:38]
-        result = self.gate(CURRENT_TABLES, migrations=bound)
+        result = self.gate(VIEWER_TABLES, migrations=bound)
         self.assertEqual(result.returncode, 0, result.stderr)
         for kwargs, message in (
             ({'current': True}, 'migration set differs'),
@@ -182,21 +186,21 @@ validation_psql() {
             ({'catalog_failure': 'functions'}, 'preview catalog differs'),
         ):
             with self.subTest(kwargs=kwargs):
-                result = self.gate(CURRENT_TABLES, migrations=bound, **kwargs)
+                result = self.gate(VIEWER_TABLES, migrations=bound, **kwargs)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
     def test_owner_only_ssd_inventory_is_historical(self):
         rows = CURRENT_MIGRATIONS[:39]
-        result = self.gate(CURRENT_TABLES, migrations=rows)
+        result = self.gate(VIEWER_TABLES, migrations=rows)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=rows, current=True).returncode, 0)
+        self.assertNotEqual(self.gate(VIEWER_TABLES, migrations=rows, current=True).returncode, 0)
 
     def test_public_ssd_inventory_before_cancellation_is_historical(self):
         rows = CURRENT_MIGRATIONS[:40]
-        result = self.gate(CURRENT_TABLES, migrations=rows)
+        result = self.gate(VIEWER_TABLES, migrations=rows)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=rows, current=True).returncode, 0)
+        self.assertNotEqual(self.gate(VIEWER_TABLES, migrations=rows, current=True).returncode, 0)
 
     def test_ssd_binding_migration_requires_exact_inventory(self):
         for rows in (
@@ -210,9 +214,27 @@ validation_psql() {
         ):
             for current in (False, True):
                 with self.subTest(last=rows[-1], current=current):
-                    result = self.gate(CURRENT_TABLES, migrations=rows, current=current)
+                    result = self.gate(VIEWER_TABLES, migrations=rows, current=current)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('migration set differs', result.stderr)
+
+    def test_ssd_inventory_before_public_share_appearance_is_historical(self):
+        accepted = self.gate(VIEWER_TABLES, migrations=CURRENT_MIGRATIONS)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertNotEqual(self.gate(VIEWER_TABLES, current=True).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=CURRENT_MIGRATIONS).returncode, 0)
+
+    def test_cover_schema_requires_exact_inventory_and_catalog(self):
+        cover_without_ssd = CURRENT_MIGRATIONS[:38] + COVER_MIGRATIONS[-1:]
+        combined_without_cancel = CURRENT_MIGRATIONS[:40] + COVER_MIGRATIONS[-1:]
+        for rows in (cover_without_ssd, combined_without_cancel, COVER_MIGRATIONS[::-1]):
+            with self.subTest(rows=rows):
+                rejected = self.gate(CURRENT_TABLES, current=True, migrations=rows)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn('migration set differs', rejected.stderr)
+        wrong = self.gate(CURRENT_TABLES, cover_catalog=False)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn('appearance catalog differs', wrong.stderr)
 
     def test_known_schema_generations(self):
         for extra in [set(), {'upload_chunks'}, {'upload_chunks', 'download_capabilities'}, {'upload_chunks', 'download_capabilities', 'storage_locations'}, {'upload_chunks', 'download_capabilities', 'storage_locations', 'upload_workspaces'}]:
@@ -300,7 +322,7 @@ validation_psql() {
                 self.assertIn('migration set differs', result.stderr)
 
     def test_migration_inventory_requires_physical_record_count(self):
-        for count in (37, 38, 39, 40, 42):
+        for count in (37, 38, 39, 40, 41, 43):
             with self.subTest(count=count):
                 result = self.gate(
                     CURRENT_TABLES, current=True,
