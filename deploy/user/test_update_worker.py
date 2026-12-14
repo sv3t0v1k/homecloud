@@ -6740,7 +6740,7 @@ class LiveSharePolicyEnvironmentTests(unittest.TestCase):
                 worker.live_share_policy({}, object())
 
 
-class UploadLifecycleBarrierTests(unittest.TestCase):
+class UploadLifecycleFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -6773,6 +6773,8 @@ class UploadLifecycleBarrierTests(unittest.TestCase):
         self.inventory.write_text(json.dumps(value))
         self.inventory.chmod(0o600)
 
+
+class UploadLifecycleBarrierTests(UploadLifecycleFixture):
     def test_explicit_off_preserves_worker_config(self):
         worker.assert_upload_lifecycle_off()
         self.assertEqual(worker.load_config(), json.loads(self.config.read_text()))
@@ -6843,6 +6845,434 @@ class UploadLifecycleBarrierTests(unittest.TestCase):
             checkpoint.assert_not_called()
             recover.assert_not_called()
             release.assert_called_once_with((3, 4))
+
+
+
+class UploadLifecycleContractFixture(UploadLifecycleFixture):
+    def setUp(self):
+        super().setUp()
+        self.disk = {
+            'mount': '/srv/upload', 'uuid': 'upload-uuid', 'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096, 'min_free_inodes': 100,
+            'data': '/srv/upload/homecloud-upload',
+            'mount_source': '/dev/sdc1', 'filesystem_type': 'ext4',
+        }
+        self.off['ssd']['uuid'] = 'database-uuid'
+        self.off['hdd']['uuid'] = 'storage-uuid'
+        self.write_inventory(self.off)
+        # Synthetic signed-deployment fixture; the actual module bytes and hash
+        # are used, without pretending to verify a release signature in this test.
+        self.preflight_path = self.root / 'deploy/linux/preflight.py'
+        self.preflight_path.parent.mkdir(parents=True)
+        checkout = Path(__file__).resolve().parents[2]
+        raw = (checkout / 'deploy/linux/preflight.py').read_bytes()
+        self.preflight_path.write_bytes(raw)
+        self.preflight_path.chmod(0o644)
+        self.lock = {'source_files': {'deploy/linux/preflight.py': hashlib.sha256(raw).hexdigest()}}
+        self.worker_config = worker.load_config()
+        self.worker_config['compose_project_dir'] = str(self.root)
+        self.override = self.root / 'upload-ssd.compose.json'
+        self.gate = self.root / 'startup-upload.gate'
+
+    def prepare_on(self):
+        self.write_inventory(dict(self.off, upload=self.disk))
+        module = worker.load_signed_module(self.worker_config, self.lock,
+                                           'preflight.py', directory='deploy/linux')
+        override, gate = module['upload_configuration'](self.disk)
+        self.override.write_text(json.dumps(override, indent=2) + '\n')
+        self.override.chmod(0o600)
+        self.gate.write_text(gate)
+        self.gate.chmod(0o644)
+
+    def contract(self):
+        return worker.read_upload_lifecycle_contract(self.worker_config, self.lock)
+
+
+class UploadLifecycleContractTests(UploadLifecycleContractFixture):
+    def test_off_receipt_no_override(self):
+        with mock.patch.object(worker, 'load_signed_module') as load:
+            self.assertEqual(self.contract(), {
+                'mode': 'off', 'inventory_sha256': hashlib.sha256(self.inventory.read_bytes()).hexdigest(),
+                'override': None, 'override_sha256': None, 'gate_sha256': None,
+            })
+            load.assert_not_called()
+
+    def test_on_receipt_exact_bytes_and_barrier_preserved(self):
+        self.prepare_on()
+        self.assertEqual(self.contract(), {
+            'mode': 'on', 'inventory_sha256': hashlib.sha256(self.inventory.read_bytes()).hexdigest(),
+            'override': str(self.override),
+            'override_sha256': hashlib.sha256(self.override.read_bytes()).hexdigest(),
+            'gate_sha256': hashlib.sha256(self.gate.read_bytes()).hexdigest(),
+        })
+        with self.assertRaisesRegex(worker.Refusal, 'SSD ON'):
+            worker.assert_upload_lifecycle_off()
+
+    def test_on_requires_signed_preflight_and_correct_runtime(self):
+        self.prepare_on()
+        for config, lock in ((None, self.lock), (self.worker_config, None),
+                             (self.worker_config, {'source_files': {}}),
+                             (dict(self.worker_config, runtime_env='/foreign/runtime.env'), self.lock)):
+            with self.subTest(config=config is not None, lock=lock is not None):
+                with self.assertRaises(worker.Refusal):
+                    worker.read_upload_lifecycle_contract(config, lock)
+        self.preflight_path.write_bytes(self.preflight_path.read_bytes() + b'\n')
+        with self.assertRaisesRegex(worker.Refusal, 'signed update module changed'):
+            self.contract()
+
+    def test_on_refuses_tampered_or_missing_artifacts(self):
+        for path in (self.override, self.gate):
+            with self.subTest(path=path.name):
+                self.prepare_on()
+                path.write_bytes(path.read_bytes() + b'\n')
+                with self.assertRaises(worker.Refusal):
+                    self.contract()
+                path.unlink()
+                with self.assertRaises(worker.Refusal):
+                    self.contract()
+
+    def test_on_refuses_unsafe_artifacts(self):
+        for path in (self.override, self.gate):
+            with self.subTest(path=path.name):
+                self.prepare_on()
+                path.chmod(0o666)
+                with self.assertRaises(worker.Refusal):
+                    self.contract()
+                path.unlink()
+                path.symlink_to(self.inventory)
+                with self.assertRaises(worker.Refusal):
+                    self.contract()
+                path.unlink()
+                self.prepare_on()
+                alias = self.root / 'alias'
+                os.link(path, alias)
+                with self.assertRaises(worker.Refusal):
+                    self.contract()
+                alias.unlink()
+
+    def test_on_refuses_wrong_inventory_binding(self):
+        self.prepare_on()
+        for changes in ({'uuid': 'database-uuid'}, {'data': '/srv/foreign'},
+                        {'mount_source': '/dev/sdd1'}, {'filesystem_type': 'xfs'}):
+            with self.subTest(changes=changes):
+                self.write_inventory(dict(self.off, upload=dict(self.disk, **changes)))
+                with self.assertRaises(worker.Refusal):
+                    self.contract()
+
+    def test_duplicate_inventory_key_refused(self):
+        self.inventory.write_text('{"ssd":{"data":"/db"},"hdd":{"data":"/hdd"},"upload":{},"upload":null}')
+        with self.assertRaises(worker.Refusal):
+            self.contract()
+
+    def test_inventory_replacement_during_admission_refused(self):
+        self.prepare_on()
+        original = worker.read_upload_config_bytes
+        def read(path, mode, limit):
+            raw = original(path, mode, limit)
+            if path == self.gate:
+                self.write_inventory(self.off)
+            return raw
+        with mock.patch.object(worker, 'read_upload_config_bytes', side_effect=read):
+            with self.assertRaises(worker.Refusal):
+                self.contract()
+
+
+
+class UploadComposePlanningTests(UploadLifecycleContractFixture):
+    def setUp(self):
+        super().setUp()
+        active = self.root / 'active'
+        self.preflight_path = active / 'deploy/linux/preflight.py'
+        self.preflight_path.parent.mkdir(parents=True)
+        self.preflight_path.write_bytes((self.root / 'deploy/linux/preflight.py').read_bytes())
+        self.preflight_path.chmod(0o644)
+        self.worker_config['compose_project_dir'] = str(active)
+        self.candidate_lock = dict(self.lock, manifest_sha256='a' * 64)
+        stage = self.root / '.homecloud-updater' / self.candidate_lock['manifest_sha256']
+        candidate = stage / 'repo'
+        self.candidate_preflight = candidate / 'deploy/linux/preflight.py'
+        self.candidate_preflight.parent.mkdir(parents=True)
+        self.candidate_preflight.write_bytes(self.preflight_path.read_bytes())
+        self.candidate_preflight.chmod(0o644)
+        self.staged = dict(self.worker_config, compose_project_dir=str(candidate),
+                           runtime_env=str(stage / 'runtime.env'))
+
+    def render(self, output):
+        return worker.render_upload_compose_pair(
+            self.worker_config, output, self.lock, self.staged, self.candidate_lock)
+
+    def test_off_pair_preserves_exact_commands(self):
+        deps = mock.Mock()
+        with mock.patch.object(worker, 'check_output', side_effect=['{"name":"active"}', '{"name":"staged"}']) as check:
+            first, second, receipt = self.render(deps)
+        self.assertEqual((first['name'], second['name'], receipt['mode']), ('active', 'staged', 'off'))
+        self.assertEqual(check.call_args_list, [
+            mock.call(config, deps, worker.compose_command(config, 'config', '--format', 'json'))
+            for config in (self.worker_config, self.staged)
+        ])
+
+    def test_on_pair_appends_same_local_override_last(self):
+        self.prepare_on()
+        deps = mock.Mock()
+        with mock.patch.object(worker, 'check_output', return_value='{}') as check:
+            _, _, receipt = self.render(deps)
+        self.assertEqual(receipt, self.contract())
+        self.assertEqual(check.call_args_list, [
+            mock.call(config, deps, worker.compose_command(config) + [
+                '-f', str(self.override), 'config', '--format', 'json'])
+            for config in (self.worker_config, self.staged)
+        ])
+        self.assertNotIn(str(self.override), worker.compose_command(self.worker_config, 'up'))
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+
+    def test_arbitrary_compose_files_refused(self):
+        for config in (self.worker_config, self.staged):
+            for names in (['foreign.yml'], list(worker.RELEASE_COMPOSE_FILES) + [str(self.override)],
+                          list(reversed(worker.RELEASE_COMPOSE_FILES)), None):
+                with self.subTest(names=names):
+                    config['compose_files'] = names
+                    with mock.patch.object(worker, 'check_output') as check:
+                        with self.assertRaises(worker.Refusal):
+                            self.render(mock.Mock())
+                        check.assert_not_called()
+            config.pop('compose_files')
+
+    def test_candidate_preflight_must_be_signed_and_match_local_contract(self):
+        self.prepare_on()
+        original = self.candidate_preflight.read_bytes()
+        for raw, lock in ((original + b'\n', self.candidate_lock),
+                          (original, dict(self.candidate_lock, source_files={})),
+                          (original + b'\ndef upload_contract(inventory):\n    return {}, "wrong"\n', None)):
+            self.candidate_preflight.write_bytes(raw)
+            if lock is None:
+                lock = dict(self.candidate_lock, source_files={
+                    'deploy/linux/preflight.py': hashlib.sha256(raw).hexdigest()})
+            with mock.patch.object(worker, 'check_output') as check:
+                with self.assertRaises(worker.Refusal):
+                    worker.render_upload_compose_pair(self.worker_config, mock.Mock(), self.lock, self.staged, lock)
+                check.assert_not_called()
+
+    def test_foreign_staged_runtime_or_docker_authority_refused(self):
+        for key, value in (('runtime_env', str(self.root / 'runtime.env')),
+                           ('compose_project_dir', str(self.root)),
+                           ('docker_config', '/foreign/docker')):
+            with self.subTest(key=key), mock.patch.object(worker, 'check_output') as check:
+                with self.assertRaises(worker.Refusal):
+                    worker.render_upload_compose_pair(self.worker_config, mock.Mock(), self.lock,
+                                                      dict(self.staged, **{key: value}), self.candidate_lock)
+                check.assert_not_called()
+
+    def test_changed_contract_after_first_render_refused(self):
+        self.prepare_on()
+        def output(*args):
+            self.override.write_bytes(self.override.read_bytes() + b'\n')
+            return '{}'
+        with mock.patch.object(worker, 'check_output', side_effect=output) as check:
+            with self.assertRaises(worker.Refusal):
+                self.render(mock.Mock())
+            check.assert_called_once()
+
+
+class UploadComposeCompatibilityTests(UploadLifecycleContractFixture):
+    def qualify(self, module, receipt, *, changed=False):
+        staged = dict(self.worker_config, compose_project_dir='/candidate', runtime_env='/staged/runtime.env')
+        pair = ({'services': {}}, {'services': {}}, receipt)
+        with mock.patch.object(worker, 'render_upload_compose_pair', return_value=pair), \
+                mock.patch.object(worker, 'load_signed_module', return_value=module), \
+                mock.patch.object(worker, 'read_upload_lifecycle_contract',
+                                  return_value=dict(receipt, mode='changed') if changed else receipt):
+            return worker.qualify_upload_compose_pair(self.worker_config, mock.Mock(), self.lock,
+                                                       staged, self.lock)
+
+    def test_off_uses_historical_compatibility_entry(self):
+        receipt = self.contract()
+        check = mock.Mock(return_value={'backend': 'image'})
+        self.assertEqual(self.qualify({'check_compose': check}, receipt), ({'backend': 'image'}, receipt))
+        check.assert_called_once()
+        self.assertNotIn('upload_backend', check.call_args.kwargs)
+
+    def test_on_passes_only_verified_override(self):
+        self.prepare_on()
+        receipt = self.contract()
+        check = mock.Mock(return_value={'backend': 'image'})
+        self.assertEqual(self.qualify({'check_upload_compose': check}, receipt), ({'backend': 'image'}, receipt))
+        self.assertEqual(check.call_args.kwargs['upload_backend'],
+                         json.loads(self.override.read_bytes())['services']['backend'])
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+
+    def test_on_requires_candidate_capability_and_stable_contract(self):
+        self.prepare_on()
+        receipt = self.contract()
+        with self.assertRaises(worker.Refusal):
+            self.qualify({}, receipt)
+        with self.assertRaises(worker.Refusal):
+            self.qualify({'check_upload_compose': mock.Mock()}, receipt, changed=True)
+        self.override.write_bytes(self.override.read_bytes() + b'\n')
+        check = mock.Mock()
+        with self.assertRaises(worker.Refusal):
+            self.qualify({'check_upload_compose': check}, receipt)
+        check.assert_not_called()
+
+
+class UploadRuntimeDeps(RecoveryDeps):
+    def __init__(self, case, *, enabled):
+        super().__init__(case)
+        self.enabled = enabled
+        self.environments = {role: {} for role in self.roles}
+        self.environments['backend'] = {'UPLOAD_SSD_ENABLED': 'false',
+                                        'UPLOAD_SSD_RECOVERY_MODE': 'manual'}
+        if enabled:
+            fragment = json.loads(case.override.read_bytes())['services']['backend']
+            self.environments['backend'] = fragment['environment']
+            self.mounts['backend'] += fragment['volumes']
+        self.ps_count = {}
+
+    def run(self, args, **kwargs):
+        args = list(args)
+        if 'compose' in args:
+            index = max(i for i, value in enumerate(args) if value == '-f') + 2
+            sub = args[index:]
+            expected = list(worker.compose_file_paths(self.case.worker_config))
+            if self.enabled:
+                expected.append(str(self.case.override))
+            self.case.assertEqual([args[i + 1] for i, value in enumerate(args)
+                                   if value == '-f'], expected)
+            if sub == ['config', '--format', 'json']:
+                result = json.loads(super().run(args, **kwargs).stdout)
+                for role, service in result['services'].items():
+                    service['environment'] = self.overrides.get(
+                        ('declared_env', role), self.environments[role])
+                return self.response(args, json.dumps(result))
+            if sub[:3] == ['ps', '--all', '-q']:
+                role = sub[3]
+                self.ps_count[role] = self.ps_count.get(role, 0) + 1
+                if self.ps_count[role] > 1 and self.overrides.get('replace') == role:
+                    return self.response(args, 'f' * 64)
+        if 'container' in args and 'inspect' in args:
+            role = next(role for role in self.roles if self.ids[role] == args[-1])
+            if args[-2] == '{{json .Config.Env}}':
+                values = [key + '=' + value for key, value in self.environments[role].items()]
+                return self.response(args, json.dumps(self.overrides.get(('env', role), values)))
+            if self.enabled and args[-2] != '{{json .Mounts}}':
+                result = super().run(args, **kwargs).stdout.decode().splitlines()
+                labels = json.loads(result[1])
+                if ('labels', role) not in self.overrides:
+                    labels['com.docker.compose.project.config_files'] += ',' + str(self.case.override)
+                result[1] = json.dumps(labels)
+                return self.response(args, '\n'.join(result))
+        return super().run(args, **kwargs)
+
+
+class UploadRuntimeQualificationTests(UploadLifecycleContractFixture):
+    def setUp(self):
+        super().setUp()
+        self.project = self.root
+        self.values = {'COMPOSE_PROJECT_NAME': 'homecloud-user',
+                       'SSD_DB_DIR': '/fixture/db', 'HDD_STORAGE_DIR': '/fixture/storage',
+                       'RELEASE_BACKEND_IMAGE': OLD_BACKEND, 'RELEASE_FRONTEND_IMAGE': OLD_FRONTEND}
+        self.runtime_path = Path(self.worker_config['runtime_env'])
+        self.runtime_path.write_text(''.join(k + '=' + v + '\n' for k, v in self.values.items()))
+        self.runtime_path.chmod(0o600)
+        path = self.root / 'deploy/user/update-compatibility.py'
+        path.parent.mkdir(parents=True)
+        raw = (Path(__file__).resolve().parents[2] / 'deploy/user/update-compatibility.py').read_bytes()
+        path.write_bytes(raw)
+        path.chmod(0o644)
+        self.lock['source_files']['deploy/user/update-compatibility.py'] = hashlib.sha256(raw).hexdigest()
+        self.lock['manifest_sha256'] = 'a' * 64
+        self.lock['images'] = {role: dict(zip(('repository', 'digest'), self.values['RELEASE_' + role.upper() + '_IMAGE'].split('@')))
+                               for role in ('backend', 'frontend')}
+
+    def qualify(self, deps):
+        return worker.qualify_upload_runtime(self.worker_config, deps, self.lock,
+                                             self.values['COMPOSE_PROJECT_NAME'])
+
+    def test_on_returns_bound_readonly_evidence_and_keeps_barrier(self):
+        self.prepare_on()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        evidence = self.qualify(deps)
+        self.assertEqual(evidence['upload'], self.contract())
+        self.assertEqual(evidence['manifest_sha256'], self.lock['manifest_sha256'])
+        self.assertEqual(evidence['runtime_sha256'], hashlib.sha256(self.runtime_path.read_bytes()).hexdigest())
+        self.assertEqual(set(evidence['containers']), set(deps.roles))
+        self.assertEqual(evidence['containers']['backend']['container_id'], deps.ids['backend'])
+        self.assertEqual(deps.verified_mount_roles, set(deps.roles))
+        self.assertEqual(deps.compose_calls, [])
+        with self.assertRaises(worker.Refusal):
+            worker.assert_upload_lifecycle_off()
+
+    def test_off_preserves_signed_file_list(self):
+        deps = UploadRuntimeDeps(self, enabled=False)
+        self.assertEqual(self.qualify(deps)['upload']['mode'], 'off')
+        self.assertEqual(deps.compose_calls, [])
+
+    def test_wrong_actual_environment_or_duplicates_refused(self):
+        self.prepare_on()
+        for role, values in (
+            ('backend', ['UPLOAD_SSD_ENABLED=false']),
+            ('backend', ['UPLOAD_SSD_ENABLED=true', 'UPLOAD_SSD_ENABLED=true']),
+            ('frontend', ['UPLOAD_SSD_ENABLED=false']),
+        ):
+            with self.subTest(role=role, values=values):
+                deps = UploadRuntimeDeps(self, enabled=True)
+                deps.overrides['env', role] = values
+                with self.assertRaisesRegex(worker.Refusal, 'actual upload environment'):
+                    self.qualify(deps)
+
+    def test_on_missing_or_changed_runtime_mount_refused(self):
+        self.prepare_on()
+        for wrong in ('missing', 'readonly', 'source'):
+            deps = UploadRuntimeDeps(self, enabled=True)
+            actual = [{'Type': item['type'], 'Source': item['source'],
+                       'Destination': item['target'], 'RW': not item['read_only']}
+                      for item in deps.mounts['backend']]
+            selected = next(m for m in actual if m['Destination'] == '/ssd')
+            if wrong == 'missing':
+                actual.remove(selected)
+            elif wrong == 'readonly':
+                selected['RW'] = False
+            else:
+                selected['Source'] = '/srv/foreign'
+            deps.overrides['actual_mounts', 'backend'] = actual
+            with self.assertRaisesRegex(worker.Refusal, 'actual recovery mount mismatch'):
+                self.qualify(deps)
+
+    def test_on_wrong_compose_labels_and_unhealthy_container_refused(self):
+        self.prepare_on()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        deps.overrides['labels', 'backend'] = {}
+        with self.assertRaisesRegex(worker.Refusal, 'recovery Compose label mismatch'):
+            self.qualify(deps)
+        deps = UploadRuntimeDeps(self, enabled=True)
+        deps.overrides['state', 'backend'] = 'running unhealthy false false'
+        with self.assertRaisesRegex(worker.Refusal, 'not healthy'):
+            self.qualify(deps)
+
+    def test_container_replacement_during_inspection_refused(self):
+        self.prepare_on()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        deps.overrides['replace'] = 'backend'
+        with self.assertRaisesRegex(worker.Refusal, 'container changed during inspection'):
+            self.qualify(deps)
+
+    def test_changed_local_authority_refused(self):
+        self.prepare_on()
+        receipt = self.contract()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        with mock.patch.object(worker, 'read_upload_lifecycle_contract',
+                               side_effect=[receipt, dict(receipt, gate_sha256='f' * 64)]):
+            with self.assertRaisesRegex(worker.Refusal, 'authority changed'):
+                self.qualify(deps)
+
+    def test_rendered_on_without_contract_refused_before_inspect(self):
+        self.prepare_on()
+        deps = UploadRuntimeDeps(self, enabled=True)
+        deps.overrides['declared_env', 'backend'] = {'UPLOAD_SSD_ENABLED': 'false'}
+        with self.assertRaises(ValueError):
+            self.qualify(deps)
+        self.assertEqual(deps.verified_mount_roles, set())
 
 
 if __name__ == '__main__':

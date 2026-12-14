@@ -243,30 +243,110 @@ def read_json_root(path, mode, gid, limit=65536, links=(1,)):
         os.close(descriptor)
 
 
-def assert_upload_lifecycle_off():
-    """Temporary barrier until update/checkpoint/recovery support SSD ON.
+def read_upload_config_bytes(path, mode, limit):
+    """Bounded private file read, with stable pathname and descriptor identity."""
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode), 'unsafe upload config file')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and os.path.samestat(before, info)
+                and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+                    == (ROOT_UID, ROOT_GID, mode)
+                and info.st_nlink == 1 and 0 < info.st_size <= limit,
+                'unsafe upload config file')
+        if hasattr(os, 'listxattr'):
+            require(not os.listxattr(stream.fileno()), 'unsafe upload config attributes')
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        visible = path.lstat()
+        def identity(meta):
+            return (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_uid,
+                    meta.st_gid, meta.st_nlink, meta.st_size,
+                    meta.st_mtime_ns, meta.st_ctime_ns)
+        require(len(raw) == info.st_size and identity(info) == identity(after)
+                == identity(visible), 'upload config changed during read')
+        return raw
 
-    Inventory, not Compose defaults or an optional override's presence, is
-    the host authority. Missing or unsafe evidence is not an OFF decision.
-    """
+
+def unique_upload_json(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'duplicate upload inventory key')
+        result[key] = value
+    return result
+
+
+def read_upload_lifecycle_inventory():
     root = CONFIG_PATH.parent
     verify_deployment_parents(root)
     verify_deployment_directory(root, evidence=True)
+    info = root.lstat()
+    require(info.st_gid == ROOT_GID, 'unsafe upload configuration directory group')
     try:
-        inventory = read_json_root(root / 'host-disks.json', 0o600, ROOT_GID)
+        raw = read_upload_config_bytes(root / 'host-disks.json', 0o600, 65536)
+        inventory = json.loads(raw, object_pairs_hook=unique_upload_json)
     except (OSError, ValueError, TypeError) as error:
         raise Refusal('upload lifecycle inventory unavailable') from error
-    require(all(type(inventory.get(role)) is dict and inventory[role]
+    require(type(inventory) is dict and
+            all(type(inventory.get(role)) is dict and inventory[role]
                 for role in ('ssd', 'hdd')),
             'invalid upload lifecycle inventory')
-    require('upload' not in inventory,
+    return root, inventory, raw
+
+
+def read_upload_lifecycle_contract(config=None, verified_lock=None):
+    """Read local SSD configuration without admitting an update or probing disks.
+
+    ON requires an already signature-verified deployment lock from the caller.
+    Only the signed preflight renderer defines the ON artifact byte contract.
+    The returned hashes are local evidence, never signed source-file identities.
+    """
+    root, inventory, raw = read_upload_lifecycle_inventory()
+    result = {'mode': 'off', 'inventory_sha256': hashlib.sha256(raw).hexdigest(),
+              'override': None, 'override_sha256': None, 'gate_sha256': None}
+    override_path = root / 'upload-ssd.compose.json'
+    gate_path = root / 'startup-upload.gate'
+    if 'upload' not in inventory:
+        for path in (override_path, gate_path):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise Refusal('SSD OFF: unexpected upload artifact')
+        return result
+
+    require(config is not None and verified_lock is not None,
             'SSD ON: update/recovery lifecycle is not qualified')
-    for name in ('upload-ssd.compose.json', 'startup-upload.gate'):
-        try:
-            (root / name).lstat()
-        except FileNotFoundError:
-            continue
-        raise Refusal('SSD OFF: unexpected upload artifact')
+    require(config.get('runtime_env') == str(root / 'runtime.env'),
+            'SSD ON: unexpected runtime authority')
+    preflight = load_signed_module(config, verified_lock, 'preflight.py',
+                                   directory='deploy/linux')
+    require(callable(preflight.get('upload_contract'))
+            and isinstance(preflight.get('Refusal'), type),
+            'SSD ON: signed preflight lacks upload contract')
+    try:
+        backend, gate = preflight['upload_contract'](inventory)
+        expected = (json.dumps({'services': {'backend': backend}}, indent=2)
+                    + '\n').encode('utf-8')
+        gate_expected = gate.encode('ascii')
+        override_raw = read_upload_config_bytes(override_path, 0o600, 16384)
+        gate_raw = read_upload_config_bytes(gate_path, 0o644, 16384)
+        require(override_raw == expected and gate_raw == gate_expected,
+                'SSD ON: local artifacts differ from signed inventory contract')
+        require(read_upload_config_bytes(root / 'host-disks.json', 0o600, 65536) == raw,
+                'SSD ON: inventory changed during admission')
+    except (preflight['Refusal'], OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal('SSD ON: invalid upload lifecycle artifacts') from error
+    return {**result, 'mode': 'on', 'override': str(override_path),
+            'override_sha256': hashlib.sha256(override_raw).hexdigest(),
+            'gate_sha256': hashlib.sha256(gate_raw).hexdigest()}
+
+
+def assert_upload_lifecycle_off():
+    """Temporary barrier; ON is not admitted by any operational entry point."""
+    require(read_upload_lifecycle_contract()['mode'] == 'off',
+            'SSD ON: update/recovery lifecycle is not qualified')
 
 
 def load_config():
@@ -1369,15 +1449,21 @@ def compose_env(config):
     return {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root'}
 
 
+def compose_file_paths(config):
+    """Signed source list only; a local override is never a source file."""
+    names = config.get('compose_files', RELEASE_COMPOSE_FILES)
+    require(type(names) in (tuple, list) and tuple(names) == RELEASE_COMPOSE_FILES,
+            'unexpected compose files')
+    return tuple(str(Path(config['compose_project_dir']) / name) for name in names)
+
+
 def compose_command(config, *args):
     base = ['docker', '--config', config['docker_config'],
             '--host', 'unix:///var/run/docker.sock',
             'compose', '--project-directory', config['compose_project_dir'],
             '--env-file', config['runtime_env']]
-    for name in config.get('compose_files',
-                           ['docker-compose.yml', 'docker-compose.production.yml',
-                            'docker-compose.production-updates.yml']):
-        base += ['-f', str(Path(config['compose_project_dir']) / name)]
+    for name in compose_file_paths(config):
+        base += ['-f', name]
     return base + list(args)
 
 
@@ -1777,6 +1863,96 @@ def render_release(config, deps):
 def share_policy_values(values):
     return {key: values[key] for key in SHARE_POLICY_KEYS
             if key in values and values[key] is not None}
+
+
+
+def render_upload_compose_pair(config, deps, installed_lock, staged, candidate_lock):
+    """Read-only qualification of two already signature-verified deployments.
+
+    This is not operational admission: the SSD ON lifecycle barrier remains.
+    Only Compose config is executed; callers cannot supply arbitrary commands
+    or override paths. Both generations must independently reproduce the same
+    local contract; the staged environment is not local configuration authority.
+    """
+    root = Path(config['compose_project_dir'])
+    candidate_root = Path(staged['compose_project_dir'])
+    identity = candidate_lock.get('manifest_sha256')
+    require(type(identity) is str and HASH.fullmatch(identity),
+            'invalid candidate identity for upload Compose planning')
+    stage = root.parent / '.homecloud-updater' / identity
+    require(root.is_absolute() and str(root) == config['compose_project_dir']
+            and root.resolve(strict=True) == root and root.is_dir(),
+            'invalid active deployment root for upload Compose planning')
+    require(candidate_root == stage / 'repo'
+            and str(candidate_root) == staged['compose_project_dir']
+            and candidate_root.resolve(strict=True) == candidate_root
+            and candidate_root.is_dir()
+            and staged['runtime_env'] == str(stage / 'runtime.env'),
+            'invalid staged deployment for upload Compose planning')
+    require(config['runtime_env'] == str(CONFIG_PATH.parent / 'runtime.env')
+            and config['docker_config'] == staged['docker_config']
+            == str(CONFIG_PATH.parent / 'docker'),
+            'unexpected upload Compose authority')
+    # Validate both signed source lists before invoking even a read-only command.
+    compose_file_paths(config)
+    compose_file_paths(staged)
+    candidate_authority = dict(staged, runtime_env=config['runtime_env'])
+
+    def receipts():
+        active = read_upload_lifecycle_contract(config, installed_lock)
+        candidate = read_upload_lifecycle_contract(candidate_authority, candidate_lock)
+        require(active == candidate, 'upload contract differs between deployments')
+        return active
+
+    receipt = receipts()
+    def render(generation):
+        require(receipts() == receipt, 'upload contract changed before Compose render')
+        args = compose_command(generation)
+        if receipt['mode'] == 'on':
+            args += ['-f', receipt['override']]
+        result = json.loads(check_output(
+            generation, deps, args + ['config', '--format', 'json']))
+        require(type(result) is dict, 'invalid upload Compose render')
+        require(receipts() == receipt, 'upload contract changed during Compose render')
+        return result
+
+    return render(config), render(staged), receipt
+
+
+def qualify_upload_compose_pair(config, deps, installed_lock, staged, candidate_lock,
+                                *, share_policy_verified=False,
+                                bound_rollback_admission=False,
+                                share_policy_transition=None):
+    """Read-only compatibility proof, never operational admission for SSD ON."""
+    installed, candidate, receipt = render_upload_compose_pair(
+        config, deps, installed_lock, staged, candidate_lock)
+    module = load_signed_module(staged, candidate_lock, 'update-compatibility.py')
+    options = dict(installed_root=config['compose_project_dir'],
+                   candidate_root=staged['compose_project_dir'],
+                   installed_lock=installed_lock, candidate_lock=candidate_lock)
+    if share_policy_verified or bound_rollback_admission or share_policy_transition is not None:
+        options.update(share_policy_verified=share_policy_verified,
+                       bound_rollback_admission=bound_rollback_admission)
+        if share_policy_transition is not None:
+            options['share_policy_transition'] = share_policy_transition
+    if receipt['mode'] == 'off':
+        refs = admit_compose(module, installed, candidate, **options)
+    else:
+        require(callable(module.get('check_upload_compose')),
+                'candidate lacks signed upload Compose compatibility')
+        raw = read_upload_config_bytes(Path(receipt['override']), 0o600, 16384)
+        require(hashlib.sha256(raw).hexdigest() == receipt['override_sha256'],
+                'upload override changed before compatibility')
+        backend = json.loads(raw, object_pairs_hook=unique_upload_json)['services']['backend']
+        if any('preview-worker' in p.get('services', {}) for p in (installed, candidate)):
+            options['preview_transition_supported'] = True
+        refs = module['check_upload_compose'](installed, candidate,
+                                               upload_backend=backend, **options)
+    candidate_authority = dict(staged, runtime_env=config['runtime_env'])
+    require(read_upload_lifecycle_contract(config, installed_lock) == receipt
+            and read_upload_lifecycle_contract(candidate_authority, candidate_lock) == receipt,
+            'upload contract changed during compatibility')
+    return refs, receipt
 
 
 def rendered_share_policy(project):
@@ -6218,17 +6394,79 @@ def verify_recovery_mounts(
 
 def verify_recovery_services(config, deps, installed, project, roles=None):
     """Bind recovery admission to the exact signed deployment topology."""
-    if roles is None:
+    _inspect_recovery_services(config, deps, installed, project, roles)
+
+
+def qualify_upload_runtime(config, deps, installed, project):
+    """Read-only runtime evidence; caller must hold a verified installed lock.
+
+    This is not a recovery or update admission and does not probe kernel binds.
+    No receipt is persisted and the operational SSD ON barrier stays in force.
+    """
+    root = Path(config['compose_project_dir'])
+    require(root.is_absolute() and str(root) == config['compose_project_dir']
+            and root.resolve(strict=True) == root and root.is_dir(),
+            'invalid upload runtime deployment root')
+    require(config['runtime_env'] == str(CONFIG_PATH.parent / 'runtime.env')
+            and config['docker_config'] == str(CONFIG_PATH.parent / 'docker'),
+            'unexpected upload runtime authority')
+    manifest = installed.get('manifest_sha256')
+    require(type(manifest) is str and HASH.fullmatch(manifest),
+            'invalid upload runtime manifest identity')
+    compose_file_paths(config)
+    receipt = read_upload_lifecycle_contract(config, installed)
+    raw = read_deployment_file(env_path(config), 0o600)
+    require(parse_runtime_values(raw).get('COMPOSE_PROJECT_NAME') == project,
+            'upload runtime project mismatch')
+    evidence = _inspect_recovery_services(
+        config, deps, installed, project, None, upload_receipt=receipt)
+    require(read_upload_lifecycle_contract(config, installed) == receipt
+            and read_deployment_file(env_path(config), 0o600) == raw,
+            'upload runtime authority changed during inspection')
+    return {'manifest_sha256': manifest,
+            'runtime_sha256': hashlib.sha256(raw).hexdigest(),
+            'project': project, 'upload': receipt, 'containers': evidence}
+
+
+def verify_upload_container_env(config, deps, docker, role, container, service):
+    """Inspect SSD variables only; never return the container's secret env."""
+    expected = service.get('environment', {})
+    require(type(expected) is dict, 'invalid upload runtime environment contract')
+    expected = {key: value for key, value in expected.items()
+                if key.startswith('UPLOAD_SSD_')}
+    entries = json.loads(check_output(config, deps, docker + [
+        'container', 'inspect', '--format', '{{json .Config.Env}}', container]))
+    require(type(entries) is list and all(type(item) is str for item in entries),
+            'invalid actual upload runtime environment: ' + role)
+    actual = {}
+    for item in entries:
+        key, separator, value = item.partition('=')
+        if key.startswith('UPLOAD_SSD_'):
+            require(separator == '=' and key not in actual,
+                    'duplicate or invalid actual upload environment: ' + role)
+            actual[key] = value
+    require(actual == expected, 'actual upload environment mismatch: ' + role)
+
+
+def _inspect_recovery_services(config, deps, installed, project, roles,
+                               *, upload_receipt=None):
+    # Only the read-only qualification entry supplies upload_receipt. The
+    # operational recovery entry never uses this additional Compose authority.
+    if roles is None and upload_receipt is None:
         roles = runtime_roles(config, deps)
     assert_runtime_identity(config, installed)
-
     runtime = read_runtime_values(config)
+    base = compose_command(config)
+    docker = base[:base.index('compose')]
+    files = list(compose_file_paths(config))
+    if upload_receipt is not None and upload_receipt['mode'] == 'on':
+        files.append(upload_receipt['override'])
+        base += ['-f', upload_receipt['override']]
 
-    rendered = json.loads(check_output(
-        config, deps, compose_command(
-            config, 'config', '--format', 'json'
-        )
-    ))
+    def readonly(*args):
+        return check_output(config, deps, base + list(args))
+
+    rendered = json.loads(readonly('config', '--format', 'json'))
 
     require(
         type(rendered) is dict
@@ -6237,6 +6475,25 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
     )
 
     services = rendered.get('services')
+    if upload_receipt is not None:
+        required_roles = ('db', 'backend', 'frontend', 'ingress')
+        require(type(services) is dict and set(services) in (
+            set(required_roles), set(required_roles) | {'preview-worker'}),
+            'unsupported upload runtime service topology')
+        roles = required_roles + (('preview-worker',) if 'preview-worker' in services else ())
+        compatibility = load_signed_module(config, installed, 'update-compatibility.py')
+        if upload_receipt['mode'] == 'on':
+            raw = read_upload_config_bytes(Path(upload_receipt['override']), 0o600, 16384)
+            require(hashlib.sha256(raw).hexdigest() == upload_receipt['override_sha256'],
+                    'upload override changed before runtime inspection')
+            backend = json.loads(raw, object_pairs_hook=unique_upload_json)['services']['backend']
+            check = compatibility.get('without_qualified_upload')
+            require(callable(check), 'signed runtime lacks SSD verification')
+            check(rendered, backend)
+        else:
+            check = compatibility.get('require_upload_lifecycle_off')
+            require(callable(check), 'signed runtime lacks SSD OFF verification')
+            check(rendered)
 
     require(
         type(services) is dict
@@ -6254,15 +6511,9 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
         compatibility = load_signed_module(config, installed, 'update-compatibility.py')
         compatibility['without_preview'](rendered)
 
-    base = compose_command(config)
-    docker = base[:base.index('compose')]
-
-    expected_files = ','.join(
-        str(Path(config['compose_project_dir']) / name)
-        for name in RELEASE_COMPOSE_FILES
-    )
-
+    expected_files = ','.join(files)
     identities = set()
+    evidence = {}
 
     for role in roles:
         service = services[role]
@@ -6287,7 +6538,7 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
         if role == 'preview-worker':
             effective = json.loads(check_output(config, deps, docker + [
                 'container', 'inspect', '--format', '{{json .}}',
-                check_output(config, deps, compose_command(config, 'ps', '--all', '-q', role)),
+                readonly('ps', '--all', '-q', role),
             ]))
             compatibility['preview_inspect'](effective, app_refs['backend'])
 
@@ -6297,11 +6548,7 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
                 'recovery application image mismatch: ' + role,
             )
 
-        container = check_output(
-            config, deps, compose_command(
-                config, 'ps', '--all', '-q', role
-            )
-        )
+        container = readonly('ps', '--all', '-q', role)
 
         require(
             re.fullmatch(r'[a-f0-9]{64}', container)
@@ -6357,11 +6604,7 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
                 + role + ': ' + key,
             )
 
-        config_hash = check_output(
-            config, deps, compose_command(
-                config, 'config', '--hash', role
-            )
-        ).split()
+        config_hash = readonly('config', '--hash', role).split()
 
         require(
             len(config_hash) == 2
@@ -6409,6 +6652,19 @@ def verify_recovery_services(config, deps, installed, project, roles=None):
             config, deps, docker, role,
             container, service, runtime,
         )
+        if upload_receipt is not None:
+            verify_upload_container_env(config, deps, docker, role, container, service)
+            evidence[role] = {'container_id': container, 'image_id': fields[3],
+                              'config_hash': config_hash[1]}
+
+    if upload_receipt is not None:
+        # Catch replacement of containers while another role was inspected.
+        for role, proof in evidence.items():
+            require(readonly('ps', '--all', '-q', role) == proof['container_id'],
+                    'upload runtime container changed during inspection: ' + role)
+            require(readonly('config', '--hash', role).split() == [role, proof['config_hash']],
+                    'upload runtime config changed during inspection: ' + role)
+    return evidence
 
 
 def recovery_child_environment(
