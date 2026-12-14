@@ -404,6 +404,43 @@ describe("SSD upload service portable API orchestration", () => {
     expect(finalize).toHaveBeenCalledTimes(1);
     expect(session.status).toBe("uploading");
   });
+  it("checks a personal upload's whole digest before reserving finalization", async () => {
+    const wrongWhole = "0".repeat(64);
+    const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, wrongWhole);
+    await service.uploadChunk(7, session.uploadId, 0, bytes);
+    expect(chunks[0].sha256).toBe(expectedSha256);
+    const reserve = jest.fn();
+    jest.spyOn(SsdCrossFsFinalizer.prototype, "finalize").mockImplementation(async (_request, preflight) => {
+      if (preflight) await preflight(index => fs.openSync(path.join(session.tempPath, String(index)), "r"));
+      reserve();
+      throw new Error("unexpected reservation");
+    });
+    await expect(service.completeUpload(7, session.uploadId)).rejects.toMatchObject({
+      status: 400, message: "Whole-file checksum mismatch",
+    });
+    expect(reserve).not.toHaveBeenCalled();
+    await expect(service.abortUpload(7, session.uploadId)).resolves.toBeUndefined();
+  });
+
+  it("retries only committed pending SSD cleanup on a later periodic pass", async () => {
+    const original = db.query.getMockImplementation();
+    db.query.mockImplementation((sql: string, ...args: unknown[]) => {
+      if (sql.includes("op.state='committed'") && sql.includes(`op."cleanupState"='pending'`)) {
+        expect(sql).toContain('s."workspaceId"=$1');
+        expect(sql).toContain("LIMIT 1");
+        expect(args[0]).toEqual([SSD_UPLOAD_WORKSPACE.id]);
+        return [{ id: "committed-receipt" }];
+      }
+      return original(sql, ...args);
+    });
+    const recovery = jest.spyOn(SsdFinalizationRecovery.prototype, "recover")
+      .mockRejectedValueOnce(Object.assign(new Error("root busy"), { code: "EWOULDBLOCK" }))
+      .mockResolvedValueOnce({ id: 1 } as FileEntity);
+    await expect(service.cleanupExpiredSessions()).resolves.toBe(0);
+    await expect(service.cleanupExpiredSessions()).resolves.toBe(1);
+    expect(recovery.mock.calls).toEqual([["committed-receipt"], ["committed-receipt"]]);
+  });
+
   it("maps recovery lock contention to HTTP 503 while preserving an ambiguous commit error", async () => {
     const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);
     reserved = true;

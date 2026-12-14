@@ -421,7 +421,7 @@ export class SsdUploadsService {
   private recovery(id: string, store = this.store) {
     return this.finalizationAttempt(() => new SsdFinalizationRecovery(store, this.filesystem(), (fd, operation) => checkpointSsdMime(store, fd, operation)).recover(id));
   }
-  private async verifyPublicSource(session: UploadSessionEntity, openChunk: (index: number) => number): Promise<void> {
+  private async verifySourceBeforeReservation(session: UploadSessionEntity, openChunk: (index: number) => number): Promise<void> {
     const whole = createHash("sha256");
     for (let index = 0; index < session.totalChunks; index++) {
       const size = Math.min(session.chunkSize, session.totalSize - index * session.chunkSize);
@@ -457,7 +457,7 @@ export class SsdUploadsService {
       store, this.filesystem(), (fd, operation) => checkpointSsdMime(store, fd, operation),
     ).finalize(
       { userId, uploadId, expectedSha256: session.expectedSha256! },
-      access ? openChunk => this.verifyPublicSource(session, openChunk) : undefined,
+      openChunk => this.verifySourceBeforeReservation(session, openChunk),
     ));
     const [committed] = await this.db.query(`SELECT id FROM ssd_finalization_operations WHERE "userId"=$1 AND "uploadId"=$2`, [userId, uploadId]);
     if (committed) {
@@ -533,6 +533,24 @@ export class SsdUploadsService {
   async cleanupExpiredSessions(): Promise<number> {
     if (!this.enabled) return 0;
     let cleaned = 0;
+    // A committed receipt can only move to cleaned. Resume that exact SSD
+    // operation once per periodic pass; never complete an uncommitted upload
+    // or reapply quota from background housekeeping.
+    const [committed] = await this.db.query(
+      `SELECT op.id FROM ssd_finalization_operations op
+       JOIN upload_sessions s ON s.id=op."sessionId"
+       WHERE op.state='committed' AND op."cleanupState"='pending'
+         AND s."workspaceId"=$1 ORDER BY op.id LIMIT 1`,
+      [SSD_UPLOAD_WORKSPACE.id],
+    );
+    if (committed) {
+      try {
+        await this.recovery(committed.id);
+        cleaned++;
+      } catch {
+        this.logger.warn("Committed SSD cleanup retained; busy or inspection required");
+      }
+    }
     // The global journal has at most one pending entry. Revocation is
     // authoritative only after a second check inside beginCancellation.
     const [candidate] = await this.db.query(
