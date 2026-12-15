@@ -9681,7 +9681,7 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
                 if mode == 'before_stop':
                     raise RuntimeError('interrupted after disarming')
                 return db_id
-            if cmd == ['stop', '--time', '60', db_id]:
+            if cmd in (['stop', '-t', '60', db_id], ['stop', '--time', '60', db_id]):
                 self.assertEqual(restart, 'no')
                 calls.append('stop')
                 if mode == 'delayed_exit':
@@ -9690,6 +9690,10 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
                     running = False
                 if mode == 'foreign_reply':
                     return 'f' * 64
+                if cmd[1] == '--time':
+                    # Docker emits this flag diagnostic on stdout, before the
+                    # echoed ID. It is not a trusted alternate reply format.
+                    return 'Flag --time has been deprecated, use --timeout instead\n' + db_id
                 if mode == 'lost_reply':
                     raise subprocess.TimeoutExpired(cmd, 75)
                 if mode == 'failed_reply':
