@@ -7826,6 +7826,46 @@ class SSDDrainPostgresSession:
             self.process.stdout.close()
 
 
+def bind_ssd_drain_session(config, deps, installed, project, upload):
+    """Provide one exact installed PostgreSQL target, not update admission."""
+    require(type(upload) is dict and upload.get('mode') == 'on',
+            'SSD drain requires the qualified ON runtime')
+
+    def inspect_runtime():
+        return qualify_upload_runtime(
+            config, deps, installed, project, roles=('db', 'backend'),
+            expected_receipt=upload)
+
+    baseline = inspect_runtime()
+    require(baseline['manifest_sha256'] == installed['manifest_sha256']
+            and baseline['project'] == project and baseline['upload'] == upload
+            and set(baseline['containers']) == {'db', 'backend'},
+            'SSD drain runtime authority mismatch')
+    ids = tuple(baseline['containers'][role]['container_id']
+                for role in ('db', 'backend'))
+    require(all(type(value) is str and HASH.fullmatch(value) for value in ids)
+            and ids[0] != ids[1], 'invalid SSD drain container identity')
+
+    def confirm_runtime():
+        require(inspect_runtime() == baseline,
+                'SSD drain runtime authority changed')
+
+    argv = docker_prefix(config) + [
+        'exec', '-i', ids[0], '/bin/sh', '-ec',
+        'test -n "$POSTGRES_USER"; '
+        'case "$POSTGRES_DB" in ""|*=*|*/*) exit 1;; esac; '
+        'exec env -i PATH=/usr/local/bin:/usr/bin:/bin PGCONNECT_TIMEOUT=3 '
+        'psql -X -Atqw -v ON_ERROR_STOP=1 -h /var/run/postgresql '
+        '-U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+    ]
+
+    def open_session(deadline):
+        confirm_runtime()
+        return SSDDrainPostgresSession(argv, compose_env(config), deadline)
+
+    return open_session, confirm_runtime
+
+
 class SSDUpdateDrainBusy(Refusal):
     """Retryable refusal before checkpoint creation or stopping writers."""
 

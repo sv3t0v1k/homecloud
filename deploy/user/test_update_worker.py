@@ -10325,6 +10325,67 @@ class SSDUpdateDrainAdmissionTests(unittest.TestCase):
         self.session.close.assert_called_once()
 
 
+class SSDDrainRuntimeBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {"docker_config": "/etc/homecloud/docker",
+                       "compose_project_dir": "/srv/homecloud",
+                       "runtime_env": "/etc/homecloud/runtime.env"}
+        self.installed = {"manifest_sha256": "a" * 64}
+        self.upload = {"mode": "on"}
+        self.evidence = {
+            "manifest_sha256": self.installed["manifest_sha256"],
+            "upload": self.upload,
+            "project": "homecloud-user",
+            "runtime_sha256": "e" * 64,
+            "containers": {"db": {"container_id": "b" * 64},
+                           "backend": {"container_id": "c" * 64}},
+        }
+
+    def binding(self):
+        return worker.bind_ssd_drain_session(
+            self.config, None, self.installed, "homecloud-user", self.upload)
+
+    def test_exact_verified_container_argv_and_sanitized_environment(self):
+        with mock.patch.object(worker, "qualify_upload_runtime",
+                               return_value=self.evidence) as qualify, \
+                mock.patch.object(worker, "SSDDrainPostgresSession") as transport:
+            open_session, confirm_runtime = self.binding()
+            confirm_runtime()
+            result = open_session(18)
+            self.assertIs(result, transport.return_value)
+            self.assertEqual(qualify.call_args.kwargs,
+                             {"roles": ("db", "backend"), "expected_receipt": self.upload})
+            argv, env, deadline = transport.call_args.args
+            self.assertEqual(argv[:7], ["docker", "--config", self.config["docker_config"],
+                                       "--host", "unix:///var/run/docker.sock", "exec", "-i"])
+            self.assertEqual(argv[7], "b" * 64)
+            self.assertIn("psql -X -Atqw -v ON_ERROR_STOP=1 -h /var/run/postgresql", argv[-1])
+            self.assertIn("exec env -i", argv[-1])
+            self.assertEqual(env, {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
+            self.assertEqual(deadline, 18)
+
+    def test_refuses_changed_database_or_backend_before_exec_and_handoff(self):
+        for role in ("db", "backend"):
+            new = dict(self.evidence, containers={**self.evidence["containers"],
+                       role: {"container_id": "d" * 64}})
+            with self.subTest(role=role), \
+                    mock.patch.object(worker, "qualify_upload_runtime",
+                                      side_effect=[self.evidence, new]), \
+                    mock.patch.object(worker, "SSDDrainPostgresSession") as transport:
+                open_session, _confirm_runtime = self.binding()
+                with self.assertRaises(worker.Refusal):
+                    open_session(18)
+                transport.assert_not_called()
+
+    def test_refuses_non_container_or_wrong_project(self):
+        for update in ({"project": "other"}, {"containers": {
+                "db": {"container_id": "db"}, "backend": {"container_id": "c" * 64}}}):
+            with self.subTest(update=update), mock.patch.object(
+                    worker, "qualify_upload_runtime", return_value={**self.evidence, **update}):
+                with self.assertRaises(worker.Refusal):
+                    self.binding()
+
+
 class SSDDrainPostgresTransportTests(unittest.TestCase):
     def peer(self, body):
         import time
