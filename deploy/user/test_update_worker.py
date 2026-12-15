@@ -7942,6 +7942,7 @@ class SSDStartupLeaseTests(unittest.TestCase):
         self.marker = self.directory / "maintenance.inhibit"
         self.marker.write_bytes(b"homecloud-maintenance-v1\n")
         self.marker.chmod(0o600)
+        self.operation = "e" * 64
         self.container = "a" * 64
         opened = self.marker.stat()
         self.identity = [opened.st_dev, opened.st_ino]
@@ -7950,6 +7951,61 @@ class SSDStartupLeaseTests(unittest.TestCase):
             patcher = mock.patch.object(worker, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_inhibitor_requires_exact_checkpoint_operation_attribute(self):
+        operation = "b" * 64
+        attribute = "user.homecloud.update-operation"
+        for names, token, accepted in (
+            ([attribute], operation.encode(), True),
+            ([], operation.encode(), False),
+            ([attribute], b"c" * 64, False),
+            ([attribute, "user.unexpected"], operation.encode(), False),
+        ):
+            with self.subTest(names=names, accepted=accepted), \
+                    mock.patch.object(worker.os, "listxattr", create=True, return_value=names), \
+                    mock.patch.object(worker.os, "getxattr", create=True, return_value=token) as read:
+                if accepted:
+                    self.assertEqual(worker.verify_ssd_restart_inhibitor(
+                        self.marker, self.identity, operation_id=operation, running=False), self.identity)
+                    self.assertIsInstance(read.call_args.args[0], int)
+                    self.assertEqual(read.call_args.args[1], attribute)
+                    with self.assertRaises(worker.Refusal):
+                        worker.read_upload_config_bytes(self.marker, 0o600, 128)
+                else:
+                    with self.assertRaises(worker.Refusal):
+                        worker.verify_ssd_restart_inhibitor(
+                            self.marker, self.identity, operation_id=operation, running=False)
+        self.marker.unlink()
+        self.assertIsNone(worker.verify_ssd_restart_inhibitor(
+            self.marker, self.identity, operation_id=operation, running=True))
+        with self.assertRaises(worker.Refusal):
+            worker.verify_ssd_restart_inhibitor(
+                self.marker, self.identity, operation_id=operation, running=False)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux descriptor xattrs")
+    def test_inhibitor_validates_native_descriptor_xattrs(self):
+        operation = "b" * 64
+        attribute = "user.homecloud.update-operation"
+
+        def check():
+            return worker.verify_ssd_restart_inhibitor(
+                self.marker, self.identity, operation_id=operation, running=False)
+
+        with self.assertRaises(worker.Refusal):
+            check()
+        os.setxattr(self.marker, attribute, b"c" * 64)
+        with self.assertRaises(worker.Refusal):
+            check()
+        os.setxattr(self.marker, attribute, operation.encode("ascii"))
+        self.assertEqual(check(), self.identity)
+        os.setxattr(self.marker, "user.unexpected", b"extra")
+        with self.assertRaises(worker.Refusal):
+            check()
+
+    def tag_lease_marker(self):
+        if not hasattr(os, 'setxattr'):
+            self.skipTest("requires Linux descriptor xattrs")
+        os.setxattr(self.marker, 'user.homecloud.update-operation', self.operation.encode('ascii'))
 
     def locked_by_another_description(self, path):
         with path.open("rb") as probe:
@@ -7960,7 +8016,8 @@ class SSDStartupLeaseTests(unittest.TestCase):
             return False
 
     def test_publishes_only_live_lease_then_removes_it(self):
-        with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container) as lease:
+        self.tag_lease_marker()
+        with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container, operation_id=self.operation) as lease:
             self.assertEqual(lease.name, f"ssd-update-start.{self.container[:12]}.{self.identity[0]}.{self.identity[1]}")
             self.assertEqual(lease.stat().st_mode & 0o777, 0o644)
             self.assertTrue(self.locked_by_another_description(lease))
@@ -7968,17 +8025,19 @@ class SSDStartupLeaseTests(unittest.TestCase):
         self.assertEqual(self.marker.read_bytes(), b"homecloud-maintenance-v1\n")
 
     def test_error_revokes_and_never_touches_existing_or_foreign_grant(self):
+        self.tag_lease_marker()
         with self.assertRaisesRegex(RuntimeError, "synthetic cutoff"):
-            with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container) as grant:
+            with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container, operation_id=self.operation) as grant:
                 raise RuntimeError("synthetic cutoff")
         self.assertFalse(grant.exists())
         grant.write_bytes(b"existing")
         with self.assertRaises(worker.Refusal):
-            with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container):
+            with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container, operation_id=self.operation):
                 self.fail("permitted duplicate lease")
         self.assertEqual(grant.read_bytes(), b"existing")
 
     def test_only_exact_unlocked_stale_lease_is_reclaimed_for_pristine_container(self):
+        self.tag_lease_marker()
         path = self.directory / f"ssd-update-start.{self.container[:12]}.{self.identity[0]}.{self.identity[1]}"
         path.touch()
         path.chmod(0o644)
@@ -7986,31 +8045,33 @@ class SSDStartupLeaseTests(unittest.TestCase):
             worker.fcntl.flock(live, worker.fcntl.LOCK_EX | worker.fcntl.LOCK_NB)
             with self.assertRaises(worker.Refusal):
                 with worker.ssd_backend_startup_lease(
-                        self.marker, self.identity, self.container, reclaim_pristine=True):
+                        self.marker, self.identity, self.container, operation_id=self.operation, reclaim_pristine=True):
                     self.fail('accepted a live grant')
         self.assertTrue(path.exists())
         with path.open('rb') as stale:
             old = os.fstat(stale.fileno())
             with worker.ssd_backend_startup_lease(
-                    self.marker, self.identity, self.container, reclaim_pristine=True) as lease:
+                    self.marker, self.identity, self.container, operation_id=self.operation, reclaim_pristine=True) as lease:
                 self.assertFalse(os.path.samestat(old, lease.stat()))
                 self.assertTrue(self.locked_by_another_description(lease))
         self.assertFalse(path.exists())
 
     def test_rejects_marker_identity_and_full_container_id(self):
+        self.tag_lease_marker()
         for marker, container in [
             ([self.identity[0], self.identity[1] + 1], self.container),
             (self.identity, self.container[:12]),
             (self.identity, "../" + self.container),
         ]:
             with self.subTest(marker=marker, container=container), self.assertRaises(worker.Refusal):
-                with worker.ssd_backend_startup_lease(self.marker, marker, container):
+                with worker.ssd_backend_startup_lease(self.marker, marker, container, operation_id=self.operation):
                     self.fail("permitted foreign identity")
         self.assertEqual(list(self.directory.iterdir()), [self.marker])
 
     def test_replaced_grant_is_never_unlinked(self):
+        self.tag_lease_marker()
         with self.assertRaises(worker.Refusal):
-            with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container) as grant:
+            with worker.ssd_backend_startup_lease(self.marker, self.identity, self.container, operation_id=self.operation) as grant:
                 replacement = self.directory / "stub"
                 replacement.touch()
                 replacement.replace(grant)
@@ -8665,6 +8726,8 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         self.marker = self.root / 'maintenance' / 'maintenance.inhibit'
         self.marker.parent.chmod(0o711)
         self.put(self.marker, b'homecloud-maintenance-v1\n')
+        if hasattr(os, 'setxattr'):
+            os.setxattr(self.marker, 'user.homecloud.update-operation', self.operation.encode('ascii'))
         def identity(path):
             info = path.stat()
             return [info.st_dev, info.st_ino]
@@ -8790,6 +8853,8 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             self.restart(running=True)
         self.marker.rename(self.marker.with_name('old-marker'))
         self.put(self.marker, b'homecloud-maintenance-v1\n')
+        if hasattr(os, 'setxattr'):
+            os.setxattr(self.marker, 'user.homecloud.update-operation', self.operation.encode('ascii'))
         with self.assertRaisesRegex(worker.Refusal, 'differs from capture'):
             self.restart()
         self.marker.unlink()
