@@ -2336,10 +2336,23 @@ def check_candidate_order(installed, candidate, channel):
 SSD_UPDATE_SOURCE_PROTOCOL = 'homecloud-ssd-update-source-v1'
 
 
+SSD_RELEASE_BASELINE_PROTOCOL = 'homecloud-release-ssd-clean-v1'
+
+
+def require_ssd_release_baseline(config, verified_lock, compatibility=None):
+    """TEST capability does not authorize a RELEASE baseline."""
+    if configured_channel(config) == 'release':
+        if compatibility is None:
+            compatibility = load_signed_module(config, verified_lock, 'update-compatibility.py')
+        require(compatibility.get('SSD_RELEASE_BASELINE_PROTOCOL') == SSD_RELEASE_BASELINE_PROTOCOL,
+                'signed deployment lacks a clean RELEASE SSD baseline capability')
+
+
 def verify_ssd_update_source_protocol(config, verified_lock):
     compatibility = load_signed_module(config, verified_lock, 'update-compatibility.py')
     require(compatibility.get('SSD_UPDATE_SOURCE_PROTOCOL') == SSD_UPDATE_SOURCE_PROTOCOL,
             'signed deployment does not support SSD-on updates')
+    require_ssd_release_baseline(config, verified_lock, compatibility)
     helper = load_signed_module(config, verified_lock, 'update-backup.py')
     require(helper.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL
             and helper.get('SSD_CHECKPOINT_TRANSACTION') == 'fenced-sql-and-journal-v1',
@@ -4414,7 +4427,7 @@ def recover_checkpoint(
     return True
 
 
-def install_signed_bundle(config, deps, descriptors, identity, installed, *, test_forward=False):
+def install_signed_bundle(config, deps, descriptors, identity, installed, *, ssd_forward=False):
     reason = 'DEPLOYMENT_INTEGRITY'
     try:
         key = load_public_key()
@@ -4422,8 +4435,7 @@ def install_signed_bundle(config, deps, descriptors, identity, installed, *, tes
         check_deployment_compatibility(deployment, installed)
         project, _ = verify_recovery_runtime(config, key, signed_updates=True)
         compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
-        if test_forward:
-            require(active_channel(config) == 'test', 'SSD forward qualification requires TEST')
+        if ssd_forward:
             upload = require_qualified_ssd_update_source(config, deps, installed, deployment, project)
             check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
         else:
@@ -4460,7 +4472,7 @@ def install_signed_bundle(config, deps, descriptors, identity, installed, *, tes
         raise Refusal('signed update preparation refused') from None
 
     capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs,
-                         **({'test_forward': True} if test_forward else {}))
+                         **({'ssd_forward': True} if ssd_forward else {}))
 
 
 
@@ -8083,7 +8095,7 @@ def ssd_update_drain(open_session, confirm_runtime, *, timeout=60, interval=1,
         session.close()
 
 
-def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, test_forward=False):
+def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, ssd_forward=False):
     require(
         not staged.get('share_policy_discovery_only'),
         'discovery-only share policy cannot be activated',
@@ -8095,9 +8107,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
     upload = read_upload_lifecycle_contract(config, deployment)
     ssd = upload['mode'] == 'on'
-    require(type(test_forward) is bool and
-            (not test_forward or (ssd and active_channel(config) == 'test')),
-            'SSD forward qualification requires TEST and an ON source')
+    require(type(ssd_forward) is bool and
+            (not ssd_forward or ssd), 'SSD forward qualification requires an ON source')
     try:
         if ssd:
             verify_ssd_rollback_locks(descriptors)
@@ -8110,6 +8121,10 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             require(helper.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL,
                     'installed helper lacks SSD drain checkpoint protocol')
             candidate_authority = dict(staged, runtime_env=config['runtime_env'])
+            if active_channel(config) == 'release':
+                require(ssd_forward, 'RELEASE SSD requires the signed forward updater')
+                require_ssd_release_baseline(config, deployment)
+                require_ssd_release_baseline(candidate_authority, candidate)
             require(read_ssd_startup_binding(config, deployment)
                     == read_ssd_startup_binding(candidate_authority, candidate),
                     'SSD transaction generation authority differs')
@@ -8202,7 +8217,7 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             pending = read_bundle_journal(ssd_recovery=True)
             require(pending is not None and pending['candidate'] == identity,
                     'SSD cutover journal missing')
-            if test_forward:
+            if ssd_forward:
                 # The TEST-only caller pinned both signed generations. The
                 # driver owns the durable DATABASE boundary and terminal commit.
                 return execute_bound_ssd_forward_transaction(
@@ -8405,31 +8420,30 @@ def migrate_legacy_bundle(deps, source):
         release_operation_locks(descriptors)
 
 
-def use_signed_test_ssd_lifecycle():
-    """Only the permanent signed launcher may select the TEST-only path."""
+def signed_ssd_lifecycle_channel():
+    """Route only; signed source eligibility is proved under operation locks."""
     if globals().get('__homecloud_ssd_launcher_protocol__') != SSD_LAUNCHER_PROTOCOL:
-        return False
+        return None
     config = load_config()
-    if active_channel(config) != 'test':
-        return False
+    channel = active_channel(config)
     _, inventory, _ = read_upload_lifecycle_inventory()
-    return 'upload' in inventory
+    return channel if 'upload' in inventory else None
 
 
-def check_test_ssd_setup(config, allowed):
-    require(type(allowed) is bool, 'invalid SSD TEST admission')
-    if not allowed:
+def check_ssd_setup(config, channel):
+    if channel is None:
         assert_upload_lifecycle_off()
         return False
-    require(active_channel(config) == 'test', 'SSD setup is limited to signed TEST')
+    require(channel in ('test', 'release') and active_channel(config) == channel,
+            'SSD setup channel does not match signed runtime')
     _, inventory, _ = read_upload_lifecycle_inventory()
-    require('upload' in inventory, 'SSD TEST setup requires SSD ON')
+    require('upload' in inventory, 'SSD setup requires SSD ON')
     return True
 
 
-def refresh_release_candidate(deps, *, allow_ssd_test=False):
+def refresh_release_candidate(deps, *, ssd_channel=None):
     config = load_config()
-    ssd = check_test_ssd_setup(config, allow_ssd_test)
+    ssd = check_ssd_setup(config, ssd_channel)
     descriptors = acquire_operation_locks()
     try:
         installed, _ = read_installed_lock()
@@ -8504,19 +8518,19 @@ def dispatch_bound_ssd_recovery(config, deps, descriptors, *, resume=False):
     return True
 
 
-def resume_ssd_test(deps):
-    """Continue an exact signed TEST transaction, never roll back a started DB."""
-    require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD TEST resume requires root Linux host')
+def resume_ssd(deps, *, channel):
+    """Continue an exact signed SSD transaction, never roll back a started DB."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD resume requires root Linux host')
     require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
-            'SSD TEST resume requires the permanent signed launcher')
+            'SSD resume requires the permanent signed launcher')
     config = load_config()
-    check_test_ssd_setup(config, True)
+    check_ssd_setup(config, channel)
     descriptors = acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors)
         intent, _ = read_checkpoint_intent()
         require(intent.get('upload_contract', {}).get('mode') == 'on',
-                'SSD TEST resume requires bound checkpoint')
+                'SSD resume requires bound checkpoint')
         identity = intent['candidate']
         if not journal_exists():
             if os.path.lexists(ssd_terminal_receipt_path(intent)):
@@ -8528,7 +8542,7 @@ def resume_ssd_test(deps):
         pending = read_bundle_journal(ssd_recovery=True, dispatch_only=True)
         require(pending is not None and pending['candidate'] == identity
                 and pending['previous'] == intent['previous'],
-                'SSD TEST resumed identity differs from checkpoint')
+                'SSD resumed identity differs from checkpoint')
         if pending['step'] in SSD_FORWARD_PHASES:
             return execute_bound_ssd_forward_transaction(
                 config, deps, load_public_key(), identity, descriptors)
@@ -8537,11 +8551,11 @@ def resume_ssd_test(deps):
         release_operation_locks(descriptors)
 
 
-def install_ssd_test(deps):
-    """Use only the existing authenticated admin inbox on a qualified TEST host."""
-    require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD TEST install requires root Linux host')
+def install_ssd(deps, *, channel):
+    """Use only the existing authenticated admin inbox on a qualified SSD host."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD install requires root Linux host')
     config = load_config()
-    check_test_ssd_setup(config, True)
+    check_ssd_setup(config, channel)
     descriptors = acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors)
@@ -8550,21 +8564,21 @@ def install_ssd_test(deps):
         assert_no_foreign_operation()
         directory = BASE_DIR / 'status'
         require(not any(os.path.lexists(directory / name) for name in ('current.json', 'archiving.json')),
-                'prior TEST attempt must be archived or reconciled')
+                'prior SSD attempt must be archived or reconciled')
         request = BASE_DIR / 'inbox' / 'request.json'
         if not os.path.lexists(request):
             return
         installed, installed_payload = read_installed_lock()
         key = load_public_key()
         deployment, payload = verify_local_deployment(config, deps, key)
-        require(payload == installed_payload, 'SSD TEST installed signature differs from deployment')
+        require(payload == installed_payload, 'SSD installed signature differs from deployment')
         project, _ = verify_recovery_runtime(config, key, signed_updates=True)
         require_qualified_ssd_update_source(config, deps, installed, deployment, project)
-        identity = read_request('test')
+        identity = read_request(channel)
         publish_status(identity, 'VALIDATION_REQUIRED', None, deps)
         request.unlink()
         fsync_dir(request.parent)
-        return install_signed_bundle(config, deps, descriptors, identity, installed, test_forward=True)
+        return install_signed_bundle(config, deps, descriptors, identity, installed, ssd_forward=True)
     finally:
         release_operation_locks(descriptors)
 
@@ -8850,14 +8864,14 @@ def verify_database_migrations(config, deps, lock):
             'actual database migrations differ from release lock')
 
 
-def bootstrap(deps, *, allow_ssd_test=False):
+def bootstrap(deps, *, ssd_channel=None):
     """First-time binding: locate the signed release whose images are EXACTLY
     the installed ones and persist it as installed-lock.json. Refuses when a
     lock already exists or no published signed release matches — updates stay
     unavailable rather than guessing the deployment evidence."""
     require(os.geteuid() == 0, 'requires root')
     config = load_config()
-    ssd = check_test_ssd_setup(config, allow_ssd_test)
+    ssd = check_ssd_setup(config, ssd_channel)
     lock_fds = acquire_operation_locks()
     try:
         assert_no_foreign_operation()
@@ -8932,7 +8946,7 @@ def create_marker(identity, archive_name):
             os.unlink(temporary)
 
 
-def archive(deps, *, allow_ssd_test=False):
+def archive(deps, *, ssd_channel=None):
     """Rotate a terminal receipt so the next self-service request is admitted.
 
     Marker protocol: archiving.json exists exactly while a receipt is mid-rotation;
@@ -8950,9 +8964,9 @@ def archive(deps, *, allow_ssd_test=False):
         if os.path.lexists(checkpoint_intent()):
             if dispatch_bound_ssd_recovery(load_config(), deps, lock_fds):
                 return
-        if allow_ssd_test:
+        if ssd_channel is not None:
             config = load_config()
-            check_test_ssd_setup(config, True)
+            check_ssd_setup(config, ssd_channel)
             verify_ssd_rollback_locks(lock_fds)
             require(not os.path.lexists(checkpoint_intent()) and not journal_exists(),
                     'interrupted SSD TEST update requires reconciliation')
@@ -8960,7 +8974,7 @@ def archive(deps, *, allow_ssd_test=False):
             installed, installed_payload = read_installed_lock()
             key = load_public_key()
             deployment, payload = verify_local_deployment(config, deps, key)
-            require(payload == installed_payload, 'SSD TEST installed signature differs from deployment')
+            require(payload == installed_payload, 'SSD installed signature differs from deployment')
             project, _ = verify_recovery_runtime(config, key, signed_updates=True)
             require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         else:
@@ -10313,25 +10327,28 @@ def main(argv=None, deps=None):
     require(args.generation is None, 'unexpected worker argument')
 
     if args.mode == 'install':
-        if use_signed_test_ssd_lifecycle() and not os.path.lexists(checkpoint_intent()):
-            install_ssd_test(deps)
+        channel = signed_ssd_lifecycle_channel()
+        if channel is not None and not os.path.lexists(checkpoint_intent()):
+            install_ssd(deps, channel=channel)
         else:
             install(deps)
     elif args.mode == 'install-ssd-test':
-        install_ssd_test(deps)
+        install_ssd(deps, channel='test')
     elif args.mode in ('bootstrap', 'bootstrap-ssd-test'):
-        bootstrap(deps, **({'allow_ssd_test': True} if args.mode == 'bootstrap-ssd-test' else {}))
+        channel = 'test' if args.mode == 'bootstrap-ssd-test' else signed_ssd_lifecycle_channel()
+        bootstrap(deps, **({'ssd_channel': channel} if channel is not None else {}))
     elif args.mode == 'discover-ssd-test':
-        refresh_release_candidate(deps, allow_ssd_test=True)
+        refresh_release_candidate(deps, ssd_channel='test')
     elif args.mode == 'recovery-admission':
         result = recovery_admission(deps)
         print(json.dumps(result, sort_keys=True))
         print('RECOVERY_IDENTITY_PREFLIGHT_PASS')
     elif args.mode == 'resume-ssd-test':
-        resume_ssd_test(deps)
+        resume_ssd(deps, channel='test')
     elif args.mode == 'resume':
-        if use_signed_test_ssd_lifecycle() and os.path.lexists(checkpoint_intent()):
-            return resume_ssd_test(deps)
+        channel = signed_ssd_lifecycle_channel()
+        if channel is not None and os.path.lexists(checkpoint_intent()):
+            return resume_ssd(deps, channel=channel)
         require(os.geteuid() == 0, 'requires root')
         if not os.path.lexists(checkpoint_intent()):
             assert_upload_lifecycle_off()
@@ -10373,7 +10390,8 @@ def main(argv=None, deps=None):
         finally:
             release_operation_locks(descriptors)
     else:
-        options = {'allow_ssd_test': True} if use_signed_test_ssd_lifecycle() else {}
+        channel = signed_ssd_lifecycle_channel()
+        options = {'ssd_channel': channel} if channel is not None else {}
         archive(deps, **options)
         try:
             refresh_release_candidate(deps, **options)
