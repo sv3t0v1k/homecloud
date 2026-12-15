@@ -1208,6 +1208,76 @@ class CheckpointInterruptionTests(unittest.TestCase):
 
 
 
+class SSDDrainCheckpointTransportTests(unittest.TestCase):
+    def run_peer(self, body, notify, timeout=3):
+        prefix = (
+            'import os, socket\n'
+            's = socket.socket(fileno=int(os.environ["DRAIN_FD"]))\n'
+            'def ask(code):\n'
+            '    s.sendall(code)\n'
+            '    assert s.recv(1) == code\n'
+        )
+        with backup.open_ssd_drain_channel(notify) as (parent, child, handoff):
+            result = backup.run_helper_process(
+                [sys.executable, "-c", prefix + body],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                env={"DRAIN_FD": str(child.fileno())},
+                pass_fds=(child.fileno(),), drain_channel=(parent, child, handoff),
+            )
+        return result
+
+    def test_child_cannot_move_to_next_phase_before_parent_confirms(self):
+        phases = []
+        result = self.run_peer(
+            'for code in (b"I", b"S", b"F"): ask(code)\nprint("complete")\n',
+            phases.append)
+        self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"complete\n")
+
+    def test_two_real_protocol_endpoints_exchange_in_order(self):
+        phases = []
+        script = (
+            'import importlib.util, os\n'
+            'spec=importlib.util.spec_from_file_location("checkpoint",os.environ["HELPER"])\n'
+            'module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n'
+            'with module.receive_ssd_drain_channel(os.environ["DRAIN_FD"], ()) as ask:\n'
+            ' for phase in ("before-intent","before-stop","writers-fenced"): ask(phase)\n'
+            'print("child completed")\n'
+        )
+        with backup.open_ssd_drain_channel(phases.append) as channel:
+            fd = channel[1].fileno()
+            result = backup.run_helper_process(
+                [sys.executable, "-B", "-c", script],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3,
+                env={"DRAIN_FD": str(fd), "HELPER": backup.__file__},
+                pass_fds=(fd,), drain_channel=channel)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"child completed\n")
+        self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
+
+    def test_out_of_order_or_eof_do_not_reach_callback(self):
+        for body in ('ask(b"S")\n', 's.close()\n'):
+            with self.subTest(body=body):
+                phases = []
+                with self.assertRaises(backup.CheckpointError):
+                    self.run_peer(body, phases.append)
+                self.assertEqual(phases, [])
+
+    def test_denial_propagates_and_child_cannot_continue(self):
+        phases = []
+        def refuse(phase):
+            phases.append(phase)
+            raise backup.CheckpointError("real admission refusal")
+        with self.assertRaisesRegex(backup.CheckpointError, "real admission refusal"):
+            self.run_peer('ask(b"I")\nask(b"S")\n', refuse)
+        self.assertEqual(phases, ["before-intent"])
+
+    def test_hung_child_is_bounded_even_if_no_output(self):
+        with self.assertRaises(TimeoutError):
+            self.run_peer('import time\ntime.sleep(30)\n', lambda _: None, timeout=1)
+
+
 class ResourceDeadlineTests(unittest.TestCase):
     def test_expired_helper_terminates_process_group(self):
         process = mock.Mock()

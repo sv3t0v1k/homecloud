@@ -27,6 +27,8 @@ import { allocateNamespaceName } from "../files/namespace-name";
 import { PublicUploadAccess } from "./public-upload-access";
 import { checkpointSsdMime } from "./ssd-mime";
 
+import { requireSsdUpdateAdmission } from "./ssd-update-admission";
+
 export interface SsdIngressCapability {
   root: string;
   destination: string;
@@ -180,6 +182,9 @@ export class SsdUploadsService {
   }
 
   async reserveLegacyCapacity(manager: EntityManager, bytes: number): Promise<void> {
+    // Public uploads without a whole-file checksum can still use the legacy
+    // path on an SSD ON host. Existing public replays return before reservation.
+    await requireSsdUpdateAdmission(manager);
     await this.lockAdmission(manager);
     if (await this.headroom(null, manager) < 2n * BigInt(bytes))
       throw new ServiceUnavailableException("Insufficient HDD capacity");
@@ -238,6 +243,9 @@ export class SsdUploadsService {
             manager, userId, parentId, filename, "file", undefined, active.map(row => row.filename),
           );
         }
+        // A public replay above may continue an existing upload while the
+        // updater waits. Only new sessions pass through the admission fence.
+        await requireSsdUpdateAdmission(manager);
         await this.lockAdmission(manager);
         await this.capacity(capability.root, totalSize, manager);
         const accounting = await readStorageCommitments(
