@@ -857,6 +857,70 @@ describe('PreviewModal', () => {
     expect(screen.getByRole('button', { name: 'Предыдущий файл' })).toBeDisabled()
   })
 
+  it('shows a bounded filmstrip and requests only the sibling explicitly selected', async () => {
+    const urls: string[] = []
+    apiClient.defaults.adapter = async (config) => {
+      urls.push(config.url!)
+      if (config.url === '/previews/47') throw failure(config, 403, 'Forbidden')
+      return ok(config, { type: 'text', content: 'Доступный файл', mimeType: 'text/plain' })
+    }
+    const siblings = Array.from({ length: 12 }, (_, index) => file(40 + index, `frame-${index}.txt`))
+    const user = userEvent.setup()
+    render(<PreviewModal file={siblings[5]} siblings={siblings} onClose={() => undefined} />)
+
+    expect(await screen.findByText('Доступный файл')).toBeVisible()
+    const rail = screen.getByRole('group', { name: 'Лента кадров' })
+    expect(rail.querySelectorAll('button')).toHaveLength(7)
+    expect(rail.querySelector('img, video, audio')).toBeNull()
+    expect(screen.getByRole('button', { name: '6. frame-5.txt' })).toHaveAttribute('aria-current', 'true')
+    expect(urls).toEqual(['/previews/45'])
+
+    const target = screen.getByRole('button', { name: '8. frame-7.txt' })
+    await user.click(target)
+    expect(await screen.findByRole('alert')).toHaveTextContent('У вас нет разрешения')
+    expect(target).toHaveAttribute('aria-current', 'true')
+    expect(target).toHaveFocus()
+    expect(screen.queryByText('Доступный файл')).not.toBeInTheDocument()
+    expect(urls).toEqual(['/previews/45', '/previews/47'])
+  })
+
+  it('swipes only a fitted original image with one decisive horizontal touch', async () => {
+    apiClient.defaults.adapter = async config => {
+      if (config.method === 'delete') return ok(config, undefined)
+      return ok(config, originalImageMetadata(Number(config.url?.split('/')[2])))
+    }
+    const siblings = [file(71, 'first.png', 'image/png'), file(72, 'second.png', 'image/png')]
+    const user = userEvent.setup()
+    render(<PreviewModal file={siblings[0]} siblings={siblings} onClose={() => undefined} />)
+
+    fireEvent.load(await screen.findByRole('img', { name: 'Предпросмотр: first.png' }))
+    const surface = screen.getByRole('region', { name: 'Область просмотра изображения' })
+    const finger = (clientX: number, clientY: number, identifier = 1) => ({ clientX, clientY, identifier })
+    const start = () => fireEvent.touchStart(surface, { touches: [finger(155, 90)] })
+    const end = (x: number, y: number) => fireEvent.touchEnd(surface, { touches: [], changedTouches: [finger(x, y)] })
+
+    start()
+    end(125, 10)
+    start()
+    fireEvent.touchStart(surface, { touches: [finger(155, 90), finger(132, 93, 2)] })
+    end(65, 87)
+    start()
+    fireEvent.touchCancel(surface)
+    end(65, 87)
+    await user.click(screen.getByRole('button', { name: 'Исходный размер 1:1' }))
+    start()
+    end(65, 87)
+    expect(screen.getByRole('heading', { name: 'Просмотр: first.png' })).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: '100%' }))
+    await user.click(screen.getByRole('button', { name: 'На весь экран' }))
+    expect(screen.getByRole('dialog').querySelector('[data-cinema-expanded="true"]')).not.toBeNull()
+    start()
+    end(65, 87)
+    expect(await screen.findByRole('img', { name: 'Предпросмотр: second.png' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Следующий файл' })).toBeDisabled()
+  })
+
   it('does not render navigation controls without siblings', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, {
       type: 'text', content: 'solo', mimeType: 'text/plain',

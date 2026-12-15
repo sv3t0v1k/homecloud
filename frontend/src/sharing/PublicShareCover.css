@@ -412,3 +412,16 @@
   .public-share-util { border: 1px solid ButtonText; }
   .public-share-view-options .public-share-util[aria-pressed="true"] { border-color: Highlight; }
 }
+
+
+.public-share-showcase {
+  display: grid;
+  gap: var(--space-3, 12px);
+  padding-block-end: 1rem;
+  overflow-wrap: anywhere;
+}
+.public-share-showcase:empty { display: none; }
+.public-share-showcase p { margin: 0; white-space: pre-wrap; }
+.public-share-showcase .button { white-space: normal; text-align: center; }
+
+.public-share-cover-card .public-share-secondary { width: 100%; min-height: 50px; border-radius: 999px; }

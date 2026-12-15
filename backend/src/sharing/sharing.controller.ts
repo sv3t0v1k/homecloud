@@ -62,6 +62,9 @@ export class SharingController {
         maxDownloads: dto.maxDownloads,
         isFolder: dto.isFolder,
         allowUpload: dto.allowUpload,
+        ...(dto.showcase !== undefined ? { showcase: dto.showcase } : {}),
+        ...(dto.showcaseIntro !== undefined ? { showcaseIntro: dto.showcaseIntro } : {}),
+        ...(dto.showcaseFeaturedFileId !== undefined ? { showcaseFeaturedFileId: dto.showcaseFeaturedFileId } : {}),
         ...(dto.coverImage !== undefined ? { coverImage: dto.coverImage } : {}),
       },
     );

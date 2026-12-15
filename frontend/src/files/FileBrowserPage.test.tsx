@@ -11,6 +11,7 @@ import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
 import { apiClient, refreshSession, sessionClient } from '../api/client'
 import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './FileBrowserPage'
+import { WorkspaceDockProvider } from '../ui/WorkspaceDock'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
 import { UploadSpeedTracker } from './uploadSpeed'
@@ -361,8 +362,8 @@ describe('FileBrowserPage', () => {
     const selected = new File([new Uint8Array([1, 2, 3, 4])], 'new.png', { type: 'image/png' })
     await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), selected)
 
-    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: new.png' })).toHaveTextContent('Файл загружен'))
-    expect(screen.getByRole('listitem', { name: 'Загрузка: new.png' })).toHaveTextContent('Файл загружен')
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: new.png' })).toHaveTextContent('Готово'))
+    expect(screen.getByRole('listitem', { name: 'Загрузка: new.png' })).toHaveTextContent('Готово')
     const completedCard = screen.getByRole('listitem', {
       name: 'Загрузка: new.png',
     })
@@ -434,7 +435,7 @@ describe('FileBrowserPage', () => {
     const names = ['artifact.bin', 'unknown.xyzabc', 'noextension', 'misleading.jpg', 'small.txt']
     const user = userEvent.setup()
     await user.upload(picker, [...names.map((name) => new File([new Uint8Array([0, 255, 1])], name, { type: 'application/octet-stream' })), new File([], 'empty.bin')])
-    for (const name of names) await waitFor(() => expect(screen.getByRole('listitem', { name: `Загрузка: ${name}` })).toHaveTextContent('Файл загружен'))
+    for (const name of names) await waitFor(() => expect(screen.getByRole('listitem', { name: `Загрузка: ${name}` })).toHaveTextContent('Готово'))
     expect(createdNames.sort()).toEqual([...names].sort())
     expect(screen.getByRole('alert')).toHaveTextContent('Пустые файлы пока не поддерживаются')
     expect(screen.getByRole('progressbar', { name: 'Прогресс: artifact.bin' })).toHaveAttribute('value', '100')
@@ -464,8 +465,8 @@ describe('FileBrowserPage', () => {
     const dropped = fireEvent.drop(page, { dataTransfer })
     expect(dropped).toBe(false)
     await waitFor(() => expect(targets).toEqual([9, 9]))
-    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: drop-a.bin' })).toHaveTextContent('Файл загружен'))
-    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: drop-b.unknown' })).toHaveTextContent('Файл загружен'))
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: drop-a.bin' })).toHaveTextContent('Готово'))
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: drop-b.unknown' })).toHaveTextContent('Готово'))
     expect(screen.queryByText(/Отпустите файлы/)).not.toBeInTheDocument()
     expect(screen.getByLabelText('Выбрать файл для загрузки')).toBeEnabled()
   })
@@ -522,11 +523,11 @@ describe('FileBrowserPage', () => {
     const directory = (name: string, children: unknown[]) => ({ name, isDirectory: true, createReader: () => { let read = false; return { readEntries: (resolve: (entries: unknown[]) => void) => { resolve(read ? [] : children); read = true } } } })
     const root = directory('tree', [directory('empty', []), { name: 'leaf.txt', isDirectory: false, file: (resolve: (file: File) => void) => resolve(new File(['ab'], 'leaf.txt')) }])
     fireEvent.drop(screen.getByRole('region', { name: 'Мои файлы' }), { dataTransfer: { types: ['Files'], files: [], items: [{ webkitGetAsEntry: () => root }] } })
-    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: leaf.txt' })).toHaveTextContent('Файл загружен'))
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: leaf.txt' })).toHaveTextContent('Готово'))
     expect(targets).toEqual([{ name: 'tree' }, { name: 'empty', parentId: 30 }, expect.objectContaining({ filename: 'leaf.txt', parentId: 30 })])
-    await userEvent.click(screen.getByRole('button', { name: /Загрузки ·/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Пульт загрузок' }))
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: /Загрузки ·/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Пульт загрузок' }))
     expect(screen.getByRole('progressbar')).toBeInTheDocument()
   })
 
@@ -751,41 +752,77 @@ describe('FileBrowserPage', () => {
     let completeCalls = 0
     let deleteCalls = 0
     let finishChunk!: () => void
+    let finishSaving!: () => void
     apiClient.defaults.adapter = async (config) => {
       const parentId = config.params?.parentId as number | undefined
       if (config.url === '/files/folders/7') return ok(config, folder(7, 'Documents', null))
       if (config.url === '/files/folders') return ok(config, parentId ? [] : [folder(7, 'Documents', null)])
       if (config.url === '/files') return ok(config, [])
+      if (config.url === '/uploads/sessions') return ok(config, [])
       if (config.url === '/uploads/limits') return ok(config, { effectiveMaxFileBytes: 100, maxChunkBytes: 10485760, maxChunks: 100000 })
       if (config.url === '/uploads/session') {
         expect(JSON.parse(String(config.data)).parentId).toBeUndefined()
         return created(config, { uploadId: 'u-nav', totalChunks: 1 })
       }
       if (config.url === '/uploads/session/u-nav/chunk') return await new Promise<AxiosResponse>((resolve) => { finishChunk = () => resolve(ok(config, {})) })
-      if (config.url === '/uploads/session/u-nav/complete') { completeCalls++; return ok(config, file(1, 'moving.bin', 1)) }
+      if (config.url === '/uploads/session/u-nav/complete') {
+        completeCalls++
+        return await new Promise<AxiosResponse>((resolve) => { finishSaving = () => resolve(ok(config, file(1, 'moving.bin', 1))) })
+      }
       if (config.method === 'delete') { deleteCalls++; return ok(config, undefined) }
       throw new Error(`Unexpected request: ${config.url}`)
     }
-    renderPage('/files')
-    const user = userEvent.setup()
-    await screen.findByRole('button', { name: 'Documents' })
-    await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File([new Uint8Array([1])], 'moving.bin'))
-    await waitFor(() => expect(finishChunk).toBeTypeOf('function'))
-    await user.dblClick(screen.getByRole('button', { name: 'Documents' }))
-    expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Пауза: moving.bin' })).toBeInTheDocument()
-    expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('12,5 Мбит/с · осталось ≈ 30 с')
-    const summary = screen.getByRole('button', { name: /Загрузки .*До конца передачи ≈ 30 с/ })
-    await user.click(summary)
-    expect(summary).toHaveTextContent('До конца передачи ≈ 30 с')
-    await user.click(summary)
-    expect(deleteCalls).toBe(0)
-    finishChunk()
-    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('Файл загружен'))
-    expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toHaveTextContent('Мбит/с')
-    expect(summary).not.toHaveTextContent('До конца передачи')
-    expect(completeCalls).toBe(1)
-    expect(deleteCalls).toBe(0)
+    const dockHost = document.createElement('div')
+    document.body.append(dockHost)
+    const view = render(<MemoryRouter initialEntries={['/files']}>
+      <WorkspaceDockProvider host={dockHost}>
+        <UploadQueueProvider ownerId={874}><FileWorkspaceProvider>
+          <Routes>
+            <Route path="/files" element={<FileBrowserPage />} />
+            <Route path="/files/folders/:folderId" element={<FileBrowserPage />} />
+          </Routes>
+        </FileWorkspaceProvider></UploadQueueProvider>
+      </WorkspaceDockProvider>
+    </MemoryRouter>)
+    try {
+      const user = userEvent.setup()
+      await screen.findByRole('button', { name: 'Documents' })
+      await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File([new Uint8Array([1])], 'moving.bin'))
+      await waitFor(() => expect(finishChunk).toBeTypeOf('function'))
+      const summary = within(dockHost).getByRole('button', { name: 'Пульт загрузок' })
+      expect(summary).toHaveTextContent('Загружается: 1')
+      expect(summary).toHaveTextContent('12,5 Мбит/с')
+      expect(summary).toHaveAttribute('aria-expanded', 'true')
+      summary.focus()
+      await user.keyboard('{Enter}')
+      expect(summary).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toBeInTheDocument()
+      await user.dblClick(screen.getByRole('button', { name: 'Documents' }))
+      expect(summary).toHaveAttribute('aria-expanded', 'false')
+      await user.click(summary)
+      expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Пауза: moving.bin' })).toBeInTheDocument()
+      expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('12,5 Мбит/с · осталось ≈ 30 с')
+      expect(summary).toHaveTextContent('До конца передачи ≈ 30 с')
+      expect(deleteCalls).toBe(0)
+      finishChunk()
+      await waitFor(() => expect(finishSaving).toBeTypeOf('function'))
+      const card = screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })
+      expect(card).toHaveTextContent('Сохраняется')
+      expect(summary).toHaveTextContent('Сохраняется: 1')
+      expect(summary).not.toHaveTextContent('Мбит/с')
+      expect(summary).not.toHaveTextContent('Готово')
+      expect(card).toHaveTextContent('1 Б из 1 Б')
+      expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '99')
+      finishSaving()
+      await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('Готово'))
+      expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toHaveTextContent('Мбит/с')
+      expect(summary).toHaveTextContent('Готово: 1')
+      expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '100')
+      expect(summary).not.toHaveTextContent('До конца передачи')
+      expect(completeCalls).toBe(1)
+      expect(deleteCalls).toBe(0)
+    } finally { view.unmount(); dockHost.remove() }
   })
 
   it.each([
@@ -819,7 +856,8 @@ describe('FileBrowserPage', () => {
     )
 
     expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage)
-    expect(screen.queryByText('Файл загружен')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Пульт загрузок' })).toHaveTextContent('Требуют внимания: 1')
+    expect(screen.queryByText('Готово')).not.toBeInTheDocument()
   })
 
   it('creates a folder and refreshes the current listing', async () => {

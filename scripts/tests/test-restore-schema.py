@@ -27,8 +27,8 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 43 or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
-        raise AssertionError("Expected cover and SSD final filename after 41 source migrations")
+    if len(rows) != 44 or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
+        raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
     if rows[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
@@ -65,14 +65,26 @@ DELETION_EXTRA = {'user_deletion_operations'}
 COPY_TABLES = CORE | CURRENT_EXTRA | COPY_EXTRA
 PREVIEW_TABLES = COPY_TABLES | DELETION_EXTRA
 VIEWER_TABLES = PREVIEW_TABLES | {'viewer_capabilities'}
-CURRENT_TABLES = VIEWER_TABLES | {'public_share_appearance'}
+COVER_TABLES = VIEWER_TABLES | {'public_share_appearance'}
+CURRENT_TABLES = COVER_TABLES | {'public_folder_showcase'}
 COVER_MIGRATIONS = CURRENT_MIGRATIONS + ['1792832400000:PublicShareAppearance1792832400000']
 FINAL_NAME_MIGRATIONS = COVER_MIGRATIONS + ['1792832500000:FinalizeOwnerSsdFilename1792832500000']
+SHOWCASE_MIGRATIONS = FINAL_NAME_MIGRATIONS + ['1792832600000:PublicFolderShowcase1792832600000']
 
 class RestoreSchema(unittest.TestCase):
+    def test_project_showcase_schema_generation(self):
+        new_migrations = SHOWCASE_MIGRATIONS
+        new_tables = CURRENT_TABLES
+        result = self.gate(new_tables, current=True, migrations=new_migrations)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.gate(new_tables, migrations=new_migrations, showcase_catalog=False).returncode, 0)
+        self.assertNotEqual(self.gate(new_tables, migrations=FINAL_NAME_MIGRATIONS).returncode, 0)
+        self.assertEqual(self.gate(new_tables - {'public_folder_showcase'}, migrations=FINAL_NAME_MIGRATIONS).returncode, 0)
+        self.assertNotEqual(self.gate(new_tables - {'public_folder_showcase'}, current=True, migrations=FINAL_NAME_MIGRATIONS).returncode, 0)
+
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
              migrations=None, missing_columns='', pending=False, trigger_count=6,
-             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True):
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -84,7 +96,7 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
+                SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),
@@ -97,6 +109,7 @@ class RestoreSchema(unittest.TestCase):
                    ]),
                    TEST_COVER_CATALOG='t' if cover_catalog else 'f',
                    TEST_SSD_FILENAME_CATALOG='t' if ssd_filename_catalog else 'f',
+                   TEST_SHOWCASE_CATALOG='t' if showcase_catalog else 'f',
                    TEST_VIEWER_EMPTY='t' if viewer_empty else 'f',
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
@@ -136,6 +149,7 @@ validation_psql() {
       fi ;;
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
     "-qAt -f -") cat >/dev/null; printf '%s\n' "$TEST_COVER_CATALOG" ;;
+    *"Exact public folder showcase catalog"*) printf '%s\n' "$TEST_SHOWCASE_CATALOG" ;;
     *"Exact SSD final filename guard"*) printf '%s\n' "$TEST_SSD_FILENAME_CATALOG" ;;
     *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*)
       [[ "$*" == *"SELECT $TEST_VIEWER_BOUND AS bound"* ]] || return 1
@@ -240,9 +254,9 @@ validation_psql() {
         self.assertIn('appearance catalog differs', wrong.stderr)
 
     def test_ssd_final_name_requires_exact_guard_and_current_migration(self):
-        accepted = self.gate(CURRENT_TABLES, migrations=COVER_MIGRATIONS)
+        accepted = self.gate(COVER_TABLES, migrations=COVER_MIGRATIONS)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        rejected = self.gate(CURRENT_TABLES, current=True, migrations=COVER_MIGRATIONS)
+        rejected = self.gate(COVER_TABLES, current=True, migrations=COVER_MIGRATIONS)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('migration set differs', rejected.stderr)
         wrong = self.gate(CURRENT_TABLES, current=True, ssd_filename_catalog=False)
@@ -335,7 +349,7 @@ validation_psql() {
                 self.assertIn('migration set differs', result.stderr)
 
     def test_migration_inventory_requires_physical_record_count(self):
-        for count in (37, 38, 39, 40, 41, 42, 44):
+        for count in (37, 38, 39, 40, 41, 42, 43, 45):
             with self.subTest(count=count):
                 result = self.gate(
                     CURRENT_TABLES, current=True,

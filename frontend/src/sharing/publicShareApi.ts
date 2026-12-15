@@ -4,7 +4,11 @@ import { nativeDownloadUrl } from '../files/download'
 import type { ShareCoverPreset } from './api'
 
 export interface PublicResource { name: string; size: string | number | null; mimeType: string | null }
-export interface PublicSharePresentation { systemCover: ShareCoverPreset; coverImage?: string }
+export interface PublicSharePresentation {
+  systemCover: ShareCoverPreset
+  coverImage?: string
+  showcase?: { intro?: string; featuredFile?: { id: number; name: string } }
+}
 export interface PublicShare { resource?: PublicResource; presentation?: PublicSharePresentation; fileId: number; isFolder: boolean; requiresPassword: boolean; expiresAt: string | null }
 export interface SharedChild { id: number; name: string; kind: 'file' | 'folder'; size: string | number | null }
 export interface SharedChildren { parentId: number; items: SharedChild[]; offset: number; limit: number; hasMore: boolean }

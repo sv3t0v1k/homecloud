@@ -1,702 +1,218 @@
-
-
-/* UI foundation: liquid upload dock */
-
+/* Upload dock shares the authenticated shell's bottom dock on small screens. */
 .liquid-upload-dock {
+  --upload-amber: var(--warning);
   box-sizing: border-box;
-
   width: min(440px, calc(100vw - 48px));
-
   right: max(24px, env(safe-area-inset-right));
   bottom: calc(max(24px, env(safe-area-inset-bottom)) + 64px);
-
-  padding: 10px;
-  border-radius: 24px;
-  border: 1px solid var(--border-strong);
-
-  background: var(--surface-elevated);
-
-  background-image: linear-gradient(
-    155deg,
-    rgba(255,255,255,.075),
-    rgba(255,255,255,.008) 65%
-  );
-
-  box-shadow:
-    inset 0 1px 1px rgba(255,255,255,.18),
-    0 14px 44px rgba(0,0,0,.30);
+  padding: 5px;
+  border: 1px solid color-mix(in srgb, var(--upload-amber) 38%, var(--border-subtle));
+  border-radius: 18px;
+  background: linear-gradient(125deg, color-mix(in srgb, var(--upload-amber) 9%, var(--surface-elevated)), var(--surface-elevated) 64%);
+  box-shadow: var(--elevation-floating);
 }
 
-@supports (
-  (backdrop-filter: blur(24px)) or
-  (-webkit-backdrop-filter: blur(24px))
-) {
-  .liquid-upload-dock {
-    background-color: color-mix(
-      in srgb, var(--surface-elevated) 88%, transparent
-    );
-    backdrop-filter: blur(24px) saturate(145%);
-    -webkit-backdrop-filter: blur(24px) saturate(145%);
-  }
-}
-
-/* The header remains a real accessible disclosure button. */
-.liquid-upload-dock .upload-manager-header {
-  align-items: center;
-  gap: 8px;
-}
+.liquid-upload-dock[data-completed="true"] { border-color: var(--accent-muted); }
 
 .liquid-upload-dock .upload-summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
   min-height: 48px;
-  padding: 8px 12px;
-
-  gap: 8px;
-  justify-content: flex-start;
-
-  border-radius: 16px;
-  border-color: transparent;
-
-  font-weight: 600;
-  font-size: 13px;
+  padding: 7px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  text-align: left;
 }
 
-.liquid-upload-dock .upload-summary > svg {
-  box-sizing: border-box;
+.liquid-upload-dock .upload-summary:hover { background-color: var(--surface-secondary); }
+.liquid-upload-dock .upload-summary:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
 
-  width: 34px;
-  height: 34px;
-  padding: 8px;
-
-  border: 1px solid var(--accent-muted);
-  border-radius: 999px;
-
-  background: var(--accent-soft);
-  color: var(--accent);
+.upload-dock-mark,
+.upload-dock-chevron,
+.upload-file-mark {
+  display: grid;
+  place-items: center;
 }
 
-.liquid-upload-dock .upload-summary > span {
-  margin-left: auto;
+.upload-dock-mark {
+  width: 32px;
+  height: 32px;
+  border: 1px solid color-mix(in srgb, var(--upload-amber) 34%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--upload-amber) 12%, transparent);
+  color: var(--upload-amber);
+}
 
-  color: var(--text-muted);
+.upload-dock-mark > svg,
+.upload-dock-chevron > svg { width: 18px; height: 18px; }
+
+.upload-dock-chevron { color: var(--text-secondary); }
+.upload-dock-chevron > svg { transform: rotate(-90deg); }
+.liquid-upload-dock[data-collapsed="true"] .upload-dock-chevron > svg { transform: rotate(90deg); }
+
+.upload-dock-heading {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  white-space: normal;
+}
+
+.upload-dock-heading > strong { color: var(--text-primary); font-size: 13px; line-height: 1.25; }
+.upload-dock-subtitle,
+.upload-dock-metrics {
+  color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
 
-.liquid-upload-dock .upload-summary:hover {
-  background-color: var(--surface-secondary);
+.upload-dock-metrics { color: var(--upload-amber); }
+.upload-dock-metrics:empty { display: none; }
+.liquid-upload-dock[data-completed="true"] .upload-dock-subtitle { color: var(--success); }
+
+.upload-dock-track {
+  display: block;
+  height: 3px;
+  margin-top: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--upload-amber) 18%, var(--surface-primary));
 }
 
-.liquid-upload-dock .upload-dismiss {
-  min-height: 36px;
-  border-radius: var(--liquid-close-radius);
-  font-size: 12px;
+.upload-dock-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--upload-amber);
 }
 
-/* Only one scrollable list, even for many queued files. */
 .liquid-upload-dock #upload-list {
   max-height: min(48dvh, 480px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px 2px 2px;
+  padding: 4px 5px 5px;
 }
 
 .liquid-upload-dock .upload-queue {
-  gap: 8px;
+  gap: 6px;
   max-height: none;
   overflow: visible;
 }
 
-/* Every upload is a separate calm glass card. */
 .liquid-upload-dock .upload-queue-item {
+  position: relative;
   min-width: 0;
-  padding: 14px;
-
-  border: 1px solid var(--border-subtle);
-  border-radius: 16px;
-
-  background: var(--surface-primary);
-
-  box-shadow:
-    inset 0 1px 1px rgba(255,255,255,.045);
-}
-
-.liquid-upload-dock .upload-queue-title {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 5px;
-}
-
-.liquid-upload-dock .upload-queue-title strong {
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.liquid-upload-dock .upload-queue-title .muted {
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-/* Real server-confirmed progress. No simulated percentage. */
-.liquid-upload-dock .upload-progress-bar {
-  display: block;
-  width: 100%;
-  height: 7px;
-  margin: 12px 0 8px;
-  border-radius: 999px;
-  background: var(--surface-elevated);
-}
-
-.liquid-upload-dock
-.upload-progress-bar::-webkit-progress-bar {
-  border-radius: 999px;
-  background: var(--surface-elevated);
-}
-
-.liquid-upload-dock
-.upload-progress-bar::-webkit-progress-value {
-  border-radius: 999px;
-
-  background: linear-gradient(
-    90deg,
-    var(--accent-muted),
-    var(--accent),
-    var(--success)
-  );
-
-  transition: width 350ms ease;
-}
-
-.liquid-upload-dock
-.upload-progress-bar::-moz-progress-bar {
-  border-radius: 999px;
-
-  background: linear-gradient(
-    90deg,
-    var(--accent-muted),
-    var(--success)
-  );
-}
-
-.liquid-upload-dock .upload-details {
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-/* Distinct success, paused and error states. */
-.liquid-upload-dock
-[data-upload-state="completed"] {
-  border-color: var(--accent-muted);
-}
-
-.liquid-upload-dock
-[data-upload-state="completed"]
-.upload-queue-title .muted {
-  color: var(--success);
-}
-
-.liquid-upload-dock
-:is(
-  [data-upload-state="paused"],
-  [data-upload-state="retrying"],
-  [data-needs-file="true"]
-)
-.upload-queue-title .muted {
-  color: var(--warning);
-}
-
-.liquid-upload-dock
-[data-upload-state="error"] {
-  border-color: color-mix(
-    in srgb, var(--danger) 35%, var(--border-subtle)
-  );
-}
-
-.liquid-upload-dock
-[data-upload-state="error"]
-.upload-queue-title .muted {
-  color: var(--danger);
-}
-
-/* Compact action capsules. */
-.liquid-upload-dock .state-actions {
-  gap: 6px;
-  margin-top: 12px;
-}
-
-.liquid-upload-dock
-.state-actions > .button {
-  min-height: 38px;
-  padding: 7px 12px;
-
-  border-radius: 999px;
-  border-color: var(--border-subtle);
-
-  font-size: 11px;
-  line-height: 1.5;
-
-  background: var(--surface-secondary);
-
-  transition:
-    background-color 150ms ease,
-    border-color 150ms ease;
-}
-
-.liquid-upload-dock
-.state-actions > .button:hover {
-  background: var(--surface-elevated);
-  border-color: var(--border-strong);
-}
-
-.liquid-upload-dock
-.state-actions > label:focus-within {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 2px;
-}
-
-/* Soft reveal of the dock and its expanded contents. */
-@media (prefers-reduced-motion: no-preference) {
-  .liquid-upload-dock {
-    animation: homecloud-upload-dock-appear
-      450ms cubic-bezier(.4,0,.3,1);
-  }
-
-  .liquid-upload-dock #upload-list:not([hidden]) {
-    animation: homecloud-upload-dock-appear
-      350ms cubic-bezier(.4,0,.3,1);
-  }
-
-  @keyframes homecloud-upload-dock-appear {
-    from { opacity: .6; }
-    to { opacity: 1; }
-  }
-}
-
-@media (max-width: 600px) {
-  .liquid-upload-dock {
-    right: max(16px, env(safe-area-inset-right));
-    bottom: calc(max(16px, env(safe-area-inset-bottom)) + 64px);
-    width: min(440px, calc(100vw - 32px));
-
-    padding: 8px;
-    border-radius: 22px;
-  }
-
-  .liquid-upload-dock #upload-list {
-    max-height: 40dvh;
-  }
-
-  .liquid-upload-dock .upload-queue-item {
-    padding: 12px;
-  }
-
-  .liquid-upload-dock
-  .state-actions > .button {
-    min-height: 44px;
-  }
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .liquid-upload-dock {
-    background-color: var(--surface-elevated);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .liquid-upload-dock
-  .upload-progress-bar::-webkit-progress-value {
-    transition: none;
-  }
-
-  .liquid-upload-dock
-  .state-actions > .button {
-    transition: none;
-  }
-}
-
-
-/* UI foundation: liquid upload pro */
-
-/* Upload Dock lives outside .ux-v2. */
-.liquid-upload-dock {
-  padding: 12px;
-}
-
-.liquid-upload-dock .upload-manager-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-}
-
-/* A real disclosure button with a compact visual chevron. */
-.liquid-upload-dock .upload-summary {
-  flex: 1 1 200px;
-  min-width: 0;
-
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  justify-content: flex-start;
-
-  gap: 10px;
-  padding: 4px;
-  min-height: 48px;
-
-  border: 0;
-  border-radius: 18px;
-  background: transparent;
-}
-
-.liquid-upload-dock .upload-summary
-> .upload-dock-mark {
-  flex: 0 0 38px;
-
-  display: grid;
-  place-items: center;
-
-  width: 38px;
-  height: 38px;
-  margin: 0;
-
-  border: 1px solid var(--accent-muted);
-  border-radius: 999px;
-
-  background: var(--accent-soft);
-  color: var(--accent);
-
-  box-shadow:
-    inset 0 1px 1px rgba(255,255,255,.13);
-}
-
-.liquid-upload-dock .upload-dock-mark > svg {
-  width: 20px;
-  height: 20px;
-}
-
-.liquid-upload-dock .upload-summary
-> .upload-dock-heading {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  margin: 0;
-}
-
-.liquid-upload-dock .upload-dock-heading strong {
-  color: var(--text-primary);
-  font-size: 14px;
-  font-weight: 650;
-  line-height: 1.35;
-}
-
-.liquid-upload-dock .upload-dock-subtitle,
-.liquid-upload-dock .upload-dock-warning {
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-muted);
-  white-space: normal;
-}
-
-.liquid-upload-dock[data-completed="true"]
-.upload-dock-subtitle {
-  color: var(--success);
-}
-
-.liquid-upload-dock .upload-dock-warning {
-  color: var(--warning);
-}
-
-.liquid-upload-dock .upload-summary
-> .upload-dock-chevron {
-  display: grid;
-  place-items: center;
-
-  width: 36px;
-  height: 36px;
-
-  flex: 0 0 36px;
-  margin: 0;
-
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-
-  background: var(--surface-primary);
-  color: var(--text-secondary);
-}
-
-.liquid-upload-dock .upload-dock-chevron > svg {
-  width: 18px;
-  height: 18px;
-  transform: rotate(-90deg);
-  transition: transform 450ms cubic-bezier(.4,0,.3,1);
-}
-
-.liquid-upload-dock[data-collapsed="true"]
-.upload-dock-chevron > svg {
-  transform: rotate(90deg);
-}
-
-/* Our approved circle -> capsule close interaction.
-   Reserve its width so the header stays stable. */
-.liquid-upload-dock .upload-dismiss-slot {
-  display: flex;
-  justify-content: flex-end;
-  flex: 0 0 var(--liquid-close-size);
-}
-
-.liquid-upload-dock .upload-dismiss {
-  box-sizing: border-box;
-
-  display: flex;
-  align-items: center;
-  justify-content: center;
-
-  width: var(--liquid-close-size);
-  min-width: var(--liquid-close-size);
-  height: var(--liquid-close-size);
-
-  gap: 0;
-  padding: 0 10px;
-
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--liquid-close-radius);
-
-  background: var(--surface-primary);
-  background-image: var(--liquid-close-glass);
-
-  box-shadow:
-    inset 0 1px 2px rgba(255,255,255,.10);
-
-  overflow: hidden;
-  white-space: nowrap;
-
-  transition:
-    width var(--liquid-close-expand-motion),
-    gap var(--liquid-close-expand-motion),
-    border-color var(--liquid-close-fade-motion),
-    background-color var(--liquid-close-fade-motion);
-}
-
-.liquid-upload-dock .upload-dismiss > svg {
-  width: var(--liquid-close-icon-size);
-  height: var(--liquid-close-icon-size);
-  flex-shrink: 0;
-}
-
-.liquid-upload-dock .upload-dismiss
-> .liquid-close-label {
-  display: block;
-  min-width: 0;
-  max-width: 0;
-
-  opacity: 0;
-  overflow: hidden;
-  white-space: nowrap;
-
-  font-size: 12px;
-  font-weight: 650;
-
-  transition:
-    max-width var(--liquid-close-expand-motion),
-    opacity var(--liquid-close-fade-motion);
-}
-
-@media (hover: hover) and (pointer: fine)
-and (min-width: 601px) {
-  .liquid-upload-dock .upload-dismiss-slot {
-    flex-basis: var(--liquid-close-upload-width);
-  }
-
-  .liquid-upload-dock
-  .upload-dismiss:is(:hover, :focus-visible) {
-    width: var(--liquid-close-upload-width);
-    gap: 7px;
-
-    background-color: var(--surface-elevated);
-
-    border-color: var(--liquid-close-hover-border);
-  }
-
-  .liquid-upload-dock
-  .upload-dismiss:is(:hover, :focus-visible)
-  > .liquid-close-label {
-    max-width: 80px;
-    opacity: 1;
-  }
-}
-
-/* File card: icon, identity, state, real percentage. */
-.liquid-upload-dock .upload-queue-title {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 12px;
-}
-
-.liquid-upload-dock .upload-file-mark {
-  display: grid;
-  place-items: center;
-
-  width: 40px;
-  height: 40px;
-
-  flex: 0 0 40px;
-
+  padding: 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
+  background: var(--surface-primary);
+}
 
+.liquid-upload-dock .upload-queue-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.upload-file-mark {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
   background: var(--surface-secondary);
   color: var(--text-secondary);
 }
 
-.liquid-upload-dock .upload-file-mark > svg {
-  width: 22px;
-  height: 22px;
-}
+.upload-file-mark > svg { width: 18px; height: 18px; }
 
-.liquid-upload-dock .upload-file-copy {
-  display: flex;
-  flex-direction: column;
-
-  min-width: 0;
+.upload-file-copy {
+  display: grid;
   flex: 1;
-  gap: 4px;
-}
-
-.liquid-upload-dock .upload-file-copy small {
+  min-width: 0;
+  gap: 3px;
   overflow-wrap: anywhere;
 }
 
-.liquid-upload-dock .upload-file-statusline {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.liquid-upload-dock .upload-file-size {
-  font-size: 11px;
+.upload-file-copy > strong { font-size: 13px; line-height: 1.35; }
+.upload-file-copy > small,
+.upload-file-statusline,
+.upload-file-size,
+.liquid-upload-dock .upload-details {
   color: var(--text-muted);
-}
-
-.liquid-upload-dock .upload-file-percent {
-  color: var(--accent);
-  font-size: 17px;
-  font-weight: 600;
+  font-size: 11px;
+  line-height: 1.5;
   font-variant-numeric: tabular-nums;
+}
+
+.upload-file-statusline { display: flex; flex-wrap: wrap; gap: 5px; }
+.upload-file-percent {
   flex-shrink: 0;
+  color: var(--upload-amber);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
 }
 
-/* Compact completed files, no redundant visual meter. */
-.liquid-upload-dock
-[data-upload-state="completed"] {
-  position: relative;
-
-  padding: 12px;
-  border-color: var(--accent-muted);
-}
-
-.liquid-upload-dock
-[data-upload-state="completed"]
-.upload-file-mark {
+.liquid-upload-dock .upload-progress-bar {
+  display: block;
+  height: 5px;
+  accent-color: var(--upload-amber);
+  overflow: hidden;
   border-radius: 999px;
+}
+.liquid-upload-dock .upload-progress-bar::-webkit-progress-bar { background-color: var(--surface-elevated); }
+.liquid-upload-dock .upload-progress-bar::-webkit-progress-value { background: var(--upload-amber); }
+.liquid-upload-dock .upload-progress-bar::-moz-progress-bar { background: var(--upload-amber); }
+
+.liquid-upload-dock [data-upload-state="completed"] .upload-file-mark {
   border-color: var(--accent-muted);
   background: var(--accent-soft);
   color: var(--success);
 }
+.liquid-upload-dock [data-upload-state="completed"] .upload-file-statusline .muted { color: var(--success); }
 
-/* Retain native progress semantics for assistive technology. */
-.liquid-upload-dock
-[data-upload-state="completed"]
-.upload-progress-bar {
+/* Remove the redundant meter visually, without hiding its completion from AT. */
+.liquid-upload-dock [data-upload-state="completed"] .upload-progress-bar {
   position: absolute;
   width: 1px;
   height: 1px;
   padding: 0;
   margin: -1px;
-  overflow: hidden;
   clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
 }
 
-.liquid-upload-dock .state-actions:empty {
-  display: none;
-}
+.liquid-upload-dock [data-upload-state="error"] { border-color: color-mix(in srgb, var(--danger) 35%, var(--border-subtle)); }
+.liquid-upload-dock [data-upload-state="error"] .upload-file-mark { background: var(--danger-soft); color: var(--danger); }
+.liquid-upload-dock [data-upload-state="error"] .upload-file-statusline .muted { color: var(--danger); }
+.liquid-upload-dock :is([data-upload-state="paused"], [data-upload-state="retrying"], [data-needs-file="true"]) .upload-file-statusline .muted { color: var(--warning); }
 
-/* Refined pause and retry controls. */
-.liquid-upload-dock .state-actions
-> .button[aria-label^="Отменить загрузку:"] {
-  color: var(--danger);
+.liquid-upload-dock .state-actions { gap: 5px; margin-top: 8px; }
+.liquid-upload-dock .state-actions:empty { display: none; }
+.liquid-upload-dock :is(.state-actions > .button, .upload-clear) {
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border-color: var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.4;
 }
+.liquid-upload-dock .state-actions > .button[aria-label^="Отменить загрузку:"] { color: var(--danger); }
+.liquid-upload-dock .state-actions > label:focus-within { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.liquid-upload-dock .upload-clear { margin-top: 6px; }
 
-.liquid-upload-dock
-[data-upload-state="error"]
-.upload-file-mark {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-/* A soft moving light on the confirmed portion of the bar.
-   Animation never changes the actual progress value. */
 @media (prefers-reduced-motion: no-preference) {
-  .liquid-upload-dock
-  [data-upload-state="uploading"]
-  .upload-progress-bar::-webkit-progress-value {
-    background: linear-gradient(
-      110deg,
-      var(--accent-muted) 0%,
-      var(--accent) 40%,
-      var(--success) 50%,
-      var(--accent) 60%,
-      var(--accent-muted) 100%
-    );
-
-    background-size: 220% 100%;
-
-    animation: homecloud-upload-light
-      2400ms linear infinite;
-  }
-
-  @keyframes homecloud-upload-light {
-    from { background-position: 200% 0; }
-    to { background-position: -20% 0; }
-  }
+  .upload-dock-chevron > svg { transition: transform 160ms ease; }
+  .upload-dock-track > span { transition: width 180ms ease; }
 }
 
 @media (max-width: 600px) {
   .liquid-upload-dock {
-    padding: 8px;
-  }
-
-  .liquid-upload-dock .upload-summary {
-    gap: 8px;
-  }
-
-  .liquid-upload-dock .upload-file-mark {
-    width: 36px;
-    height: 36px;
-    flex-basis: 36px;
-  }
-
-  .liquid-upload-dock .upload-file-percent {
-    font-size: 15px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .liquid-upload-dock .upload-dismiss,
-  .liquid-upload-dock .liquid-close-label,
-  .liquid-upload-dock .upload-dock-chevron > svg {
-    transition: none;
+    right: max(12px, env(safe-area-inset-right));
+    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 64px);
+    width: min(440px, calc(100vw - 24px));
   }
 }
