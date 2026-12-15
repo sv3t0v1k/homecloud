@@ -5101,7 +5101,7 @@ class H041ImageTests(WorkerCase):
                                                       self.config, self.refs, [])),
                 qualify_staged_images=mock.Mock(),
                 compose=mock.Mock()):
-            worker.refresh_release_candidate(self.deps, allow_ssd_test=True)
+            worker.refresh_release_candidate(self.deps, ssd_channel='test')
             worker.require_qualified_ssd_update_source.assert_called_once()
             worker.verify_recovery_services.assert_not_called()
             self.assertEqual(worker.stage_release.call_args.kwargs,
@@ -5617,7 +5617,7 @@ class BootstrapTests(WorkerCase):
                                   side_effect=lambda *a, **k: phases.append('history')) as history, \
                 mock.patch.object(worker, 'smoke_https', side_effect=lambda *a: phases.append('https')), \
                 mock.patch.object(worker, 'smoke') as legacy:
-            worker.bootstrap(deps, allow_ssd_test=True)
+            worker.bootstrap(deps, ssd_channel='test')
             self.assertEqual(history.call_args.kwargs, {'upload_receipt': receipt})
             legacy.assert_not_called()
         self.assertEqual(phases, ['qualified', 'history', 'https'])
@@ -5636,7 +5636,7 @@ class BootstrapTests(WorkerCase):
                     mock.patch.object(worker, 'require_qualified_ssd_update_source',
                                       side_effect=worker.Refusal('missing signed protocol')) as qualified:
                 with self.assertRaises(worker.Refusal):
-                    worker.bootstrap(FakeDeps(), allow_ssd_test=True)
+                    worker.bootstrap(FakeDeps(), ssd_channel='test')
                 if channel == 'release':
                     qualified.assert_not_called()
                 else:
@@ -7118,7 +7118,7 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
             locks.assert_not_called()
             request.assert_not_called()
 
-    def _local_test_inbox(self, reject=False):
+    def _local_test_inbox(self, reject=False, channel='test'):
         state = self.root / 'state'
         (state / 'status').mkdir(parents=True)
         (state / 'inbox').mkdir()
@@ -7129,7 +7129,7 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
         with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.multiple(
                 worker,
                 BASE_DIR=state,
-                check_test_ssd_setup=mock.Mock(),
+                check_ssd_setup=mock.Mock(),
                 acquire_operation_locks=mock.Mock(return_value=(3, 4)),
                 release_operation_locks=mock.Mock(),
                 verify_ssd_rollback_locks=mock.Mock(),
@@ -7145,40 +7145,55 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
                 install_signed_bundle=mock.Mock(return_value='fixture-completed')):
             if reject:
                 with self.assertRaisesRegex(worker.Refusal, 'old source'):
-                    worker.install_ssd_test(deps)
+                    worker.install_ssd(deps, channel=channel)
                 worker.read_request.assert_not_called()
                 worker.install_signed_bundle.assert_not_called()
                 worker.publish_status.assert_not_called()
             else:
-                self.assertEqual(worker.install_ssd_test(deps), 'fixture-completed')
-                worker.read_request.assert_called_once_with('test')
-                self.assertEqual(worker.install_signed_bundle.call_args.kwargs, {'test_forward': True})
+                self.assertEqual(worker.install_ssd(deps, channel=channel), 'fixture-completed')
+                worker.read_request.assert_called_once_with(channel)
+                self.assertEqual(worker.install_signed_bundle.call_args.kwargs, {'ssd_forward': True})
                 worker.publish_status.assert_called_once_with('f' * 64, 'VALIDATION_REQUIRED', None, deps)
             worker.release_operation_locks.assert_called_once_with((3, 4))
         self.assertEqual(request.exists(), reject)
 
-    def test_normal_install_mode_routes_only_signed_test_ssd(self):
+    def test_release_ssd_needs_capability_from_signed_exact_source(self):
+        config = {'channel': 'release'}
+        previous = {'manifest_sha256': 'a' * 64}
+        candidate = {'manifest_sha256': 'b' * 64}
+        with mock.patch.object(worker, 'configured_channel', return_value='release'), \
+                mock.patch.object(worker, 'load_signed_module', return_value={}) as signed:
+            with self.assertRaisesRegex(worker.Refusal, 'RELEASE SSD'):
+                worker.require_ssd_release_baseline(config, previous)
+            signed.return_value = {'SSD_RELEASE_BASELINE_PROTOCOL': worker.SSD_RELEASE_BASELINE_PROTOCOL}
+            worker.require_ssd_release_baseline(config, candidate)
+            signed.assert_called_with(config, candidate, 'update-compatibility.py')
+
+    def test_normal_install_mode_routes_signed_ssd_by_channel(self):
         for launcher, channel, inventory, expected in (
                 (worker.SSD_LAUNCHER_PROTOCOL, 'test', {'upload': {}}, True),
                 (worker.SSD_LAUNCHER_PROTOCOL, 'test', {}, False),
-                (worker.SSD_LAUNCHER_PROTOCOL, 'release', {'upload': {}}, False),
+                (worker.SSD_LAUNCHER_PROTOCOL, 'release', {'upload': {}}, True),
                 (None, 'test', {'upload': {}}, False)):
             with self.subTest(launcher=launcher, channel=channel, inventory=inventory), \
                     mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__', launcher, create=True), \
                     mock.patch.object(worker, 'active_channel', return_value=channel), \
                     mock.patch.object(worker, 'read_upload_lifecycle_inventory', return_value=(None, inventory, b'')), \
-                    mock.patch.object(worker, 'install_ssd_test') as tested, \
+                    mock.patch.object(worker, 'install_ssd') as tested, \
                     mock.patch.object(worker, 'install') as legacy:
-                worker.main(['install'], deps=mock.Mock())
+                deps = mock.Mock()
+                worker.main(['install'], deps=deps)
                 self.assertEqual(tested.call_count, int(expected))
                 self.assertEqual(legacy.call_count, int(not expected))
+                if expected:
+                    tested.assert_called_once_with(deps, channel=channel)
 
-    def _test_resume_route(self, phase):
+    def _test_resume_route(self, phase, channel='test'):
         intent = {'candidate': 'a' * 64, 'previous': 'b' * 64, 'upload_contract': {'mode': 'on'}}
         entry = {'candidate': intent['candidate'], 'previous': intent['previous'], 'step': phase}
         with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.multiple(
                 worker,
-                check_test_ssd_setup=mock.Mock(),
+                check_ssd_setup=mock.Mock(),
                 acquire_operation_locks=mock.Mock(return_value=(3, 4)),
                 release_operation_locks=mock.Mock(),
                 verify_ssd_rollback_locks=mock.Mock(),
@@ -7190,7 +7205,7 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
                 execute_bound_ssd_forward_transaction=mock.Mock()), \
                 mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
                                   worker.SSD_LAUNCHER_PROTOCOL, create=True):
-            result = worker.resume_ssd_test(mock.Mock())
+            result = worker.resume_ssd(mock.Mock(), channel=channel)
             worker.release_operation_locks.assert_called_once_with((3, 4))
             if phase == 'DEPLOY':
                 self.assertEqual(worker.recover_checkpoint.call_args.kwargs, {'resume': True})
@@ -7206,6 +7221,23 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
             with self.subTest(phase=phase):
                 self._test_resume_route(phase)
 
+    def test_ssd_release_resume_is_forward_only_after_database_boundary(self):
+        for phase in ('DEPLOY', 'DATABASE', 'APPLICATION', 'INGRESS', 'COMPLETE'):
+            with self.subTest(phase=phase):
+                self._test_resume_route(phase, channel='release')
+
+    def test_ssd_test_aliases_do_not_admit_release_channel(self):
+        for mode in ('bootstrap-ssd-test', 'discover-ssd-test', 'install-ssd-test', 'resume-ssd-test'):
+            with self.subTest(mode=mode), \
+                    mock.patch.object(worker, 'active_channel', return_value='release'), \
+                    mock.patch.object(worker.os, 'geteuid', return_value=0), \
+                    mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                                      worker.SSD_LAUNCHER_PROTOCOL, create=True), \
+                    mock.patch.object(worker, 'acquire_operation_locks') as locks:
+                with self.assertRaisesRegex(worker.Refusal, 'channel'):
+                    worker.main([mode], deps=mock.Mock())
+                locks.assert_not_called()
+
     def test_normal_archive_mode_routes_only_signed_test_ssd(self):
         with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
                                worker.SSD_LAUNCHER_PROTOCOL, create=True), \
@@ -7215,8 +7247,14 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
                 mock.patch.object(worker, 'refresh_release_candidate') as refresh:
             deps = mock.Mock()
             worker.main(['archive'], deps=deps)
-            archive.assert_called_once_with(deps, allow_ssd_test=True)
-            refresh.assert_called_once_with(deps, allow_ssd_test=True)
+            archive.assert_called_once_with(deps, ssd_channel='test')
+            refresh.assert_called_once_with(deps, ssd_channel='test')
+
+    def test_ssd_release_request_reads_only_release_channel(self):
+        self._local_test_inbox(channel='release')
+
+    def test_ssd_release_ineligible_source_does_not_consume_request(self):
+        self._local_test_inbox(reject=True, channel='release')
 
     def test_ssd_test_request_passes_same_verified_admin_inbox(self):
         self._local_test_inbox()
@@ -7662,7 +7700,7 @@ class UploadRuntimeQualificationTests(UploadLifecycleContractFixture):
         self.assertEqual(deps.verified_mount_roles, {'db'})
         self.assertTrue(all(call.kwargs['allow_prepared_restart'] for call in observe.call_args_list))
 
-    def test_forward_backend_projection_checks_exact_role_and_environment(self):
+    def ssd_forward_backend_projection_checks_exact_role_and_environment(self):
         self.prepare_on()
         deps = UploadRuntimeDeps(self, enabled=True)
         deps.overrides['state', 'backend'] = 'created false false'
@@ -9973,6 +10011,7 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         deps = mock.Mock()
         with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
                                worker.SSD_LAUNCHER_PROTOCOL, create=True), \
+                mock.patch.object(worker, 'active_channel', return_value='test'), \
                 mock.patch.object(worker, 'load_signed_module', side_effect=load_module), \
                 mock.patch.object(worker, 'cleanup_retention'), \
                 mock.patch.object(worker, 'cleanup_failed_retention'), \
@@ -10202,6 +10241,7 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
 
         with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
                                worker.SSD_LAUNCHER_PROTOCOL, create=True), \
+                mock.patch.object(worker, 'active_channel', return_value='test'), \
                 mock.patch.object(worker, 'load_signed_module', side_effect=load_module), \
                 mock.patch.object(worker, 'cleanup_retention') as retention, \
                 mock.patch.object(worker, 'cleanup_failed_retention') as failed_retention, \
@@ -10226,19 +10266,34 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         self.assertFalse(worker.checkpoint_intent().exists())
         self.assertFalse(worker.journal_exists())
 
-    def test_operational_capture_forward_test_does_not_admit_release_channel(self):
+    def test_operational_release_capture_refuses_either_legacy_generation(self):
         worker.checkpoint_intent().unlink()
-        with mock.patch.object(worker, 'active_channel', return_value='release'), \
-                mock.patch.object(worker, 'checkpoint_call') as capture, \
-                mock.patch.object(worker, 'execute_bound_ssd_forward_transaction') as advance:
-            with self.assertRaises(worker.Refusal):
-                worker.capture_and_activate(
-                    self.worker_config, mock.Mock(), self.descriptors,
-                    self.lock, self.lock, b'key', self.candidate_lock,
-                    self.staged, {'db': 'fixture-db'}, test_forward=True)
-            capture.assert_not_called()
-            advance.assert_not_called()
-        self.assertFalse(worker.checkpoint_intent().exists())
+        for missing in (self.lock, self.candidate_lock):
+            with self.subTest(missing=missing['manifest_sha256']):
+                def module(config, lock, name, **options):
+                    if name == 'update-backup.py':
+                        return {'SSD_CHECKPOINT_TRANSACTION': 'fenced-sql-and-journal-v1',
+                                'SSD_DRAIN_HANDOFF_PROTOCOL': worker.SSD_DRAIN_HANDOFF_PROTOCOL}
+                    self.assertEqual(name, 'update-compatibility.py')
+                    return {} if lock == missing else {
+                        'SSD_RELEASE_BASELINE_PROTOCOL': worker.SSD_RELEASE_BASELINE_PROTOCOL}
+                with mock.patch.object(worker, 'active_channel', return_value='release'), \
+                        mock.patch.object(worker, 'configured_channel', return_value='release'), \
+                        mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value=self.contract()), \
+                        mock.patch.object(worker, 'load_signed_module', side_effect=module), \
+                        mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                                          worker.SSD_LAUNCHER_PROTOCOL, create=True), \
+                        mock.patch.object(worker, 'publish_status'), \
+                        mock.patch.object(worker, 'checkpoint_call') as capture, \
+                        mock.patch.object(worker, 'execute_bound_ssd_forward_transaction') as advance:
+                    with self.assertRaises(worker.Refusal):
+                        worker.capture_and_activate(
+                            self.worker_config, mock.Mock(), self.descriptors,
+                            self.lock, self.lock, b'key', self.candidate_lock,
+                            self.staged, {'db': 'fixture-db'}, ssd_forward=True)
+                    capture.assert_not_called()
+                    advance.assert_not_called()
+                self.assertFalse(worker.checkpoint_intent().exists())
 
     def test_operational_capture_refuses_incompatible_permanent_launcher(self):
         worker.checkpoint_intent().unlink()
@@ -10796,7 +10851,8 @@ class SSDUpdateSourceAdmissionTests(unittest.TestCase):
         self.config = {'compose_project_dir': '/signed'}
         self.receipt = {'mode': 'on'}
         self.evidence = {'manifest_sha256': 'a' * 64, 'upload': self.receipt}
-        self.compatibility = {'SSD_UPDATE_SOURCE_PROTOCOL': 'homecloud-ssd-update-source-v1'}
+        self.compatibility = {'SSD_UPDATE_SOURCE_PROTOCOL': 'homecloud-ssd-update-source-v1',
+                              'SSD_RELEASE_BASELINE_PROTOCOL': worker.SSD_RELEASE_BASELINE_PROTOCOL}
         self.helper = {'SSD_DRAIN_HANDOFF_PROTOCOL': 'ssd-drain-private-fd-v1',
                        'SSD_CHECKPOINT_TRANSACTION': 'fenced-sql-and-journal-v1'}
 
@@ -10822,6 +10878,14 @@ class SSDUpdateSourceAdmissionTests(unittest.TestCase):
         self.verify_launcher.assert_called_once_with(self.config, self.lock)
         self.verify_runtime.assert_called_once_with(
             self.config, None, self.lock, 'homecloud-user', expected_receipt=self.receipt)
+
+    def test_legacy_release_cannot_arm_while_same_test_protocol_is_unchanged(self):
+        self.compatibility.pop('SSD_RELEASE_BASELINE_PROTOCOL')
+        with self.assertRaisesRegex(worker.Refusal, 'RELEASE SSD baseline'):
+            self.admission()
+        self.verify_runtime.assert_not_called()
+        self.config['channel'] = 'test'
+        self.assertEqual(self.admission(), self.receipt)
 
     def test_rejects_mismatched_deployment_or_launcher_before_runtime(self):
         for options in ({'launcher': None}, {'lock': {'manifest_sha256': 'b' * 64}}):

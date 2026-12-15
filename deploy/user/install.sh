@@ -445,27 +445,20 @@ if [ "$START" = 1 ] && [ "$SIGNED" = 1 ]; then
   bootstrap_mode=bootstrap
   arm_updates=1
   if [ "$UPLOAD_SSD_MODE" = enable ]; then
+    # Signed worker must verify exact generation and live storage before arming.
+    arm_updates=0
     if [ "$CHANNEL" = test ]; then
       bootstrap_mode=bootstrap-ssd-test
-      # TEST storage setup is only armed after the signed worker verified
-      # the active generation, physical layout contract and live services.
-      arm_updates=0
-    else
-      bootstrap_mode=disabled
-      arm_updates=0
-      say '    SSD ON: самообновление RELEASE пока не активировано.'
     fi
   fi
-  if [ "$bootstrap_mode" != disabled ]; then
-    say '==> Привязываю установленный релиз (bootstrap обновлений)'
-    if py /usr/local/sbin/homecloud-user-update "$bootstrap_mode"; then
-      say '    installed-lock привязан к текущему релизу'
-      arm_updates=1
-    else
-      say '    предупреждение: bootstrap не выполнен — сервер работает, но'
-      say '    кнопка обновления не активна. Повторите позже:'
-      say "    sudo /usr/local/sbin/homecloud-user-update $bootstrap_mode"
-    fi
+  say '==> Привязываю установленный релиз (bootstrap обновлений)'
+  if py /usr/local/sbin/homecloud-user-update "$bootstrap_mode"; then
+    say '    installed-lock привязан к текущему релизу'
+    arm_updates=1
+  else
+    say '    предупреждение: bootstrap не выполнен — сервер работает, но'
+    say '    кнопка обновления не активна. Повторите позже:'
+    say "    sudo /usr/local/sbin/homecloud-user-update $bootstrap_mode"
   fi
   if [ "$arm_updates" = 1 ]; then
     say '==> Включаю службы обновлений'

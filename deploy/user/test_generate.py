@@ -2128,7 +2128,8 @@ class SSDTestInstallerArmingTests(unittest.TestCase):
         for channel, mode, signed, status, expected in (
                 ('test', 'enable', 1, 0, 'test'),
                 ('test', 'enable', 1, 1, 'failed-test'),
-                ('release', 'enable', 1, 0, 'disabled'),
+                ('release', 'enable', 1, 0, 'release'),
+                ('release', 'enable', 1, 1, 'failed-release'),
                 ('test', 'enable', 0, 0, 'disabled'),
                 ('release', 'off', 1, 0, 'legacy')):
             with self.subTest(channel=channel, mode=mode, signed=signed, status=status):
@@ -2139,6 +2140,8 @@ class SSDTestInstallerArmingTests(unittest.TestCase):
                          'UPLOAD_SSD_MODE': mode, 'BOOTSTRAP_STATUS': str(status)})
                 if expected == 'disabled':
                     self.assertEqual(run.stdout, '')
+                elif expected == 'failed-release':
+                    self.assertEqual(run.stdout, 'bootstrap:bootstrap\n')
                 elif expected == 'failed-test':
                     self.assertEqual(run.stdout, 'bootstrap:bootstrap-ssd-test\n')
                 else:
