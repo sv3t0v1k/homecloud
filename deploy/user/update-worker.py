@@ -5829,6 +5829,25 @@ def verify_ssd_forward_startup(config, deps, public_der, entry, descriptors, *,
     return proof
 
 
+def log_ssd_database_marker(marker):
+    try:
+        print(marker, file=sys.stderr)
+    except OSError:
+        pass
+
+
+@contextmanager
+def ssd_database_stage(stage):
+    """Report only stable phase labels; never print exception details."""
+    require(stage in ('DISARM_DB', 'STOP_REPLY', 'POST_STOP_VERIFY',
+                      'PREPARE_DB', 'BIND_START_DB'), 'invalid SSD database stage')
+    try:
+        yield
+    except Exception:
+        log_ssd_database_marker('SSD_DATABASE_STAGE_FAILED ' + stage)
+        raise
+
+
 def stop_original_ssd_database(config, deps, public_der, entry, descriptors):
     """Quiesce only the captured DB, after the irreversible boundary is durable."""
     require(type(entry) is dict and entry.get('step') == 'DATABASE',
@@ -5899,21 +5918,49 @@ def stop_original_ssd_database(config, deps, public_der, entry, descriptors):
             require(read_bundle_journal(ssd_recovery=True, dispatch_only=True) == entry,
                     'SSD DATABASE journal changed before quiescing originals')
 
-        verify()
-        running, policy = observe()
-        if policy != 'no':
+        with ssd_database_stage('DISARM_DB'):
             verify()
-            require(check_output(config, deps, docker + [
-                'update', '--restart=no', identity,
-            ], timeout=30) == identity, 'SSD original database disarm failed')
-        verify()
-        require(observe() == (running, 'no'), 'SSD original database changed before stop')
+            running, policy = observe()
+            if policy != 'no':
+                verify()
+                require(check_output(config, deps, docker + [
+                    'update', '--restart=no', identity,
+                ], timeout=30) == identity, 'SSD original database disarm failed')
+            verify()
+            require(observe() == (running, 'no'), 'SSD original database changed before stop')
+        uncertain = None
         if running:
-            require(check_output(config, deps, docker + [
-                'stop', '--time', '60', identity,
-            ], timeout=75) == identity, 'SSD original database stop identity changed')
-        verify()
-        require(observe() == (False, 'no'), 'SSD original database did not stop cleanly')
+            with ssd_database_stage('STOP_REPLY'):
+                try:
+                    reply = check_output(config, deps, docker + [
+                        'stop', '--time', '60', identity,
+                    ], timeout=75)
+                except subprocess.TimeoutExpired:
+                    uncertain = 'timeout'
+                except Refusal as error:
+                    if error.args != ('runtime verification command failed',):
+                        raise
+                    uncertain = 'command_failed'
+                else:
+                    require(reply == identity, 'SSD original database stop identity changed')
+                if uncertain:
+                    log_ssd_database_marker('SSD_DATABASE_STOP_REPLY_UNCERTAIN ' + uncertain)
+
+        # The daemon can commit a stop even if the CLI loses its response.
+        # Never resend the mutation; advance only after exact read-only proof
+        # of a clean exit with restart disabled, under the same signed fence.
+        with ssd_database_stage('POST_STOP_VERIFY'):
+            for attempt in range(5):
+                verify()
+                observed = observe()
+                require(observed[1] == 'no', 'SSD original database restart policy changed after stop')
+                if observed == (False, 'no'):
+                    if uncertain:
+                        log_ssd_database_marker('SSD_ORIGINAL_DATABASE_STOP_RECONCILED ' + uncertain)
+                    return
+                if attempt < 4:
+                    time.sleep(0.5)
+            raise Refusal('SSD original database did not stop cleanly')
 
 
 def qualify_ssd_database_authority(config, deps, public_der, entry, descriptors):
@@ -6325,8 +6372,10 @@ def drive_ssd_forward_with_database(config, deps, public_der, entry, descriptors
     def database(current, _proof):
         if not os.path.lexists(ssd_forward_db_binding_path(current)):
             stop_original_ssd_database(config, deps, public_der, current, descriptors)
-            prepare_bound_ssd_database(config, deps, public_der, current, descriptors)
-        return bool(reconcile_bound_ssd_database(config, deps, public_der, current, descriptors))
+            with ssd_database_stage('PREPARE_DB'):
+                prepare_bound_ssd_database(config, deps, public_der, current, descriptors)
+        with ssd_database_stage('BIND_START_DB'):
+            return bool(reconcile_bound_ssd_database(config, deps, public_der, current, descriptors))
 
     return drive_ssd_forward_startup(config, deps, public_der, entry, descriptors, {
         'DATABASE': database,
