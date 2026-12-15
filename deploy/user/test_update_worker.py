@@ -7126,7 +7126,7 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
         request.write_text('fixture request')
         local = {'manifest_sha256': 'a' * 64}
         deps = mock.Mock()
-        with mock.patch.multiple(
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.multiple(
                 worker,
                 BASE_DIR=state,
                 check_test_ssd_setup=mock.Mock(),
@@ -7172,6 +7172,39 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
                 worker.main(['install'], deps=mock.Mock())
                 self.assertEqual(tested.call_count, int(expected))
                 self.assertEqual(legacy.call_count, int(not expected))
+
+    def _test_resume_route(self, phase):
+        intent = {'candidate': 'a' * 64, 'previous': 'b' * 64, 'upload_contract': {'mode': 'on'}}
+        entry = {'candidate': intent['candidate'], 'previous': intent['previous'], 'step': phase}
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.multiple(
+                worker,
+                check_test_ssd_setup=mock.Mock(),
+                acquire_operation_locks=mock.Mock(return_value=(3, 4)),
+                release_operation_locks=mock.Mock(),
+                verify_ssd_rollback_locks=mock.Mock(),
+                read_checkpoint_intent=mock.Mock(return_value=(intent, b'identity')),
+                journal_exists=mock.Mock(return_value=True),
+                read_bundle_journal=mock.Mock(return_value=entry),
+                load_public_key=mock.Mock(return_value=b'key'),
+                recover_checkpoint=mock.Mock(),
+                execute_bound_ssd_forward_transaction=mock.Mock()), \
+                mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                                  worker.SSD_LAUNCHER_PROTOCOL, create=True):
+            result = worker.resume_ssd_test(mock.Mock())
+            worker.release_operation_locks.assert_called_once_with((3, 4))
+            if phase == 'DEPLOY':
+                self.assertEqual(worker.recover_checkpoint.call_args.kwargs, {'resume': True})
+                worker.execute_bound_ssd_forward_transaction.assert_not_called()
+            else:
+                worker.recover_checkpoint.assert_not_called()
+                self.assertEqual(worker.execute_bound_ssd_forward_transaction.call_args.args[2:],
+                                 (b'key', 'a' * 64, (3, 4)))
+        return result
+
+    def test_ssd_test_resume_uses_qualified_forward_only_after_database_boundary(self):
+        for phase in ('DEPLOY', 'DATABASE', 'APPLICATION', 'INGRESS', 'COMPLETE'):
+            with self.subTest(phase=phase):
+                self._test_resume_route(phase)
 
     def test_normal_archive_mode_routes_only_signed_test_ssd(self):
         with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',

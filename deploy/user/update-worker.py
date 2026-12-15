@@ -8429,6 +8429,39 @@ def dispatch_bound_ssd_recovery(config, deps, descriptors, *, resume=False):
     return True
 
 
+def resume_ssd_test(deps):
+    """Continue an exact signed TEST transaction, never roll back a started DB."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD TEST resume requires root Linux host')
+    require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
+            'SSD TEST resume requires the permanent signed launcher')
+    config = load_config()
+    check_test_ssd_setup(config, True)
+    descriptors = acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors)
+        intent, _ = read_checkpoint_intent()
+        require(intent.get('upload_contract', {}).get('mode') == 'on',
+                'SSD TEST resume requires bound checkpoint')
+        identity = intent['candidate']
+        if not journal_exists():
+            if os.path.lexists(ssd_terminal_receipt_path(intent)):
+                # Terminal retirement may have moved the journal before the
+                # original worker could clear the checkpoint intent.
+                return execute_bound_ssd_forward_transaction(
+                    config, deps, load_public_key(), identity, descriptors)
+            return recover_checkpoint(config, deps, descriptors, resume=True)
+        pending = read_bundle_journal(ssd_recovery=True, dispatch_only=True)
+        require(pending is not None and pending['candidate'] == identity
+                and pending['previous'] == intent['previous'],
+                'SSD TEST resumed identity differs from checkpoint')
+        if pending['step'] in SSD_FORWARD_PHASES:
+            return execute_bound_ssd_forward_transaction(
+                config, deps, load_public_key(), identity, descriptors)
+        return recover_checkpoint(config, deps, descriptors, resume=True)
+    finally:
+        release_operation_locks(descriptors)
+
+
 def install_ssd_test(deps):
     """Use only the existing authenticated admin inbox on a qualified TEST host."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD TEST install requires root Linux host')
@@ -10172,7 +10205,7 @@ def approve_share_policy_migration(deps, choice):
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume',
+    parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
@@ -10219,7 +10252,11 @@ def main(argv=None, deps=None):
         result = recovery_admission(deps)
         print(json.dumps(result, sort_keys=True))
         print('RECOVERY_IDENTITY_PREFLIGHT_PASS')
+    elif args.mode == 'resume-ssd-test':
+        resume_ssd_test(deps)
     elif args.mode == 'resume':
+        if use_signed_test_ssd_lifecycle() and os.path.lexists(checkpoint_intent()):
+            return resume_ssd_test(deps)
         require(os.geteuid() == 0, 'requires root')
         if not os.path.lexists(checkpoint_intent()):
             assert_upload_lifecycle_off()
