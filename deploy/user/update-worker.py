@@ -244,7 +244,7 @@ def read_json_root(path, mode, gid, limit=65536, links=(1,)):
         os.close(descriptor)
 
 
-def read_upload_config_bytes(path, mode, limit):
+def read_upload_config_bytes(path, mode, limit, *, checkpoint_operation=None):
     """Bounded private file read, with stable pathname and descriptor identity."""
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode), 'unsafe upload config file')
@@ -256,8 +256,20 @@ def read_upload_config_bytes(path, mode, limit):
                     == (ROOT_UID, ROOT_GID, mode)
                 and info.st_nlink == 1 and 0 < info.st_size <= limit,
                 'unsafe upload config file')
-        if hasattr(os, 'listxattr'):
-            require(not os.listxattr(stream.fileno()), 'unsafe upload config attributes')
+        if checkpoint_operation is not None:
+            require(path.name == 'maintenance.inhibit' and mode == 0o600 and limit == 128
+                    and type(checkpoint_operation) is str and HASH.fullmatch(checkpoint_operation),
+                    'invalid SSD checkpoint marker operation')
+            name = 'user.homecloud.update-operation'
+            try:
+                require(os.listxattr(fd) == [name], 'unsafe SSD checkpoint marker attributes')
+                owner = os.getxattr(fd, name)
+            except (OSError, AttributeError):
+                raise Refusal('SSD checkpoint marker ownership unavailable') from None
+            require(owner == checkpoint_operation.encode('ascii'),
+                    'SSD checkpoint marker belongs to another operation')
+        elif hasattr(os, 'listxattr'):
+            require(not os.listxattr(fd), 'unsafe upload config attributes')
         raw = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
         visible = path.lstat()
@@ -5410,8 +5422,10 @@ def load_ssd_restart_storage(config, lock):
     return storage
 
 
-def verify_ssd_restart_inhibitor(path, expected, *, running):
+def verify_ssd_restart_inhibitor(path, expected, *, operation_id, running):
     """Check, never clear, the original inhibitor or its required absence."""
+    require(type(operation_id) is str and HASH.fullmatch(operation_id),
+            'invalid SSD checkpoint marker operation')
     directory = path.parent
     verify_deployment_parents(directory)
     before = directory.lstat()
@@ -5426,7 +5440,8 @@ def verify_ssd_restart_inhibitor(path, expected, *, running):
     else:
         require(not running, 'SSD restart still inhibited')
         require([marker.st_dev, marker.st_ino] == expected
-                and read_upload_config_bytes(path, 0o600, 128) == b'homecloud-maintenance-v1\n'
+                and read_upload_config_bytes(path, 0o600, 128, checkpoint_operation=operation_id)
+                    == b'homecloud-maintenance-v1\n'
                 and os.path.samestat(marker, path.lstat()),
                 'SSD restart maintenance inhibitor differs from capture')
         result = expected
@@ -5435,7 +5450,7 @@ def verify_ssd_restart_inhibitor(path, expected, *, running):
 
 
 @contextmanager
-def ssd_backend_startup_lease(marker, expected, container_id, *, reclaim_pristine=False):
+def ssd_backend_startup_lease(marker, expected, container_id, *, operation_id, reclaim_pristine=False):
     """Offer a non-replayable kernel lease while the host updater is alive.
 
     The caller must first qualify the exact stopped candidate container, hold
@@ -5446,6 +5461,7 @@ def ssd_backend_startup_lease(marker, expected, container_id, *, reclaim_pristin
     require(type(reclaim_pristine) is bool
             and type(container_id) is str and HASH.fullmatch(container_id)
             and marker.name == 'maintenance.inhibit'
+            and type(operation_id) is str and HASH.fullmatch(operation_id)
             and type(expected) is list and len(expected) == 2
             and all(type(value) is int and value >= 0 for value in expected),
             'invalid SSD startup lease identity')
@@ -5468,7 +5484,8 @@ def ssd_backend_startup_lease(marker, expected, container_id, *, reclaim_pristin
                     and stat.S_ISREG(observed.st_mode)
                     and (observed.st_uid, observed.st_gid, stat.S_IMODE(observed.st_mode), observed.st_nlink)
                         == (ROOT_UID, ROOT_GID, 0o600, 1)
-                    and read_upload_config_bytes(marker, 0o600, 128) == b'homecloud-maintenance-v1\n'
+                    and read_upload_config_bytes(marker, 0o600, 128, checkpoint_operation=operation_id)
+                        == b'homecloud-maintenance-v1\n'
                     and os.path.samestat(observed, os.stat(marker.name, dir_fd=dir_fd,
                                                           follow_symlinks=False)),
                     'SSD startup lease inhibitor changed')
@@ -5664,7 +5681,8 @@ def ssd_deployment_fence(config, deps, public_der, entry, descriptors, proof):
                     os.close(contender)
             require(storage['qualify_upload_physical'](inventory, preflight) == physical,
                     'SSD cutover physical identity changed')
-            verify_ssd_restart_inhibitor(marker, capture['marker_identity'], running=False)
+            verify_ssd_restart_inhibitor(marker, capture['marker_identity'],
+                                 operation_id=entry['ssd_operation_id'], running=False)
             storage['verify_backup_capture'](
                 snapshot, descriptors[0], capture['marker_identity'], upload_root=upload)
             require(storage['upload_empty_inventory'](pins[1][1], upload, physical)
@@ -5914,7 +5932,8 @@ def qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
             'SSD database capture changed')
     capture = json.loads(raw, object_pairs_hook=unique_upload_json)
     verify_ssd_restart_inhibitor(CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit',
-                                 capture['marker_identity'], running=False)
+                                 capture['marker_identity'],
+                                 operation_id=entry['ssd_operation_id'], running=False)
     _, inventory, inventory_raw = read_upload_lifecycle_inventory()
     receipt = proof['upload_contract']
     require(hashlib.sha256(inventory_raw).hexdigest() == receipt['inventory_sha256'],
@@ -6152,7 +6171,7 @@ def ssd_candidate_backend_start_window(config, deps, public_der, entry, descript
     container = admission['container']['container_id']
     marker = CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit'
     with ssd_backend_startup_lease(marker, admission['marker_identity'], container,
-                                   reclaim_pristine=True):
+                                   operation_id=entry['ssd_operation_id'], reclaim_pristine=True):
         require(qualify_bound_ssd_backend_start(config, deps, public_der, entry, descriptors)
                 == admission, 'SSD prepared backend changed while issuing startup lease')
         yield container
@@ -6725,12 +6744,14 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
     if not published:
         require(installed == original_result and not retired,
                 'SSD terminal receipt required before installed lock changes')
-        verify_ssd_restart_inhibitor(marker, binding['marker'], running=False)
+        verify_ssd_restart_inhibitor(marker, binding['marker'],
+                                 operation_id=entry['ssd_operation_id'], running=False)
         publish_ssd_rollback_file(terminal, body)
     require(read_upload_config_bytes(terminal, 0o600, 16384) == body,
             'SSD terminal receipt differs')
     if os.path.lexists(marker):
-        verify_ssd_restart_inhibitor(marker, binding['marker'], running=False)
+        verify_ssd_restart_inhibitor(marker, binding['marker'],
+                                 operation_id=entry['ssd_operation_id'], running=False)
     else:
         require(published and installed == candidate_result,
                 'SSD terminal inhibitor disappeared before candidate binding')
@@ -6741,10 +6762,12 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
 
     if os.path.lexists(marker):
         verify_journal()
-        verify_ssd_restart_inhibitor(marker, binding['marker'], running=False)
+        verify_ssd_restart_inhibitor(marker, binding['marker'],
+                                 operation_id=entry['ssd_operation_id'], running=False)
         marker.unlink()
         fsync_dir(marker.parent)
-    verify_ssd_restart_inhibitor(marker, binding['marker'], running=True)
+    verify_ssd_restart_inhibitor(marker, binding['marker'],
+                                 operation_id=entry['ssd_operation_id'], running=True)
     restore_ssd_terminal_restart_policies(config, deps, binding, candidate)
     verify_journal()
     require(read_upload_config_bytes(terminal, 0o600, 16384) == body
@@ -6846,7 +6869,8 @@ def qualify_ssd_rollback_restart(config, deps, public_der, entry, descriptors, *
                 and [info.st_dev, info.st_ino] == capture['storage_identity'],
                 'SSD restart permanent storage identity changed')
         marker = verify_ssd_restart_inhibitor(maintenance / 'maintenance.inhibit',
-                                               capture['marker_identity'], running=running)
+                                               capture['marker_identity'],
+                                 operation_id=entry['ssd_operation_id'], running=running)
         return installed, inventory, project, binding, marker
 
     initial = authority()
