@@ -440,28 +440,44 @@ if [ "$START" = 1 ]; then
   compose_release up -d --no-build --wait --wait-timeout 180 || fail 'запуск отклонён'
 fi
 
-# --- Фаза 7: bootstrap обновлений и systemd (только release-канал) ------------
-# R1C must qualify the worker/recovery Compose authority before arming SSD ON updates.
-if [ "$START" = 1 ] && [ "$SIGNED" = 1 ] && [ "$UPLOAD_SSD_MODE" = enable ]; then
-  say '    SSD ON: самообновление не активировано до квалификации R1C.'
-elif [ "$START" = 1 ] && [ "$SIGNED" = 1 ]; then
-  say '==> Привязываю установленный релиз (bootstrap обновлений)'
-  if py /usr/local/sbin/homecloud-user-update bootstrap; then
-    say '    installed-lock привязан к текущему релизу'
-  else
-    say '    предупреждение: bootstrap не выполнен — сервер работает, но'
-    say '    кнопка обновления не активна. Повторите позже:'
-    say '    sudo /usr/local/sbin/homecloud-user-update bootstrap'
+# --- Фаза 7: bootstrap обновлений и systemd -----------------------------------
+if [ "$START" = 1 ] && [ "$SIGNED" = 1 ]; then
+  bootstrap_mode=bootstrap
+  arm_updates=1
+  if [ "$UPLOAD_SSD_MODE" = enable ]; then
+    if [ "$CHANNEL" = test ]; then
+      bootstrap_mode=bootstrap-ssd-test
+      # TEST storage setup is only armed after the signed worker verified
+      # the active generation, physical layout contract and live services.
+      arm_updates=0
+    else
+      bootstrap_mode=disabled
+      arm_updates=0
+      say '    SSD ON: самообновление RELEASE пока не активировано.'
+    fi
   fi
-  say '==> Включаю службы обновлений'
-  if systemctl daemon-reload && \
-     systemctl enable --now homecloud-user-update.path && \
-     systemctl enable --now homecloud-user-update-archive.timer; then
-    say '    homecloud-user-update.path + archive.timer активны'
-  else
-    say '    предупреждение: systemd-юниты не включены — сервер работает, но'
-    say '    самообновление не активно. Включите вручную:'
-    say '    sudo systemctl enable --now homecloud-user-update.path homecloud-user-update-archive.timer'
+  if [ "$bootstrap_mode" != disabled ]; then
+    say '==> Привязываю установленный релиз (bootstrap обновлений)'
+    if py /usr/local/sbin/homecloud-user-update "$bootstrap_mode"; then
+      say '    installed-lock привязан к текущему релизу'
+      arm_updates=1
+    else
+      say '    предупреждение: bootstrap не выполнен — сервер работает, но'
+      say '    кнопка обновления не активна. Повторите позже:'
+      say "    sudo /usr/local/sbin/homecloud-user-update $bootstrap_mode"
+    fi
+  fi
+  if [ "$arm_updates" = 1 ]; then
+    say '==> Включаю службы обновлений'
+    if systemctl daemon-reload && \
+       systemctl enable --now homecloud-user-update.path && \
+       systemctl enable --now homecloud-user-update-archive.timer; then
+      say '    homecloud-user-update.path + archive.timer активны'
+    else
+      say '    предупреждение: systemd-юниты не включены — сервер работает, но'
+      say '    самообновление не активно. Включите вручную:'
+      say '    sudo systemctl enable --now homecloud-user-update.path homecloud-user-update-archive.timer'
+    fi
   fi
 fi
 

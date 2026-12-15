@@ -2116,5 +2116,37 @@ ask() { IFS= read -r reply || return 1; printf '%s\\n' "${reply:-$2}"; }
             self.assertEqual(Path(marker).stat().st_mode & 0o777, 0o600)
 
 
+class SSDTestInstallerArmingTests(unittest.TestCase):
+    def test_only_successfully_bound_signed_ssd_test_arms_worker_units(self):
+        installer = Path(__file__).with_name('install.sh').read_text()
+        phase = installer.split('# --- Фаза 7:', 1)[1].split('\n', 1)[1].split('# --- Фаза 8:', 1)[0]
+        prelude = (
+            'say() { :; }\n'
+            'py() { printf "bootstrap:%s\\n" "$2"; return "$BOOTSTRAP_STATUS"; }\n'
+            'systemctl() { printf "systemctl:%s\\n" "$*"; }\n'
+        )
+        for channel, mode, signed, status, expected in (
+                ('test', 'enable', 1, 0, 'test'),
+                ('test', 'enable', 1, 1, 'failed-test'),
+                ('release', 'enable', 1, 0, 'disabled'),
+                ('test', 'enable', 0, 0, 'disabled'),
+                ('release', 'off', 1, 0, 'legacy')):
+            with self.subTest(channel=channel, mode=mode, signed=signed, status=status):
+                import subprocess
+                run = subprocess.run(
+                    ['sh', '-ec', prelude + phase], check=True, capture_output=True, text=True,
+                    env={'START': '1', 'SIGNED': str(signed), 'CHANNEL': channel,
+                         'UPLOAD_SSD_MODE': mode, 'BOOTSTRAP_STATUS': str(status)})
+                if expected == 'disabled':
+                    self.assertEqual(run.stdout, '')
+                elif expected == 'failed-test':
+                    self.assertEqual(run.stdout, 'bootstrap:bootstrap-ssd-test\n')
+                else:
+                    self.assertTrue(run.stdout.startswith(
+                        'bootstrap:bootstrap-ssd-test\n' if expected == 'test' else 'bootstrap:bootstrap\n'))
+                    self.assertIn('homecloud-user-update.path', run.stdout)
+                    self.assertIn('homecloud-user-update-archive.timer', run.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

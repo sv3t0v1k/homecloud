@@ -7157,6 +7157,34 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
             worker.release_operation_locks.assert_called_once_with((3, 4))
         self.assertEqual(request.exists(), reject)
 
+    def test_normal_install_mode_routes_only_signed_test_ssd(self):
+        for launcher, channel, inventory, expected in (
+                (worker.SSD_LAUNCHER_PROTOCOL, 'test', {'upload': {}}, True),
+                (worker.SSD_LAUNCHER_PROTOCOL, 'test', {}, False),
+                (worker.SSD_LAUNCHER_PROTOCOL, 'release', {'upload': {}}, False),
+                (None, 'test', {'upload': {}}, False)):
+            with self.subTest(launcher=launcher, channel=channel, inventory=inventory), \
+                    mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__', launcher, create=True), \
+                    mock.patch.object(worker, 'active_channel', return_value=channel), \
+                    mock.patch.object(worker, 'read_upload_lifecycle_inventory', return_value=(None, inventory, b'')), \
+                    mock.patch.object(worker, 'install_ssd_test') as tested, \
+                    mock.patch.object(worker, 'install') as legacy:
+                worker.main(['install'], deps=mock.Mock())
+                self.assertEqual(tested.call_count, int(expected))
+                self.assertEqual(legacy.call_count, int(not expected))
+
+    def test_normal_archive_mode_routes_only_signed_test_ssd(self):
+        with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                               worker.SSD_LAUNCHER_PROTOCOL, create=True), \
+                mock.patch.object(worker, 'active_channel', return_value='test'), \
+                mock.patch.object(worker, 'read_upload_lifecycle_inventory', return_value=(None, {'upload': {}}, b'')), \
+                mock.patch.object(worker, 'archive') as archive, \
+                mock.patch.object(worker, 'refresh_release_candidate') as refresh:
+            deps = mock.Mock()
+            worker.main(['archive'], deps=deps)
+            archive.assert_called_once_with(deps, allow_ssd_test=True)
+            refresh.assert_called_once_with(deps, allow_ssd_test=True)
+
     def test_ssd_test_request_passes_same_verified_admin_inbox(self):
         self._local_test_inbox()
 

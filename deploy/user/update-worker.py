@@ -8330,6 +8330,17 @@ def migrate_legacy_bundle(deps, source):
         release_operation_locks(descriptors)
 
 
+def use_signed_test_ssd_lifecycle():
+    """Only the permanent signed launcher may select the TEST-only path."""
+    if globals().get('__homecloud_ssd_launcher_protocol__') != SSD_LAUNCHER_PROTOCOL:
+        return False
+    config = load_config()
+    if active_channel(config) != 'test':
+        return False
+    _, inventory, _ = read_upload_lifecycle_inventory()
+    return 'upload' in inventory
+
+
 def check_test_ssd_setup(config, allowed):
     require(type(allowed) is bool, 'invalid SSD TEST admission')
     if not allowed:
@@ -8813,7 +8824,7 @@ def create_marker(identity, archive_name):
             os.unlink(temporary)
 
 
-def archive(deps):
+def archive(deps, *, allow_ssd_test=False):
     """Rotate a terminal receipt so the next self-service request is admitted.
 
     Marker protocol: archiving.json exists exactly while a receipt is mid-rotation;
@@ -8831,25 +8842,39 @@ def archive(deps):
         if os.path.lexists(checkpoint_intent()):
             if dispatch_bound_ssd_recovery(load_config(), deps, lock_fds):
                 return
-        assert_upload_lifecycle_off()
-        if checkpoint_intent().exists():
-            if recover_checkpoint(load_config(), deps, lock_fds):
-                return
-        assert_no_foreign_operation()
-
-        if journal_exists():
+        if allow_ssd_test:
             config = load_config()
-            if not recover_bundle(config, deps):
-                recover_transaction(config, deps)
-            return
+            check_test_ssd_setup(config, True)
+            verify_ssd_rollback_locks(lock_fds)
+            require(not os.path.lexists(checkpoint_intent()) and not journal_exists(),
+                    'interrupted SSD TEST update requires reconciliation')
+            assert_no_foreign_operation()
+            installed, installed_payload = read_installed_lock()
+            key = load_public_key()
+            deployment, payload = verify_local_deployment(config, deps, key)
+            require(payload == installed_payload, 'SSD TEST installed signature differs from deployment')
+            project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+            require_qualified_ssd_update_source(config, deps, installed, deployment, project)
+        else:
+            assert_upload_lifecycle_off()
+            if checkpoint_intent().exists():
+                if recover_checkpoint(load_config(), deps, lock_fds):
+                    return
+            assert_no_foreign_operation()
 
-        if failed_retention_path().exists():
-            retry_failed_retention_cleanup()
+            if journal_exists():
+                config = load_config()
+                if not recover_bundle(config, deps):
+                    recover_transaction(config, deps)
+                return
 
-        if retention_registry_path().exists():
-            retry_retention_cleanup(
-                load_config(), deps, load_public_key(),
-            )
+            if failed_retention_path().exists():
+                retry_failed_retention_cleanup()
+
+            if retention_registry_path().exists():
+                retry_retention_cleanup(
+                    load_config(), deps, load_public_key(),
+                )
 
         if status_path.exists():
             current = read_json_root(
@@ -10180,7 +10205,10 @@ def main(argv=None, deps=None):
     require(args.generation is None, 'unexpected worker argument')
 
     if args.mode == 'install':
-        install(deps)
+        if use_signed_test_ssd_lifecycle() and not os.path.lexists(checkpoint_intent()):
+            install_ssd_test(deps)
+        else:
+            install(deps)
     elif args.mode == 'install-ssd-test':
         install_ssd_test(deps)
     elif args.mode in ('bootstrap', 'bootstrap-ssd-test'):
@@ -10233,9 +10261,10 @@ def main(argv=None, deps=None):
         finally:
             release_operation_locks(descriptors)
     else:
-        archive(deps)
+        options = {'allow_ssd_test': True} if use_signed_test_ssd_lifecycle() else {}
+        archive(deps, **options)
         try:
-            refresh_release_candidate(deps)
+            refresh_release_candidate(deps, **options)
         except Exception:
             print('UPDATE_CHECK_UNAVAILABLE', file=sys.stderr)
 
