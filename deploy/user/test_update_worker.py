@@ -10263,5 +10263,124 @@ class UploadCheckpointDispatchTests(UploadLifecycleFixture):
 
 
 
+class SSDUpdateDrainAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.elapsed = 0
+        self.session = mock.MagicMock()
+        self.session.try_acquire.return_value = True
+        self.session.writer_state.return_value = "idle"
+        self.runtime = mock.Mock()
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+    def window(self):
+        return worker.ssd_update_drain(
+            lambda _deadline: self.session, self.runtime, timeout=3, interval=1,
+            monotonic=lambda: self.elapsed, sleep=self.sleep)
+
+    def test_waits_for_active_work_and_keeps_admission_closed_through_handoff(self):
+        self.session.try_acquire.side_effect = [False, True]
+        self.session.writer_state.side_effect = ["busy", "idle", "idle"]
+        with self.window() as confirm:
+            self.assertEqual(self.elapsed, 2)
+            self.session.close.assert_not_called()
+            confirm()
+            self.session.confirm.assert_called()
+        self.session.close.assert_called_once()
+
+    def test_busy_times_out_without_yielding_and_releases_the_session(self):
+        self.session.writer_state.return_value = "busy"
+        with self.assertRaises(worker.SSDUpdateDrainBusy):
+            with self.window():
+                self.fail("must not start the handoff while uploads are active")
+        self.assertEqual(self.elapsed, 3)
+        self.session.close.assert_called_once()
+
+    def test_untrusted_or_changed_authority_is_not_treated_as_idle(self):
+        for state in (None, "other"):
+            with self.subTest(state=state):
+                self.session.writer_state.return_value = state
+                with self.assertRaises(worker.Refusal):
+                    with self.window():
+                        self.fail("unknown state must fail closed")
+        self.assertEqual(self.session.close.call_count, 2)
+
+    def test_disconnect_before_handoff_fails_closed_and_cleans_up(self):
+        with self.assertRaises(worker.Refusal):
+            with self.window() as confirm:
+                self.session.confirm.side_effect = worker.Refusal("lost dedicated session")
+                confirm()
+                self.fail("must not pass the handoff after a disconnect")
+        self.session.close.assert_called_once()
+
+    def test_idle_response_at_deadline_does_not_authorize_handoff(self):
+        def late_idle(_deadline):
+            self.elapsed = 3
+            return "idle"
+        self.session.writer_state.side_effect = late_idle
+        with self.assertRaises(worker.SSDUpdateDrainBusy):
+            with self.window():
+                self.fail("a late empty result cannot authorize the handoff")
+        self.session.close.assert_called_once()
+
+
+class SSDDrainPostgresTransportTests(unittest.TestCase):
+    def peer(self, body):
+        import time
+        return worker.SSDDrainPostgresSession(
+            [sys.executable, "-u", "-c", body], {}, time.monotonic() + 2)
+
+    def test_exact_connection_protocol_and_cleanup(self):
+        import time
+        body = """import sys
+for line in sys.stdin:
+    if line.startswith("SET "):
+        continue
+    if "pg_try_advisory_lock" in line:
+        print("t")
+    elif "pg_locks" in line:
+        print("t")
+    else:
+        print("idle")
+"""
+        session = self.peer(body)
+        try:
+            deadline = time.monotonic() + 2
+            with self.assertRaises(worker.Refusal):
+                session.writer_state(deadline)
+            self.assertIs(session.try_acquire(deadline), True)
+            self.assertEqual(session.writer_state(deadline), "idle")
+            session.confirm(deadline)
+            with self.assertRaises(worker.Refusal):
+                session.try_acquire(deadline)
+        finally:
+            session.close()
+        self.assertIsNotNone(session.process.poll())
+
+    def test_bad_output_lost_lock_and_timeout_are_not_idle(self):
+        import time
+        for response in ("f", "more than one answer\nextra"):
+            with self.subTest(response=response):
+                session = self.peer(
+                    "import sys\nfor l in sys.stdin:\n"
+                    " if l.startswith('SET '): continue\n"
+                    " print('t' if 'pg_try_advisory_lock' in l else " + repr(response) + ")\n")
+                try:
+                    deadline = time.monotonic() + 2
+                    self.assertIs(session.try_acquire(deadline), True)
+                    with self.assertRaises(worker.Refusal):
+                        session.confirm(deadline)
+                finally:
+                    session.close()
+        session = self.peer("import time; time.sleep(20)")
+        try:
+            with self.assertRaises(worker.Refusal):
+                session.try_acquire(time.monotonic() + 0.1)
+        finally:
+            session.close()
+        self.assertIsNotNone(session.process.poll())
+
+
 if __name__ == '__main__':
     unittest.main()

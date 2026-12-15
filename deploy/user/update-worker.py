@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import selectors
 import inspect
 import urllib.request
 import urllib.error
@@ -7724,6 +7725,167 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
             validate=validate, commit=commit)
         require(validated is not None and journal_exists(),
                 'SSD transaction journal publication missing')
+
+
+SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600  # backend/src/uploads/ssd-update-admission.ts
+
+
+class SSDDrainPostgresSession:
+    """Bounded, single-connection psql protocol for the drain window.
+
+    The caller must pass the verified installed DB's exact Docker exec argv
+    ending in psql -X -Atqw -v ON_ERROR_STOP=1 and a sanitized environment.
+    All SQL here is constant, read-only apart from advisory locks/settings.
+    """
+
+    def __init__(self, argv, env, deadline):
+        require(time.monotonic() < deadline, 'SSD drain connection deadline expired')
+        self.process = subprocess.Popen(
+            argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0,
+        )
+        self.acquired = False
+        try:
+            self._write(b"SET statement_timeout = '2s';\n")
+        except Exception:
+            self.close()
+            raise
+
+    def _write(self, command):
+        require(self.process.poll() is None and not self.process.stdin.closed,
+                'SSD drain database connection lost')
+        try:
+            written = self.process.stdin.write(command)
+        except OSError as error:
+            raise Refusal('SSD drain database connection lost') from error
+        require(written == len(command), 'incomplete SSD drain database command')
+
+    def _query(self, sql, deadline):
+        until = min(deadline, time.monotonic() + 4)
+        require(time.monotonic() < until, 'SSD drain query deadline expired')
+        command = (sql + ";\n").encode('ascii')
+        require(len(command) <= 1024, 'invalid SSD drain SQL length')
+        self._write(command)
+        raw = b''
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.process.stdout, selectors.EVENT_READ)
+            while b'\n' not in raw:
+                left = until - time.monotonic()
+                require(left > 0 and selector.select(left), 'SSD drain database query timed out')
+                chunk = os.read(self.process.stdout.fileno(), 128)
+                require(chunk, 'SSD drain database connection lost')
+                raw += chunk
+                require(len(raw) <= 32, 'invalid SSD drain database response')
+        require(raw.count(b'\n') == 1 and raw.endswith(b'\n')
+                and self.process.poll() is None, 'invalid SSD drain database response')
+        return raw[:-1]
+
+    def try_acquire(self, deadline):
+        require(not self.acquired, 'SSD drain lock already acquired')
+        value = self._query(f'SELECT pg_try_advisory_lock({SSD_UPDATE_ADMISSION_LOCK_KEY}::bigint)', deadline)
+        require(value in (b't', b'f'), 'invalid SSD drain lock response')
+        self.acquired = value == b't'
+        return self.acquired
+
+    def confirm(self, deadline):
+        require(self.acquired, 'SSD drain lock not acquired')
+        value = self._query(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks "
+            "WHERE locktype='advisory' AND pid=pg_backend_pid() "
+            f"AND classid=0 AND objid={SSD_UPDATE_ADMISSION_LOCK_KEY} "
+            "AND objsubid=1 AND mode='ExclusiveLock' AND granted)", deadline)
+        require(value == b't', 'SSD drain database lock lost')
+
+    def writer_state(self, deadline):
+        require(self.acquired, 'SSD drain lock not acquired')
+        # Broad pre-check only. During checkpoint, the signed recovery guard
+        # validates terminal receipts and exact filesystem state under its fence.
+        value = self._query(
+            "SELECT CASE WHEN "
+            "EXISTS (SELECT 1 FROM public.upload_sessions WHERE status IN ('pending','uploading')) OR "
+            "EXISTS (SELECT 1 FROM public.ssd_finalization_operations WHERE state IS NULL "
+            "OR state NOT IN ('committed','cancelled') OR \"cleanupState\" IS DISTINCT FROM 'cleaned') OR "
+            "EXISTS (SELECT 1 FROM public.file_copy_operations WHERE state IS NULL "
+            "OR state NOT IN ('committed','released')) THEN 'busy' ELSE 'idle' END", deadline)
+        require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')
+        return value.decode('ascii')
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            try:
+                self.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=1)
+        finally:
+            self.process.stdout.close()
+
+
+class SSDUpdateDrainBusy(Refusal):
+    """Retryable refusal before checkpoint creation or stopping writers."""
+
+
+@contextmanager
+def ssd_update_drain(open_session, confirm_runtime, *, timeout=60, interval=1,
+                     monotonic=time.monotonic, sleep=time.sleep):
+    """Keep new upload admission closed while existing work drains.
+
+    The transport must use one dedicated database session and honor the passed
+    absolute deadline for connection and each query. Its close releases the
+    session-scoped exclusive lock, including on refusal or loss of authority.
+    This is not a checkpoint admission; the caller must keep the same session
+    through handoff to the established writer fence and recheck there.
+    """
+    require(type(timeout) is int and type(interval) is int
+            and 0 < interval <= timeout <= 120, 'invalid SSD drain time bounds')
+    deadline = monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise SSDUpdateDrainBusy('SSD upload drain window expired; retry later')
+        return seconds
+
+    confirm_runtime()
+    remaining()
+    session = open_session(deadline)
+    try:
+        while True:
+            remaining()
+            acquired = session.try_acquire(deadline)
+            remaining()
+            require(type(acquired) is bool, 'invalid SSD update admission lock response')
+            if acquired:
+                break
+            sleep(min(interval, remaining()))
+
+        def state():
+            remaining()
+            confirm_runtime()
+            remaining()
+            session.confirm(deadline)
+            remaining()
+            result = session.writer_state(deadline)
+            remaining()
+            require(type(result) is str and result in ('busy', 'idle'),
+                    'invalid SSD update writer state')
+            return result
+
+        while state() == 'busy':
+            sleep(min(interval, remaining()))
+
+        def confirm_handoff():
+            if state() != 'idle':
+                raise SSDUpdateDrainBusy('SSD work changed before handoff; retry later')
+
+        yield confirm_handoff
+    finally:
+        session.close()
 
 
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
