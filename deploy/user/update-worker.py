@@ -8310,9 +8310,20 @@ def migrate_legacy_bundle(deps, source):
         release_operation_locks(descriptors)
 
 
-def refresh_release_candidate(deps):
-    assert_upload_lifecycle_off()
+def check_test_ssd_setup(config, allowed):
+    require(type(allowed) is bool, 'invalid SSD TEST admission')
+    if not allowed:
+        assert_upload_lifecycle_off()
+        return False
+    require(active_channel(config) == 'test', 'SSD setup is limited to signed TEST')
+    _, inventory, _ = read_upload_lifecycle_inventory()
+    require('upload' in inventory, 'SSD TEST setup requires SSD ON')
+    return True
+
+
+def refresh_release_candidate(deps, *, allow_ssd_test=False):
     config = load_config()
+    ssd = check_test_ssd_setup(config, allow_ssd_test)
     descriptors = acquire_operation_locks()
     try:
         installed, _ = read_installed_lock()
@@ -8336,9 +8347,14 @@ def refresh_release_candidate(deps):
             deployment, _ = verify_local_deployment(config, deps, key)
             check_deployment_compatibility(deployment, installed)
             project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-            verify_recovery_services(config, deps, installed, project)
             compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
-            check_applied_history(config, deps, compatibility, installed)
+            if ssd:
+                upload = require_qualified_ssd_update_source(config, deps, installed, deployment, project)
+                check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
+            else:
+                upload = None
+                verify_recovery_services(config, deps, installed, project)
+                check_applied_history(config, deps, compatibility, installed)
             catalog = load_release_catalog(config, deps, key, deployment)
             receipt['expiresAt'] = min(catalog['expiresAt'], int(deps.now().timestamp()) + 300)
             entry = highest_release(catalog, installed)
@@ -8348,6 +8364,7 @@ def refresh_release_candidate(deps):
                 lock, _, _, staged, refs, appended = stage_release(
                     config, deps, key, deployment, installed, entry,
                     discovery=True,
+                    **({} if upload is None else {'qualified_ssd_source': upload}),
                 )
                 # Discovery verifies signed deployment metadata.
                 # OCI download and PostgreSQL runtime qualification
@@ -8662,20 +8679,20 @@ def verify_database_migrations(config, deps, lock):
             'actual database migrations differ from release lock')
 
 
-def bootstrap(deps):
+def bootstrap(deps, *, allow_ssd_test=False):
     """First-time binding: locate the signed release whose images are EXACTLY
     the installed ones and persist it as installed-lock.json. Refuses when a
     lock already exists or no published signed release matches — updates stay
     unavailable rather than guessing the deployment evidence."""
     require(os.geteuid() == 0, 'requires root')
-    assert_upload_lifecycle_off()
     config = load_config()
+    ssd = check_test_ssd_setup(config, allow_ssd_test)
     lock_fds = acquire_operation_locks()
     try:
         assert_no_foreign_operation()
 
         require(
-            not journal_exists(),
+            not journal_exists() and not os.path.lexists(checkpoint_intent()),
             'unfinished updater transaction prevents bootstrap',
         )
 
@@ -8696,7 +8713,16 @@ def bootstrap(deps):
         require(refs == (backend_ref, frontend_ref),
                 'installed images differ from signed deployment')
 
-        smoke(config, deps, lock)
+        if ssd:
+            project, _ = verify_recovery_runtime(config, public_der, signed_updates=True)
+            upload = require_qualified_ssd_update_source(config, deps, lock, lock, project)
+            compatibility = load_signed_module(config, lock, 'update-compatibility.py')
+            check_applied_history(config, deps, compatibility, lock, upload_receipt=upload)
+            smoke_https(config, deps)
+            require(read_upload_lifecycle_contract(config, lock) == upload,
+                    'signed SSD source changed before writing installed lock')
+        else:
+            smoke(config, deps, lock)
         write_installed_lock(lock_bytes)
     finally:
         release_operation_locks(lock_fds)
@@ -10069,7 +10095,7 @@ def approve_share_policy_migration(deps, choice):
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'migrate', 'resume',
+    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume',
                                         'approve-share-policy', 'repair-launcher',
                                         'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
@@ -10103,8 +10129,10 @@ def main(argv=None, deps=None):
 
     if args.mode == 'install':
         install(deps)
-    elif args.mode == 'bootstrap':
-        bootstrap(deps)
+    elif args.mode in ('bootstrap', 'bootstrap-ssd-test'):
+        bootstrap(deps, **({'allow_ssd_test': True} if args.mode == 'bootstrap-ssd-test' else {}))
+    elif args.mode == 'discover-ssd-test':
+        refresh_release_candidate(deps, allow_ssd_test=True)
     elif args.mode == 'recovery-admission':
         result = recovery_admission(deps)
         print(json.dumps(result, sort_keys=True))

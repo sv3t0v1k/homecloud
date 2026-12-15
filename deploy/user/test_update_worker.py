@@ -5078,6 +5078,40 @@ class H041ImageTests(WorkerCase):
 
         self.assertEqual(receipt['status'], 'available')
 
+    def test_ssd_test_discovery_qualifies_and_stages_without_oci_pull(self):
+        previous, payload = worker.read_installed_lock()
+        previous = {**previous, 'source_files': {p: 'a' * 64 for p in worker.UPGRADE_PATHS}}
+        entry = {'tag': self.candidate['tag'], 'manifestSha256': self.candidate['manifest_sha256']}
+        upload = {'mode': 'on', 'inventory_sha256': 'd' * 64}
+        with mock.patch.multiple(
+                worker,
+                read_upload_lifecycle_inventory=mock.Mock(return_value=(None, {'upload': {}}, b'')),
+                read_installed_lock=mock.Mock(return_value=(previous, payload)),
+                verify_local_deployment=mock.Mock(return_value=(previous, payload)),
+                active_channel=mock.Mock(return_value='test'),
+                verify_recovery_runtime=mock.Mock(return_value=('fixture', 'a' * 64)),
+                verify_recovery_services=mock.Mock(),
+                check_deployment_compatibility=mock.Mock(),
+                require_qualified_ssd_update_source=mock.Mock(return_value=upload),
+                load_signed_module=mock.Mock(return_value={}),
+                check_applied_history=mock.Mock(),
+                load_release_catalog=mock.Mock(return_value={'expiresAt': int(NOW.timestamp()) + 300}),
+                highest_release=mock.Mock(return_value=entry),
+                stage_release=mock.Mock(return_value=(self.candidate, b'fixture', self.project,
+                                                      self.config, self.refs, [])),
+                qualify_staged_images=mock.Mock(),
+                compose=mock.Mock()):
+            worker.refresh_release_candidate(self.deps, allow_ssd_test=True)
+            worker.require_qualified_ssd_update_source.assert_called_once()
+            worker.verify_recovery_services.assert_not_called()
+            self.assertEqual(worker.stage_release.call_args.kwargs,
+                             {'discovery': True, 'qualified_ssd_source': upload})
+            self.assertEqual(worker.check_applied_history.call_args.kwargs, {'upload_receipt': upload})
+            worker.qualify_staged_images.assert_not_called()
+            worker.compose.assert_not_called()
+        receipt = json.loads((self.base / 'status' / 'release-candidate.json').read_bytes())
+        self.assertEqual(receipt['status'], 'available')
+
     def test_capacity_refusal_precedes_first_pull(self):
         for code in (
             'INSUFFICIENT_DISK_SPACE',
@@ -5562,6 +5596,52 @@ class BootstrapTests(WorkerCase):
 
                 self.assertFalse(self.install_lock().exists())
                 self.assertEqual(deps.compose_calls, [])
+
+    def test_bootstrap_ssd_test_binds_only_after_runtime_history_and_https(self):
+        lock, payload = make_lock(tag='test-' + 'e' * 40)
+        self.write_env(*worker.lock_image_refs(lock))
+        phases = []
+        deps = FakeDeps()
+        receipt = {'mode': 'on'}
+
+        with mock.patch.object(worker, 'read_upload_lifecycle_inventory',
+                               return_value=(None, {'upload': {}}, b'')), \
+                mock.patch.object(worker, 'active_channel', return_value='test'), \
+                mock.patch.object(worker, 'verify_local_deployment', return_value=(lock, payload)), \
+                mock.patch.object(worker, 'verify_recovery_runtime', return_value=('fixture', 'id')), \
+                mock.patch.object(worker, 'require_qualified_ssd_update_source',
+                                  side_effect=lambda *a: phases.append('qualified') or receipt), \
+                mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value=receipt), \
+                mock.patch.object(worker, 'load_signed_module', return_value={}), \
+                mock.patch.object(worker, 'check_applied_history',
+                                  side_effect=lambda *a, **k: phases.append('history')) as history, \
+                mock.patch.object(worker, 'smoke_https', side_effect=lambda *a: phases.append('https')), \
+                mock.patch.object(worker, 'smoke') as legacy:
+            worker.bootstrap(deps, allow_ssd_test=True)
+            self.assertEqual(history.call_args.kwargs, {'upload_receipt': receipt})
+            legacy.assert_not_called()
+        self.assertEqual(phases, ['qualified', 'history', 'https'])
+        self.assertEqual(self.install_lock().read_bytes(), payload)
+
+    def test_bootstrap_ssd_test_refuses_release_or_missing_runtime_proof(self):
+        lock, payload = make_lock(tag="test-" + "e" * 40)
+        self.write_env(*worker.lock_image_refs(lock))
+        for channel in ('release', 'test'):
+            with self.subTest(channel=channel), \
+                    mock.patch.object(worker, 'read_upload_lifecycle_inventory',
+                                      return_value=(None, {'upload': {}}, b'')), \
+                    mock.patch.object(worker, 'active_channel', return_value=channel), \
+                    mock.patch.object(worker, 'verify_recovery_runtime', return_value=('fixture', 'id')), \
+                    mock.patch.object(worker, 'verify_local_deployment', return_value=(lock, payload)), \
+                    mock.patch.object(worker, 'require_qualified_ssd_update_source',
+                                      side_effect=worker.Refusal('missing signed protocol')) as qualified:
+                with self.assertRaises(worker.Refusal):
+                    worker.bootstrap(FakeDeps(), allow_ssd_test=True)
+                if channel == 'release':
+                    qualified.assert_not_called()
+                else:
+                    qualified.assert_called_once()
+                self.assertFalse(self.install_lock().exists())
 
     def test_bootstrap_refuses_existing_lock(self):
         self.write_env()
