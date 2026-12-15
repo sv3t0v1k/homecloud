@@ -154,13 +154,15 @@ function PublicShareContent({ token }: { token: string }) {
     : authorized ? share.resource?.name || (share.isFolder ? 'Общая папка' : 'Файл по ссылке')
     : loading ? 'Открываем ссылку…' : 'Ссылка недоступна'
   const busyRoot = downloadTarget === 'root'
+  const showcase = authorized && share.isFolder ? share.presentation?.showcase : undefined
+  const featuredFile = showcase?.featuredFile
 
   return <main className="public-share-screen">
     <HolidayDecorAuto />
     <div className="public-share-shell">
       <PublicShareCover
         title={title} titleRef={titleRef}
-        kicker={protectedResource ? 'Защищённая ссылка' : authorized && share.isFolder ? 'Общая папка' : 'Общий доступ'}
+        kicker={protectedResource ? 'Защищённая ссылка' : showcase ? 'Витрина проекта' : authorized && share.isFolder ? 'Общая папка' : 'Общий доступ'}
         kind={protectedResource ? 'lock' : authorized ? (share.isFolder ? 'folder' : 'file') : 'link'}
         authorized={authorized} locked={protectedResource}
         presentation={authorized ? share.presentation : undefined}
@@ -202,8 +204,19 @@ function PublicShareContent({ token }: { token: string }) {
             <h2>{share.resource?.mimeType ? fileTypeLabel(share.resource.mimeType) : 'Файл'}</h2>
             {share.resource ? <p className="muted public-share-size">{share.resource.size !== null ? formatBytes(share.resource.size) : 'Размер не указан'}</p> : null}
           </div>}
+          {showcase ? <div className="public-share-showcase">
+            {showcase.intro ? <p>{showcase.intro}</p> : null}
+            {featuredFile ? <>
+              <button className="button button--primary public-share-primary" type="button" disabled={busy}
+                onClick={() => void download(featuredFile.id, featuredFile.name)}>
+                <Icon name="download" />
+                {downloadTarget === featuredFile.id ? 'Готовим скачивание…' : `Скачать главное: ${featuredFile.name}`}
+              </button>
+              {downloadFailure?.target === featuredFile.id ? <p className="alert alert--danger" role="alert">{downloadFailure.message}</p> : null}
+            </> : null}
+          </div> : null}
           <div className={share.isFolder ? 'public-share-download public-share-download-folder' : 'public-share-download'}>
-            <button className="button button--primary public-share-primary" type="button" disabled={busy}
+            <button className={featuredFile ? "button button--ghost public-share-secondary" : "button button--primary public-share-primary"} type="button" disabled={busy}
               aria-label={share.isFolder && !busyRoot ? 'Скачать всю общую папку ZIP' : undefined}
               onClick={() => void download()}>
               <Icon name="download" />
@@ -215,7 +228,7 @@ function PublicShareContent({ token }: { token: string }) {
           {share.isFolder ? <>
             <div className="public-share-contents" aria-busy={listingBusy}>
               <div className="public-share-folder-heading">
-                <h2>Содержимое</h2>
+                <h2>{showcase ? 'Материалы проекта' : 'Содержимое'}</h2>
                 <div className="public-share-view-options" role="group" aria-label="Вид папки">
                   <button type="button" className="public-share-util" aria-label="Список" title="Список" aria-pressed={fileView === 'list'} onClick={() => setFileView('list')}><Icon name="list" /></button>
                   <button type="button" className="public-share-util" aria-label="Плитка" title="Плитка" aria-pressed={fileView === 'grid'} onClick={() => setFileView('grid')}><Icon name="grid" /></button>
@@ -243,7 +256,7 @@ function PublicShareContent({ token }: { token: string }) {
                     onClick={() => changeFolder([...trail, { id: item.id, name: item.name }])}><Icon name="chevron" /></button>
                     : <button className="public-share-util public-share-file-action" aria-label={(pending ? 'Готовим скачивание ' : 'Скачать ') + item.name} title={(pending ? 'Готовим скачивание ' : 'Скачать ') + item.name} type="button" disabled={busy}
                         onClick={() => void download(item.id, item.name)}>{pending ? <Ellipsis size={20} aria-hidden="true" /> : <Icon name="download" />}</button>}
-                  {downloadFailure?.target === item.id ? <p className="alert alert--danger public-share-row-error" role="alert">{downloadFailure.message}</p> : null}
+                  {downloadFailure?.target === item.id && featuredFile?.id !== item.id ? <p className="alert alert--danger public-share-row-error" role="alert">{downloadFailure.message}</p> : null}
                 </li>
               })}</ul> : null}
               {children && (offset > 0 || children.hasMore) ? <nav aria-label="Страницы общей папки" className="public-share-navigation public-share-pagination">

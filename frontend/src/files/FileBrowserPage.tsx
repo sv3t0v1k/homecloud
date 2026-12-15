@@ -858,7 +858,7 @@ function DirectoryTable({
       if (!folder) return []
       return [
         { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
-        { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, name: folder.name, isFolder: true }) },
+        { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
         { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
         { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'move' }) },
         { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
@@ -1235,7 +1235,7 @@ function DirectoryTable({
               <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
               <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
-                { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, name: folder.name, isFolder: true }) },
+                { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
                 { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
                 { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'move' }) },
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },

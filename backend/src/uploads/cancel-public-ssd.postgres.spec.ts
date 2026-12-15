@@ -144,6 +144,8 @@ postgres("Public SSD cancellation guards", () => {
     ))[0]?.name;
     // These cases test the down() of cancellation, not the unrelated cover
     // migration now installed after it. Use TypeORM's real rollback sequence.
+    expect(await newest()).toBe("PublicFolderShowcase1792832600000");
+    await db.undoLastMigration();
     expect(await newest()).toBe("FinalizeOwnerSsdFilename1792832500000");
     await db.undoLastMigration();
     expect(await newest()).toBe("PublicShareAppearance1792832400000");

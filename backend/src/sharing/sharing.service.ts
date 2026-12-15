@@ -60,7 +60,9 @@ import {
 
 import { normalizeShareCover, readSharePresentation, saveShareCover, SharePresentation } from "./share-appearance";
 
-type PublicShareWithPresentation = ShareLinkEntity & { presentation?: SharePresentation };
+import { readShowcase, saveShowcase, validateShowcase, type ShowcaseOptions, type ShowcasePresentation } from "./share-showcase";
+
+type PublicShareWithPresentation = ShareLinkEntity & { presentation?: SharePresentation & { showcase?: ShowcasePresentation } };
 
 const MAX_ACTIVE_PUBLIC_ARCHIVES = 2;
 
@@ -97,7 +99,7 @@ export class SharingService {
       isFolder?: boolean;
       allowUpload?: boolean;
       coverImage?: string;
-    },
+    } & ShowcaseOptions,
   ) {
     try {
       let cover: Buffer | undefined;
@@ -142,6 +144,7 @@ export class SharingService {
         });
         await repository.save(shareLink);
         if (cover) await saveShareCover(manager, shareLink.id, cover);
+        await saveShowcase(manager, shareLink.id, options);
         return shareLink;
       });
     } catch (error) {
@@ -152,7 +155,7 @@ export class SharingService {
 
   private async validateShareCreation(
     manager: EntityManager, userId: number, fileId: number,
-    options: { isFolder?: boolean; allowUpload?: boolean },
+    options: { isFolder?: boolean; allowUpload?: boolean } & ShowcaseOptions,
   ): Promise<{ file: FileEntity; user: UserEntity }> {
     await lockDownloadOwner(manager, userId);
     const file = await lockDownloadTarget(manager, userId, fileId);
@@ -168,6 +171,8 @@ export class SharingService {
       throw new BadRequestException("File exceeds maximum shareable size");
     if (!file.isFolder && !isPublicMimeAllowed(this.policy, file.mimeType))
       throw new BadRequestException("File type is not allowed for sharing");
+
+    await validateShowcase(manager, file, options, this.policy);
 
     const user = await manager.withRepository(this.userRepository).findOne({ where: { id: userId } });
     if (!user || !user.isActive || user.id !== userId) throw unavailable();
@@ -212,10 +217,16 @@ export class SharingService {
     }
   }
 
+  private async publicPresentation(manager: EntityManager, share: ShareLinkEntity) {
+    const presentation = await readSharePresentation(manager, share.id);
+    const showcase = await readShowcase(manager, share, this.policy);
+    return { ...presentation, ...(showcase ? { showcase } : {}) };
+  }
+
   async findShareByToken(token: string, presentation = false): Promise<PublicShareWithPresentation> {
     return this.withVisibleShare(token, false, async (share, manager) =>
       presentation && !share.password
-        ? Object.assign(share, { presentation: await readSharePresentation(manager, share.id) })
+        ? Object.assign(share, { presentation: await this.publicPresentation(manager, share) })
         : share,
     );
   }
@@ -224,7 +235,7 @@ export class SharingService {
     return this.withVisibleShare(token, true, async (share, manager) => {
       await this.checkSharePassword(share, password, manager.getRepository(ShareLinkEntity));
       return presentation
-        ? Object.assign(share, { presentation: await readSharePresentation(manager, share.id) })
+        ? Object.assign(share, { presentation: await this.publicPresentation(manager, share) })
         : share;
     });
   }

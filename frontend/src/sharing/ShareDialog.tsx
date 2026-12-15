@@ -1,3 +1,4 @@
+import { getFolderContents } from '../files/api'
 import { supportsThumbnail } from '../files/previewPng'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
@@ -15,6 +16,8 @@ export type ShareDialogTarget = ShareTarget & {
   updatedAt?: string
 }
 
+const SHOWCASE_INTRO_MAX = 280
+
 type CoverDraft = { kind: 'idle' | 'encoding' } | { kind: 'ready'; image: string } | { kind: 'failed'; message: string }
 
 export function ShareDialog({ target, onClose }: {
@@ -29,6 +32,11 @@ export function ShareDialog({ target, onClose }: {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [allowUpload, setAllowUpload] = useState(false)
+  const [mode, setMode] = useState<'list' | 'showcase'>('list')
+  const [showcaseIntro, setShowcaseIntro] = useState('')
+  const [featuredId, setFeaturedId] = useState('')
+  const [fileChoices, setFileChoices] = useState<{ id: number; name: string }[]>([])
+  const [choicesStatus, setChoicesStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [password, setPassword] = useState('')
   const [expiresInDays, setExpiresInDays] = useState('7')
   const [maxDownloads, setMaxDownloads] = useState('')
@@ -73,8 +81,26 @@ export function ShareDialog({ target, onClose }: {
 
   useEffect(() => {
     setCover({ kind: 'idle' })
+    setMode('list')
+    setShowcaseIntro('')
+    setFeaturedId('')
     return () => { coverJob.current?.abort(); coverJob.current = null }
   }, [target.fileId])
+
+  const folderId = target.isFolder ? target.folderId : undefined
+  useEffect(() => {
+    if (mode !== 'showcase' || folderId === undefined) return
+    const controller = new AbortController()
+    setChoicesStatus('loading')
+    getFolderContents(folderId, controller.signal).then(({ files }) => {
+      if (controller.signal.aborted) return
+      setFileChoices(files)
+      setChoicesStatus('ready')
+    }).catch(() => {
+      if (!controller.signal.aborted) setChoicesStatus('failed')
+    })
+    return () => controller.abort()
+  }, [mode, folderId])
 
   async function selectCover(file: File) {
     if (mutationLock.current) return
@@ -128,11 +154,20 @@ export function ShareDialog({ target, onClose }: {
         ...(password ? { password } : {}),
         ...(limit === undefined ? {} : { maxDownloads: limit }),
         ...(cover.kind === 'ready' ? { coverImage: cover.image } : {}),
+        ...(target.isFolder && mode === 'showcase' ? {
+          showcase: true,
+          ...(showcaseIntro.trim() ? { showcaseIntro: showcaseIntro.trim() } : {}),
+          ...(featuredId && choicesStatus === 'ready' && fileChoices.some(({ id }) => String(id) === featuredId)
+            ? { showcaseFeaturedFileId: Number(featuredId) } : {}),
+        } : {}),
       })
       setShares((current) => [created, ...current.filter((share) => share.id !== created.id)])
       setCreatedId(created.id)
       setPassword('')
       setAllowUpload(false)
+      setMode('list')
+      setShowcaseIntro('')
+      setFeaturedId('')
       setCover({ kind: 'idle' })
       setNotice('Ссылка создана.')
       if (listRequest.current) void refresh()
@@ -280,6 +315,32 @@ export function ShareDialog({ target, onClose }: {
             <label className="field">Лимит скачиваний (необязательно)<input className="input mono" min={1} onChange={(event) => setMaxDownloads(event.target.value)} placeholder="Без ограничений" type="number" value={maxDownloads} /></label>
             <label className="field">Пароль (необязательно)<input autoComplete="new-password" className="input" maxLength={1024} onChange={(event) => setPassword(event.target.value)} type="password" value={password} /></label>
             {target.isFolder ? <label className="field"><span><input type="checkbox" checked={allowUpload} disabled={busy} onChange={(event) => setAllowUpload(event.target.checked)} /> Разрешить загрузку</span><small>Все обладатели ссылки смогут создавать папки и загружать файлы за счёт вашей квоты. Для изменения прав отзовите ссылку и создайте новую.</small></label> : null}
+            {target.isFolder ? <label className="field">Оформление ссылки
+              <select className="input" disabled={busy} value={mode} onChange={(event) => {
+                setFeaturedId('')
+                setMode(event.target.value === 'showcase' ? 'showcase' : 'list')
+              }}>
+                <option value="list">Список файлов</option>
+                <option value="showcase">Витрина проекта</option>
+              </select>
+            </label> : null}
+            {target.isFolder && mode === 'showcase' ? <>
+              <label className="field">Вступление (необязательно)
+                <textarea className="input" rows={3} disabled={busy} maxLength={SHOWCASE_INTRO_MAX}
+                  value={showcaseIntro} onChange={(event) => setShowcaseIntro(event.target.value)} />
+              </label>
+              {folderId !== undefined ? <>
+                <label className="field">Главный файл (необязательно)
+                  <select className="input" disabled={busy || choicesStatus !== 'ready'}
+                    value={featuredId} onChange={(event) => setFeaturedId(event.target.value)}>
+                    <option value="">Не выбирать</option>
+                    {fileChoices.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+                  </select>
+                </label>
+                {choicesStatus === 'loading' ? <p role="status">Загружаем файлы папки…</p> : null}
+                {choicesStatus === 'failed' ? <p role="status">Не удалось загрузить список. Витрину можно создать без главного файла.</p> : null}
+              </> : null}
+            </> : null}
             <div className="field" style={{ gridColumn: '1 / -1' }}>
               <label className="field">Своя обложка (необязательно)
                 <input type="file" className="input" accept={SHARE_COVER_ACCEPT} disabled={busy}
@@ -338,6 +399,7 @@ function shareErrorMessage(cause: unknown): string {
   if (cause.kind === 'authentication') return 'Сеанс завершён. Войдите снова.'
   if (cause.kind === 'authorization') return 'У вас нет разрешения открыть доступ к этому объекту.'
   if (cause.status === 404) return 'Объект или ссылка больше недоступны.'
+  if (message === 'showcase file is unavailable') return 'Выбранный файл больше недоступен для этой витрины. Выберите другой или создайте ссылку без главного файла.'
   if (message.includes('maximum shareable size')) return 'Размер файла превышает лимит для общего доступа.'
   if (message.includes('type') && message.includes('sharing')) return 'Для этого типа файлов общий доступ недоступен.'
   if (cause.kind === 'validation') return 'Проверьте параметры доступа и попробуйте ещё раз.'
