@@ -67,7 +67,13 @@ export class IngressFileCleanupInterceptor implements NestInterceptor {
       throw new BadRequestException("Upload session is not writable");
     if (session.workspaceId === SSD_UPLOAD_WORKSPACE_ID) {
       if (!this.ssdUploads?.enabled) throw new BadRequestException("SSD uploads unavailable");
-      request.ssdIngress = await this.ssdUploads.acquireIngress(ingressRequest.user!.userId, ingressRequest.params.uploadId);
+      const admission = ingressRequest[PUBLIC_UPLOAD];
+      if (admission && !admission.access) throw new BadRequestException("Missing public authorization");
+      request.ssdIngress = await this.ssdUploads.acquireIngress(
+        admission?.userId ?? ingressRequest.user!.userId,
+        ingressRequest.params.uploadId,
+        admission?.access,
+      );
     } else this.workspaceResolver.root(LEGACY_UPLOAD_WORKSPACE);
     let cleaned = false;
     const cleanup = () => {

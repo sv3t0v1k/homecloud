@@ -817,7 +817,13 @@ log "  Published: $(basename "$FINAL_DB"), $(basename "$FINAL_STOR"), $(basename
 log "  Duration: ${DURATION}s"
 
 # Success marker
-printf '%s\n' "$TIMESTAMP" > "$LAST_SUCCESS_FILE"
+# The signed SSD checkpoint path and inherited locks were authenticated by
+# recovery-config.sh. Its closed artifact inventory has its own receipt.
+if [ "${HOMECLOUD_CONFIG_MODE:-}" != user-recovery-v1 ] ||
+   [ "${HOMECLOUD_UPDATE_CHECKPOINT_DIR:-}" != "$BACKUP_DIR" ] ||
+   [ -z "${HOMECLOUD_RECOVERY_UPLOAD_CONTRACT:-}" ]; then
+  printf '%s\n' "$TIMESTAMP" > "$LAST_SUCCESS_FILE"
+fi
 
 # Structured one-line JSON summary
 log_json "backup_completed" ',"exit_code":0,"db_dump":"'"$(basename "$FINAL_DB")"'","storage_archive":"'"$(basename "$FINAL_STOR")"'","meta":"'"$(basename "$FINAL_META")"'","meta_sha256":"'"$(basename "$FINAL_META_SHA256")"'","duration_seconds":'"$DURATION"

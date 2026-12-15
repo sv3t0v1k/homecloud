@@ -2,8 +2,10 @@ import { useEffect } from 'react'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { AccountDialog } from './AccountDialog'
 import { changeAdminUserStatus, changePassword, getAdminUsers, getStorageInfo, updateProfile } from './api'
+import { apiClient } from '../api/client'
 const session = vi.hoisted(() => ({ user: { id: 7, name: 'Алексей', email: 'alex@example.invalid', role: 'USER' as 'ADMIN' | 'USER', avatar: null as string | null }, endSession: vi.fn(), updateUser: vi.fn() }))
 const updatesAccess = vi.hoisted(() => ({ admin: false }))
 vi.mock('../auth/SessionContext', () => ({ useSession: () => session }))
@@ -27,7 +29,10 @@ describe('AccountDialog', () => {
     vi.mocked(getAdminUsers).mockResolvedValue({ items: [], page: 1, pageSize: 25, total: 0 })
     vi.mocked(getStorageInfo).mockResolvedValue({ storageQuota: '1000', storageUsed: '25', fileCount: 2, folderCount: 1 })
   })
-  afterEach(cleanup)
+  afterEach(() => {
+    cleanup()
+    apiClient.defaults.adapter = undefined
+  })
   it('shows users to an admin independently of updates access', async () => {
     session.user.role = 'ADMIN'
     render(<AccountDialog onClose={vi.fn()} />)
@@ -37,6 +42,63 @@ describe('AccountDialog', () => {
     expect(await screen.findByRole('heading', { name: 'Пользователи' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Обновления' })).not.toBeInTheDocument()
     expect(getAdminUsers).toHaveBeenCalledOnce()
+  })
+  it('shows public link appearance only to administrators', () => {
+    const { rerender } = render(<AccountDialog onClose={vi.fn()} />)
+    expect(screen.queryByRole('button', { name: 'Публичные ссылки' })).not.toBeInTheDocument()
+    session.user.role = 'ADMIN'
+    rerender(<AccountDialog onClose={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Публичные ссылки' })).toBeVisible()
+  })
+  it('loads the default cover and saves the chosen preset once without exposing the old value as saved', async () => {
+    session.user.role = 'ADMIN'
+    const calls: [string | undefined, string | undefined, unknown][] = []
+    let finish!: () => void
+    apiClient.defaults.adapter = async (config) => {
+      calls.push([config.method, config.url, config.data ? JSON.parse(String(config.data)) : null])
+      if (config.method === 'get') return appearanceResponse(config, 'bay')
+      return await new Promise<AxiosResponse>(resolve => { finish = () => resolve(appearanceResponse(config, 'night-city')) })
+    }
+    const close = vi.fn()
+    const user = userEvent.setup()
+    render(<AccountDialog onClose={close} />)
+    expect(calls).toEqual([])
+    await user.click(screen.getByRole('button', { name: 'Публичные ссылки' }))
+    expect(await screen.findByRole('radio', { name: 'Тихая бухта' })).toBeChecked()
+    expect(screen.getByRole('radio', { name: 'Графит' })).not.toBeChecked()
+    expect(screen.getByRole('button', { name: 'Сохранить обложку' })).toBeDisabled()
+    await user.click(screen.getByRole('radio', { name: 'Ночной город' }))
+    await user.click(screen.getByRole('button', { name: 'Сохранить обложку' }))
+    expect(screen.getByRole('button', { name: 'Профиль' })).toBeDisabled()
+    await user.keyboard('{Escape}')
+    expect(close).not.toHaveBeenCalled()
+    expect(calls).toEqual([['get', '/sharing/appearance', null], ['patch', '/sharing/appearance', { defaultCover: 'night-city' }]])
+    expect(screen.queryByText('Обложка по умолчанию сохранена.')).not.toBeInTheDocument()
+    finish()
+    expect(await screen.findByText('Обложка по умолчанию сохранена.')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Ночной город' })).toBeChecked()
+    expect(screen.getByRole('button', { name: 'Сохранить обложку' })).toBeDisabled()
+  })
+  it('keeps the selection available for retry after a failed cover save', async () => {
+    session.user.role = 'ADMIN'
+    let saves = 0
+    apiClient.defaults.adapter = async (config) => {
+      if (config.method === 'get') return appearanceResponse(config, 'bay')
+      saves++
+      if (saves === 1) throw new AxiosError('raw internal details', undefined, config, undefined, { config, status: 500, statusText: '', headers: new AxiosHeaders(), data: {} })
+      return appearanceResponse(config, 'graphite')
+    }
+    render(<AccountDialog onClose={vi.fn()} />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Публичные ссылки' }))
+    const graphite = await screen.findByRole('radio', { name: 'Графит' })
+    await user.click(graphite)
+    await user.click(screen.getByRole('button', { name: 'Сохранить обложку' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Не удалось сохранить обложку по умолчанию.')
+    expect(screen.queryByText(/raw internal details/)).not.toBeInTheDocument()
+    expect(graphite).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Сохранить обложку' }))
+    expect(await screen.findByText('Обложка по умолчанию сохранена.')).toBeInTheDocument()
   })
   it('keeps the users tab open until a pending administrative change finishes', async () => {
     session.user.role = 'ADMIN'
@@ -278,4 +340,7 @@ async function fillPassword(user: ReturnType<typeof userEvent.setup>, old: strin
   await user.type(screen.getByLabelText('Текущий пароль'), old)
   await user.type(screen.getByLabelText('Новый пароль'), next)
   await user.type(screen.getByLabelText('Повторите новый пароль'), confirm)
+}
+function appearanceResponse(config: InternalAxiosRequestConfig, defaultCover: string): AxiosResponse {
+  return { data: { success: true, data: { defaultCover } }, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
 }

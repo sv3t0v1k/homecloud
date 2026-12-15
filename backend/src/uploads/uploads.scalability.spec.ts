@@ -115,7 +115,7 @@ describe("large upload operation complexity", () => {
         descriptors.set(fd, entry);
         return fd;
       },
-      sync: () => undefined,
+      syncDirectory: async () => undefined,
       rename: (from: string, to: string) => {
         disk.set(to, disk.get(from)!);
         disk.delete(from);

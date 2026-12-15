@@ -173,6 +173,7 @@ export async function verify(
   fd: number,
   size: number,
   expectedHash: string,
+  observe?: (block: Buffer) => void,
 ): Promise<ArtifactIdentity> {
   const before = fs.fstatSync(fd, { bigint: true });
   if (
@@ -193,6 +194,7 @@ export async function verify(
     const count = await read(fd, block);
     if (!count) throw new Error("Truncated recovery artifact");
     hash.update(block.subarray(0, count));
+    observe?.(block.subarray(0, count));
     bytes += count;
   }
   const after = fs.fstatSync(fd, { bigint: true });

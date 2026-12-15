@@ -30,7 +30,10 @@ export class UploadSpeedTracker {
     if (last && at <= last.at && bytes === last.bytes) return
     this.samples.push({ at, bytes })
     const cutoff = at - WINDOW_MS
-    while (this.samples.length > MIN_SAMPLES && this.samples[0].at < cutoff) this.samples.shift()
+    // Two parallel requests can finish almost together after a long transfer.
+    // Keep an earlier reference until the remaining samples span a full second.
+    while (this.samples.length > MIN_SAMPLES && this.samples[0].at < cutoff &&
+      at - this.samples[1].at >= 1000) this.samples.shift()
   }
 
   /** Возвращает оценку или null, если данных пока недостаточно либо скорость нулевая. */
@@ -52,6 +55,14 @@ export class UploadSpeedTracker {
   }
 }
 
+const megabitFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
+
+export function formatUploadSpeed(bytesPerSecond: number): string {
+  const megabits = bytesPerSecond * 8 / 1_000_000
+  if (megabits > 0 && megabits < 0.1) return '< 0,1 Мбит/с'
+  return `${megabitFormat.format(megabits)} Мбит/с`
+}
+
 /** Человекочитаемое оставшееся время: «≈ 45 с», «≈ 3 мин», «≈ 1 ч 5 мин». */
 export function formatEta(seconds: number): string {
   if (seconds < 60) return `≈ ${Math.max(1, Math.round(seconds))} с`
@@ -60,4 +71,34 @@ export function formatEta(seconds: number): string {
   const hours = Math.floor(minutes / 60)
   const rest = minutes % 60
   return rest ? `≈ ${hours} ч ${rest} мин` : `≈ ${hours} ч`
+}
+
+type Transfer = Pick<import('./uploadQueue').UploadQueueItem, 'id' | 'state' | 'size' | 'committedBytes'>
+
+// Count only new confirmations, never bytes recovered from earlier sessions.
+export class QueueEta {
+  private tracker = new UploadSpeedTracker()
+  private active = new Map<string, number>()
+  private transferred = 0
+
+  update(items: readonly Transfer[], at: number): number | null {
+    const next = new Map<string, number>()
+    let remaining = 0
+    for (const item of items) {
+      if (['queued', 'preparing', 'hashing', 'uploading', 'retrying'].includes(item.state)) {
+        remaining += Math.max(0, item.size - item.committedBytes)
+      }
+      const previous = this.active.get(item.id)
+      if (previous !== undefined) this.transferred += Math.max(0, item.committedBytes - previous)
+      if (item.state === 'uploading') next.set(item.id, item.committedBytes)
+    }
+    this.active = next
+    if (!next.size) {
+      this.tracker.reset()
+      this.transferred = 0
+      return null
+    }
+    this.tracker.record(this.transferred, at)
+    return remaining ? this.tracker.read(this.transferred + remaining)?.etaSeconds ?? null : null
+  }
 }

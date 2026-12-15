@@ -4,7 +4,8 @@ import { StorageLocationEntity, LEGACY_STORAGE_LOCATION } from "../entities/stor
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { ConfigService } from "@nestjs/config";
 import { DataSource } from "typeorm";
 import { FileEntity } from "../entities/file.entity";
@@ -100,6 +101,75 @@ describePostgres("UploadsService — реальный PostgreSQL", () => {
     }
     fs.rmSync(storageRoot, { recursive: true, force: true });
   });
+
+  if (process.env.HOMECLOUD_UPLOAD_BENCH === "1") {
+    let uploads: UploadsService;
+    let storage: StorageService;
+    afterAll(async () => {
+      await uploads?.onModuleDestroy();
+      await storage?.onModuleDestroy();
+    });
+
+    it("UP-01 измеряет приём и сборку файла с проверкой SHA-256", async () => {
+      const mib = 1024 ** 2;
+      const block = randomBytes(50 * mib);
+      const size = block.length * 4;
+      const hash = createHash("sha256");
+      for (let i = 0; i < 4; i++) hash.update(block);
+      const expected = hash.digest("hex");
+      const config = new ConfigService({
+        STORAGE_PATH: storageRoot,
+        MAX_FILE_SIZE: size,
+        MAX_TOTAL_SIZE: size * 10,
+        MAX_CHUNK_SIZE: block.length,
+      });
+      storage = new StorageService(config);
+      uploads = new UploadsService(
+        dataSource.getRepository(UploadSessionEntity),
+        dataSource.getRepository(FileEntity),
+        dataSource.getRepository(FolderEntity),
+        storage,
+        new UsersService(dataSource.getRepository(UserEntity)),
+        config,
+      );
+      const root = path.join(storageRoot, ".tmp", "multipart-ingress");
+      fs.mkdirSync(root, { recursive: true });
+      // Прогрев обеих конфигураций, затем три пары с чередованием порядка.
+      for (const [run, chunkMiB] of [10, 50, 10, 50, 50, 10, 10, 50].entries()) {
+        const user = await makeUser(size);
+        const chunk = chunkMiB * mib;
+        const session = await uploads.createUploadSession(user.id, "bench.bin", size, chunk);
+        const loop = monitorEventLoopDelay({ resolution: 5 });
+        loop.enable();
+        const start = performance.now();
+        let received: number;
+        let published: number;
+        let file: FileEntity;
+        try {
+          for (let i = 0; i < size / chunk; i++) {
+            const offset = (i * chunk) % block.length;
+            const ingress = path.join(root, randomUUID());
+            await fs.promises.writeFile(ingress, block.subarray(offset, offset + chunk));
+            await uploads.uploadChunk(user.id, session.uploadId, i, { path: ingress, size: chunk });
+          }
+          received = performance.now();
+          file = await uploads.completeUpload(user.id, session.uploadId);
+          published = performance.now();
+        } finally {
+          loop.disable();
+        }
+        const actual = createHash("sha256");
+        for await (const bytes of fs.createReadStream(file.storagePath)) actual.update(bytes);
+        expect(actual.digest("hex")).toBe(expected);
+        console.log("UP-01", JSON.stringify({
+          run, warmup: run < 2, chunkMiB,
+          receiveMs: received - start, completeMs: published - received,
+          totalMs: published - start, loopMaxMs: loop.max / 1e6,
+        }));
+        await fs.promises.unlink(file.storagePath);
+      }
+    }, 180000);
+  }
 
   it("нормализует BIGINT после reload и завершает upload без ложного size mismatch", async () => {
     const user = await dataSource.getRepository(UserEntity).save({
@@ -517,6 +587,42 @@ describePostgres("UploadsService — реальный PostgreSQL", () => {
     const file = await service.completeUpload(user.id, session.uploadId);
     expect(fs.readFileSync(file.storagePath).toString()).toBe("data");
   });
+
+  it("hashes ingress through the last byte beyond the descriptor buffer", async () => {
+    const user = await makeUser();
+    const bytes = randomBytes(256 * 1024 + 1);
+    const session = await service.createUploadSession(user.id, "boundary.bin", bytes.length, bytes.length);
+    const root = path.join(storageRoot, ".tmp", "multipart-ingress");
+    fs.mkdirSync(root, { recursive: true });
+    const ingress = path.join(root, randomUUID());
+    fs.writeFileSync(ingress, bytes);
+    await service.uploadChunk(user.id, session.uploadId, 0, { path: ingress, size: bytes.length });
+    const record = await dataSource.getRepository(UploadChunkEntity).findOneByOrFail({ sessionId: session.id, chunkIndex: 0 });
+    expect(record.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    await service.abortUpload(user.id, session.uploadId);
+  });
+
+  it("checks the last partial metadata page and retries without losing confirmed parts", async () => {
+    const user = await makeUser();
+    const session = await service.createUploadSession(user.id, "pages.bin", 65, 1);
+    const contents = Buffer.from(Array.from({ length: 65 }, (_, i) => i));
+    for (let i = 64; i >= 0; i--) {
+      await service.uploadChunk(user.id, session.uploadId, i, contents.subarray(i, i + 1));
+    }
+    const last = path.join(session.tempPath, "64");
+    fs.writeFileSync(last, Buffer.from([255]));
+    const queries = jest.spyOn(dataSource.logger, "logQuery");
+    try {
+      await expect(service.completeUpload(user.id, session.uploadId)).rejects.toThrow("Chunk 64 integrity mismatch");
+      const reads = queries.mock.calls.filter(([sql]) => sql.startsWith("SELECT ") && sql.includes('"upload_chunks"'));
+      expect(reads).toHaveLength(2);
+    } finally {
+      queries.mockRestore();
+    }
+    fs.writeFileSync(last, contents.subarray(64));
+    const file = await service.completeUpload(user.id, session.uploadId);
+    expect(fs.readFileSync(file.storagePath)).toEqual(contents);
+  }, 30000);
 
   it("detects durable chunk corruption at finalization while preserving retryable chunks and quota", async () => {
     const user = await makeUser();

@@ -1,8 +1,29 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatEta, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, QueueEta, UploadSpeedTracker } from './uploadSpeed'
+
+describe('formatUploadSpeed', () => {
+  it.each([
+    [125_000, '1 Мбит/с'],
+    [1_048_576, '8,4 Мбит/с'],
+    [2_500_000, '20 Мбит/с'],
+    [125_000_000, '1 000 Мбит/с'],
+    [12_500, '0,1 Мбит/с'],
+    [1_000, '< 0,1 Мбит/с'],
+  ])('converts %i bytes per second to decimal megabits', (bytes, expected) => {
+    expect(formatUploadSpeed(bytes).replace(/\s/g, ' ')).toBe(expected)
+  })
+})
 
 describe('UploadSpeedTracker', () => {
+  it('includes transfer time when parallel acknowledgements arrive in a burst', () => {
+    const tracker = new UploadSpeedTracker()
+    tracker.record(0, 0)
+    tracker.record(50 * 1024 ** 2, 20_000)
+    tracker.record(100 * 1024 ** 2, 20_100)
+    expect(tracker.read(200 * 1024 ** 2)?.bytesPerSecond).toBeCloseTo(100 * 1024 ** 2 / 20.1)
+  })
+
   it('returns null until two samples are recorded', () => {
     const tracker = new UploadSpeedTracker()
     expect(tracker.read(1000)).toBeNull()
@@ -78,5 +99,19 @@ describe('formatEta', () => {
     expect(formatEta(3540)).toBe('≈ 59 мин')
     expect(formatEta(3600)).toBe('≈ 1 ч')
     expect(formatEta(3900)).toBe('≈ 1 ч 5 мин')
+  })
+})
+
+describe('queue ETA', () => {
+  it('combines parallel confirmations, counts queued work and excludes paused bytes', () => {
+    const eta = new QueueEta()
+    const first = { id: 'a', size: 1000, state: 'uploading' as const, committedBytes: 500 }
+    const second = { ...first, id: 'b', committedBytes: 0 }
+    const waiting = { ...second, id: 'c', state: 'queued' as const }
+    expect(eta.update([first, second], 0)).toBeNull()
+    const active = [{ ...first, committedBytes: 600 }, { ...second, committedBytes: 100 }]
+    expect(eta.update([...active, waiting, { ...second, id: 'd', state: 'paused' }], 1000)).toBe(11.5)
+    expect(eta.update([waiting], 2000)).toBeNull()
+    expect(eta.update(active, 3000)).toBeNull()
   })
 })

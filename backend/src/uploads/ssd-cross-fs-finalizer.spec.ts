@@ -150,6 +150,16 @@ describe("isolated cross-FS finalizer portable orchestration contract", () => {
       uploadId,
       expectedSha256: whole,
     });
+  it("does not reserve or publish when anonymous inode qualification fails", async () => {
+    filesystem.prepareTemporary = jest.fn(() => {
+      throw new Error("SSD finalization target does not support a durable seal");
+    });
+    await expect(run()).rejects.toThrow("durable seal");
+    expect(store.begin).not.toHaveBeenCalled();
+    expect(fs.readdirSync(target)).toEqual([]);
+    expect(filesystem.close).toHaveBeenCalled();
+  });
+
   it("validates each part and whole bytes, fsyncs before verified, publishes before DB commit and retains source", async () => {
     const realSync = fs.fsync.bind(fs);
     jest.spyOn(fs, "fsync").mockImplementation((fd, callback) => {

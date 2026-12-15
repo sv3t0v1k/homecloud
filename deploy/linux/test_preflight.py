@@ -104,6 +104,140 @@ class ConfigTests(unittest.TestCase):
         cls.config = cls.compose_merge(cls.ENV_VALUES)
         cls.inventory=json.loads(Path(__file__).with_name('host-disks.example.json').read_text())
 
+    def test_optional_upload_override_render(self):
+        disk = {
+            'mount': '/srv/upload',
+            'uuid': 'upload-uuid',
+            'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096,
+            'min_free_inodes': 100,
+            'data': '/srv/upload/homecloud-upload',
+            'mount_source': '/dev/sdc1',
+            'filesystem_type': 'ext4',
+        }
+        override, _ = p.upload_configuration(disk)
+
+        for extra in (
+            (),
+            (ROOT / 'docker-compose.production-updates.yml',),
+        ):
+            with self.subTest(extra=extra):
+                values = dict(self.ENV_VALUES)
+                if extra:
+                    values.update(UPDATE_CHANNEL='release',
+                                  UPDATE_RELEASE_PUBLIC_KEY='MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
+                original = self.compose_merge(values, *extra)
+
+                with tempfile.NamedTemporaryFile(
+                    mode='w', suffix='.json'
+                ) as fragment:
+                    json.dump(override, fragment)
+                    fragment.flush()
+                    rendered = self.compose_merge(
+                        values, *extra, fragment.name)
+
+                backend = rendered['services']['backend']
+                old_backend = original['services']['backend']
+
+                expected_env = {
+                    **old_backend['environment'],
+                    **override['services']['backend']['environment'],
+                }
+                self.assertEqual(backend['environment'], expected_env)
+
+                old_mounts = {
+                    v['target']: v for v in old_backend['volumes']
+                }
+                mounts = {v['target']: v for v in backend['volumes']}
+
+                self.assertEqual(
+                    set(mounts),
+                    set(old_mounts) | {
+                        '/ssd', '/run/homecloud/startup-upload.gate',
+                    })
+
+                for target, value in old_mounts.items():
+                    self.assertEqual(mounts[target], value)
+
+                self.assertEqual(
+                    mounts['/ssd']['source'], disk['data'])
+                self.assertFalse(
+                    mounts['/ssd'].get('read_only', False))
+                self.assertFalse(
+                    mounts['/ssd']['bind']['create_host_path'])
+
+                gate = mounts['/run/homecloud/startup-upload.gate']
+                self.assertEqual(
+                    gate['source'], '/etc/homecloud/startup-upload.gate')
+                self.assertTrue(gate['read_only'])
+                self.assertFalse(gate['bind']['create_host_path'])
+
+                # No unrelated service or project setting may change.
+                comparison = copy.deepcopy(rendered)
+                comparison['services']['backend']['environment'] = (
+                    old_backend['environment'])
+                comparison['services']['backend']['volumes'] = (
+                    old_backend['volumes'])
+
+                self.assertEqual(comparison, original)
+
+                # An override alone must not enable SSD.
+                with self.assertRaisesRegex(
+                    p.Refusal, 'SSD должен оставаться OFF/manual'
+                ):
+                    p.check_config(rendered, self.inventory)
+
+                inventory = copy.deepcopy(self.inventory)
+                inventory['upload'] = disk
+                p.check_config(rendered, inventory)
+                with self.assertRaises(p.Refusal):
+                    p.check_config(original, inventory)
+
+                for key in override['services']['backend']['environment']:
+                    with self.subTest(missing_env=key):
+                        changed = copy.deepcopy(rendered)
+                        changed['services']['backend']['environment'].pop(key)
+                        with self.assertRaises(p.Refusal):
+                            p.check_config(changed, inventory)
+
+                changed = copy.deepcopy(rendered)
+                changed['services']['backend']['environment']['UPLOAD_SSD_EXTRA'] = 'rogue'
+                with self.assertRaises(p.Refusal):
+                    p.check_config(changed, inventory)
+
+                for destination in ('/ssd', '/run/homecloud/startup-upload.gate'):
+                    for mutation in ('source', 'read_only', 'create_host_path', 'missing'):
+                        with self.subTest(target=destination, mutation=mutation):
+                            changed = copy.deepcopy(rendered)
+                            volumes = changed['services']['backend']['volumes']
+                            mount = next(v for v in volumes if v['target'] == destination)
+                            if mutation == 'source':
+                                mount['source'] = '/srv/incorrect'
+                            elif mutation == 'read_only':
+                                mount['read_only'] = not mount.get('read_only', False)
+                            elif mutation == 'create_host_path':
+                                mount['bind']['create_host_path'] = True
+                            else:
+                                volumes.remove(mount)
+                            with self.assertRaises(p.Refusal):
+                                p.check_config(changed, inventory)
+
+                for role in ('db', 'frontend', 'ingress', 'preview-worker'):
+                    if role not in rendered['services']:
+                        continue
+                    changed = copy.deepcopy(rendered)
+                    changed['services'][role].setdefault('volumes', []).append({
+                        'type': 'bind', 'source': disk['data'], 'target': '/rogue-ssd',
+                        'bind': {'create_host_path': False},
+                    })
+                    with self.assertRaises(p.Refusal):
+                        p.check_config(changed, inventory)
+
+                changed = copy.deepcopy(inventory)
+                changed['upload']['uuid'] = inventory['hdd']['uuid']
+                with self.assertRaises(p.Refusal):
+                    p.check_config(rendered, changed)
+
     def test_minimal_user_deployment_compose_merge(self):
         checkout = Path(__file__).resolve().parents[2]
 
@@ -767,6 +901,129 @@ class UnitTests(unittest.TestCase):
         self.assertIn('ExecStopPost=',unit)
         self.assertIn('BindsTo=srv-homecloud\\x2dssd.mount srv-homecloud\\x2dhdd.mount',unit)
         self.assertIn('RemainAfterExit=yes',unit)
+        self.assertIn('deploy/linux/preflight.py --legacy-systemd',unit)
+
+    def test_legacy_systemd_refuses_ssd_on(self):
+        p.check_legacy_systemd({}, True)
+        p.check_legacy_systemd({'upload': {}}, False)
+        with self.assertRaises(p.Refusal):
+            p.check_legacy_systemd({'upload': {}}, True)
+
+
+class UploadHostAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.inventory = json.loads(
+            Path(__file__).with_name('host-disks.example.json').read_text())
+        self.disk = {
+            'mount': '/srv/upload', 'uuid': 'upload-uuid', 'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096, 'min_free_inodes': 100,
+            'data': '/srv/upload/homecloud-upload',
+            'mount_source': '/dev/sdc1', 'filesystem_type': 'ext4',
+        }
+        self.inventory['upload'] = self.disk
+        override, gate = p.upload_configuration(self.disk)
+        self.override_bytes = (json.dumps(override, indent=2) + '\n').encode()
+        self.gate_bytes = gate.encode()
+
+    def test_exact_artifacts(self):
+        with patch.object(p, 'check_upload_config_directory'):
+            with patch.object(p, 'read_upload_artifact',
+                              side_effect=[self.override_bytes, self.gate_bytes]) as read:
+                result = p.check_upload_artifacts(self.inventory, '/etc/homecloud')
+        self.assertEqual(result, Path('/etc/homecloud/upload-ssd.compose.json'))
+        from unittest.mock import call
+        self.assertEqual(read.call_args_list, [
+            call(result, 0o600), call(result.with_name('startup-upload.gate'), 0o644)])
+
+    def test_tampered_artifacts(self):
+        for raw in ([b'{}', self.gate_bytes],
+                    [self.override_bytes + b'{}', self.gate_bytes],
+                    [self.override_bytes, self.gate_bytes + b'\n'],
+                    [self.override_bytes, b'wrong']):
+            with self.subTest(raw=raw):
+                with patch.object(p, 'check_upload_config_directory'):
+                    with patch.object(p, 'read_upload_artifact', side_effect=raw):
+                        with self.assertRaises(p.Refusal):
+                            p.check_upload_artifacts(self.inventory, '/etc/homecloud')
+
+    def test_off_without_artifacts(self):
+        self.inventory.pop('upload')
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(p.check_upload_artifacts(self.inventory, root))
+
+    def test_off_rejects_stale_artifact_and_dangling_symlink(self):
+        self.inventory.pop('upload')
+        for name in ('upload-ssd.compose.json', 'startup-upload.gate'):
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root) / name
+                path.write_text('stale')
+                with self.assertRaises(p.Refusal):
+                    p.check_upload_artifacts(self.inventory, root)
+                path.unlink()
+                path.symlink_to(Path(root) / 'missing')
+                with self.assertRaises(p.Refusal):
+                    p.check_upload_artifacts(self.inventory, root)
+
+    def test_prepared_volume_exact_binding(self):
+        binding = {
+            'host_directory': self.disk['data'], 'container_path': '/ssd',
+            'mount_source': self.disk['mount_source'],
+            'filesystem_root': '/homecloud-upload', 'filesystem_type': 'ext4',
+        }
+        with patch.object(p, 'check_upload_mount', return_value=binding):
+            with patch.object(p, 'check_data_directory') as directory:
+                with patch.object(p, 'check_upload_marker') as marker:
+                    p.check_prepared_upload(self.inventory)
+                    directory.assert_called_once_with(self.disk['data'], self.disk, 1001, 65533)
+                    marker.assert_called_once_with(Path(self.disk['data']))
+
+    def test_prepared_volume_wrong_source(self):
+        binding = {
+            'host_directory': self.disk['data'], 'container_path': '/ssd',
+            'mount_source': '/dev/sdd1', 'filesystem_root': '/homecloud-upload',
+            'filesystem_type': 'ext4',
+        }
+        with patch.object(p, 'check_upload_mount', return_value=binding):
+            with patch.object(p, 'check_data_directory') as directory:
+                with patch.object(p, 'check_upload_marker') as marker:
+                    with self.assertRaises(p.Refusal):
+                        p.check_prepared_upload(self.inventory)
+                    directory.assert_not_called()
+                    marker.assert_not_called()
+
+    def test_legacy_off_does_not_probe_upload(self):
+        self.inventory.pop('upload')
+        with patch.object(p, 'check_upload_mount') as mount:
+            p.check_prepared_upload(self.inventory)
+            mount.assert_not_called()
+
+
+class UploadStartupAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.disk = {'uuid': 'storage-uuid', 'mount': '/srv/data',
+                     'data': '/srv/data/storage'}
+
+    def test_off_and_db_gate_bytes_unchanged(self):
+        self.assertEqual(p.startup_gate_bytes('backend', self.disk, 1001, 65533),
+                         b'backend storage-uuid /srv/data /srv/data/storage 1001 65533\n')
+        self.assertEqual(p.startup_gate_bytes('db', self.disk, 70, 70),
+                         b'db storage-uuid /srv/data /srv/data/storage 70 70\n')
+        root = dict(self.disk, mount='/', identity_mode='system-root-lvm')
+        self.assertEqual(p.startup_gate_bytes('db', root, 70, 70),
+                         b'db storage-uuid / /srv/data/storage 70 70 system-root-lvm\n')
+
+    def test_on_binds_exact_upload_uuid(self):
+        self.assertEqual(p.startup_gate_bytes('backend', self.disk, 1001, 65533,
+                                             upload_uuid='upload-uuid'),
+                         b'backend storage-uuid /srv/data /srv/data/storage '
+                         b'1001 65533 dedicated-upload-on upload-uuid\n')
+
+    def test_invalid_upload_authority_refused(self):
+        for role, uuid in (('db', 'upload-uuid'), ('backend', ''),
+                           ('backend', 'storage-uuid'), ('backend', 'two fields'),
+                           ('backend', 'x\ny'), ('backend', 1)):
+            with self.subTest(role=role, uuid=uuid), self.assertRaises(p.Refusal):
+                p.startup_gate_bytes(role, self.disk, 1001, 65533, upload_uuid=uuid)
 
 
 if __name__=='__main__':

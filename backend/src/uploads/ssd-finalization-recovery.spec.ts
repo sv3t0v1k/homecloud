@@ -259,6 +259,63 @@ describe("isolated SSD recovery restart and cleanup orchestration (portable)", (
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it.each(["record target", "after target checkpoint"])(
+    "resolves a pre-checkpoint crash and interrupted %s exactly once",
+    async (checkpointFault) => {
+      operation.binding.temporaryOwnershipKey = "1".repeat(64);
+      fs.writeFileSync(operation.binding.temporaryPath, "", { mode: 0o600 });
+      const observed = artifactIdentity(operation.binding.temporaryPath);
+      operation.binding.targetDevice = observed.device;
+      const retry = () => {
+        const adapter = filesystem();
+        const reopen = adapter.reopen;
+        adapter.reopen = (entry) => {
+          reopen(entry);
+          return entry.targetIdentity ? undefined : observed;
+        };
+        return new SsdFinalizationRecovery(store, adapter).recover(id);
+      };
+      fault = checkpointFault;
+      await expect(retry()).rejects.toThrow("Injected");
+      expect(artifactIdentity(operation.binding.temporaryPath)).toEqual(observed);
+      expect(fs.statSync(operation.binding.temporaryPath).size).toBe(0);
+      expect(events).not.toContain("reset");
+      fault = undefined;
+      await expect(retry()).resolves.toMatchObject({ size: bytes.length });
+      expect(artifactIdentity(operation.binding.storagePath)).toEqual(observed);
+      expect(hash(fs.readFileSync(operation.binding.storagePath))).toBe(hash(bytes));
+      expect(operation.cleanupState).toBe("cleaned");
+      expect(quota).toBe(bytes.length);
+      expect(store.commit).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("rechecks revocation after recording an attested inode before deleting any payload", async () => {
+    operation.binding.temporaryOwnershipKey = "2".repeat(64);
+    fs.writeFileSync(operation.binding.temporaryPath, "", { mode: 0o600 });
+    const observed = artifactIdentity(operation.binding.temporaryPath);
+    operation.binding.targetDevice = observed.device;
+    const inspectCancellation = jest.fn(async () => snapshot());
+    inspectCancellation.mockImplementationOnce(async () => snapshot());
+    inspectCancellation.mockImplementationOnce(async () => {
+      throw new Error("Public upload may still resume");
+    });
+    const beginCancellation = jest.fn(async () => snapshot());
+    const finishCancellation = jest.fn(async () => undefined);
+    const removeCancelledTarget = jest.fn();
+    const adapter = { ...filesystem(), reopen: () => observed, removeCancelledTarget };
+    await expect(SsdFinalizationRecovery.cancelPublic(
+      id, { ...store, inspectCancellation, beginCancellation, finishCancellation }, adapter,
+    )).rejects.toThrow("Public upload may still resume");
+    expect(inspectCancellation).toHaveBeenCalledTimes(2);
+    expect(store.recordTarget).toHaveBeenCalledWith(id, observed);
+    expect(operation.targetIdentity).toEqual(observed);
+    expect(beginCancellation).not.toHaveBeenCalled();
+    expect(removeCancelledTarget).not.toHaveBeenCalled();
+    expect(fs.readdirSync(source)).toEqual(["0", "1"]);
+    expect(artifactIdentity(operation.binding.temporaryPath)).toEqual(observed);
+  });
+
   it("replays durable MIME checkpoint without rerunning a failing detector", async () => {
     seed("verified", "temporary");
     operation.mimeType = "image/png";

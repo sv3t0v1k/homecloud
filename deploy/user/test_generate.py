@@ -55,6 +55,114 @@ class GenerateContractTests(unittest.TestCase):
     def build(self, **over):
         return generate.build(answers(**over))
 
+    def test_optional_upload_artifacts(self):
+        p = generate.load_host_preflight()
+        original = self.build()
+        disk = {
+            'mount': '/srv/upload',
+            'uuid': 'upload-uuid',
+            'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096,
+            'min_free_inodes': 100,
+        }
+        binding = {
+            'host_directory': '/srv/upload/homecloud-upload',
+            'container_path': '/ssd',
+            'mount_source': '/dev/sdc1',
+            'filesystem_root': '/homecloud-upload',
+            'filesystem_type': 'ext4',
+        }
+
+        plan = generate.add_upload_artifacts(
+            original, p, disk, binding)
+
+        data = binding['host_directory']
+        files = plan['files']
+        inventory_path = '/etc/homecloud/host-disks.json'
+        override_path = '/etc/homecloud/upload-ssd.compose.json'
+        gate_path = '/etc/homecloud/startup-upload.gate'
+
+        self.assertNotIn(data, original['dirs'])
+        self.assertNotIn(override_path, original['files'])
+
+        self.assertEqual(
+            files['/etc/homecloud/runtime.env'],
+            original['files']['/etc/homecloud/runtime.env'])
+
+        self.assertEqual(plan['dirs'][data],
+                         (0o700, (1001, 65533)))
+
+        self.assertEqual(
+            files[data + '/.homecloud-storage-identity'],
+            {'content': p.UPLOAD_MARKER.decode('ascii'),
+             'mode': 0o600, 'owner': (1001, 65533)})
+
+        inventory = json.loads(files[inventory_path]['content'])
+        self.assertNotIn(
+            'upload',
+            json.loads(original['files'][inventory_path]['content']))
+
+        expected, gate = p.upload_configuration(inventory['upload'])
+
+        self.assertEqual(
+            json.loads(files[override_path]['content']), expected)
+
+        self.assertEqual(files[override_path]['owner'], (0, 0))
+        self.assertEqual(files[override_path]['mode'], 0o600)
+        self.assertEqual(files[gate_path]['content'], gate)
+        backend_gate = '/etc/homecloud/startup-backend.gate'
+        self.assertEqual(original['files'][backend_gate]['content'],
+                         'backend hdd-uuid-1 /srv/data /srv/data/mycloud/storage 1001 65533\n')
+        self.assertEqual(files[backend_gate], {
+            'content': 'backend hdd-uuid-1 /srv/data /srv/data/mycloud/storage '
+                       '1001 65533 dedicated-upload-on upload-uuid\n',
+            'owner': (0, 0), 'mode': 0o644,
+        })
+        self.assertEqual(files['/etc/homecloud/startup-db.gate'],
+                         original['files']['/etc/homecloud/startup-db.gate'])
+        for replacement in ('wrong\n', files[backend_gate]['content']):
+            from copy import deepcopy
+            tampered = deepcopy(original)
+            tampered['files'][backend_gate]['content'] = replacement
+            with self.assertRaises(generate.Refusal):
+                generate.add_upload_artifacts(tampered, p, disk, binding)
+
+        self.assertEqual(
+            gate,
+            'upload upload-uuid /srv/upload '
+            '/srv/upload/homecloud-upload 1001 65533 '
+            '/dev/sdc1 ext4\n')
+
+        self.assertEqual(set(expected['services']), {'backend'})
+
+        for changed in (
+            {'container_path': '/storage'},
+            {'filesystem_root': '/wrong'},
+            {'filesystem_type': 'tmpfs'},
+            {'mount_source': '/dev/../bad'},
+            {'host_directory': '/srv/data/storage'},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaises((generate.Refusal, p.Refusal)):
+                    generate.add_upload_artifacts(
+                        original, p, disk,
+                        {**binding, **changed})
+
+        for changed in (
+            {'uuid': 'ssd-uuid'},
+            {'min_free_bytes': 0},
+            {'min_free_inodes': -1},
+            {'serial': ''},
+            {'mount': '/srv/../upload'},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaises((generate.Refusal, p.Refusal)):
+                    generate.add_upload_artifacts(
+                        original, p, {**disk, **changed}, binding)
+
+        with self.assertRaises(generate.Refusal):
+            generate.add_upload_artifacts(plan, p, disk, binding)
+
     def test_env_has_all_compose_keys(self):
         plan = self.build()
         env = plan['files']['/etc/homecloud/runtime.env']['content']
@@ -416,6 +524,11 @@ py() {
       printf '%s\n' "$HC_TEST_RELEASE_INFO"
       ;;
     */generate.py)
+      if [ "$#" = 11 ]; then
+        shift 5
+        "$HC_TEST_PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"
+        exit $?
+      fi
       test "$#" = 5 || exit 98
       test "$2" = --answers || exit 98
       test "$4" = --mode || exit 98
@@ -560,6 +673,45 @@ py() {
                     "DB_PASSWORD=<generated>\n",
                     runtime,
                 )
+
+                if root == "/opt/homecloud":
+                    for flag in ('--check-upload-ssd', '--enable-upload-ssd'):
+                        option = [flag, "/srv/upload", "uuid", "SSD123", "4096", "100"]
+                        check = subprocess.run(args + option, env=env, cwd=installer.parents[2],
+                                               capture_output=True, text=True, timeout=30)
+                        self.assertEqual(check.returncode, 0, check.stderr)
+                        self.assertEqual(json.loads(check.stdout.splitlines()[-1]), option)
+                        other = '--enable-upload-ssd' if flag == '--check-upload-ssd' else '--check-upload-ssd'
+                        for invalid in [option[:-1], option * 2, option[:-1] + ['--no-start'],
+                                        option + [other] + option[1:]]:
+                            refused = subprocess.run(args + invalid, env=env, cwd=installer.parents[2],
+                                                     capture_output=True, text=True, timeout=30)
+                            self.assertNotEqual(refused.returncode, 0)
+                            self.assertIn('upload-ssd', refused.stderr)
+
+    def test_upload_check_rejection_prevents_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'answers.json'
+            path.write_text(json.dumps(answers()))
+            argv = ['generate.py', '--answers', str(path), '--mode', 'apply']
+            options = ['/srv/upload', 'uuid', 'SSD123', '4096', '100']
+            with mock.patch.object(sys, 'argv', argv + ['--check-upload-ssd'] + options), \
+                    mock.patch.object(generate.os, 'geteuid', return_value=0), \
+                    mock.patch.object(generate.platform, 'machine', return_value='x86_64'), \
+                    mock.patch.object(generate.platform, 'system', return_value='Linux'), \
+                    mock.patch.object(generate, 'assert_install_identity'), \
+                    mock.patch.object(generate, 'assert_fresh_install'), \
+                    mock.patch.object(generate, 'check_trusted_parents'), \
+                    mock.patch.object(generate, 'check_host_disks') as base, \
+                    mock.patch.object(generate, 'assess_upload_disk', side_effect=generate.Refusal('volume')) as check, \
+                    mock.patch.object(generate, 'apply_plan') as apply, \
+                    mock.patch.object(generate, 'create_tls') as tls, mock.patch.object(sys, 'stderr'):
+                self.assertEqual(generate.main(), 2)
+                base.assert_called_once()
+                check.assert_called_once()
+                self.assertEqual(check.call_args[0][3], options)
+                apply.assert_not_called()
+                tls.assert_not_called()
 
 
 class InstallerE2ERegressionTests(unittest.TestCase):
@@ -854,6 +1006,25 @@ py() {
         self.assertEqual(args[args.index("--channel") + 1], "release")
         self.assertNotIn("--images", args)
         self.assertIn("--defaults", args)
+
+    def test_upload_volume_options_reach_only_installer(self):
+        for flag in ('--check-upload-ssd', '--enable-upload-ssd'):
+            option = [flag, '/srv/upload', 'uuid', 'SSD123', '4096', '100']
+            result = self.run_bootstrap('--defaults', *option, '--no-start')
+            args = self.successful_args(result)
+            start = args.index(option[0])
+            self.assertEqual(args[start:start + len(option)], option)
+            self.assertIn('--defaults', args)
+            self.assertIn('--no-start', args)
+            self.assertEqual(self.fetch_args(result),
+                             ['fetch', '--latest-release', '--dest', '/opt/homecloud/repo'])
+            other = '--enable-upload-ssd' if flag == '--check-upload-ssd' else '--check-upload-ssd'
+            for invalid in [option[:-1], option * 2, option[:-1] + ['--no-start'],
+                            option + [other] + option[1:]]:
+                refused = self.run_bootstrap(*invalid)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('upload-ssd', refused.stderr)
+                self.assertNotIn('FETCH ', refused.stderr)
 
     def test_explicit_tag(self):
         result = self.run_bootstrap("--tag", "v2.0.0")
@@ -1722,6 +1893,227 @@ class ReleaseInstallationIdentityTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--images", result.stderr)
         self.assertNotIn("SELECTED_CHANNEL=", result.stdout)
+
+
+class UploadActivationTests(unittest.TestCase):
+    options = ['/srv/upload', 'upload-uuid', 'SSD-UPLOAD', '4096', '100']
+    binding = {'host_directory': '/srv/upload/homecloud-upload',
+               'container_path': '/ssd', 'mount_source': '/dev/sdc1',
+               'filesystem_root': '/homecloud-upload', 'filesystem_type': 'ext4'}
+
+    def admission(self, check=None, enable=None, refusal=False):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'answers.json'
+            path.write_text(json.dumps(answers()))
+            flags = []
+            if check is not None:
+                flags += ['--check-upload-ssd'] + check
+            if enable is not None:
+                flags += ['--enable-upload-ssd'] + enable
+            argv = ['generate.py', '--answers', str(path), '--mode', 'apply'] + flags
+            with mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(generate.os, 'geteuid', return_value=0), \
+                    mock.patch.object(generate.platform, 'machine', return_value='x86_64'), \
+                    mock.patch.object(generate.platform, 'system', return_value='Linux'), \
+                    mock.patch.object(generate, 'assert_install_identity'), \
+                    mock.patch.object(generate, 'assert_fresh_install') as fresh, \
+                    mock.patch.object(generate, 'check_trusted_parents', side_effect=(
+                        [None, generate.Refusal('SSD parent')] if refusal else None)) as parents, \
+                    mock.patch.object(generate, 'check_host_disks') as base, \
+                    mock.patch.object(generate, 'assess_upload_disk', return_value=self.binding) as assess, \
+                    mock.patch.object(generate, 'apply_plan') as apply, \
+                    mock.patch.object(generate, 'create_tls') as tls, \
+                    mock.patch.object(sys, 'stdout'), mock.patch.object(sys, 'stderr') as stderr:
+                result = generate.main()
+                diagnostic_output = ''.join(
+                    str(call.args[0])
+                    for call in stderr.write.call_args_list
+                    if call.args
+                )
+                self.assertEqual(
+                    'Буфер загрузок останется выключенным.' in diagnostic_output,
+                    check is not None,
+                )
+                base.assert_called_once()
+                if check is not None or enable is not None:
+                    assess.assert_called_once()
+                else:
+                    assess.assert_not_called()
+                self.assertEqual(fresh.call_count, 2 if enable is not None else 1)
+                self.assertEqual(parents.call_count, 2 if enable is not None else 1)
+                if refusal:
+                    self.assertEqual(result, 2)
+                    apply.assert_not_called()
+                    tls.assert_not_called()
+                    return
+                self.assertEqual(result, 0)
+                apply.assert_called_once()
+                tls.assert_called_once()
+                return apply.call_args.args[0]
+
+    def test_explicit_enable_reaches_apply(self):
+        plan = self.admission(enable=self.options)
+        inventory = json.loads(plan['files']['/etc/homecloud/host-disks.json']['content'])
+        self.assertEqual(inventory['upload']['data'], self.binding['host_directory'])
+        self.assertIn('/etc/homecloud/upload-ssd.compose.json', plan['files'])
+        self.assertIn('/etc/homecloud/startup-upload.gate', plan['files'])
+
+    def test_check_and_default_remain_off(self):
+        for plan in (self.admission(), self.admission(check=self.options)):
+            inventory = json.loads(plan['files']['/etc/homecloud/host-disks.json']['content'])
+            self.assertNotIn('upload', inventory)
+            self.assertNotIn('/etc/homecloud/upload-ssd.compose.json', plan['files'])
+            self.assertNotIn('/etc/homecloud/startup-upload.gate', plan['files'])
+
+    def test_expanded_plan_refused_before_apply(self):
+        self.admission(enable=self.options, refusal=True)
+
+    def test_invalid_activation_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'answers.json'
+            path.write_text(json.dumps(answers()))
+            flag = ['--enable-upload-ssd'] + self.options
+            check = ['--check-upload-ssd'] + self.options
+            for mode, flags in [('plan', flag), ('apply', flag + flag),
+                                ('apply', check + check), ('apply', flag + check)]:
+                with self.subTest(mode=mode, flags=flags[:1]):
+                    argv = ['generate.py', '--answers', str(path), '--mode', mode] + flags
+                    with mock.patch.object(sys, 'argv', argv), \
+                            mock.patch.object(generate, 'apply_plan') as apply, \
+                            mock.patch.object(sys, 'stderr'):
+                        try:
+                            code = generate.main()
+                        except SystemExit as error:
+                            code = error.code
+                        self.assertEqual(code, 2)
+                        apply.assert_not_called()
+
+    def test_exact_compose_argv_for_every_mode(self):
+        source = Path(__file__).with_name('install.sh').read_text()
+        function = source.split('\ncompose_release() {\n', 1)[1].split(
+            '# --- Фаза 4:', 1)[0]
+        harness = """
+set -eu
+compose() { "$HC_TEST_PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+project_root=/opt/homecloud/repo
+SIGNED=$1
+UPLOAD_SSD_MODE=$2
+shift 2
+"""
+        for signed in ('0', '1'):
+            for mode in ('off', 'check', 'enable'):
+                with self.subTest(signed=signed, mode=mode):
+                    result = subprocess.run(
+                        ['sh', '-c', harness + '\ncompose_release() {\n' + function +
+                         '\ncompose_release "$@"\n', 'fixture', signed, mode,
+                         'run', '--rm', 'backend', 'literal arg'],
+                        env=dict(os.environ, HC_TEST_PYTHON=sys.executable),
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = ['-f', '/opt/homecloud/repo/docker-compose.yml',
+                                '-f', '/opt/homecloud/repo/docker-compose.production.yml']
+                    if signed == '1':
+                        expected += ['-f', '/opt/homecloud/repo/docker-compose.production-updates.yml']
+                    if mode == 'enable':
+                        expected += ['-f', '/etc/homecloud/upload-ssd.compose.json']
+                    self.assertEqual(json.loads(result.stdout), expected +
+                                     ['run', '--rm', 'backend', 'literal arg'])
+
+    def test_interactive_default_off_and_explicit_choice(self):
+        source = Path(__file__).with_name('install.sh').read_text()
+        function = source.split('\nchoose_upload_ssd() {\n', 1)[1].split(
+            '\nchoose_upload_ssd\n', 1)[0]
+        harness = """
+set -eu
+UPLOAD_SSD_MODE=off
+MODE=interactive
+HAVE_TTY=1
+ANSWERS_OVERRIDE=''
+fail() { echo "$*" >&2; exit 1; }
+ask() { IFS= read -r reply || return 1; printf '%s\\n' "${reply:-$2}"; }
+"""
+        for replies, expected in [('\n', 'off'), ('y\n/srv/upload\nuuid\nSERIAL\n\n\n', 'enable')]:
+            result = subprocess.run(['sh', '-c', harness + '\nchoose_upload_ssd() {\n' +
+                                     function + '\nchoose_upload_ssd\necho "$UPLOAD_SSD_MODE"\n'],
+                                    input=replies, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_apply_plan_dispatches_ssd_paths_only_to_pinned_provisioner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            etc = str(root / 'etc-homecloud')
+            data = str(root / 'upload')
+            marker = data + '/.homecloud-storage-identity'
+            inventory_path = etc + '/host-disks.json'
+            owner = (os.getuid(), os.getgid())
+            plan = {'dirs': {etc: (0o700, owner), data: (0o700, owner)},
+                    'files': {inventory_path: {'content': '{"upload": {}}',
+                                              'mode': 0o600, 'owner': owner},
+                              marker: {'content': 'fixture', 'mode': 0o600, 'owner': owner}},
+                    'tls': {'cert': etc + '/cert', 'key': etc + '/key'}}
+            def provision(candidate, inventory):
+                self.assertIs(candidate, plan)
+                self.assertIn('upload', inventory)
+                Path(data).mkdir()
+                Path(marker).write_text('pinned')
+                return data, marker
+            with mock.patch.object(generate, 'ETC', etc), \
+                    mock.patch.object(generate, 'provision_upload_data', side_effect=provision) as create:
+                created = generate.apply_plan(plan)
+            create.assert_called_once()
+            self.assertEqual(Path(marker).read_text(), 'pinned')
+            self.assertIn(data, created)
+            self.assertIn(marker, created)
+            self.assertEqual(json.loads(Path(inventory_path).read_text()), {'upload': {}})
+
+    def test_pinned_mount_refuses_wrong_device_before_directory_creation(self):
+        p = generate.load_host_preflight()
+        with tempfile.TemporaryDirectory() as directory:
+            mount = str(Path(directory).resolve())
+            disk = {'mount': mount, 'uuid': 'upload-uuid', 'serial': 'SSD-UPLOAD',
+                    'min_free_bytes': 4096, 'min_free_inodes': 100}
+            binding = dict(self.binding, host_directory=mount + '/homecloud-upload')
+            plan = generate.add_upload_artifacts(generate.build(answers()), p, disk, binding)
+            inventory = json.loads(plan['files']['/etc/homecloud/host-disks.json']['content'])
+            real_stat = os.stat
+            def fake_stat(path, *args, **kwargs):
+                if str(path) == '/dev/sdc1':
+                    return SimpleNamespace(st_mode=0o060000, st_rdev=real_stat(mount).st_dev + 1)
+                return real_stat(path, *args, **kwargs)
+            with mock.patch.object(generate, 'load_host_preflight', return_value=p), \
+                    mock.patch.object(p, 'check_upload_mount', return_value=binding), \
+                    mock.patch.object(generate.os, 'stat', side_effect=fake_stat):
+                with self.assertRaises(generate.Refusal):
+                    generate.provision_upload_data(plan, inventory)
+            self.assertFalse(Path(binding['host_directory']).exists())
+
+    def test_pinned_mount_creates_exact_marker(self):
+        p = generate.load_host_preflight()
+        with tempfile.TemporaryDirectory() as directory:
+            mount = str(Path(directory).resolve())
+            disk = {'mount': mount, 'uuid': 'upload-uuid', 'serial': 'SSD-UPLOAD',
+                    'min_free_bytes': 4096, 'min_free_inodes': 100}
+            binding = dict(self.binding, host_directory=mount + '/homecloud-upload')
+            plan = generate.add_upload_artifacts(generate.build(answers()), p, disk, binding)
+            inventory = json.loads(plan['files']['/etc/homecloud/host-disks.json']['content'])
+            real_stat = os.stat
+            def fake_stat(path, *args, **kwargs):
+                if str(path) == '/dev/sdc1':
+                    return SimpleNamespace(st_mode=0o060000, st_rdev=real_stat(mount).st_dev)
+                return real_stat(path, *args, **kwargs)
+            with mock.patch.object(generate, 'load_host_preflight', return_value=p), \
+                    mock.patch.object(p, 'check_upload_mount', return_value=binding), \
+                    mock.patch.object(generate.os, 'stat', side_effect=fake_stat), \
+                    mock.patch.object(generate.os, 'fchown'), \
+                    mock.patch.object(generate.os, 'fsync'):
+                data, marker = generate.provision_upload_data(plan, inventory)
+                with self.assertRaises(generate.Refusal):
+                    generate.provision_upload_data(plan, inventory)
+            self.assertEqual(data, binding['host_directory'])
+            self.assertEqual(Path(marker).read_bytes(), p.UPLOAD_MARKER)
+            self.assertEqual(Path(data).stat().st_mode & 0o777, 0o700)
+            self.assertEqual(Path(marker).stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == '__main__':

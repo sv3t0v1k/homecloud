@@ -208,6 +208,40 @@ class CompatibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(compatibility.Incompatible, reason):
                     self.check_compose()
 
+    def test_ssd_explicit_off_preserves_compatibility(self):
+        for project in (self.installed, self.candidate):
+            project['services']['backend']['environment'].update(
+                UPLOAD_SSD_ENABLED='false', UPLOAD_SSD_RECOVERY_MODE='manual')
+        self.assertEqual(self.check_compose(), self.candidate_refs)
+
+    def test_matching_ssd_on_is_not_lifecycle_qualification(self):
+        for project in (self.installed, self.candidate):
+            project['services']['backend']['environment'].update(
+                UPLOAD_SSD_ENABLED='true', UPLOAD_SSD_RECOVERY_MODE='manual')
+            project['services']['backend']['volumes'].append(
+                bind('/srv/upload/homecloud-upload', '/ssd'))
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+            self.check_compose()
+
+    def test_ssd_mapping_or_gate_in_either_generation_refused(self):
+        for project in (self.installed, self.candidate):
+            with self.subTest(project=project['name']):
+                backend = project['services']['backend']
+                backend['environment']['UPLOAD_SSD_PATH'] = ''
+                with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+                    self.check_compose()
+                del backend['environment']['UPLOAD_SSD_PATH']
+                backend['volumes'].append(bind('/etc/homecloud/startup-upload.gate',
+                                               '/run/homecloud/startup-upload.gate', True))
+                with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+                    self.check_compose()
+                backend['volumes'].pop()
+
+    def test_ssd_environment_on_other_service_refused(self):
+        self.candidate['services']['db']['environment']['UPLOAD_SSD_ENABLED'] = 'false'
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+            self.check_compose()
+
     def test_postgres_requires_observed_same_major_and_no_downgrade(self):
         compatibility.check_postgres_compatibility('16\n', '16.15', '16.16')
         for current, candidate in (('16.15', '17.1'), ('16.15', '16.14'), ('15.9', '16.16')):
@@ -215,6 +249,82 @@ class CompatibilityTests(unittest.TestCase):
                 compatibility.Incompatible, 'POSTGRES_VERSION_INCOMPATIBLE',
             ):
                 compatibility.check_postgres_compatibility('16', current, candidate)
+
+
+class UploadComposeCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.installed, self.installed_lock, _ = rendered(OLD_ROOT, 'a')
+        self.candidate, self.candidate_lock, self.refs = rendered(NEW_ROOT, 'b')
+        self.expected = {'environment': {
+            'UPLOAD_SSD_ENABLED': 'true', 'UPLOAD_SSD_RECOVERY_MODE': 'manual',
+            'UPLOAD_SSD_PATH': '/ssd', 'UPLOAD_SSD_MOUNT_SOURCE': '/dev/sdc1',
+            'UPLOAD_SSD_MOUNT_ROOT': '/homecloud-upload', 'UPLOAD_SSD_FS_TYPE': 'ext4',
+        }, 'volumes': [bind('/srv/upload/homecloud-upload', '/ssd'),
+                       bind('/etc/homecloud/startup-upload.gate', '/run/homecloud/startup-upload.gate', True)]}
+        for project in (self.installed, self.candidate):
+            backend = project['services']['backend']
+            backend['environment'].update(self.expected['environment'])
+            backend['volumes'].extend(copy.deepcopy(self.expected['volumes']))
+
+    def check(self):
+        return compatibility.check_upload_compose(
+            self.installed, self.candidate, upload_backend=self.expected,
+            installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
+            installed_lock=self.installed_lock, candidate_lock=self.candidate_lock)
+
+    def test_exact_on_and_implicit_rw(self):
+        before = copy.deepcopy(self.installed)
+        self.candidate['services']['backend']['volumes'][-2].pop('read_only')
+        self.assertEqual(self.check(), self.refs)
+        self.assertEqual(self.installed, before)
+
+    def test_matching_wrong_on_contract_refused(self):
+        for project in (self.installed, self.candidate):
+            project['services']['backend']['environment']['UPLOAD_SSD_MOUNT_SOURCE'] = '/dev/sdd1'
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_COMPOSE_CONTRACT_CHANGED'):
+            self.check()
+
+    def test_missing_extra_or_changed_backend_artifact_refused(self):
+        original = copy.deepcopy(self.candidate)
+        for edit in (lambda b: b['volumes'].pop(),
+                     lambda b: b['volumes'].append(copy.deepcopy(b['volumes'][-1])),
+                     lambda b: b['volumes'][-2]['bind'].update(create_host_path=True),
+                     lambda b: b['volumes'][-1].update(read_only=False),
+                     lambda b: b['environment'].update(UPLOAD_SSD_EXTRA='x'),
+                     lambda b: b['environment'].update(UPLOAD_SSD_ENABLED='false')):
+            self.candidate = copy.deepcopy(original)
+            edit(self.candidate['services']['backend'])
+            with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_COMPOSE_CONTRACT_CHANGED'):
+                self.check()
+
+    def test_alias_or_other_service_refused(self):
+        original = copy.deepcopy(self.candidate)
+        for role, source, target in (
+            ('db', '/srv/upload', '/rogue'),
+            ('backend', '/srv/upload/homecloud-upload/chunk', '/alias'),
+            ('frontend', '/unrelated', '/run/homecloud'),
+            ('ingress', '/etc/homecloud', '/alias'),
+            ('backend', '/unrelated', '/ssd/nested'),
+        ):
+            self.candidate = copy.deepcopy(original)
+            self.candidate['services'][role].setdefault('volumes', []).append(bind(source, target))
+            with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_COMPOSE_CONTRACT_CHANGED'):
+                self.check()
+        self.candidate = copy.deepcopy(original)
+        self.candidate['services']['db']['environment']['UPLOAD_SSD_ENABLED'] = 'true'
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_COMPOSE_CONTRACT_CHANGED'):
+            self.check()
+
+    def test_unrelated_security_change_still_refused(self):
+        self.candidate['services']['backend']['environment']['JWT_SECRET'] = 'changed'
+        with self.assertRaisesRegex(compatibility.Incompatible, 'COMPOSE_SERVICE_CONTRACT_CHANGED'):
+            self.check()
+
+    def test_operational_api_remains_off_only(self):
+        with self.assertRaisesRegex(compatibility.Incompatible, 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'):
+            compatibility.check_compose(self.installed, self.candidate,
+                installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
+                installed_lock=self.installed_lock, candidate_lock=self.candidate_lock)
 
 
 if __name__ == '__main__':

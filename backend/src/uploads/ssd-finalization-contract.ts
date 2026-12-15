@@ -14,6 +14,8 @@ export interface FinalizationBinding {
   targetInode: string;
   targetDirectoryDevice: string;
   targetDirectoryInode: string;
+  /** Private capability stored only in the immutable operation binding. */
+  temporaryOwnershipKey?: string;
   temporaryPath: string;
   storagePath: string;
   relativeObjectKey: string;
@@ -67,6 +69,8 @@ export interface FinalizationFilesystem {
   ): FinalizationBinding;
   assertBinding(binding: FinalizationBinding): void;
   openChunk(binding: FinalizationBinding, index: number): number;
+  /** Prepare only an anonymous inode; never create a name before reservation. */
+  prepareTemporary?(binding: FinalizationBinding): void;
   createTemporary(binding: FinalizationBinding): number;
   openMetadata?(binding: FinalizationBinding): number;
   publish(binding: FinalizationBinding): void;

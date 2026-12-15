@@ -28,6 +28,18 @@ export interface CreateShareInput {
   password?: string
   expiresInDays?: number
   maxDownloads?: number
+  coverImage?: string
+}
+
+export type ShareCoverPreset = 'bay' | 'night-city' | 'graphite'
+export interface ShareAppearance { defaultCover: ShareCoverPreset }
+
+export function getShareAppearance(signal?: AbortSignal) {
+  return apiRequest<ShareAppearance>({ method: 'GET', url: '/sharing/appearance', signal })
+}
+
+export function updateShareAppearance(defaultCover: ShareCoverPreset, signal?: AbortSignal) {
+  return apiRequest<ShareAppearance>({ method: 'PATCH', url: '/sharing/appearance', data: { defaultCover }, signal })
 }
 
 export function listShares(signal?: AbortSignal) {

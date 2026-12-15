@@ -2,7 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { DataSource, MigrationInterface } from "typeorm";
+import { DataSource, EntityManager, MigrationInterface } from "typeorm";
+import { DurableUploadWholeSha2561746825200000 } from "../migrations/1746825200000-DurableUploadWholeSha256";
+import { PublicFolderShareBinding1746825210000 } from "../migrations/1746825210000-PublicFolderShareBinding";
 import { SsdFinalizationRecovery1746825190000 } from "../migrations/1746825190000-SsdFinalizationRecovery";
 import {
   LEGACY_UPLOAD_WORKSPACE_ID,
@@ -159,6 +161,105 @@ postgres(
           [operationId],
         )
       )[0];
+
+    async function publicJournal() {
+      const oldSsd = process.env.UPLOAD_SSD_PATH;
+      binding.sourceRoot = root + "-ssd";
+      binding.sourcePath = path.join(binding.sourceRoot, uploadId);
+      process.env.UPLOAD_SSD_PATH = binding.sourceRoot;
+      try {
+        await db.transaction(async manager => {
+          await manager.query("ALTER TABLE upload_sessions DROP COLUMN origin");
+          await new DurableUploadWholeSha2561746825200000().up(manager.queryRunner!);
+          await new PublicFolderShareBinding1746825210000().up(manager.queryRunner!);
+        });
+      } finally {
+        if (oldSsd === undefined) delete process.env.UPLOAD_SSD_PATH;
+        else process.env.UPLOAD_SSD_PATH = oldSsd;
+      }
+      await db.query('DELETE FROM upload_chunks');
+      await db.query('DELETE FROM upload_sessions');
+      await db.query(`INSERT INTO folders (id,name,"userId") VALUES (7,'shared',1)`);
+      await db.query(`INSERT INTO files (name,"userId","isFolder","folderId") VALUES ('shared',1,true,7)`);
+      await db.query(`INSERT INTO share_links (id,token,"userId","fileId","isFolder","allowUpload")
+        SELECT 4,'public-journal',1,id,true,true FROM files WHERE "folderId"=7`);
+      const [session] = await db.query(
+        `INSERT INTO upload_sessions ("uploadId",filename,"totalSize","uploadedSize","chunkSize","totalChunks",
+        "uploadedCount","accountingInitialized","tempPath","workspaceId",status,"expiresAt","userId",
+        "expectedSha256",origin,"shareLinkId","shareRootFolderId","parentId")
+        VALUES ($1,'fixture.bin',6,6,4,2,2,true,$2,$3,'uploading',now()+interval '1 hour',1,$4,'public',4,7,7) RETURNING id`,
+        [uploadId, binding.sourcePath, SSD_UPLOAD_WORKSPACE_ID, digest],
+      );
+      sessionId = session.id;
+      await db.query(
+        `INSERT INTO upload_chunks ("sessionId","chunkIndex","byteSize",sha256) VALUES ($1,0,4,$2),($1,1,2,$2)`,
+        [sessionId, digest],
+      );
+      const owner = new PostgresSsdFinalizationStore(db, "ssd");
+      const authorize = jest.fn(async (manager: EntityManager, parent: number, lock: boolean) => {
+        if (parent !== 7 || !manager.queryRunner?.isTransactionActive)
+          throw new Error("Unbound authorization");
+        const [link] = await manager.query(
+          `SELECT id FROM share_links WHERE id=4 AND "isActive" ${lock ? "FOR UPDATE" : ""}`,
+        );
+        if (!link) throw new Error("Share revoked");
+      });
+      const access = { userId: 1, shareLinkId: 4, shareRootFolderId: 7, authorize };
+      store = owner.withPublicAccess(access);
+      return { owner, access };
+    }
+
+    it("requires a live public scope for reservation and publication, including recovery", async () => {
+      const { owner, access } = await publicJournal();
+      const request = { id: operationId, userId: 1, uploadId, expectedSha256: digest, binding };
+      await expect(owner.begin(request)).rejects.toThrow("owned upload");
+      for (const change of [{ userId: 2 }, { shareLinkId: 5 }, { shareRootFolderId: 8 }]) {
+        await expect(owner.withPublicAccess({ ...access, ...change }).begin(request))
+          .rejects.toThrow("unavailable");
+      }
+      await begin();
+      expect(access.authorize).toHaveBeenCalledWith(expect.anything(), 7, true);
+      await store.transition(operationId, "assembling", "verified");
+      await store.recordMimeType(operationId, "text/plain");
+      await store.transition(operationId, "verified", "publishing");
+      await store.transition(operationId, "publishing", "published");
+      const before = await snapshot();
+      await expect(owner.lookup(operationId)).rejects.toThrow("unavailable");
+      await expect(owner.commit(operationId)).rejects.toThrow("unavailable");
+      const clock = jest.spyOn(Date, "now").mockReturnValue(Date.now() + 7200000);
+      try {
+        await expect(store.commit(operationId)).rejects.toThrow("unavailable");
+      } finally {
+        clock.mockRestore();
+      }
+      await db.query('UPDATE share_links SET "isActive"=false WHERE id=4');
+      await expect(store.commit(operationId)).rejects.toThrow("Share revoked");
+      expect(await state()).toEqual({ state: "published", fileId: null });
+      expect(await snapshot()).toEqual(before);
+      await db.query('UPDATE share_links SET "isActive"=true WHERE id=4');
+      // Expiry after the locked check must roll back file and usage together.
+      access.authorize.mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Proof expired"));
+      await expect(store.commit(operationId)).rejects.toThrow("Proof expired");
+      expect(await state()).toEqual({ state: "published", fileId: null });
+      expect(await snapshot()).toEqual(before);
+      access.authorize.mockClear();
+      const file = await store.commit(operationId);
+      expect(access.authorize).toHaveBeenCalledWith(expect.anything(), 7, true);
+      expect(file).toMatchObject({ parentId: 7, uploadId, checksum: digest });
+      await db.query('UPDATE share_links SET "isActive"=false WHERE id=4');
+      await owner.finishCleanup(operationId);
+      await expect(store.commit(operationId)).rejects.toThrow("Share revoked");
+      await expect(store.lookup(operationId)).rejects.toThrow("Share revoked");
+      expect(await db.query('SELECT "storageUsed" FROM users WHERE id=1')).toEqual([{ storageUsed: "16" }]);
+    });
+
+    it("refuses a public name collision before taking the global journal reservation", async () => {
+      await publicJournal();
+      await db.query(`INSERT INTO folders(name,"userId","parentId") VALUES ('fixture.bin',1,7)`);
+      await expect(begin()).rejects.toMatchObject({ status: 409 });
+      expect(await state()).toBeUndefined();
+    });
 
     it("preserves legacy rows until commit, freezes exact manifest and atomically commits File/quota/session with chunks retained", async () => {
       const before = await snapshot();

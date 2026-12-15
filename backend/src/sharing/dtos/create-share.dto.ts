@@ -7,6 +7,7 @@ import {
   MaxLength,
   Min,
 } from "class-validator";
+import { SHARE_COVER_MAX_INPUT_LENGTH } from "../share-appearance";
 
 export class CreateShareDto {
   @IsInt()
@@ -39,4 +40,9 @@ export class CreateShareDto {
   @IsOptional()
   @IsBoolean()
   allowUpload?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(SHARE_COVER_MAX_INPUT_LENGTH)
+  coverImage?: string;
 }

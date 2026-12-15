@@ -14,6 +14,86 @@ describe('ShareDialog', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('prepares an optional photo before creating the share and sends only the prepared JPEG', async () => {
+    const payloads: unknown[] = []
+    apiClient.defaults.adapter = async (config) => {
+      if (config.method === 'get') return ok(config, [])
+      payloads.push(JSON.parse(String(config.data)))
+      return ok(config, share(1, 'photo-token', 12))
+    }
+    let finishDecoding!: (bitmap: unknown) => void
+    vi.stubGlobal('createImageBitmap', vi.fn(() => new Promise(resolve => { finishDecoding = resolve })))
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn(), fillRect: vi.fn() } as unknown as CanvasRenderingContext2D)
+    const jpeg = 'data:image/jpeg;base64,/9j/2Q=='
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(jpeg)
+
+    render(<ShareDialog onClose={vi.fn()} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)
+    await screen.findByText('Для этого объекта пока нет ссылок.')
+    const create = screen.getByRole('button', { name: 'Создать ссылку' })
+    const input = screen.getByLabelText('Своя обложка (необязательно)')
+    await userEvent.upload(input, new File([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], 'cover.jpg', { type: 'image/jpeg' }))
+
+    expect(create).toBeDisabled()
+    fireEvent.submit(create.closest('form')!)
+    expect(payloads).toEqual([])
+    await waitFor(() => expect(finishDecoding).toBeTypeOf('function'))
+    finishDecoding({ width: 2400, height: 1200, close: vi.fn() })
+
+    expect(await screen.findByRole('img', { name: 'Предпросмотр обложки' })).toHaveAttribute('src', jpeg)
+    expect(create).toBeEnabled()
+    await userEvent.click(create)
+    await screen.findByText('Ссылка создана.')
+    expect(payloads).toEqual([{ fileId: 12, isFolder: false, expiresInDays: 7, coverImage: jpeg }])
+    expect(screen.queryByRole('img', { name: 'Предпросмотр обложки' })).not.toBeInTheDocument()
+  })
+
+  it('requires an invalid photo to be removed or replaced before saving the share', async () => {
+    const payloads: unknown[] = []
+    apiClient.defaults.adapter = async (config) => {
+      if (config.method === 'get') return ok(config, [])
+      payloads.push(JSON.parse(String(config.data)))
+      return ok(config, share(1, 'no-cover-token', 12))
+    }
+    render(<ShareDialog onClose={vi.fn()} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)
+    await screen.findByText('Для этого объекта пока нет ссылок.')
+    await userEvent.upload(screen.getByLabelText('Своя обложка (необязательно)'), new File(['<svg/>'], 'fake.jpg', { type: 'image/jpeg' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Выберите изображение JPG, PNG или WebP.')
+    const create = screen.getByRole('button', { name: 'Создать ссылку' })
+    expect(create).toBeDisabled()
+    fireEvent.submit(create.closest('form')!)
+    expect(payloads).toEqual([])
+    await userEvent.click(screen.getByRole('button', { name: 'Убрать обложку' }))
+    await userEvent.click(create)
+    await screen.findByText('Ссылка создана.')
+    expect(payloads).toEqual([{ fileId: 12, isFolder: false, expiresInDays: 7 }])
+  })
+
+  it('keeps the custom cover after a server rendering failure and explains how to retry', async () => {
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 900, height: 600, close: vi.fn() })))
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn(), fillRect: vi.fn() } as unknown as CanvasRenderingContext2D)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,/9j/2Q==')
+    const payloads: unknown[] = []
+    apiClient.defaults.adapter = async (config) => {
+      if (config.method === 'get') return ok(config, [])
+      payloads.push(JSON.parse(String(config.data)))
+      throw new AxiosError('failed', undefined, config, undefined, {
+        config, status: 503, statusText: '', headers: new AxiosHeaders(),
+        data: { statusCode: 503, code: 'SHARE_COVER_UNAVAILABLE', message: 'raw renderer detail' },
+      })
+    }
+    render(<ShareDialog onClose={vi.fn()} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)
+    await screen.findByText('Для этого объекта пока нет ссылок.')
+    await userEvent.upload(screen.getByLabelText('Своя обложка (необязательно)'), new File([bytes], 'cover.jpg', { type: 'image/jpeg' }))
+    await screen.findByRole('img', { name: 'Предпросмотр обложки' })
+    await userEvent.click(screen.getByRole('button', { name: 'Создать ссылку' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Не удалось обработать обложку. Попробуйте другое фото или создайте ссылку без обложки.')
+    expect(screen.queryByText(/raw renderer detail/)).not.toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Предпросмотр обложки' })).toBeVisible()
+    expect(payloads).toHaveLength(1)
   })
 
   it('creates a protected file share with exact policy fields and never renders the password', async () => {

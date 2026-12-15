@@ -271,6 +271,117 @@ def without_preview(project):
     return clean
 
 
+def require_upload_lifecycle_off(project):
+    # This candidate function also runs inside older signed workers.
+    # Matching ON configurations do not prove backup/rollback compatibility.
+    code = 'UPLOAD_SSD_LIFECYCLE_NOT_QUALIFIED'
+    for role, service in project.get('services', {}).items():
+        environment = service.get('environment', {})
+        upload = {k: v for k, v in environment.items()
+                  if k.startswith('UPLOAD_SSD_')}
+        allowed = ({'UPLOAD_SSD_ENABLED': 'false',
+                    'UPLOAD_SSD_RECOVERY_MODE': 'manual'}
+                   if role == 'backend' else {})
+        require(all(k in allowed and allowed[k] == v
+                    for k, v in upload.items()), code)
+        for mount in service.get('volumes', []):
+            target = mount.get('target', '')
+            source = mount.get('source', '')
+            reserved = ('/ssd', '/run/homecloud/startup-upload.gate')
+            require(not any(target == path or target.startswith(path + '/')
+                            for path in reserved), code)
+            require(source not in ('/etc/homecloud/startup-upload.gate',
+                                   '/etc/homecloud/upload-ssd.compose.json'), code)
+
+
+def without_qualified_upload(project, expected):
+    """Remove only proven local SSD additions for read-only comparison.
+
+    expected is the backend fragment from the worker's verified local override.
+    This is not permission to start, back up, or recover an ON deployment.
+    """
+    import copy
+    code = 'UPLOAD_SSD_COMPOSE_CONTRACT_CHANGED'
+    require(type(expected) is dict and set(expected) == {'environment', 'volumes'}, code)
+    env = expected['environment']
+    require(type(env) is dict and set(env) == {
+        'UPLOAD_SSD_ENABLED', 'UPLOAD_SSD_RECOVERY_MODE', 'UPLOAD_SSD_PATH',
+        'UPLOAD_SSD_MOUNT_SOURCE', 'UPLOAD_SSD_MOUNT_ROOT', 'UPLOAD_SSD_FS_TYPE',
+    } and env['UPLOAD_SSD_ENABLED'] == 'true'
+        and env['UPLOAD_SSD_RECOVERY_MODE'] == 'manual'
+        and env['UPLOAD_SSD_PATH'] == '/ssd'
+        and env['UPLOAD_SSD_MOUNT_ROOT'] == '/homecloud-upload'
+        and isinstance(env['UPLOAD_SSD_MOUNT_SOURCE'], str)
+        and re.fullmatch(r'/dev/[A-Za-z0-9_-]+', env['UPLOAD_SSD_MOUNT_SOURCE'])
+        and env['UPLOAD_SSD_FS_TYPE'] in ('ext4', 'xfs'), code)
+    mounts = expected['volumes']
+    require(type(mounts) is list and len(mounts) == 2
+            and all(type(m) is dict for m in mounts), code)
+    by_target = {m.get('target'): m for m in mounts}
+    gate = '/run/homecloud/startup-upload.gate'
+    require(set(by_target) == {'/ssd', gate}, code)
+    source = by_target['/ssd'].get('source')
+    require(isinstance(source, str) and source.startswith('/')
+            and posixpath.normpath(source) == source
+            and not source.startswith('//')
+            and source.endswith('/homecloud-upload')
+            and source != '/homecloud-upload', code)
+    for target, origin, readonly in (
+        ('/ssd', source, False),
+        (gate, '/etc/homecloud/startup-upload.gate', True),
+    ):
+        require(by_target[target] == {'type': 'bind', 'source': origin,
+                'target': target, 'read_only': readonly,
+                'bind': {'create_host_path': False}}, code)
+
+    def overlaps(a, b):
+        a, b = posixpath.normpath(a), posixpath.normpath(b)
+        return a == b or a.startswith(b.rstrip('/') + '/') or b.startswith(a.rstrip('/') + '/')
+
+    clean = copy.deepcopy(project)
+    services = clean.get('services')
+    require(type(services) is dict and 'backend' in services, code)
+    protected = (posixpath.dirname(source), '/etc/homecloud/startup-upload.gate',
+                 '/etc/homecloud/upload-ssd.compose.json')
+    for role, service in services.items():
+        actual_env = service.get('environment', {})
+        require(type(actual_env) is dict and all(isinstance(k, str) for k in actual_env), code)
+        require({k: v for k, v in actual_env.items() if k.startswith('UPLOAD_SSD_')}
+                == (env if role == 'backend' else {}), code)
+        require(not service.get('volumes_from'), code)
+        remaining, found = [], set()
+        for mount in service.get('volumes', []):
+            target = mount.get('target')
+            require(isinstance(target, str) and target.startswith('/')
+                    and posixpath.normpath(target) == target, code)
+            if role == 'backend' and target in by_target:
+                actual = dict(mount)
+                actual.setdefault('read_only', False)
+                require(target not in found and actual == by_target[target], code)
+                found.add(target)
+                continue
+            require(not any(overlaps(target, path) for path in by_target), code)
+            if mount.get('type') == 'bind':
+                origin = mount.get('source')
+                require(isinstance(origin, str) and origin.startswith('/')
+                        and not any(overlaps(origin, path) for path in protected), code)
+            remaining.append(mount)
+        if role == 'backend':
+            require(found == set(by_target), code)
+            service['environment'] = {k: v for k, v in actual_env.items()
+                                      if not k.startswith('UPLOAD_SSD_')}
+            service['environment'].update(UPLOAD_SSD_ENABLED='false',
+                                          UPLOAD_SSD_RECOVERY_MODE='manual')
+            service['volumes'] = remaining
+    return clean
+
+
+def check_upload_compose(installed, candidate, *, upload_backend, **options):
+    """Compare SSD ON renderings without opening the operational admission API."""
+    return check_compose(without_qualified_upload(installed, upload_backend),
+                         without_qualified_upload(candidate, upload_backend), **options)
+
+
 def check_compose(
     installed, candidate, *, installed_root, candidate_root,
     installed_lock, candidate_lock, share_policy_verified=False,
@@ -284,6 +395,8 @@ def check_compose(
     to the qualified installed project. Read-only signed program/config files
     retain their container targets when the deployment source moves.
     """
+    require_upload_lifecycle_off(installed)
+    require_upload_lifecycle_off(candidate)
     next_preview = PREVIEW_ROLE in candidate.get('services', {})
     preview = any(PREVIEW_ROLE in p.get('services', {}) for p in (installed, candidate))
     if preview:

@@ -24,6 +24,7 @@ START=1
 ANSWERS_OVERRIDE=''
 IMAGES=''
 SIGNED=0
+UPLOAD_SSD_MODE=off
 
 signed_installation() {
   [ "$CHANNEL" = release ] || [ -e "$project_root/.homecloud-release" ] || [ -L "$project_root/.homecloud-release" ]
@@ -39,6 +40,15 @@ while [ "$#" -gt 0 ]; do
     --answers) ANSWERS_OVERRIDE=${2:?}; shift;;
     --images) IMAGES=${2:?}; shift;;
     --no-start) START=0;;
+    --check-upload-ssd|--enable-upload-ssd)
+      [ "$UPLOAD_SSD_MODE" = off ] || fail "повтор или конфликт $1"
+      [ "$#" -ge 6 ] || fail "$1 MOUNT UUID SERIAL MIN_BYTES MIN_INODES"
+      for option in "$2" "$3" "$4" "$5" "$6"; do
+        case "$option" in ''|--*) fail "некорректные параметры $1";; esac
+      done
+      case "$1" in --check-upload-ssd) UPLOAD_SSD_MODE=check;; *) UPLOAD_SSD_MODE=enable;; esac
+      upload_mount=$2 upload_uuid=$3 upload_serial=$4 upload_bytes=$5 upload_inodes=$6
+      shift 5;;
     *) fail "неизвестный аргумент: $1";;
   esac
   shift
@@ -286,6 +296,28 @@ json.dump(answers, sys.stdout, ensure_ascii=False, indent=2)
 PY
 fi
 
+# --- Необязательный буфер загрузок --------------------------------------------
+choose_upload_ssd() {
+  [ "$UPLOAD_SSD_MODE" = off ] && [ "$MODE" = interactive ] &&
+    [ "$HAVE_TTY" = 1 ] && [ -z "$ANSWERS_OVERRIDE" ] || return 0
+  choice=$(ask 'Включить SSD-буфер загрузок на отдельном томе? (y/N)' 'N') || fail 'ввод прерван'
+  case "$choice" in
+    N|n) return 0;;
+    Y|y) ;;
+    *) fail 'выбор SSD: y или N';;
+  esac
+  upload_mount=$(ask 'Mountpoint SSD-буфера' '') || fail 'ввод прерван'
+  upload_uuid=$(ask 'UUID тома SSD-буфера' '') || fail 'ввод прерван'
+  upload_serial=$(ask 'Serial физического SSD' '') || fail 'ввод прерван'
+  upload_bytes=$(ask 'Минимум свободных байт SSD' '10737418240') || fail 'ввод прерван'
+  upload_inodes=$(ask 'Минимум свободных inode SSD' '10000') || fail 'ввод прерван'
+  for option in "$upload_mount" "$upload_uuid" "$upload_serial" "$upload_bytes" "$upload_inodes"; do
+    case "$option" in ''|--*) fail 'неполные параметры SSD';; esac
+  done
+  UPLOAD_SSD_MODE=enable
+}
+choose_upload_ssd
+
 if [ "$START" = 1 ]; then
   say '==> Создание первого администратора'
   while :; do
@@ -312,7 +344,14 @@ fi
 # --- Фаза 3: генерация -------------------------------------------------------
 if signed_installation; then SIGNED=1; fi
 say '==> Генерирую конфигурацию (секреты, /etc/homecloud, worker обновлений, TLS)'
-py "$installer_dir/generate.py" --answers "$work/answers.json" --mode apply || fail 'генерация отклонена'
+set --
+case "$UPLOAD_SSD_MODE" in
+  check) set -- --check-upload-ssd "$upload_mount" "$upload_uuid" "$upload_serial" "$upload_bytes" "$upload_inodes";;
+  enable) set -- --enable-upload-ssd "$upload_mount" "$upload_uuid" "$upload_serial" "$upload_bytes" "$upload_inodes";;
+  off) ;;
+  *) fail 'неизвестный режим SSD';;
+esac
+py "$installer_dir/generate.py" --answers "$work/answers.json" --mode apply "$@" || fail 'генерация отклонена'
 
 compose() {
   env -i HOME=/root PATH="$clean_path" \
@@ -323,6 +362,9 @@ compose() {
 }
 
 compose_release() {
+  if [ "$UPLOAD_SSD_MODE" = enable ]; then
+    set -- -f /etc/homecloud/upload-ssd.compose.json "$@"
+  fi
   if [ "$SIGNED" = 1 ]; then
     compose -f "$project_root/docker-compose.yml" \
             -f "$project_root/docker-compose.production.yml" \
@@ -399,7 +441,10 @@ if [ "$START" = 1 ]; then
 fi
 
 # --- Фаза 7: bootstrap обновлений и systemd (только release-канал) ------------
-if [ "$START" = 1 ] && [ "$SIGNED" = 1 ]; then
+# R1C must qualify the worker/recovery Compose authority before arming SSD ON updates.
+if [ "$START" = 1 ] && [ "$SIGNED" = 1 ] && [ "$UPLOAD_SSD_MODE" = enable ]; then
+  say '    SSD ON: самообновление не активировано до квалификации R1C.'
+elif [ "$START" = 1 ] && [ "$SIGNED" = 1 ]; then
   say '==> Привязываю установленный релиз (bootstrap обновлений)'
   if py /usr/local/sbin/homecloud-user-update bootstrap; then
     say '    installed-lock привязан к текущему релизу'
@@ -426,7 +471,17 @@ host=$(py -c 'import json,sys; print(json.load(open(sys.argv[1]))["public_host"]
 say ''
 say 'Готово.'
 say "  Веб-интерфейс:  https://$host:$https_port"
-say '  Статус:         docker compose -f docker-compose.yml -f docker-compose.production.yml ps'
+if [ "$UPLOAD_SSD_MODE" = enable ]; then
+  say '  SSD-буфер:     включён; override /etc/homecloud/upload-ssd.compose.json'
+  if [ "$SIGNED" = 1 ]; then
+    say "  Статус:         sudo docker --config /etc/homecloud/docker --host unix:///var/run/docker.sock compose --project-directory '$project_root' --env-file /etc/homecloud/runtime.env -f '$project_root/docker-compose.yml' -f '$project_root/docker-compose.production.yml' -f '$project_root/docker-compose.production-updates.yml' -f /etc/homecloud/upload-ssd.compose.json ps"
+  else
+    say "  Статус:         sudo docker --config /etc/homecloud/docker --host unix:///var/run/docker.sock compose --project-directory '$project_root' --env-file /etc/homecloud/runtime.env -f '$project_root/docker-compose.yml' -f '$project_root/docker-compose.production.yml' -f /etc/homecloud/upload-ssd.compose.json ps"
+  fi
+else
+  say '  SSD-буфер:     выключен'
+  say '  Статус:         docker compose -f docker-compose.yml -f docker-compose.production.yml ps'
+fi
 say '  Секреты:        /etc/homecloud/runtime.env (root-only)'
 if [ -z "$ANSWERS_OVERRIDE" ]; then
   say "  Канал обновлений: $CHANNEL"
@@ -434,7 +489,9 @@ fi
 if [ "$START" = 1 ]; then
   say "  Первый вход:    $admin_email"
   say '  Используйте пароль, заданный при создании администратора.'
-  say '  Доступ к разделу обновлений настроен для владельца.'
+  if [ "$UPLOAD_SSD_MODE" != enable ]; then
+    say '  Доступ к разделу обновлений настроен для владельца.'
+  fi
   if [ "$SIGNED" = 0 ]; then
     say '  Для неподписанной установки самообновление отключено.'
   fi

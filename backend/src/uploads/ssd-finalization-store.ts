@@ -1,5 +1,9 @@
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { DataSource, EntityManager } from "typeorm";
+import { ConflictException, NotFoundException } from "@nestjs/common";
+import type { PublicUploadAccess } from "./public-upload-access";
+import type { UploadSessionEntity } from "../entities/upload-session.entity";
 import { FileEntity } from "../entities/file.entity";
 import { allocateNamespaceName } from "../files/namespace-name";
 import {
@@ -18,6 +22,7 @@ import {
 } from "./ssd-finalization-contract";
 import {
   ArtifactIdentity,
+  PublicCancellationStore,
   RecoveryOperation,
   RecoveryStore,
 } from "./ssd-recovery-contract";
@@ -25,6 +30,8 @@ import {
 interface JournalRow extends Omit<FinalizationOperation, "totalSize"> {
   totalSize: string;
   state: string;
+  cancellationTransaction?: string | null;
+  cancellationBytes?: string | null;
   fileId: number | null;
   targetArtifactDevice: string | null;
   targetArtifactInode: string | null;
@@ -34,19 +41,54 @@ interface JournalRow extends Omit<FinalizationOperation, "totalSize"> {
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const hash = /^[0-9a-f]{64}$/;
-const sessionColumns = `id,"userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","uploadedCount","uploadedSize","accountingInitialized","workspaceId",status,"expiresAt"`;
+const sessionColumns = `origin,id,"userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","uploadedCount","uploadedSize","accountingInitialized","workspaceId",status,"expiresAt"`;
 
 /** Payload I/O never enters a transaction. Production mode accepts only durable SSD sessions. */
-export class PostgresSsdFinalizationStore implements RecoveryStore {
+export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancellationStore {
   constructor(
     private readonly db: DataSource,
     private readonly mode: "isolated" | "ssd" = "isolated",
+    private readonly access?: PublicUploadAccess,
   ) {}
+
+  withPublicAccess(access: PublicUploadAccess): PostgresSsdFinalizationStore {
+    if (this.mode !== "ssd" || !access)
+      throw new Error("Public finalization requires the SSD store");
+    return new PostgresSsdFinalizationStore(this.db, "ssd", access);
+  }
+
+  private canFinalizeOwnerName(session: { origin?: string; workspaceId?: string }): boolean {
+    return this.mode === "ssd" && !this.access &&
+      session.origin === "owner" && session.workspaceId === SSD_UPLOAD_WORKSPACE_ID;
+  }
+
+  private async authorize(
+    manager: EntityManager,
+    session: UploadSessionEntity,
+    lock: boolean,
+  ): Promise<void> {
+    const access = this.access;
+    if (!access && session.origin === "owner") return;
+    if (
+      !access || this.mode !== "ssd" || session.origin !== "public" ||
+      session.workspaceId !== SSD_UPLOAD_WORKSPACE_ID ||
+      session.userId !== access.userId ||
+      !session.shareLinkId || session.shareLinkId !== access.shareLinkId ||
+      !session.shareRootFolderId || session.shareRootFolderId !== access.shareRootFolderId ||
+      !session.parentId
+    )
+      throw new NotFoundException("Upload session unavailable");
+    await access.authorize(manager, session.parentId, lock);
+    if (session.status !== "completed" &&
+        !(session.expiresAt && session.expiresAt.getTime() > Date.now()))
+      throw new NotFoundException("Upload session unavailable");
+  }
 
   private get selectedSessionColumns(): string {
     return (
       sessionColumns +
-      (this.mode === "ssd" ? ',"expectedSha256","tempPath"' : "")
+      (this.mode === "ssd" ? ',"expectedSha256","tempPath"' : "") +
+      (this.access ? ',"shareLinkId","shareRootFolderId"' : "")
     );
   }
 
@@ -65,6 +107,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
   }
 
   private validateBinding(binding: FinalizationBinding): void {
+    if (
+      binding.temporaryOwnershipKey !== undefined &&
+      (typeof binding.temporaryOwnershipKey !== "string" ||
+        !hash.test(binding.temporaryOwnershipKey))
+    )
+      throw new Error("Invalid temporary ownership key");
     if (
       binding.sourceWorkspaceId !== SSD_UPLOAD_WORKSPACE_ID ||
       binding.targetStorageId !== LEGACY_STORAGE_ID
@@ -150,7 +198,10 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
   private async outcome(
     manager: EntityManager,
     row: JournalRow,
+    cancellation = false,
   ): Promise<{ operation: RecoveryOperation; file: FileEntity | null }> {
+    if (this.access && (row.state === "cancelling" || row.state === "cancelled"))
+      throw new ConflictException("Public upload cancelled");
     const operation = this.operation(row);
     this.validateBinding(operation.binding);
     if (
@@ -160,6 +211,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         "publishing",
         "published",
         "committed",
+        ...(cancellation ? ["cancelling"] : []),
       ].includes(row.state) ||
       !["pending", "cleaned"].includes(row.cleanupState) ||
       (row.state === "committed") !== (row.fileId !== null) ||
@@ -178,7 +230,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         (!/^(0|[1-9][0-9]*)$/.test(targetIdentity.device) ||
           !/^(0|[1-9][0-9]*)$/.test(targetIdentity.inode) ||
           targetIdentity.device !== row.binding.targetDevice)) ||
-      (row.state !== "assembling" && targetIdentity === null)
+      (!["assembling", "cancelling"].includes(row.state) && targetIdentity === null)
     )
       throw new Error("Ambiguous finalization target identity");
     const recovery = {
@@ -194,6 +246,19 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
     // Once cleaned, ordinary file lifecycle is released. The retained journal remains the commit receipt.
     if (row.cleanupState === "cleaned") {
       const file = files.find((value: FileEntity) => value.id === row.fileId);
+      if (this.access) {
+        const [session] = await manager.query(
+          `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE id=$1 FOR SHARE`,
+          [row.sessionId],
+        );
+        if (!session || session.status !== "completed" ||
+            session.userId !== row.userId || session.uploadId !== row.uploadId ||
+            session.parentId !== row.parentId || !file || file.isDeleted || file.isFolder ||
+            file.userId !== row.userId || file.uploadId !== row.uploadId ||
+            file.parentId !== row.parentId)
+          throw new NotFoundException("Uploaded file unavailable");
+        await this.authorize(manager, session, false);
+      }
       return {
         operation: recovery,
         file: file
@@ -210,7 +275,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       sessions.length !== 1 ||
       session.userId !== row.userId ||
       session.uploadId !== row.uploadId ||
-      session.filename !== row.filename ||
+      (session.filename !== row.filename &&
+        (row.state !== "committed" || !this.canFinalizeOwnerName(session))) ||
       session.parentId !== row.parentId ||
       String(session.totalSize) !== String(row.totalSize) ||
       session.chunkSize !== row.chunkSize ||
@@ -224,6 +290,13 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         : !["pending", "uploading"].includes(session.status))
     )
       throw new Error("Ambiguous finalization session outcome");
+    // Startup recovery has no proof. It can only clean an already committed
+    // public operation. Resuming publication requires a fresh scoped request.
+    if (cancellation) {
+      if (this.access || this.mode !== "ssd" || session.origin !== "public" || row.state === "committed")
+        throw new Error("Not a pending public SSD operation");
+    } else if (this.access || row.state !== "committed")
+      await this.authorize(manager, session, false);
     if (row.state !== "committed") {
       if (files.length) throw new Error("Ambiguous uncommitted File outcome");
       return { operation: recovery, file: null };
@@ -338,6 +411,96 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
     });
   }
 
+  // Maintenance only. The API store cannot convert an authorization failure
+  // (for example an expired proof) into permission to erase a pending upload.
+  private async cancellationSnapshot(manager: EntityManager, id: string): Promise<RecoveryOperation> {
+    if (this.access || this.mode !== "ssd" || !uuid.test(id))
+      throw new Error("Invalid cancellation context");
+    const [row]: JournalRow[] = await manager.query(
+      `SELECT * FROM ssd_finalization_operations WHERE id=$1 FOR UPDATE`, [id],
+    );
+    if (!row || row.cleanupState !== "pending" || row.fileId !== null || row.state === "committed")
+      throw new Error("Finalization is not cancellable");
+    if ((row.state === "cancelling") !== (row.cancellationTransaction != null))
+      throw new Error("Ambiguous cancellation checkpoint");
+    const [session] = await manager.query(
+      `SELECT "shareLinkId", "expiresAt" <= clock_timestamp() AS expired
+       FROM upload_sessions WHERE id=$1 AND origin='public' AND "workspaceId"=$2 FOR UPDATE`,
+      [row.sessionId, SSD_UPLOAD_WORKSPACE_ID],
+    );
+    if (!session) throw new Error("Public SSD session unavailable");
+    if (row.state !== "cancelling" && !session.expired) {
+      const [share] = await manager.query(
+        `SELECT id FROM share_links WHERE id=$1 AND "userId"=$2
+         AND (NOT "isActive" OR "expiresAt" <= clock_timestamp()) FOR UPDATE`,
+        [session.shareLinkId, row.userId],
+      );
+      if (!share) throw new Error("Public upload may still resume");
+    }
+    const { operation } = await this.outcome(manager, row, true);
+    const { binding } = operation;
+    const references = await manager.query(
+      `SELECT id FROM files WHERE "storagePath" IN ($1,$2)
+         OR ("storageLocationId"=$3 AND "relativeObjectKey" IN ($4,$5)) LIMIT 1 FOR SHARE`,
+      [binding.storagePath, binding.temporaryPath, binding.targetStorageId,
+        binding.relativeObjectKey, path.relative(binding.targetRoot, binding.temporaryPath)],
+    );
+    if (references.length) throw new Error("Cancellation target is referenced");
+    if (row.state === "cancelling") {
+      const bytes = row.cancellationBytes == null ? null : Number(row.cancellationBytes);
+      if ((bytes === null) !== (operation.targetIdentity === null) ||
+          (bytes !== null && (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > operation.totalSize)))
+        throw new Error("Invalid cancellation size checkpoint");
+      operation.cancellationBytes = bytes;
+    }
+    return operation;
+  }
+
+  inspectCancellation(id: string): Promise<RecoveryOperation> {
+    return this.db.transaction(manager => this.cancellationSnapshot(manager, id));
+  }
+
+  async beginCancellation(operation: RecoveryOperation, bytes: number | null): Promise<RecoveryOperation> {
+    return this.db.transaction(async manager => {
+      await this.requireDurability(manager);
+      const current = await this.cancellationSnapshot(manager, operation.id);
+      if (!isDeepStrictEqual(current, operation))
+        throw new Error("Cancellation journal changed during acquisition");
+      if (current.state !== "cancelling") {
+        const [checkpoint] = await manager.query(
+          `WITH changed AS (
+             UPDATE ssd_finalization_operations SET state='cancelling',"cancellationBytes"=$2,"updatedAt"=now()
+             WHERE id=$1 RETURNING state,"cancellationTransaction","cleanupState"
+           ) SELECT 1 FROM changed WHERE state='cancelling' AND "cleanupState"='pending'
+             AND "cancellationTransaction"=pg_current_xact_id()`,
+          [operation.id, bytes],
+        );
+        if (!checkpoint) throw new Error("Missing durable cancellation checkpoint");
+        return { ...operation, state: "cancelling" as const, cancellationBytes: bytes };
+      }
+      return current;
+    });
+  }
+
+  async finishCancellation(operation: RecoveryOperation): Promise<void> {
+    // Cleanup has synced both directories. Release the reservation and
+    // discard the active manifest atomically, without touching storageUsed.
+    await this.db.transaction(async manager => {
+      await this.requireDurability(manager);
+      const current = await this.cancellationSnapshot(manager, operation.id);
+      if (current.state !== "cancelling" || !isDeepStrictEqual(current, operation))
+        throw new Error("Cancellation intent is missing or changed");
+      await manager.query(
+        `UPDATE ssd_finalization_operations SET state='cancelled',"cleanupState"='cleaned',"updatedAt"=now() WHERE id=$1`,
+        [operation.id],
+      );
+      await manager.query(
+        `UPDATE upload_sessions SET status='aborted',"updatedAt"=now() WHERE id=$1`, [operation.sessionId],
+      );
+      await manager.query('DELETE FROM upload_chunks WHERE "sessionId"=$1', [operation.sessionId]);
+    });
+  }
+
   async finishCleanup(id: string): Promise<void> {
     if (!uuid.test(id)) throw new Error("Invalid operation identity");
     // Caller holds the filesystem fence and has synced the verified HDD object and owned chunk removals.
@@ -413,8 +576,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
     return this.db.transaction(async (manager) => {
       await this.requireDurability(manager);
       const sessions = await manager.query(
-        `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE "userId"=$1 AND "uploadId"=$2 AND origin='owner' FOR UPDATE`,
-        [input.userId, input.uploadId],
+        `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE "userId"=$1 AND "uploadId"=$2 AND origin=$3 FOR UPDATE`,
+        [input.userId, input.uploadId, this.access ? "public" : "owner"],
       );
       if (sessions.length !== 1)
         throw new Error("Unique owned upload session required");
@@ -470,8 +633,17 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       await this.validateOwnerAndParent(
         manager,
         input.userId,
-        session.parentId,
+        session,
       );
+      if (this.access) {
+        const name = await allocateNamespaceName(
+          manager, input.userId, session.parentId, session.filename, "file",
+        );
+        if (name !== session.filename)
+          throw new ConflictException("Upload destination already exists");
+      }
+      // TypeORM query errors retain their parameters. Never surface the
+      // private temporary-ownership key through an exception or an API.
       const [row] = await manager.query(
         `INSERT INTO ssd_finalization_operations
         (id,"sessionId","userId","uploadId",filename,"parentId","totalSize","chunkSize","totalChunks","expectedSha256",binding)
@@ -489,7 +661,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
           input.expectedSha256,
           JSON.stringify(input.binding),
         ],
-      );
+      ).catch((error: unknown) => {
+        if (input.binding.temporaryOwnershipKey !== undefined)
+          throw new Error("SSD finalization reservation was not confirmed");
+        throw error;
+      });
       await manager.query(
         `INSERT INTO ssd_finalization_chunks ("operationId","chunkIndex","byteSize",sha256)
         SELECT $1,"chunkIndex","byteSize",sha256 FROM upload_chunks WHERE "sessionId"=$2`,
@@ -543,14 +719,16 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
   private async validateOwnerAndParent(
     manager: EntityManager,
     userId: number,
-    parentId: number | null,
-  ): Promise<{ storageUsed: string; storageQuota: string }> {
+    session: UploadSessionEntity,
+  ): Promise<void> {
     const [owner] = await manager.query(
       `SELECT "storageUsed","storageQuota","isActive" FROM users WHERE id=$1 FOR UPDATE`,
       [userId],
     );
     if (!owner || !owner.isActive)
       throw new Error("Finalization owner unavailable");
+    await this.authorize(manager, session, true);
+    const parentId = session.parentId;
     if (parentId !== null) {
       const [parent] = await manager.query(
         `SELECT "userId","isDeleted" FROM folders WHERE id=$1 FOR UPDATE`,
@@ -559,7 +737,6 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       if (!parent || parent.userId !== userId || parent.isDeleted)
         throw new Error("Finalization parent unavailable");
     }
-    return owner;
   }
 
   async commit(operationId: string): Promise<FileEntity> {
@@ -604,7 +781,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       await this.validateOwnerAndParent(
         manager,
         row.userId,
-        row.parentId,
+        session,
       );
       // The session reservation is already part of the shared accounting;
       // commit only transfers it into storageUsed, so the guard checks
@@ -624,12 +801,14 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
       const chosenName = await allocateNamespaceName(
         manager, row.userId, row.parentId, row.filename, "file",
       );
+      if (chosenName !== session.filename && !this.canFinalizeOwnerName(session))
+        throw new ConflictException("Upload destination already exists");
       const [{ id }]: Array<{ id: number }> = await manager.query(
         `SELECT nextval(pg_get_serial_sequence('files','id'))::int AS id`,
       );
       await manager.query(
-        `UPDATE ssd_finalization_operations SET state='committed',"fileId"=$2,"updatedAt"=now() WHERE id=$1`,
-        [operationId, id],
+        `UPDATE ssd_finalization_operations SET state='committed',"fileId"=$2,filename=$3,"updatedAt"=now() WHERE id=$1`,
+        [operationId, id, chosenName],
       );
       const [file] = await manager.query(
         `INSERT INTO files
@@ -657,6 +836,9 @@ export class PostgresSsdFinalizationStore implements RecoveryStore {
         `UPDATE upload_sessions SET status='completed',"updatedAt"=now() WHERE id=$1`,
         [row.sessionId],
       );
+      // Locks prevent revocation and moves, but a proof or link can still
+      // expire while waiting for namespace allocation or quota updates.
+      if (this.access) await this.authorize(manager, session, false);
       return Object.assign(new FileEntity(), file, {
         size: operation.totalSize,
       });

@@ -564,22 +564,173 @@ def check_host_disks(inventory, preflight):
                 + str(data))
 
 
-def assert_host_admission(answers, plan):
+
+def require_unused_upload_directory(preflight, data):
+    try:
+        data.lstat()
+    except FileNotFoundError:
+        return
+    raise preflight.Refusal('Каталог буфера загрузок уже существует')
+
+
+def upload_disk_spec(options):
+    mount, uuid, serial, min_bytes, min_inodes = options
+    require(all(re.fullmatch(r'[0-9]{1,20}', n) for n in (min_bytes, min_inodes)),
+            'Пороги свободного места и inode должны быть целыми числами')
+    return dict(mount=canonical_dir(mount, 'upload mount'), uuid=uuid, serial=serial,
+                min_free_bytes=int(min_bytes), min_free_inodes=int(min_inodes))
+
+
+def assess_upload_disk(preflight, inventory, plan, options):
+    """Only after check_host_disks confirms the future DB and file locations."""
+    require(os.path.samefile('/proc/self/ns/mnt', '/proc/1/ns/mnt'),
+            'Нужна проверка в пространстве монтирования хоста')
+    disk = upload_disk_spec(options)
+    binding = preflight.check_upload_mount(inventory, disk)
+    data = Path(binding['host_directory'])
+    require_unused_upload_directory(preflight, data)
+    targets = set(plan['dirs']) | set(plan['files']) | {plan['tls']['cert'], plan['tls']['key']}
+    for target in map(Path, targets):
+        require(target != data.parent and data.parent not in target.parents,
+                'Том буфера занят установкой')
+    usage = os.statvfs(data.parent)
+    print('Проверен том для загрузок. Свободно {} байт и {} inode.'.format(
+        usage.f_bavail * usage.f_frsize, usage.f_favail), file=sys.stderr)
+    return binding
+
+
+def add_upload_artifacts(plan, preflight, disk, binding):
+    """Prepare optional SSD artifacts after read-only host admission."""
+    from copy import deepcopy
+
+    result = deepcopy(plan)
+
+    require(type(disk) is dict and set(disk) == {
+        'mount', 'uuid', 'serial',
+        'min_free_bytes', 'min_free_inodes',
+    }, 'Неверный SSD disk spec')
+
+    require(type(binding) is dict and set(binding) == {
+        'host_directory', 'container_path', 'mount_source',
+        'filesystem_root', 'filesystem_type',
+    }, 'Неверный SSD binding')
+
+    require(binding['container_path'] == '/ssd'
+            and binding['filesystem_root']
+                == '/' + preflight.UPLOAD_DIRECTORY,
+            'Некорректная привязка SSD')
+
+    entry = {
+        **disk,
+        'data': binding['host_directory'],
+        'mount_source': binding['mount_source'],
+        'filesystem_type': binding['filesystem_type'],
+    }
+
+    override, gate = preflight.upload_configuration(entry)
+
+    files = result['files']
+    dirs = result['dirs']
+    inventory_path = ETC + '/host-disks.json'
+    inventory = json.loads(files[inventory_path]['content'])
+
+    require('upload' not in inventory,
+            'SSD уже присутствует в inventory')
+
+    require(len({
+        inventory['ssd']['uuid'],
+        inventory['hdd']['uuid'],
+        entry['uuid'],
+    }) == 3, 'Повторный UUID SSD')
+
+    root = Path(entry['mount'])
+    targets = set(dirs) | set(files) | {
+        result['tls']['cert'], result['tls']['key'],
+    }
+
+    require(not any(
+        Path(value) == root or root in Path(value).parents
+        for value in targets
+    ), 'Том SSD занят установкой')
+
+    data = entry['data']
+    marker = data + '/.homecloud-storage-identity'
+    override_path = ETC + '/upload-ssd.compose.json'
+    gate_path = ETC + '/startup-upload.gate'
+
+    require(not {data, marker, override_path, gate_path}
+            & targets, 'Конфликт артефактов SSD')
+
+    # Bind mode and UUID to the existing mandatory backend startup gate.
+    # The optional override cannot remove or change this authority.
+    backend_gate = files[ETC + '/startup-backend.gate']
+    require(backend_gate == {
+        'content': preflight.startup_gate_bytes(
+            'backend', inventory['hdd'], 1001, 65533).decode('utf-8'),
+        'mode': 0o644, 'owner': (0, 0),
+    }, 'Неверный исходный backend startup gate')
+    backend_gate['content'] = preflight.startup_gate_bytes(
+        'backend', inventory['hdd'], 1001, 65533,
+        upload_uuid=entry['uuid']).decode('utf-8')
+
+    inventory['upload'] = entry
+
+    files[inventory_path]['content'] = (
+        json.dumps(inventory, indent=2, ensure_ascii=False) + '\n'
+    )
+
+    dirs[data] = (0o700, (1001, 65533))
+
+    files[marker] = {
+        'content': preflight.UPLOAD_MARKER.decode('ascii'),
+        'mode': 0o600,
+        'owner': (1001, 65533),
+    }
+
+    files[override_path] = {
+        'content': json.dumps(override, indent=2) + '\n',
+        'mode': 0o600,
+        'owner': (0, 0),
+    }
+
+    files[gate_path] = {
+        'content': gate,
+        'mode': 0o644,
+        'owner': (0, 0),
+    }
+
+    return result
+
+def assert_host_admission(answers, plan, upload_disk=None, *, enable_upload_disk=None):
     """Read-only admission before any persistent artifact is created."""
     require(platform.system() == 'Linux'
             and platform.machine() == 'x86_64',
             'installation requires native Linux x86_64')
 
+    require(upload_disk is None or enable_upload_disk is None,
+            'Нельзя одновременно проверять и активировать SSD')
     assert_fresh_install(plan)
     check_trusted_parents(plan)
 
     preflight = load_host_preflight()
 
     try:
-        check_host_disks(disk_inventory(answers), preflight)
+        inventory = disk_inventory(answers)
+        check_host_disks(inventory, preflight)
+        options = enable_upload_disk if enable_upload_disk is not None else upload_disk
+        if options is not None:
+            binding = assess_upload_disk(preflight, inventory, plan, options)
+            if enable_upload_disk is not None:
+                plan = add_upload_artifacts(plan, preflight, upload_disk_spec(options), binding)
+                # The expanded plan must also pass admission before any writes.
+                assert_fresh_install(plan)
+                check_trusted_parents(plan)
+            else:
+                print('Буфер загрузок останется выключенным.', file=sys.stderr)
     except (preflight.Refusal, OSError, ValueError,
             KeyError, TypeError, subprocess.SubprocessError) as error:
         raise Refusal('host disk admission failed: ' + str(error))
+    return plan
 
 
 def assert_fresh_install(plan):
@@ -616,10 +767,11 @@ def assert_fresh_install(plan):
         )
 
 
-def write_file(path, content, mode, owner):
+def write_file(path, content, mode, owner, *, dir_fd=None):
     # Never truncate or replace an existing file, even after admission.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    descriptor = os.open(path, flags, mode)
+    descriptor = os.open(path, flags, mode) if dir_fd is None else os.open(
+        path, flags, mode, dir_fd=dir_fd)
 
     with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
         os.fchown(handle.fileno(), owner[0], owner[1])
@@ -629,6 +781,62 @@ def write_file(path, content, mode, owner):
         os.fsync(handle.fileno())
 
 
+def provision_upload_data(plan, inventory):
+    """Create only on the admitted filesystem, relative to a pinned mount FD.
+
+    Never recreate a disappeared mountpoint or enroll its underlying directory.
+    Any failure after installation reservation requires manual recovery.
+    """
+    preflight = load_host_preflight()
+    disk = inventory['upload']
+    data = disk['data']
+    marker = data + '/.homecloud-storage-identity'
+    mount_fd = data_fd = None
+    try:
+        preflight.upload_configuration(disk)
+        require(plan['dirs'][data] == (0o700, (1001, 65533)), 'Неверный SSD каталог')
+        item = plan['files'][marker]
+        require(item == {'content': preflight.UPLOAD_MARKER.decode('ascii'),
+                         'mode': 0o600, 'owner': (1001, 65533)},
+                'Неверный SSD marker plan')
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        mount_fd = os.open(disk['mount'], flags)
+        # Requalify after opening, before any SSD pathname write.
+        binding = preflight.check_upload_mount(inventory, disk)
+        require(binding == {'host_directory': data, 'container_path': '/ssd',
+                            'mount_source': disk['mount_source'],
+                            'filesystem_root': '/' + preflight.UPLOAD_DIRECTORY,
+                            'filesystem_type': disk['filesystem_type']},
+                'Привязка SSD изменилась перед созданием')
+        block = os.stat(disk['mount_source'])
+        pinned = os.fstat(mount_fd)
+        require(stat.S_ISBLK(block.st_mode) and pinned.st_dev == block.st_rdev
+                and os.path.samestat(pinned, Path(disk['mount']).lstat()),
+                'SSD mount изменился перед созданием')
+        os.mkdir(preflight.UPLOAD_DIRECTORY, 0o700, dir_fd=mount_fd)
+        data_fd = os.open(preflight.UPLOAD_DIRECTORY, flags, dir_fd=mount_fd)
+        require(os.fstat(data_fd).st_dev == pinned.st_dev,
+                'SSD каталог на другой файловой системе')
+        os.fchown(data_fd, 1001, 65533)
+        os.fchmod(data_fd, 0o700)
+        write_file('.homecloud-storage-identity', item['content'], item['mode'],
+                   item['owner'], dir_fd=data_fd)
+        os.fsync(data_fd)
+        os.fsync(mount_fd)
+        require(os.path.samestat(os.fstat(data_fd), Path(data).lstat())
+                and os.path.samestat(pinned, Path(disk['mount']).lstat()),
+                'SSD mount изменился после создания')
+        return data, marker
+    except (preflight.Refusal, OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError) as error:
+        raise Refusal('SSD preparation failed; manual review required: ' + str(error))
+    finally:
+        if data_fd is not None:
+            os.close(data_fd)
+        if mount_fd is not None:
+            os.close(mount_fd)
+
+
 def apply_plan(plan):
     created = []
 
@@ -636,6 +844,9 @@ def apply_plan(plan):
     assert_fresh_install(plan)
 
     require(ETC in plan['dirs'], 'missing installation admission directory')
+    inventory_item = plan['files'].get(ETC + '/host-disks.json')
+    inventory = json.loads(inventory_item['content']) if inventory_item is not None else {}
+    upload_data = upload_marker = None
 
     try:
         # Atomic reservation. A second installer cannot acquire it.
@@ -646,8 +857,12 @@ def apply_plan(plan):
         os.chmod(ETC, mode)
         created.append(ETC)
 
+        if 'upload' in inventory:
+            upload_data, upload_marker = provision_upload_data(plan, inventory)
+            created.extend((upload_data, upload_marker))
+
         for path, (mode, owner) in sorted(plan['dirs'].items()):
-            if path == ETC:
+            if path in (ETC, upload_data):
                 continue
 
             # Existing ancestors are not chmod/chown targets.
@@ -660,6 +875,8 @@ def apply_plan(plan):
             created.append(path)
 
         for path, item in plan['files'].items():
+            if path == upload_marker:
+                continue
             parent = os.path.dirname(path)
 
             if parent and not os.path.isdir(parent):
@@ -757,19 +974,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--answers', required=True, help='JSON answers file')
     parser.add_argument('--mode', choices=('plan', 'apply'), required=True)
+    upload = parser.add_mutually_exclusive_group()
+    upload.add_argument('--check-upload-ssd', nargs=5, action='append',
+                        metavar=('MOUNT', 'UUID', 'SERIAL', 'MIN_BYTES', 'MIN_INODES'),
+                        help='Проверить отдельный том без активации до записи конфигурации')
+    upload.add_argument('--enable-upload-ssd', nargs=5, action='append',
+                        metavar=('MOUNT', 'UUID', 'SERIAL', 'MIN_BYTES', 'MIN_INODES'),
+                        help='Подготовить и явно активировать отдельный том при новой установке')
     args = parser.parse_args()
     try:
+        for options in (args.check_upload_ssd, args.enable_upload_ssd):
+            require(options is None or len(options) == 1, 'Повтор параметра SSD')
+        check_disk = args.check_upload_ssd[0] if args.check_upload_ssd else None
+        enable_disk = args.enable_upload_ssd[0] if args.enable_upload_ssd else None
         with open(args.answers, 'r', encoding='utf-8') as handle:
             answers = json.load(handle)
         plan = build(answers)
         if args.mode == 'plan':
+            require(check_disk is None and enable_disk is None, 'Проверка или активация тома требует --mode apply')
             print(json.dumps(redact_plan(plan), indent=2, sort_keys=True))
         else:
             if os.geteuid() != 0:
                 raise Refusal('apply требует root')
             assert_install_identity(
                 answers, Path(__file__).resolve().parents[2])
-            assert_host_admission(answers, plan)
+            plan = assert_host_admission(answers, plan, check_disk, enable_upload_disk=enable_disk)
             apply_plan(plan)
             create_tls(plan['tls'])
             print(json.dumps({'format': FORMAT, 'status': 'APPLIED',

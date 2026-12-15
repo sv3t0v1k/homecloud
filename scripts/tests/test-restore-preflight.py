@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CORE = 'users files folders share_links upload_sessions refresh_tokens migrations'
 COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations'
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
-CURRENT = PREVIEW + ' viewer_capabilities'
+VIEWER = PREVIEW + ' viewer_capabilities'
+CURRENT = VIEWER + ' public_share_appearance'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -27,24 +28,33 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 38:
-    raise AssertionError('Expected 38 source migrations')
-if MIGRATIONS[-8] != '1792831300000:FileCopyAdmission1792831300000':
+if len(MIGRATIONS) != 43 or MIGRATIONS[-2:] != [
+    "1792832400000:PublicShareAppearance1792832400000",
+    "1792832500000:FinalizeOwnerSsdFilename1792832500000",
+]:
+    raise AssertionError("Expected cover and SSD final filename after 41 source migrations")
+if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
     raise AssertionError('Unexpected copy migration')
-if MIGRATIONS[-7] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
+if MIGRATIONS[31] != '1792831400000:AddUserRolesAndSessionVersion1792831400000':
     raise AssertionError('Unexpected administrative users migration')
-if MIGRATIONS[-6] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
+if MIGRATIONS[32] != '1792831500000:RevokeLegacyRefreshTokens1792831500000':
     raise AssertionError('Unexpected session migration')
-if MIGRATIONS[-5] != '1792831600000:NormalizeUserEmails1792831600000':
+if MIGRATIONS[33] != '1792831600000:NormalizeUserEmails1792831600000':
     raise AssertionError('Unexpected email migration')
-if MIGRATIONS[-4] != '1792831700000:UserDeletionCleanup1792831700000':
+if MIGRATIONS[34] != '1792831700000:UserDeletionCleanup1792831700000':
     raise AssertionError('Unexpected user deletion migration')
-if MIGRATIONS[-3] != '1792831800000:PreviewContentIdentity1792831800000':
+if MIGRATIONS[35] != '1792831800000:PreviewContentIdentity1792831800000':
     raise AssertionError('Unexpected preview identity migration')
-if MIGRATIONS[-2] != '1792831900000:CreateViewerCapabilities1792831900000':
+if MIGRATIONS[36] != '1792831900000:CreateViewerCapabilities1792831900000':
     raise AssertionError('Unexpected viewer capability migration')
-if MIGRATIONS[-1] != '1792832000000:BindViewerAuthFamilies1792832000000':
+if MIGRATIONS[37] != '1792832000000:BindViewerAuthFamilies1792832000000':
     raise AssertionError('Unexpected viewer auth-family migration')
+if MIGRATIONS[38] != '1792832100000:EnableSsdUploadBinding1792832100000':
+    raise AssertionError('Unexpected SSD upload binding migration')
+if MIGRATIONS[39] != '1792832200000:EnablePublicSsdUploadBinding1792832200000':
+    raise AssertionError('Unexpected public SSD upload binding migration')
+if MIGRATIONS[40] != '1792832300000:CancelPublicSsdFinalization1792832300000':
+    raise AssertionError('Unexpected public SSD cancellation migration')
 
 PREVIEW_CATALOG = 'columns:5:9d2ea79030765c18eb1ca2aff649a01a21e8527b44adb3d277f78bdd5903a215\nfunctions:3:42ba0214ed2269b8282a56c88d151a2fdb6ce05d76c5bed8147c626c9eca248a\ntriggers:6:806b97a9d0d89b3c3e55902c0d3cbcb4b4f7b80c980972d7a6e99039f308b096'
 
@@ -54,19 +64,20 @@ def inventory(rows):
         [row.split(':', 1) for row in rows],
     ])
 
-COPY_MIGRATIONS = MIGRATIONS[:-7]
-ADMIN_MIGRATIONS = MIGRATIONS[:-6]
-SESSION_MIGRATIONS = MIGRATIONS[:-5]
+COPY_MIGRATIONS = MIGRATIONS[:31]
+ADMIN_MIGRATIONS = MIGRATIONS[:32]
+SESSION_MIGRATIONS = MIGRATIONS[:33]
 
 class RestorePreflight(unittest.TestCase):
     def run_fixture(self, tables=None, replay_fail=False, pending_fail=False,
                     destructive=False, final_rc=0, ownership_fail=False,
                     migration_fail=False, columns_fail=False, backend_volumes=False,
                     legacy_copy=False, legacy_admin=False, legacy_session=False,
-                    legacy_preview=False, legacy_viewer=False,
+                    legacy_preview=False, legacy_viewer=False, legacy_bound_viewer=False,
+                    missing_ssd_migration=False,
                     preview_catalog_fail=False, viewer_reset_fail=False):
         if tables is None:
-            tables = PREVIEW if legacy_preview else CURRENT
+            tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else CURRENT
         source = (ROOT / 'scripts/restore.sh').read_text()
         start = source.index('# The dump is SQL, not a list of table names.')
         end = source.index('# Security: scan a storage', start)
@@ -85,7 +96,8 @@ class RestorePreflight(unittest.TestCase):
                        TEST_SCRIPT_DIR=str(ROOT / 'scripts'),
                        TEST_TABLES=(COPY_CURRENT if legacy_copy or legacy_admin or
                                     legacy_session else tables),
-                       TEST_MIGRATIONS=inventory(MIGRATIONS), TEST_CURRENT=CURRENT,
+                       TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
+                       TEST_CURRENT=CURRENT,
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
                        TEST_VIEWER_RESET_FAIL=str(int(viewer_reset_fail)),
@@ -93,8 +105,9 @@ class RestorePreflight(unittest.TestCase):
                            COPY_MIGRATIONS if legacy_copy else
                            ADMIN_MIGRATIONS if legacy_admin else
                            SESSION_MIGRATIONS if legacy_session else
-                           MIGRATIONS[:-3] if legacy_preview else
-                           MIGRATIONS[:-1] if legacy_viewer else MIGRATIONS
+                           MIGRATIONS[:35] if legacy_preview else
+                           MIGRATIONS[:37] if legacy_viewer else
+                           MIGRATIONS[:38] if legacy_bound_viewer else MIGRATIONS
                        ),
                        TEST_REPLAY_FAIL=str(int(replay_fail)), TEST_PENDING_FAIL=str(int(pending_fail)),
                        TEST_OWNERSHIP_FAIL=str(int(ownership_fail)), TEST_MIGRATION_FAIL=str(int(migration_fail)),
@@ -154,6 +167,8 @@ docker() {
         *"WHERE false"*) [ "$TEST_COLUMNS_FAIL" = 0 ] || return 10 ;;
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
+        *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
+        *"Exact SSD final filename guard"*) printf 't\n' ;;
         *"pg_catalog.pg_attribute"*"public.viewer_capabilities"*) printf 't\n' ;;
         *"SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)"*) printf 't\n' ;;
         *'UPDATE public.refresh_tokens SET "authFamilyId" = NULL'*)
@@ -237,6 +252,20 @@ docker() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(call.startswith('run ') for call in calls))
         self.assert_no_production_changes(calls)
+
+    def test_bound_viewer_schema_must_reach_ssd_binding_in_isolation(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                result, calls = self.run_fixture(
+                    legacy_bound_viewer=True, missing_ssd_migration=missing,
+                )
+                self.assertTrue(any(call.startswith('run ') for call in calls))
+                if missing:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('migration set differs', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_no_production_changes(calls)
 
     def test_damaged_preview_catalog_blocks_before_production(self):
         result, calls = self.run_fixture(
