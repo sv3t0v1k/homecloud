@@ -9620,6 +9620,19 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         self.assertEqual(finalize.call_count, 2)
         self.assertEqual(finalize.call_args.args[3], entry)
 
+    def test_ssd_database_diagnostics_are_fixed_and_preserve_original_error(self):
+        import io
+        from contextlib import redirect_stderr
+        failure = RuntimeError('private argv or path')
+        for code in ('DISARM_DB', 'STOP_REPLY', 'POST_STOP_VERIFY', 'PREPARE_DB', 'BIND_START_DB'):
+            with self.subTest(stage=code):
+                captured = io.StringIO()
+                with redirect_stderr(captured), self.assertRaises(RuntimeError) as raised:
+                    with worker.ssd_database_stage(code):
+                        raise failure
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(captured.getvalue(), 'SSD_DATABASE_STAGE_FAILED ' + code + '\n')
+
     def test_original_ssd_database_stop_is_exact_and_replay_safe(self):
         self.directory.parent.chmod(0o700)
         entry = dict(self.prepare_forward_journal(), step='DATABASE')
