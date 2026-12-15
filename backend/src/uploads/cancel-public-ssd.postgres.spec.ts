@@ -113,7 +113,9 @@ postgres("Public SSD cancellation guards", () => {
       `UPDATE ssd_finalization_operations SET filename='renamed-later.bin' WHERE id=$1`,
       [operation],
     )).rejects.toThrow("Finalization bindings are immutable");
+    await moveToOwnerFilenameRollbackBoundary();
     await expect(db.undoLastMigration()).rejects.toThrow("Pending renamed SSD finalizations prevent rollback");
+    expect(await newestMigration()).toBe("FinalizeOwnerSsdFilename1792832500000");
     await store.finishCleanup(operation);
     const clean = await store.lookup(operation);
     expect(clean.operation.cleanupState).toBe("cleaned");
@@ -138,19 +140,23 @@ postgres("Public SSD cancellation guards", () => {
     )).rejects.toThrow("Finalization bindings are immutable");
   });
 
+  async function newestMigration(): Promise<string | undefined> {
+    return (await db.query('SELECT name FROM migrations ORDER BY "timestamp" DESC LIMIT 1'))[0]?.name;
+  }
+
+  async function moveToOwnerFilenameRollbackBoundary() {
+    expect(await newestMigration()).toBe("PublicFolderShowcase1792832600000");
+    await db.undoLastMigration();
+    expect(await newestMigration()).toBe("FinalizeOwnerSsdFilename1792832500000");
+  }
+
   async function moveToCancellationRollbackBoundary() {
-    const newest = async () => (await db.query(
-      'SELECT name FROM migrations ORDER BY "timestamp" DESC LIMIT 1',
-    ))[0]?.name;
-    // These cases test the down() of cancellation, not the unrelated cover
-    // migration now installed after it. Use TypeORM's real rollback sequence.
-    expect(await newest()).toBe("PublicFolderShowcase1792832600000");
+    // Exercise TypeORM's real down() sequence until cancellation is latest.
+    await moveToOwnerFilenameRollbackBoundary();
     await db.undoLastMigration();
-    expect(await newest()).toBe("FinalizeOwnerSsdFilename1792832500000");
+    expect(await newestMigration()).toBe("PublicShareAppearance1792832400000");
     await db.undoLastMigration();
-    expect(await newest()).toBe("PublicShareAppearance1792832400000");
-    await db.undoLastMigration();
-    expect(await newest()).toBe("CancelPublicSsdFinalization1792832300000");
+    expect(await newestMigration()).toBe("CancelPublicSsdFinalization1792832300000");
   }
 
   const revoke = () => db.query('UPDATE share_links SET "isActive"=false WHERE id=1');
