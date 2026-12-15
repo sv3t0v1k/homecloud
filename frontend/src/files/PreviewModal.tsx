@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type TouchEvent as ReactTouchEvent } from 'react'
 
 import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
@@ -48,6 +48,8 @@ type PreviewState =
 const MIN_ZOOM = 0.2
 const MAX_ZOOM = 5
 const ZOOM_STEP = 1.25
+const FILMSTRIP_SIZE = 7
+const SWIPE_THRESHOLD = 48
 
 export function PreviewModal({
   file,
@@ -78,6 +80,9 @@ export function PreviewModal({
     left: number
     top: number
   } | null>(null)
+  const swipeRef = useRef<{ id: number; x: number; y: number } | null>(null)
+  const filmstripRef = useRef<HTMLDivElement>(null)
+  const activeFrameRef = useRef<HTMLButtonElement>(null)
   const previewRequest = useRef<AbortController | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
   const zoomSurfaceRef = useRef<HTMLDivElement>(null)
@@ -93,6 +98,26 @@ export function PreviewModal({
   const index = siblings ? siblings.findIndex((item) => item.id === currentId) : -1
   const canNavigatePrev = index > 0
   const canNavigateNext = siblings !== undefined && index >= 0 && index < siblings.length - 1
+
+  const filmstripStart = siblings && index >= 0
+    ? Math.max(0, Math.min(index - Math.floor(FILMSTRIP_SIZE / 2), siblings.length - FILMSTRIP_SIZE))
+    : 0
+  const frames = siblings && siblings.length > 1 && index >= 0
+    ? siblings.slice(filmstripStart, filmstripStart + FILMSTRIP_SIZE)
+    : []
+
+  useLayoutEffect(() => {
+    const rail = filmstripRef.current
+    const activeFrame = activeFrameRef.current
+    if (!rail || !activeFrame) return
+
+    // Scroll the strip only; do not scroll the dialog or the underlying folder.
+    const frame = activeFrame.getBoundingClientRect()
+    const bounds = rail.getBoundingClientRect()
+    const inset = 4
+    if (frame.left < bounds.left + inset) rail.scrollLeft += frame.left - bounds.left - inset
+    else if (frame.right > bounds.right - inset) rail.scrollLeft += frame.right - bounds.right + inset
+  }, [index, siblings])
 
   const waitingForImage =
     state.status === 'ready' &&
@@ -159,7 +184,7 @@ export function PreviewModal({
   }
 
   function navigate(step: number) {
-    if (closingAnimation.current || !siblings || index < 0) return
+    if (closingAnimation.current || !siblings || index < 0 || step === 0) return
     const target = siblings[index + step]
     if (target) {
       downloadRequest.current?.abort()
@@ -270,6 +295,34 @@ export function PreviewModal({
     Boolean(state.imageUrl) &&
     Boolean(state.imageLoaded)
 
+  const cinemaExpanded = expanded && (originalImage ||
+    (state.status === 'loading' && isImageCandidate(current)))
+  const swipeEnabled = showZoomToolbar && zoom === null && (canNavigatePrev || canNavigateNext)
+
+  function allowsSwipe(surface: HTMLDivElement) {
+    return swipeEnabled && (window.visualViewport?.scale ?? 1) === 1 && imageFits(surface)
+  }
+
+  function startSwipe(event: ReactTouchEvent<HTMLDivElement>) {
+    const touch = event.touches[0]
+    swipeRef.current = event.touches.length === 1 && allowsSwipe(event.currentTarget)
+      ? { id: touch.identifier, x: touch.clientX, y: touch.clientY }
+      : null
+  }
+
+  function finishSwipe(event: ReactTouchEvent<HTMLDivElement>) {
+    const start = swipeRef.current
+    swipeRef.current = null
+    if (!start || event.touches.length !== 0 || !allowsSwipe(event.currentTarget)) return
+    const touch = Array.from(event.changedTouches).find(({ identifier }) => identifier === start.id)
+    if (!touch) return
+    const dx = touch.clientX - start.x
+    const dy = touch.clientY - start.y
+    if (Math.abs(dx) >= SWIPE_THRESHOLD && Math.abs(dx) >= Math.abs(dy) * 1.5) {
+      navigate(dx < 0 ? 1 : -1)
+    }
+  }
+
   // Листание стрелками ловим на документе: после навигации кнопка может стать
   // disabled и потерять фокус, поэтому keydown на оверлее не сработает.
   useEffect(() => {
@@ -362,6 +415,7 @@ export function PreviewModal({
     setZoom(null)
     setViewport({ width: 0, height: 0 })
     panRef.current = null
+    swipeRef.current = null
 
     const fail = (error: unknown) => {
       if (!stale()) setState(previewFailure(error))
@@ -588,7 +642,8 @@ export function PreviewModal({
         data-original-image={originalImage ? 'true' : undefined}
         data-original-pdf={originalPdf ? 'true' : undefined}
         data-original-media={originalMedia ? 'true' : undefined}
-        data-viewer-expanded={(originalImage || originalPdf || mediaKind === 'video') && expanded ? 'true' : undefined}
+        data-cinema-expanded={cinemaExpanded ? 'true' : undefined}
+        data-viewer-expanded={cinemaExpanded || (originalPdf || mediaKind === 'video') && expanded ? 'true' : undefined}
         data-preview-image={
           current.mimeType?.startsWith('image/') ||
           current.mimeType?.startsWith('video/') ||
@@ -722,6 +777,10 @@ export function PreviewModal({
             className="preview-zoom-surface"
             ref={zoomSurfaceRef}
             data-zoomed={zoom !== null ? 'true' : undefined}
+            data-swipe-enabled={swipeEnabled ? 'true' : undefined}
+            onTouchStart={startSwipe}
+            onTouchEnd={finishSwipe}
+            onTouchCancel={() => { swipeRef.current = null }}
             role="region"
             aria-label="Область просмотра изображения"
             tabIndex={showZoomToolbar ? 0 : -1}
@@ -863,9 +922,40 @@ export function PreviewModal({
         ) : null}
         {downloadError ? <p className="alert alert--danger" role="alert">{downloadError}</p> : null}
         </div>
+        {frames.length > 0 ? (
+          <div className="preview-filmstrip" aria-label="Лента кадров" ref={filmstripRef} role="group">
+            {frames.map((frame, offset) => {
+              const frameIndex = filmstripStart + offset
+              const isCurrent = frameIndex === index
+              const title = isCurrent ? current.name : frame.name
+              return (
+                <button
+                  aria-current={isCurrent ? 'true' : undefined}
+                  aria-label={`${frameIndex + 1}. ${title}`}
+                  className="preview-filmstrip-frame"
+                  key={frame.id}
+                  ref={isCurrent ? activeFrameRef : undefined}
+                  onClick={() => navigate(frameIndex - index)}
+                  title={title}
+                  type="button"
+                >
+                  <span className="preview-filmstrip-mark" aria-hidden="true">
+                    <Icon name={isImageCandidate(frame) ? 'image' : 'file'} width={15} height={15} />
+                    {String(frameIndex + 1).padStart(2, '0')}
+                  </span>
+                  <span className="preview-filmstrip-name">{title}</span>
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
       </div>
     </div>
   )
+}
+
+function imageFits(surface: HTMLDivElement): boolean {
+  return surface.scrollWidth <= surface.clientWidth && surface.scrollHeight <= surface.clientHeight
 }
 
 function isImageCandidate(file: PreviewFile): boolean {

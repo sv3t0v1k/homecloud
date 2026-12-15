@@ -4,6 +4,7 @@ export interface ShareTarget {
   fileId: number
   name: string
   isFolder: boolean
+  folderId?: number
 }
 
 export interface OwnerShare {
@@ -29,6 +30,9 @@ export interface CreateShareInput {
   expiresInDays?: number
   maxDownloads?: number
   coverImage?: string
+  showcase?: boolean
+  showcaseIntro?: string
+  showcaseFeaturedFileId?: number
 }
 
 export type ShareCoverPreset = 'bay' | 'night-city' | 'graphite'

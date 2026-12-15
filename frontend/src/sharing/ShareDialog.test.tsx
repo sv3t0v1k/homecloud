@@ -200,6 +200,37 @@ describe('ShareDialog', () => {
     expect(trigger).toHaveFocus()
   })
 
+  it('sends an opt-in showcase with a file from the actual folder, not the mirror ID', async () => {
+    const payloads: unknown[] = []
+    const folderIds: unknown[] = []
+    apiClient.defaults.adapter = async (config) => {
+      if (config.method === 'get') {
+        if (config.url === '/files') {
+          folderIds.push(config.params.parentId)
+          return ok(config, [{ id: 17, name: 'Проект.pdf' }])
+        }
+        return ok(config, [])
+      }
+      payloads.push(JSON.parse(String(config.data)))
+      return ok(config, share(6, 'folder-token', 91, true))
+    }
+    const target = { fileId: 91, folderId: 5, name: 'Docs', isFolder: true }
+    render(<ShareDialog onClose={() => undefined} target={target} />)
+    const user = userEvent.setup()
+    const mode = await screen.findByRole('combobox', { name: 'Оформление ссылки' })
+    expect(mode).toHaveValue('list')
+    expect(folderIds).toEqual([])
+    await user.selectOptions(mode, 'showcase')
+    await user.type(screen.getByLabelText('Вступление (необязательно)'), '  Наш проект  ')
+    await screen.findByRole('option', { name: 'Проект.pdf' })
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Главный файл (необязательно)' }), '17')
+    await user.click(screen.getByRole('button', { name: 'Создать ссылку' }))
+    await screen.findByText('Ссылка создана.')
+    expect(folderIds).toEqual([5])
+    expect(payloads).toEqual([{ fileId: 91, isFolder: true, allowUpload: false, expiresInDays: 7,
+      showcase: true, showcaseIntro: 'Наш проект', showcaseFeaturedFileId: 17 }])
+  })
+
   it('creates a folder share with the mirror file id', async () => {
     let payload: unknown
     apiClient.defaults.adapter = async (config) => {

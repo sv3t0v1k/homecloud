@@ -12,6 +12,23 @@ beforeEach(() => { vi.mocked(api.getPublicShare).mockResolvedValue({ fileId: 1, 
 afterEach(() => { cleanup(); vi.resetAllMocks() })
 const tinyCover = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR4nGNcsC+VgRTARJLqUQ2jGoaUBgCWQAHjbTLYFQAAAABJRU5ErkJggg=='
 describe('PublicSharePage', () => {
+  it('shows plain-text showcase only after unlocking and downloads the featured file with existing admission', async () => {
+    const presentation = { systemCover: 'bay' as const, showcase: {
+      intro: '<strong>Про наш проект</strong>', featuredFile: { id: 17, name: 'Проект.pdf' },
+    } }
+    vi.mocked(api.getPublicShare).mockResolvedValue({ fileId: 1, isFolder: true, requiresPassword: true, expiresAt: null, presentation })
+    vi.mocked(api.verifyPublicShare).mockResolvedValue({ success: true, presentation })
+    vi.mocked(api.getSharedChildren).mockResolvedValue({ parentId: 5, items: [], offset: 0, limit: 50, hasMore: false })
+    page()
+    await userEvent.type(await screen.findByLabelText('Пароль ссылки'), 'secret')
+    expect(screen.queryByText(/Про наш проект/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Скачать главное/ })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Открыть доступ' }))
+    expect(await screen.findByText('<strong>Про наш проект</strong>')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: /Скачать главное: Проект.pdf/ }))
+    expect(api.downloadPublicShare).toHaveBeenCalledWith('token', 'secret', 17, 'Проект.pdf', expect.any(AbortSignal))
+    expect(screen.getByRole('button', { name: 'Скачать всю общую папку ZIP' })).toBeInTheDocument()
+  })
   it('uses the bay for a legacy authorized link and a graphite cover for unavailable links', async () => {
     vi.mocked(api.getPublicShare).mockResolvedValueOnce({ fileId: 1, isFolder: false, requiresPassword: false, expiresAt: null })
       .mockRejectedValueOnce(new ApiError('internal', 'unknown', 404))

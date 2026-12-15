@@ -450,7 +450,7 @@ function SearchPageContent({
           ...(result.kind === 'file' ? {
             mimeType: result.item.mimeType,
             updatedAt: result.item.updatedAt,
-          } : {}),
+          } : { folderId: result.item.id }),
         }) },
       ]} />
       {path?.result.kind === result.kind && path.result.item.id === result.item.id ? locationPanel() : null}

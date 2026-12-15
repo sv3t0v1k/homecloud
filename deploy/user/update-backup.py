@@ -8,10 +8,12 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 BACKUP_ID = re.compile(r'[0-9]{8}_[0-9]{6}_[a-f0-9]{8}\Z')
@@ -23,6 +25,11 @@ CAPTURE_FORMAT = 'homecloud-update-capture-v2'
 SSD_CHECKPOINT_HANDOFF = 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'
 SSD_SIGNED_POLICY_HANDOFF = '__homecloud_signed_recovery_config__'
 SSD_CHECKPOINT_TRANSACTION = 'fenced-sql-and-journal-v1'
+SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
+SSD_DRAIN_FD_ENV = 'HOMECLOUD_SSD_DRAIN_FD'
+SSD_DRAIN_PHASES = (
+    (b'I', 'before-intent'), (b'S', 'before-stop'), (b'F', 'writers-fenced'),
+)
 SSD_INTENT_FILE = 'ssd-checkpoint.intent.json'
 SSD_RECEIPT_FILE = 'ssd-checkpoint.json'
 SSD_INTENT_FORMAT = 'homecloud-update-ssd-intent-v1'
@@ -275,7 +282,54 @@ def recovery_timeout(directory):
     )
 
 
-def run_helper_process(args, *, timeout, **kwargs):
+@contextmanager
+def open_ssd_drain_channel(notify):
+    require(callable(notify), 'invalid SSD drain checkpoint callback')
+    left, right = socket.socketpair()
+    with left, right:
+        yield left, right, notify
+
+
+def check_ssd_drain_peer(endpoint, notify, deadline):
+    for expected, phase in SSD_DRAIN_PHASES:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('SSD drain helper deadline expired')
+        endpoint.settimeout(min(120, left))
+        require(endpoint.recv(1) == expected, 'invalid SSD drain checkpoint phase')
+        notify(phase)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('SSD drain callback deadline expired')
+        endpoint.settimeout(min(5, left))
+        endpoint.sendall(expected)
+
+
+@contextmanager
+def receive_ssd_drain_channel(raw, inherited_fds):
+    require(isinstance(raw, str) and re.fullmatch(r'[0-9]{1,9}', raw),
+            'invalid SSD drain descriptor')
+    fd = int(raw)
+    require(fd > 2 and fd not in inherited_fds
+            and stat.S_ISSOCK(os.fstat(fd).st_mode),
+            'invalid SSD drain descriptor authority')
+    with socket.socket(fileno=fd) as peer:
+        require(peer.family == socket.AF_UNIX and peer.type == socket.SOCK_STREAM,
+                'invalid SSD drain socket')
+        peer.set_inheritable(False)
+        phases = iter(SSD_DRAIN_PHASES)
+
+        def request(phase):
+            token, expected = next(phases, (None, None))
+            require(token is not None and phase == expected, 'unexpected SSD drain phase')
+            peer.settimeout(15)
+            peer.sendall(token)
+            require(peer.recv(1) == token, 'SSD drain permission withheld')
+
+        yield request
+
+
+def run_helper_process(args, *, timeout, drain_channel=None, **kwargs):
     """Bound the helper and its host-side subprocess group."""
 
     process = subprocess.Popen(
@@ -289,6 +343,13 @@ def run_helper_process(args, *, timeout, **kwargs):
             pass
 
     try:
+        if drain_channel is not None:
+            parent, child, notify = drain_channel
+            child.close()
+            deadline = time.monotonic() + timeout
+            check_ssd_drain_peer(parent, notify, deadline)
+            parent.close()
+            timeout = max(0, deadline - time.monotonic())
         output, errors = process.communicate(timeout=timeout)
 
         if process.returncode:
@@ -310,7 +371,7 @@ def run_helper_process(args, *, timeout, **kwargs):
             process.stderr.close()
 
 
-def capture_active(storage, root, inherited_fds, environment, directory):
+def capture_active(storage, root, inherited_fds, environment, directory, *, drain_handoff=None):
     require(not any(directory.iterdir()), 'checkpoint destination must be empty')
     identity = environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
     operation_id = secrets.token_hex(32)
@@ -343,6 +404,9 @@ def capture_active(storage, root, inherited_fds, environment, directory):
         write_control(directory, record, CAPTURE_FILE)
 
     options = {} if upload_plan is None else {'upload_plan': upload_plan}
+    if drain_handoff is not None:
+        require(upload_plan is not None, 'SSD drain requires qualified checkpoint upload plan')
+        options['drain_handoff'] = drain_handoff
     with storage.release_backup_window(
         restart=False,
         before_stop=record_capture,
@@ -739,7 +803,7 @@ def recover_active(storage, environment, directory):
         }
 
 
-def run_helper(action, config, inherited_fds, environment, directory):
+def run_helper(action, config, inherited_fds, environment, directory, *, drain_handoff=None):
     ssd = SSD_CHECKPOINT_HANDOFF in environment
     require(not ssd or action == 'capture',
             'SSD checkpoint cannot use legacy recovery')
@@ -769,12 +833,20 @@ def run_helper(action, config, inherited_fds, environment, directory):
     else:
         helper_timeout = recovery_timeout(directory)
 
-    process = run_helper_process(
-        ['/usr/bin/python3', '-I', '-B', '-S', str(code / 'deploy/user/update-backup.py'), action],
-        cwd=root, env=child_env,
-        pass_fds=tuple(inherited_fds), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=helper_timeout,
-    )
+    require(SSD_DRAIN_FD_ENV not in environment, 'unexpected SSD drain descriptor')
+    args = ['/usr/bin/python3', '-I', '-B', '-S', str(code / 'deploy/user/update-backup.py'), action]
+    options = dict(cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                   stderr=subprocess.PIPE, timeout=helper_timeout)
+    if drain_handoff is None:
+        process = run_helper_process(
+            args, env=child_env, pass_fds=tuple(inherited_fds), **options)
+    else:
+        require(ssd and action == 'capture', 'SSD drain requires owned checkpoint capture')
+        with open_ssd_drain_channel(drain_handoff) as channel:
+            fd = channel[1].fileno()
+            process = run_helper_process(
+                args, env={**child_env, SSD_DRAIN_FD_ENV: str(fd)},
+                pass_fds=(*inherited_fds, fd), drain_channel=channel, **options)
     require(process.returncode == 0 and len(process.stdout) <= 4096, 'checkpoint helper failed')
     if ssd:
         intent, _ = read_ssd_record(directory, SSD_INTENT_FILE)
@@ -792,8 +864,9 @@ def run_helper(action, config, inherited_fds, environment, directory):
                          allow_incomplete=action == 'recover')
 
 
-def capture(config, inherited_fds, environment, directory):
-    return run_helper('capture', config, inherited_fds, environment, directory)
+def capture(config, inherited_fds, environment, directory, *, drain_handoff=None):
+    return run_helper('capture', config, inherited_fds, environment, directory,
+                      drain_handoff=drain_handoff)
 
 
 def recover(config, inherited_fds, environment, directory):
@@ -812,8 +885,16 @@ def main():
     environment = {**os.environ, **recovery_config.load_config()}
     directory = Path(environment['HOMECLOUD_UPDATE_CHECKPOINT_DIR'])
     require(str(directory) == environment['BACKUP_DIR'], 'checkpoint destination mismatch')
+    drain_fd = environment.pop(SSD_DRAIN_FD_ENV, None)
+    os.environ.pop(SSD_DRAIN_FD_ENV, None)
     os.environ.update(environment)
-    if sys.argv[1] == 'recover':
+    if drain_fd is not None:
+        require(sys.argv[1] == 'capture' and SSD_CHECKPOINT_HANDOFF in environment,
+                'drain descriptor outside SSD capture')
+        with receive_ssd_drain_channel(drain_fd, inherited_fds) as notify:
+            receipt = capture_active(recovery_storage, root, inherited_fds, environment, directory,
+                                     drain_handoff=notify)
+    elif sys.argv[1] == 'recover':
         receipt = recover_active(recovery_storage, environment, directory)
     else:
         receipt = capture_active(recovery_storage, root, inherited_fds, environment, directory)

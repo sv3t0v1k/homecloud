@@ -110,7 +110,7 @@ describe('queue ETA', () => {
     const waiting = { ...second, id: 'c', state: 'queued' as const }
     expect(eta.update([first, second], 0)).toBeNull()
     const active = [{ ...first, committedBytes: 600 }, { ...second, committedBytes: 100 }]
-    expect(eta.update([...active, waiting, { ...second, id: 'd', state: 'paused' }], 1000)).toBe(11.5)
+    expect(eta.update([...active, waiting, { ...second, id: 'd', state: 'paused' }], 1000)).toEqual({ bytesPerSecond: 200, etaSeconds: 11.5 })
     expect(eta.update([waiting], 2000)).toBeNull()
     expect(eta.update(active, 3000)).toBeNull()
   })

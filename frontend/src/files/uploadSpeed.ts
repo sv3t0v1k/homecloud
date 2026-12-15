@@ -81,7 +81,7 @@ export class QueueEta {
   private active = new Map<string, number>()
   private transferred = 0
 
-  update(items: readonly Transfer[], at: number): number | null {
+  update(items: readonly Transfer[], at: number): UploadSpeedReading | null {
     const next = new Map<string, number>()
     let remaining = 0
     for (const item of items) {
@@ -99,6 +99,6 @@ export class QueueEta {
       return null
     }
     this.tracker.record(this.transferred, at)
-    return remaining ? this.tracker.read(this.transferred + remaining)?.etaSeconds ?? null : null
+    return this.tracker.read(this.transferred + remaining)
   }
 }

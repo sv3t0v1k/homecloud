@@ -858,7 +858,7 @@ function DirectoryTable({
       if (!folder) return []
       return [
         { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
-        { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, name: folder.name, isFolder: true }) },
+        { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
         { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
         { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'move' }) },
         { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
@@ -1235,7 +1235,7 @@ function DirectoryTable({
               <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
               <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
-                { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, name: folder.name, isFolder: true }) },
+                { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
                 { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
                 { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'move' }) },
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
@@ -1474,63 +1474,70 @@ function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }
 function UploadManager({ queue }: { queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const [collapsed, setCollapsed] = useState(false)
-  const problems = items.filter((item) => item.state === 'error' || item.needsFile).length
-  const terminalCount = items.filter((item) => item.state === 'completed' || item.state === 'cancelled').length
-  const outstanding = items.length - terminalCount
   const [estimate] = useState(() => new QueueEta())
-  const [eta, setEta] = useState<number | null>(null)
+  const [reading, setReading] = useState<ReturnType<QueueEta['update']>>(null)
   useEffect(() => {
-    setEta(estimate.update(items, Date.now()))
+    setReading(estimate.update(items, Date.now()))
   }, [estimate, items])
-  const summary = `Завершено: ${terminalCount} · Осталось: ${outstanding}` +
-    (eta !== null ? ` · До конца передачи ${formatEta(eta)}` : '')
+  const uploading = items.filter((item) => item.state === 'uploading')
+  const saving = items.filter((item) => item.state === 'completing').length
+  const completed = items.filter((item) => item.state === 'completed').length
+  const cancelled = items.filter((item) => item.state === 'cancelled').length
+  const problems = items.filter((item) => item.state === 'error' || item.needsFile || item.state === 'paused').length
+  const pending = items.length - uploading.length - saving - completed - cancelled - problems
+  const phases = [
+    uploading.length ? `Загружается: ${uploading.length}` : null,
+    saving ? `Сохраняется: ${saving}` : null,
+    pending ? `В работе: ${pending}` : null,
+    completed ? `Готово: ${completed}` : null,
+    cancelled ? `Отменено: ${cancelled}` : null,
+    problems ? `Требуют внимания: ${problems}` : null,
+  ].filter(Boolean).join(' · ')
+  const speed = uploading.length ? reading : null
+  const percent = uploading.length
+    ? Math.floor(100 * uploading.reduce((sum, item) => sum + item.committedBytes, 0) /
+      uploading.reduce((sum, item) => sum + item.size, 0))
+    : null
   const destinations = useUploadDestinations(items)
-  return <>
-    {items.length ? <div
-      className="upload-manager liquid-upload-dock"
-      aria-label="Загрузки"
-      data-collapsed={collapsed ? 'true' : 'false'}
-      data-completed={outstanding === 0 ? 'true' : 'false'}
+  if (!items.length) return null
+  return <section
+    className="upload-manager liquid-upload-dock"
+    aria-label="Загрузки"
+    data-collapsed={collapsed ? 'true' : 'false'}
+    data-completed={completed === items.length ? 'true' : 'false'}
+  >
+    <button
+      className="button button--ghost upload-summary"
+      aria-expanded={!collapsed}
+      aria-controls="upload-list"
+      aria-label="Пульт загрузок"
+      aria-describedby="upload-dock-phases upload-dock-metrics"
+      onClick={() => setCollapsed(value => !value)}
+      type="button"
     >
-      <div className="upload-manager-header">
-        <button
-          className="button button--ghost upload-summary"
-          aria-expanded={!collapsed}
-          aria-controls="upload-list"
-          aria-label={`Загрузки · ${summary}${problems ? ` · Требуют внимания: ${problems}` : ''} · ${collapsed ? 'Развернуть' : 'Свернуть'}`}
-          onClick={() => setCollapsed(value => !value)}
-          type="button"
-        >
-          <span className="upload-dock-mark">
-            <Icon name="upload" />
-          </span>
-
-          <span className="upload-dock-heading">
-            <strong>Загрузки</strong>
-            <span className="upload-dock-subtitle">
-              {summary}
-            </span>
-            {problems ? (
-              <span className="upload-dock-warning">
-                Требуют внимания: {problems}
-              </span>
-            ) : null}
-          </span>
-
-          <span className="upload-dock-chevron">
-            <Icon name="chevron" />
-          </span>
-        </button>
-
-        {terminalCount > 0 ? (
-          <button type="button" className="button button--ghost" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
-        ) : null}
-      </div>
-      <div id="upload-list" hidden={collapsed}>
+      <span className="upload-dock-mark" aria-hidden="true"><Icon name="upload" /></span>
+      <span className="upload-dock-heading">
+        <strong>Пульт загрузок</strong>
+        <span className="upload-dock-subtitle" id="upload-dock-phases">{phases}</span>
+        <span className="upload-dock-metrics" id="upload-dock-metrics">
+          {percent === null ? null : `${percent}% передано`}
+          {speed ? ` · ${formatUploadSpeed(speed.bytesPerSecond)}` : null}
+          {speed?.etaSeconds != null ? ` · До конца передачи ${formatEta(speed.etaSeconds)}` : null}
+        </span>
+        {percent !== null && <span className="upload-dock-track" aria-hidden="true">
+          <span style={{ width: `${percent}%` }} />
+        </span>}
+      </span>
+      <span className="upload-dock-chevron" aria-hidden="true"><Icon name="chevron" /></span>
+    </button>
+    <span className="sr-only" role="status">{phases}</span>
+    <div id="upload-list" hidden={collapsed}>
       <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
-      </div>
-    </div> : null}
-  </>
+      {completed + cancelled > 0 ? (
+        <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
+      ) : null}
+    </div>
+  </section>
 }
 
 function useUploadDestinations(items: readonly UploadQueueItem[]) {
@@ -1582,6 +1589,9 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
   const speedReading = trackingSpeed ? reading : null
 
   const completed = item.state === 'completed'
+  const stateLabel = item.state === 'uploading' ? 'Загружается'
+    : item.state === 'completing' ? 'Сохраняется'
+    : completed ? 'Готово' : uploadStateLabels[item.state]
   const percent = item.state === 'hashing'
     ? item.hashPercent
     : item.percent
@@ -1605,7 +1615,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         <small className="muted" id={`upload-destination-${item.id}`} title={destination}>Куда: {destination}</small>
         <div className="upload-file-statusline">
           <span className="muted" role="status">
-            {item.cancellationPending && item.state === 'error' ? 'Повторите отмену' : uploadStateLabels[item.state]}
+            {item.cancellationPending && item.state === 'error' ? 'Повторите отмену' : stateLabel}
           </span>
           {completed ? (
             <span className="upload-file-size">

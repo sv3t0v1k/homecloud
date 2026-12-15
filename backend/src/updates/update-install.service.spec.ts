@@ -53,6 +53,8 @@ describe("UpdateInstallService — admission-only", () => {
     ["insufficient capacity", "INSUFFICIENT_DISK_SPACE", "INSUFFICIENT_DISK_SPACE"],
     ["resource measurement failure", "RESOURCE_CHECK_FAILED", "RESOURCE_CHECK_FAILED"],
     ["resource time limit", "RESOURCE_TIME_BUDGET_EXCEEDED", "RESOURCE_TIME_BUDGET_EXCEEDED"],
+    ["uploads still active", "SSD_UPLOADS_BUSY", "SSD_UPLOADS_BUSY"],
+    ["upload admission unavailable", "SSD_DRAIN_UNAVAILABLE", "SSD_DRAIN_UNAVAILABLE"],
     ["unrecognized diagnostic", "https://example.test/asset?token=private", undefined],
     ["legacy receipt", undefined, undefined],
   ])("exposes only a recognized reason code for a host refusal (%s)", async (_, reasonCode, exposed) => {

@@ -114,11 +114,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 43 ||
-      applied.at(-1)?.name !== "FinalizeOwnerSsdFilename1792832500000"
+      applied.length !== 44 ||
+      applied.at(-1)?.name !== "PublicFolderShowcase1792832600000"
     ) {
       throw new Error(
-        `Expected 43 migrations ending in FinalizeOwnerSsdFilename, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 44 migrations ending in PublicFolderShowcase, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 

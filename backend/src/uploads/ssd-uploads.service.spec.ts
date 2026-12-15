@@ -39,6 +39,7 @@ describe("SSD upload service portable API orchestration", () => {
   let free: bigint;
   let quota: number;
   let ownerActive: boolean;
+  let updateAdmission: boolean | null;
   let copyReservedBytes: bigint;
   const bytes = Buffer.from("whole-file durable content");
   const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
@@ -47,6 +48,7 @@ describe("SSD upload service portable API orchestration", () => {
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "hc-ssd-service-"));
     hdd = fs.mkdtempSync(path.join(os.tmpdir(), "hc-hdd-service-"));
+    updateAdmission = true;
     sessions = []; chunks = []; inTransaction = false; reserved = false; free = 1000000n; quota = 1000000; ownerActive = true; copyReservedBytes = 0n;
     const sessionRepository = {
       create: jest.fn((data: any) => ({ origin: "owner", ...data, id: sessions.length + 1, createdAt: new Date() })),
@@ -64,6 +66,10 @@ describe("SSD upload service portable API orchestration", () => {
     };
     const repository = (entity: any) => entity === UploadSessionEntity ? sessionRepository : entity === UploadChunkEntity ? chunkRepository : entity === UploadWorkspaceEntity ? { findOneBy: jest.fn(async () => SSD_UPLOAD_WORKSPACE) } : { findOneBy: jest.fn(async () => null) };
     const query = jest.fn(async (sql: string) => {
+      if (sql.includes("pg_try_advisory_xact_lock_shared")) {
+        expect(inTransaction).toBe(true);
+        return updateAdmission === null ? [] : [{ acquired: updateAdmission }];
+      }
       if (sql.includes("current_setting")) return [{ fsync: "on", pages: "on" }];
       if (sql.includes("SET LOCAL")) return [];
       if (sql.includes("remaining")) return [{ remaining: sessions.filter((session) => session.status !== "aborted").reduce((sum, session) => sum + session.totalSize - session.uploadedSize, 0), hdd: sessions.filter((session) => session.status !== "aborted").reduce((sum, session) => sum + session.totalSize, 0) }];
@@ -161,6 +167,54 @@ describe("SSD upload service portable API orchestration", () => {
     expect(storage.getPreparedSsdRoot).not.toHaveBeenCalled();
     expect(db.transaction).not.toHaveBeenCalled();
   });
+  it("defers new SSD sessions without blocking chunks of an existing upload", async () => {
+    const active = await service.createUploadSession(
+      7, "active.bin", bytes.length, bytes.length, undefined, expectedSha256,
+    );
+    updateAdmission = false;
+    await expect(service.createUploadSession(
+      7, "waiting.bin", bytes.length, bytes.length, undefined, expectedSha256,
+    )).rejects.toMatchObject({
+      status: 503,
+      response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
+    });
+
+    expect(sessions).toEqual([active]);
+    expect(storage.boundary.mkdir).toHaveBeenCalledTimes(1);
+    await service.uploadChunk(7, active.uploadId, 0, bytes);
+    expect(fs.readFileSync(path.join(active.tempPath, "0"))).toEqual(bytes);
+
+    updateAdmission = true;
+    await expect(service.createUploadSession(
+      7, "waiting.bin", bytes.length, bytes.length, undefined, expectedSha256,
+    )).resolves.toMatchObject({ status: "pending" });
+    expect(sessions).toHaveLength(2);
+  });
+
+  it("refuses ambiguous update admission before saving a reservation or writing SSD data", async () => {
+    updateAdmission = null;
+    await expect(service.createUploadSession(
+      7, "unknown.bin", bytes.length, bytes.length, undefined, expectedSha256,
+    )).rejects.toMatchObject({
+      status: 503,
+      response: { code: "SSD_UPLOAD_ADMISSION_UNAVAILABLE" },
+    });
+    expect(sessions).toHaveLength(0);
+    expect(storage.boundary.mkdir).not.toHaveBeenCalled();
+  });
+
+  it("also defers new legacy public reservations on an SSD ON host", async () => {
+    updateAdmission = false;
+    await expect(db.transaction((tx: any) => service.reserveLegacyCapacity(tx, bytes.length)))
+      .rejects.toMatchObject({
+        status: 503,
+        response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
+      });
+    expect(sessions).toHaveLength(0);
+    expect(manager.query).toHaveBeenCalledTimes(1);
+    expect(storage.boundary.mkdir).not.toHaveBeenCalled();
+  });
+
   it("uses durable short transactions and keeps SSD chunks separate from legacy", async () => {
     const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);
     expect(session.workspaceId).toBe(SSD_UPLOAD_WORKSPACE.id);

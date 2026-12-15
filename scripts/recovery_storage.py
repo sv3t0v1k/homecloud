@@ -2329,9 +2329,14 @@ def release_backup_operation_lock(environment=None):
 @contextmanager
 def release_backup_window(
     *, restart=True, before_stop=None, checkpoint_operation=None,
-    upload_plan=None,
+    upload_plan=None, drain_handoff=None,
 ):
     """Capture one immutable backup; never clear another operation's marker."""
+    backup_require(
+        drain_handoff is None or (not restart and upload_plan is not None
+                                   and callable(drain_handoff)),
+        "SSD drain handoff requires an SSD update checkpoint",
+    )
     backup_local_daemon()
 
     runtime_root = release_recovery_root()
@@ -2414,6 +2419,9 @@ def release_backup_window(
             assert_no_restore_in_progress(RELEASE_MAINTENANCE_ROOT)
             services = release_service_identities(before)
 
+            if drain_handoff is not None:
+                drain_handoff("before-intent")
+
             # Phase 1: intent is durable before creating any marker.
             before_stop(None, snapshot, services)
 
@@ -2449,6 +2457,9 @@ def release_backup_window(
             expected_identity=marker_identity,
         )
 
+        if drain_handoff is not None:
+            drain_handoff("before-stop")
+
         # PostgreSQL remains running for pg_dump.
         release_compose(
             "stop", "--timeout", "60",
@@ -2467,6 +2478,8 @@ def release_backup_window(
             )
             verify_backup_capture(snapshot, operation_fd, marker_identity,
                                   upload_root=upload_root)
+            if drain_handoff is not None:
+                drain_handoff("writers-fenced")
 
         # backup.sh owns the permanent storage flock; the SSD capture
         # primitive separately owns the upload workspace flock.

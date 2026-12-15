@@ -25,6 +25,7 @@ import { PreviewContentIdentity1792831800000 } from "../migrations/1792831800000
 import sharp from "sharp";
 import * as decoder from "../previews/isolated-preview/client";
 import { PublicShareAppearance1792832400000 } from "../migrations/1792832400000-PublicShareAppearance";
+import { PublicFolderShowcase1792832600000 } from "../migrations/1792832600000-PublicFolderShowcase";
 import { ShareAppearanceController } from "./share-appearance.controller";
 import { SharingService } from "./sharing.service";
 import { StorageService } from "../storage/storage.service";
@@ -97,6 +98,7 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
       throw error;
     }
     await new PublicShareAppearance1792832400000().up(migrationRunner);
+    await new PublicFolderShowcase1792832600000().up(migrationRunner);
     await dataSource.query(
       `INSERT INTO "${schema}"."users" ("id", "email", "password", "isActive") VALUES ($1, $2, $3, $4)`,
       [testUserId, "test@test", "test-password", true],
@@ -129,7 +131,7 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
 
   beforeEach(async () => {
     try {
-      await dataSource.query(`TRUNCATE TABLE ${table}, "${schema}".public_share_appearance`);
+      await dataSource.query(`TRUNCATE TABLE ${table}, "${schema}".public_share_appearance, "${schema}".public_folder_showcase`);
     } catch {
       // Table doesn't exist yet (migration not applied in this schema). Skip cleanup.
     }
@@ -184,6 +186,47 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     } finally {
       await users.update({ id: current.id }, { role: current.role });
     }
+  });
+
+  it("выдаёт витрину только после пароля и возвращает список после переноса файла", async () => {
+    await dataSource.query(
+      `INSERT INTO folders (id, name, "parentId", "userId", "isDeleted")
+       VALUES (700, 'Project', NULL, $1, false), (701, 'Elsewhere', NULL, $1, false)`, [testUserId]);
+    await dataSource.query(
+      `INSERT INTO files (id, name, "mimeType", size, "isFolder", "isDeleted", "userId", "parentId", "folderId") VALUES
+       (1700, 'Project', 'application/zip', 0, true, false, $1, NULL, 700),
+       (1701, 'Elsewhere', 'application/zip', 0, true, false, $1, NULL, 701),
+       (1702, 'Readme.txt', 'text/plain', 10, false, false, $1, 700, NULL),
+       (1703, 'Other.txt', 'text/plain', 10, false, false, $1, 701, NULL)`, [testUserId]);
+    await expect(service.createShareLink(testUserId, 1702, {
+      showcase: true,
+    })).rejects.toMatchObject({ status: 400 });
+    await expect(service.createShareLink(testUserId, 1700, {
+      showcase: true, showcaseFeaturedFileId: 1703,
+    })).rejects.toMatchObject({ status: 400 });
+    const legacy = await service.createShareLink(testUserId, 1700, {});
+    expect((await service.findShareByToken(legacy.token, true)).presentation).toEqual({ systemCover: "bay" });
+    const open = await service.createShareLink(testUserId, 1700, {
+      showcase: true,
+    });
+    expect((await service.findShareByToken(open.token, true)).presentation)
+      .toEqual({ systemCover: "bay", showcase: {} });
+    const link = await service.createShareLink(testUserId, 1700, {
+      showcase: true, showcaseIntro: "  <strong>Проект</strong>  ", showcaseFeaturedFileId: 1702,
+      password: "showcase-password", maxDownloads: 1,
+    });
+    expect((await service.findShareByToken(link.token, true)).presentation).toBeUndefined();
+    await expect(service.verifyPublicShare(link.token, "bad-password", true)).rejects.toBeInstanceOf(ForbiddenException);
+    const verified = await service.verifyPublicShare(link.token, "showcase-password", true);
+    expect(verified.presentation).toEqual({ systemCover: "bay", showcase: {
+      intro: "<strong>Проект</strong>", featuredFile: { id: 1702, name: "Readme.txt" },
+    } });
+    expect((await counters())[link.token]).toBe(0);
+    await dataSource.query('UPDATE files SET "parentId" = 701 WHERE id = 1702');
+    expect((await service.verifyPublicShare(link.token, "showcase-password", true)).presentation)
+      .toEqual({ systemCover: "bay" });
+    await service.revokeShare(testUserId, link.id);
+    await expect(service.verifyPublicShare(link.token, "showcase-password", true)).rejects.toBeInstanceOf(NotFoundException);
   });
 
   async function insertShare(
