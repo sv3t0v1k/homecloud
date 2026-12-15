@@ -9622,57 +9622,97 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
 
     def test_original_ssd_database_stop_is_exact_and_replay_safe(self):
         self.directory.parent.chmod(0o700)
-        from contextlib import contextmanager
         entry = dict(self.prepare_forward_journal(), step='DATABASE')
         self.publish_recovery_journal(entry)
+        for mode in ('normal', 'before_stop', 'lost_reply', 'failed_reply', 'delayed_exit',
+                     'unclean', 'still_running', 'foreign_reply'):
+            with self.subTest(mode=mode):
+                self.check_original_ssd_database_stop(entry, mode)
+
+    def check_original_ssd_database_stop(self, entry, mode):
+        from contextlib import contextmanager
         db_id, image = self.capture['service_identities']['db']
         running = True
         restart = 'unless-stopped'
         calls = []
+        pending_exit = False
         @contextmanager
         def fence(*args):
             yield lambda: self.assertEqual(worker.read_bundle_journal(
                 ssd_recovery=True, dispatch_only=True), entry)
         def output(config, deps, args, **kw):
-            nonlocal running, restart
+            nonlocal running, restart, pending_exit
             if args[-4:] == ['ps', '--all', '-q', 'db']:
                 return db_id
             cmd = args[len(worker.docker_prefix(config)):]
             if cmd[:2] == ['container', 'ls']:
                 return db_id
             if cmd[:2] == ['container', 'inspect']:
+                was_running = running
+                if pending_exit:
+                    running, pending_exit = False, False
                 return json.dumps([{
                     'Id': db_id, 'Image': image,
                     'Config': {'Labels': {'com.docker.compose.project': 'fixture-project',
                         'com.docker.compose.service': 'db', 'com.docker.compose.oneoff': 'False'}},
                     'HostConfig': {'RestartPolicy': {'Name': restart, 'MaximumRetryCount': 0}},
-                    'State': {'Running': running, 'Paused': False, 'Restarting': False, 'Dead': False,
-                              'Status': 'running' if running else 'exited',
-                              'ExitCode': 0, 'Health': {'Status': 'healthy'}},
+                    'State': {'Running': was_running, 'Paused': False, 'Restarting': False, 'Dead': False,
+                              'Status': 'running' if was_running else 'exited',
+                              'ExitCode': 137 if mode == 'unclean' else 0, 'Health': {'Status': 'healthy'}},
                     'Mounts': [{'Type': 'bind', 'Source': '/fixture/db',
                                 'Destination': '/var/lib/postgresql/data', 'RW': True}],
                 }])
             if cmd == ['update', '--restart=no', db_id]:
                 calls.append('disarm')
                 restart = 'no'
+                if mode == 'before_stop':
+                    raise RuntimeError('interrupted after disarming')
                 return db_id
             if cmd == ['stop', '--time', '60', db_id]:
                 self.assertEqual(restart, 'no')
                 calls.append('stop')
-                running = False
+                if mode == 'delayed_exit':
+                    pending_exit = True
+                elif mode != 'still_running':
+                    running = False
+                if mode == 'foreign_reply':
+                    return 'f' * 64
+                if mode == 'lost_reply':
+                    raise subprocess.TimeoutExpired(cmd, 75)
+                if mode == 'failed_reply':
+                    raise worker.Refusal('runtime verification command failed')
                 return db_id
             raise AssertionError(cmd)
         with mock.patch.object(worker, 'ssd_deployment_fence', side_effect=fence), \
              mock.patch.object(worker, 'check_output', side_effect=output), \
+             mock.patch.object(worker.time, 'sleep') as delay, \
              mock.patch.object(worker, 'read_runtime_values', return_value={
                  'COMPOSE_PROJECT_NAME': 'fixture-project', 'SSD_DB_DIR': '/fixture/db'}), \
              mock.patch.object(worker, 'verify_ssd_forward_startup',
                                return_value={'upload_contract': self.contract(), 'capture_sha256': hashlib.sha256(
                                    (self.directory / 'capture.json').read_bytes()).hexdigest()}):
-            worker.stop_original_ssd_database(
-                self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
-            worker.stop_original_ssd_database(
-                self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
+            def stop():
+                worker.stop_original_ssd_database(
+                    self.worker_config, mock.Mock(), b'key', entry, self.descriptors)
+            if mode == 'before_stop':
+                with self.assertRaisesRegex(RuntimeError, 'after disarming'):
+                    stop()
+                self.assertEqual(calls, ['disarm'])
+                stop()
+                stop()
+            elif mode == 'unclean':
+                with self.assertRaisesRegex(worker.Refusal, 'cleanly stopped'):
+                    stop()
+            elif mode == 'still_running':
+                with self.assertRaisesRegex(worker.Refusal, 'did not stop cleanly'):
+                    stop()
+                self.assertEqual(delay.call_count, 4)
+            elif mode == 'foreign_reply':
+                with self.assertRaisesRegex(worker.Refusal, 'stop identity changed'):
+                    stop()
+            else:
+                stop()
+                stop()
         self.assertEqual(calls, ['disarm', 'stop'])
 
     def test_ssd_terminal_accepts_signed_preview_restart_policy_before_publication(self):

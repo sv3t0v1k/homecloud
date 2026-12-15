@@ -5908,12 +5908,35 @@ def stop_original_ssd_database(config, deps, public_der, entry, descriptors):
             ], timeout=30) == identity, 'SSD original database disarm failed')
         verify()
         require(observe() == (running, 'no'), 'SSD original database changed before stop')
+        uncertain = None
         if running:
-            require(check_output(config, deps, docker + [
-                'stop', '--time', '60', identity,
-            ], timeout=75) == identity, 'SSD original database stop identity changed')
-        verify()
-        require(observe() == (False, 'no'), 'SSD original database did not stop cleanly')
+            try:
+                reply = check_output(config, deps, docker + [
+                    'stop', '--time', '60', identity,
+                ], timeout=75)
+            except subprocess.TimeoutExpired:
+                uncertain = 'timeout'
+            except Refusal as error:
+                if error.args != ('runtime verification command failed',):
+                    raise
+                uncertain = 'command_failed'
+            else:
+                require(reply == identity, 'SSD original database stop identity changed')
+
+        # The daemon can commit a stop even if the CLI loses its response.
+        # Never resend the mutation; advance only after exact read-only proof
+        # of a clean exit with restart disabled, under the same signed fence.
+        for attempt in range(5):
+            verify()
+            observed = observe()
+            require(observed[1] == 'no', 'SSD original database restart policy changed after stop')
+            if observed == (False, 'no'):
+                if uncertain:
+                    print('SSD_ORIGINAL_DATABASE_STOP_RECONCILED ' + uncertain, file=sys.stderr)
+                return
+            if attempt < 4:
+                time.sleep(0.5)
+        raise Refusal('SSD original database did not stop cleanly')
 
 
 def qualify_ssd_database_authority(config, deps, public_der, entry, descriptors):
