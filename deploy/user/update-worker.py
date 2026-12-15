@@ -3149,11 +3149,12 @@ def qualify_staged_images(config, deps, lock, staged, refs):
 
 
 
-def check_staged_postgres(config, deps, compatibility, refs):
-    current = render_release(config, deps)['services']['db']['image']
+def check_staged_postgres(config, deps, compatibility, refs, *, upload_receipt=None):
+    options = {} if upload_receipt is None else {'upload_receipt': upload_receipt}
+    current = render_release(config, deps, **options)['services']['db']['image']
     if current == refs['db']:
         return
-    old = compose_command(config, 'exec', '-T', 'db')
+    old = compose_command(config, 'exec', '-T', 'db', **options)
     marker = check_output(config, deps, old + ['sh', '-ec', 'cat "$PGDATA/PG_VERSION"'])
     version = check_output(config, deps, old + ['postgres', '--version'])
     candidate = check_output(config, deps, docker_prefix(config) + [
@@ -4401,16 +4402,22 @@ def recover_checkpoint(
     return True
 
 
-def install_signed_bundle(config, deps, descriptors, identity, installed):
+def install_signed_bundle(config, deps, descriptors, identity, installed, *, test_forward=False):
     reason = 'DEPLOYMENT_INTEGRITY'
     try:
         key = load_public_key()
         deployment, _ = verify_local_deployment(config, deps, key)
         check_deployment_compatibility(deployment, installed)
         project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-        verify_recovery_services(config, deps, installed, project)
         compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
-        check_applied_history(config, deps, compatibility, installed)
+        if test_forward:
+            require(active_channel(config) == 'test', 'SSD forward qualification requires TEST')
+            upload = require_qualified_ssd_update_source(config, deps, installed, deployment, project)
+            check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
+        else:
+            upload = None
+            verify_recovery_services(config, deps, installed, project)
+            check_applied_history(config, deps, compatibility, installed)
 
         reason = 'CATALOG_INVALID'
         publish_status(identity, 'RUNNING', 'FETCH_MANIFEST', deps)
@@ -4420,10 +4427,14 @@ def install_signed_bundle(config, deps, descriptors, identity, installed):
 
         reason = 'INCOMPATIBLE_DEPLOYMENT'
         publish_status(identity, 'RUNNING', 'STAGE_DEPLOYMENT', deps)
-        candidate, _, _, staged, refs, _ = stage_release(config, deps, key, deployment, installed, entry)
-        cleanup_failed_retention()
+        candidate, _, _, staged, refs, _ = stage_release(
+            config, deps, key, deployment, installed, entry,
+            **({} if upload is None else {'qualified_ssd_source': upload}))
+        if upload is None:
+            cleanup_failed_retention()
         qualify_staged_images(config, deps, candidate, staged, refs)
-        check_staged_postgres(config, deps, compatibility, refs)
+        check_staged_postgres(config, deps, compatibility, refs,
+                             **({} if upload is None else {'upload_receipt': upload}))
     except Exception as error:
         if getattr(error, 'code', '') in ('INVALID_MIGRATION_HISTORY', 'MIGRATION_HISTORY_CHANGED'):
             reason = 'INCOMPATIBLE_MIGRATIONS'
@@ -4436,7 +4447,8 @@ def install_signed_bundle(config, deps, descriptors, identity, installed):
         print('UPDATE_STOP ' + reason, file=sys.stderr)
         raise Refusal('signed update preparation refused') from None
 
-    capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs)
+    capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs,
+                         **({'test_forward': True} if test_forward else {}))
 
 
 
@@ -7996,7 +8008,7 @@ def ssd_update_drain(open_session, confirm_runtime, *, timeout=60, interval=1,
         session.close()
 
 
-def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs):
+def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, test_forward=False):
     require(
         not staged.get('share_policy_discovery_only'),
         'discovery-only share policy cannot be activated',
@@ -8008,6 +8020,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
     upload = read_upload_lifecycle_contract(config, deployment)
     ssd = upload['mode'] == 'on'
+    require(type(test_forward) is bool and
+            (not test_forward or (ssd and active_channel(config) == 'test')),
+            'SSD forward qualification requires TEST and an ON source')
     try:
         if ssd:
             verify_ssd_rollback_locks(descriptors)
@@ -8112,6 +8127,11 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             pending = read_bundle_journal(ssd_recovery=True)
             require(pending is not None and pending['candidate'] == identity,
                     'SSD cutover journal missing')
+            if test_forward:
+                # The TEST-only caller pinned both signed generations. The
+                # driver owns the durable DATABASE boundary and terminal commit.
+                return execute_bound_ssd_forward_transaction(
+                    config, deps, key, identity, descriptors)
             transition_ssd_pre_database_deployment(
                 config, deps, key, pending, descriptors)
             # Candidate deployment is staged live, but DATABASE and writers
@@ -8396,6 +8416,38 @@ def dispatch_bound_ssd_recovery(config, deps, descriptors, *, resume=False):
     require(recover_checkpoint(config, deps, descriptors, resume=resume),
             'bound SSD transaction was not consumed by recovery')
     return True
+
+
+def install_ssd_test(deps):
+    """Use only the existing authenticated admin inbox on a qualified TEST host."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD TEST install requires root Linux host')
+    config = load_config()
+    check_test_ssd_setup(config, True)
+    descriptors = acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors)
+        require(not os.path.lexists(checkpoint_intent()) and not journal_exists(),
+                'interrupted SSD TEST update requires reconciliation')
+        assert_no_foreign_operation()
+        directory = BASE_DIR / 'status'
+        require(not any(os.path.lexists(directory / name) for name in ('current.json', 'archiving.json')),
+                'prior TEST attempt must be archived or reconciled')
+        request = BASE_DIR / 'inbox' / 'request.json'
+        if not os.path.lexists(request):
+            return
+        installed, installed_payload = read_installed_lock()
+        key = load_public_key()
+        deployment, payload = verify_local_deployment(config, deps, key)
+        require(payload == installed_payload, 'SSD TEST installed signature differs from deployment')
+        project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+        require_qualified_ssd_update_source(config, deps, installed, deployment, project)
+        identity = read_request('test')
+        publish_status(identity, 'VALIDATION_REQUIRED', None, deps)
+        request.unlink()
+        fsync_dir(request.parent)
+        return install_signed_bundle(config, deps, descriptors, identity, installed, test_forward=True)
+    finally:
+        release_operation_locks(descriptors)
 
 
 def install(deps):
@@ -10095,7 +10147,7 @@ def approve_share_policy_migration(deps, choice):
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('install', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume',
+    parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume',
                                         'approve-share-policy', 'repair-launcher',
                                         'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
@@ -10129,6 +10181,8 @@ def main(argv=None, deps=None):
 
     if args.mode == 'install':
         install(deps)
+    elif args.mode == 'install-ssd-test':
+        install_ssd_test(deps)
     elif args.mode in ('bootstrap', 'bootstrap-ssd-test'):
         bootstrap(deps, **({'allow_ssd_test': True} if args.mode == 'bootstrap-ssd-test' else {}))
     elif args.mode == 'discover-ssd-test':
@@ -10323,7 +10377,7 @@ def dispatch_signed_worker(argv):
     if Path(__file__) != WORKER_PATH:
         return False
 
-    install_mode = list(argv) == ['install']
+    install_mode = list(argv) in (['install'], ['install-ssd-test'])
 
     descriptors = (
         wait_for_install_locks(acquire_operation_locks)

@@ -7118,6 +7118,51 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
             locks.assert_not_called()
             request.assert_not_called()
 
+    def _local_test_inbox(self, reject=False):
+        state = self.root / 'state'
+        (state / 'status').mkdir(parents=True)
+        (state / 'inbox').mkdir()
+        request = state / 'inbox' / 'request.json'
+        request.write_text('fixture request')
+        local = {'manifest_sha256': 'a' * 64}
+        deps = mock.Mock()
+        with mock.patch.multiple(
+                worker,
+                BASE_DIR=state,
+                check_test_ssd_setup=mock.Mock(),
+                acquire_operation_locks=mock.Mock(return_value=(3, 4)),
+                release_operation_locks=mock.Mock(),
+                verify_ssd_rollback_locks=mock.Mock(),
+                assert_no_foreign_operation=mock.Mock(),
+                read_installed_lock=mock.Mock(return_value=(local, b'lock')),
+                load_public_key=mock.Mock(return_value=b'key'),
+                verify_local_deployment=mock.Mock(return_value=(local, b'lock')),
+                verify_recovery_runtime=mock.Mock(return_value=('fixture', 'id')),
+                require_qualified_ssd_update_source=mock.Mock(
+                    side_effect=worker.Refusal('old source') if reject else None),
+                read_request=mock.Mock(return_value='f' * 64),
+                publish_status=mock.Mock(),
+                install_signed_bundle=mock.Mock(return_value='fixture-completed')):
+            if reject:
+                with self.assertRaisesRegex(worker.Refusal, 'old source'):
+                    worker.install_ssd_test(deps)
+                worker.read_request.assert_not_called()
+                worker.install_signed_bundle.assert_not_called()
+                worker.publish_status.assert_not_called()
+            else:
+                self.assertEqual(worker.install_ssd_test(deps), 'fixture-completed')
+                worker.read_request.assert_called_once_with('test')
+                self.assertEqual(worker.install_signed_bundle.call_args.kwargs, {'test_forward': True})
+                worker.publish_status.assert_called_once_with('f' * 64, 'VALIDATION_REQUIRED', None, deps)
+            worker.release_operation_locks.assert_called_once_with((3, 4))
+        self.assertEqual(request.exists(), reject)
+
+    def test_ssd_test_request_passes_same_verified_admin_inbox(self):
+        self._local_test_inbox()
+
+    def test_ssd_test_old_source_does_not_consume_admin_request(self):
+        self._local_test_inbox(reject=True)
+
     def test_archive_refuses_before_recovery_and_releases_locks(self):
         self.write_inventory(dict(self.off, upload={}))
         with mock.patch.object(worker.os, 'geteuid', return_value=0), \
@@ -9997,6 +10042,20 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             self.assertEqual(status.call_args.args[4], 'SSD_UPLOADS_BUSY')
         self.assertFalse(worker.checkpoint_intent().exists())
         self.assertFalse(worker.journal_exists())
+
+    def test_operational_capture_forward_test_does_not_admit_release_channel(self):
+        worker.checkpoint_intent().unlink()
+        with mock.patch.object(worker, 'active_channel', return_value='release'), \
+                mock.patch.object(worker, 'checkpoint_call') as capture, \
+                mock.patch.object(worker, 'execute_bound_ssd_forward_transaction') as advance:
+            with self.assertRaises(worker.Refusal):
+                worker.capture_and_activate(
+                    self.worker_config, mock.Mock(), self.descriptors,
+                    self.lock, self.lock, b'key', self.candidate_lock,
+                    self.staged, {'db': 'fixture-db'}, test_forward=True)
+            capture.assert_not_called()
+            advance.assert_not_called()
+        self.assertFalse(worker.checkpoint_intent().exists())
 
     def test_operational_capture_refuses_incompatible_permanent_launcher(self):
         worker.checkpoint_intent().unlink()
