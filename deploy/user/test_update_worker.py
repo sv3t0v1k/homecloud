@@ -9641,7 +9641,25 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
                 return {'validate': validate_db}
             if name == 'update-compatibility.py':
                 return {'check_applied_migrations': mock.Mock()}
-            return original_loader(config, lock, name, directory=directory)
+            loaded = original_loader(config, lock, name, directory=directory)
+            if name == 'update-backup.py':
+                loaded = dict(loaded, SSD_DRAIN_HANDOFF_PROTOCOL=worker.SSD_DRAIN_HANDOFF_PROTOCOL)
+            return loaded
+
+        @contextmanager
+        def admitted(*_args):
+            yield mock.Mock()
+
+        def run_checkpoint(*_args, drain_handoff, **_kwargs):
+            self.assertFalse(worker.checkpoint_intent().exists())
+            drain_handoff('before-intent')
+            self.put(worker.checkpoint_intent(), worker.canonical({
+                'candidate': self.candidate, 'previous': self.previous,
+                'upload_contract': self.contract(),
+            }).encode())
+            drain_handoff('before-stop')
+            drain_handoff('writers-fenced')
+            return self.receipt
 
         plan = {'restore_seconds': 120}
         deps = mock.Mock()
@@ -9651,7 +9669,10 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
                 mock.patch.object(worker, 'cleanup_retention'), \
                 mock.patch.object(worker, 'cleanup_failed_retention'), \
                 mock.patch.object(worker, 'plan_update_resources', return_value=plan), \
-                mock.patch.object(worker, 'checkpoint_call', return_value=self.receipt) as capture, \
+                mock.patch.object(worker, 'verify_recovery_runtime', return_value=('fixture', 'id')), \
+                mock.patch.object(worker, 'bind_ssd_drain_session', return_value=(None, None)), \
+                mock.patch.object(worker, 'ssd_update_drain', side_effect=admitted), \
+                mock.patch.object(worker, 'checkpoint_call', side_effect=run_checkpoint) as capture, \
                 mock.patch.object(worker, 'ssd_checkpoint_transaction_window', side_effect=window), \
                 mock.patch.object(worker, 'qualify_public_share_links'), \
                 mock.patch.object(worker, 'database_size', return_value=100), \
@@ -9672,7 +9693,7 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             capture.assert_called_once_with(
                 self.worker_config, b'key', self.lock, self.lock,
                 self.descriptors, self.candidate, 'capture',
-                plan=plan, allow_ssd_capture=True)
+                plan=plan, allow_ssd_capture=True, drain_handoff=mock.ANY)
             legacy.assert_not_called()
             activate.assert_not_called()
             compose.assert_not_called()
@@ -9847,6 +9868,55 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             self.assertTrue(self.operational_publication_recovery(resume=True))
             qualify.assert_called_once()
 
+
+    def test_operational_capture_defers_active_upload_without_touching_checkpoint(self):
+        from contextlib import contextmanager
+        worker.checkpoint_intent().unlink()
+        validate = lambda *a, restore_timeout=None, **k: None
+
+        original_loader = worker.load_signed_module
+
+        def load_module(config, lock, name, **kwargs):
+            fixtures = {
+                'update-backup.py': {
+                    'SSD_CHECKPOINT_TRANSACTION': 'fenced-sql-and-journal-v1',
+                    'SSD_DRAIN_HANDOFF_PROTOCOL': 'ssd-drain-private-fd-v1',
+                },
+                'update-compatibility.py': {'check_applied_migrations': mock.Mock()},
+                'update-db-checkpoint.py': {'validate': validate},
+            }
+            return fixtures[name] if name in fixtures else original_loader(config, lock, name, **kwargs)
+
+        @contextmanager
+        def busy(*_args):
+            raise worker.SSDUpdateDrainBusy('fixture upload still running')
+            yield
+
+        with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                               worker.SSD_LAUNCHER_PROTOCOL, create=True), \
+                mock.patch.object(worker, 'load_signed_module', side_effect=load_module), \
+                mock.patch.object(worker, 'cleanup_retention') as retention, \
+                mock.patch.object(worker, 'cleanup_failed_retention') as failed_retention, \
+                mock.patch.object(worker, 'verify_recovery_runtime', return_value=('fixture', 'id')), \
+                mock.patch.object(worker, 'plan_update_resources', return_value={}), \
+                mock.patch.object(worker, 'bind_ssd_drain_session', return_value=(None, None)), \
+                mock.patch.object(worker, 'ssd_update_drain', side_effect=busy), \
+                mock.patch.object(worker, 'checkpoint_call') as capture, \
+                mock.patch.object(worker, 'compose') as compose, \
+                mock.patch.object(worker, 'publish_status') as status:
+            with self.assertRaises(worker.Refusal):
+                worker.capture_and_activate(
+                    self.worker_config, mock.Mock(), self.descriptors,
+                    self.lock, self.lock, b'key', self.candidate_lock,
+                    self.staged, {'db': 'fixture-db'})
+            capture.assert_not_called()
+            compose.assert_not_called()
+            retention.assert_not_called()
+            failed_retention.assert_not_called()
+            self.assertEqual(status.call_args.args[1:3], ('STOP', 'PREPARATION'))
+            self.assertEqual(status.call_args.args[4], 'SSD_UPLOADS_BUSY')
+        self.assertFalse(worker.checkpoint_intent().exists())
+        self.assertFalse(worker.journal_exists())
 
     def test_operational_capture_refuses_incompatible_permanent_launcher(self):
         worker.checkpoint_intent().unlink()
@@ -10152,10 +10222,10 @@ class UploadStageIntegrationTests(UploadLifecycleFixture):
 
 
 class UploadCheckpointDispatchTests(UploadLifecycleFixture):
-    def dispatch(self, config, lock, action='capture', allow=False):
+    def dispatch(self, config, lock, action='capture', allow=False, handoff=None):
         return worker.checkpoint_call(
             config, b'fixture', lock, lock, (10, 11),
-            'e' * 64, action, allow_ssd_capture=allow)
+            'e' * 64, action, allow_ssd_capture=allow, drain_handoff=handoff)
 
     def test_checkpoint_off_preserves_legacy_handoff(self):
         contract, lock, config, capture, _ = self._checkpoint_dispatch_fixture()
@@ -10243,6 +10313,48 @@ class UploadCheckpointDispatchTests(UploadLifecycleFixture):
         worker.checkpoint_directory.assert_not_called()
         capture.assert_not_called()
 
+
+    def test_checkpoint_drain_decline_never_persists_intent(self):
+        contract, lock, config, capture, module = self._checkpoint_dispatch_fixture()
+        contract['mode'] = 'on'
+        worker.checkpoint_intent().unlink()
+        module['SSD_DRAIN_HANDOFF_PROTOCOL'] = worker.SSD_DRAIN_HANDOFF_PROTOCOL
+
+        def decline(phase):
+            self.assertEqual(phase, 'before-intent')
+            self.assertFalse(worker.checkpoint_intent().exists())
+            raise worker.SSDUpdateDrainBusy('still running')
+
+        capture.side_effect = lambda *a, drain_handoff: drain_handoff('before-intent')
+        with self.assertRaises(worker.SSDUpdateDrainBusy):
+            self.dispatch(config, lock, allow=True, handoff=decline)
+        self.assertFalse(worker.checkpoint_intent().exists())
+        self.assertFalse(worker.journal_exists())
+
+    def test_checkpoint_drain_records_contract_before_first_helper_mutation(self):
+        contract, lock, config, capture, module = self._checkpoint_dispatch_fixture()
+        contract.update(mode='on', override='/etc/homecloud/upload-ssd.compose.json',
+                        override_sha256='1' * 64, gate_sha256='2' * 64)
+        worker.checkpoint_intent().unlink()
+        module['SSD_DRAIN_HANDOFF_PROTOCOL'] = worker.SSD_DRAIN_HANDOFF_PROTOCOL
+        phases = []
+
+        def confirm(phase):
+            phases.append(phase)
+            if phase == 'before-intent':
+                self.assertFalse(worker.checkpoint_intent().exists())
+            else:
+                self.assertEqual(worker.read_checkpoint_intent()[0]['upload_contract'], contract)
+
+        def capture_bound(*_args, drain_handoff):
+            drain_handoff('before-intent')
+            self.assertEqual(worker.read_checkpoint_intent()[0]['upload_contract'], contract)
+            drain_handoff('before-stop')
+            drain_handoff('writers-fenced')
+            return {'backup_id': 'fixture'}
+        capture.side_effect = capture_bound
+        self.dispatch(config, lock, allow=True, handoff=confirm)
+        self.assertEqual(phases, ['before-intent', 'before-stop', 'writers-fenced'])
 
     def test_checkpoint_on_preserves_prebound_intent(self):
         contract, lock, config, capture, _ = self._checkpoint_dispatch_fixture()

@@ -63,7 +63,7 @@ REASON_CODES = frozenset({
     'INCOMPATIBLE_MIGRATIONS', 'BACKUP_FAILED', 'HEALTH_CHECK_FAILED',
     'RECOVERY_REQUIRED', 'UPDATE_FAILED',
     'INSUFFICIENT_DISK_SPACE', 'RESOURCE_CHECK_FAILED',
-    'RESOURCE_TIME_BUDGET_EXCEEDED',
+    'RESOURCE_TIME_BUDGET_EXCEEDED', 'SSD_UPLOADS_BUSY', 'SSD_DRAIN_UNAVAILABLE',
 })
 STALE_MINUTES = 30
 # One busy attempt must outlast the systemd start-limit interval.
@@ -4016,10 +4016,12 @@ def checkpoint_directory(identity):
 
 def checkpoint_call(config, public_der, deployment, installed,
                     descriptors, identity, action, *, plan=None,
-                    allow_ssd_capture=False):
+                    allow_ssd_capture=False, drain_handoff=None):
     upload = read_upload_lifecycle_contract(config, deployment)
     require(type(allow_ssd_capture) is bool,
             'invalid SSD checkpoint admission')
+    require(drain_handoff is None or (upload['mode'] == 'on' and callable(drain_handoff)),
+            'invalid SSD drain checkpoint handoff')
     if upload['mode'] == 'on':
         require(allow_ssd_capture and action == 'capture',
                 'SSD checkpoint transaction is not admitted')
@@ -4027,13 +4029,17 @@ def checkpoint_call(config, public_der, deployment, installed,
                 'SSD checkpoint requires installed signed helper')
         verify_ssd_rollback_locks(descriptors)
         require(not journal_exists(), 'existing journal prevents SSD capture')
-        intent, intent_raw = read_checkpoint_intent()
         expected = {'candidate': identity, 'previous': installed['manifest_sha256']}
         bound = {**expected, 'upload_contract': upload}
-        require(intent in (expected, bound)
-                and identity != installed['manifest_sha256']
+        require(identity != installed['manifest_sha256']
                 and deployment['manifest_sha256'] == installed['manifest_sha256'],
                 'SSD checkpoint capture intent mismatch')
+        if drain_handoff is None:
+            intent, intent_raw = read_checkpoint_intent()
+            require(intent in (expected, bound), 'SSD checkpoint capture intent mismatch')
+        else:
+            require(not os.path.lexists(checkpoint_intent()),
+                    'SSD drain requires no existing checkpoint intent')
     else:
         require(not allow_ssd_capture, 'SSD capture requested for OFF')
         if os.path.lexists(checkpoint_intent()):
@@ -4081,22 +4087,42 @@ def checkpoint_call(config, public_der, deployment, installed,
             require(read_upload_lifecycle_contract(config, deployment) == upload,
                     'SSD checkpoint authority changed before handoff')
             verify_ssd_rollback_locks(descriptors)
-            require(not journal_exists() and not any(directory.iterdir())
-                    and read_checkpoint_intent() == (intent, intent_raw),
+            require(not journal_exists() and not any(directory.iterdir()),
                     'SSD checkpoint capture authority changed')
-            # Persist the ON contract before the helper can stop writers.
-            # A crash after this write cannot be classified as legacy capture.
-            if intent != bound:
-                payload = canonical(bound).encode()
-                write_private_file(checkpoint_intent(), payload, gid=ROOT_GID)
-            else:
-                payload = intent_raw
-            require(read_checkpoint_intent() == (bound, payload),
-                    'SSD durable checkpoint intent changed')
+            payload = canonical(bound).encode()
+            if drain_handoff is None:
+                require(read_checkpoint_intent() == (intent, intent_raw),
+                        'SSD checkpoint capture authority changed')
+                if intent != bound:
+                    write_private_file(checkpoint_intent(), payload, gid=ROOT_GID)
+                else:
+                    payload = intent_raw
+                require(read_checkpoint_intent() == (bound, payload),
+                        'SSD durable checkpoint intent changed')
             verify_ssd_rollback_locks(descriptors)
             environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'] = canonical(upload)
 
-        return backup[action](config, inherited, environment, directory)
+        if drain_handoff is None:
+            return backup[action](config, inherited, environment, directory)
+
+        require(backup.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL,
+                'installed helper lacks SSD drain checkpoint protocol')
+
+        def confirm(phase):
+            verify_ssd_rollback_locks(descriptors)
+            require(read_upload_lifecycle_contract(config, deployment) == upload
+                    and not journal_exists(), 'SSD checkpoint authority changed during drain')
+            drain_handoff(phase)
+            if phase == 'before-intent':
+                require(not os.path.lexists(checkpoint_intent()) and not any(directory.iterdir()),
+                        'SSD checkpoint no longer empty')
+                # This is the first durable intent; do not write when drain
+                # refuses. A subsequent crash is explicitly marked SSD ON.
+                write_private_file(checkpoint_intent(), payload, gid=ROOT_GID)
+            require(read_checkpoint_intent() == (bound, payload),
+                    'SSD durable checkpoint intent changed')
+
+        return backup[action](config, inherited, environment, directory, drain_handoff=confirm)
 
 
 def checkpoint_intent():
@@ -7727,6 +7753,7 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
                 'SSD transaction journal publication missing')
 
 
+SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
 SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600  # backend/src/uploads/ssd-update-admission.ts
 
 
@@ -7949,6 +7976,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             helper = load_signed_module(config, deployment, 'update-backup.py')
             require(helper.get('SSD_CHECKPOINT_TRANSACTION') == 'fenced-sql-and-journal-v1',
                     'installed helper lacks fenced SSD transaction capability')
+            require(helper.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL,
+                    'installed helper lacks SSD drain checkpoint protocol')
             candidate_authority = dict(staged, runtime_env=config['runtime_env'])
             require(read_ssd_startup_binding(config, deployment)
                     == read_ssd_startup_binding(candidate_authority, candidate),
@@ -7973,8 +8002,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             staged, candidate, 'update-compatibility.py',
         )['check_applied_migrations']
 
-        cleanup_retention(config, deps, key)
-        cleanup_failed_retention()
+        if not ssd:
+            cleanup_retention(config, deps, key)
+            cleanup_failed_retention()
 
         options = {'upload_receipt': upload} if ssd else {}
         plan = plan_update_resources(
@@ -7997,21 +8027,42 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
         print('UPDATE_STOP ' + reason, file=sys.stderr)
         raise Refusal('update resource admission refused') from None
 
-    publish_status(identity, 'RUNNING', 'BACKUP', deps)
-
-    intent = {'candidate': identity, 'previous': previous}
-    if ssd:
-        intent['upload_contract'] = upload
-    write_private_file(checkpoint_intent(), canonical(intent).encode(), gid=ROOT_GID)
+    if not ssd:
+        publish_status(identity, 'RUNNING', 'BACKUP', deps)
+        intent = {'candidate': identity, 'previous': previous}
+        write_private_file(checkpoint_intent(), canonical(intent).encode(), gid=ROOT_GID)
 
     try:
         started = time.monotonic()
 
-        options = {'allow_ssd_capture': True} if ssd else {}
-        backup = checkpoint_call(
-            config, key, deployment, installed,
-            descriptors, identity, 'capture', plan=plan, **options,
-        )
+        if ssd:
+            project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+            factory, confirm_runtime = bind_ssd_drain_session(
+                config, deps, installed, project, upload)
+            with ssd_update_drain(factory, confirm_runtime) as confirm_idle:
+                phases = iter(('before-intent', 'before-stop', 'writers-fenced'))
+                seen = []
+
+                def handoff(phase):
+                    require(phase == next(phases, None), 'unexpected SSD drain handoff phase')
+                    if phase in ('before-intent', 'before-stop'):
+                        confirm_idle()
+                    verify_ssd_rollback_locks(descriptors)
+                    if phase == 'before-intent':
+                        publish_status(identity, 'RUNNING', 'BACKUP', deps)
+                    seen.append(phase)
+
+                backup = checkpoint_call(
+                    config, key, deployment, installed,
+                    descriptors, identity, 'capture', plan=plan,
+                    allow_ssd_capture=True, drain_handoff=handoff)
+                require(seen == ['before-intent', 'before-stop', 'writers-fenced']
+                        and os.path.lexists(checkpoint_intent()),
+                        'SSD drain checkpoint handoff did not complete')
+
+        else:
+            backup = checkpoint_call(config, key, deployment, installed,
+                                     descriptors, identity, 'capture', plan=plan)
 
         if ssd:
             complete_ssd_checkpoint_transaction(
@@ -8093,6 +8144,10 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
     except Exception as error:
         if ssd:
+            if not os.path.lexists(checkpoint_intent()) and not journal_exists():
+                reason = 'SSD_UPLOADS_BUSY' if isinstance(error, SSDUpdateDrainBusy) else 'SSD_DRAIN_UNAVAILABLE'
+                publish_status(identity, 'STOP', 'PREPARATION', deps, reason)
+                raise Refusal('SSD update did not start') from error
             publish_status(identity, 'MANUAL_RECOVERY_REQUIRED',
                            'RECOVER', deps, 'RECOVERY_REQUIRED')
             raise RecoveryRequired('SSD checkpoint transaction interrupted') from error
