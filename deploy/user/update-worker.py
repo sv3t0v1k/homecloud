@@ -5932,8 +5932,10 @@ def stop_original_ssd_database(config, deps, public_der, entry, descriptors):
         if running:
             with ssd_database_stage('STOP_REPLY'):
                 try:
+                    # -t is stable across Docker CLI releases. Newer clients
+                    # print the deprecated --time warning on stdout.
                     reply = check_output(config, deps, docker + [
-                        'stop', '--time', '60', identity,
+                        'stop', '-t', '60', identity,
                     ], timeout=75)
                 except subprocess.TimeoutExpired:
                     uncertain = 'timeout'
