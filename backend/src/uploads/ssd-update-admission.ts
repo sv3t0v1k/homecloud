@@ -1,9 +1,32 @@
+import { promises as fs } from "node:fs";
 import { ServiceUnavailableException } from "@nestjs/common";
 import type { EntityManager } from "typeorm";
 
 // Independent from the quota/capacity reservation lock. The updater will hold
 // the exclusive session-scoped counterpart only during its bounded drain.
 export const SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600;
+
+const MAINTENANCE_ROOT = "/run/homecloud/maintenance";
+
+async function liveMaintenanceInhibit(): Promise<boolean> {
+  const required = process.env.HOMECLOUD_MAINTENANCE_REQUIRED;
+  // The installed signed startup gate supplies this flag and verifies
+  // the readonly bind. Standalone development does not use this mount.
+  if (required === undefined) return false;
+  if (required !== "1") throw new Error("invalid maintenance mode");
+  const state = await fs.lstat(MAINTENANCE_ROOT);
+  if (!state.isDirectory() || state.uid !== 0 || state.gid !== 0 ||
+      (state.mode & 0o7777) !== 0o711) throw new Error("invalid maintenance directory");
+  try {
+    await fs.lstat(MAINTENANCE_ROOT + "/maintenance.inhibit");
+    // All entries, including unexpected file types or dangling symlinks,
+    // refuse new uploads. This never obstructs an existing session.
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
 
 export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "query">): Promise<void> {
   let rows: { acquired?: unknown }[];
@@ -25,4 +48,19 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
       message: acquired === false ? "New uploads are paused for maintenance" : "SSD upload admission is unavailable",
     });
   }
+  // Check under the shared SQL lock. After the worker publishes the
+  // maintenance inode, a lost SQL connection cannot reopen admission.
+  let inhibited: boolean;
+  try {
+    inhibited = await liveMaintenanceInhibit();
+  } catch {
+    throw new ServiceUnavailableException({
+      code: "SSD_UPLOAD_ADMISSION_UNAVAILABLE",
+      message: "SSD upload admission is unavailable",
+    });
+  }
+  if (inhibited) throw new ServiceUnavailableException({
+    code: "SSD_UPLOAD_ADMISSION_PAUSED",
+    message: "New uploads are paused for maintenance",
+  });
 }
