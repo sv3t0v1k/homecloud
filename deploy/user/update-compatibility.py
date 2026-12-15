@@ -4,6 +4,8 @@ import posixpath
 import re
 
 
+# The signed source archive ties this contract to its built image digests.
+SSD_UPDATE_SOURCE_PROTOCOL = 'homecloud-ssd-update-source-v1'
 ROLES = ('db', 'backend', 'frontend', 'ingress')
 APP_ROLES = ('backend', 'frontend')
 SUPPORT_ROLES = {'db': 'postgres', 'ingress': 'ingress'}

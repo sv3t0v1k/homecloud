@@ -2321,15 +2321,53 @@ def check_candidate_order(installed, candidate, channel):
         )
 
 
+SSD_UPDATE_SOURCE_PROTOCOL = 'homecloud-ssd-update-source-v1'
+
+
+def verify_ssd_update_source_protocol(config, verified_lock):
+    compatibility = load_signed_module(config, verified_lock, 'update-compatibility.py')
+    require(compatibility.get('SSD_UPDATE_SOURCE_PROTOCOL') == SSD_UPDATE_SOURCE_PROTOCOL,
+            'signed deployment does not support SSD-on updates')
+    helper = load_signed_module(config, verified_lock, 'update-backup.py')
+    require(helper.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL
+            and helper.get('SSD_CHECKPOINT_TRANSACTION') == 'fenced-sql-and-journal-v1',
+            'signed deployment lacks checkpoint drain capability')
+    return compatibility
+
+
+def require_qualified_ssd_update_source(config, deps, installed, deployment, project):
+    """For an already verified signed source under the operation locks."""
+    require(installed == deployment and type(deployment.get('manifest_sha256')) is str
+            and HASH.fullmatch(deployment['manifest_sha256']),
+            'installed and signed SSD update source differ')
+    require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
+            'permanent launcher lacks SSD update protocol')
+    require_bound_runtime_launcher(config, deployment)
+    verify_ssd_update_source_protocol(config, deployment)
+    receipt = read_upload_lifecycle_contract(config, deployment)
+    require(receipt['mode'] == 'on', 'SSD update source requires ON')
+    proof = qualify_upload_runtime(config, deps, deployment, project, expected_receipt=receipt)
+    require(proof['manifest_sha256'] == deployment['manifest_sha256']
+            and proof['upload'] == receipt, 'SSD update source runtime differs from its authority')
+    return receipt
+
+
 def stage_release(
     config, deps, public_der, deployment, installed, entry,
-    *, discovery=False,
+    *, discovery=False, qualified_ssd_source=None,
 ):
-    # Preserve the operational ON barrier until the complete lifecycle
-    # is integrated. Freeze OFF authority before staging.
-    upload_receipt = read_upload_lifecycle_contract()
-    require(upload_receipt['mode'] == 'off',
-            'SSD ON: update/recovery lifecycle is not qualified')
+    if qualified_ssd_source is None:
+        # Legacy callers retain the default OFF-only barrier.
+        upload_receipt = read_upload_lifecycle_contract()
+        require(upload_receipt['mode'] == 'off',
+                'SSD ON: update/recovery lifecycle is not qualified')
+    else:
+        require(type(qualified_ssd_source) is dict and qualified_ssd_source.get('mode') == 'on',
+                'invalid SSD stage authority')
+        project, _ = verify_recovery_runtime(config, public_der, signed_updates=True)
+        upload_receipt = require_qualified_ssd_update_source(
+            config, deps, installed, deployment, project)
+        require(upload_receipt == qualified_ssd_source, 'SSD stage authority changed')
 
     expected = entry['manifestSha256']
     channel = active_channel(config)
@@ -2387,7 +2425,10 @@ def stage_release(
         if path.startswith('deploy/user/systemd/'):
             require(candidate['source_files'][path] == deployment['source_files'][path],
                     'candidate requires a systemd unit migration')
-    compatibility = load_signed_module(staged, candidate, 'update-compatibility.py')
+    if qualified_ssd_source is not None:
+        compatibility = verify_ssd_update_source_protocol(staged, candidate)
+    else:
+        compatibility = load_signed_module(staged, candidate, 'update-compatibility.py')
     appended = compatibility['check_migrations'](installed, candidate)
     write_private_file(staged_env, read_deployment_file(env_path(config), 0o600))
     switch_images(staged, candidate)

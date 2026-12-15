@@ -10113,6 +10113,37 @@ class UploadStageIntegrationTests(UploadLifecycleFixture):
         self.output.assert_not_called()
         self.check_compose.assert_not_called()
 
+    def test_stage_on_refuses_candidate_without_signed_protocol_before_switch(self):
+        source = {'mode': 'on', 'inventory_sha256': 'd' * 64}
+        with mock.patch.object(worker, 'verify_recovery_runtime',
+                               return_value=('homecloud-user', 'fixture')), \
+                mock.patch.object(worker, 'require_qualified_ssd_update_source',
+                                  return_value=source) as qualified:
+            with self.assertRaisesRegex(worker.Refusal, 'does not support SSD-on updates'):
+                worker.stage_release(
+                    self.worker_config, self.deps, self.key,
+                    self.installed, self.installed, self.entry,
+                    qualified_ssd_source=source)
+            qualified.assert_called_once()
+        self.verify.assert_called_once()
+        self.write_runtime.assert_not_called()
+        self.switch.assert_not_called()
+        self.output.assert_not_called()
+
+    def test_stage_on_refuses_changed_source_before_creating_staging(self):
+        with mock.patch.object(worker, 'verify_recovery_runtime',
+                               return_value=('homecloud-user', 'fixture')), \
+                mock.patch.object(worker, 'require_qualified_ssd_update_source',
+                                  return_value={'mode': 'on', 'inventory_sha256': 'a' * 64}), \
+                mock.patch.object(worker, 'update_work_dir') as work:
+            with self.assertRaisesRegex(worker.Refusal, 'SSD stage authority changed'):
+                worker.stage_release(
+                    self.worker_config, self.deps, self.key,
+                    self.installed, self.installed, self.entry,
+                    qualified_ssd_source={'mode': 'on', 'inventory_sha256': 'b' * 64})
+            work.assert_not_called()
+        self.verify.assert_not_called()
+
     def test_stage_refuses_final_render_drift(self):
         changed = {
             'services': {'backend': {
@@ -10435,6 +10466,63 @@ class SSDUpdateDrainAdmissionTests(unittest.TestCase):
             with self.window():
                 self.fail("a late empty result cannot authorize the handoff")
         self.session.close.assert_called_once()
+
+
+class SSDUpdateSourceAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.lock = {'manifest_sha256': 'a' * 64}
+        self.config = {'compose_project_dir': '/signed'}
+        self.receipt = {'mode': 'on'}
+        self.evidence = {'manifest_sha256': 'a' * 64, 'upload': self.receipt}
+        self.compatibility = {'SSD_UPDATE_SOURCE_PROTOCOL': 'homecloud-ssd-update-source-v1'}
+        self.helper = {'SSD_DRAIN_HANDOFF_PROTOCOL': 'ssd-drain-private-fd-v1',
+                       'SSD_CHECKPOINT_TRANSACTION': 'fenced-sql-and-journal-v1'}
+
+    def admission(self, *, launcher='homecloud-ssd-bound-worker-v2', lock=None):
+        def signed(*args, **kwargs):
+            return {'update-compatibility.py': self.compatibility,
+                    'update-backup.py': self.helper}[args[2]]
+        with mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__', launcher, create=True), \
+                mock.patch.object(worker, 'load_signed_module', side_effect=signed), \
+                mock.patch.object(worker, 'require_bound_runtime_launcher') as verify_launcher, \
+                mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value=self.receipt), \
+                mock.patch.object(worker, 'qualify_upload_runtime', return_value=self.evidence) as verify_runtime:
+            try:
+                return worker.require_qualified_ssd_update_source(
+                    self.config, None, self.lock if lock is None else lock,
+                    self.lock, 'homecloud-user')
+            finally:
+                self.verify_runtime = verify_runtime
+                self.verify_launcher = verify_launcher
+
+    def test_exact_signed_source_gate_then_live_runtime_proof(self):
+        self.assertEqual(self.admission(), self.receipt)
+        self.verify_launcher.assert_called_once_with(self.config, self.lock)
+        self.verify_runtime.assert_called_once_with(
+            self.config, None, self.lock, 'homecloud-user', expected_receipt=self.receipt)
+
+    def test_rejects_mismatched_deployment_or_launcher_before_runtime(self):
+        for options in ({'launcher': None}, {'lock': {'manifest_sha256': 'b' * 64}}):
+            with self.subTest(options=options), self.assertRaises(worker.Refusal):
+                self.admission(**options)
+            self.verify_runtime.assert_not_called()
+
+    def test_refuses_older_signed_source_and_helper_without_falling_back(self):
+        for mapping in (self.compatibility, self.helper):
+            with self.subTest(mapping=mapping.copy()):
+                original = mapping.copy()
+                mapping.clear()
+                try:
+                    with self.assertRaises(worker.Refusal):
+                        self.admission()
+                    self.verify_runtime.assert_not_called()
+                finally:
+                    mapping.update(original)
+
+    def test_rejects_drift_that_changes_the_runtime_upload_contract(self):
+        self.evidence['upload'] = {'mode': 'off'}
+        with self.assertRaises(worker.Refusal):
+            self.admission()
 
 
 class SSDDrainRuntimeBindingTests(unittest.TestCase):
