@@ -729,6 +729,67 @@ class ReleaseBackupLifecycleTests(unittest.TestCase):
         self.marker.unlink()
         self.events.append("finish")
 
+    def run_ssd_drain_handoff(self, reject=None):
+        from contextlib import nullcontext
+        import recovery_config
+
+        plan = {"upload_mount": str(self.parent),
+                "upload_contract": {"mode": "on"}}
+        marker_id = [1, 2]
+
+        def record(marker, snapshot, services):
+            self.events.append("record-prepared" if marker else "record-intent")
+
+        def prepare(_operation, callback):
+            callback(marker_id)
+            self.create_inhibit()
+            return marker_id
+
+        def drain(phase):
+            self.events.append(phase)
+            if phase == reject:
+                raise storage.StorageError("drain refused")
+
+        with patch.dict(os.environ, {"HOMECLOUD_RECOVERY_UPLOAD_CONTRACT": "on",
+                                    "HOMECLOUD_UPDATE_CHECKPOINT_DIR": str(self.parent)}), \
+                patch.object(storage, "verified_user_recovery_root", return_value=ROOT), \
+                patch.object(storage, "release_backup_operation_lock", return_value=nullcontext(10)), \
+                patch.object(recovery_config, "qualify_user_upload_recovery_config", return_value=plan), \
+                patch.object(storage, "prepare_checkpoint_marker", side_effect=prepare), \
+                patch.object(storage, "reconcile_checkpoint_marker", return_value=True), \
+                patch.object(storage, "verify_backup_capture",
+                             side_effect=lambda *a, **k: self.events.append("writer-fence")):
+            with storage.release_backup_window(
+                    restart=False, before_stop=record, checkpoint_operation="a" * 64,
+                    upload_plan=plan, drain_handoff=drain):
+                self.events.append("backup")
+
+    def test_drain_handoff_refusal_does_not_create_intent_or_stop(self):
+        with self.assertRaisesRegex(storage.StorageError, "drain refused"):
+            self.run_ssd_drain_handoff(reject="before-intent")
+        self.assertEqual(self.events, ["before-intent"])
+        self.assertFalse(self.marker.exists())
+
+    def test_drain_handoff_loss_after_intent_does_not_stop(self):
+        with self.assertRaisesRegex(storage.StorageError, "drain refused"):
+            self.run_ssd_drain_handoff(reject="before-stop")
+        self.assertEqual(self.events,
+                         ["before-intent", "record-intent", "record-prepared", "inhibit", "before-stop"])
+        self.assertTrue(self.marker.exists())
+
+    def test_drain_handoff_acknowledges_only_after_verified_writer_fence(self):
+        self.run_ssd_drain_handoff()
+        self.assertEqual(self.events, ["before-intent", "record-intent", "record-prepared",
+                                       "inhibit", "before-stop", "stop", "writer-fence",
+                                       "writers-fenced", "backup", "writer-fence"])
+
+    def test_drain_handoff_is_not_valid_for_standalone_backup(self):
+        with self.assertRaisesRegex(storage.StorageError, "SSD drain handoff"):
+            with storage.release_backup_window(drain_handoff=lambda _phase: None):
+                self.fail("standalone backup must not use update admission")
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.marker.exists())
+
     def test_release_success_and_real_operation_lock(self):
         with storage.release_backup_window():
             self.assertTrue(self.marker.exists())
