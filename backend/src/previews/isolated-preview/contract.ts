@@ -29,6 +29,16 @@ export function previewHeader(magic: "HCP1" | "HCR1" | "HCH1" | "HCA1", length: 
 }
 
 export function assertPreviewPng(data: Buffer): void {
+  inspectPreviewPng(data, false);
+}
+
+/** Worker-only cleanup of FFmpeg's copied EXIF. The RPC receiver stays strict. */
+export function removePreviewExif(data: Buffer): Buffer {
+  const exif = inspectPreviewPng(data, true);
+  return exif ? Buffer.concat([data.subarray(0, exif[0]), data.subarray(exif[1])]) : data;
+}
+
+function inspectPreviewPng(data: Buffer, removeExif: boolean): [number, number] | undefined {
   if (
     data.length < 45 || data.length > OUTPUT_LIMIT ||
     !data.subarray(0, 8).equals(PNG_SIGNATURE) ||
@@ -44,6 +54,7 @@ export function assertPreviewPng(data: Buffer): void {
   let seenData = false;
   let endedData = false;
   let chunks = 0;
+  let exif: [number, number] | undefined;
   while (offset < data.length) {
     if (++chunks > 256 || offset + 12 > data.length) throw new Error("Preview unavailable");
     const length = data.readUInt32BE(offset);
@@ -55,6 +66,9 @@ export function assertPreviewPng(data: Buffer): void {
       if (offset !== 8 || length !== 13) throw new Error("Preview unavailable");
     } else if (exactBytes(data, offset + 4, "pHYs")) {
       if (seenData || length !== 9) throw new Error("Preview unavailable");
+    } else if (removeExif && exactBytes(data, offset + 4, "eXIf")) {
+      if (exif || seenData || offset === 8 || length < 8) throw new Error("Preview unavailable");
+      exif = [offset, end];
     } else if (exactBytes(data, offset + 4, "IDAT")) {
       if (endedData || length === 0) throw new Error("Preview unavailable");
       seenData = true;
@@ -65,6 +79,7 @@ export function assertPreviewPng(data: Buffer): void {
     offset = end;
   }
   if (!endedData) throw new Error("Preview unavailable");
+  return exif;
 }
 
 type PreviewMime =

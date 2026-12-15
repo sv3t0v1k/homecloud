@@ -3,7 +3,7 @@ import { chmod, lstat, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { assertPreviewSandbox } from "./sandbox";
 import {
-  assertPreviewPng, DEADLINE_MS, HEALTH_DEADLINE_MS, INPUT_LIMIT, OUTPUT_LIMIT,
+  removePreviewExif, DEADLINE_MS, HEALTH_DEADLINE_MS, INPUT_LIMIT, OUTPUT_LIMIT,
   PREVIEW_SOCKET, previewDemuxer, previewHeader, exactBytes,
 } from "./contract";
 
@@ -97,8 +97,7 @@ async function render(data: Buffer, signal: AbortSignal): Promise<Buffer> {
       "-vf", PREVIEW_FRAME_FILTER,
       "-threads", "1", "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2pipe", "pipe:1",
     ], OUTPUT_LIMIT, signal, directory);
-    assertPreviewPng(output);
-    return output;
+    return removePreviewExif(output);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
