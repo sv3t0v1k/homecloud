@@ -1,0 +1,290 @@
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DataSource } from "typeorm";
+import appDataSource from "../data-source";
+import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
+import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
+import { PostgresSsdFinalizationStore } from "./ssd-finalization-store";
+
+const url = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const postgres = url ? describe : describe.skip;
+const digest = "f".repeat(64);
+
+postgres("Public SSD cancellation guards", () => {
+  const priorRoot = process.env.STORAGE_PATH;
+  const priorSsd = process.env.UPLOAD_SSD_PATH;
+  let admin: DataSource, db: DataSource, root: string, schema: string;
+  let operation: string, upload: string, session: number;
+
+  beforeEach(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "hc-cancel-ssd-"));
+    fs.mkdirSync(path.join(root, ".tmp"));
+    process.env.STORAGE_PATH = root;
+    delete process.env.UPLOAD_SSD_PATH;
+    schema = "cancel_ssd_" + randomUUID().replace(/-/g, "");
+    admin = await new DataSource({ type: "postgres", url }).initialize();
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    db = await new DataSource({
+      type: "postgres", url, schema, migrations: appDataSource.options.migrations,
+      extra: { options: `-c search_path=${schema} -c statement_timeout=5000` },
+    }).initialize();
+    await db.runMigrations();
+    await db.query(`INSERT INTO users(id,email,password,"storageQuota") VALUES (1,'test@example.org','x',1000)`);
+    await db.query(`INSERT INTO folders (id,name,"userId") VALUES (1,'shared',1)`);
+    const [file] = await db.query(`INSERT INTO files(name,"userId","isFolder","folderId")
+      VALUES ('shared',1,true,1) RETURNING id`);
+    await db.query(`INSERT INTO share_links(id,token,"userId","fileId","isFolder","allowUpload")
+      VALUES (1,'share-guard',1,$1,true,true)`, [file.id]);
+  }, 30000);
+
+  afterEach(async () => {
+    if (priorRoot === undefined) delete process.env.STORAGE_PATH;
+    else process.env.STORAGE_PATH = priorRoot;
+    if (priorSsd === undefined) delete process.env.UPLOAD_SSD_PATH;
+    else process.env.UPLOAD_SSD_PATH = priorSsd;
+    if (db?.isInitialized) await db.destroy();
+    if (admin?.isInitialized) {
+      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+      await admin.destroy();
+    }
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  async function reserve(state = "assembling", owner = false, expired = false) {
+    operation = randomUUID();
+    upload = randomUUID();
+    const [row] = await db.query(
+      `INSERT INTO upload_sessions ("uploadId", filename, "totalSize","uploadedSize","chunkSize","totalChunks",
+        "uploadedCount","accountingInitialized","tempPath","workspaceId",status,"expiresAt","userId",
+        "expectedSha256",origin,"shareLinkId","shareRootFolderId","parentId")
+       VALUES ($1,'test.bin',6,6,6,1,1,true,$2,$3,'uploading',clock_timestamp()+$7::interval,1,$4,$5,$6,$6,1) RETURNING id`,
+      [upload, "/ssd/" + upload, SSD_UPLOAD_WORKSPACE_ID, digest, owner ? "owner" : "public", owner ? null : 1, expired ? "-1 hour" : "1 hour"],
+    );
+    session = row.id;
+    await db.query(`INSERT INTO upload_chunks ("sessionId","chunkIndex","byteSize",sha256) VALUES ($1,0,6,$2)`, [session, digest]);
+    const base = new PostgresSsdFinalizationStore(db, "ssd");
+    const store = owner ? base : base.withPublicAccess({
+      userId: 1, shareLinkId: 1, shareRootFolderId: 1, authorize: async () => undefined,
+    });
+    const relativeObjectKey = `1/${operation}.ssd-finalized`;
+    await store.begin({
+      id: operation, uploadId: upload, userId: 1, expectedSha256: digest,
+      binding: {
+        sourceRoot: "/ssd", sourcePath: "/ssd/" + upload, sourceWorkspaceId: SSD_UPLOAD_WORKSPACE_ID,
+        sourceDevice: "1", sourceInode: "2", sourceDirectoryDevice: "1", sourceDirectoryInode: "3",
+        targetRoot: root, targetStorageId: LEGACY_STORAGE_ID,
+        targetDevice: "4", targetInode: "5", targetDirectoryDevice: "4", targetDirectoryInode: "6",
+        temporaryPath: `${root}/1/.${operation}.assembling`,
+        storagePath: root + "/" + relativeObjectKey, relativeObjectKey,
+      },
+    });
+    if (state === "assembling") return store;
+    await store.recordTarget(operation, { device: "4", inode: "7" });
+    await store.transition(operation, "assembling", "verified");
+    if (state === "verified") return store;
+    await store.recordMimeType(operation, "text/plain");
+    await store.transition(operation, "verified", "publishing");
+    if (state === "publishing") return store;
+    await store.transition(operation, "publishing", "published");
+    return store;
+  }
+
+  it("chooses one durable owner SSD filename even when an existing file takes the name after publication", async () => {
+    const store = await reserve("published", true);
+    const requested = "test.bin";
+    const finalName = "test (2).bin";
+    const [existing] = await db.query(
+      `INSERT INTO files(name,"userId","parentId","storagePath","storageLocationId","relativeObjectKey")
+       VALUES ($1,1,1,$2,$3,'1/existing-object') RETURNING id`,
+      [requested, path.join(root, "1/existing-object"), LEGACY_STORAGE_ID],
+    );
+    await db.query(`INSERT INTO folders(id,name,"userId","parentId") VALUES (2,'test (1).bin',1,1)`);
+    const created = await store.commit(operation);
+    expect(created.name).toBe(finalName);
+    expect((await store.commit(operation)).id).toBe(created.id);
+    expect((await store.lookup(operation)).file?.name).toBe(finalName);
+    expect(await db.query('SELECT filename FROM upload_sessions WHERE id=$1', [session]))
+      .toEqual([{ filename: requested }]);
+    expect(await db.query('SELECT filename FROM ssd_finalization_operations WHERE id=$1', [operation]))
+      .toEqual([{ filename: finalName }]);
+    await expect(db.query(
+      `UPDATE ssd_finalization_operations SET filename='renamed-later.bin' WHERE id=$1`,
+      [operation],
+    )).rejects.toThrow("Finalization bindings are immutable");
+    await expect(db.undoLastMigration()).rejects.toThrow("Pending renamed SSD finalizations prevent rollback");
+    await store.finishCleanup(operation);
+    const clean = await store.lookup(operation);
+    expect(clean.operation.cleanupState).toBe("cleaned");
+    expect(clean.file?.id).toBe(created.id);
+    expect(await db.query('SELECT name FROM files WHERE id=$1', [existing.id])).toEqual([{ name: requested }]);
+    expect(await db.query('SELECT "storageUsed" FROM users WHERE id=1'))
+      .toEqual([{ storageUsed: "6" }]);
+    const old = operation;
+    await reserve("assembling", true);
+    expect(operation).not.toBe(old);
+  });
+
+  it("keeps the journal name immutable on a public commit and outside an owner commit", async () => {
+    await reserve("published", false);
+    await expect(db.query(
+      `UPDATE ssd_finalization_operations SET state='committed',"fileId"=999,filename='arbitrary.bin' WHERE id=$1`,
+      [operation],
+    )).rejects.toThrow("Finalization bindings are immutable");
+    await expect(db.query(
+      `UPDATE ssd_finalization_operations SET filename='arbitrary.bin' WHERE id=$1`,
+      [operation],
+    )).rejects.toThrow("Finalization bindings are immutable");
+  });
+
+  async function moveToCancellationRollbackBoundary() {
+    const newest = async () => (await db.query(
+      'SELECT name FROM migrations ORDER BY "timestamp" DESC LIMIT 1',
+    ))[0]?.name;
+    // These cases test the down() of cancellation, not the unrelated cover
+    // migration now installed after it. Use TypeORM's real rollback sequence.
+    expect(await newest()).toBe("FinalizeOwnerSsdFilename1792832500000");
+    await db.undoLastMigration();
+    expect(await newest()).toBe("PublicShareAppearance1792832400000");
+    await db.undoLastMigration();
+    expect(await newest()).toBe("CancelPublicSsdFinalization1792832300000");
+  }
+
+  const revoke = () => db.query('UPDATE share_links SET "isActive"=false WHERE id=1');
+  const checkpoint = `UPDATE ssd_finalization_operations SET state='cancelling',
+    "cancellationBytes"=CASE WHEN "targetArtifactInode" IS NOT NULL THEN "totalSize" END WHERE id=$1`;
+  const begin = () => db.query(checkpoint, [operation]);
+  const finish = `UPDATE ssd_finalization_operations SET state='cancelled',"cleanupState"='cleaned' WHERE id=$1`;
+  const terminal = () => db.transaction(async manager => {
+    await manager.query(finish, [operation]);
+    await manager.query(`UPDATE upload_sessions SET status='aborted' WHERE id=$1`, [session]);
+    await manager.query('DELETE FROM upload_chunks WHERE "sessionId"=$1', [session]);
+  });
+
+  it.each(["assembling", "verified", "publishing", "published"])("cancels revoked %s only through two durable transitions", async state => {
+    await reserve(state);
+    await expect(begin()).rejects.toThrow("Invalid SSD cancellation transition");
+    await revoke();
+    await expect(db.query(finish, [operation])).rejects.toThrow("Invalid SSD cancellation transition");
+    await expect(db.transaction(async manager => {
+      await manager.query(checkpoint, [operation]);
+      await manager.query(finish, [operation]);
+    })).rejects.toThrow("Invalid SSD cancellation transition");
+    await begin();
+    await expect(db.query(`UPDATE ssd_finalization_operations SET state='published'`)).rejects.toThrow("Invalid SSD cancellation");
+    await expect(db.query(`UPDATE upload_sessions SET status='aborted'`)).rejects.toThrow("reserved");
+    await expect(db.query("DELETE FROM upload_chunks")).rejects.toThrow("reserved");
+    await expect(db.transaction(async manager => {
+      await manager.query(finish, [operation]);
+      await manager.query("DELETE FROM upload_chunks");
+    })).rejects.toThrow("Incomplete SSD cancellation");
+    await moveToCancellationRollbackBoundary();
+    await expect(db.undoLastMigration()).rejects.toThrow("prevent rollback");
+    await db.query('UPDATE share_links SET "isActive"=true WHERE id=1');
+    await terminal();
+    expect(await db.query('SELECT state,"cleanupState","fileId" FROM ssd_finalization_operations'))
+      .toEqual([{ state: "cancelled", cleanupState: "cleaned", fileId: null }]);
+    expect(await db.query('SELECT "storageUsed" FROM users')).toEqual([{ storageUsed: "0" }]);
+    await expect(db.undoLastMigration()).rejects.toThrow("prevent rollback");
+    await reserve();
+  });
+
+  it("freezes the observed size of an interrupted assembling target", async () => {
+    const store = await reserve();
+    await store.recordTarget(operation, { device: "4", inode: "7" });
+    await revoke();
+    const update = `UPDATE ssd_finalization_operations SET state='cancelling',"cancellationBytes"=$1`;
+    for (const size of [null, -1, 7]) {
+      await expect(db.query(update, [size])).rejects.toThrow("CHK_ssd_cancellation_size");
+    }
+    await db.query(update, [3]);
+    await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelled',
+      "cleanupState"='cleaned',"cancellationBytes"=2`)).rejects.toThrow("Invalid SSD cancellation transition");
+    await terminal();
+    expect(await db.query('SELECT "cancellationBytes" FROM ssd_finalization_operations'))
+      .toEqual([{ cancellationBytes: "3" }]);
+  });
+
+  it("refuses a truncated post-verification target", async () => {
+    await reserve("verified");
+    await revoke();
+    await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelling',
+      "cancellationBytes"=5`)).rejects.toThrow("Invalid SSD cancellation transition");
+    await begin();
+    await terminal();
+    expect(await db.query('SELECT "cancellationBytes" FROM ssd_finalization_operations'))
+      .toEqual([{ cancellationBytes: "6" }]);
+  });
+
+  it("accepts an expired session even while the public link remains active", async () => {
+    // The application clock models the earlier reservation. PostgreSQL uses
+    // its own clock to evaluate cancellation after the session deadline.
+    const clock = jest.spyOn(Date, "now").mockReturnValue(Date.now() - 7200000);
+    try {
+      await reserve("assembling", false, true);
+    } finally {
+      clock.mockRestore();
+    }
+    await begin();
+    await terminal();
+    expect(await db.query("SELECT status FROM upload_sessions")).toEqual([{ status: "aborted" }]);
+  });
+
+  it("allows expiration of the share but not read-only mode or modified bindings", async () => {
+    await reserve();
+    await db.query('UPDATE share_links SET "allowUpload"=false');
+    await expect(begin()).rejects.toThrow("Invalid SSD cancellation");
+    await db.query(`UPDATE share_links SET "expiresAt"=clock_timestamp()-interval '1 second'`);
+    await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelling',filename='other'`)).rejects.toThrow("mutation");
+    await begin();
+    await terminal();
+    expect(await db.query("SELECT status FROM upload_sessions")).toEqual([{ status: "aborted" }]);
+  });
+
+  it("rejects cancellation for private sessions", async () => {
+    await reserve("published", true);
+    await revoke();
+    await expect(begin()).rejects.toThrow("uncommitted public session");
+  });
+
+  it("preserves commit, cleanup and normal File updates but never cancels a committed operation", async () => {
+    const store = await reserve("published");
+    const file = await store.commit(operation);
+    await revoke();
+    await expect(begin()).rejects.toThrow("Invalid SSD cancellation");
+    await store.finishCleanup(operation);
+    await db.query(`UPDATE files SET name='renamed.bin' WHERE id=$1`, [file.id]);
+    await expect(begin()).rejects.toThrow("Invalid SSD cancellation");
+    expect(await db.query(`SELECT "storageUsed" FROM users`)).toEqual([{ storageUsed: "6" }]);
+  });
+
+  it("prevents foreign File placement on both names during and after cancellation", async () => {
+    await reserve("published");
+    await revoke();
+    await begin();
+    const insert = (key: string) => db.query(
+      `INSERT INTO files(name,"userId","storagePath","relativeObjectKey","storageLocationId",size,checksum)
+       VALUES ('other.bin',1,$1,$2,$3,6,$4)`, [root + "/" + key, key, LEGACY_STORAGE_ID, digest]);
+    await expect(insert(`1/${operation}.ssd-finalized`)).rejects.toThrow("Reserved SSD artifact");
+    await expect(insert(`1/.${operation}.assembling`)).rejects.toThrow("Reserved SSD artifact");
+    await terminal();
+    await expect(insert(`1/${operation}.ssd-finalized`)).rejects.toThrow("Reserved SSD artifact");
+    await insert("1/other.bin");
+    await expect(db.query(`UPDATE files SET "relativeObjectKey"=$1,"storagePath"=$2 WHERE name='other.bin'`,
+      [`1/${operation}.ssd-finalized`, `${root}/1/${operation}.ssd-finalized`])).rejects.toThrow("Reserved SSD artifact");
+  });
+
+  it("restores the original update trigger on rollback with no cancellations", async () => {
+    await reserve();
+    await moveToCancellationRollbackBoundary();
+    await db.undoLastMigration();
+    await expect(db.query(`UPDATE ssd_finalization_operations SET state='cancelling'`))
+      .rejects.toThrow("Invalid finalization transition");
+    await db.runMigrations();
+    await revoke();
+    await begin();
+    await terminal();
+    expect(await db.query("SELECT state FROM ssd_finalization_operations")).toEqual([{ state: "cancelled" }]);
+  });
+});

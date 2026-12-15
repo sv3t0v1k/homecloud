@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as path from "node:path";
 import { StorageService } from "../storage/storage.service";
 import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
@@ -38,9 +39,12 @@ export class IsolatedSsdFinalizationFilesystem
   private target: SecureFilesystem | undefined;
   private binding: Readonly<FinalizationBinding> | undefined;
   private temporaryPin: Pin | undefined;
+  private targetDirectoryPin: Pin | undefined;
+  private anonymousTemporary: { fd: number; seal: string } | undefined;
   private closed = false;
   private published = false;
   private recoveryIdentity: ArtifactIdentity | null | undefined;
+  private recoveryMayAdmitTemporary = false;
 
   constructor(
     private readonly storage: StorageService,
@@ -58,9 +62,10 @@ export class IsolatedSsdFinalizationFilesystem
     return this.acquire(userId, uploadId, operationId);
   }
 
-  reopen(operation: RecoveryOperation): void {
+  reopen(operation: RecoveryOperation): ArtifactIdentity | undefined {
     try {
       this.recoveryIdentity = operation.targetIdentity;
+      this.recoveryMayAdmitTemporary = operation.state === "assembling" && !operation.targetIdentity;
       this.acquire(
         operation.userId,
         operation.uploadId,
@@ -84,10 +89,24 @@ export class IsolatedSsdFinalizationFilesystem
             inode: artifact.identity.inode,
           };
           this.published = !!final;
+          if (!operation.targetIdentity) {
+            // inspectTarget has checked the private seal, empty bytes, and exact
+            // open inode. Sync file and name before publishing a DB identity.
+            fs.fsyncSync(artifact.fd);
+            this.target!.sync(path.dirname(operation.binding.temporaryPath), true);
+            this.recoveryIdentity = artifact.identity;
+            this.recoveryMayAdmitTemporary = false;
+            this.assertBinding(operation.binding);
+            return artifact.identity;
+          }
         }
+        return undefined;
       } catch (error) {
-        if (temporary) fs.closeSync(temporary.fd);
-        if (final) fs.closeSync(final.fd);
+        // Once assigned, outer close owns the fd (and may already have run).
+        if (!this.temporaryPin) {
+          if (temporary) fs.closeSync(temporary.fd);
+          if (final) fs.closeSync(final.fd);
+        }
         throw error;
       }
     } catch (error) {
@@ -150,7 +169,7 @@ export class IsolatedSsdFinalizationFilesystem
       const targetDirectory = path.join(targetRoot, String(userId));
       this.storage.assertTrustedPath(targetDirectory, true, true);
       if (!expected) this.target.mkdir(targetDirectory);
-      const targetDirectoryPin = this.pinDirectory(
+      const targetDirectoryPin = this.targetDirectoryPin = this.pinDirectory(
         targetDirectory,
         this.target,
       );
@@ -176,6 +195,9 @@ export class IsolatedSsdFinalizationFilesystem
         placement.storagePath !== storagePath
       )
         throw new Error("Unapproved finalization target placement");
+      const key = expected ? expected.temporaryOwnershipKey : randomBytes(32).toString("hex");
+      if (key !== undefined && (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key)))
+        throw new Error("Invalid temporary ownership key");
       this.binding = Object.freeze({
         sourceWorkspaceId: this.record.id,
         sourceRoot,
@@ -190,6 +212,7 @@ export class IsolatedSsdFinalizationFilesystem
         targetInode: targetRootPin.inode,
         targetDirectoryDevice: targetDirectoryPin.device,
         targetDirectoryInode: targetDirectoryPin.inode,
+        ...(key === undefined ? {} : { temporaryOwnershipKey: key }),
         temporaryPath,
         storagePath,
         relativeObjectKey: placement.relativeObjectKey,
@@ -265,18 +288,70 @@ export class IsolatedSsdFinalizationFilesystem
     return this.source!.open(chunk);
   }
 
+  private temporarySeal(binding: FinalizationBinding, fd: number, stat: fs.BigIntStats): Buffer {
+    const key = binding.temporaryOwnershipKey;
+    if (!key || stat.dev.toString() !== binding.targetDevice)
+      throw new Error("Finalization temporary ownership unavailable");
+    return createHmac("sha256", Buffer.from(key, "hex"))
+      .update(JSON.stringify([
+        "homecloud:ssd-empty-temporary:v1",
+        binding.sourceWorkspaceId,
+        binding.sourcePath,
+        binding.temporaryPath,
+        binding.targetDirectoryDevice,
+        binding.targetDirectoryInode,
+        stat.dev.toString(),
+        stat.ino.toString(),
+        this.target!.ssdTemporaryBirth(fd),
+      ]))
+      .digest();
+  }
+
+  private hasTemporarySeal(binding: FinalizationBinding, fd: number, stat: fs.BigIntStats): boolean {
+    if (!binding.temporaryOwnershipKey)
+      return false;
+    const seal = this.target!.readSsdTemporarySeal(fd);
+    return typeof seal === "string" && /^[0-9a-f]{64}$/.test(seal) &&
+      timingSafeEqual(Buffer.from(seal, "hex"), this.temporarySeal(binding, fd, stat));
+  }
+
+  prepareTemporary(binding: FinalizationBinding): void {
+    this.assertBinding(binding);
+    if (this.temporaryPin || this.anonymousTemporary)
+      throw new Error("Finalization temporary already prepared");
+    if (!binding.temporaryOwnershipKey)
+      throw new Error("Legacy finalization without a prepared target requires manual recovery");
+    const parent = this.targetDirectoryPin!.fd;
+    const fd = this.target!.openAnonymousSsdTemporary(binding.temporaryPath, parent);
+    try {
+      const proposed = fs.fstatSync(fd, { bigint: true });
+      const seal = this.temporarySeal(binding, fd, proposed).toString("hex");
+      // Fail without allocating a database reservation if this filesystem
+      // cannot provide an anonymous, birth-time-bound, durable inode seal.
+      this.target!.sealSsdTemporary(binding.temporaryPath, parent, fd, seal);
+      this.anonymousTemporary = { fd, seal };
+    } catch (error) {
+      fs.closeSync(fd);
+      throw error;
+    }
+  }
+
   createTemporary(binding: FinalizationBinding): number {
     this.assertBinding(binding);
-    if (this.temporaryPin)
-      throw new Error("Finalization temporary already created");
-    const fd = this.target!.open(binding.temporaryPath, "wx");
+    if (!this.anonymousTemporary) this.prepareTemporary(binding);
+    const { fd, seal } = this.anonymousTemporary!;
+    this.anonymousTemporary = undefined;
     let anchor: number | undefined;
     try {
-      this.assertRegularFile(fs.fstatSync(fd, { bigint: true }));
+      const proposed = fs.fstatSync(fd, { bigint: true });
+      // Only a durable reservation can make a name visible. Link without
+      // replacement and sync both inode and directory before recordTarget.
+      this.target!.linkSsdTemporary(binding.temporaryPath, this.targetDirectoryPin!.fd, fd, seal);
       anchor = this.target!.open(binding.temporaryPath);
       const actual = fs.fstatSync(anchor, { bigint: true });
-      const writer = fs.fstatSync(fd, { bigint: true });
-      if (writer.dev !== actual.dev || writer.ino !== actual.ino)
+      this.assertRegularFile(actual);
+      if (proposed.dev !== actual.dev || proposed.ino !== actual.ino ||
+          actual.size !== 0n || !this.hasTemporarySeal(binding, anchor, actual))
         throw new Error("Finalization temporary changed during creation");
       this.temporaryPin = {
         path: binding.temporaryPath,
@@ -284,17 +359,11 @@ export class IsolatedSsdFinalizationFilesystem
         device: actual.dev.toString(),
         inode: actual.ino.toString(),
       };
-      if (this.recoveryIdentity === null) {
-        // This capability exclusively created and pinned the inode. The caller
-        // still must durably record it before transitions or publication.
-        this.recoveryIdentity = {
-          device: actual.dev.toString(),
-          inode: actual.ino.toString(),
-        };
-      }
-      // Retain partial bytes on any later error. Recovery may adopt this inode
-      // only after recordTarget has durably persisted its exact identity.
-      this.target!.sync(path.dirname(binding.temporaryPath), true);
+      this.recoveryIdentity = {
+        device: actual.dev.toString(),
+        inode: actual.ino.toString(),
+      };
+      this.recoveryMayAdmitTemporary = false;
       return fd;
     } catch (error) {
       if (anchor !== undefined) fs.closeSync(anchor);
@@ -338,12 +407,19 @@ export class IsolatedSsdFinalizationFilesystem
         device: stat.dev.toString(),
         inode: stat.ino.toString(),
       };
-      if (
-        this.recoveryIdentity !== undefined &&
-        (!this.recoveryIdentity ||
-          identity.device !== this.recoveryIdentity.device ||
-          identity.inode !== this.recoveryIdentity.inode)
-      )
+      if (this.recoveryIdentity === null) {
+        if (final || !this.recoveryMayAdmitTemporary || stat.size !== 0n)
+          throw new Error("Unowned recovery target artifact");
+      } else if (this.recoveryIdentity !== undefined && (
+        identity.device !== this.recoveryIdentity.device ||
+        identity.inode !== this.recoveryIdentity.inode
+      )) {
+        throw new Error("Unowned recovery target artifact");
+      }
+      // A sealed operation must keep the original birth identity even after
+      // recordTarget and rename; dev/ino alone can be reused after a crash.
+      if ((this.recoveryIdentity === null || binding.temporaryOwnershipKey !== undefined) &&
+          !this.hasTemporarySeal(binding, fd, stat))
         throw new Error("Unowned recovery target artifact");
       return { fd, identity };
     } catch (error) {
@@ -389,6 +465,31 @@ export class IsolatedSsdFinalizationFilesystem
     fs.fsyncSync(this.temporaryPin.fd);
     this.target!.sync(path.dirname(binding.storagePath), true);
     this.assertBinding(binding);
+  }
+
+  // The caller has persisted cancellation and verified the content through
+  // a second descriptor. Unlink only the inode pinned at reopen, never a path
+  // substituted since verification. A retry must sync even after ENOENT.
+  removeCancelledTarget(binding: FinalizationBinding, observed: ArtifactIdentity | null): void {
+    this.assertBinding(binding);
+    const pin = this.temporaryPin;
+    if (pin) {
+      if (!observed || !this.recoveryIdentity ||
+          pin.device !== observed.device || pin.inode !== observed.inode ||
+          pin.device !== this.recoveryIdentity.device || pin.inode !== this.recoveryIdentity.inode)
+        throw new Error("Unverified cancellation target");
+      this.target!.removeOwned(pin.path, pin.fd);
+      this.temporaryPin = undefined;
+      fs.closeSync(pin.fd);
+    } else if (observed) throw new Error("Cancellation target pin missing");
+    this.target!.sync(path.dirname(binding.storagePath), true);
+    for (const final of [false, true]) {
+      const remaining = this.inspectTarget(binding, final);
+      if (remaining) {
+        fs.closeSync(remaining.fd);
+        throw new Error("Unexpected remaining cancellation target");
+      }
+    }
   }
 
   removeChunk(
@@ -516,6 +617,7 @@ export class IsolatedSsdFinalizationFilesystem
     this.target?.close();
     for (const pin of this.pins) fs.closeSync(pin.fd);
     if (this.temporaryPin) fs.closeSync(this.temporaryPin.fd);
+    if (this.anonymousTemporary) fs.closeSync(this.anonymousTemporary.fd);
     // PreparedSsdWorkspace owns and releases the shared source capability.
   }
 }

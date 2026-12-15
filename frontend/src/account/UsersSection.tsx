@@ -13,10 +13,11 @@ import {
   type AdminUser,
   type AdminUserPage,
 } from './api'
+import { quotaBytes, quotaMegabytes } from './quota'
 
 const PAGE_SIZE = 25
-const DEFAULT_QUOTA = '10737418240'
-const MAX_QUOTA = 9007199254740991n
+const DEFAULT_QUOTA = '10240'
+const QUOTA_ERROR = 'Введите квоту без ведущих нулей, например 512 или 1,5 ГБ. Квота должна быть меньше 8192 ТБ.'
 
 type LoadStatus = 'loading' | 'ready' | 'error' | 'forbidden'
 type Role = AdminUser['role']
@@ -51,6 +52,7 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
   const createButton = useRef<HTMLButtonElement>(null)
   const returnFocusId = useRef<string | null>(null)
   const waitingForRefreshedOpener = useRef(false)
+  const storageQuota = editor && 'quota' in editor ? quotaBytes(editor.quota) : null
   const editorKey = editor ? editorTriggerId(editor) : null
 
   useLayoutEffect(() => {
@@ -134,12 +136,15 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
       setError('Введите имя пользователя.')
       return
     }
-    if ((editor.kind === 'create' || editor.kind === 'edit') && !validQuota(editor.quota)) {
-      setError(`Введите целую квоту от 0 до ${MAX_QUOTA.toString()} байт без пробелов и ведущих нулей.`)
-      return
+    let currentEditor = editor
+    if ('quota' in editor) {
+      if (storageQuota === null) {
+        setError(QUOTA_ERROR)
+        return
+      }
+      currentEditor = { ...editor, quota: storageQuota }
     }
 
-    const currentEditor = editor
     mutationLock.current = true
     onMutationBusyChange?.(true)
     setBusy(true)
@@ -247,9 +252,10 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
                 <option value="ADMIN">Администратор</option>
               </select>
             </label>
-            <label className="field">Квота, байты
-              <input className="input" disabled={busy} inputMode="numeric" maxLength={16} onChange={(event) => setEditor({ ...editor, quota: event.target.value })} pattern="0|[1-9][0-9]*" required value={editor.quota} />
-              <span className="account-hint">{validQuota(editor.quota) ? formatBytes(editor.quota) : 'Только целое неотрицательное число байт.'}</span>
+            <label className="field">Квота, МБ
+              <input className="input" disabled={busy} onChange={(event) => setEditor({ ...editor, quota: event.target.value })} required value={editor.quota} />
+              <span className="account-hint">Без единицы — МБ. Можно указать 512 МБ, 10 ГБ или 1,5 TB.</span>
+              <span className="account-hint">{storageQuota !== null ? formatBytes(storageQuota) : QUOTA_ERROR}</span>
             </label>
           </div>
           {editor.kind === 'create' ? <div className="admin-user-form-grid">
@@ -320,7 +326,7 @@ export function UsersSection({ onMutationBusyChange, currentUserId, onCurrentUse
               </dl>
             </details></td>
             <td><div className="admin-user-actions">
-              <button className="icon-button" disabled={busy} id={`admin-edit-${user.id}`} onClick={() => openEditor({ kind: 'edit', user, name: user.name, email: user.email, role: user.role, quota: user.storageQuota })} type="button" aria-label={`Редактировать ${user.name}`}><Icon name="edit" /><span>Редактировать</span></button>
+              <button className="icon-button" disabled={busy} id={`admin-edit-${user.id}`} onClick={() => openEditor({ kind: 'edit', user, name: user.name, email: user.email, role: user.role, quota: quotaMegabytes(user.storageQuota) })} type="button" aria-label={`Редактировать ${user.name}`}><Icon name="edit" /><span>Редактировать</span></button>
               <button className="icon-button" disabled={busy} id={`admin-password-${user.id}`} onClick={() => openEditor({ kind: 'password', user, password: '', confirmation: '' })} type="button" aria-label={`Сменить пароль ${user.name}`}><Icon name="key" /><span>Сменить пароль</span></button>
               <button className="icon-button" disabled={busy} id={`admin-status-${user.id}`} onClick={() => openEditor({ kind: 'status', user })} type="button" aria-label={user.isActive ? `Заблокировать ${user.name}` : `Реактивировать ${user.name}`}><Icon name={user.isActive ? 'lock' : 'user'} /><span>{user.isActive ? 'Заблокировать' : 'Реактивировать'}</span></button>
               <button className="icon-button" disabled={busy || user.id === currentUserId} id={`admin-delete-${user.id}`} onClick={() => openEditor({ kind: 'delete', user, confirmation: '' })} title={user.id === currentUserId ? 'Нельзя удалить собственный аккаунт' : undefined} type="button" aria-label={`Удалить ${user.name}`}><Icon name="trash" /><span>Удалить</span></button>
@@ -363,11 +369,6 @@ function validPassword(value: string): boolean {
   return Array.from(value).length >= 12 && new TextEncoder().encode(value).length <= 72 && !value.includes('\0')
 }
 
-function validQuota(value: string): boolean {
-  if (!/^(0|[1-9][0-9]*)$/.test(value) || value.length > MAX_QUOTA.toString().length) return false
-  return BigInt(value) <= MAX_QUOTA
-}
-
 function adminMutationError(cause: unknown): string {
   if (!(cause instanceof ApiError)) return 'Не удалось выполнить операцию. Повторите попытку.'
   if (cause.kind === 'network') return 'Сервер недоступен. Проверьте подключение и повторите попытку.'
@@ -380,7 +381,7 @@ function adminMutationError(cause: unknown): string {
   if (cause.code === 'USER_RECOVERY_REQUIRED') return 'Удаление приостановлено: сначала завершите восстановление данных пользователя.'
   if (cause.code === 'USER_STORAGE_OPERATIONS_ACTIVE') return 'Удаление приостановлено: дождитесь завершения активных операций хранилища.'
   if (cause.code === 'USER_NOT_FOUND' || cause.status === 404) return 'Пользователь уже удалён или недоступен. Обновите список.'
-  if (cause.code === 'INVALID_QUOTA') return 'Проверьте квоту: нужна точная строка с целым числом байт.'
+  if (cause.code === 'INVALID_QUOTA') return QUOTA_ERROR
   if (cause.status === 400 || cause.status === 422) return 'Проверьте введённые данные пользователя.'
   if (cause.status === 409) return 'Операция конфликтует с текущим состоянием пользователя. Обновите список и повторите.'
   return 'Не удалось выполнить операцию. Повторите попытку.'

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Explicit recovery configuration; never executes env-file contents."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -166,6 +168,9 @@ def load_config():
             raise ConfigError('conflicting recovery configuration')
 
         try:
+            if ('HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in env
+                    and 'HOMECLOUD_UPDATE_CHECKPOINT_DIR' not in env):
+                raise ConfigError('SSD handoff requires an update checkpoint')
             if ('HOMECLOUD_UPDATE_CHECKPOINT_DIR' in env or
                     'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT' in env):
                 return load_user_update_checkpoint_config(env)
@@ -321,6 +326,9 @@ def compose_command():
     root = verified_user_recovery_root()
 
     if root is not None:
+        if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
+            return qualify_user_upload_recovery_config(
+                os.environ)['compose_argv']
         return user_compose_command(root)
 
     return ['docker', 'compose', '--env-file', '/dev/null']
@@ -378,6 +386,142 @@ def user_compose_command(project_root):
         command.extend(('-f', str(path)))
 
     return command
+
+def signed_recovery_source(storage, root, manifest, relative):
+    """Use the manifest bound to the verified worker handoff, not ambient code."""
+    sources = manifest.get('source_files')
+    digest = sources.get(relative) if type(sources) is dict else None
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ConfigError('missing signed recovery source')
+    path = root / relative
+    raw = storage.read_user_recovery_file(
+        path, 0o644, storage.BACKUP_STATE_GID, 2 * 1024 * 1024,
+    )
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ConfigError('signed recovery source changed')
+    return raw
+
+
+def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
+    """Read-only plan, not permission to run backup, restore or Compose.
+
+    The caller's verified locks and manifest handoff remain mandatory. Use
+    the installed signed worker's SSD contract, including its preflight
+    renderer; do not make a second independent interpretation of SSD ON.
+    """
+    import recovery_storage as storage
+
+    try:
+        runtime, manifest = storage.verify_user_recovery_identity(
+            environment, include_manifest=True,
+        )
+        root = storage.user_recovery_runtime_root(environment)
+        config_dir = storage.RELEASE_MAINTENANCE_ROOT.parent
+        if str(config_dir / 'runtime.env') != USER_RUNTIME_ENV:
+            raise ConfigError('unexpected recovery configuration authority')
+        relative = 'deploy/user/update-worker.py'
+        raw = signed_recovery_source(storage, root, manifest, relative)
+        worker = {'__name__': 'homecloud_signed_recovery_worker',
+                  '__file__': str(root / relative)}
+        exec(compile(raw, str(root / relative), 'exec'), worker)
+        if (worker.get('CONFIG_PATH') != config_dir / 'update-worker.json'
+                or not callable(worker.get('read_upload_lifecycle_contract'))
+                or not callable(worker.get('read_upload_lifecycle_inventory'))
+                or not isinstance(worker.get('Refusal'), type)
+                or not issubclass(worker['Refusal'], Exception)):
+            raise ConfigError('installed worker lacks SSD recovery capability')
+
+        config = {'compose_project_dir': str(root),
+                  'runtime_env': USER_RUNTIME_ENV}
+        read_contract = worker['read_upload_lifecycle_contract']
+        read_inventory = worker['read_upload_lifecycle_inventory']
+        try:
+            contract = read_contract(config, manifest)
+            inventory_root, inventory, inventory_raw = read_inventory()
+        except worker['Refusal']:
+            raise ConfigError('SSD recovery contract refused') from None
+        if (inventory_root != config_dir
+                or hashlib.sha256(inventory_raw).hexdigest()
+                    != contract['inventory_sha256']
+                or inventory['ssd']['data'] != runtime['SSD_DB_DIR']
+                or inventory['hdd']['data'] != runtime['HDD_STORAGE_DIR']):
+            raise ConfigError('SSD recovery inventory/runtime mismatch')
+
+        if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment:
+            handoff = environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT']
+            raw_dir = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR', '')
+            checkpoint = Path(raw_dir)
+            parent = storage.RELEASE_UPDATER_ROOT / 'checkpoints'
+
+            if (environment.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1'
+                    or contract['mode'] != 'on'
+                    or handoff != json.dumps(contract, sort_keys=True,
+                                             separators=(',', ':'))
+                    or str(checkpoint) != raw_dir
+                    or checkpoint.parent != parent
+                    or not re.fullmatch(r'[a-f0-9]{64}', checkpoint.name)
+                    or environment.get('BACKUP_DIR') != raw_dir):
+                raise ConfigError('SSD checkpoint handoff mismatch')
+
+            for candidate in (parent, checkpoint):
+                storage.qualified_state_path(candidate)
+                if stat.S_IMODE(candidate.lstat().st_mode) != 0o700:
+                    raise ConfigError('SSD checkpoint destination is not private')
+
+        argv = user_compose_command(root)
+        for name in USER_COMPOSE_FILES:
+            signed_recovery_source(storage, root, manifest, name)
+        upload_mount = None
+        physical = None
+        if contract['mode'] == 'on':
+            if contract['override'] != str(config_dir / 'upload-ssd.compose.json'):
+                raise ConfigError('unexpected SSD recovery override')
+            upload_mount = inventory['upload']['mount']
+            argv.extend(('-f', contract['override']))
+            if verify_physical:
+                relative = 'deploy/linux/preflight.py'
+                raw = signed_recovery_source(storage, root, manifest, relative)
+                preflight = {'__name__': 'homecloud_signed_recovery_preflight',
+                             '__file__': str(root / relative)}
+                exec(compile(raw, str(root / relative), 'exec'), preflight)
+                if (not callable(preflight.get('check_prepared_upload'))
+                        or not isinstance(preflight.get('Refusal'), type)
+                        or not issubclass(preflight['Refusal'], Exception)):
+                    raise ConfigError('signed preflight lacks physical SSD qualification')
+                preflight['command'] = storage.upload_host_probe
+                try:
+                    physical = storage.qualify_upload_physical(inventory, preflight)
+                except (preflight['Refusal'], storage.StorageError):
+                    raise ConfigError('SSD physical qualification refused') from None
+        elif contract['mode'] != 'off' or 'upload' in inventory or contract['override'] is not None:
+            raise ConfigError('invalid SSD recovery mode')
+
+        # Re-read local authority after the signed Compose files and the plan
+        # have been checked. No Compose or host mutation is performed here.
+        try:
+            if read_contract(config, manifest) != contract:
+                raise ConfigError('SSD recovery contract changed')
+        except worker['Refusal']:
+            raise ConfigError('SSD recovery contract refused') from None
+        if storage.verify_user_recovery_identity(environment, include_manifest=True) != (runtime, manifest):
+            raise ConfigError('recovery handoff changed during qualification')
+        storage.verify_user_recovery_locks(environment)
+        plan = {
+            'format': 'homecloud-upload-recovery-plan-v1',
+            'manifest_sha256': manifest['manifest_sha256'],
+            'runtime_sha256': environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+            'upload_contract': contract,
+            'upload_mount': upload_mount,
+            'compose_argv': argv,
+        }
+        if verify_physical:
+            plan['upload_physical'] = physical
+        return plan
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
+        if isinstance(error, ConfigError):
+            raise
+        raise ConfigError('SSD recovery configuration refused') from None
+
 
 USER_BACKUP_POLICY_REQUIRED = frozenset((
     'BACKUP_PRODUCTION_DIR',
@@ -622,6 +766,12 @@ def load_user_update_checkpoint_config(environment):
             raise ConfigError('update checkpoint overlaps protected deployment data')
 
     values = user_recovery_runtime_config(runtime, root)
+    if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment:
+        plan = qualify_user_upload_recovery_config(environment)
+        mount = Path(plan['upload_mount'])
+        if mount == path or mount in path.parents or path in mount.parents:
+            raise ConfigError('checkpoint overlaps SSD upload storage')
+        values['COMPOSE_FILE'] += ':' + plan['upload_contract']['override']
     values['BACKUP_DIR'] = raw
     storage.verify_user_recovery_locks(environment)
     return values

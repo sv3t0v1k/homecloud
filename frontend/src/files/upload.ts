@@ -30,6 +30,28 @@ export interface UploadLimits {
   effectiveMaxFileBytes: number
 }
 
+// Choose once at admission. Resumed uploads retain the server's original offsets.
+export function selectChunkSize(size: number, { maxChunkBytes, maxChunks }: Pick<UploadLimits, 'maxChunkBytes' | 'maxChunks'>): number {
+  if (!Number.isSafeInteger(maxChunks) || maxChunks <= 0 ||
+      !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes <= 0) {
+    throw new RangeError('Недопустимые ограничения загрузки.')
+  }
+  const mib = 1024 ** 2
+  const preferred = size >= 200 * mib ? 50 * mib : size >= 100 * mib ? 25 * mib : UPLOAD_CHUNK_SIZE
+  const minimum = Math.ceil(size / maxChunks)
+  if (minimum > maxChunkBytes) throw new RangeError('Размер файла превышает число допустимых частей.')
+  return Math.min(maxChunkBytes, Math.max(preferred, minimum))
+}
+
+export function chunkConcurrency(fileSize: number, limits: UploadLimits): number {
+  return limits.storageMode === 'ssd' || fileSize < 100 * 1024 ** 2 ? 1 : 2
+}
+
+export function chunkTimeoutMs(bytes: number): number {
+  // Preserve the original two minutes per 10 MiB, capped at ten minutes.
+  return Math.ceil(120_000 * Math.min(5, Math.max(1, bytes / UPLOAD_CHUNK_SIZE)))
+}
+
 export function getUploadLimits(signal?: AbortSignal): Promise<UploadLimits> {
   return apiRequest<UploadLimits>({ method: 'GET', url: '/uploads/limits', signal, timeout: 120_000 })
 }
@@ -73,13 +95,8 @@ export async function uploadFile({
   if (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || limits.effectiveMaxFileBytes < file.size) {
     throw new RangeError('Размер файла превышает доступное ограничение загрузки.')
   }
-  if (!Number.isSafeInteger(limits.maxChunks) || limits.maxChunks <= 0 ||
-      !Number.isSafeInteger(limits.maxChunkBytes) || limits.maxChunkBytes <= 0) {
-    throw new RangeError('Недопустимые ограничения загрузки.')
-  }
-  const chunkSize = Math.min(limits.maxChunkBytes, Math.max(UPLOAD_CHUNK_SIZE, Math.ceil(file.size / limits.maxChunks)))
+  const chunkSize = selectChunkSize(file.size, limits)
   const totalChunks = Math.ceil(file.size / chunkSize)
-  if (totalChunks > limits.maxChunks) throw new RangeError('Размер файла превышает число допустимых частей.')
   emit(onProgress, 'preparing', 0, file.size, null, totalChunks)
 
   const retryBudget: RetryBudget = { remainingWaitMs: UPLOAD_RETRY_WAIT_BUDGET_MS }
@@ -106,7 +123,8 @@ export async function uploadFile({
   let finalizing = false
   try {
     let completedBytes = 0
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+    const concurrency = chunkConcurrency(file.size, limits)
+    await runChunkPipeline(totalChunks, concurrency, async (chunkIndex, scheduling) => {
       throwIfAborted(signal)
       const start = chunkIndex * chunkSize
       const chunk = file.slice(start, Math.min(start + chunkSize, file.size))
@@ -120,16 +138,17 @@ export async function uploadFile({
             method: 'POST',
             url: `/uploads/session/${encodeURIComponent(session.uploadId)}/chunk`,
             data: form,
-            signal, timeout: 120_000,
+            signal, timeout: chunkTimeoutMs(chunk.size),
           })
         },
-        signal,
+        scheduling,
         retryDelayMs,
         retryBudget,
       )
       completedBytes += chunk.size
       emit(onProgress, 'uploading', completedBytes, file.size, chunkIndex, totalChunks)
-    }
+    }, signal)
+    throwIfAborted(signal)
 
     emit(onProgress, 'completing', file.size, file.size, null, totalChunks)
     finalizing = true
@@ -144,6 +163,37 @@ export async function uploadFile({
   }
 }
 
+// Stop scheduling on error, but drain in-flight requests before cleanup or completion.
+export async function runChunkPipeline(
+  totalChunks: number,
+  concurrency: number,
+  send: (index: number, signal: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const scheduling = new AbortController()
+  const stop = () => scheduling.abort()
+  if (signal?.aborted) return
+  signal?.addEventListener('abort', stop, { once: true })
+  let next = 0
+  let failure: { error: unknown } | undefined
+  async function worker() {
+    while (!scheduling.signal.aborted && next < totalChunks) {
+      try {
+        await send(next++, scheduling.signal)
+      } catch (error) {
+        failure ??= { error }
+        stop()
+      }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(totalChunks, concurrency) }, worker))
+    if (failure) throw failure.error
+  } finally {
+    signal?.removeEventListener('abort', stop)
+  }
+}
+
 export async function withChunkRetry<T>(
   send: () => Promise<T>,
   signal: AbortSignal | undefined,
@@ -151,20 +201,21 @@ export async function withChunkRetry<T>(
   budget: RetryBudget,
   onRetry?: () => void,
 ) {
-  const remainingBackoff = Math.max(0, (budget.notBefore ?? 0) - Date.now())
-  if (remainingBackoff > MAX_RETRY_WAIT_MS) throw new ApiError(RATE_LIMIT_MESSAGE, 'rate-limit')
-  if (remainingBackoff > 0) {
-    onRetry?.()
-    await abortableDelay(remainingBackoff, signal)
-  }
   for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt += 1) {
+    // A sibling may extend Retry-After while this worker is asleep.
+    while (budget.notBefore && budget.notBefore > Date.now()) {
+      const remainingBackoff = budget.notBefore - Date.now()
+      if (remainingBackoff > MAX_RETRY_WAIT_MS) throw new ApiError(RATE_LIMIT_MESSAGE, 'rate-limit')
+      onRetry?.()
+      await abortableDelay(remainingBackoff, signal)
+    }
     throwIfAborted(signal)
     if (budget.deadline !== undefined && Date.now() >= budget.deadline) {
       throw new ApiError('Upload cleanup retry budget exhausted', 'network')
     }
     try {
       const result = await send()
-      budget.notBefore = undefined
+      if ((budget.notBefore ?? 0) <= Date.now()) budget.notBefore = undefined
       return result
     } catch (error) {
       if (!isRetryable(error)) throw error

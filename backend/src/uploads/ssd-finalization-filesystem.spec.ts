@@ -5,6 +5,7 @@ import { StorageService } from "../storage/storage.service";
 import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
 import { SSD_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { PreparedSsdWorkspace } from "./prepared-ssd-workspace";
+import { SecureFilesystem } from "./secure-filesystem";
 import { IsolatedSsdFinalizationFilesystem } from "./ssd-finalization-filesystem";
 import { RecoveryOperation } from "./ssd-recovery-contract";
 
@@ -13,6 +14,10 @@ import { RecoveryOperation } from "./ssd-recovery-contract";
 jest.mock("node:fs", () => {
   const actual = jest.requireActual<typeof fs>("node:fs");
   const sources = new Set<number>();
+  const anonymous = new Map<number, string>();
+  const seals = new Map<string, string>();
+  const sealKey = (info: fs.BigIntStats) => `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+
   const locks = new Map<string, number>();
   let separate = true;
   const isSource = (target: unknown) =>
@@ -38,12 +43,32 @@ jest.mock("node:fs", () => {
       for (const [identity, lockedFd] of locks)
         if (lockedFd === fd) locks.delete(identity);
       sources.delete(fd);
+      const pending = anonymous.get(fd);
+      if (pending) {
+        anonymous.delete(fd);
+        actual.unlinkSync(pending);
+      }
       actual.closeSync(fd);
     },
     fstatSync: (fd: number, options?: fs.StatOptions) =>
       device(actual.fstatSync(fd, options), sources.has(fd)),
     lstatSync: (target: fs.PathLike, options?: fs.StatOptions) =>
       device(actual.lstatSync(target, options)!, isSource(target)),
+    registerAnonymousForTest: (fd: number, pending: string) => {
+      anonymous.set(fd, pending);
+    },
+    publishAnonymousForTest: (fd: number, destination: string, seal: string) => {
+      const pending = anonymous.get(fd)!;
+      seals.set(sealKey(actual.fstatSync(fd, { bigint: true })), seal);
+      actual.fsyncSync(fd);
+      actual.linkSync(pending, destination);
+      actual.unlinkSync(pending);
+      anonymous.delete(fd);
+    },
+    readSealForTest: (fd: number) => seals.get(sealKey(actual.fstatSync(fd, { bigint: true }))),
+    changeSealForTest: (destination: string, seal: string) => {
+      seals.set(sealKey(actual.lstatSync(destination, { bigint: true })), seal);
+    },
     setSeparateForTest: (value: boolean) => {
       separate = value;
     },
@@ -121,6 +146,34 @@ jest.mock("./secure-filesystem", () => ({
         throw new Error("Mock owned regular single-link file required");
       }
       return fd;
+    }
+    openAnonymousSsdTemporary(target: string, parentFd: number) {
+      this.safe(target);
+      if (fs.statSync(path.dirname(target)).ino !== fs.fstatSync(parentFd).ino)
+        throw new Error("Mock parent changed");
+      const pending = target + ".portable-test-hidden";
+      const fd = fs.openSync(pending, "wx+", 0o600);
+      (fs as unknown as { registerAnonymousForTest(fd: number, pending: string): void })
+        .registerAnonymousForTest(fd, pending);
+      return fd;
+    }
+    sealSsdTemporary(target: string, parentFd: number, fd: number, seal: string) {
+      this.safe(target);
+      if (fs.statSync(path.dirname(target)).ino !== fs.fstatSync(parentFd).ino || !fd || !seal)
+        throw new Error("Mock anonymous sealing refused");
+    }
+    linkSsdTemporary(target: string, parentFd: number, fd: number, seal: string) {
+      this.safe(target);
+      if (fs.statSync(path.dirname(target)).ino !== fs.fstatSync(parentFd).ino)
+        throw new Error("Mock parent changed");
+      (fs as unknown as { publishAnonymousForTest(fd: number, target: string, seal: string): void })
+        .publishAnonymousForTest(fd, target, seal);
+    }
+    ssdTemporaryBirth(fd: number): string {
+      return fs.fstatSync(fd, { bigint: true }).birthtimeNs.toString();
+    }
+    readSsdTemporarySeal(fd: number): string | undefined {
+      return (fs as unknown as { readSealForTest(fd: number): string | undefined }).readSealForTest(fd);
     }
     mkdir(target: string) {
       this.safe(target);
@@ -366,7 +419,7 @@ describe("isolated SSD finalization filesystem portable contract", () => {
       workspace,
       SSD_UPLOAD_WORKSPACE,
     );
-    adapter.reopen(operation);
+    return adapter.reopen(operation);
   };
   const journal = (
     binding: RecoveryOperation["binding"],
@@ -386,6 +439,78 @@ describe("isolated SSD finalization filesystem portable contract", () => {
     targetIdentity,
     state: "assembling",
     cleanupState: "pending",
+  });
+  it("resumes the exact empty attested inode across an interruption before recordTarget", () => {
+    const binding = adapter.prepare(7, uploadId, operationId);
+    expect(binding).toHaveProperty("temporaryOwnershipKey");
+    fs.closeSync(adapter.createTemporary(binding));
+    const identity = identityOf(binding.temporaryPath);
+    expect(restart(journal(binding, null))).toEqual(identity);
+    expect(identityOf(binding.temporaryPath)).toEqual(identity);
+    expect(fs.statSync(binding.temporaryPath).size).toBe(0);
+  });
+  it("refuses an unowned old empty temporary even with the correct path and permissions", () => {
+    const binding = adapter.prepare(7, uploadId, operationId);
+    const { temporaryOwnershipKey: _key, ...legacy } = binding;
+    fs.writeFileSync(binding.temporaryPath, "", { mode: 0o600 });
+    const identity = identityOf(binding.temporaryPath);
+    expect(() => restart(journal(legacy, null))).toThrow("Unowned");
+    expect(identityOf(binding.temporaryPath)).toEqual(identity);
+  });
+  it("discovers no name after an interruption before linking", () => {
+    const binding = adapter.prepare(7, uploadId, operationId);
+    const seal = jest.spyOn(SecureFilesystem.prototype, "linkSsdTemporary")
+      .mockImplementationOnce(() => { throw new Error("interrupted before link"); });
+    try {
+      expect(() => adapter.createTemporary(binding)).toThrow("interrupted before link");
+    } finally { seal.mockRestore(); }
+    expect(fs.readdirSync(path.dirname(binding.temporaryPath))).toEqual([]);
+    expect(restart(journal(binding, null))).toBeUndefined();
+    fs.closeSync(adapter.createTemporary(binding));
+    expect(fs.statSync(binding.temporaryPath).size).toBe(0);
+  });
+  it.each(["tampered", "copied"])("preserves an unrecorded inode with a %s seal", (kind) => {
+    const binding = adapter.prepare(7, uploadId, operationId);
+    const fd = adapter.createTemporary(binding);
+    let seal = (fs as unknown as { readSealForTest(fd: number): string }).readSealForTest(fd);
+    fs.closeSync(fd);
+    adapter.close();
+    if (kind === "copied") {
+      fs.renameSync(binding.temporaryPath, binding.temporaryPath + ".original");
+      fs.writeFileSync(binding.temporaryPath, "", { mode: 0o600 });
+    } else {
+      seal = "0".repeat(64);
+    }
+    (fs as unknown as { changeSealForTest(target: string, seal: string): void })
+      .changeSealForTest(binding.temporaryPath, seal);
+    const identity = identityOf(binding.temporaryPath);
+    expect(() => restart(journal(binding, null))).toThrow("Unowned recovery target");
+    expect(identityOf(binding.temporaryPath)).toEqual(identity);
+  });
+  it.each(["temporary", "final"])(
+    "does not accept a recorded %s inode after its birth-bound seal changed",
+    (location) => {
+      const binding = adapter.prepare(7, uploadId, operationId);
+      const fd = adapter.createTemporary(binding);
+      fs.writeSync(fd, "existing data");
+      fs.closeSync(fd);
+      if (location === "final") adapter.publish(binding);
+      const name = location === "final" ? binding.storagePath : binding.temporaryPath;
+      const identity = identityOf(name);
+      (fs as unknown as { changeSealForTest(target: string, seal: string): void })
+        .changeSealForTest(name, "f".repeat(64));
+      expect(() => restart(journal(binding, identity))).toThrow("Unowned recovery target");
+      expect(identityOf(name)).toEqual(identity);
+      expect(fs.readFileSync(name, "utf8")).toBe("existing data");
+    },
+  );
+  it("recovers a recorded legacy inode without requiring a seal", () => {
+    const { temporaryOwnershipKey: _key, ...legacy } = adapter.prepare(7, uploadId, operationId);
+    fs.writeFileSync(legacy.temporaryPath, "old partial", { mode: 0o600 });
+    const identity = identityOf(legacy.temporaryPath);
+    expect(restart(journal(legacy, identity))).toBeUndefined();
+    fs.closeSync(adapter.resetTemporary(legacy, identity));
+    expect(identityOf(legacy.temporaryPath)).toEqual(identity);
   });
   it("reopens a journal-owned partial inode and resets it without changing identity", () => {
     const binding = adapter.prepare(7, uploadId, operationId);
@@ -434,13 +559,16 @@ describe("isolated SSD finalization filesystem portable contract", () => {
     adapter.syncTarget(binding, true);
     expect(fs.readFileSync(binding.storagePath, "utf8")).toBe("recovered");
   });
-  it("keeps an exclusive-create crash artifact when its inode was never recorded", () => {
+  it("never admits a nonempty or unexpectedly renamed pre-checkpoint inode", () => {
     const binding = adapter.prepare(7, uploadId, operationId);
-    fs.closeSync(adapter.createTemporary(binding));
-    expect(() => restart(journal(binding, null))).toThrow(
-      "Unowned recovery target",
-    );
-    expect(fs.existsSync(binding.temporaryPath)).toBe(true);
+    const fd = adapter.createTemporary(binding);
+    fs.writeSync(fd, "unexpected crash payload");
+    fs.closeSync(fd);
+    expect(() => restart(journal(binding, null))).toThrow("Unowned recovery target");
+    expect(fs.readFileSync(binding.temporaryPath, "utf8")).toBe("unexpected crash payload");
+    fs.renameSync(binding.temporaryPath, binding.storagePath);
+    expect(() => restart(journal(binding, null))).toThrow("Unowned recovery target");
+    expect(fs.readFileSync(binding.storagePath, "utf8")).toBe("unexpected crash payload");
   });
   it("keeps a replaced journal-owned target without truncating it", () => {
     const binding = adapter.prepare(7, uploadId, operationId);

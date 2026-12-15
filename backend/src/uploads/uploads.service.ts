@@ -24,7 +24,7 @@ import {
   ConflictException,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { In, MoreThan, Repository, QueryRunner } from "typeorm";
+import { Between, In, MoreThan, Repository, QueryRunner } from "typeorm";
 import * as fs from "fs";
 import * as path from "path";
 import { createHash, randomUUID } from "crypto";
@@ -277,20 +277,15 @@ export class UploadsService {
       [chain.map(folder => folder.id)]);
   }
 
-  assertPublicLegacy(): void {
-    if (this.ssdUploads?.enabled) throw new ServiceUnavailableException("Public uploads require legacy storage");
-  }
-
   private sessionWhere(userId: number, uploadId: string, access?: PublicUploadAccess) {
     return access
-      ? { userId, uploadId, origin: "public" as const, shareLinkId: access.shareLinkId, shareRootFolderId: access.shareRootFolderId }
+      ? { userId, uploadId, origin: "public" as const, workspaceId: LEGACY_UPLOAD_WORKSPACE_ID, shareLinkId: access.shareLinkId, shareRootFolderId: access.shareRootFolderId }
       : { userId, uploadId, origin: "owner" as const };
   }
 
   private async authorizeSession(manager: EntityManager, session: UploadSessionEntity, access?: PublicUploadAccess, lock = false): Promise<void> {
     if (!access) return;
-    this.assertPublicLegacy();
-    if (session.origin !== "public" || session.userId !== access.userId ||
+    if (session.workspaceId !== LEGACY_UPLOAD_WORKSPACE_ID || session.origin !== "public" || session.userId !== access.userId ||
         session.shareLinkId !== access.shareLinkId || session.shareRootFolderId !== access.shareRootFolderId || !session.parentId)
       throw new NotFoundException("Upload session unavailable");
     await access.authorize(manager, session.parentId, lock);
@@ -305,12 +300,14 @@ export class UploadsService {
     expectedSha256?: string,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (access) this.assertPublicLegacy();
     if (!access && this.ssdUploads?.enabled)
       return this.ssdUploads.createUploadSession(userId, filename, totalSize, chunkSize, parentId, expectedSha256);
     if (expectedSha256 !== undefined && !/^[0-9a-f]{64}$/.test(expectedSha256))
       throw new BadRequestException("Invalid whole SHA256");
     this.validateFilename(filename);
+    if (access && expectedSha256 && this.ssdUploads?.enabled &&
+        await access.existingWorkspace?.(this.uploadSessionRepository.manager) !== LEGACY_UPLOAD_WORKSPACE_ID)
+      return this.ssdUploads.createUploadSession(userId, filename, totalSize, chunkSize, parentId, expectedSha256, access);
     if (
       parentId !== undefined &&
       parentId !== null &&
@@ -416,6 +413,9 @@ export class UploadsService {
         throw new ForbiddenException("Storage quota exceeded");
       }
 
+      if (access && this.ssdUploads?.enabled)
+        await this.ssdUploads.reserveLegacyCapacity(manager, totalSize);
+
       const session = manager.create(UploadSessionEntity, {
         uploadId,
         filename,
@@ -460,9 +460,12 @@ export class UploadsService {
     return savedSession!;
   }
 
-  private async isSsdSession(userId: number, uploadId: string): Promise<boolean> {
+  private async isSsdSession(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<boolean> {
     if (!this.ssdUploads?.enabled) return false;
-    const session = await this.uploadSessionRepository.findOne({ where: { userId, uploadId, origin: "owner" } });
+    const where = access
+      ? { ...this.sessionWhere(userId, uploadId, access), workspaceId: SSD_UPLOAD_WORKSPACE_ID }
+      : { userId, uploadId, origin: "owner" as const };
+    const session = await this.uploadSessionRepository.findOne({ where });
     return session?.workspaceId === SSD_UPLOAD_WORKSPACE_ID;
   }
 
@@ -471,8 +474,7 @@ export class UploadsService {
     uploadId: string,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (access) this.assertPublicLegacy();
-    if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.getUploadSession(userId, uploadId);
+    if (await this.isSsdSession(userId, uploadId, access)) return this.ssdUploads!.getUploadSession(userId, uploadId, access);
     const session = await this.uploadSessionRepository.findOne({
       where: this.sessionWhere(userId, uploadId, access),
     });
@@ -499,9 +501,8 @@ export class UploadsService {
     capability?: import("./ssd-uploads.service").SsdIngressCapability,
     access?: PublicUploadAccess,
   ): Promise<UploadSessionEntity> {
-    if (access) this.assertPublicLegacy();
-    if (!access && await this.isSsdSession(userId, uploadId))
-      return this.ssdUploads!.uploadChunk(userId, uploadId, chunkIndex, chunkData, capability);
+    if (await this.isSsdSession(userId, uploadId, access))
+      return this.ssdUploads!.uploadChunk(userId, uploadId, chunkIndex, chunkData, capability, access);
     // Validate chunkIndex as a finite safe nonnegative integer.
     if (
       typeof chunkIndex !== "number" ||
@@ -751,7 +752,7 @@ export class UploadsService {
 
   private async hashDescriptor(fd: number, expectedBytes: number): Promise<string> {
     const hash = createHash("sha256");
-    const buffer = Buffer.alloc(64 * 1024);
+    const buffer = Buffer.alloc(Math.min(expectedBytes + 1, 256 * 1024));
     let offset = 0;
     for (;;) {
       const count = await new Promise<number>((resolve, reject) => {
@@ -769,7 +770,7 @@ export class UploadsService {
 
   private async syncDirectory(directory: string): Promise<void> {
     if (directory === this.storageService.getTempPath() || directory.startsWith(this.storageService.getTempPath() + path.sep)) {
-      this.workspaceResolver.filesystem().sync(directory, true);
+      await this.workspaceResolver.filesystem().syncDirectory(directory);
       return;
     }
     this.assertUploadPath(directory, true, true);
@@ -851,6 +852,9 @@ export class UploadsService {
         ? Math.max(0, this.maxTotalSize - activeTotal)
         : null;
     const maxFileBytes = this.maxFileSize > 0 ? this.maxFileSize : null;
+    const physicalLimit = this.ssdUploads?.enabled
+      ? await this.ssdUploads.availableUploadBytes()
+      : Number.MAX_SAFE_INTEGER;
     return {
       ...(this.ssdUploads?.enabled ? { storageMode: "ssd", wholeSha256Required: true } : {}),
       maxFileBytes,
@@ -864,7 +868,7 @@ export class UploadsService {
         remainingActiveBytes ?? Number.MAX_SAFE_INTEGER,
         quotaRemainingBytes,
         this.maxUploadChunks * this.maxChunkSize,
-        Number.MAX_SAFE_INTEGER,
+        physicalLimit,
       ),
     };
   }
@@ -894,8 +898,7 @@ export class UploadsService {
   }
 
   async completeUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<FileEntity> {
-    if (access) this.assertPublicLegacy();
-    if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.completeUpload(userId, uploadId);
+    if (await this.isSsdSession(userId, uploadId, access)) return this.ssdUploads!.completeUpload(userId, uploadId, access);
     const result = await this.withAssemblyFence(uploadId, async (runner) => {
       const manager = runner.manager;
       const session = await manager.findOne(UploadSessionEntity, {
@@ -1005,7 +1008,21 @@ export class UploadsService {
 
         try {
           async function* chunkSequence() {
+            // The finalization fence excludes chunk writers. Keep metadata bounded
+            // and key by index because historical sessions may have sparse rows.
+            const pageSize = 64;
+            const records = new Map<number, UploadChunkEntity>();
             for (let i = 0; i < totalChunks; i++) {
+              if (i % pageSize === 0) {
+                records.clear();
+                const page = await manager.getRepository(UploadChunkEntity).find({
+                  where: {
+                    sessionId: completedSession.id,
+                    chunkIndex: Between(i, Math.min(i + pageSize, totalChunks) - 1),
+                  },
+                });
+                for (const row of page) records.set(row.chunkIndex, row);
+              }
               const chunkPath = path.join(tempPath, String(i));
               assertUploadPath(chunkPath, false);
               const expectedSize =
@@ -1024,11 +1041,7 @@ export class UploadsService {
                   `Chunk ${i} size does not match expected ${expectedSize}`,
                 );
               }
-              const record = await manager
-                .getRepository(UploadChunkEntity)
-                .findOne({
-                  where: { sessionId: completedSession.id, chunkIndex: i },
-                });
+              const record = records.get(i);
               const hash = createHash("sha256");
               for await (const bytes of chunkStream) {
                 hash.update(bytes);
@@ -1182,8 +1195,7 @@ export class UploadsService {
   }
 
   async abortUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<void> {
-    if (access) this.assertPublicLegacy();
-    if (!access && await this.isSsdSession(userId, uploadId)) { await this.ssdUploads!.abortUpload(userId, uploadId); return; }
+    if (await this.isSsdSession(userId, uploadId, access)) { await this.ssdUploads!.abortUpload(userId, uploadId, false, access); return; }
     await this.withTransaction(async (manager) => {
       const session = await manager.findOne(UploadSessionEntity, {
         where: this.sessionWhere(userId, uploadId, access),
@@ -1246,8 +1258,7 @@ export class UploadsService {
   }
 
   async reconcileUploadSession(userId: number, uploadId: string, access?: PublicUploadAccess) {
-    if (access) this.assertPublicLegacy();
-    if (!access && await this.isSsdSession(userId, uploadId)) return this.ssdUploads!.reconcileUploadSession(userId, uploadId);
+    if (await this.isSsdSession(userId, uploadId, access)) return this.ssdUploads!.reconcileUploadSession(userId, uploadId, access);
     return this.withTransaction(async (manager) => {
       // Serializes with chunk commit, finalization, abort, and expiry cleanup.
       const session = await manager.findOne(UploadSessionEntity, {

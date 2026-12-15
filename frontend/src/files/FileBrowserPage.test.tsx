@@ -13,6 +13,7 @@ import { apiClient, refreshSession, sessionClient } from '../api/client'
 import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './FileBrowserPage'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
+import { UploadSpeedTracker } from './uploadSpeed'
 
 describe('FileBrowserPage', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks() })
@@ -746,6 +747,7 @@ describe('FileBrowserPage', () => {
   })
 
   it('keeps an upload in the same queue and target when navigation changes folders', async () => {
+    vi.spyOn(UploadSpeedTracker.prototype, 'read').mockReturnValue({ bytesPerSecond: 1_562_500, etaSeconds: 30 })
     let completeCalls = 0
     let deleteCalls = 0
     let finishChunk!: () => void
@@ -772,9 +774,16 @@ describe('FileBrowserPage', () => {
     await user.dblClick(screen.getByRole('button', { name: 'Documents' }))
     expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Пауза: moving.bin' })).toBeInTheDocument()
+    expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('12,5 Мбит/с · осталось ≈ 30 с')
+    const summary = screen.getByRole('button', { name: /Загрузки .*До конца передачи ≈ 30 с/ })
+    await user.click(summary)
+    expect(summary).toHaveTextContent('До конца передачи ≈ 30 с')
+    await user.click(summary)
     expect(deleteCalls).toBe(0)
     finishChunk()
     await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('Файл загружен'))
+    expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toHaveTextContent('Мбит/с')
+    expect(summary).not.toHaveTextContent('До конца передачи')
     expect(completeCalls).toBe(1)
     expect(deleteCalls).toBe(0)
   })

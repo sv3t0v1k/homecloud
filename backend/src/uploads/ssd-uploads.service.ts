@@ -22,6 +22,9 @@ import { PostgresSsdFinalizationStore } from "./ssd-finalization-store";
 import { IsolatedSsdFinalizationFilesystem } from "./ssd-finalization-filesystem";
 import { SsdCrossFsFinalizer } from "./ssd-cross-fs-finalizer";
 import { SsdFinalizationRecovery } from "./ssd-finalization-recovery";
+import { UPLOAD_RATE_POLICY } from "./upload-rate-limit";
+import { allocateNamespaceName } from "../files/namespace-name";
+import { PublicUploadAccess } from "./public-upload-access";
 import { checkpointSsdMime } from "./ssd-mime";
 
 export interface SsdIngressCapability {
@@ -111,25 +114,86 @@ export class SsdUploadsService {
       throw new ServiceUnavailableException("SSD workspace unavailable or busy", { cause: error });
     }
   }
-  private async ownedSession(userId: number, uploadId: string): Promise<UploadSessionEntity> {
+  private async authorize(manager: EntityManager, session: UploadSessionEntity, access?: PublicUploadAccess, lock = false): Promise<void> {
+    if (!access) {
+      if (session.origin !== "owner") throw new NotFoundException("Upload session not found");
+      return;
+    }
+    if (session.origin !== "public" || session.workspaceId !== SSD_UPLOAD_WORKSPACE.id ||
+        session.userId !== access.userId || session.shareLinkId !== access.shareLinkId ||
+        session.shareRootFolderId !== access.shareRootFolderId || !session.parentId)
+      throw new NotFoundException("Upload session not found");
+    await access.authorize(manager, session.parentId, lock);
+    if (session.status !== "completed" && session.expiresAt && session.expiresAt <= new Date())
+      throw new BadRequestException("Upload session expired");
+  }
+
+  private async boundSession(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
     this.requireEnabled();
-    const session = await this.db.getRepository(UploadSessionEntity).findOneBy({ userId, uploadId, workspaceId: SSD_UPLOAD_WORKSPACE.id, origin: "owner" });
+    const session = await this.db.getRepository(UploadSessionEntity).findOneBy({
+      userId, uploadId, workspaceId: SSD_UPLOAD_WORKSPACE.id,
+      origin: access ? "public" : "owner",
+      ...(access && { shareLinkId: access.shareLinkId, shareRootFolderId: access.shareRootFolderId }),
+    });
     if (!session) throw new NotFoundException("Upload session not found");
+    await this.authorize(this.db.manager, session, access);
     return session;
   }
-  async getUploadSession(userId: number, uploadId: string): Promise<UploadSessionEntity> {
-    const session = await this.ownedSession(userId, uploadId);
+  async getUploadSession(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
+    const session = await this.boundSession(userId, uploadId, access);
     if (!session.expectedSha256 || session.expectedSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(session.expectedSha256))
       throw new ServiceUnavailableException("SSD session has no durable whole-file SHA256");
     const record = await this.workspace();
     this.prepared.resolve(session, record);
     return session;
   }
-  private async capacity(root: string, additional: number): Promise<void> {
-    const [totals] = await this.db.query(`SELECT COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"=$1),0)::text remaining, COALESCE(SUM("totalSize"),0)::text hdd FROM upload_sessions WHERE status IN ('pending','uploading')`, [SSD_UPLOAD_WORKSPACE.id]);
-    const free = (target: string): bigint => { const stat = fs.statfsSync(target, { bigint: true }); return stat.bavail * stat.bsize; };
-    if (free(root) < BigInt(totals.remaining) + BigInt(additional) + BigInt(this.maxChunkSize) ||
-      free(this.storage.getStoragePath()) < BigInt(totals.hdd) + BigInt(additional) + BigInt(this.maxChunkSize))
+  private freeBytes(target: string): bigint {
+    const stat = fs.statfsSync(target, { bigint: true });
+    return stat.bavail * stat.bsize;
+  }
+
+  private async headroom(root: string | null, manager = this.db.manager): Promise<bigint> {
+    // All uploads need a final file on HDD. Legacy sessions also need space
+    // there for chunks that have not yet been written.
+    const [totals] = await manager.query(
+      `SELECT bool_or("workspaceId"<>$1) AS legacy,
+              COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"=$1),0)::text remaining,
+              (COALESCE(SUM("totalSize"),0) +
+               COALESCE(SUM("totalSize"-"uploadedSize") FILTER (WHERE "workspaceId"<>$1),0))::text hdd
+       FROM upload_sessions WHERE status IN ('pending','uploading')`,
+      [SSD_UPLOAD_WORKSPACE.id],
+    );
+    const chunk = BigInt(this.maxChunkSize);
+    // Duplicate multipart requests also consume ingress space. Only SSD
+    // ingress is serialized by the native root lock.
+    const slots = root === null || totals.legacy ? UPLOAD_RATE_POLICY.maxConcurrent : 1;
+    const destination = this.freeBytes(this.storage.getStoragePath()) - BigInt(totals.hdd) - BigInt(slots) * chunk;
+    if (root === null) return destination;
+    const staging = this.freeBytes(root) - BigInt(totals.remaining) - chunk;
+    return staging < destination ? staging : destination;
+  }
+
+  // Both admission paths hold the owner row first. Serialize the physical
+  // reservation across owners until the new session becomes visible at commit.
+  private async lockAdmission(manager: EntityManager): Promise<void> {
+    await manager.query("SELECT pg_advisory_xact_lock(1792832100)");
+  }
+
+  async reserveLegacyCapacity(manager: EntityManager, bytes: number): Promise<void> {
+    await this.lockAdmission(manager);
+    if (await this.headroom(null, manager) < 2n * BigInt(bytes))
+      throw new ServiceUnavailableException("Insufficient HDD capacity");
+  }
+
+  // Advisory only. Admission rechecks both filesystems under the SSD lock.
+  async availableUploadBytes(): Promise<number> {
+    const record = await this.workspace();
+    const remaining = await this.headroom(this.prepared.root(record));
+    if (remaining <= 0n) return 0;
+    return remaining > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(remaining);
+  }
+  private async capacity(root: string, additional: number, manager = this.db.manager): Promise<void> {
+    if (await this.headroom(root, manager) < BigInt(additional))
       throw new ServiceUnavailableException("Insufficient SSD or HDD capacity");
   }
   private async durable(manager: EntityManager): Promise<void> {
@@ -137,7 +201,7 @@ export class SsdUploadsService {
     const [settings] = await manager.query("SELECT current_setting('fsync') fsync,current_setting('full_page_writes') pages");
     if (settings.fsync !== "on" || settings.pages !== "on") throw new ServiceUnavailableException("Durable database settings required");
   }
-  async createUploadSession(userId: number, filename: string, totalSize: number, chunkSize: number, parentId?: number | null, expectedSha256?: string): Promise<UploadSessionEntity> {
+  async createUploadSession(userId: number, filename: string, totalSize: number, chunkSize: number, parentId?: number | null, expectedSha256?: string, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
     this.requireEnabled();
     if (typeof filename !== "string" || !filename.trim() || [".", ".."].includes(filename) || filename.length > 255 || filename.includes("/") || filename.includes("\\") || [...filename].some((character) => { const code = character.charCodeAt(0); return code < 32 || (code >= 127 && code <= 159); })) throw new BadRequestException("Invalid filename");
     if (!expectedSha256 || expectedSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(expectedSha256)) throw new BadRequestException("SSD uploads require whole-file SHA256");
@@ -146,7 +210,7 @@ export class SsdUploadsService {
     const capability = await this.lock();
     let session: UploadSessionEntity | undefined;
     try {
-      await this.capacity(capability.root, totalSize);
+      if (!access) await this.capacity(capability.root, totalSize);
       const uploadId = randomUUID();
       session = await this.db.transaction("READ COMMITTED", async (manager) => {
         await this.durable(manager);
@@ -155,8 +219,27 @@ export class SsdUploadsService {
           throw new ForbiddenException("User not found");
         }
 
-        // Keep the same owner lock and native capacity/fence
-        // checks; only unify logical storage accounting.
+        if (access) {
+          if (access.userId !== userId || !parentId || !access.replay || !access.receipt)
+            throw new ForbiddenException("Invalid public admission");
+          await access.authorize(manager, parentId, true);
+          const prior = await access.replay(manager);
+          if (prior) {
+            await this.authorize(manager, prior, access);
+            return prior;
+          }
+          // Checksummed metadata is immutable. Include concurrent uploads
+          // while holding the owner lock, before inserting the session.
+          const active: { filename: string }[] = await manager.query(
+            `SELECT filename FROM upload_sessions WHERE "userId"=$1 AND "parentId"=$2
+             AND status IN ('pending','uploading')`, [userId, parentId],
+          );
+          filename = await allocateNamespaceName(
+            manager, userId, parentId, filename, "file", undefined, active.map(row => row.filename),
+          );
+        }
+        await this.lockAdmission(manager);
+        await this.capacity(capability.root, totalSize, manager);
         const accounting = await readStorageCommitments(
           manager,
           userId,
@@ -177,22 +260,31 @@ export class SsdUploadsService {
         }
 
         if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } }))) throw new ForbiddenException("Target folder unavailable");
-        return manager.save(manager.create(UploadSessionEntity, { userId, uploadId, filename, totalSize, chunkSize, totalChunks: Math.ceil(totalSize / chunkSize), uploadedSize: 0, uploadedCount: 0, accountingInitialized: true, workspaceId: SSD_UPLOAD_WORKSPACE.id, tempPath: path.join(capability.root, uploadId), expectedSha256, parentId: parentId ?? null, status: "pending", expiresAt: new Date(Date.now() + this.ttlMs) }));
+        const saved = await manager.save(manager.create(UploadSessionEntity, {
+          origin: access ? "public" : "owner",
+          shareLinkId: access?.shareLinkId ?? null,
+          shareRootFolderId: access?.shareRootFolderId ?? null,
+          userId, uploadId, filename, totalSize, chunkSize, totalChunks: Math.ceil(totalSize / chunkSize), uploadedSize: 0, uploadedCount: 0, accountingInitialized: true, workspaceId: SSD_UPLOAD_WORKSPACE.id, tempPath: path.join(capability.root, uploadId), expectedSha256, parentId: parentId ?? null, status: "pending", expiresAt: new Date(Date.now() + this.ttlMs) }));
+        await access?.receipt?.(manager, saved);
+        return saved;
       });
+      if (session.status === "completed" || session.status === "aborted") return session;
+      if (access) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
       capability.filesystem.mkdir(session.tempPath);
       capability.filesystem.sync(session.tempPath, true);
       capability.filesystem.sync(capability.root, true);
       return session;
     } catch (error) {
       // Never delete an uncheckpointed directory. Its terminal row is retained.
-      if (session) await this.db.getRepository(UploadSessionEntity).update({ id: session.id }, { status: "aborted" }).catch(() => this.logger.error("SSD admission compensation pending"));
+      // A public receipt must remain resumable if directory preparation fails.
+      if (session && !access) await this.db.getRepository(UploadSessionEntity).update({ id: session.id }, { status: "aborted" }).catch(() => this.logger.error("SSD admission compensation pending"));
       throw error;
     } finally { capability.release(); }
   }
-  async acquireIngress(userId: number, uploadId: string): Promise<SsdIngressCapability> {
+  async acquireIngress(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<SsdIngressCapability> {
     const lock = await this.lock();
     try {
-      const session = await this.getUploadSession(userId, uploadId);
+      const session = await this.getUploadSession(userId, uploadId, access);
       this.active(session);
       await this.requireUnreserved(session.id);
       await this.capacity(lock.root, 0);
@@ -220,7 +312,7 @@ export class SsdUploadsService {
     const rows = await manager.query(`SELECT id FROM ssd_finalization_operations WHERE "sessionId"=$1 AND "cleanupState"='pending'`, [sessionId]);
     if (rows.length) throw new ServiceUnavailableException("Upload finalization is reserved; recovery required");
   }
-  private async digest(fd: number, expectedSize: number): Promise<string> {
+  private async digest(fd: number, expectedSize: number, whole?: ReturnType<typeof createHash>): Promise<string> {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.size !== expectedSize) throw new BadRequestException("Chunk size or type changed");
     const hash = createHash("sha256");
@@ -228,25 +320,28 @@ export class SsdUploadsService {
     for (let offset = 0; offset < expectedSize;) {
       const count = await new Promise<number>((resolve, reject) => fs.read(fd, buffer, 0, Math.min(buffer.length, expectedSize - offset), offset, (error, count) => error ? reject(error) : resolve(count)));
       if (!count) throw new BadRequestException("Truncated chunk");
-      hash.update(buffer.subarray(0, count)); offset += count;
+      const block = buffer.subarray(0, count);
+      hash.update(block);
+      whole?.update(block);
+      offset += count;
     }
     const after = fs.fstatSync(fd);
     if (after.dev !== stats.dev || after.ino !== stats.ino || after.size !== stats.size || after.mtimeMs !== stats.mtimeMs || after.ctimeMs !== stats.ctimeMs) throw new BadRequestException("Chunk changed while hashing");
     return hash.digest("hex");
   }
-  async uploadChunk(userId: number, uploadId: string, chunkIndex: number, data: Buffer | IngressChunkFile, capability?: SsdIngressCapability): Promise<UploadSessionEntity> {
+  async uploadChunk(userId: number, uploadId: string, chunkIndex: number, data: Buffer | IngressChunkFile, capability?: SsdIngressCapability, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
     if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0) throw new BadRequestException("Invalid chunk index");
     let owned = false;
     if (capability) {
       const binding = this.capabilities.get(capability);
       if (!binding || binding.releaseRequested || binding.userId !== userId || binding.uploadId !== uploadId) throw new BadRequestException("Invalid SSD ingress ownership");
-    } else { capability = await this.acquireIngress(userId, uploadId); owned = true; }
+    } else { capability = await this.acquireIngress(userId, uploadId, access); owned = true; }
     const capabilityState = this.capabilities.get(capability)!;
     capabilityState.users++;
     let fd: number | undefined;
     let targetFd: number | undefined;
     try {
-      const session = await this.getUploadSession(userId, uploadId);
+      const session = await this.getUploadSession(userId, uploadId, access);
       this.active(session); await this.requireUnreserved(session.id);
       const size = Buffer.isBuffer(data) ? data.length : data.size;
       const expected = chunkIndex === session.totalChunks - 1 ? session.totalSize - chunkIndex * session.chunkSize : session.chunkSize;
@@ -281,6 +376,7 @@ export class SsdUploadsService {
         await this.durable(manager);
         const current = await manager.findOne(UploadSessionEntity, { where: { id: session.id, workspaceId: SSD_UPLOAD_WORKSPACE.id }, lock: { mode: "pessimistic_write" } });
         if (!current) throw new NotFoundException("Upload session not found");
+        await this.authorize(manager, current, access, true);
         this.active(current); await this.requireUnreserved(current.id, manager);
         const repository = manager.getRepository(UploadChunkEntity);
         const previous = await repository.findOneBy({ sessionId: current.id, chunkIndex });
@@ -322,45 +418,71 @@ export class SsdUploadsService {
       throw error;
     }
   }
-  private recovery(id: string) {
-    return this.finalizationAttempt(() => new SsdFinalizationRecovery(this.store, this.filesystem(), (fd, operation) => checkpointSsdMime(this.store, fd, operation)).recover(id));
+  private recovery(id: string, store = this.store) {
+    return this.finalizationAttempt(() => new SsdFinalizationRecovery(store, this.filesystem(), (fd, operation) => checkpointSsdMime(store, fd, operation)).recover(id));
   }
-  async completeUpload(userId: number, uploadId: string): Promise<FileEntity> {
-    const session = await this.ownedSession(userId, uploadId);
+  private async verifySourceBeforeReservation(session: UploadSessionEntity, openChunk: (index: number) => number): Promise<void> {
+    const whole = createHash("sha256");
+    for (let index = 0; index < session.totalChunks; index++) {
+      const size = Math.min(session.chunkSize, session.totalSize - index * session.chunkSize);
+      const fd = openChunk(index);
+      try { await this.digest(fd, size, whole); }
+      finally { fs.closeSync(fd); }
+    }
+    if (whole.digest("hex") !== session.expectedSha256)
+      throw new BadRequestException("Whole-file checksum mismatch");
+  }
+
+  async completeUpload(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<FileEntity> {
+    const store = access ? this.store.withPublicAccess(access) : this.store;
+    const session = await this.boundSession(userId, uploadId, access);
     const [operation] = await this.db.query(`SELECT id FROM ssd_finalization_operations WHERE "userId"=$1 AND "uploadId"=$2`, [userId, uploadId]);
     if (operation) {
-      const outcome = await this.store.lookup(operation.id);
+      const outcome = await store.lookup(operation.id);
       // A cleaned commit receipt releases the temporary filesystem dependency.
       // Replays must survive missing SSD and subsequent ordinary File lifecycle.
       if (outcome.operation.cleanupState === "cleaned") {
         if (!outcome.file) throw new NotFoundException("Completed upload file not found");
         return outcome.file;
       }
-      const file = await this.recovery(operation.id);
+      const file = await this.recovery(operation.id, store);
       if (!file) throw new ServiceUnavailableException("Finalization outcome unavailable");
       return file;
     }
-    await this.getUploadSession(userId, uploadId);
+    await this.getUploadSession(userId, uploadId, access);
     this.active(session);
     if (session.uploadedCount !== session.totalChunks || session.uploadedSize !== session.totalSize) throw new BadRequestException("Upload is incomplete");
     await this.capacity(this.prepared.root(await this.workspace()), 0);
-    const file = await this.finalizationAttempt(() => new SsdCrossFsFinalizer(this.store, this.filesystem(), (fd, operation) => checkpointSsdMime(this.store, fd, operation)).finalize({ userId, uploadId, expectedSha256: session.expectedSha256! }));
+    const file = await this.finalizationAttempt(() => new SsdCrossFsFinalizer(
+      store, this.filesystem(), (fd, operation) => checkpointSsdMime(store, fd, operation),
+    ).finalize(
+      { userId, uploadId, expectedSha256: session.expectedSha256! },
+      openChunk => this.verifySourceBeforeReservation(session, openChunk),
+    ));
     const [committed] = await this.db.query(`SELECT id FROM ssd_finalization_operations WHERE "userId"=$1 AND "uploadId"=$2`, [userId, uploadId]);
     if (committed) {
+      // The scoped commit already succeeded. Cleanup needs no public proof
+      // and the base store cannot publish an uncommitted public operation.
       try { await this.recovery(committed.id); }
       catch { this.logger.warn("Committed SSD upload cleanup pending"); }
     }
     return file;
   }
-  async abortUpload(userId: number, uploadId: string, expiredOnly = false): Promise<void> {
+  async abortUpload(userId: number, uploadId: string, expiredOnly = false, access?: PublicUploadAccess): Promise<void> {
     const lock = await this.lock();
     try {
-      const session = await this.getUploadSession(userId, uploadId);
+      // Expiry is internal maintenance. A revoked link cannot authorize itself.
+      const session = expiredOnly
+        ? await this.db.getRepository(UploadSessionEntity).findOneBy({ userId, uploadId, workspaceId: SSD_UPLOAD_WORKSPACE.id })
+        : await this.getUploadSession(userId, uploadId, access);
+      if (!session) throw new NotFoundException("Upload session not found");
+      if (expiredOnly) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
       await this.db.transaction(async (manager) => {
         await this.durable(manager);
         const current = await manager.findOne(UploadSessionEntity, { where: { id: session.id }, lock: { mode: "pessimistic_write" } });
         if (!current) throw new NotFoundException("Upload session not found");
         if (expiredOnly && (!current.expiresAt || current.expiresAt > new Date())) return;
+        if (!expiredOnly) await this.authorize(manager, current, access, true);
         if (current.status === "completed") throw new BadRequestException("Cannot abort a completed upload");
         await this.requireUnreserved(current.id, manager);
         current.status = "aborted"; await manager.save(current);
@@ -388,28 +510,68 @@ export class SsdUploadsService {
   private metadata(session: UploadSessionEntity) {
     return { uploadId: session.uploadId, filename: session.filename, totalSize: session.totalSize, chunkSize: session.chunkSize, totalChunks: session.totalChunks, uploadedSize: session.uploadedSize, status: session.status, expiresAt: session.expiresAt, parentId: session.parentId ?? null };
   }
-  async reconcileUploadSession(userId: number, uploadId: string) {
-    const session = await this.ownedSession(userId, uploadId);
+  async reconcileUploadSession(userId: number, uploadId: string, access?: PublicUploadAccess) {
+    const session = await this.boundSession(userId, uploadId, access);
     if (session.status === "completed") {
       const file = await this.db.getRepository(FileEntity).findOneBy({ userId, uploadId });
-      if (!file) throw new NotFoundException("Completed upload file not found");
+      if (!file || (access && (file.isDeleted || file.parentId !== session.parentId)))
+        throw new NotFoundException("Completed upload file not found");
+      if (access) await this.authorize(this.db.manager, session, access);
       return { ...this.metadata(session), chunks: [], file: { id: file.id, name: file.name, size: Number(file.size), mimeType: file.mimeType, parentId: file.parentId ?? null, uploadId: file.uploadId } };
     }
     if (session.status === "aborted") return { ...this.metadata(session), uploadedSize: 0, chunks: [] };
-    await this.getUploadSession(userId, uploadId);
+    await this.getUploadSession(userId, uploadId, access);
     this.active(session);
     const chunks = await this.db.getRepository(UploadChunkEntity).find({ where: { sessionId: session.id }, order: { chunkIndex: "ASC" }, take: this.maxChunks });
     return { ...this.metadata(session), chunks: chunks.map(({ chunkIndex, byteSize, sha256 }) => ({ chunkIndex, byteSize, sha256 })) };
   }
   async listUploadSessions(userId: number) {
     this.requireEnabled();
-    const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { userId, workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]) }, order: { createdAt: "DESC" } });
+    const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { userId, origin: "owner", workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]) }, order: { createdAt: "DESC" } });
     return sessions.map((session) => this.metadata(session));
   }
   async cleanupExpiredSessions(): Promise<number> {
     if (!this.enabled) return 0;
-    const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
     let cleaned = 0;
+    // A committed receipt can only move to cleaned. Resume that exact SSD
+    // operation once per periodic pass; never complete an uncommitted upload
+    // or reapply quota from background housekeeping.
+    const [committed] = await this.db.query(
+      `SELECT op.id FROM ssd_finalization_operations op
+       JOIN upload_sessions s ON s.id=op."sessionId"
+       WHERE op.state='committed' AND op."cleanupState"='pending'
+         AND s."workspaceId"=$1 ORDER BY op.id LIMIT 1`,
+      [SSD_UPLOAD_WORKSPACE.id],
+    );
+    if (committed) {
+      try {
+        await this.recovery(committed.id);
+        cleaned++;
+      } catch {
+        this.logger.warn("Committed SSD cleanup retained; busy or inspection required");
+      }
+    }
+    // The global journal has at most one pending entry. Revocation is
+    // authoritative only after a second check inside beginCancellation.
+    const [candidate] = await this.db.query(
+      `SELECT op.id FROM ssd_finalization_operations op
+       JOIN upload_sessions s ON s.id=op."sessionId"
+       LEFT JOIN share_links l ON l.id=s."shareLinkId" AND l."userId"=s."userId"
+       WHERE op."cleanupState"='pending' AND op.state <> 'committed'
+         AND s.origin='public' AND s."workspaceId"=$1
+         AND (op.state='cancelling' OR s."expiresAt" <= clock_timestamp()
+              OR l."isActive"=false OR l."expiresAt" <= clock_timestamp()) LIMIT 1`,
+      [SSD_UPLOAD_WORKSPACE.id],
+    );
+    if (candidate) {
+      try {
+        await SsdFinalizationRecovery.cancelPublic(candidate.id, this.store, this.filesystem());
+        cleaned++;
+      } catch {
+        this.logger.warn("Public SSD cancellation retained; busy or inspection required");
+      }
+    }
+    const sessions = await this.db.getRepository(UploadSessionEntity).find({ where: { workspaceId: SSD_UPLOAD_WORKSPACE.id, status: In(["pending", "uploading"]), expiresAt: LessThanOrEqual(new Date()) }, take: 128 });
     for (const session of sessions) {
       try { await this.abortUpload(session.userId, session.uploadId, true); cleaned++; }
       catch { this.logger.warn("Expired SSD upload retained; busy or recovery required"); }
@@ -420,7 +582,10 @@ export class SsdUploadsService {
     if (!this.enabled || this.startupAttempted || this.recoveryMode !== "once") return;
     this.startupAttempted = true;
     // One bounded pass. Historical journals rejected by SSD store remain barriers.
-    const rows = await this.db.query(`SELECT id FROM ssd_finalization_operations WHERE "cleanupState"='pending' ORDER BY id LIMIT 128`);
+    const rows = await this.db.query(`SELECT op.id FROM ssd_finalization_operations op
+      JOIN upload_sessions s ON s.id=op."sessionId"
+      WHERE op."cleanupState"='pending' AND (s.origin='owner' OR op.state='committed')
+      ORDER BY op.id LIMIT 128`);
     for (const row of rows) {
       try { await this.recovery(row.id); }
       catch { this.logger.warn("SSD startup recovery retained operation for inspection"); }

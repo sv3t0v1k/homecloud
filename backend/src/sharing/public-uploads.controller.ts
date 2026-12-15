@@ -45,7 +45,10 @@ import {
 import { IngressFileCleanupInterceptor } from "../uploads/ingress-file-cleanup.interceptor";
 import { ChunkDto } from "../uploads/dtos/chunk.dto";
 
-type PublicRequest = Request & { [PUBLIC_UPLOAD]?: PublicUploadAdmission };
+type PublicRequest = Request & {
+  [PUBLIC_UPLOAD]?: PublicUploadAdmission;
+  ssdIngress?: import("../uploads/ssd-uploads.service").SsdIngressCapability;
+};
 class PublicCreateSessionDto {
   @IsInt() @Min(1) parentId!: number;
   @IsString() @MaxLength(255) filename!: string;
@@ -146,7 +149,7 @@ export class PublicUploadsController {
     return this.uploads.chunk(token, proof, uploadId, dto.chunkIndex, {
       path: file.path,
       size: file.size,
-    });
+    }, req.ssdIngress);
   }
 
   @Get(":uploadId")

@@ -58,6 +58,11 @@ RUN npm ci
 COPY . .
 RUN sh native/build.sh && npm run build
 
+# Очищаем до COPY в runner. Полный builder остаётся доступен для тестов.
+FROM builder AS runtime-dist
+RUN find dist -type f \( -name '*.spec.js' -o -name '*.test.js' \
+    -o -name '*-fixture.js' -o -name '*.map' -o -name '*.d.ts' \) -delete
+
 FROM base AS runner
 LABEL io.homecloud.share-policy="1"
 LABEL io.homecloud.isolated-preview="1"
@@ -69,7 +74,7 @@ WORKDIR /app
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 COPY --from=deps /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
+COPY --from=runtime-dist /app/dist ./dist
 COPY --from=builder /app/native/secure-fs.node ./native/secure-fs.node
 COPY --from=builder /app/native/preview-decoder ./native/preview-decoder
 COPY --from=builder /app/package.json ./

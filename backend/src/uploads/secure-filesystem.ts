@@ -8,6 +8,11 @@ interface NativeBoundary {
   rootDescriptor(root: object): number;
   openReadLease(root: object, key: string): object;
   open(root: object, key: string, mode: "r" | "rw" | "wx"): number;
+  openAnonymousSsdTemporary(root: object, key: string, parentFd: number): number;
+  sealSsdTemporary(root: object, key: string, parentFd: number, fd: number, seal: string): void;
+  linkSsdTemporary(root: object, key: string, parentFd: number, fd: number, seal: string): void;
+  readSsdTemporarySeal(root: object, fd: number): string | undefined;
+  ssdTemporaryBirth(root: object, fd: number): string;
   directory(root: object, key: string): number;
   mkdir(root: object, key: string): void;
   rename(root: object, source: string, destination: string): void;
@@ -103,6 +108,28 @@ export class SecureFilesystem {
     }
   }
 
+  openAnonymousSsdTemporary(absolute: string, parentFd: number): number {
+    return native().openAnonymousSsdTemporary(this.capability, this.key(absolute), parentFd);
+  }
+
+  sealSsdTemporary(absolute: string, parentFd: number, fd: number, seal: string): void {
+    native().sealSsdTemporary(this.capability, this.key(absolute), parentFd, fd, seal);
+  }
+
+  linkSsdTemporary(absolute: string, parentFd: number, fd: number, seal: string): void {
+    native().linkSsdTemporary(this.capability, this.key(absolute), parentFd, fd, seal);
+  }
+
+  readSsdTemporarySeal(fd: number): string | undefined {
+    if (this.closed) throw new Error("Secure upload filesystem closed");
+    return native().readSsdTemporarySeal(this.capability, fd);
+  }
+
+  ssdTemporaryBirth(fd: number): string {
+    if (this.closed) throw new Error("Secure upload filesystem closed");
+    return native().ssdTemporaryBirth(this.capability, fd);
+  }
+
   open(absolute: string, mode: "r" | "rw" | "wx" = "r"): number {
     return native().open(this.capability, this.key(absolute), mode);
   }
@@ -176,6 +203,19 @@ export class SecureFilesystem {
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
+    }
+  }
+  async syncDirectory(absolute: string): Promise<void> {
+    // Keep the original directory pinned until the kernel finishes the flush.
+    const fd = this.directory(absolute);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        fs.fsync(fd, error => error ? reject(error) : resolve());
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        fs.close(fd, error => error ? reject(error) : resolve());
+      });
     }
   }
   mkdir(absolute: string): void {

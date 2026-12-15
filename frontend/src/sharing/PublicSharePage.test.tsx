@@ -10,7 +10,95 @@ vi.mock('./publicShareApi', () => ({ getPublicShare: vi.fn(), verifyPublicShare:
 function page() { return render(<MemoryRouter initialEntries={['/share/token']}><Routes><Route path="/share/:token" element={<PublicSharePage />} /></Routes></MemoryRouter>) }
 beforeEach(() => { vi.mocked(api.getPublicShare).mockResolvedValue({ fileId: 1, isFolder: false, requiresPassword: false, expiresAt: null }); vi.mocked(api.downloadPublicShare).mockResolvedValue(undefined) })
 afterEach(() => { cleanup(); vi.resetAllMocks() })
+const tinyCover = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR4nGNcsC+VgRTARJLqUQ2jGoaUBgCWQAHjbTLYFQAAAABJRU5ErkJggg=='
 describe('PublicSharePage', () => {
+  it('uses the bay for a legacy authorized link and a graphite cover for unavailable links', async () => {
+    vi.mocked(api.getPublicShare).mockResolvedValueOnce({ fileId: 1, isFolder: false, requiresPassword: false, expiresAt: null })
+      .mockRejectedValueOnce(new ApiError('internal', 'unknown', 404))
+    const { container, unmount } = page()
+    await screen.findByRole('button', { name: 'Скачать файл' })
+    expect(container.querySelector('.public-share-cover')).toHaveAttribute('data-cover', 'bay')
+    unmount()
+    const unavailable = page()
+    await screen.findByRole('alert')
+    expect(unavailable.container.querySelector('.public-share-cover')).toHaveAttribute('data-cover', 'graphite')
+    expect(unavailable.container.querySelector('img[src^="data:"]')).not.toBeInTheDocument()
+  })
+  it('does not render a protected cover, title or expiry until authorized, then uses only verified presentation data', async () => {
+    const preAuth = { fileId: 1, isFolder: false, requiresPassword: true, expiresAt: '2026-12-31T12:00:00Z',
+      resource: { name: 'private.pdf', size: 12698, mimeType: 'application/pdf' },
+      presentation: { systemCover: 'night-city' as const, coverImage: tinyCover } }
+    const verified = { success: true, resource: preAuth.resource, presentation: { systemCover: 'bay' as const, coverImage: tinyCover } }
+    vi.mocked(api.getPublicShare).mockResolvedValue(preAuth)
+    vi.mocked(api.verifyPublicShare).mockResolvedValueOnce({ success: false }).mockResolvedValueOnce(verified)
+    const { container } = page()
+    await screen.findByRole('heading', { name: 'Доступ защищён паролем' })
+    expect(screen.queryByText('private.pdf')).not.toBeInTheDocument()
+    expect(container.querySelector('time')).not.toBeInTheDocument()
+    expect(container.querySelector('.public-share-cover')).toHaveAttribute('data-cover', 'bay-locked')
+    expect(container.querySelector('img[src^="data:"]')).not.toBeInTheDocument()
+    await userEvent.type(screen.getByLabelText('Пароль ссылки'), 'secret')
+    await userEvent.click(screen.getByRole('button', { name: 'Открыть доступ' }))
+    expect(await screen.findByText(/Неверный пароль/)).toBeInTheDocument()
+    expect(container.querySelector('img[src^="data:"]')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Открыть доступ' }))
+    expect(await screen.findByRole('heading', { name: 'private.pdf' })).toHaveFocus()
+    expect(container.querySelector('.public-share-cover')).toHaveAttribute('data-cover', 'bay')
+    expect(container.querySelector('img[src^="data:"]')).toHaveAttribute('src', tinyCover)
+    expect(container.querySelector('img[src^="data:"]')).toHaveAttribute('alt', '')
+    expect(container.querySelector('img[src^="data:"]')).toHaveAttribute('referrerpolicy', 'no-referrer')
+    expect(container.querySelector('time')).toBeInTheDocument()
+  })
+  it('uses the preset when no normalized custom cover is supplied by verification', async () => {
+    const preview = { fileId: 1, isFolder: false, requiresPassword: true, expiresAt: null,
+      presentation: { systemCover: 'night-city' as const, coverImage: tinyCover } }
+    vi.mocked(api.getPublicShare).mockResolvedValue(preview)
+    vi.mocked(api.verifyPublicShare).mockResolvedValue({ success: true })
+    const { container } = page()
+    await userEvent.type(await screen.findByLabelText('Пароль ссылки'), 'secret')
+    await userEvent.click(screen.getByRole('button', { name: 'Открыть доступ' }))
+    await screen.findByRole('button', { name: 'Скачать файл' })
+    expect(container.querySelector('.public-share-cover')).toHaveAttribute('data-cover', 'bay')
+    expect(container.querySelector('img[src^="data:"]')).not.toBeInTheDocument()
+  })
+  it.each(['https://outside.invalid/secret.webp', 'data:image/svg+xml;base64,PHN2Zy8+', 'blob:https://example.invalid/x', 'data:image/webp;base64,UklGRjQAAABXRUJQ', 'data:image/png;base64,aGVsbG8=', 'data:image/png;base64,iVBORw0KGgoAAAAA' + 'A'.repeat(1400000)])(
+    'does not put a noncanonical cover in an image element',
+    async (coverImage) => {
+      const fixture = { fileId: 1, isFolder: false, requiresPassword: false, expiresAt: null, presentation: { systemCover: 'night-city' as const, coverImage } }
+      vi.mocked(api.getPublicShare).mockResolvedValue(fixture)
+      const { container } = page()
+      await screen.findByRole('button', { name: 'Скачать файл' })
+      expect(container.querySelector('.public-share-cover')).toHaveAttribute('data-cover', 'night-city')
+      expect(container.querySelectorAll('.public-share-cover img')).toHaveLength(1)
+      expect(container.querySelector('.public-share-cover img')?.getAttribute('src')).toContain('night-city.webp')
+    },
+  )
+  it('falls back to the selected preset after a failed custom image decode', async () => {
+    const fixture = { fileId: 1, isFolder: false, requiresPassword: false, expiresAt: null, presentation: { systemCover: 'graphite' as const, coverImage: tinyCover } }
+    vi.mocked(api.getPublicShare).mockResolvedValue(fixture)
+    const { container } = page()
+    await screen.findByRole('button', { name: 'Скачать файл' })
+    const custom = container.querySelector('img[src^="data:"]')
+    expect(custom).toBeInTheDocument()
+    fireEvent.error(custom!)
+    expect(container.querySelector('img[src^="data:"]')).not.toBeInTheDocument()
+    expect(container.querySelector('.public-share-cover img')?.getAttribute('src')).toContain('graphite.webp')
+  })
+  it('switches between list and tile layout without fetching or changing folder contents', async () => {
+    vi.mocked(api.getPublicShare).mockResolvedValue({ fileId: 10, isFolder: true, requiresPassword: false, expiresAt: null })
+    vi.mocked(api.getSharedChildren).mockResolvedValue({ parentId: 10, items: [{ id: 2, kind: 'file', name: 'фото.jpg', size: 12 }], offset: 0, limit: 50, hasMore: false })
+    page()
+    await screen.findByRole('button', { name: 'Скачать фото.jpg' })
+    const list = screen.getByRole('button', { name: 'Список' })
+    const tile = screen.getByRole('button', { name: 'Плитка' })
+    expect(list).toHaveAttribute('aria-pressed', 'true')
+    await userEvent.click(tile)
+    expect(tile).toHaveAttribute('aria-pressed', 'true')
+    expect(tile).toHaveFocus()
+    expect(list).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'Скачать фото.jpg' })).toBeVisible()
+    expect(api.getSharedChildren).toHaveBeenCalledTimes(1)
+  })
   it('renders authoritative filename, canonical size, exact footer and no unsupported viewer', async () => {
     const name = 'очень-длинное-имя-'.repeat(12) + '.pdf'
     vi.mocked(api.getPublicShare).mockResolvedValue({ fileId: 1, isFolder: false, requiresPassword: false, expiresAt: null, resource: { name, size: '1825361101', mimeType: 'application/pdf' } })

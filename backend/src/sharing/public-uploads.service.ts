@@ -36,7 +36,6 @@ export class PublicUploadsService {
   private access(token: string, proof: string | undefined): PublicUploadAccess {
     if (!/^[A-Za-z0-9-]{1,128}$/.test(token))
       throw new NotFoundException("Share unavailable");
-    this.uploads.assertPublicLegacy();
     const auth = this.folders.uploadProof(proof);
     return {
       userId: auth.userId,
@@ -115,6 +114,18 @@ export class PublicUploadsService {
         ]),
       )
       .digest("hex");
+    // A previous receipt determines storage even across a configuration change.
+    // The transactional replay below still validates the key, request and result.
+    access.existingWorkspace = async (manager) => {
+      const [row] = await manager.query(
+        `SELECT s."workspaceId" FROM public_share_operations r
+         JOIN upload_sessions s ON s.id=r."resultUploadSessionId"
+         WHERE r."shareLinkId"=$1 AND r.kind='upload_session' AND r."idempotencyKey"=$2
+           AND s.origin='public' AND s."userId"=$3 AND s."shareLinkId"=$1 AND s."shareRootFolderId"=$4`,
+        [access.shareLinkId, key, access.userId, access.shareRootFolderId],
+      );
+      return row?.workspaceId;
+    };
     access.replay = async (manager) => {
       const [prior] = await manager.query(
         `SELECT "requestSha256","resultUploadSessionId","expiresAt"
@@ -197,7 +208,7 @@ export class PublicUploadsService {
       uploadId,
       access,
     );
-    return { userId: access.userId, session };
+    return { userId: access.userId, session, access };
   }
 
   async chunk(
@@ -206,6 +217,7 @@ export class PublicUploadsService {
     uploadId: string,
     chunkIndex: number,
     chunk: IngressChunkFile | Buffer,
+    capability?: import("../uploads/ssd-uploads.service").SsdIngressCapability,
   ) {
     this.uploadId(uploadId);
     const access = this.access(token, proof);
@@ -214,7 +226,7 @@ export class PublicUploadsService {
       uploadId,
       chunkIndex,
       chunk,
-      undefined,
+      capability,
       access,
     );
     return this.uploads.toSessionMetadata(session);

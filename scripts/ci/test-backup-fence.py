@@ -962,5 +962,297 @@ class TestChannelIdentityTests(unittest.TestCase):
         )
 
 
+class UploadWriterFenceTests(unittest.TestCase):
+    def setUp(self):
+        import recovery_config as config
+        self.config = config
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.parent = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.parent / 'homecloud-upload'
+        self.root.mkdir(mode=0o700)
+        self.marker = self.root / '.homecloud-storage-identity'
+        self.marker.write_bytes(b'fixture')
+        self.hdd = self.parent / 'hdd'
+        self.hdd.mkdir()
+        self.identity = lambda p: list(storage.inode_identity(p.stat()))
+        self.physical = {'workspace_identity': self.identity(self.root),
+                         'marker_identity': self.identity(self.marker)}
+        self.plan = {'manifest_sha256': 'a'*64, 'runtime_sha256': 'b'*64,
+                     'upload_contract': {'mode': 'on'}, 'upload_physical': self.physical,
+                     'upload_mount': str(self.parent), 'compose_argv': ['fixture-compose']}
+        self.snapshot = {'project': 'homecloud-user', 'source': str(self.hdd),
+                         'type': 'bind', 'target': '/storage',
+                         'bind_identity': self.identity(self.hdd), 'container_id': 'c'*64}
+        self.runtime = {'COMPOSE_PROJECT_NAME': self.snapshot['project'],
+                        'HDD_STORAGE_DIR': str(self.hdd)}
+        self.marker_id = [1, 2]
+        self.guard = b'DO $fixture$ BEGIN NULL; END $fixture$;\n'
+        self.stack.enter_context(patch.dict(os.environ, {'HOMECLOUD_RECOVERY_RUNTIME_SHA256': 'b'*64}))
+        self.planner = self.stack.enter_context(patch.object(config, 'qualify_user_upload_recovery_config', return_value=self.plan))
+        self.stack.enter_context(patch.object(storage, 'verify_user_recovery_identity', return_value=(self.runtime, {'manifest_sha256': 'a'*64})))
+        self.stack.enter_context(patch.object(storage, 'verify_user_recovery_locks', return_value=(8, 9)))
+        self.stack.enter_context(patch.object(storage, 'user_recovery_runtime_root', return_value=self.parent))
+        self.source = self.stack.enter_context(patch.object(config, 'signed_recovery_source', return_value=self.guard))
+        self.capture = self.stack.enter_context(patch.object(storage, 'verify_backup_capture'))
+        self.sql = self.stack.enter_context(patch.object(storage.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)))
+
+    def qualify(self):
+        return storage.qualify_upload_backup_quiescence(self.snapshot, 8, self.marker_id)
+
+    def empty_dir(self):
+        child = self.root / '12345678-1234-1234-1234-123456789abc'
+        child.mkdir(mode=0o700)
+        return child
+
+    def test_quiescent_preserves_empty_directory_and_uses_readonly_sql_under_lock(self):
+        child = self.empty_dir()
+        def run(*args, **kwargs):
+            with ExitStack() as stack:
+                fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, fd)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(args[0], ['fixture-compose', '--project-name', 'homecloud-user', 'exec', '-T', 'db', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'homecloud', '-d', 'homecloud'])
+            self.assertTrue(kwargs['input'].startswith(b'BEGIN READ ONLY;\n'))
+            self.assertIn(self.guard, kwargs['input'])
+            self.assertIn(b'public.ssd_finalization_operations', kwargs['input'])
+            return subprocess.CompletedProcess(args, 0)
+        self.sql.side_effect = run
+        result = self.qualify()
+        self.assertEqual(result['upload_physical'], self.physical)
+        self.assertEqual(result['storage_identity'], self.snapshot['bind_identity'])
+        self.assertEqual(self.capture.call_count, 2)
+        self.assertTrue(child.is_dir())
+        self.assertTrue(self.marker.is_file())
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_unknown_entries_payload_and_links_refused_without_sql(self):
+        child = self.empty_dir()
+        payload = child / '0'
+        payload.write_bytes(b'user bytes')
+        with self.assertRaisesRegex(storage.StorageError, 'nonempty'):
+            self.qualify()
+        self.assertEqual(payload.read_bytes(), b'user bytes')
+        payload.unlink()
+        child.rmdir()
+        child.symlink_to(self.hdd)
+        with self.assertRaises(storage.StorageError): self.qualify()
+        child.unlink()
+        (self.root / 'unknown').mkdir()
+        with self.assertRaisesRegex(storage.StorageError, 'Unknown SSD'): self.qualify()
+        self.sql.assert_not_called()
+
+    def test_live_workspace_lock_refused_without_sql(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(storage.StorageError): self.qualify()
+            self.sql.assert_not_called()
+            self.capture.assert_not_called()
+        finally:
+            os.close(fd)
+
+    def test_pending_database_or_schema_refused(self):
+        self.sql.return_value = subprocess.CompletedProcess([], 1)
+        with self.assertRaisesRegex(storage.StorageError, 'Pending SSD'): self.qualify()
+        self.assertEqual(self.capture.call_count, 1)
+
+    def test_writer_or_marker_refused_before_sql(self):
+        self.capture.side_effect = storage.StorageError('writer still active')
+        with self.assertRaisesRegex(storage.StorageError, 'writer still active'): self.qualify()
+        self.sql.assert_not_called()
+
+    def test_changed_authority_or_new_directory_refused_after_sql(self):
+        self.planner.side_effect = [self.plan, {**self.plan, 'runtime_sha256': 'f'*64}]
+        with self.assertRaisesRegex(storage.StorageError, 'authority changed'): self.qualify()
+        self.planner.side_effect = None
+        def run(*args, **kwargs):
+            self.empty_dir()
+            return subprocess.CompletedProcess(args, 0)
+        self.sql.side_effect = run
+        with self.assertRaisesRegex(storage.StorageError, 'inventory changed'): self.qualify()
+
+    def test_wrong_handoff_or_off_refused_before_lock_and_sql(self):
+        self.snapshot['project'] = 'foreign'
+        with self.assertRaisesRegex(storage.StorageError, 'handoff'): self.qualify()
+        self.snapshot['project'] = self.runtime['COMPOSE_PROJECT_NAME']
+        self.plan['upload_contract'] = {'mode': 'off'}
+        with self.assertRaisesRegex(storage.StorageError, 'SSD ON'): self.qualify()
+        self.capture.assert_not_called()
+        self.sql.assert_not_called()
+
+    def assert_workspace_locked(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def assert_workspace_unlocked(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def checkpoint_fence(self):
+        return storage.upload_checkpoint_fence(self.snapshot, 8, self.marker_id)
+
+    def test_checkpoint_retains_lock_through_capture_and_publication(self):
+        with self.checkpoint_fence() as (evidence, confirm):
+            self.assert_workspace_locked()
+            self.assertEqual(confirm(), evidence)
+            self.assert_workspace_locked()
+            self.assertEqual(self.sql.call_count, 2)
+        self.assertEqual(self.sql.call_count, 3)
+        self.assert_workspace_unlocked()
+        with self.assertRaisesRegex(storage.StorageError, 'no longer active'):
+            confirm()
+
+    def test_checkpoint_final_publisher_runs_under_owned_lock(self):
+        calls = []
+        def publish(evidence):
+            self.assert_workspace_locked()
+            self.assertEqual(evidence['upload_physical'], self.physical)
+            self.assertEqual(self.sql.call_count, 2)
+            calls.append('published')
+        with storage.upload_checkpoint_fence(self.snapshot, 8, self.marker_id, publish=publish):
+            self.assertEqual(calls, [])
+        self.assertEqual(calls, ['published'])
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_final_publisher_never_runs_on_failed_exit(self):
+        publish = unittest.mock.Mock()
+        with self.assertRaises(storage.StorageError):
+            with storage.upload_checkpoint_fence(self.snapshot, 8, self.marker_id, publish=publish):
+                (self.root / 'unknown').write_bytes(b'payload')
+        publish.assert_not_called()
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_publisher_failure_releases_lock_without_success(self):
+        def publish(evidence):
+            self.assert_workspace_locked()
+            raise RuntimeError('durable publication failed')
+        with self.assertRaisesRegex(RuntimeError, 'durable publication failed'):
+            with storage.upload_checkpoint_fence(self.snapshot, 8, self.marker_id, publish=publish):
+                pass
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_rechecks_sql_before_publication(self):
+        with self.assertRaisesRegex(storage.StorageError, 'Pending SSD'):
+            with self.checkpoint_fence() as (_, confirm):
+                self.sql.return_value = subprocess.CompletedProcess([], 1)
+                confirm()
+                self.fail('publication after failed SQL')
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_refuses_payload_appearing_during_capture(self):
+        with self.assertRaisesRegex(storage.StorageError, 'nonempty'):
+            with self.checkpoint_fence():
+                payload = self.empty_dir() / '0'
+                payload.write_bytes(b'preserve me')
+        self.assertEqual(payload.read_bytes(), b'preserve me')
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_refuses_authority_change_after_publication(self):
+        with self.assertRaisesRegex(storage.StorageError, 'authority changed'):
+            with self.checkpoint_fence() as (_, confirm):
+                confirm()
+                self.plan['runtime_sha256'] = 'f' * 64
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_evidence_cannot_be_modified_by_caller(self):
+        with self.checkpoint_fence() as (evidence, confirm):
+            evidence['upload_physical']['workspace_identity'][0] = -1
+            self.assertEqual(confirm()['upload_physical'], self.physical)
+            self.assertNotEqual(confirm(), evidence)
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_body_failure_releases_only_owned_lock(self):
+        with self.assertRaisesRegex(RuntimeError, 'capture failed'):
+            with self.checkpoint_fence():
+                self.assert_workspace_locked()
+                raise RuntimeError('capture failed')
+        self.assertEqual(self.sql.call_count, 1)
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_lost_workspace_lock_is_not_reacquired(self):
+        owned = []
+        actual = fcntl.flock
+        def observe(fd, operation):
+            if not owned:
+                owned.append(fd)
+            return actual(fd, operation)
+        with patch.object(storage.fcntl, 'flock', side_effect=observe):
+            with self.assertRaisesRegex(storage.StorageError, 'lock lost'):
+                with self.checkpoint_fence() as (_, confirm):
+                    actual(owned[0], fcntl.LOCK_UN)
+                    confirm()
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_foreign_workspace_lock_does_not_authorize_publication(self):
+        owned = []
+        actual = fcntl.flock
+        def observe(fd, operation):
+            if not owned:
+                owned.append(fd)
+            return actual(fd, operation)
+        other = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with patch.object(storage.fcntl, 'flock', side_effect=observe):
+                with self.assertRaises(storage.StorageError):
+                    with self.checkpoint_fence() as (_, confirm):
+                        actual(owned[0], fcntl.LOCK_UN)
+                        actual(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        confirm()
+            self.assert_workspace_locked()
+        finally:
+            os.close(other)
+        self.assert_workspace_unlocked()
+
+    def test_checkpoint_lost_operation_lock_refuses_publication(self):
+        with self.assertRaisesRegex(storage.StorageError, 'operation lock changed'):
+            with self.checkpoint_fence() as (_, confirm):
+                with patch.object(storage, 'verify_user_recovery_locks', return_value=(7, 9)):
+                    confirm()
+        self.assert_workspace_unlocked()
+
+    def test_actual_docker_mount_fence_checks_ssd_and_aliases(self):
+        cid = self.snapshot['container_id']
+        other = 'd'*64
+        self.snapshot['image_id'] = 'sha256:' + 'e'*64
+        backend = {'Id': cid, 'Image': self.snapshot['image_id'],
+                   'State': {'Running': False, 'Restarting': False, 'Paused': False, 'Status': 'exited'},
+                   'Config': {'Labels': {'com.docker.compose.project': self.snapshot['project'],
+                                         'com.docker.compose.service': 'backend', 'com.docker.compose.oneoff': 'False'}},
+                   'Mounts': [{'Type': 'bind', 'RW': True, 'Destination': '/storage', 'Source': str(self.hdd)},
+                              {'Type': 'bind', 'RW': True, 'Destination': '/ssd', 'Source': str(self.root)}]}
+        item = {'Id': other, 'Config': {'Labels': {}}, 'Mounts': []}
+        def query(args, json_result=False):
+            if args[1] == 'ps': return other
+            return [backend if args[-1] == cid else item]
+        with patch.object(storage, 'docker_command', return_value=['docker']), \
+                patch.object(storage, 'query', side_effect=query), \
+                patch.object(storage, 'verify_backup_inhibitor'):
+            # Docker authority in this fixture is just the prefix.
+            storage.docker_command.side_effect = lambda *args: ['docker', *args]
+            self.assertEqual(storage.verify_backup_writers(self.snapshot, upload_root=self.root), backend)
+            for path in (self.root, self.parent, self.empty_dir()):
+                item['Mounts'] = [{'Type': 'bind', 'RW': True, 'Source': str(path)}]
+                with self.assertRaisesRegex(storage.StorageError, 'Writable container'):
+                    storage.verify_backup_writers(self.snapshot, upload_root=self.root)
+            item['Mounts'][0]['RW'] = False
+            storage.verify_backup_writers(self.snapshot, upload_root=self.root)
+            backend['Mounts'][1]['RW'] = False
+            with self.assertRaisesRegex(storage.StorageError, 'mount mismatch'):
+                storage.verify_backup_writers(self.snapshot, upload_root=self.root)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ export interface PublicUploadAccess {
     parentId: number,
     lock: boolean,
   ): Promise<void>;
+  existingWorkspace?(manager: EntityManager): Promise<string | undefined>;
   replay?(manager: EntityManager): Promise<UploadSessionEntity | null>;
   receipt?(manager: EntityManager, session: UploadSessionEntity): Promise<void>;
 }
@@ -19,4 +20,5 @@ export const PUBLIC_UPLOAD = Symbol("public-upload-admission");
 export interface PublicUploadAdmission {
   userId: number;
   session: UploadSessionEntity;
+  access?: PublicUploadAccess;
 }

@@ -32,7 +32,7 @@ export class SsdCrossFsFinalizer {
     userId: number;
     uploadId: string;
     expectedSha256: string;
-  }): Promise<FileEntity> {
+  }, beforeReservation?: (openChunk: (index: number) => number) => Promise<void>): Promise<FileEntity> {
     if (
       !Number.isSafeInteger(input.userId) ||
       input.userId <= 0 ||
@@ -45,6 +45,11 @@ export class SsdCrossFsFinalizer {
     try {
       const id = randomUUID();
       const binding = this.filesystem.prepare(input.userId, input.uploadId, id);
+      // Keep the native root lock from public checksum preflight through
+      // journal creation. A bad client digest must not occupy the global slot.
+      if (beforeReservation)
+        await beforeReservation(index => this.filesystem.openChunk(binding, index));
+      this.filesystem.prepareTemporary?.(binding);
       const operation = await this.store.begin({ ...input, id, binding });
       validateLayout(operation);
       if (

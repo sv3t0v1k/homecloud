@@ -11,11 +11,17 @@ export interface ArtifactIdentity {
   inode: string;
 }
 export type RecoveryState =
-  "assembling" | "verified" | "publishing" | "published" | "committed";
+  "assembling" | "verified" | "publishing" | "published" | "committed" | "cancelling";
 export interface RecoveryOperation extends FinalizationOperation {
   state: RecoveryState;
+  cancellationBytes?: number | null;
   targetIdentity: ArtifactIdentity | null;
   cleanupState: "pending" | "cleaned";
+}
+export interface PublicCancellationStore {
+  inspectCancellation(id: string): Promise<RecoveryOperation>;
+  beginCancellation(operation: RecoveryOperation, bytes: number | null): Promise<RecoveryOperation>;
+  finishCancellation(operation: RecoveryOperation): Promise<void>;
 }
 export interface RecoveryStore extends FinalizationStore {
   lookup(
@@ -27,7 +33,8 @@ export interface RecoveryStore extends FinalizationStore {
 }
 export interface RecoveryFilesystem {
   // Also holds a kernel nonblocking exclusive lock until close. Never steal a live lock.
-  reopen(operation: RecoveryOperation): void;
+  // Return an attested, empty, not-yet-checkpointed temporary, if present.
+  reopen(operation: RecoveryOperation): ArtifactIdentity | undefined | void;
   assertBinding(binding: FinalizationBinding): void;
   inspectTarget(
     binding: FinalizationBinding,

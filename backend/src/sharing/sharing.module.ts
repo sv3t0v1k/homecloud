@@ -10,6 +10,7 @@ import { FilesModule } from "../files/files.module";
 import { AuthModule } from "../auth/auth.module";
 import { StorageModule } from "../storage/storage.module";
 import { SharingService } from "./sharing.service";
+import { ShareAppearanceController } from "./share-appearance.controller";
 import { SharingController } from "./sharing.controller";
 import { PublicFolderController } from "./public-folder.controller";
 import { PublicFolderService } from "./public-folder.service";
@@ -23,7 +24,7 @@ import { PublicFolderService } from "./public-folder.service";
     UploadsModule,
   ],
   providers: [SharingService, PublicFolderService, PublicUploadsService, PublicUploadGuard],
-  controllers: [SharingController, PublicFolderController, PublicUploadsController],
+  controllers: [SharingController, ShareAppearanceController, PublicFolderController, PublicUploadsController],
   exports: [SharingService, PublicUploadsService],
 })
 export class SharingModule {}

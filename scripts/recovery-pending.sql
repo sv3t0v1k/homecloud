@@ -5,6 +5,7 @@ DO $recovery_pending$
 DECLARE
   pending_count bigint;
   has_cleanup boolean;
+  has_cancellation boolean := false;
   has_copy_gate boolean;
   has_copy_journal boolean;
   copy_migration_count bigint := 0;
@@ -17,8 +18,48 @@ BEGIN
   END IF;
   IF to_regclass('public.ssd_finalization_operations') IS NOT NULL THEN
     SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='ssd_finalization_operations' AND column_name='cleanupState') INTO has_cleanup;
-    IF has_cleanup THEN
-      EXECUTE 'SELECT count(*) FROM public.ssd_finalization_operations WHERE state <> ''committed'' OR "cleanupState" <> ''cleaned''' INTO pending_count;
+    IF to_regclass('public.migrations') IS NOT NULL THEN
+      EXECUTE $identity$
+        SELECT count(*) = 1 AND bool_and(
+          timestamp = 1792832300000 AND name = 'CancelPublicSsdFinalization1792832300000')
+        FROM public.migrations
+        WHERE timestamp = 1792832300000 OR name = 'CancelPublicSsdFinalization1792832300000'
+      $identity$ INTO has_cancellation;
+    END IF;
+    IF has_cleanup AND has_cancellation THEN
+      -- A cancellation has no File receipt. Its session, quota reservation
+      -- and mutable chunk rows must all have reached their terminal state.
+      EXECUTE $terminal$
+        SELECT count(*) FROM public.ssd_finalization_operations o
+        WHERE (o."cleanupState" = 'cleaned' AND (
+          (o.state = 'committed' AND o."cancellationTransaction" IS NULL) OR (
+            o.state = 'cancelled' AND o."fileId" IS NULL AND o."cancellationTransaction" IS NOT NULL AND
+            o.binding->>'targetStorageId' = 'f2f5c4b0-8d57-4c49-9f8c-0d095b344601' AND
+            o.binding->>'relativeObjectKey' = o."userId"::text || '/' || o.id::text || '.ssd-finalized' AND
+            o.binding->>'storagePath' = (o.binding->>'targetRoot') || '/' || (o.binding->>'relativeObjectKey') AND
+            o.binding->>'temporaryPath' = (o.binding->>'targetRoot') || '/' || o."userId"::text || '/.' || o.id::text || '.assembling' AND
+            EXISTS (
+              SELECT 1 FROM public.upload_sessions s
+              WHERE s.id = o."sessionId" AND s."userId" = o."userId"
+                AND s."uploadId" = o."uploadId" AND s.origin = 'public'
+                AND s."workspaceId" = '99ca4521-b94d-4d54-94a8-7c207af52202'::uuid
+                AND s."tempPath" = o.binding->>'sourcePath'
+                AND s."workspaceId"::text = o.binding->>'sourceWorkspaceId'
+                AND s.status = 'aborted' AND s."expectedSha256" = o."expectedSha256"
+            ) AND NOT EXISTS (
+              SELECT 1 FROM public.upload_chunks c WHERE c."sessionId" = o."sessionId"
+            ) AND NOT EXISTS (
+              SELECT 1 FROM public.files f
+              WHERE (f."userId" = o."userId" AND f."uploadId" = o."uploadId")
+                 OR f."storagePath" IN (o.binding->>'storagePath', o.binding->>'temporaryPath')
+                 OR f."relativeObjectKey" IN (o.binding->>'relativeObjectKey',
+                     o."userId"::text || '/.' || o.id::text || '.assembling')
+            )
+          )
+        )) IS NOT TRUE
+      $terminal$ INTO pending_count;
+    ELSIF has_cleanup THEN
+      EXECUTE 'SELECT count(*) FROM public.ssd_finalization_operations WHERE state IS DISTINCT FROM ''committed'' OR "cleanupState" IS DISTINCT FROM ''cleaned''' INTO pending_count;
     ELSE
       -- Schema 518 has no cleanup checkpoint: even committed rows do not
       -- prove that SSD source cleanup completed. Reject every retained row.

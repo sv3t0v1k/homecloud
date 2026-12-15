@@ -129,7 +129,7 @@ class SharePolicyContract(unittest.TestCase):
 
 class Contract(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir='/private/tmp')
+        self.tmp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve(strict=True))
         self.root = Path(self.tmp.name)
         self.compose = self.root/'compose.yml'; self.compose.write_text('services: {}\n')
         self.file = self.root/'recovery.env'
@@ -447,6 +447,410 @@ class DockerAuthorityContract(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 37)
+
+
+class UploadRecoveryPlanningTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import types
+        import recovery_config as config
+        import recovery_storage as storage
+        from unittest.mock import Mock
+
+        self.config = config
+        self.storage = storage
+        self.digest = lambda raw: hashlib.sha256(raw).hexdigest()
+        self.root = Path('/opt/homecloud/repo')
+        self.directory = Path('/etc/homecloud')
+        self.runtime = {'SSD_DB_DIR': '/srv/db/postgres',
+                        'HDD_STORAGE_DIR': '/srv/hdd/storage',
+                        'DB_PASSWORD': 'private-fixture'}
+        self.inventory = {'ssd': {'data': self.runtime['SSD_DB_DIR']},
+                          'hdd': {'data': self.runtime['HDD_STORAGE_DIR']}}
+        self.env = {'HOMECLOUD_RECOVERY_RUNTIME_SHA256': 'c' * 64}
+        self.manifest = {'manifest_sha256': 'a' * 64, 'source_files': {}}
+        self.files = {name: b'services: {}\n' for name in config.USER_COMPOSE_FILES}
+        self.relative = 'deploy/user/update-worker.py'
+        self.files[self.relative] = b'from _upload_recovery_fixture import worker\nglobals().update(worker)\n'
+        self.manifest['source_files'] = {name: self.digest(raw) for name, raw in self.files.items()}
+        self.identity = Mock(return_value=(self.runtime, self.manifest))
+        self.locks = Mock()
+        self.command = config.user_docker_command('compose', '--project-directory',
+                                                  str(self.root), '--env-file', config.USER_RUNTIME_ENV)
+        for name in config.USER_COMPOSE_FILES:
+            self.command.extend(('-f', str(self.root / name)))
+        self.receipt = Mock()
+        self.read_inventory = Mock()
+        self.worker = {'CONFIG_PATH': self.directory / 'update-worker.json',
+                       'Refusal': type('WorkerRefusal', (Exception,), {}),
+                       'read_upload_lifecycle_contract': self.receipt,
+                       'read_upload_lifecycle_inventory': self.read_inventory}
+        self.set_mode(False)
+        def read_file(path, mode, gid, limit):
+            self.assertEqual(mode, 0o644)
+            self.assertEqual(gid, storage.BACKUP_STATE_GID)
+            return self.files[str(path.relative_to(self.root))]
+        fixture = types.ModuleType('_upload_recovery_fixture')
+        fixture.worker = self.worker
+        for guard in (
+            patch.dict(sys.modules, {'_upload_recovery_fixture': fixture}),
+            patch.object(storage, 'verify_user_recovery_identity', self.identity),
+            patch.object(storage, 'verify_user_recovery_locks', self.locks),
+            patch.object(storage, 'user_recovery_runtime_root', return_value=self.root),
+            patch.object(storage, 'read_user_recovery_file', side_effect=read_file),
+            patch.object(config, 'user_compose_command', side_effect=lambda root: list(self.command)),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def set_mode(self, enabled):
+        import json
+        if enabled:
+            self.inventory['upload'] = {'mount': '/srv/upload'}
+        else:
+            self.inventory.pop('upload', None)
+        raw = json.dumps(self.inventory).encode()
+        self.read_inventory.return_value = (self.directory, self.inventory, raw)
+        self.receipt.return_value = {
+            'mode': 'on' if enabled else 'off',
+            'inventory_sha256': self.digest(raw),
+            'override': str(self.directory / 'upload-ssd.compose.json') if enabled else None,
+            'override_sha256': 'd' * 64 if enabled else None,
+            'gate_sha256': 'e' * 64 if enabled else None,
+        }
+
+    def plan(self):
+        return self.config.qualify_user_upload_recovery_config(self.env)
+
+    def test_off_preserves_compose_and_omits_secrets(self):
+        plan = self.plan()
+        self.assertEqual(plan['compose_argv'], self.command)
+        self.assertIsNone(plan['upload_mount'])
+        self.assertNotIn('private-fixture', repr(plan))
+        self.assertEqual(self.identity.call_count, 2)
+        self.identity.assert_called_with(self.env, include_manifest=True)
+        self.locks.assert_called_once_with(self.env)
+
+    def test_on_appends_exact_local_override(self):
+        self.set_mode(True)
+        plan = self.plan()
+        self.assertEqual(plan['compose_argv'], self.command + ['-f', '/etc/homecloud/upload-ssd.compose.json'])
+        self.assertEqual(plan['upload_mount'], '/srv/upload')
+        self.assertEqual(plan['upload_contract'], self.receipt.return_value)
+        self.assertEqual(plan['manifest_sha256'], 'a' * 64)
+        self.assertEqual(plan['runtime_sha256'], 'c' * 64)
+        self.receipt.assert_called_with({'compose_project_dir': str(self.root), 'runtime_env': self.config.USER_RUNTIME_ENV}, self.manifest)
+
+    def test_unsigned_or_changed_source_refused(self):
+        for name in (self.relative, self.config.USER_COMPOSE_FILES[1]):
+            with self.subTest(name=name):
+                original = self.files[name]
+                self.files[name] = b'tampered'
+                with self.assertRaisesRegex(ConfigError, 'signed recovery source changed'):
+                    self.plan()
+                self.files[name] = original
+        self.manifest['source_files'].pop(self.relative)
+        with self.assertRaisesRegex(ConfigError, 'missing signed recovery source'):
+            self.plan()
+
+    def test_legacy_worker_without_capability_refused_only_by_new_api(self):
+        self.worker.pop('read_upload_lifecycle_contract')
+        with self.assertRaisesRegex(ConfigError, 'lacks SSD recovery capability'):
+            self.plan()
+        self.assertEqual(self.config.user_compose_command(self.root), self.command)
+
+    def test_refused_or_changed_contract(self):
+        self.receipt.side_effect = self.worker['Refusal']('fixture secret')
+        with self.assertRaisesRegex(ConfigError, '^SSD recovery contract refused$'):
+            self.plan()
+        self.receipt.side_effect = [self.receipt.return_value,
+                                    {**self.receipt.return_value, 'inventory_sha256': 'b' * 64}]
+        with self.assertRaisesRegex(ConfigError, 'contract changed'):
+            self.plan()
+
+    def test_inventory_must_match_runtime_and_contract(self):
+        self.runtime['SSD_DB_DIR'] = '/srv/foreign'
+        with self.assertRaisesRegex(ConfigError, 'inventory/runtime mismatch'):
+            self.plan()
+        self.runtime['SSD_DB_DIR'] = self.inventory['ssd']['data']
+        self.receipt.return_value['inventory_sha256'] = 'b' * 64
+        with self.assertRaisesRegex(ConfigError, 'inventory/runtime mismatch'):
+            self.plan()
+
+    def test_foreign_override_refused(self):
+        self.set_mode(True)
+        self.receipt.return_value['override'] = '/foreign.yml'
+        with self.assertRaisesRegex(ConfigError, 'unexpected SSD recovery override'):
+            self.plan()
+
+    def test_changed_handoff_refused(self):
+        self.identity.side_effect = [(self.runtime, self.manifest),
+                                     ({**self.runtime, 'DB_PASSWORD': 'changed'}, self.manifest)]
+        with self.assertRaisesRegex(ConfigError, 'handoff changed'):
+            self.plan()
+
+
+    def physical_plan(self):
+        return self.config.qualify_user_upload_recovery_config(self.env, verify_physical=True)
+
+    def install_preflight_fixture(self):
+        relative = 'deploy/linux/preflight.py'
+        self.files[relative] = (b'class Refusal(Exception): pass\n'
+                                b'def check_prepared_upload(inventory): pass\n')
+        self.manifest['source_files'][relative] = self.digest(self.files[relative])
+        return relative
+
+    def test_physical_off_does_not_probe(self):
+        with patch.object(self.storage, 'qualify_upload_physical') as probe:
+            self.assertIsNone(self.physical_plan()['upload_physical'])
+            probe.assert_not_called()
+
+    def test_physical_on_uses_signed_preflight_and_keeps_plan_readonly(self):
+        self.set_mode(True)
+        self.install_preflight_fixture()
+        with patch.object(self.storage, 'qualify_upload_physical', return_value={'fixture': True}) as probe:
+            self.assertEqual(self.physical_plan()['upload_physical'], {'fixture': True})
+            inventory, preflight = probe.call_args.args
+            self.assertEqual(inventory, self.inventory)
+            self.assertIs(preflight['command'], self.storage.upload_host_probe)
+            self.assertEqual(self.identity.call_count, 2)
+            self.locks.assert_called_once_with(self.env)
+
+    def test_physical_refuses_unsigned_preflight_or_failed_probe(self):
+        self.set_mode(True)
+        with patch.object(self.storage, 'qualify_upload_physical') as probe:
+            with self.assertRaisesRegex(ConfigError, 'missing signed recovery source'):
+                self.physical_plan()
+            probe.assert_not_called()
+            self.install_preflight_fixture()
+            probe.side_effect = self.storage.StorageError('secret fixture')
+            with self.assertRaisesRegex(ConfigError, '^SSD physical qualification refused$'):
+                self.physical_plan()
+
+
+    def _checkpoint_handoff(self):
+        import json
+        self.set_mode(True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        parent = root / 'checkpoints'
+        parent.mkdir(mode=0o700)
+        directory = parent / ('a' * 64)
+        directory.mkdir(mode=0o700)
+
+        for guard in (
+            patch.object(self.storage, 'RELEASE_UPDATER_ROOT', root),
+            patch.object(self.storage, 'qualified_state_path'),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+        self.runtime.update(
+            COMPOSE_PROJECT_NAME='homecloud-user',
+            RELEASE_BACKEND_IMAGE='fixture-backend',
+            RELEASE_FRONTEND_IMAGE='fixture-frontend',
+        )
+        self.identity.side_effect = (
+            lambda environment, include_manifest=False:
+            (self.runtime, self.manifest) if include_manifest else self.runtime
+        )
+        self.env.update(
+            HOMECLOUD_CONFIG_MODE='user-recovery-v1',
+            HOMECLOUD_UPDATE_CHECKPOINT_DIR=str(directory),
+            BACKUP_DIR=str(directory),
+            HOMECLOUD_RECOVERY_UPLOAD_CONTRACT=json.dumps(
+                self.receipt.return_value, sort_keys=True, separators=(',', ':')),
+        )
+
+    def test_operational_checkpoint_uses_signed_ssd_compose(self):
+        self._checkpoint_handoff()
+        override = '/etc/homecloud/upload-ssd.compose.json'
+
+        values = self.config.load_user_update_checkpoint_config(self.env)
+        self.assertEqual(values['COMPOSE_FILE'].split(':')[-1], override)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(
+                self.config.compose_command(),
+                self.command + ['-f', override],
+            )
+
+    def test_operational_checkpoint_refuses_changed_handoff(self):
+        self._checkpoint_handoff()
+        self.env['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'] = '{}'
+
+        with patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(
+                ConfigError, 'SSD checkpoint handoff mismatch',
+            ):
+                self.config.compose_command()
+
+
+
+class SsdEmptyWorkspaceInventoryTests(unittest.TestCase):
+    def test_reserved_multipart_directory_is_bound_and_only_allowed_when_empty(self):
+        import json
+        import hashlib
+        import recovery_storage as storage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            marker = root / '.homecloud-storage-identity'
+            marker.touch()
+            ingress = root / 'multipart-ingress'
+            ingress.mkdir(mode=0o700)
+            stat = root.stat()
+            meta = marker.stat()
+            physical = {'workspace_identity': [stat.st_dev, stat.st_ino],
+                        'marker_identity': [meta.st_dev, meta.st_ino]}
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                entry = ingress.stat()
+                expected = hashlib.sha256(json.dumps(
+                    [[ingress.name, entry.st_dev, entry.st_ino]], separators=(',', ':')).encode()).hexdigest()
+                self.assertEqual(storage.upload_empty_inventory(fd, root, physical), expected)
+                (ingress / 'incoming.part').touch()
+                with self.assertRaisesRegex(storage.StorageError, 'nonempty SSD'):
+                    storage.upload_empty_inventory(fd, root, physical)
+                (ingress / 'incoming.part').unlink()
+                ingress.rmdir()
+                ingress.symlink_to(root, target_is_directory=True)
+                with self.assertRaisesRegex(storage.StorageError, 'SSD payload'):
+                    storage.upload_empty_inventory(fd, root, physical)
+            finally:
+                os.close(fd)
+
+
+class UploadPhysicalIdentityTests(unittest.TestCase):
+    def setUp(self):
+        import stat
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        import recovery_storage as storage
+        self.storage = storage
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.data = self.root / 'homecloud-upload'
+        self.data.mkdir(mode=0o700)
+        self.marker = self.data / '.homecloud-storage-identity'
+        self.payload = b'fixture marker\n'
+        self.marker.write_bytes(self.payload)
+        self.marker.chmod(0o600)
+        self.inventory = {'upload': {'mount': str(self.root), 'data': str(self.data),
+                                    'mount_source': '/dev/sdb1', 'uuid': 'abc-def',
+                                    'filesystem_type': 'ext4'}}
+        self.preflight = {'UPLOAD_MARKER': self.payload, 'check_prepared_upload': Mock()}
+        # Preserve real inode/device/mode and descriptor operations, simulate only UID/GID.
+        actual_fstat, actual_lstat = os.fstat, Path.lstat
+        ids = {self.root.stat().st_ino, self.data.stat().st_ino, self.marker.stat().st_ino}
+        root_id = self.root.stat().st_ino
+        def owners(info):
+            if info.st_ino not in ids:
+                return info
+            fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+            result = SimpleNamespace(**{key: getattr(info, key) for key in fields})
+            result.st_uid = 0 if info.st_ino == root_id else 1001
+            result.st_gid = 0 if info.st_ino == root_id else 65533
+            return result
+        self.actual_device = storage.upload_mount_device
+        self.device = Mock()
+        for guard in (patch.object(storage.sys, 'platform', 'linux'),
+                      patch.object(os, 'geteuid', return_value=0),
+                      patch.object(os, 'fstat', side_effect=lambda fd: owners(actual_fstat(fd))),
+                      patch.object(Path, 'lstat', lambda path: owners(actual_lstat(path))),
+                      patch.object(storage, 'upload_host_path', side_effect=lambda path: path),
+                      patch.object(storage, 'upload_mount_device', self.device)):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def qualify(self):
+        return self.storage.qualify_upload_physical(self.inventory, self.preflight)
+
+    def test_exact_identity_and_repeated_device_check(self):
+        import hashlib
+        evidence = self.qualify()
+        self.assertEqual(evidence['workspace_identity'], [self.data.stat().st_dev, self.data.stat().st_ino])
+        self.assertEqual(evidence['marker_sha256'], hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(self.device.call_count, 2)
+        self.preflight['check_prepared_upload'].assert_called_once_with(self.inventory)
+
+    def test_bad_marker_bytes_and_links_refused(self):
+        self.marker.write_bytes(b'x' * len(self.payload))
+        with self.assertRaises(self.storage.StorageError): self.qualify()
+        self.marker.write_bytes(self.payload)
+        alias = self.data / 'alias'
+        os.link(self.marker, alias)
+        with self.assertRaises(self.storage.StorageError): self.qualify()
+        alias.unlink()
+        self.marker.unlink()
+        self.marker.symlink_to(self.root / 'missing')
+        with self.assertRaises(self.storage.StorageError): self.qualify()
+        self.preflight['check_prepared_upload'].assert_not_called()
+
+    def test_changed_marker_during_preflight_refused(self):
+        def replace(inventory):
+            self.marker.rename(self.data / 'old')
+            self.marker.write_bytes(self.payload)
+        self.preflight['check_prepared_upload'].side_effect = replace
+        with self.assertRaisesRegex(self.storage.StorageError, 'changed'):
+            self.qualify()
+
+    def test_host_namespace_mismatch_refused(self):
+        with patch.object(self.storage, 'upload_host_path', side_effect=lambda path: self.root if path == self.data else path):
+            with self.assertRaisesRegex(self.storage.StorageError, 'host namespace'):
+                self.qualify()
+        self.preflight['check_prepared_upload'].assert_not_called()
+
+    def test_device_disappears_or_signed_probe_refuses(self):
+        self.device.side_effect = [None, self.storage.StorageError('device changed')]
+        with self.assertRaisesRegex(self.storage.StorageError, 'device changed'):
+            self.qualify()
+        self.device.side_effect = None
+        self.preflight['check_prepared_upload'].side_effect = self.storage.StorageError('mount refused')
+        with self.assertRaisesRegex(self.storage.StorageError, 'mount refused'):
+            self.qualify()
+
+    def test_wrong_workspace_and_nonlinux_refused(self):
+        self.inventory['upload']['data'] = str(self.root / 'wrong')
+        with self.assertRaisesRegex(self.storage.StorageError, 'workspace path'):
+            self.qualify()
+        with patch.object(self.storage.sys, 'platform', 'darwin'):
+            with self.assertRaisesRegex(self.storage.StorageError, 'root Linux'):
+                self.qualify()
+        self.device.assert_not_called()
+
+    def test_block_device_and_uuid_must_identify_same_filesystem(self):
+        import stat
+        from types import SimpleNamespace
+        node = SimpleNamespace(st_mode=stat.S_IFBLK | 0o600, st_rdev=123)
+        different = SimpleNamespace(st_mode=stat.S_IFBLK | 0o600, st_rdev=124)
+        regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_rdev=123)
+        with patch.object(Path, 'lstat', return_value=node) as ls,                 patch.object(Path, 'stat', return_value=node) as st,                 patch.object(Path, 'is_symlink', return_value=True) as link:
+            self.actual_device(self.inventory['upload'], 123)
+            self.assertEqual(ls.call_count, 2)
+            self.assertEqual(st.call_count, 2)
+            st.return_value = different
+            with self.assertRaisesRegex(self.storage.StorageError, 'UUID device'):
+                self.actual_device(self.inventory['upload'], 123)
+            st.return_value = node
+            link.return_value = False
+            with self.assertRaisesRegex(self.storage.StorageError, 'UUID device'):
+                self.actual_device(self.inventory['upload'], 123)
+            ls.return_value = regular
+            with self.assertRaisesRegex(self.storage.StorageError, 'block device'):
+                self.actual_device(self.inventory['upload'], 123)
+
+    def test_fixed_probe_authority(self):
+        from unittest.mock import Mock
+        result = Mock(returncode=0, stdout='fixture\n')
+        with patch.object(self.storage.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(self.storage.upload_host_probe('findmnt', '--task', '1'), 'fixture')
+            self.assertEqual(run.call_args.args[0], ['/usr/bin/findmnt', '--task', '1'])
+            with self.assertRaises(self.storage.StorageError):
+                self.storage.upload_host_probe('docker', 'run')
+            run.assert_called_once()
 
 
 if __name__=='__main__': unittest.main()

@@ -5,7 +5,7 @@ Named volumes are inherited from a pinned existing backend container. Binds use
 --mount (Docker fails if the source disappears) and require a locally visible
 source directory. Each helper run re-resolves identity immediately before use.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
 import hashlib
@@ -197,6 +197,112 @@ def resolve_storage():
             raise StorageError('bind storage source unavailable locally') from None
         result['bind_identity'] = [info.st_dev, info.st_ino]
     return result
+
+def upload_host_path(path):
+    return Path('/proc/1/root') / path.relative_to('/')
+
+
+def upload_mount_device(disk, expected_device):
+    source = Path(disk['mount_source'])
+    uuid = Path('/dev/disk/by-uuid') / disk['uuid']
+    for node in (source, upload_host_path(source)):
+        info = node.lstat()
+        if not stat.S_ISBLK(info.st_mode) or info.st_rdev != expected_device:
+            raise StorageError('SSD block device identity mismatch')
+    for node in (uuid, upload_host_path(uuid)):
+        info = node.stat()
+        if not node.is_symlink() or not stat.S_ISBLK(info.st_mode) or info.st_rdev != expected_device:
+            raise StorageError('SSD UUID device identity mismatch')
+
+
+def upload_host_probe(*args):
+    # The signed preflight calls only these host readers in its SSD check.
+    if not args or args[0] not in ('findmnt', 'lsblk'):
+        raise StorageError('unexpected SSD physical probe')
+    result = subprocess.run(
+        ['/usr/bin/' + args[0], *args[1:]], capture_output=True,
+        text=True, timeout=45, check=False,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'},
+    )
+    if result.returncode:
+        raise StorageError('SSD physical probe failed')
+    return result.stdout.strip()
+
+
+def qualify_upload_physical(inventory, preflight):
+    """Read-only host evidence. Pins are held during each inspection only."""
+    if sys.platform != 'linux' or os.geteuid() != 0:
+        raise StorageError('SSD physical qualification requires root Linux')
+    try:
+        disk = inventory['upload']
+        root = Path(clean_path(disk['mount']))
+        data = Path(clean_path(disk['data']))
+        if data != root / 'homecloud-upload':
+            raise StorageError('unexpected SSD workspace path')
+        # Validate canonical device and UUID syntax before using paths.
+        if (not re.fullmatch(r'/dev/[A-Za-z0-9_-]+', disk['mount_source'])
+                or not re.fullmatch(r'[A-Za-z0-9-]+', disk['uuid'])):
+            raise StorageError('invalid SSD device or UUID')
+        marker = data / '.homecloud-storage-identity'
+        expected = preflight['UPLOAD_MARKER']
+        if type(expected) is not bytes or not 0 < len(expected) <= 4096:
+            raise StorageError('invalid signed SSD marker contract')
+
+        def metadata(info, *, marker_file=False):
+            identity = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+            if marker_file:
+                identity += (info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            return identity
+
+        with ExitStack() as stack:
+            def pin(path, flags, **kwargs):
+                fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, **kwargs)
+                stack.callback(os.close, fd)
+                return fd
+
+            root_fd = pin(root, os.O_RDONLY | os.O_DIRECTORY)
+            data_fd = pin(data.name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=root_fd)
+            marker_fd = pin(marker.name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=data_fd)
+            initial = [os.fstat(fd) for fd in (root_fd, data_fd, marker_fd)]
+            r, d, m = initial
+            if (not stat.S_ISDIR(r.st_mode) or r.st_uid != 0 or r.st_mode & 0o022
+                    or not stat.S_ISDIR(d.st_mode)
+                    or (d.st_uid, d.st_gid, stat.S_IMODE(d.st_mode)) != (1001, 65533, 0o700)
+                    or not stat.S_ISREG(m.st_mode) or m.st_nlink != 1
+                    or (m.st_uid, m.st_gid, stat.S_IMODE(m.st_mode)) != (1001, 65533, 0o600)
+                    or m.st_size != len(expected) or not r.st_dev == d.st_dev == m.st_dev):
+                raise StorageError('unsafe SSD workspace or marker identity')
+
+            def recheck():
+                for i, (path, fd) in enumerate(zip((root, data, marker), (root_fd, data_fd, marker_fd))):
+                    if path.resolve(strict=True) != path:
+                        raise StorageError('noncanonical SSD workspace path')
+                    key = lambda info: metadata(info, marker_file=i == 2)
+                    if not (key(initial[i]) == key(os.fstat(fd)) == key(path.lstat())
+                            == key(upload_host_path(path).lstat())):
+                        raise StorageError('SSD workspace changed or differs from host namespace')
+                upload_mount_device(disk, r.st_dev)
+                if os.pread(marker_fd, len(expected) + 1, 0) != expected:
+                    raise StorageError('SSD marker content mismatch')
+
+            recheck()
+            # Reuse signed host checks: serial, ROTA, UUID, capacity, distinct
+            # filesystems, full mount root, no duplicate/nested mounts, marker.
+            preflight['check_prepared_upload'](inventory)
+            recheck()
+            return {
+                'uuid': disk['uuid'], 'mount_source': disk['mount_source'],
+                'filesystem_type': disk['filesystem_type'],
+                'mount_identity': [r.st_dev, r.st_ino],
+                'workspace_identity': [d.st_dev, d.st_ino],
+                'marker_identity': [m.st_dev, m.st_ino],
+                'marker_sha256': hashlib.sha256(expected).hexdigest(),
+            }
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        if isinstance(error, StorageError):
+            raise
+        raise StorageError('SSD physical evidence refused') from None
+
 
 def checked_storage(snapshot):
     if not isinstance(snapshot, dict) or resolve_storage() != snapshot:
@@ -460,7 +566,7 @@ def verify_backup_inhibitor(
         os.close(directory)
 
 
-def verify_backup_writers(snapshot):
+def verify_backup_writers(snapshot, *, upload_root=None):
     backend = only(
         query([
             *docker_command(), "inspect",
@@ -495,6 +601,34 @@ def verify_backup_writers(snapshot):
         inode_identity(path.stat())
         for path in (root, *root.parents)
     }
+
+    upload_identity = None
+    if upload_root is not None:
+        upload_root = Path(upload_root)
+        upload_identity = inode_identity(upload_root.stat())
+        upload_ancestors = {
+            inode_identity(path.stat())
+            for path in (upload_root, *upload_root.parents)
+        }
+        mounts = backend.get('Mounts')
+        backup_require(isinstance(mounts, list), 'Invalid backend mount inventory')
+        labels = backend.get('Config', {}).get('Labels') or {}
+        backup_require(
+            labels.get('com.docker.compose.project') == snapshot['project']
+            and labels.get('com.docker.compose.service') == 'backend'
+            and str(labels.get('com.docker.compose.oneoff', '')).lower() == 'false',
+            'SSD backup backend project mismatch',
+        )
+        for target, source in (('/storage', root), ('/ssd', upload_root)):
+            selected = only([m for m in mounts if m.get('Destination') == target],
+                            'backend backup mount')
+            backup_require(
+                selected.get('Type') == 'bind' and selected.get('RW') is True
+                and selected.get('Source') == str(source)
+                and not any(str(m.get('Destination', '')).startswith(target + '/')
+                            for m in mounts),
+                'SSD backup backend mount mismatch',
+            )
 
     ids = query([
         *docker_command(), "ps", "-q", "--no-trunc",
@@ -579,6 +713,16 @@ def verify_backup_writers(snapshot):
                 or root_id in source_ancestors
             )
 
+            if upload_identity is not None:
+                # The SSD filesystem is exclusively reserved for staging. A
+                # writable bind alias anywhere on it is not an admitted writer.
+                overlap = overlap or (
+                    path == upload_root or upload_root in path.parents
+                    or path in upload_root.parents
+                    or source_id in upload_ancestors
+                    or upload_identity in source_ancestors
+                    or source_id[0] == upload_identity[0]
+                )
             backup_require(
                 not overlap,
                 "Writable container storage mount remains active",
@@ -942,7 +1086,7 @@ def read_user_recovery_file(path, mode, gid, limit):
     return data
 
 
-def verify_user_recovery_identity(environment):
+def verify_user_recovery_identity(environment, *, include_manifest=False):
     """Validate a handoff while both worker OFDs remain held.
 
     This verifier does not launch Recovery and is not a
@@ -1157,7 +1301,7 @@ def verify_user_recovery_identity(environment):
     verify_user_recovery_locks(environment)
 
     # Internal use only. Contains runtime secrets.
-    return values
+    return (values, lock) if include_manifest else values
 
 
 def read_test_backup_checkpoint(backup_id, *, capturing=False):
@@ -1210,7 +1354,7 @@ def read_test_backup_checkpoint(backup_id, *, capturing=False):
     return marker_identity
 
 
-def verify_backup_capture(snapshot, operation_fd, marker_identity):
+def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None):
     """Capture belongs to this maintenance owner, never an existing restore."""
     backup_require(
         isinstance(marker_identity, list) and len(marker_identity) == 2
@@ -1229,7 +1373,8 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity):
     if test_channel(snapshot["project"]):
         backup_require(read_test_backup_checkpoint(None, capturing=True) == marker_identity,
                        "Capture differs from TEST backup checkpoint")
-    backend = verify_backup_writers(snapshot)
+    backend = (verify_backup_writers(snapshot) if upload_root is None else
+               verify_backup_writers(snapshot, upload_root=upload_root))
     verify_backup_inhibitor(snapshot, backend, expected_identity=marker_identity)
 
 
@@ -1239,6 +1384,218 @@ def assert_no_restore_in_progress(state):
                 for name in os.listdir(state)),
         "Unfinished restore prevents backup capture",
     )
+
+
+def upload_empty_inventory(fd, root, physical):
+    """Prove staging has no file payload; never remove even empty directories."""
+    opened = os.fstat(fd)
+    expected = physical['workspace_identity']
+    backup_require(
+        stat.S_ISDIR(opened.st_mode)
+        and root.resolve(strict=True) == root
+        and list(inode_identity(opened)) == expected
+        and list(inode_identity(root.lstat())) == expected,
+        'SSD workspace changed during writer fence',
+    )
+    names = sorted(os.listdir(fd))
+    marker = '.homecloud-storage-identity'
+    backup_require(marker in names, 'SSD marker missing during writer fence')
+    marker_info = os.stat(marker, dir_fd=fd, follow_symlinks=False)
+    backup_require(
+        stat.S_ISREG(marker_info.st_mode) and marker_info.st_nlink == 1
+        and list(inode_identity(marker_info)) == physical['marker_identity'],
+        'SSD marker changed during writer fence',
+    )
+    entries = []
+    for name in names:
+        if name == marker:
+            continue
+        backup_require(
+            name == 'multipart-ingress'
+            or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', name),
+            'Unknown SSD workspace entry prevents backup',
+        )
+        before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        backup_require(stat.S_ISDIR(before.st_mode), 'SSD payload prevents backup')
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=fd)
+        try:
+            info = os.fstat(child)
+            backup_require(
+                inode_identity(info) == inode_identity(before)
+                and info.st_dev == opened.st_dev and info.st_uid == opened.st_uid
+                and info.st_mode & 0o022 == 0
+                and not os.listdir(child)
+                and inode_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
+                    == inode_identity(info),
+                'Unknown or nonempty SSD upload directory prevents backup',
+            )
+            entries.append([name, info.st_dev, info.st_ino])
+        finally:
+            os.close(child)
+    after = os.fstat(fd)
+    backup_require(
+        names == sorted(os.listdir(fd))
+        and (opened.st_mtime_ns, opened.st_ctime_ns) == (after.st_mtime_ns, after.st_ctime_ns)
+        and list(inode_identity(root.lstat())) == expected,
+        'SSD workspace changed during inventory',
+    )
+    return hashlib.sha256(json.dumps(entries, separators=(',', ':')).encode()).hexdigest()
+
+
+# ON requires the SSD journal schema. The historical guard alone deliberately
+# supports older schemas where those tables did not yet exist.
+UPLOAD_PENDING_SCHEMA = b"""DO $ssd_backup$
+BEGIN
+  IF to_regclass('public.upload_workspaces') IS NULL OR
+     to_regclass('public.upload_sessions') IS NULL OR
+     to_regclass('public.upload_chunks') IS NULL OR
+     to_regclass('public.ssd_finalization_operations') IS NULL THEN
+    RAISE EXCEPTION 'Missing SSD recovery schema';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.upload_sessions
+       WHERE ("workspaceId" IS NULL OR "workspaceId" <> '87798389-88af-4ea5-a3e7-8e69a3c7bb01'::uuid)
+         AND (status IS NULL OR status NOT IN ('completed','aborted'))) THEN
+    RAISE EXCEPTION 'Nonterminal SSD/nonlegacy upload';
+  END IF;
+END $ssd_backup$;
+"""
+
+
+@contextmanager
+def _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity):
+    """Hold the SSD writer fence through a caller's capture/publication.
+
+    The caller receives a revalidation function, not the lock descriptor.
+    Revalidate immediately before publishing and keep maintenance inhibited
+    until the enclosing checkpoint scope exits successfully.
+    No service is stopped, started or reconfigured here. The caller owns
+    maintenance and must retain it on every failure, including exit failure.
+    """
+    from recovery_config import qualify_user_upload_recovery_config, signed_recovery_source
+    try:
+        environment = os.environ
+        plan = qualify_user_upload_recovery_config(environment, verify_physical=True)
+        physical = plan['upload_physical']
+        backup_require(plan['upload_contract']['mode'] == 'on' and type(physical) is dict,
+                       'SSD ON physical recovery plan required')
+        runtime, manifest = verify_user_recovery_identity(environment, include_manifest=True)
+        backup_require(
+            plan['manifest_sha256'] == manifest['manifest_sha256']
+            and plan['runtime_sha256'] == environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256']
+            and verify_user_recovery_locks(environment)[0] == operation_fd
+            and snapshot['project'] == runtime['COMPOSE_PROJECT_NAME']
+            and snapshot['source'] == runtime['HDD_STORAGE_DIR']
+            and snapshot['type'] == 'bind' and snapshot['target'] == '/storage',
+            'SSD backup handoff or storage mismatch',
+        )
+        backup_require(
+            list(inode_identity(Path(snapshot['source']).lstat())) == snapshot['bind_identity'],
+            'Permanent storage changed before SSD qualification',
+        )
+        relative = 'scripts/recovery-pending.sql'
+        guard = signed_recovery_source(sys.modules[__name__], user_recovery_runtime_root(environment),
+                                       manifest, relative)
+        root = Path(clean_path(plan['upload_mount'])) / 'homecloud-upload'
+        with ExitStack() as stack:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            verify_backup_capture(snapshot, operation_fd, marker_identity, upload_root=root)
+            empty = upload_empty_inventory(fd, root, physical)
+            def pending_check():
+                result = subprocess.run(
+                    [*plan['compose_argv'], '--project-name', snapshot['project'], 'exec', '-T', 'db',
+                     'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'homecloud', '-d', 'homecloud'],
+                    input=b'BEGIN READ ONLY;\n' + UPLOAD_PENDING_SCHEMA + guard + b'\nCOMMIT;\n',
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False,
+                )
+                backup_require(result.returncode == 0, 'Pending SSD/copy state or schema refused')
+
+            def recheck():
+                backup_require(qualify_user_upload_recovery_config(environment, verify_physical=True) == plan,
+                               'SSD recovery authority changed during writer fence')
+                backup_require(verify_user_recovery_locks(environment)[0] == operation_fd,
+                               'SSD recovery operation lock changed')
+                verify_backup_capture(snapshot, operation_fd, marker_identity, upload_root=root)
+                backup_require(upload_empty_inventory(fd, root, physical) == empty,
+                               'SSD workspace inventory changed during writer fence')
+                backup_require(
+                    list(inode_identity(Path(snapshot['source']).lstat())) == snapshot['bind_identity'],
+                    'Permanent storage changed during SSD qualification',
+                )
+
+            pending_check()
+            recheck()
+            evidence = {'format': 'homecloud-ssd-quiescence-v1',
+                        'manifest_sha256': plan['manifest_sha256'], 'runtime_sha256': plan['runtime_sha256'],
+                        'upload_contract': plan['upload_contract'], 'upload_physical': physical,
+                        'workspace_inventory_sha256': empty,
+                        'marker_identity': list(marker_identity),
+                        'container_id': snapshot['container_id'],
+                        'storage_identity': list(snapshot['bind_identity']),
+                        'pending_guard_sha256': hashlib.sha256(guard).hexdigest()}
+            # Keep immutable copies of the plan and evidence across caller code.
+            plan = json.loads(json.dumps(plan))
+            physical = plan['upload_physical']
+            frozen = json.dumps(evidence, sort_keys=True)
+            active = True
+            snapshot = json.loads(json.dumps(snapshot))
+            marker_identity = list(marker_identity)
+
+            def confirm():
+                backup_require(active, 'SSD writer fence is no longer active')
+                # Independently prove the exclusive lock still belongs to this
+                # open-file description. Never silently reacquire a lost lock.
+                contender = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    backup_require(inode_identity(os.fstat(contender)) == inode_identity(os.fstat(fd)),
+                                   'SSD workspace changed during lock verification')
+                    try:
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as error:
+                        if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise
+                    else:
+                        raise StorageError('SSD writer fence lock lost')
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(contender)
+                recheck()
+                pending_check()
+                recheck()
+                return json.loads(frozen)
+
+            try:
+                yield json.loads(frozen), confirm
+            finally:
+                active = False
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        if isinstance(error, StorageError):
+            raise
+        raise StorageError('SSD backup quiescence refused') from None
+
+
+@contextmanager
+def upload_checkpoint_fence(snapshot, operation_fd, marker_identity, *, publish=None):
+    """Checkpoint scope; the optional final publisher runs under the SSD lock.
+
+    Body artifacts are provisional until the exit check succeeds. The final
+    publisher must only persist the checked receipt, never clear maintenance,
+    launch writers, or perform a new capture. No publisher runs on body or
+    final-check failure. The enclosing operation still owns the inhibitor.
+    """
+    with _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity) as (evidence, confirm):
+        yield evidence, confirm
+        verified = confirm()
+        if publish is not None:
+            publish(verified)
+
+
+def qualify_upload_backup_quiescence(snapshot, operation_fd, marker_identity):
+    """Diagnostic only: the returned evidence does not retain the SSD lock."""
+    with _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity) as (evidence, _):
+        return evidence
 
 
 def verify_backup_completion_data(snapshot, allow_retained_swap=False):
@@ -1972,6 +2329,7 @@ def release_backup_operation_lock(environment=None):
 @contextmanager
 def release_backup_window(
     *, restart=True, before_stop=None, checkpoint_operation=None,
+    upload_plan=None,
 ):
     """Capture one immutable backup; never clear another operation's marker."""
     backup_local_daemon()
@@ -1998,6 +2356,23 @@ def release_backup_window(
 
     with release_backup_operation_lock(environment) as operation_fd:
         assert_no_release_foreign_transaction()
+
+        requested = (environment is not None
+                     and 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment)
+        backup_require(requested == (upload_plan is not None),
+                       'SSD backup window handoff mismatch')
+
+        upload_root = None
+        if upload_plan is not None:
+            from recovery_config import qualify_user_upload_recovery_config
+            backup_require(not restart and checkpoint_operation is not None,
+                           'SSD requires a retained update checkpoint window')
+            backup_require(
+                qualify_user_upload_recovery_config(
+                    environment, verify_physical=True) == upload_plan,
+                'SSD physical authority changed before maintenance',
+            )
+            upload_root = Path(clean_path(upload_plan['upload_mount'])) / 'homecloud-upload'
 
         snapshot = resolve_storage()
 
@@ -2082,11 +2457,23 @@ def release_backup_window(
         )
 
         checked_storage(snapshot)
-        verify_backup_writers(snapshot)
+        if upload_plan is None:
+            verify_backup_writers(snapshot)
+        else:
+            backup_require(
+                qualify_user_upload_recovery_config(
+                    environment, verify_physical=True) == upload_plan,
+                'SSD physical authority changed after stopping writers',
+            )
+            verify_backup_capture(snapshot, operation_fd, marker_identity,
+                                  upload_root=upload_root)
 
-        # backup.sh owns the actual storage-root flock.
-        # Do not take a second conflicting host flock here.
-        yield {"operation_fd": operation_fd, "marker_identity": marker_identity}
+        # backup.sh owns the permanent storage flock; the SSD capture
+        # primitive separately owns the upload workspace flock.
+        window = {"operation_fd": operation_fd, "marker_identity": marker_identity}
+        if upload_plan is not None:
+            window["snapshot"] = snapshot
+        yield window
 
         # Only the successful path reaches this completion.
         # It reacquires the root flock, verifies the journal,
@@ -2098,6 +2485,18 @@ def release_backup_window(
                 ),
                 'Owned checkpoint marker disappeared',
             )
+
+        if upload_plan is not None:
+            backup_require(
+                qualify_user_upload_recovery_config(
+                    environment, verify_physical=True) == upload_plan,
+                'SSD physical authority changed at backup completion',
+            )
+            verify_backup_capture(snapshot, operation_fd, marker_identity,
+                                  upload_root=upload_root)
+            # Do not release maintenance or start writers. The SSD
+            # rollback/cutover transaction owns the next admission.
+            return
 
         finish_backup_maintenance(
             snapshot, marker_identity
@@ -2178,12 +2577,19 @@ def main():
                 os.environ['RECOVERY_STORAGE_SNAPSHOT']
             )
             marker_identity = json.loads(os.environ['HOMECLOUD_BACKUP_MARKER_IDENTITY'])
-            verify_backup_capture(snapshot, 8, marker_identity)
+            options = {}
+            if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
+                from recovery_config import qualify_user_upload_recovery_config
+                plan = qualify_user_upload_recovery_config(
+                    os.environ, verify_physical=True)
+                options['upload_root'] = (
+                    Path(clean_path(plan['upload_mount'])) / 'homecloud-upload')
+            verify_backup_capture(snapshot, 8, marker_identity, **options)
             backup_fence(
                 snapshot, 9,
                 acquire=(action == 'backup-fence-acquire'),
             )
-            verify_backup_capture(snapshot, 8, marker_identity)
+            verify_backup_capture(snapshot, 8, marker_identity, **options)
         elif action == 'verify-restore-share-policy':
             verify_restore_share_policy(
                 Path(sys.argv[2]), sys.argv[3], json.loads(os.environ['RECOVERY_STORAGE_SNAPSHOT']),
