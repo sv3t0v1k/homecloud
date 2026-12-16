@@ -23,6 +23,9 @@ postgres("external account upload transaction", () => {
   };
   const id = randomUUID();
   const root = libraryPathKey([]);
+  const nested = libraryPathKey(["parent", "incoming"]);
+  let indexedAncestry: unknown;
+
   let db: DataSource, uploads: ExternalLibraryUploadsService;
   let revokeDuringStaging = false,
     publications = 0;
@@ -54,12 +57,20 @@ postgres("external account upload transaction", () => {
       generation: null,
     }).publish(id, {
       sourceIdentity: "example-volume",
-      entries: [],
+      entries: [
+        { kind: "folder", identity: "10:20:30", path: ["parent"] },
+        { kind: "folder", identity: "10:21:31", path: ["parent", "incoming"] },
+      ],
     });
     await db.query(
       `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,upload_users)
        VALUES ($1,decode($2,'hex'),'example-volume','all',ARRAY[1])`,
       [id, root],
+    );
+    await db.query(
+      `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,upload_users)
+       VALUES ($1,decode($2,'hex'),'10:21:31','all',ARRAY[1])`,
+      [id, nested],
     );
     uploads = new ExternalLibraryUploadsService(db, {
       writerEnabled: () => true,
@@ -67,7 +78,7 @@ postgres("external account upload transaction", () => {
       writer: () => ({
         async stage(
           _path: unknown,
-          _identity: string,
+          identity: readonly string[],
           size: number,
           data: AsyncIterable<Buffer>,
           _signal: AbortSignal,
@@ -76,6 +87,7 @@ postgres("external account upload transaction", () => {
             link: (name: string) => boolean,
           ) => Promise<boolean>,
         ) {
+          indexedAncestry = identity;
           const chunks: Buffer[] = [];
           for await (const chunk of data) chunks.push(chunk);
           expect(Buffer.concat(chunks).toString()).toBe("hello");
@@ -86,7 +98,13 @@ postgres("external account upload transaction", () => {
             );
           }
           return commit(
-            { bytes: size, sha256: createHash("sha256").update(Buffer.concat(chunks)).digest("hex"), inode: "1:2:3" },
+            {
+              bytes: size,
+              sha256: createHash("sha256")
+                .update(Buffer.concat(chunks))
+                .digest("hex"),
+              inode: "1:2:3",
+            },
             () => {
               publications++;
               return true;
@@ -123,8 +141,9 @@ postgres("external account upload transaction", () => {
     await expect(
       uploads.account(actor, id, root, upload(operation)),
     ).resolves.toMatchObject({ received: true });
-    await expect(uploads.account(actor, id, root, upload(operation, "world")))
-      .rejects.toBeInstanceOf(ConflictException);
+    await expect(
+      uploads.account(actor, id, root, upload(operation, "world")),
+    ).rejects.toBeInstanceOf(ConflictException);
     expect(publications).toBe(1);
     expect(
       await db.query(
@@ -132,6 +151,13 @@ postgres("external account upload transaction", () => {
         [operation],
       ),
     ).toEqual([{ state: "done" }]);
+  });
+
+  it("passes the complete indexed directory chain to the publication gate", async () => {
+    await expect(
+      uploads.account(actor, id, nested, upload(randomUUID())),
+    ).resolves.toMatchObject({ received: true });
+    expect(indexedAncestry).toEqual(["10:20:30", "10:21:31"]);
   });
 
   it("checks account permissions again after staging and before making the file visible", async () => {

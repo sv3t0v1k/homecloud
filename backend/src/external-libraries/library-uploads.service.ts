@@ -16,10 +16,14 @@ import { ExternalLibrariesService } from "./external-libraries.service";
 import {
   resolveDeliveryTarget,
   unchangedTarget,
+  uploadDirectoryAncestry,
   type DeliveryTarget,
 } from "./library-delivery-target";
 import { externalLibraryId } from "./library-navigation";
-import { collectExternalUpload, externalUploadMaxBytes } from "./library-publish-stream";
+import {
+  collectExternalUpload,
+  externalUploadMaxBytes,
+} from "./library-publish-stream";
 import { externalUploadName } from "./library-publisher";
 
 type UploadPrincipal = {
@@ -133,6 +137,7 @@ export class ExternalLibraryUploadsService {
     try {
       const admission = await this.db.transaction(async (manager) => {
         const owner = await authorize(manager);
+        const ancestry = await uploadDirectoryAncestry(manager, owner.target);
         if (!this.libraries.writerEnabled(owner.target.sourceIdentity))
           throw new ServiceUnavailableException("External upload unavailable");
         const [prior] = await manager.query<Journal[]>(
@@ -149,7 +154,7 @@ export class ExternalLibraryUploadsService {
             prior.bytes === String(input.bytes) &&
             prior.state === "done"
           )
-            return { owner, prior };
+            return { owner, prior, ancestry };
           throw new ConflictException("This upload request already exists");
         }
         const [budget] = await manager.query<{ n: number; bytes: string }[]>(
@@ -183,13 +188,16 @@ export class ExternalLibraryUploadsService {
             input.bytes,
           ],
         );
-        return { owner, output };
+        return { owner, output, ancestry };
       });
       const { target, principal, guest } = admission.owner;
-      const verify = (active: UploadPrincipal) => {
+      const verify = async (manager: EntityManager) => {
+        const active = await authorize(manager);
+        const ancestry = await uploadDirectoryAncestry(manager, active.target);
         if (
           active.principal !== principal ||
-          !unchangedTarget(target, active.target)
+          !unchangedTarget(target, active.target) ||
+          JSON.stringify(ancestry) !== JSON.stringify(admission.ancestry)
         )
           throw new ConflictException("External library changed during upload");
       };
@@ -209,7 +217,7 @@ export class ExternalLibraryUploadsService {
         if (digest !== admission.prior.body_sha256)
           throw new ConflictException("This upload request already exists");
         await this.db.transaction(async (manager) => {
-          verify(await authorize(manager));
+          await verify(manager);
         });
         return { received: true, indexed: false };
       }
@@ -222,13 +230,13 @@ export class ExternalLibraryUploadsService {
           .writer(target.sourceIdentity)
           .stage(
             target.path,
-            target.folderIdentity,
+            admission.ancestry,
             input.bytes,
             req,
             controller.signal,
             async (receipt, link) => {
               await this.db.transaction(async (manager) => {
-                verify(await authorize(manager));
+                await verify(manager);
                 const [staged] = await manager.query<{ request_id: string }[]>(
                   `WITH next AS (
                      UPDATE external_library_uploads SET state='prepared', staged_inode=$3,body_sha256=$4
@@ -244,7 +252,7 @@ export class ExternalLibraryUploadsService {
               });
               prepared = true;
               return this.db.transaction(async (manager) => {
-                verify(await authorize(manager));
+                await verify(manager);
                 const [available] = await manager.query<
                   { request_id: string }[]
                 >(

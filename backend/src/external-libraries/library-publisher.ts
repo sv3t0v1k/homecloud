@@ -132,9 +132,51 @@ export class LibraryPublisher {
     this.reader.verify();
   }
 
+  private openIndexedDirectory(
+    root: number,
+    path: readonly string[],
+    ancestry: readonly string[],
+  ): number {
+    if (
+      path.length !== ancestry.length ||
+      path.some((part) => part === "." || part.includes("/"))
+    )
+      throw new Error("Invalid indexed external upload ancestry");
+
+    // Walk from pinned descriptors, not independent path-prefix lookups.
+    // The writer's openat2 rejects symlinks and mount crossings at every hop.
+    let parent = this.writer.directory(root, ".");
+    try {
+      for (const [i, part] of path.entries()) {
+        const child = this.writer.directory(parent, part);
+        closeSync(parent);
+        parent = child;
+        if (
+          libraryDescriptorIdentity(
+            fstatSync(parent, { bigint: true }),
+            "folder",
+          ) !== ancestry[i]
+        )
+          throw new Error("Indexed external upload directory changed");
+      }
+      // Prove the resulting descriptor remains reachable from the approved path.
+      const current = this.reader.open(path, "directory");
+      try {
+        if (objectIdentity(current.fd) !== objectIdentity(parent))
+          throw new Error("External upload directory is no longer reachable");
+      } finally {
+        current.close();
+      }
+      return parent;
+    } catch (error) {
+      closeSync(parent);
+      throw error;
+    }
+  }
+
   async stage<T>(
     path: readonly string[],
-    folderIdentity: string,
+    ancestry: readonly string[],
     declared: number,
     body: AsyncIterable<unknown>,
     signal: AbortSignal,
@@ -148,24 +190,7 @@ export class LibraryPublisher {
     let directory: number | undefined, staged: number | undefined;
     try {
       this.matchRoot(root, approved.fingerprint);
-      const relative = path.join("/") || ".";
-      // The reader validates all path components and the corresponding real directory first.
-      const readFolder = this.reader.open(path, "directory");
-      try {
-        directory = this.writer.directory(root, relative);
-        if (
-          objectIdentity(directory) !== objectIdentity(readFolder.fd) ||
-          (path.length > 0 &&
-            libraryDescriptorIdentity(
-              fstatSync(readFolder.fd, { bigint: true }),
-              "folder",
-            ) !== folderIdentity)
-        ) {
-          throw new Error("External library target folder changed");
-        }
-      } finally {
-        readFolder.close();
-      }
+      directory = this.openIndexedDirectory(root, path, ancestry);
       const fs = statfsSync(`/proc/self/fd/${directory}`, { bigint: true });
       if (fs.bavail * fs.bsize < BigInt(declared) + reserveBytes)
         throw new Error("External library drive has insufficient space");
@@ -185,22 +210,13 @@ export class LibraryPublisher {
         attempted = true;
         signal.throwIfAborted();
         this.matchRoot(root, approved.fingerprint);
-        const confirm = this.reader.open(path, "directory");
+        const confirm = this.openIndexedDirectory(root, path, ancestry);
         try {
-          if (objectIdentity(confirm.fd) !== objectIdentity(parent))
+          if (objectIdentity(confirm) !== objectIdentity(parent))
             throw new Error("External library folder changed");
-          if (
-            path.length > 0 &&
-            libraryDescriptorIdentity(
-              fstatSync(confirm.fd, { bigint: true }),
-              "folder",
-            ) !== folderIdentity
-          ) {
-            throw new Error("External library target folder changed");
-          }
           return this.writer.publish(parent, fd, externalUploadName(name));
         } finally {
-          confirm.close();
+          closeSync(confirm);
         }
       });
     } finally {

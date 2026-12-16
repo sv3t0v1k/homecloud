@@ -55,3 +55,48 @@ export function unchangedTarget(
     JSON.stringify(left.path) === JSON.stringify(right.path)
   );
 }
+
+// Called under the delivery lock, so the index and access decisions use the
+// same generation. Prove the complete ordered chain, not only the leaf ACL.
+export async function uploadDirectoryAncestry(
+  manager: EntityManager,
+  target: DeliveryTarget,
+): Promise<readonly string[]> {
+  if (!target.path.length) return [];
+  const prefixes = target.path.map((_, depth) =>
+    target.path.slice(0, depth + 1),
+  );
+  const keys = prefixes.map(libraryPathKey);
+  const rows = await manager.query<
+    {
+      path_key: string;
+      parent_key: string;
+      node_path: string[];
+      identity: string;
+    }[]
+  >(
+    `SELECT encode(n.path_key,'hex') AS path_key,
+            encode(n.parent_key,'hex') AS parent_key, n.node_path, n.identity
+     FROM external_libraries l
+     JOIN external_library_nodes n ON n.library_id=l.id AND n.generation=l.generation
+     WHERE l.id=$1::uuid AND n.kind='folder' AND n.path_key=ANY($2::bytea[])`,
+    [target.libraryId, keys.map((key) => Buffer.from(key, "hex"))],
+  );
+  const byKey = new Map(rows.map((node) => [node.path_key, node]));
+  const identities = prefixes.map((prefix, index) => {
+    const row = byKey.get(keys[index]);
+    if (
+      !row ||
+      row.parent_key !== (index === 0 ? libraryPathKey([]) : keys[index - 1]) ||
+      JSON.stringify(row.node_path) !== JSON.stringify(prefix)
+    )
+      throw new NotFoundException();
+    return row.identity;
+  });
+  if (
+    keys.at(-1) !== target.folderKey ||
+    identities.at(-1) !== target.folderIdentity
+  )
+    throw new NotFoundException();
+  return identities;
+}
