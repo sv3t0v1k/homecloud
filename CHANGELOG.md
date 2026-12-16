@@ -1,5 +1,15 @@
 # Изменения HomeCloud
 
+## 1.0.3 — готовится
+
+Внешние библиотеки: локальные ext4/XFS, наследуемые права, загрузка без перезаписи, раздельные гостевой просмотр и приём файлов. Доступно только в подписанном TEST с SSD ON; профиль не включать в RELEASE. [Заметки к кандидату](docs/releases/1.0.3.md).
+
+## Стабильные выпуски
+
+- [1.0.2](https://github.com/sv3t0v1k/homecloud/releases/tag/v1.0.2)
+- [1.0.1](https://github.com/sv3t0v1k/homecloud/releases/tag/v1.0.1)
+- [1.0.0](https://github.com/sv3t0v1k/homecloud/releases/tag/v1.0.0)
+
 ## v0.9.0-local.1 — 6 октября 2026
 
 Первая нумерованная предпроизводственная локальная версия. Предыдущие теги — тематические checkpoints. Это не production-ready release; GitHub помечает версию prerelease.

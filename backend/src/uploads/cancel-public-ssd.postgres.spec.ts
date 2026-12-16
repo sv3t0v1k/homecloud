@@ -145,6 +145,10 @@ postgres("Public SSD cancellation guards", () => {
   }
 
   async function moveToOwnerFilenameRollbackBoundary() {
+    expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
+    await db.undoLastMigration();
+    expect(await newestMigration()).toBe("CreateExternalLibraries1792832700000");
+    await db.undoLastMigration();
     expect(await newestMigration()).toBe("PublicFolderShowcase1792832600000");
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("FinalizeOwnerSsdFilename1792832500000");

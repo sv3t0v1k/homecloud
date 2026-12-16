@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """D3: только чтение host/config; не создаёт каталоги, не монтирует и не запускает API."""
 import argparse
+import datetime
 import importlib.util
 import json
 import os
@@ -675,6 +676,421 @@ def check_gate_files(role, disk, uid, gid, config_dir='/etc/homecloud', *, uploa
 def check_legacy_systemd(inventory, legacy_systemd):
     require(not legacy_systemd or 'upload' not in inventory,
             'SSD ON: legacy systemd unit не поддерживается')
+
+
+# External library host profile v1 (part of the existing signed preflight).
+_EXT_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_EXT_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_EXT_BASE = Path("/mnt/homecloud-external")
+_EXT_REGISTRY = Path("/mnt/homecloud-guest-registry")
+
+
+def _ext_decode(value):
+    return re.sub(r"\\(040|011|012|134)", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def _ext_legacy_mount(path, mountinfo):
+    items = []
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        items.append((_ext_decode(fields[4]), _ext_decode(fields[3]), fs[0], _ext_decode(fs[1]), fields[5].split(","), fs[2].split(",")))
+    point = str(path)
+    matches = [item for item in items if item[0] == point]
+    if len(matches) != 1 or any(item[0].startswith(point + "/") for item in items):
+        raise ValueError("A single mount without child mounts is required")
+    _, fsroot, kind, source, options, super_options = matches[0]
+    if kind not in ("ext4", "xfs") or not source.startswith("/dev/"):
+        raise ValueError("Only a local ext4 or XFS mount can be enrolled")
+    return fsroot, source, kind, "ro" in options or "ro" in super_options
+
+
+def _ext_birthday_ns(value):
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))? ([+-]\d{4})", value.strip())
+    if not match:
+        raise ValueError("The kernel did not provide a precise creation timestamp")
+    base = datetime.datetime.strptime(match[1] + " " + match[3], "%Y-%m-%d %H:%M:%S %z")
+    return int(base.timestamp()) * 1_000_000_000 + int((match[2] or "").ljust(9, "0"))
+
+
+def _ext_legacy_command(command):
+    return subprocess.run(command, env={**os.environ, "LC_ALL": "C"}, check=True,
+                          capture_output=True, text=True, timeout=8).stdout.strip()
+
+
+def _ext_bind(source, target, read_only):
+    return {"type": "bind", "source": str(source), "target": target,
+            "read_only": read_only, "bind": {"create_host_path": False}}
+
+
+def plan_external_libraries(sources, writers, mountinfo=None, registry_uuid=None):
+    if not 1 <= len(sources) <= 16 or len(writers) != len(set(writers)):
+        raise ValueError("Invalid source or writer count")
+    entries, mounts, used = [], [], set()
+    mountinfo = mountinfo if mountinfo is not None else Path("/proc/self/mountinfo").read_text()
+    for spec in sources:
+        key, mark, expected_uuid = spec.partition("=")
+        if mark != "=" or not _EXT_KEY.fullmatch(key) or not _EXT_UUID.fullmatch(expected_uuid) or key in used:
+            raise ValueError("Expected distinct key=filesystem-UUID entries")
+        used.add(key)
+        path = _EXT_BASE / key
+        metadata = path.lstat()
+        if path.resolve(strict=True) != path or not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError("Expected a canonical operator mount directory")
+        fsroot, source, kind, readonly = _ext_legacy_mount(path, mountinfo)
+        uuid = _ext_legacy_command(["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(path)])
+        if uuid.casefold() != expected_uuid.casefold():
+            raise ValueError("Mounted filesystem UUID differs from approval")
+        if key in writers and readonly:
+            raise ValueError("Requested writer is on a read-only mount")
+        inode = metadata.st_ino if metadata.st_ino < 2**63 else metadata.st_ino - 2**64
+        birth = _ext_birthday_ns(_ext_legacy_command(["stat", "--format", "%w", "--", str(path)]))
+        if (path.stat().st_dev, path.stat().st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise ValueError("Mount changed during enrollment")
+        root = "/external-libraries/" + key
+        entries.append(dict(key=key, root=root, source=source, filesystemRoot=fsroot,
+                            filesystemType=kind, filesystemUuid=uuid.lower(), device=str(metadata.st_dev),
+                            inode=str(inode), birthtimeNs=str(birth)))
+        mounts.append(_ext_bind(path, root, True))
+        if key in writers:
+            mounts.append(_ext_bind(path, "/external-deposits/" + key, False))
+    if not set(writers) <= used:
+        raise ValueError("Writer key was not enrolled")
+    environment = {
+        "HOMECLOUD_EXTERNAL_LIBRARY_SOURCES": json.dumps(entries, separators=(",", ":"), ensure_ascii=True),
+        "HOMECLOUD_EXTERNAL_LIBRARY_WRITERS": ",".join(sorted(writers)),
+    }
+    if registry_uuid is not None:
+        if not _EXT_UUID.fullmatch(registry_uuid):
+            raise ValueError("An exact registry filesystem UUID is required")
+        metadata = _EXT_REGISTRY.lstat()
+        if (_EXT_REGISTRY.resolve(strict=True) != _EXT_REGISTRY or not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_IMODE(metadata.st_mode) != 0o700 or metadata.st_uid != 1001):
+            raise ValueError("Expected private registry filesystem owned by backend uid 1001")
+        fsroot, _, _, readonly = _ext_legacy_mount(_EXT_REGISTRY, mountinfo)
+        if readonly or fsroot != "/" or any(entry["device"] == str(metadata.st_dev) for entry in entries):
+            raise ValueError("Guest registry needs its own writable local filesystem")
+        actual = _ext_legacy_command(["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(_EXT_REGISTRY)])
+        if actual.casefold() != registry_uuid.casefold():
+            raise ValueError("Guest registry filesystem UUID differs from approval")
+        birth = _ext_birthday_ns(_ext_legacy_command(["stat", "--format", "%w", "--", str(_EXT_REGISTRY)]))
+        current = _EXT_REGISTRY.stat()
+        if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino) or birth <= 0:
+            raise ValueError("Guest registry changed during enrollment")
+        environment["HOMECLOUD_EXTERNAL_LINK_REGISTRY"] = json.dumps({
+            "device": str(metadata.st_dev), "inode": str(metadata.st_ino), "birthtimeNs": str(birth),
+        }, separators=(",", ":"))
+        mounts.append(_ext_bind(_EXT_REGISTRY, "/external-link-registry", False))
+    return {"services": {"backend": {"environment": environment, "volumes": mounts}}}
+
+
+
+# Signed host qualification. The disposable CLI below is not an enrollment
+# authority and its output is never accepted by the update worker.
+_EXT_PROFILE_MAX = 16 * 1024
+_EXT_SOURCE_FIELDS = {"filesystemUuid", "filesystemRoot", "filesystemType", "inode", "birthtimeNs"}
+
+
+def _ext_canonical_path(value, *, root=False):
+    if (not isinstance(value, str) or not value.startswith("/") or value.startswith("//")
+            or value != os.path.normpath(value) or (value == "/" and not root)
+            or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+                   or char == "\\" for char in value)):
+        raise ValueError("Noncanonical external library path")
+    return Path(value)
+
+
+def _ext_open(path, *, profile=False):
+    """Anchor every component; only the terminal mount may be user-owned."""
+    path = _ext_canonical_path(str(path))
+    directory = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", directory)
+    try:
+        for index, name in enumerate(path.parts[1:]):
+            parent = os.fstat(fd)
+            if parent.st_uid != 0 or parent.st_mode & 0o022:
+                raise ValueError("Untrusted external library path ancestry")
+            last = index == len(path.parts) - 2
+            flags = (os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                     if last and profile else directory)
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _ext_profile_stat(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o7022
+            or info.st_nlink != 1 or not 1 <= info.st_size <= _EXT_PROFILE_MAX):
+        raise ValueError("Untrusted external library profile")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _ext_read_profile(path):
+    try:
+        fd = _ext_open(path, profile=True)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        original = _ext_profile_stat(os.fstat(fd))
+        raw = stream.read(_EXT_PROFILE_MAX + 1)
+        if len(raw) != original[2] or _ext_profile_stat(os.fstat(fd)) != original:
+            raise ValueError("External library profile changed while reading")
+        current = _ext_open(path, profile=True)
+        try:
+            if _ext_profile_stat(os.fstat(current)) != original:
+                raise ValueError("External library profile replaced while reading")
+        finally:
+            os.close(current)
+    return raw
+
+
+def _ext_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate external library profile field")
+        result[key] = value
+    return result
+
+
+def _ext_identity(record, *, library=True):
+    fields = _EXT_SOURCE_FIELDS | ({"key"} if library else set())
+    if not isinstance(record, dict) or set(record) != fields:
+        raise ValueError("Invalid external library identity fields")
+    if library and (not isinstance(record["key"], str) or not _EXT_KEY.fullmatch(record["key"])):
+        raise ValueError("Invalid external library key")
+    uuid = record["filesystemUuid"]
+    if not isinstance(uuid, str) or not _EXT_UUID.fullmatch(uuid) or uuid != uuid.lower():
+        raise ValueError("Expected a canonical filesystem UUID")
+    if (not isinstance(record["filesystemRoot"], str)
+            or len(record["filesystemRoot"]) > 255
+            or record["filesystemType"] not in ("ext4", "xfs")):
+        raise ValueError("Invalid local filesystem identity")
+    _ext_canonical_path(record["filesystemRoot"], root=True)
+    if not library and record["filesystemRoot"] != "/":
+        raise ValueError("Guest registry must be the filesystem root")
+    for field, low, high, pattern in (
+            ("inode", -2**63, 2**63 - 1, r"-?[1-9][0-9]{0,18}"),
+            ("birthtimeNs", 1, 2**63 - 1, r"[1-9][0-9]{0,18}")):
+        value = record[field]
+        if not isinstance(value, str) or not re.fullmatch(pattern, value) or not low <= int(value) <= high:
+            raise ValueError("Expected a canonical bounded directory identity")
+    if not library and int(record["inode"]) < 1:
+        raise ValueError("Invalid guest registry inode")
+    return record
+
+
+def _ext_parse_profile(raw):
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_ext_json_object)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError("Invalid external library profile JSON") from None
+    if (not isinstance(parsed, dict) or set(parsed) != {"version", "sources", "writers", "guestRegistry"}
+            or type(parsed["version"]) is not int or parsed["version"] != 1
+            or not isinstance(parsed["sources"], list) or not 1 <= len(parsed["sources"]) <= 16
+            or not isinstance(parsed["writers"], list) or len(parsed["writers"]) > 16):
+        raise ValueError("Invalid external library profile shape")
+    sources = {}
+    for raw_source in parsed["sources"]:
+        source = _ext_identity(raw_source)
+        if source["key"] in sources:
+            raise ValueError("Duplicate external library key")
+        sources[source["key"]] = source
+    writers = set()
+    for key in parsed["writers"]:
+        if not isinstance(key, str) or key not in sources or key in writers:
+            raise ValueError("Writer must be a distinct approved library key")
+        writers.add(key)
+    registry = parsed["guestRegistry"]
+    if registry is not None:
+        registry = _ext_identity(registry, library=False)
+    uuids = [item["filesystemUuid"] for item in sources.values()]
+    if registry is not None:
+        uuids.append(registry["filesystemUuid"])
+    if len(set(uuids)) != len(uuids):
+        raise ValueError("External libraries and registry require independent UUIDs")
+    return sources, writers, registry
+
+
+def _ext_mountinfo():
+    return Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="surrogateescape")
+
+
+def _ext_mount(path, mountinfo):
+    fsroot, source, kind, readonly = _ext_legacy_mount(path, mountinfo)
+    if (len(source) > 255 or not re.fullmatch(r"/dev/[A-Za-z0-9_./+-]+", source)
+            or _ext_canonical_path(source) == Path("/dev")):
+        raise ValueError("Invalid external library block-device name")
+    _ext_canonical_path(fsroot, root=True)
+    for line in mountinfo.splitlines():
+        fields = line.split(" - ", 1)[0].split()
+        if _ext_decode(fields[4]) == str(path):
+            dev = re.fullmatch(r"([0-9]+):([0-9]+)", fields[2])
+            if not dev:
+                raise ValueError("Unable to identify external library block device")
+            return int(fields[0]), os.makedev(int(dev[1]), int(dev[2])), fsroot, kind, source, readonly
+    raise ValueError("External library mount missing")
+
+
+def _ext_command(args, *, pass_fds=()):
+    return subprocess.run(args, env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/usr/sbin:/usr/bin"},
+                          check=True, capture_output=True, text=True, timeout=8,
+                          pass_fds=pass_fds).stdout
+
+
+def _ext_uuid_devices():
+    rows = json.loads(_ext_command(["/usr/bin/lsblk", "--json", "--list",
+                                    "--output", "MAJ:MIN,UUID"]))["blockdevices"]
+    result = {}
+    for row in rows:
+        uuid = row["uuid"]
+        if uuid is None or not _EXT_UUID.fullmatch(uuid):
+            continue
+        major, minor = row["maj:min"].split(":")
+        result.setdefault(uuid.lower(), set()).add(os.makedev(int(major), int(minor)))
+    return result
+
+
+def _ext_observe(path, mount, *, registry=False):
+    fd = _ext_open(path)
+    try:
+        info = os.fstat(fd)
+        ids = re.findall(r"^mnt_id:\s*([0-9]+)$",
+                         Path(f"/proc/self/fdinfo/{fd}").read_text(), re.MULTILINE)
+        source = os.stat(mount[4])
+        if (not stat.S_ISDIR(info.st_mode) or ids != [str(mount[0])] or info.st_dev != mount[1]
+                or not stat.S_ISBLK(source.st_mode) or source.st_rdev != info.st_dev):
+            raise ValueError("External library mount descriptor does not match the device")
+        if registry and (stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != 1001):
+            raise ValueError("Expected private guest registry owned by backend uid 1001")
+        birth = _ext_birthday_ns(_ext_command(
+            ["/usr/bin/stat", "-L", "--format", "%w", "--", f"/proc/self/fd/{fd}"],
+            pass_fds=(fd,)))
+        inode = info.st_ino if info.st_ino < 2**63 else info.st_ino - 2**64
+        if inode == 0 or birth < 1:
+            raise ValueError("External library filesystem lacks a persistent directory identity")
+        return info.st_dev, inode, birth
+    finally:
+        os.close(fd)
+
+
+def _ext_protected_devices(paths):
+    devices = {os.stat("/").st_dev}
+    for path in paths:
+        current = path
+        while True:
+            try:
+                devices.add(current.stat().st_dev)
+                break
+            except FileNotFoundError:
+                if current == current.parent:
+                    raise
+                current = current.parent
+    return devices
+
+
+def qualify_external_profile(profile, *, protected_paths=()):
+    """Derive a deterministic backend-only Compose override or None when absent.
+
+    Inputs are host-local operator approvals. Call under the deployment lock;
+    never pass a received Compose override nor cached observation to this API.
+    """
+    profile = _ext_canonical_path(str(profile))
+    raw = _ext_read_profile(profile)
+    if raw is None:
+        return None
+    sources, writers, registry = _ext_parse_profile(raw)
+    protected = tuple(_ext_canonical_path(str(path), root=True) for path in protected_paths)
+    protected += tuple(path.resolve() for path in protected) + (profile,)
+    devices = _ext_protected_devices(protected)
+    mountinfo = _ext_mountinfo()
+    uuid_devices = _ext_uuid_devices()
+    observations = []
+    entries, mounts, environment = [], [], {}
+
+    def qualify(path, identity, *, writable, registry=False):
+        for other in protected:
+            if other != Path("/") and (path == other or path in other.parents or other in path.parents):
+                raise ValueError("External library overlaps an internal deployment path")
+        mount = _ext_mount(path, mountinfo)
+        _, device, fsroot, kind, source, readonly = mount
+        if (device in devices or uuid_devices.get(identity["filesystemUuid"]) != {device}
+                or fsroot != identity["filesystemRoot"] or kind != identity["filesystemType"]
+                or (writable and readonly)):
+            raise ValueError("Mounted external library differs from the independent approval")
+        observed = _ext_observe(path, mount, registry=registry)
+        if observed != (device, int(identity["inode"]), int(identity["birthtimeNs"])):
+            raise ValueError("Mounted external library directory identity differs from approval")
+        devices.add(device)
+        observations.append((path, mount, registry, observed))
+        return observed, source
+
+    for key, identity in sorted(sources.items()):
+        host = _EXT_BASE / key
+        root = "/external-libraries/" + key
+        (device, inode, birth), source = qualify(host, identity, writable=key in writers)
+        entries.append(dict(key=key, root=root, source=source,
+                            filesystemRoot=identity["filesystemRoot"],
+                            filesystemType=identity["filesystemType"],
+                            filesystemUuid=identity["filesystemUuid"],
+                            device=str(device), inode=str(inode), birthtimeNs=str(birth)))
+        mounts.append(_ext_bind(host, root, True))
+        if key in writers:
+            mounts.append(_ext_bind(host, "/external-deposits/" + key, False))
+
+    serialized = json.dumps(entries, separators=(",", ":"), ensure_ascii=True)
+    if len(serialized) > 16 * 1024:
+        raise ValueError("External library enrollment exceeds the backend budget")
+    environment["HOMECLOUD_EXTERNAL_LIBRARY_SOURCES"] = serialized
+    environment["HOMECLOUD_EXTERNAL_LIBRARY_WRITERS"] = ",".join(sorted(writers))
+    if registry is not None:
+        (device, inode, birth), _ = qualify(_EXT_REGISTRY, registry, writable=True, registry=True)
+        environment["HOMECLOUD_EXTERNAL_LINK_REGISTRY"] = json.dumps(
+            dict(device=str(device), inode=str(inode), birthtimeNs=str(birth)), separators=(",", ":"))
+        mounts.append(_ext_bind(_EXT_REGISTRY, "/external-link-registry", False))
+
+    current = _ext_mountinfo()
+    current_uuids = _ext_uuid_devices()
+    approved_uuids = [item["filesystemUuid"] for item in sources.values()]
+    if registry is not None:
+        approved_uuids.append(registry["filesystemUuid"])
+    if any(current_uuids.get(uuid) != uuid_devices[uuid] for uuid in approved_uuids):
+        raise ValueError("External library UUID mapping changed during qualification")
+    for path, mount, registry_flag, known in observations:
+        if _ext_mount(path, current) != mount or _ext_observe(path, mount, registry=registry_flag) != known:
+            raise ValueError("External library mount changed during qualification")
+    if _ext_read_profile(profile) != raw:
+        raise ValueError("External library approval changed during qualification")
+    return {"services": {"backend": {"environment": environment, "volumes": mounts}}}
+
+
+def external_profile_cli():
+    parser = argparse.ArgumentParser(description="Qualify HomeCloud external library disks without changing them.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--profile", metavar="PATH", help="qualify an existing signed-update host profile")
+    mode.add_argument("--source", action="append", metavar="KEY=UUID",
+                      help="legacy disposable TEST inspection, not a signed-update enrollment")
+    parser.add_argument("--writer", action="append", default=[], metavar="KEY")
+    parser.add_argument("--guest-registry", metavar="FILESYSTEM-UUID")
+    args = parser.parse_args()
+    try:
+        if args.profile is not None:
+            if args.writer or args.guest_registry is not None:
+                parser.error("--profile does not accept disposable TEST options")
+            result = qualify_external_profile(args.profile)
+        else:
+            result = plan_external_libraries(args.source, args.writer, registry_uuid=args.guest_registry)
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"External library plan rejected: {type(error).__name__}", file=sys.stderr)
+        return 2
+    return 0
+
+
 
 
 def main():

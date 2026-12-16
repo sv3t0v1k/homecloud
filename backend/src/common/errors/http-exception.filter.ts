@@ -65,8 +65,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
       [HttpStatus.SERVICE_UNAVAILABLE]: ["STORAGE_ACCOUNTING_UNAVAILABLE"],
     };
 
-    const adminUserRequest =
-      /^\/api\/v1\/admin\/users(?:\/|$)/i.test(request.path ?? "");
+    const adminUserRequest = /^\/api\/v1\/admin\/users(?:\/|$)/i.test(
+      request.path ?? "",
+    );
 
     const requestedCode =
       typeof details === "object" &&
@@ -97,6 +98,15 @@ export class HttpExceptionFilter implements ExceptionFilter {
           )
         : undefined;
 
+    const privateLibraryCapability =
+      /^\/api\/v1\/(external-library-guest|external-library-downloads)(?:\/|$)/i.exec(
+        request.path ?? "",
+      );
+    if (privateLibraryCapability) {
+      response.setHeader("Cache-Control", "private, no-store");
+      response.setHeader("Referrer-Policy", "no-referrer");
+    }
+
     response.status(status).json({
       statusCode: status,
       ...(safeCode ? { code: safeCode } : {}),
@@ -105,7 +115,11 @@ export class HttpExceptionFilter implements ExceptionFilter {
       timestamp: new Date().toISOString(),
       // Administrative query parameters may contain user-supplied
       // search terms or unexpected fields. Do not reflect them.
-      path: adminUserRequest ? request.path : request.url,
+      path: privateLibraryCapability
+        ? `/api/v1/${privateLibraryCapability[1]}/[redacted]`
+        : adminUserRequest
+          ? request.path
+          : request.url,
     });
   }
 }

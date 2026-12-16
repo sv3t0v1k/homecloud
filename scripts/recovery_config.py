@@ -166,6 +166,9 @@ def load_config():
     if mode == 'user-recovery-v1':
         if path:
             raise ConfigError('conflicting recovery configuration')
+        if ('HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256' in env
+                and 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' not in env):
+            raise ConfigError('external library recovery requires the SSD update checkpoint')
 
         try:
             if ('HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in env
@@ -433,6 +436,8 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
 
         config = {'compose_project_dir': str(root),
                   'runtime_env': USER_RUNTIME_ENV}
+        if runtime.get('UPDATE_CHANNEL') == 'test':
+            config['channel'] = 'test'
         read_contract = worker['read_upload_lifecycle_contract']
         read_inventory = worker['read_upload_lifecycle_inventory']
         try:
@@ -496,6 +501,24 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
         elif contract['mode'] != 'off' or 'upload' in inventory or contract['override'] is not None:
             raise ConfigError('invalid SSD recovery mode')
 
+        external = None
+        external_key = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
+        fixed_path = config_dir / 'external-libraries.compose.json'
+        if (external_key in environment or os.path.lexists(fixed_path)
+                or os.path.lexists(config_dir / 'external-libraries.json')):
+            qualify_external = worker.get('qualified_external_compose')
+            if not callable(qualify_external) or contract['mode'] != 'on':
+                raise ConfigError('signed recovery lacks external library support')
+            try:
+                external = qualify_external(config, manifest)
+            except worker['Refusal']:
+                raise ConfigError('external library recovery mount qualification refused') from None
+            if (external is None or external['path'] != str(fixed_path)
+                    or external['sha256'] != environment.get(external_key)
+                    or external['ssd'] != contract):
+                raise ConfigError('external library checkpoint handoff differs from signed authority')
+            argv.extend(('-f', str(fixed_path)))
+
         # Re-read local authority after the signed Compose files and the plan
         # have been checked. No Compose or host mutation is performed here.
         try:
@@ -514,6 +537,13 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             'upload_mount': upload_mount,
             'compose_argv': argv,
         }
+        if external is not None:
+            try:
+                if qualify_external(config, manifest) != external:
+                    raise ConfigError('external library checkpoint authority changed')
+            except worker['Refusal']:
+                raise ConfigError('external library checkpoint qualification refused') from None
+            plan['external_override'] = external['path']
         if verify_physical:
             plan['upload_physical'] = physical
         return plan
@@ -772,6 +802,8 @@ def load_user_update_checkpoint_config(environment):
         if mount == path or mount in path.parents or path in mount.parents:
             raise ConfigError('checkpoint overlaps SSD upload storage')
         values['COMPOSE_FILE'] += ':' + plan['upload_contract']['override']
+        if 'external_override' in plan:
+            values['COMPOSE_FILE'] += ':' + plan['external_override']
     values['BACKUP_DIR'] = raw
     storage.verify_user_recovery_locks(environment)
     return values
