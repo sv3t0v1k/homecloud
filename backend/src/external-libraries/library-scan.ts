@@ -30,7 +30,9 @@ export function libraryDescriptorIdentity(
 ): string {
   if (stat.ino === 0n || stat.birthtimeNs <= 0n)
     throw new Error("Missing file identity");
-  const parts = [stat.dev, stat.ino, stat.birthtimeNs];
+  // Index keys are scoped to a verified source. Linux device numbers can
+  // change on reboot; exact mount and device checks occur before this call.
+  const parts = [stat.ino, stat.birthtimeNs];
   if (kind === "file") {
     if (stat.nlink !== 1n) throw new Error("Unsupported library hard link");
     parts.push(stat.ctimeNs, stat.mtimeNs, stat.size);
@@ -40,6 +42,7 @@ export function libraryDescriptorIdentity(
 
 function sameDirectory(left: Observation, right: Observation): boolean {
   return (
+    left.dev === right.dev &&
     libraryDescriptorIdentity(left, "folder") ===
       libraryDescriptorIdentity(right, "folder") &&
     left.ctimeNs === right.ctimeNs &&

@@ -1,4 +1,8 @@
-import { DescriptorLibraryScan, type LibraryScanPort } from "./library-scan";
+import {
+  DescriptorLibraryScan,
+  libraryDescriptorIdentity,
+  type LibraryScanPort,
+} from "./library-scan";
 
 function fixture() {
   const close: string[] = [];
@@ -44,6 +48,28 @@ function fixture() {
 }
 
 describe("scan through an enrolled library descriptor", () => {
+  it("preserves indexed file and folder identities when the bound disk is renumbered", () => {
+    const previous = {
+      dev: 1n,
+      ino: 11n,
+      birthtimeNs: 10n,
+      ctimeNs: 2n,
+      mtimeNs: 3n,
+      size: 5n,
+      nlink: 1n,
+    };
+    const rebooted = { ...previous, dev: 2n };
+    expect(libraryDescriptorIdentity(rebooted, "folder")).toBe(
+      libraryDescriptorIdentity(previous, "folder"),
+    );
+    expect(libraryDescriptorIdentity(rebooted, "file")).toBe(
+      libraryDescriptorIdentity(previous, "file"),
+    );
+    expect(
+      libraryDescriptorIdentity({ ...rebooted, birthtimeNs: 11n }, "folder"),
+    ).not.toBe(libraryDescriptorIdentity(previous, "folder"));
+  });
+
   it("indexes normal files and directories without following other entries", async () => {
     const f = fixture();
     const nodes = [];

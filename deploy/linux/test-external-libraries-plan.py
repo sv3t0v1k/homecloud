@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test the enrollment parser; no writes to real mountpoints."""
+import json
 import runpy
 import unittest
 from unittest.mock import patch
@@ -46,6 +47,8 @@ class ExternalLibraryPlan(unittest.TestCase):
                 patch.dict(make_plan.__globals__, {"cli_text": command}):
             disabled = make_plan(["archive=" + archive], [], mounts)["services"]["backend"]
             self.assertNotIn("HOMECLOUD_EXTERNAL_LINK_REGISTRY", disabled["environment"])
+            sources = json.loads(disabled["environment"]["HOMECLOUD_EXTERNAL_LIBRARY_SOURCES"])
+            self.assertEqual(sources[0]["filesystemUuid"], archive)
             enabled = make_plan(["archive=" + archive], [], mounts, registry)["services"]["backend"]
             self.assertIn("HOMECLOUD_EXTERNAL_LINK_REGISTRY", enabled["environment"])
             self.assertEqual(enabled["volumes"][-1]["target"], "/external-link-registry")

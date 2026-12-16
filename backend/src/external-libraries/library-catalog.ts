@@ -8,6 +8,7 @@ const configKeys = [
   "root",
   "source",
   "filesystemRoot",
+  "filesystemUuid",
   "filesystemType",
   "device",
   "inode",
@@ -72,6 +73,7 @@ export function parseExternalSources(
     const source = machineText(item.source);
     const filesystemRoot = machineText(item.filesystemRoot);
     const filesystemType = machineText(item.filesystemType);
+    const filesystemUuid = machineText(item.filesystemUuid).toLowerCase();
     if (
       !/^[a-z0-9][a-z0-9-]{0,62}$/.test(key) ||
       root !== `/external-libraries/${key}` ||
@@ -79,22 +81,24 @@ export function parseExternalSources(
       !source.startsWith("/dev/") ||
       posix.normalize(source) !== source ||
       posix.resolve(filesystemRoot) !== filesystemRoot ||
-      !["ext4", "xfs"].includes(filesystemType)
+      !["ext4", "xfs"].includes(filesystemType) ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(filesystemUuid)
     )
       invalid();
     const dev = integer(item.device);
     const ino = integer(item.inode, true);
     const birthtimeNs = integer(item.birthtimeNs);
     if (ino === 0n || birthtimeNs <= 0n) invalid();
+    // The operator verifies the filesystem UUID. The controller path and
+    // device number are current mount guards, not persistent database IDs.
     const identity = createHash("sha256")
       .update(
         JSON.stringify([
           key,
           root,
-          source,
+          filesystemUuid,
           filesystemRoot,
           filesystemType,
-          dev.toString(),
           ino.toString(),
           birthtimeNs.toString(),
         ]),

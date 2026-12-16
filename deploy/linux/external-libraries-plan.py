@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
-UUID = re.compile(r"[a-fA-F0-9-]{16,64}")
+UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 BASE = Path("/mnt/homecloud-external")
 REGISTRY = Path("/mnt/homecloud-guest-registry")
 
@@ -80,7 +80,7 @@ def plan(sources, writers, mountinfo=None, registry_uuid=None):
             raise ValueError("Mount changed during enrollment")
         root = "/external-libraries/" + key
         entries.append(dict(key=key, root=root, source=source, filesystemRoot=fsroot,
-                            filesystemType=kind, device=str(metadata.st_dev),
+                            filesystemType=kind, filesystemUuid=uuid.lower(), device=str(metadata.st_dev),
                             inode=str(inode), birthtimeNs=str(birth)))
         mounts.append(bind(path, root, True))
         if key in writers:

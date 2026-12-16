@@ -6,6 +6,7 @@ const entry = {
   source: "/dev/sdb1",
   filesystemRoot: "/",
   filesystemType: "ext4",
+  filesystemUuid: "00000000-0000-0000-0000-000000000001",
   device: "2050",
   inode: "2",
   birthtimeNs: "1790000000000000000",
@@ -26,6 +27,23 @@ describe("operator enrollment of external libraries", () => {
     expect(first?.identity).not.toBe(later?.identity);
   });
 
+  it("preserves enrollment on the same filesystem when Linux renumbers the device", () => {
+    const uuid = "00000000-0000-0000-0000-000000000001";
+    const enrolled = (filesystemUuid: string, device: string, source: string) =>
+      parseExternalSources(
+        JSON.stringify([{ ...entry, filesystemUuid, device, source }]),
+      ).get("archive");
+    const first = enrolled(uuid, "2050", "/dev/sdb1");
+    const rebooted = enrolled(uuid, "2066", "/dev/sdc1");
+    expect(first?.identity).toBe(rebooted?.identity);
+    expect(rebooted?.binding.rootIdentity.dev).toBe(2066n);
+    expect(rebooted?.binding.expectedMount.source).toBe("/dev/sdc1");
+    expect(rebooted?.identity).not.toBe(
+      enrolled("00000000-0000-0000-0000-000000000002", "2066", "/dev/sdc1")
+        ?.identity,
+    );
+  });
+
   it("can enroll XFS when the real mount and inode identity are available", () => {
     const source = parseExternalSources(
       JSON.stringify([{ ...entry, filesystemType: "xfs" }]),
@@ -38,6 +56,7 @@ describe("operator enrollment of external libraries", () => {
       [{ ...entry, root: "/storage" }],
       [{ ...entry, filesystemType: "nfs" }],
       [{ ...entry, device: "unavailable" }],
+      [{ ...entry, filesystemUuid: "not-a-uuid" }],
       [{ ...entry, source: "/dev/sdb1", extra: true }],
       [entry, entry],
     ].map((value) => ({ value })),

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseExternalSources } from "./library-catalog";
+import { libraryDescriptorIdentity } from "./library-scan";
 import { GuestLinkRegistry } from "./library-guest-registry";
 import { ConfigService } from "@nestjs/config";
 import { NotFoundException, UnauthorizedException } from "@nestjs/common";
@@ -192,6 +194,89 @@ postgres("external guest links backed by PostgreSQL", () => {
         (candidate) => candidate.id === link.id,
       ),
     ).toBeUndefined();
+  });
+
+  it("keeps an existing nested guest URL after the same volume is renumbered and reindexed", async () => {
+    const libraryId = randomUUID();
+    const folder = libraryPathKey(["Shared"]);
+    const configured = (device: string, source: string) =>
+      parseExternalSources(
+        JSON.stringify([
+          {
+            key: "archive",
+            root: "/external-libraries/archive",
+            source,
+            filesystemRoot: "/",
+            filesystemType: "ext4",
+            filesystemUuid: "00000000-0000-0000-0000-000000000001",
+            device,
+            inode: "2",
+            birthtimeNs: "10",
+          },
+        ]),
+      ).get("archive")!;
+    let current = configured("100", "/dev/sdb1");
+    const folderIdentity = (dev: bigint) =>
+      libraryDescriptorIdentity(
+        {
+          dev,
+          ino: 11n,
+          birthtimeNs: 10n,
+          ctimeNs: 2n,
+          mtimeNs: 3n,
+          size: 5n,
+          nlink: 1n,
+        },
+        "folder",
+      );
+    const rescan = (generation: string | null, dev: bigint) =>
+      new SqlLibrarySnapshotStore(db, {
+        id: libraryId,
+        revision: "0",
+        generation,
+      }).publish(libraryId, {
+        sourceIdentity: current.identity,
+        entries: [
+          { path: ["Shared"], kind: "folder", identity: folderIdentity(dev) },
+        ],
+      });
+    await db.query(
+      "INSERT INTO external_libraries(id,name,source_identity) VALUES ($1,'Reboot archive',$2)",
+      [libraryId, current.identity],
+    );
+    await rescan(null, 100n);
+    await db.query(
+      `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,publish_users)
+       VALUES ($1,decode($2,'hex'),$3,'all',ARRAY[1])`,
+      [libraryId, folder, folderIdentity(100n)],
+    );
+    const service = new ExternalLibraryGuestService(
+      db,
+      {
+        checkSource(identity: string) {
+          if (identity !== current.identity) throw new NotFoundException();
+        },
+        writerEnabled: () => false,
+      } as unknown as ExternalLibrariesService,
+      {} as ExternalLibraryUploadsService,
+      proofs,
+      new GuestLinkRegistry(registry),
+    );
+    const issued = await service.create(actor, libraryId, folder, {
+      read: true,
+      deposit: false,
+      days: 2,
+      password: null,
+    });
+    const [library] = await db.query<{ generation: string }[]>(
+      "SELECT generation FROM external_libraries WHERE id=$1",
+      [libraryId],
+    );
+    current = configured("101", "/dev/sdc1");
+    await rescan(library!.generation, 101n);
+    await expect(
+      service.discover(issued.path.split("/").at(-1)!, undefined),
+    ).resolves.toEqual({ read: true, deposit: false });
   });
 
   it("keeps a preserved link readable while deposits wait out restored quota history", async () => {
