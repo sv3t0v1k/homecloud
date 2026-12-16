@@ -58,6 +58,7 @@ postgres("external guest links backed by PostgreSQL", () => {
       sourceIdentity: "example-volume",
       entries: [
         { path: ["Document.pdf"], kind: "file", identity: "file", size: 9 },
+        { path: ["Team"], kind: "folder", identity: "team-folder" },
         { path: ["Hidden"], kind: "folder", identity: "hidden-folder" },
         {
           path: ["Hidden", "Other.pdf"],
@@ -70,8 +71,9 @@ postgres("external guest links backed by PostgreSQL", () => {
     await db.query(
       `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,upload_users,publish_users)
        VALUES ($1,decode($2,'hex'),'example-volume','all',ARRAY[1],ARRAY[1]),
-         ($1,decode($3,'hex'),'hidden-folder','closed',NULL,NULL)`,
-      [id, root, libraryPathKey(["Hidden"])],
+         ($1,decode($3,'hex'),'hidden-folder','closed',NULL,NULL),
+         ($1,decode($4,'hex'),'team-folder',NULL,NULL,'{}')`,
+      [id, root, libraryPathKey(["Hidden"]), libraryPathKey(["Team"])],
     );
     guest = new ExternalLibraryGuestService(
       db,
@@ -137,6 +139,10 @@ postgres("external guest links backed by PostgreSQL", () => {
     expect(directory.entries.map((entry) => entry.name)).toEqual([
       "Document.pdf",
     ]);
+    await expect(
+      guest.entries(link.token, unlocked.proof, libraryPathKey(["Team"]), 0),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
     await expect(
       guest.entries(link.token, unlocked.proof, libraryPathKey(["Hidden"]), 0),
     ).rejects.toBeInstanceOf(NotFoundException);

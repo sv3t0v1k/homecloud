@@ -515,7 +515,11 @@ export class ExternalLibrariesService {
           throw new NotFoundException();
         if (
           scopeRoot !== undefined &&
-          !access.canReadInside(scopeRoot, file.parent_id, String(actor.userId))
+          !access.canPublishInside(
+            scopeRoot,
+            file.parent_id,
+            String(actor.userId),
+          )
         )
           throw new NotFoundException();
         const folders = file.node_path

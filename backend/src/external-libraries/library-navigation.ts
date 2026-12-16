@@ -50,7 +50,7 @@ export async function readNavigation(
 
     if (
       scopeRoot !== undefined &&
-      (parent === null || !access.canReadInside(scopeRoot, parent, userId))
+      (parent === null || !access.canPublishInside(scopeRoot, parent, userId))
     )
       return undefined;
 
@@ -58,6 +58,12 @@ export async function readNavigation(
       parent === null
         ? access.entryPoints(userId)
         : access.visibleChildren(parent, userId);
+    const guestVisibleFolders =
+      scopeRoot === undefined
+        ? visibleFolders
+        : visibleFolders.filter((child) =>
+            access.canPublishInside(scopeRoot, child, userId),
+          );
     if (parent === null && visibleFolders.length === 0) return undefined;
     const rootVisible = visibleFolders.includes(rootKey);
     const [library] = await manager.query<{ name: string }[]>(
@@ -81,7 +87,7 @@ export async function readNavigation(
       [
         id,
         parent,
-        visibleFolders,
+        guestVisibleFolders,
         rootKey,
         library.name,
         rootVisible,

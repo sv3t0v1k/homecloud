@@ -113,14 +113,14 @@ export class LibraryAccess {
     );
   }
 
-  /** Guest traversal cannot jump across a branch the owner may not read. */
-  canReadInside(rootId: string, folderId: string, userId: string): boolean {
+  /** Guest traversal cannot cross a branch where the owner may not publish. */
+  canPublishInside(rootId: string, folderId: string, userId: string): boolean {
     for (
       let current: string | null | undefined = folderId;
       current;
       current = this.folders.get(current)
     ) {
-      if (!this.canRead(current, userId)) return false;
+      if (!this.canPublish(current, userId)) return false;
       if (current === rootId) return true;
     }
     return false;

@@ -334,7 +334,7 @@ export class ExternalLibraryGuestService {
         action: kind,
         folderId: parent ?? link.folder,
         nowMs: Date.now(),
-        readInScope: access.canReadInside(
+        readInScope: access.canPublishInside(
           link.folder,
           parent ?? link.folder,
           reader,
