@@ -1,4 +1,6 @@
 import { Module } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
+import { GuestLinkRegistry } from "./library-guest-registry";
 import {
   ExternalLibrariesController,
   ExternalLibraryGuestController,
@@ -16,6 +18,14 @@ import { ExternalLibrariesService } from "./external-libraries.service";
     ExternalLibraryDownloadsController,
   ],
   providers: [
+    {
+      provide: GuestLinkRegistry,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) =>
+        GuestLinkRegistry.fromConfiguration(
+          config.get<string>("HOMECLOUD_EXTERNAL_LINK_REGISTRY"),
+        ),
+    },
     ExternalLibrariesService,
     LibraryDownloadTickets,
     ExternalLibraryGuestService,

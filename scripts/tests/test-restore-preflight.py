@@ -180,7 +180,7 @@ docker() {
         *"SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)"*) printf 't\n' ;;
         *'UPDATE public.refresh_tokens SET "authFamilyId" = NULL'*)
           if [ "$TEST_VIEWER_RESET_FAIL" = 1 ]; then printf 'f\n'; else printf 't\n'; fi ;;
-        *"UPDATE public.external_library_links SET revoked_at"*)
+        *"UPDATE public.external_library_acl"*"SET upload_users=CASE"*)
           if [ "$TEST_EXTERNAL_RESET_FAIL" = 1 ]; then printf 'f\n'; else printf 't\n'; fi ;;
         *"SELECT count(*) FROM users"*) printf '0\n' ;;
         *) local sql; sql=$(cat)
@@ -305,6 +305,9 @@ docker() {
 
     def test_external_delivery_reset_precedes_restore_completion(self):
         source = (ROOT / 'scripts/restore.sh').read_text()
+        action = source[source.index('disable_restored_external_delivery() {'):
+                        source.index('remove_restore_migration_container() {')]
+        self.assertNotIn('UPDATE public.external_library_links', action)
         fenced = source[source.index('log "  Migrations: OK"'):]
         self.assertLess(fenced.index('disable_restored_external_delivery'),
                         fenced.index('complete "$RESTORE_TOKEN"'))

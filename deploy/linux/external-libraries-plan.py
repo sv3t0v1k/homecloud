@@ -13,6 +13,7 @@ import sys
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 UUID = re.compile(r"[a-fA-F0-9-]{16,64}")
 BASE = Path("/mnt/homecloud-external")
+REGISTRY = Path("/mnt/homecloud-guest-registry")
 
 
 def decode(value):
@@ -53,7 +54,7 @@ def bind(source, target, read_only):
             "read_only": read_only, "bind": {"create_host_path": False}}
 
 
-def plan(sources, writers, mountinfo=None):
+def plan(sources, writers, mountinfo=None, registry_uuid=None):
     if not 1 <= len(sources) <= 16 or len(writers) != len(set(writers)):
         raise ValueError("Invalid source or writer count")
     entries, mounts, used = [], [], set()
@@ -86,19 +87,43 @@ def plan(sources, writers, mountinfo=None):
             mounts.append(bind(path, "/external-deposits/" + key, False))
     if not set(writers) <= used:
         raise ValueError("Writer key was not enrolled")
-    return {"services": {"backend": {"environment": {
+    environment = {
         "HOMECLOUD_EXTERNAL_LIBRARY_SOURCES": json.dumps(entries, separators=(",", ":"), ensure_ascii=True),
         "HOMECLOUD_EXTERNAL_LIBRARY_WRITERS": ",".join(sorted(writers)),
-    }, "volumes": mounts}}}
+    }
+    if registry_uuid is not None:
+        if not UUID.fullmatch(registry_uuid):
+            raise ValueError("An exact registry filesystem UUID is required")
+        metadata = REGISTRY.lstat()
+        if (REGISTRY.resolve(strict=True) != REGISTRY or not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_IMODE(metadata.st_mode) != 0o700 or metadata.st_uid != 1001):
+            raise ValueError("Expected private registry filesystem owned by backend uid 1001")
+        fsroot, _, _, readonly = approved_mount(REGISTRY, mountinfo)
+        if readonly or fsroot != "/" or any(entry["device"] == str(metadata.st_dev) for entry in entries):
+            raise ValueError("Guest registry needs its own writable local filesystem")
+        actual = cli_text(["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(REGISTRY)])
+        if actual.casefold() != registry_uuid.casefold():
+            raise ValueError("Guest registry filesystem UUID differs from approval")
+        birth = birthday_ns(cli_text(["stat", "--format", "%w", "--", str(REGISTRY)]))
+        current = REGISTRY.stat()
+        if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino) or birth <= 0:
+            raise ValueError("Guest registry changed during enrollment")
+        environment["HOMECLOUD_EXTERNAL_LINK_REGISTRY"] = json.dumps({
+            "device": str(metadata.st_dev), "inode": str(metadata.st_ino), "birthtimeNs": str(birth),
+        }, separators=(",", ":"))
+        mounts.append(bind(REGISTRY, "/external-link-registry", False))
+    return {"services": {"backend": {"environment": environment, "volumes": mounts}}}
+
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", action="append", required=True, metavar="KEY=UUID")
     parser.add_argument("--writer", action="append", default=[], metavar="KEY")
+    parser.add_argument("--guest-registry", metavar="FILESYSTEM-UUID")
     args = parser.parse_args()
     try:
-        print(json.dumps(plan(args.source, args.writer), indent=2))
+        print(json.dumps(plan(args.source, args.writer, registry_uuid=args.guest_registry), indent=2))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"External library plan rejected: {type(error).__name__}", file=sys.stderr)
         return 2

@@ -901,17 +901,16 @@ clear_restored_viewer_auth_families() {
 
 # The external bytes do not participate in this database rollback.
 # Leave journal evidence intact; require an operator to reconcile and regrant
-# delivery explicitly instead of trusting an old permission or link.
+# delivery explicitly instead of trusting an old permission. Links retain
+# their address but must pass the independent registry and new ACL.
 disable_restored_external_delivery() {
   local disabled
   disabled=$(validation_psql -qAt --single-transaction \
-    -c 'UPDATE public.external_library_links SET revoked_at=clock_timestamp() WHERE revoked_at IS NULL' \
     -c "UPDATE public.external_library_acl
         SET upload_users=CASE WHEN upload_users IS NULL THEN NULL ELSE '{}'::integer[] END,
             publish_users=CASE WHEN publish_users IS NULL THEN NULL ELSE '{}'::integer[] END
         WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0" \
-    -c 'SELECT NOT EXISTS (SELECT 1 FROM public.external_library_links WHERE revoked_at IS NULL)
-        AND NOT EXISTS (SELECT 1 FROM public.external_library_acl
+    -c 'SELECT NOT EXISTS (SELECT 1 FROM public.external_library_acl
           WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0)') \
     || die "Could not disable restored external library delivery"
   [ "$disabled" = t ] || die "External library delivery must be disabled after database replay"

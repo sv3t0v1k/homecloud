@@ -7,6 +7,8 @@ import {
 } from "node:crypto";
 import {
   BadRequestException,
+  ConflictException,
+  ServiceUnavailableException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -25,6 +27,10 @@ import {
   externalLibraryId,
   readNavigationSnapshot,
 } from "./library-navigation";
+import {
+  GuestLinkRegistry,
+  GuestRegistryOperationExists,
+} from "./library-guest-registry";
 import { ExternalLibraryUploadsService } from "./library-uploads.service";
 
 export const externalGuestToken = /^[a-f0-9]{64}$/;
@@ -93,6 +99,7 @@ export class ExternalLibraryGuestService {
     private readonly libraries: ExternalLibrariesService,
     private readonly deposits: ExternalLibraryUploadsService,
     private readonly config: ConfigService,
+    private readonly registry: GuestLinkRegistry,
   ) {}
 
   async create(actor: UserInfo, id: string, folder: string, raw: unknown) {
@@ -147,6 +154,13 @@ export class ExternalLibraryGuestService {
           settings.days,
         ],
       );
+      try {
+        await this.registry.issue(digest(token).toString("hex"));
+      } catch {
+        throw new ServiceUnavailableException(
+          "External link registry unavailable",
+        );
+      }
     });
     return { id: idLink, path: `/library-share/${token}` };
   }
@@ -154,30 +168,63 @@ export class ExternalLibraryGuestService {
   async owned(actor: UserInfo, id: string, folder: string) {
     if (!externalLibraryId.test(id) || !pathKey.test(folder))
       throw new NotFoundException();
-    return this.db.query(
-      `SELECT id,can_read AS read,can_deposit AS deposit,expires_at AS "expiresAt"
+    const rows = await this.db.query<
+      {
+        id: string;
+        read: boolean;
+        deposit: boolean;
+        expiresAt: Date;
+        token_hash: Buffer;
+      }[]
+    >(
+      `SELECT id,can_read AS read,can_deposit AS deposit,expires_at AS "expiresAt",token_hash
        FROM external_library_links WHERE library_id=$1::uuid AND folder_key=decode($2,'hex')
          AND created_by=$3 AND revoked_at IS NULL AND expires_at>now()
        ORDER BY created_at DESC LIMIT 100`,
       [id, folder, actor.userId],
-    ) as Promise<
-      { id: string; read: boolean; deposit: boolean; expiresAt: Date }[]
-    >;
+    );
+    const active: {
+      id: string;
+      read: boolean;
+      deposit: boolean;
+      expiresAt: Date;
+    }[] = [];
+    for (const { token_hash, ...link } of rows) {
+      if (await this.registry.isActive(token_hash.toString("hex")))
+        active.push(link);
+    }
+    return active;
   }
 
   async revoke(actor: UserInfo, id: string) {
     if (!externalLibraryId.test(id)) throw new NotFoundException();
-    const rows = await this.db.query<unknown[]>(
-      `WITH revoked AS (
-        UPDATE external_library_links SET revoked_at=now()
-        WHERE id=$1::uuid AND revoked_at IS NULL AND (created_by=$2 OR EXISTS(
-           SELECT 1 FROM users WHERE id=$2 AND role='ADMIN' AND "sessionVersion"=$3 AND "isActive"
-        )) RETURNING id
-      ) SELECT id FROM revoked`,
-      [id, actor.userId, actor.sessionVersion],
-    );
-    if (!rows.length) throw new NotFoundException();
-    return { revoked: true };
+    return this.db.transaction(async (manager) => {
+      const current = await this.activeActor(
+        manager,
+        actor.userId,
+        actor.sessionVersion,
+        true,
+      );
+      const [row] = await manager.query<{ token_hash: Buffer }[]>(
+        `SELECT token_hash FROM external_library_links WHERE id=$1::uuid AND revoked_at IS NULL
+          AND (created_by=$2 OR EXISTS(SELECT 1 FROM users WHERE id=$2 AND role='ADMIN'))
+          FOR UPDATE`,
+        [id, current.userId],
+      );
+      if (!row) throw new NotFoundException();
+      try {
+        await this.registry.revoke(row.token_hash.toString("hex"));
+      } catch {
+        throw new ServiceUnavailableException(
+          "External link registry unavailable",
+        );
+      }
+      await manager.query(
+        "UPDATE external_library_links SET revoked_at=clock_timestamp() WHERE id=$1::uuid",
+        [id],
+      );
+      return { revoked: true };
+    });
   }
 
   async discover(token: string, proof: string | undefined) {
@@ -294,6 +341,20 @@ export class ExternalLibraryGuestService {
         target: grant.target,
         principal: `g:${grant.link.id}`,
         guest: true,
+        beforeNewCapture: async (requestId) => {
+          try {
+            await this.registry.reserve(
+              grant.link.token_hash.toString("hex"),
+              requestId,
+            );
+          } catch (error) {
+            if (error instanceof GuestRegistryOperationExists)
+              throw new ConflictException("This upload request already exists");
+            throw new ServiceUnavailableException(
+              "External link registry unavailable",
+            );
+          }
+        },
       };
     });
   }
@@ -388,7 +449,11 @@ export class ExternalLibraryGuestService {
         WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() ${lock ? "FOR SHARE" : ""}`,
       [digest(token)],
     );
-    if (!link) throw new NotFoundException();
+    if (
+      !link ||
+      !(await this.registry.isActive(link.token_hash.toString("hex")))
+    )
+      throw new NotFoundException();
     return link;
   }
 

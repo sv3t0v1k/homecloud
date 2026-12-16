@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GuestLinkRegistry } from "./library-guest-registry";
 import { ConfigService } from "@nestjs/config";
 import { NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { DataSource } from "typeorm";
@@ -26,9 +30,10 @@ postgres("external guest links backed by PostgreSQL", () => {
   const proofs = new ConfigService({
     JWT_SECRET: "project-fixture-secret-for-external-guest-tests",
   });
-  let db: DataSource, guest: ExternalLibraryGuestService;
+  let db: DataSource, guest: ExternalLibraryGuestService, registry: string;
 
   beforeAll(async () => {
+    registry = await mkdtemp(join(tmpdir(), "hc-guest-live-"));
     db = new DataSource({
       type: "postgres",
       url: database,
@@ -83,10 +88,12 @@ postgres("external guest links backed by PostgreSQL", () => {
       } as unknown as ExternalLibrariesService,
       {} as ExternalLibraryUploadsService,
       proofs,
+      new GuestLinkRegistry(registry),
     );
   });
 
   afterAll(async () => {
+    if (registry) await rm(registry, { recursive: true, force: true });
     if (db?.isInitialized) {
       await db.query(`DROP SCHEMA "${schema}" CASCADE`);
       await db.destroy();
@@ -161,6 +168,30 @@ postgres("external guest links backed by PostgreSQL", () => {
     } finally {
       transactions.mockRestore();
     }
+  });
+
+  it("keeps a confirmed guest URL but excludes a registry revocation independent of the database", async () => {
+    const link = await create(true, false);
+    await expect(guest.discover(link.token, undefined)).resolves.toEqual({
+      read: true,
+      deposit: false,
+    });
+    const [saved] = await db.query<{ token_hash: Buffer }[]>(
+      "SELECT token_hash FROM external_library_links WHERE id=$1",
+      [link.id],
+    );
+    // The host registry and database are deliberately independent records.
+    await new GuestLinkRegistry(registry).revoke(
+      saved!.token_hash.toString("hex"),
+    );
+    await expect(guest.discover(link.token, undefined)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(
+      (await guest.owned(actor, id, root)).find(
+        (candidate) => candidate.id === link.id,
+      ),
+    ).toBeUndefined();
   });
 
   it("withdraws a live link when its creator loses publication permission or explicitly revokes it", async () => {
