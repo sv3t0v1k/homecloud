@@ -13,7 +13,7 @@ set -euo pipefail
 #   - Old storage data is NEVER deleted before new data is verified in staging.
 #   - Storage switch uses atomic rename (mv) on the same filesystem.
 #   - DB restore is fail-closed: ON_ERROR_STOP=1, schema wipe, post-restore
-#     validation (known 7/8/9/10/11/13/15/17/18/19/20/21/24-table schemas, column and pending-SSD checks).
+#     validation (known 7/8/9/10/11/13/15/17/18/19/20/21/24/26-table schemas, column and pending-SSD checks).
 #   - Checksum/size mismatches, malformed .meta, unsupported format_version
 #     all abort BEFORE any destructive operation.
 #   - Migration failure aborts restore (no WARNING+continue).
@@ -193,8 +193,8 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18|19|20|21|24) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24-table schema, found $TABLE_COUNT" ;;
+    18|19|20|21|24|26) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26-table schema, found $TABLE_COUNT" ;;
   esac
   if [ "$TABLE_COUNT" -ge 19 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
@@ -205,8 +205,11 @@ validate_restored_database() {
   if [ "$TABLE_COUNT" -ge 21 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES public_folder_showcase"
   fi
-  if [ "$TABLE_COUNT" = 24 ]; then
+  if [ "$TABLE_COUNT" -ge 24 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES external_libraries external_library_nodes external_library_acl"
+  fi
+  if [ "$TABLE_COUNT" = 26 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES external_library_links external_library_uploads"
   fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
@@ -345,7 +348,12 @@ except (ValueError, TypeError):
         local EXPECTED_EXTERNAL_MIGRATIONS="$EXPECTED_SHOWCASE_MIGRATIONS
 1792832700000:CreateExternalLibraries1792832700000"
 
-        if { [ "$TABLE_COUNT" = 24 ] && [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ]; } || {
+        local EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS="$EXPECTED_EXTERNAL_MIGRATIONS
+1792832800000:ExternalLibraryDeliveries1792832800000"
+        if { [ "$TABLE_COUNT" = 26 ] && [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ]; } || {
+          [ "$TABLE_COUNT" = 24 ] && [ "${1:-historical}" != current ] &&
+            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ];
+        } || {
           [ "$TABLE_COUNT" = 21 ] && [ "${1:-historical}" != current ] &&
             [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ];
         } || {
@@ -455,7 +463,8 @@ VIEWER_SCHEMA_SQL
         if [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
-           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ]; then
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ]; then
           local COVER_CATALOG
           COVER_CATALOG=$(validation_psql -qAt -f - <<'COVER_SCHEMA_SQL'
 -- Exact catalog contract for PublicShareAppearance1792832400000.
@@ -505,7 +514,8 @@ COVER_SCHEMA_SQL
 
         if [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
-           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ]; then
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ]; then
           local SSD_FILENAME_CATALOG
           SSD_FILENAME_CATALOG=$(validation_psql -qAt -c "
 -- Exact SSD final filename guard.
@@ -526,7 +536,8 @@ SELECT EXISTS (
         fi
 
         if [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
-           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ]; then
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ]; then
           local SHOWCASE_CATALOG
           SHOWCASE_CATALOG=$(validation_psql -qAt -c "$(cat <<'SHOWCASE_SCHEMA_SQL'
 -- Exact public folder showcase catalog.
@@ -562,7 +573,8 @@ SHOWCASE_SCHEMA_SQL
           [ "$SHOWCASE_CATALOG" = t ] || die "Public folder showcase catalog differs from confirmed schema"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ]; then
           local EXTERNAL_CATALOG
           EXTERNAL_CATALOG=$(validation_psql -qAt -c "$(cat <<'EXTERNAL_SCHEMA_SQL'
 SET search_path = pg_catalog;
@@ -603,7 +615,49 @@ EXTERNAL_SCHEMA_SQL
             || die "External library catalog differs from confirmed schema"
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
+        if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ]; then
+          local EXTERNAL_DELIVERY_CATALOG
+          EXTERNAL_DELIVERY_CATALOG=$(validation_psql -qAt -c "$(cat <<'EXTERNAL_DELIVERY_SQL'
+SET search_path = pg_catalog;
+SET quote_all_identifiers = off;
+-- Exact external library delivery catalog: columns, constraints, indexes and triggers, not names alone.
+WITH tables AS (
+  SELECT c.oid, c.relname, c.relkind, c.relpersistence, c.relrowsecurity, c.relforcerowsecurity, c.relreplident
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname='public' AND c.relname IN ('external_library_links','external_library_uploads')
+), evidence AS (
+  SELECT jsonb_build_array('table',t.relname,t.relkind,t.relpersistence,t.relrowsecurity,t.relforcerowsecurity,t.relreplident)::text AS line FROM tables t
+  UNION ALL
+  SELECT jsonb_build_array('column',t.relname,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod),
+    a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid,false))::text
+    FROM tables t JOIN pg_attribute a ON a.attrelid=t.oid
+    LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    WHERE a.attnum>0 AND NOT a.attisdropped
+  UNION ALL
+  SELECT jsonb_build_array('constraint',t.relname,c.conname,c.convalidated,c.condeferrable,c.condeferred,pg_get_constraintdef(c.oid,false))::text
+    FROM tables t JOIN pg_constraint c ON c.conrelid=t.oid
+  UNION ALL
+  SELECT jsonb_build_array('index',t.relname,i.indisvalid,i.indisready,i.indislive,pg_get_indexdef(i.indexrelid,0,false))::text
+    FROM tables t JOIN pg_index i ON i.indrelid=t.oid
+  UNION ALL
+  SELECT jsonb_build_array('trigger',t.relname,g.tgname,g.tgenabled,pg_get_triggerdef(g.oid,false))::text
+    FROM tables t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal
+  UNION ALL
+  SELECT jsonb_build_array('policy',t.relname,p.polname,p.polcmd,p.polpermissive,p.polroles,
+    pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text
+    FROM tables t JOIN pg_policy p ON p.polrelid=t.oid
+)
+SELECT CASE WHEN (SELECT count(*) FROM tables)=2
+THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex')
+ELSE 'incomplete' END FROM evidence;
+EXTERNAL_DELIVERY_SQL
+          )") || die "External library delivery catalog check failed"
+          [ "$EXTERNAL_DELIVERY_CATALOG" = "216d64bf6e8a50b744d31349e33b007431867fc2182f81030be9a90731f75315" ] \
+            || die "External library delivery catalog differs from confirmed schema"
+        fi
+
+        if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
+           [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SSD_FILENAME_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_COVER_MIGRATIONS" ] ||
@@ -811,7 +865,7 @@ PREVIEW_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$TABLE_COUNT" = 24 ] || die "Migration compatibility failed: expected current 24-table schema"
+    [ "$TABLE_COUNT" = 26 ] || die "Migration compatibility failed: expected current 26-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \

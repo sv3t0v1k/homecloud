@@ -11,6 +11,7 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { DataSource } from "typeorm";
 import type { UserInfo } from "../auth/jwt.strategy";
+import { hasActiveAuthFamily } from "../auth/auth-family";
 import {
   parseExternalSources,
   type RegisteredLibrarySource,
@@ -21,6 +22,7 @@ import {
   DescriptorLibraryScan,
   libraryDescriptorIdentity,
 } from "./library-scan";
+import { parseWriterKeys, LibraryPublisher } from "./library-publisher";
 import { LibrarySource, type ExternalReadLease } from "./library-source";
 import {
   SqlLibrarySnapshotStore,
@@ -133,6 +135,7 @@ function parseFolderPolicy(input: unknown): FolderPolicyInput {
 export class ExternalLibrariesService {
   private readonly sources: ReadonlyMap<string, RegisteredLibrarySource>;
   private readonly scanning = new Set<string>();
+  private readonly writeKeys: ReadonlySet<string>;
 
   constructor(
     private readonly db: DataSource,
@@ -141,6 +144,12 @@ export class ExternalLibrariesService {
     this.sources = parseExternalSources(
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_SOURCES"),
     );
+    this.writeKeys = parseWriterKeys(
+      config.get("HOMECLOUD_EXTERNAL_LIBRARY_WRITERS"),
+    );
+    for (const key of this.writeKeys)
+      if (!this.sources.has(key))
+        throw new Error("Unregistered external writer");
   }
 
   private async requireAdmin(actor: UserInfo): Promise<void> {
@@ -151,7 +160,7 @@ export class ExternalLibrariesService {
     if (!rows.length) throw new ForbiddenException();
   }
 
-  private checkSource(identity: string): LibrarySource {
+  checkSource(identity: string): LibrarySource {
     const registered = [...this.sources.values()].find(
       (source) => source.identity === identity,
     );
@@ -164,6 +173,24 @@ export class ExternalLibrariesService {
     } catch {
       throw new ServiceUnavailableException("External library unavailable");
     }
+  }
+
+  writerEnabled(identity: string): boolean {
+    return [...this.sources.values()].some(
+      (source) =>
+        source.identity === identity && this.writeKeys.has(source.key),
+    );
+  }
+
+  writer(identity: string): LibraryPublisher {
+    const source = [...this.sources.values()].find(
+      (item) => item.identity === identity && this.writeKeys.has(item.key),
+    );
+    if (!source)
+      throw new ServiceUnavailableException(
+        "External library write mount unavailable",
+      );
+    return new LibraryPublisher(source);
   }
 
   async list(actor: UserInfo) {
@@ -221,8 +248,10 @@ export class ExternalLibrariesService {
     );
     if (!library) throw new NotFoundException();
     this.checkSource(library.source_identity);
-    // No writer is enabled by merely displaying indexed permissions.
-    return { ...view, canUpload: false };
+    return {
+      ...view,
+      canUpload: view.canUpload && this.writerEnabled(library.source_identity),
+    };
   }
 
   async adminView(actor: UserInfo) {
@@ -284,6 +313,19 @@ export class ExternalLibrariesService {
 
   async reindex(actor: UserInfo, id: string) {
     await this.requireAdmin(actor);
+    return this.refreshIndex(id);
+  }
+
+  async refreshAfterDeposit(id: string): Promise<boolean> {
+    try {
+      await this.refreshIndex(id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async refreshIndex(id: string) {
     requireLibraryId(id);
     if (!this.sources.size) throw new NotFoundException();
     if (this.scanning.size)
@@ -426,6 +468,7 @@ export class ExternalLibrariesService {
     actor: UserInfo,
     id: string,
     target: string,
+    scopeRoot?: string,
   ): Promise<{
     name: string;
     size: number;
@@ -442,7 +485,16 @@ export class ExternalLibrariesService {
           'SELECT id FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2',
           [actor.userId, actor.sessionVersion],
         );
-        if (!actorRows.length) throw new NotFoundException();
+        if (
+          !actorRows.length ||
+          (actor.authFamilyId &&
+            !(await hasActiveAuthFamily(
+              manager,
+              actor.userId,
+              actor.authFamilyId,
+            )))
+        )
+          throw new NotFoundException();
 
         const [file] = await manager.query<
           {
@@ -460,6 +512,11 @@ export class ExternalLibrariesService {
         );
         const access = file && (await readLibraryAccess(manager, id));
         if (!file || !access?.canRead(file.parent_id, String(actor.userId)))
+          throw new NotFoundException();
+        if (
+          scopeRoot !== undefined &&
+          !access.canReadInside(scopeRoot, file.parent_id, String(actor.userId))
+        )
           throw new NotFoundException();
         const folders = file.node_path
           .slice(0, -1)

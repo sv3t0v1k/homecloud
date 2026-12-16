@@ -4,6 +4,7 @@ import {
   HttpCode,
   Body,
   Controller,
+  Delete,
   Get,
   Header,
   Param,
@@ -25,6 +26,11 @@ import { libraryDescriptorIdentity } from "./library-scan";
 import { pipeline } from "node:stream/promises";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
+import {
+  ExternalLibraryGuestService,
+  externalGuestToken,
+} from "./library-guest.service";
+import { ExternalLibraryUploadsService } from "./library-uploads.service";
 import { ExternalLibrariesService } from "./external-libraries.service";
 
 type AccountRequest = Request & { user: UserInfo };
@@ -43,7 +49,11 @@ function offsetOf(raw: unknown): number {
 @Controller("external-libraries")
 @UseGuards(JwtGuard)
 export class ExternalLibrariesController {
-  constructor(private readonly libraries: ExternalLibrariesService) {}
+  constructor(
+    private readonly libraries: ExternalLibrariesService,
+    private readonly uploads: ExternalLibraryUploadsService,
+    private readonly guest: ExternalLibraryGuestService,
+  ) {}
 
   @Get()
   @Header("Cache-Control", "private, no-store")
@@ -103,6 +113,40 @@ export class ExternalLibrariesController {
       parent ?? null,
       offsetOf(offset),
     );
+  }
+  @Post(":id/folders/:folder/upload")
+  accountUpload(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+  ) {
+    return this.uploads.account(req.user, id, folder, req);
+  }
+
+  @Post(":id/folders/:folder/links")
+  @Header("Cache-Control", "private, no-store")
+  createGuestLink(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+    @Body() input: unknown,
+  ) {
+    return this.guest.create(req.user, id, folder, input);
+  }
+
+  @Get(":id/folders/:folder/links")
+  @Header("Cache-Control", "private, no-store")
+  guestLinks(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+  ) {
+    return this.guest.owned(req.user, id, folder);
+  }
+
+  @Delete("links/:link")
+  revokeGuestLink(@Req() req: AccountRequest, @Param("link") link: string) {
+    return this.guest.revoke(req.user, link);
   }
 }
 
@@ -164,82 +208,7 @@ export class ExternalLibraryDownloadsController {
       target.library,
       target.file,
     );
-    const { name, size, identity, lease } = prepared;
-    try {
-      if (req.aborted || res.destroyed) return;
-      const encoded = encodeURIComponent(name).replace(
-        /['()*]/g,
-        (c) => "%" + c.charCodeAt(0).toString(16),
-      );
-      res.set({
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": "attachment; filename*=UTF-8''" + encoded,
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff",
-      });
-      res.set("Content-Length", String(size));
-      if (req.method === "HEAD" || size === 0) {
-        res.end();
-        return;
-      }
-      const unchanged = (fd: number) => {
-        if (
-          libraryDescriptorIdentity(fstatSync(fd, { bigint: true }), "file") !==
-          identity
-        ) {
-          throw new Error("Library file changed during download");
-        }
-      };
-      const stream = createReadStream("", {
-        fd: lease.fd,
-        start: 0,
-        end: size - 1,
-        fs: {
-          read(fd, buffer, offset, length, position, callback) {
-            try {
-              unchanged(fd);
-            } catch {
-              callback(new Error("Library file unavailable"), 0, buffer);
-              return;
-            }
-            read(
-              fd,
-              buffer,
-              offset,
-              length,
-              position,
-              (error, bytes, result) => {
-                if (error) {
-                  callback(error, bytes, result);
-                  return;
-                }
-                try {
-                  unchanged(fd);
-                } catch {
-                  callback(new Error("Library file unavailable"), 0, result);
-                  return;
-                }
-                callback(null, bytes, result);
-              },
-            );
-          },
-          close(_fd, callback) {
-            try {
-              lease.close();
-              callback(null);
-            } catch {
-              callback(new Error("Library file could not close"));
-            }
-          },
-        },
-      });
-      await pipeline(stream, res);
-    } catch (error) {
-      if (!res.headersSent && !res.destroyed) throw error;
-      if (!res.destroyed) res.destroy();
-    } finally {
-      lease.close();
-    }
+    await streamLibraryOriginal(prepared, req, res);
   }
 
   private cookieOptions(ticket: string) {
@@ -249,5 +218,182 @@ export class ExternalLibraryDownloadsController {
       secure: this.config.get("NODE_ENV") === "production",
       path: "/api/v1" + ticketPath(ticket),
     };
+  }
+}
+
+async function streamLibraryOriginal(
+  prepared: Awaited<ReturnType<ExternalLibrariesService["openDownload"]>>,
+  req: Request,
+  res: Response,
+) {
+  const { name, size, identity, lease } = prepared;
+  try {
+    if (req.aborted || res.destroyed) return;
+    const encoded = encodeURIComponent(name).replace(
+      /['()*]/g,
+      (c) => "%" + c.charCodeAt(0).toString(16),
+    );
+    res.set({
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": "attachment; filename*=UTF-8''" + encoded,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.set("Content-Length", String(size));
+    if (req.method === "HEAD" || size === 0) {
+      res.end();
+      return;
+    }
+    const unchanged = (fd: number) => {
+      if (
+        libraryDescriptorIdentity(fstatSync(fd, { bigint: true }), "file") !==
+        identity
+      ) {
+        throw new Error("Library file changed during download");
+      }
+    };
+    const stream = createReadStream("", {
+      fd: lease.fd,
+      start: 0,
+      end: size - 1,
+      fs: {
+        read(fd, buffer, offset, length, position, callback) {
+          try {
+            unchanged(fd);
+          } catch {
+            callback(new Error("Library file unavailable"), 0, buffer);
+            return;
+          }
+          read(fd, buffer, offset, length, position, (error, bytes, result) => {
+            if (error) {
+              callback(error, bytes, result);
+              return;
+            }
+            try {
+              unchanged(fd);
+            } catch {
+              callback(new Error("Library file unavailable"), 0, result);
+              return;
+            }
+            callback(null, bytes, result);
+          });
+        },
+        close(_fd, callback) {
+          try {
+            lease.close();
+            callback(null);
+          } catch {
+            callback(new Error("Library file could not close"));
+          }
+        },
+      },
+    });
+    await pipeline(stream, res);
+  } catch (error) {
+    if (!res.headersSent && !res.destroyed) throw error;
+    if (!res.destroyed) res.destroy();
+  } finally {
+    lease.close();
+  }
+}
+const guestCookie = "hc_external_guest";
+@Controller("external-library-guest")
+export class ExternalLibraryGuestController {
+  constructor(
+    private readonly service: ExternalLibraryGuestService,
+    private readonly config: ConfigService,
+  ) {}
+
+  private proof(req: Request) {
+    const values = (req.headers.cookie ?? "")
+      .split(";")
+      .map((value) => value.trim())
+      .filter((value) => value.startsWith(guestCookie + "="));
+    return values.length === 1
+      ? values[0]?.slice(guestCookie.length + 1)
+      : undefined;
+  }
+
+  @Header("Cache-Control", "private, no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  @Post(":token/unlock")
+  @HttpCode(200)
+  async unlock(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("token") token: string,
+    @Body() body: unknown,
+  ) {
+    if (!externalGuestToken.test(token)) throw new NotFoundException();
+    const password =
+      body &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      Object.hasOwn(body, "password")
+        ? (body as { password?: unknown }).password
+        : undefined;
+    const grant = await this.service.unlock(
+      token,
+      password,
+      req.ip ?? "anonymous",
+    );
+    res.cookie(guestCookie, grant.proof, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: this.config.get("NODE_ENV") === "production",
+      path: `/api/v1/external-library-guest/${token}`,
+      maxAge: Math.max(1, grant.ttl),
+    });
+    return { unlocked: true };
+  }
+
+  @Header("Cache-Control", "private, no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  @Get(":token")
+  discover(@Req() req: Request, @Param("token") token: string) {
+    return this.service.discover(token, this.proof(req));
+  }
+
+  @Header("Cache-Control", "private, no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  @Get(":token/entries")
+  entries(
+    @Req() req: Request,
+    @Param("token") token: string,
+    @Query("parent") parent: unknown,
+    @Query("offset") offset: unknown,
+  ) {
+    if (parent !== undefined && typeof parent !== "string")
+      throw new BadRequestException();
+    return this.service.entries(
+      token,
+      this.proof(req),
+      parent,
+      offsetOf(offset),
+    );
+  }
+
+  @Header("Cache-Control", "private, no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  @Get(":token/files/:file")
+  async download(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param("token") token: string,
+    @Param("file") file: string,
+  ) {
+    await streamLibraryOriginal(
+      await this.service.download(token, this.proof(req), file),
+      req,
+      res,
+    );
+  }
+
+  @Header("Cache-Control", "private, no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  @Post(":token/upload")
+  async upload(@Req() req: Request, @Param("token") token: string) {
+    await this.service.upload(token, this.proof(req), req);
+    return { received: true };
   }
 }

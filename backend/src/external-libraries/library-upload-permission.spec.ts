@@ -94,3 +94,23 @@ describe("adding files to an external library", () => {
     );
   });
 });
+
+describe("publication permission is separate from upload permission", () => {
+  it("only lets specifically delegated readers publish guest links", () => {
+    const access = new LibraryAccess([
+      {
+        id: "archive",
+        parentId: null,
+        rule: { kind: "all" },
+        uploadUserIds: ["ivan"],
+        publishUserIds: ["maria"],
+      },
+      { id: "children", parentId: "archive" },
+      { id: "closed", parentId: "archive", publishUserIds: [] },
+    ]);
+    expect(access.canPublish("archive", "ivan")).toBe(false);
+    expect(access.canPublish("children", "maria")).toBe(true);
+    expect(access.canPublish("closed", "maria")).toBe(false);
+    expect(access.canUpload("archive", "maria")).toBe(false);
+  });
+});

@@ -3,6 +3,8 @@ import { apiRequest } from '../api/client'
 import { getAdminUsers, type AdminUser } from '../account/api'
 import { useSession } from '../auth/SessionContext'
 import { nativeDownloadUrl } from '../files/download'
+import { LibraryUpload } from './LibraryUpload'
+import { LibraryLinks } from './LibraryLinks'
 import { Icon } from '../ui/Icon'
 import { formatBytes } from '../ui/formatBytes'
 import './external-libraries.css'
@@ -10,7 +12,7 @@ import './external-libraries.css'
 const endpoint = '/external-libraries'
 type Library = { id: string; name: string; available: boolean }
 type Node = { id: string; name: string; kind: 'folder' | 'file'; bytes: string | null }
-type Directory = { name: string; entries: Node[]; nextOffset: number | null }
+type Directory = { name: string; entries: Node[]; nextOffset: number | null; canUpload: boolean; canPublish: boolean }
 type AdminPanel = {
   sources: { key: string; available: boolean; registered: boolean }[]
   libraries: { id: string; name: string; indexed: boolean; scanning: boolean }[]
@@ -98,6 +100,9 @@ export function ExternalLibrariesPage() {
         {trail.map((folder, i) => <button key={folder.id} className="button button--ghost" type="button" aria-current={i === trail.length - 1 ? 'page' : undefined} onClick={() => { reset(); setTrail(trail.slice(0, i + 1)) }}>{folder.name}</button>)}
       </nav>
       {!page && !error ? <p role="status">Загружаем папку…</p> : null}
+      {parent && page?.canUpload ? <LibraryUpload key={parent} path={`${endpoint}/${selected.id}/folders/${parent}/upload`}
+        onUploaded={() => setRefresh((value)=>value+1)} /> : null}
+      {parent && page?.canPublish ? <LibraryLinks key={parent} endpoint={`${endpoint}/${selected.id}/folders/${parent}/links`} canUpload={page.canUpload} /> : null}
       {page?.entries.length === 0 ? <p>Здесь пока пусто.</p> : null}
       {page?.entries.map((node) => <button key={node.id} className="external-libraries__row" type="button" onClick={() => node.kind === 'folder' ? openFolder(node) : void download(node)}>
         <Icon name={node.kind === 'folder' ? 'folder' : 'file'} /><span>{node.name}</span>

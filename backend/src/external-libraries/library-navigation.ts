@@ -16,6 +16,7 @@ export interface LibraryNavigationEntry {
 export interface LibraryNavigation {
   readonly name: string;
   readonly canUpload: boolean;
+  readonly canPublish: boolean;
   readonly entries: readonly LibraryNavigationEntry[];
   readonly nextOffset: number | null;
 }
@@ -27,6 +28,7 @@ export async function readNavigation(
   parent: string | null,
   offset = 0,
   limit = 100,
+  scopeRoot?: string,
 ): Promise<LibraryNavigation | undefined> {
   if (
     !externalLibraryId.test(id) ||
@@ -44,6 +46,12 @@ export async function readNavigation(
   return db.transaction("REPEATABLE READ", async (manager) => {
     const access = await readLibraryAccess(manager, id);
     if (!access || (parent !== null && !access.canRead(parent, userId)))
+      return undefined;
+
+    if (
+      scopeRoot !== undefined &&
+      (parent === null || !access.canReadInside(scopeRoot, parent, userId))
+    )
       return undefined;
 
     const visibleFolders =
@@ -84,6 +92,7 @@ export async function readNavigation(
     return {
       name: library.name,
       canUpload: parent !== null && access.canUpload(parent, userId),
+      canPublish: parent !== null && access.canPublish(parent, userId),
       entries: entries.slice(0, limit),
       nextOffset: entries.length > limit ? offset + limit : null,
     };

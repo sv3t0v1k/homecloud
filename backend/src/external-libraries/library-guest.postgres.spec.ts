@@ -1,0 +1,166 @@
+import { randomUUID } from "node:crypto";
+import { ConfigService } from "@nestjs/config";
+import { NotFoundException, UnauthorizedException } from "@nestjs/common";
+import { DataSource } from "typeorm";
+import {
+  createLibraryTables,
+  libraryPathKey,
+  SqlLibrarySnapshotStore,
+} from "./library-store";
+import { createExternalDeliverySchema } from "./library-delivery-schema-v1";
+import { ExternalLibraryGuestService } from "./library-guest.service";
+import type { ExternalLibrariesService } from "./external-libraries.service";
+import type { ExternalLibraryUploadsService } from "./library-uploads.service";
+
+const database = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const postgres = database ? describe : describe.skip;
+postgres("external guest links backed by PostgreSQL", () => {
+  const schema = "guest_library_" + randomUUID().replace(/-/g, "");
+  const actor = {
+    userId: 1,
+    email: "guest-policy@example.test",
+    sessionVersion: "1",
+  };
+  const id = randomUUID();
+  const root = libraryPathKey([]);
+  const proofs = new ConfigService({
+    JWT_SECRET: "project-fixture-secret-for-external-guest-tests",
+  });
+  let db: DataSource, guest: ExternalLibraryGuestService;
+
+  beforeAll(async () => {
+    db = new DataSource({
+      type: "postgres",
+      url: database,
+      extra: { options: `-c search_path=${schema}` },
+    });
+    await db.initialize();
+    await db.query(`CREATE SCHEMA "${schema}"`);
+    await db.transaction(async (manager) => {
+      await manager.query(
+        'CREATE TABLE users (id integer PRIMARY KEY,email text NOT NULL,"sessionVersion" bigint NOT NULL,"isActive" boolean NOT NULL,role text NOT NULL)',
+      );
+      await createLibraryTables(manager);
+      await createExternalDeliverySchema(manager);
+    });
+    await db.query("INSERT INTO users VALUES (1,$1,1,true,'USER')", [
+      actor.email,
+    ]);
+    await db.query(
+      "INSERT INTO external_libraries(id,name,source_identity) VALUES ($1,'Approved archive','example-volume')",
+      [id],
+    );
+    await new SqlLibrarySnapshotStore(db, {
+      id,
+      revision: "0",
+      generation: null,
+    }).publish(id, {
+      sourceIdentity: "example-volume",
+      entries: [
+        { path: ["Document.pdf"], kind: "file", identity: "file", size: 9 },
+        { path: ["Hidden"], kind: "folder", identity: "hidden-folder" },
+        {
+          path: ["Hidden", "Other.pdf"],
+          kind: "file",
+          identity: "secret",
+          size: 4,
+        },
+      ],
+    });
+    await db.query(
+      `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,upload_users,publish_users)
+       VALUES ($1,decode($2,'hex'),'example-volume','all',ARRAY[1],ARRAY[1]),
+         ($1,decode($3,'hex'),'hidden-folder','closed',NULL,NULL)`,
+      [id, root, libraryPathKey(["Hidden"])],
+    );
+    guest = new ExternalLibraryGuestService(
+      db,
+      {
+        checkSource: () => undefined,
+        writerEnabled: () => true,
+      } as unknown as ExternalLibrariesService,
+      {} as ExternalLibraryUploadsService,
+      proofs,
+    );
+  });
+
+  afterAll(async () => {
+    if (db?.isInitialized) {
+      await db.query(`DROP SCHEMA "${schema}" CASCADE`);
+      await db.destroy();
+    }
+  });
+  async function create(
+    read: boolean,
+    deposit: boolean,
+    password: string | null = null,
+  ) {
+    const link = await guest.create(actor, id, root, {
+      read,
+      deposit,
+      days: 2,
+      password,
+    });
+    return { ...link, token: link.path.split("/").at(-1)! };
+  }
+
+  it("allows deposit-only discovery without disclosing library or file names", async () => {
+    const link = await create(false, true);
+    expect(await guest.discover(link.token, undefined)).toEqual({
+      read: false,
+      deposit: true,
+    });
+    await expect(
+      guest.entries(link.token, undefined, undefined, 0),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("requires a link password and never exposes a closed child through the public tree", async () => {
+    const link = await create(true, false, "example password");
+    await expect(guest.discover(link.token, undefined)).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
+    await expect(
+      guest.unlock(link.token, "wrong", "example-ip"),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    const unlocked = await guest.unlock(
+      link.token,
+      "example password",
+      "example-ip",
+    );
+    const directory = await guest.entries(
+      link.token,
+      unlocked.proof,
+      undefined,
+      0,
+    );
+    expect(directory.entries.map((entry) => entry.name)).toEqual([
+      "Document.pdf",
+    ]);
+    await expect(
+      guest.entries(link.token, unlocked.proof, libraryPathKey(["Hidden"]), 0),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("withdraws a live link when its creator loses publication permission or explicitly revokes it", async () => {
+    const link = await create(true, true);
+    await db.query(
+      "UPDATE external_library_acl SET publish_users='{}' WHERE library_id=$1 AND path_key=decode($2,'hex')",
+      [id, root],
+    );
+    try {
+      await expect(
+        guest.discover(link.token, undefined),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    } finally {
+      await db.query(
+        "UPDATE external_library_acl SET publish_users=ARRAY[1] WHERE library_id=$1 AND path_key=decode($2,'hex')",
+        [id, root],
+      );
+    }
+    await guest.revoke(actor, link.id);
+    await expect(guest.discover(link.token, undefined)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+  });
+});

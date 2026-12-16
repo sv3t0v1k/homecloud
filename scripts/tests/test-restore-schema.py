@@ -27,7 +27,7 @@ def source_migrations():
         if not match or not match.group(1).endswith(timestamp):
             raise AssertionError('Unexpected migration source: ' + path.name)
         rows.append(timestamp + ':' + match.group(1))
-    if len(rows) != 45 or rows.pop() != "1792832700000:CreateExternalLibraries1792832700000" or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
+    if len(rows) != 46 or rows.pop() != "1792832800000:ExternalLibraryDeliveries1792832800000" or rows.pop() != "1792832700000:CreateExternalLibraries1792832700000" or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
         raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
         raise AssertionError('Unexpected copy migration')
@@ -67,12 +67,15 @@ PREVIEW_TABLES = COPY_TABLES | DELETION_EXTRA
 VIEWER_TABLES = PREVIEW_TABLES | {'viewer_capabilities'}
 COVER_TABLES = VIEWER_TABLES | {'public_share_appearance'}
 SHOWCASE_TABLES = COVER_TABLES | {'public_folder_showcase'}
-CURRENT_TABLES = SHOWCASE_TABLES | {'external_libraries', 'external_library_nodes', 'external_library_acl'}
+EXTERNAL_TABLES = SHOWCASE_TABLES | {'external_libraries', 'external_library_nodes', 'external_library_acl'}
+CURRENT_TABLES = EXTERNAL_TABLES | {'external_library_links', 'external_library_uploads'}
 COVER_MIGRATIONS = CURRENT_MIGRATIONS + ['1792832400000:PublicShareAppearance1792832400000']
 FINAL_NAME_MIGRATIONS = COVER_MIGRATIONS + ['1792832500000:FinalizeOwnerSsdFilename1792832500000']
 SHOWCASE_MIGRATIONS = FINAL_NAME_MIGRATIONS + ['1792832600000:PublicFolderShowcase1792832600000']
 
 EXTERNAL_MIGRATIONS = SHOWCASE_MIGRATIONS + ['1792832700000:CreateExternalLibraries1792832700000']
+EXTERNAL_DELIVERY_MIGRATIONS = EXTERNAL_MIGRATIONS + ['1792832800000:ExternalLibraryDeliveries1792832800000']
+EXTERNAL_DELIVERY_CATALOG = '216d64bf6e8a50b744d31349e33b007431867fc2182f81030be9a90731f75315'
 EXTERNAL_CATALOG = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
 
 class RestoreSchema(unittest.TestCase):
@@ -93,9 +96,15 @@ class RestoreSchema(unittest.TestCase):
         self.assertNotEqual(self.gate(SHOWCASE_TABLES, current=True, migrations=SHOWCASE_MIGRATIONS).returncode, 0)
         self.assertNotEqual(self.gate(CURRENT_TABLES - {'external_library_acl'} | {'unexpected'}, current=True).returncode, 0)
 
+    def test_delivery_tables_require_precise_schema(self):
+        self.assertEqual(self.gate(CURRENT_TABLES,current=True).returncode, 0)
+        self.assertNotEqual(self.gate(CURRENT_TABLES,current=True,delivery_catalog=False).returncode, 0)
+        self.assertEqual(self.gate(EXTERNAL_TABLES).returncode, 0)
+        self.assertNotEqual(self.gate(EXTERNAL_TABLES,current=True).returncode, 0)
+
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
              migrations=None, missing_columns='', pending=False, trigger_count=6,
-             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True):
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -107,7 +116,7 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
+                EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),
@@ -122,6 +131,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_SSD_FILENAME_CATALOG='t' if ssd_filename_catalog else 'f',
                    TEST_SHOWCASE_CATALOG='t' if showcase_catalog else 'f',
                    TEST_EXTERNAL_CATALOG=EXTERNAL_CATALOG if external_catalog else 'wrong',
+                   TEST_EXTERNAL_DELIVERY_CATALOG=EXTERNAL_DELIVERY_CATALOG if delivery_catalog else 'wrong',
                    TEST_VIEWER_EMPTY='t' if viewer_empty else 'f',
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
@@ -161,6 +171,7 @@ validation_psql() {
       fi ;;
     *"SELECT string_agg(column_name"*) printf 'id,storagePath\\n' ;;
     "-qAt -f -") cat >/dev/null; printf '%s\n' "$TEST_COVER_CATALOG" ;;
+    *"Exact external library delivery catalog"*) printf '%s\n' "$TEST_EXTERNAL_DELIVERY_CATALOG" ;;
     *"Exact external library catalog"*) printf '%s\n' "$TEST_EXTERNAL_CATALOG" ;;
     *"Exact public folder showcase catalog"*) printf '%s\n' "$TEST_SHOWCASE_CATALOG" ;;
     *"Exact SSD final filename guard"*) printf '%s\n' "$TEST_SSD_FILENAME_CATALOG" ;;
@@ -362,7 +373,7 @@ validation_psql() {
                 self.assertIn('migration set differs', result.stderr)
 
     def test_migration_inventory_requires_physical_record_count(self):
-        for count in (37, 38, 39, 40, 41, 42, 43, 44, 46):
+        for count in (37, 38, 39, 40, 41, 42, 43, 44, 45, 47):
             with self.subTest(count=count):
                 result = self.gate(
                     CURRENT_TABLES, current=True,

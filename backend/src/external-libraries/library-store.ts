@@ -90,6 +90,7 @@ type ActiveFolderRow = {
   read_mode: "closed" | "all" | "users" | null;
   read_users: number[] | null;
   upload_users: number[] | null;
+  publish_users: number[] | null;
 };
 
 /** Compile one committed index + ACL snapshot. The caller must still verify the live disk before serving it. */
@@ -113,7 +114,7 @@ export async function readLibraryAccess(
       SELECT encode(f.path_key, 'hex') AS id,
              encode(f.parent_key, 'hex') AS parent_id,
              (a.folder_identity IS NOT NULL AND a.folder_identity <> f.identity) AS replaced,
-             a.read_mode, a.read_users, a.upload_users
+             a.read_mode, a.read_users, a.upload_users, a.publish_users
       FROM folders f LEFT JOIN external_library_acl a
         ON a.library_id = f.library_id AND a.path_key = f.path_key`,
     [id, libraryPathKey([])],
@@ -133,6 +134,7 @@ export async function readLibraryAccess(
         suspended: row.replaced,
         rule,
         uploadUserIds: row.upload_users?.map(String),
+        publishUserIds: row.publish_users?.map(String),
       };
     }),
   );

@@ -1,0 +1,158 @@
+import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { NotFoundException } from "@nestjs/common";
+import type { Request } from "express";
+import { DataSource } from "typeorm";
+import {
+  createLibraryTables,
+  libraryPathKey,
+  SqlLibrarySnapshotStore,
+} from "./library-store";
+import { createExternalDeliverySchema } from "./library-delivery-schema-v1";
+import type { ExternalLibrariesService } from "./external-libraries.service";
+import { ExternalLibraryUploadsService } from "./library-uploads.service";
+
+const database = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const postgres = database ? describe : describe.skip;
+postgres("external account upload transaction", () => {
+  const schema = "upload_library_" + randomUUID().replace(/-/g, "");
+  const actor = {
+    userId: 1,
+    email: "archive@example.test",
+    sessionVersion: "1",
+  };
+  const id = randomUUID();
+  const root = libraryPathKey([]);
+  let db: DataSource, uploads: ExternalLibraryUploadsService;
+  let revokeDuringStaging = false,
+    publications = 0;
+  beforeAll(async () => {
+    db = new DataSource({
+      type: "postgres",
+      url: database,
+      extra: { options: `-c search_path=${schema}` },
+    });
+    await db.initialize();
+    await db.query(`CREATE SCHEMA "${schema}"`);
+    await db.transaction(async (manager) => {
+      await manager.query(
+        'CREATE TABLE users (id integer PRIMARY KEY,email text NOT NULL,"sessionVersion" bigint NOT NULL,"isActive" boolean NOT NULL,role text NOT NULL)',
+      );
+      await createLibraryTables(manager);
+      await createExternalDeliverySchema(manager);
+    });
+    await db.query("INSERT INTO users VALUES (1,$1,1,true,'USER')", [
+      actor.email,
+    ]);
+    await db.query(
+      "INSERT INTO external_libraries(id,name,source_identity) VALUES ($1,'Approved archive','example-volume')",
+      [id],
+    );
+    await new SqlLibrarySnapshotStore(db, {
+      id,
+      revision: "0",
+      generation: null,
+    }).publish(id, {
+      sourceIdentity: "example-volume",
+      entries: [],
+    });
+    await db.query(
+      `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,upload_users)
+       VALUES ($1,decode($2,'hex'),'example-volume','all',ARRAY[1])`,
+      [id, root],
+    );
+    uploads = new ExternalLibraryUploadsService(db, {
+      writerEnabled: () => true,
+      refreshAfterDeposit: () => Promise.resolve(true),
+      writer: () => ({
+        async stage(
+          _path: unknown,
+          _identity: string,
+          size: number,
+          data: AsyncIterable<Buffer>,
+          _signal: AbortSignal,
+          commit: (
+            receipt: { bytes: number; sha256: string; inode: string },
+            link: (name: string) => boolean,
+          ) => Promise<boolean>,
+        ) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of data) chunks.push(chunk);
+          expect(Buffer.concat(chunks).toString()).toBe("hello");
+          if (revokeDuringStaging) {
+            await db.query(
+              "UPDATE external_library_acl SET upload_users='{}' WHERE library_id=$1",
+              [id],
+            );
+          }
+          return commit(
+            { bytes: size, sha256: "d".repeat(64), inode: "1:2:3" },
+            () => {
+              publications++;
+              return true;
+            },
+          );
+        },
+      }),
+    } as unknown as ExternalLibrariesService);
+  });
+  afterAll(async () => {
+    if (db?.isInitialized) {
+      await db.query(`DROP SCHEMA "${schema}" CASCADE`);
+      await db.destroy();
+    }
+  });
+  function upload(requestId: string): Request {
+    const headers: Record<string, string> = {
+      "content-type": "application/octet-stream",
+      "content-length": "5",
+      "x-upload-name": "original.txt",
+      "x-upload-request": requestId,
+    };
+    return Object.assign(Readable.from([Buffer.from("hello")]), {
+      get: (name: string) => headers[name],
+      complete: true,
+    }) as unknown as Request;
+  }
+
+  it("writes exactly once when an accepted request is retried", async () => {
+    const operation = randomUUID();
+    await expect(
+      uploads.account(actor, id, root, upload(operation)),
+    ).resolves.toEqual({ received: true, indexed: true });
+    await expect(
+      uploads.account(actor, id, root, upload(operation)),
+    ).resolves.toMatchObject({ received: true });
+    expect(publications).toBe(1);
+    expect(
+      await db.query(
+        "SELECT state FROM external_library_uploads WHERE request_id=$1",
+        [operation],
+      ),
+    ).toEqual([{ state: "done" }]);
+  });
+
+  it("checks account permissions again after staging and before making the file visible", async () => {
+    const operation = randomUUID();
+    revokeDuringStaging = true;
+    const before = publications;
+    try {
+      await expect(
+        uploads.account(actor, id, root, upload(operation)),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(publications).toBe(before);
+      expect(
+        await db.query(
+          "SELECT state FROM external_library_uploads WHERE request_id=$1",
+          [operation],
+        ),
+      ).toEqual([{ state: "failed" }]);
+    } finally {
+      revokeDuringStaging = false;
+      await db.query(
+        "UPDATE external_library_acl SET upload_users=ARRAY[1] WHERE library_id=$1",
+        [id],
+      );
+    }
+  });
+});

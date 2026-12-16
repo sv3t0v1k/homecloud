@@ -9,6 +9,7 @@ export interface LibraryFolderPolicy {
   readonly rule?: LibraryFolderRule;
   /** Omitted inherits; an explicitly empty list denies upload for the branch. */
   readonly uploadUserIds?: readonly string[];
+  readonly publishUserIds?: readonly string[];
   readonly suspended?: boolean;
 }
 
@@ -32,6 +33,7 @@ export class LibraryAccess {
   private readonly children = new Map<string, string[]>();
   private readonly effective = new Map<string, EffectiveRule>();
   private readonly uploaders = new Map<string, ReadonlySet<string>>();
+  private readonly publishers = new Map<string, ReadonlySet<string>>();
 
   constructor(policies: readonly LibraryFolderPolicy[]) {
     const byId = new Map<string, LibraryFolderPolicy>();
@@ -69,18 +71,59 @@ export class LibraryAccess {
           : readersFor(policy.rule);
       this.effective.set(id, { suspended, readers });
       if (!suspended) {
-        const uploaders =
-          policy.uploadUserIds !== undefined
-            ? new Set(policy.uploadUserIds)
-            : policy.parentId === null
-              ? undefined
-              : this.uploaders.get(policy.parentId);
-        if (uploaders !== undefined) this.uploaders.set(id, uploaders);
+        this.inherit(
+          this.uploaders,
+          policy.id,
+          policy.parentId,
+          policy.uploadUserIds,
+        );
+        this.inherit(
+          this.publishers,
+          policy.id,
+          policy.parentId,
+          policy.publishUserIds,
+        );
       }
       for (const child of this.children.get(id) ?? []) queue.push(child);
     }
     if (this.effective.size !== byId.size)
       throw new Error("Disconnected library folder tree");
+  }
+
+  private inherit(
+    target: Map<string, ReadonlySet<string>>,
+    id: string,
+    parentId: string | null,
+    explicit: readonly string[] | undefined,
+  ): void {
+    const allowed =
+      explicit !== undefined
+        ? new Set(explicit)
+        : parentId === null
+          ? undefined
+          : target.get(parentId);
+    if (allowed !== undefined) target.set(id, allowed);
+  }
+
+  canPublish(folderId: string, userId: string | null): boolean {
+    return (
+      userId !== null &&
+      this.canRead(folderId, userId) &&
+      this.publishers.get(folderId)?.has(userId) === true
+    );
+  }
+
+  /** Guest traversal cannot jump across a branch the owner may not read. */
+  canReadInside(rootId: string, folderId: string, userId: string): boolean {
+    for (
+      let current: string | null | undefined = folderId;
+      current;
+      current = this.folders.get(current)
+    ) {
+      if (!this.canRead(current, userId)) return false;
+      if (current === rootId) return true;
+    }
+    return false;
   }
 
   canRead(folderId: string, userId: string | null): boolean {

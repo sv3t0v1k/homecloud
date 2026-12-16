@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Read-only planner for a disposable TEST Compose override. Does not mount or write."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+UUID = re.compile(r"[a-fA-F0-9-]{16,64}")
+BASE = Path("/mnt/homecloud-external")
+
+
+def decode(value):
+    return re.sub(r"\\(040|011|012|134)", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def approved_mount(path, mountinfo):
+    items = []
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        items.append((decode(fields[4]), decode(fields[3]), fs[0], decode(fs[1]), fields[5].split(","), fs[2].split(",")))
+    point = str(path)
+    matches = [item for item in items if item[0] == point]
+    if len(matches) != 1 or any(item[0].startswith(point + "/") for item in items):
+        raise ValueError("A single mount without child mounts is required")
+    _, fsroot, kind, source, options, super_options = matches[0]
+    if kind != "ext4" or not source.startswith("/dev/"):
+        raise ValueError("Only a local ext4 mount can be enrolled")
+    return fsroot, source, "ro" in options or "ro" in super_options
+
+
+def birthday_ns(value):
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))? ([+-]\d{4})", value.strip())
+    if not match:
+        raise ValueError("The kernel did not provide a precise creation timestamp")
+    base = datetime.datetime.strptime(match[1] + " " + match[3], "%Y-%m-%d %H:%M:%S %z")
+    return int(base.timestamp()) * 1_000_000_000 + int((match[2] or "").ljust(9, "0"))
+
+
+def cli_text(command):
+    return subprocess.run(command, env={**os.environ, "LC_ALL": "C"}, check=True,
+                          capture_output=True, text=True, timeout=8).stdout.strip()
+
+
+def bind(source, target, read_only):
+    return {"type": "bind", "source": str(source), "target": target,
+            "read_only": read_only, "bind": {"create_host_path": False}}
+
+
+def plan(sources, writers, mountinfo=None):
+    if not 1 <= len(sources) <= 16 or len(writers) != len(set(writers)):
+        raise ValueError("Invalid source or writer count")
+    entries, mounts, used = [], [], set()
+    mountinfo = mountinfo if mountinfo is not None else Path("/proc/self/mountinfo").read_text()
+    for spec in sources:
+        key, mark, expected_uuid = spec.partition("=")
+        if mark != "=" or not KEY.fullmatch(key) or not UUID.fullmatch(expected_uuid) or key in used:
+            raise ValueError("Expected distinct key=ext4-UUID entries")
+        used.add(key)
+        path = BASE / key
+        metadata = path.lstat()
+        if path.resolve(strict=True) != path or not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError("Expected a canonical operator mount directory")
+        fsroot, source, readonly = approved_mount(path, mountinfo)
+        uuid = cli_text(["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(path)])
+        if uuid.casefold() != expected_uuid.casefold():
+            raise ValueError("Mounted filesystem UUID differs from approval")
+        if key in writers and readonly:
+            raise ValueError("Requested writer is on a read-only mount")
+        inode = metadata.st_ino if metadata.st_ino < 2**63 else metadata.st_ino - 2**64
+        birth = birthday_ns(cli_text(["stat", "--format", "%w", "--", str(path)]))
+        if (path.stat().st_dev, path.stat().st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise ValueError("Mount changed during enrollment")
+        root = "/external-libraries/" + key
+        entries.append(dict(key=key, root=root, source=source, filesystemRoot=fsroot,
+                            filesystemType="ext4", device=str(metadata.st_dev),
+                            inode=str(inode), birthtimeNs=str(birth)))
+        mounts.append(bind(path, root, True))
+        if key in writers:
+            mounts.append(bind(path, "/external-deposits/" + key, False))
+    if not set(writers) <= used:
+        raise ValueError("Writer key was not enrolled")
+    return {"services": {"backend": {"environment": {
+        "HOMECLOUD_EXTERNAL_LIBRARY_SOURCES": json.dumps(entries, separators=(",", ":"), ensure_ascii=True),
+        "HOMECLOUD_EXTERNAL_LIBRARY_WRITERS": ",".join(sorted(writers)),
+    }, "volumes": mounts}}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", action="append", required=True, metavar="KEY=UUID")
+    parser.add_argument("--writer", action="append", default=[], metavar="KEY")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(plan(args.source, args.writer), indent=2))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"External library plan rejected: {type(error).__name__}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

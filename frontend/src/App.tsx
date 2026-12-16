@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext } from 'react-router-dom'
+import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
 
 import { safeOperationError } from './files/operationErrors'
 import { useDialogFocus } from './accessibility/useDialogFocus'
@@ -14,6 +14,7 @@ import { LiquidCloseButton } from './ui/LiquidCloseButton'
 import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
 import { InitialsAvatar } from './ui/InitialsAvatar'
+import { LibraryGuestPage } from './external-libraries/LibraryGuestPage'
 import { ExternalLibrariesPage } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
@@ -27,6 +28,7 @@ function App() {
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/share/:token" element={<PublicSharePage />} />
+        <Route path="/library-share/:token" element={<LibraryGuestRoute />} />
         <Route element={<ProtectedRoute />}>
           <Route path="/files" element={<FileBrowserLayout />}>
             <Route index element={<DirectoryRoute />} />
@@ -42,6 +44,11 @@ function App() {
       </Routes>
     </div>
   )
+}
+
+function LibraryGuestRoute() {
+  const { token } = useParams()
+  return <LibraryGuestPage key={token} />
 }
 
 function NotFoundPage() {
