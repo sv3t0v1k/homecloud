@@ -153,12 +153,11 @@ class MinimizationTests(unittest.TestCase):
             '.github/workflows/release.yml'
         ).read_text()
 
-        minimize_step = publisher.index(
-            'scripts/ci/minimize-runner.py'
-        )
-        scan_step = publisher.index(
-            'scripts/ci/scan-environment.sh'
-        )
+        shared = (Path(__file__).with_name('release-publication-environment.sh')).read_text()
+        self.assertIn('scripts/ci/minimize-runner.py', shared)
+        self.assertIn('scripts/ci/scan-environment.sh', shared)
+        minimize_step = publisher.index('release-publication-environment.sh minimize')
+        scan_step = publisher.index('release-publication-environment.sh qualify')
         publish_step = publisher.index(
             'Publish the qualified archives without rebuilding'
         )
