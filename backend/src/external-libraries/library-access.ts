@@ -7,6 +7,7 @@ export interface LibraryFolderPolicy {
   readonly id: string;
   readonly parentId: string | null;
   readonly rule?: LibraryFolderRule;
+  /** Omitted inherits; an explicitly empty list denies upload for the branch. */
   readonly uploadUserIds?: readonly string[];
   readonly suspended?: boolean;
 }
@@ -40,9 +41,6 @@ export class LibraryAccess {
         throw new Error("Invalid library folder ID");
       byId.set(policy.id, policy);
       this.folders.set(policy.id, policy.parentId);
-      if (policy.uploadUserIds?.length) {
-        this.uploaders.set(policy.id, new Set(policy.uploadUserIds));
-      }
       if (policy.parentId === null) {
         if (root !== null) throw new Error("Multiple external library roots");
         root = policy.id;
@@ -70,6 +68,15 @@ export class LibraryAccess {
           ? (parent?.readers ?? "closed")
           : readersFor(policy.rule);
       this.effective.set(id, { suspended, readers });
+      if (!suspended) {
+        const uploaders =
+          policy.uploadUserIds !== undefined
+            ? new Set(policy.uploadUserIds)
+            : policy.parentId === null
+              ? undefined
+              : this.uploaders.get(policy.parentId);
+        if (uploaders !== undefined) this.uploaders.set(id, uploaders);
+      }
       for (const child of this.children.get(id) ?? []) queue.push(child);
     }
     if (this.effective.size !== byId.size)

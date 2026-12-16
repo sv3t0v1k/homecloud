@@ -27,10 +27,52 @@ describe("adding files to an external library", () => {
     expect(access.canUpload("archive", "maria")).toBe(false);
   });
 
-  it("never inherits upload rights to another folder", () => {
-    const access = new LibraryAccess(policies);
-    expect(access.canRead("nested", "maria")).toBe(true);
-    expect(access.canUpload("nested", "maria")).toBe(false);
+  it("inherits the nearest allowlist through multiple folder levels", () => {
+    const access = new LibraryAccess([
+      ...policies,
+      { id: "level3", parentId: "nested" },
+    ]);
+    expect(access.canUpload("nested", "maria")).toBe(true);
+    expect(access.canUpload("level3", "maria")).toBe(true);
+    expect(access.canUpload("nested", "ivan")).toBe(false);
+  });
+
+  it("uses an explicitly empty list to close a branch without affecting siblings", () => {
+    const access = new LibraryAccess([
+      ...policies,
+      { id: "closed", parentId: "incoming", uploadUserIds: [] },
+      { id: "below", parentId: "closed" },
+    ]);
+    expect(access.canRead("closed", "maria")).toBe(true);
+    expect(access.canUpload("closed", "maria")).toBe(false);
+    expect(access.canUpload("below", "maria")).toBe(false);
+    expect(access.canUpload("nested", "maria")).toBe(true);
+  });
+
+  it("replaces rather than merges a parent's grant, including below an explicit stop", () => {
+    const access = new LibraryAccess([
+      ...policies,
+      { id: "override", parentId: "incoming", uploadUserIds: ["ivan"] },
+      { id: "closed", parentId: "override", uploadUserIds: [] },
+      { id: "exception", parentId: "closed", uploadUserIds: ["maria"] },
+    ]);
+    expect(access.canUpload("override", "maria")).toBe(false);
+    expect(access.canUpload("override", "ivan")).toBe(true);
+    expect(access.canUpload("exception", "maria")).toBe(true);
+    expect(access.canUpload("exception", "ivan")).toBe(false);
+  });
+
+  it("never lets inherited upload rights bypass missing read access", () => {
+    const access = new LibraryAccess([
+      ...policies,
+      {
+        id: "read-restricted",
+        parentId: "incoming",
+        rule: { kind: "users", userIds: ["ivan"] },
+      },
+    ]);
+    expect(access.canUpload("read-restricted", "maria")).toBe(false);
+    expect(access.canUpload("read-restricted", "ivan")).toBe(false);
   });
 
   it("does not grant upload into closed, replaced or unknown folders", () => {
