@@ -11,6 +11,7 @@ import { SharingModule } from "./sharing/sharing.module";
 import { PreviewsModule } from "./previews/previews.module";
 import { StorageModule } from "./storage/storage.module";
 import { UpdatesModule } from "./updates/updates.module";
+import { ExternalLibrariesModule } from "./external-libraries/external-libraries.module";
 import { CommonModule } from "./common/common.module";
 import { MetricsController } from "./common/observability/metrics.controller";
 import { MetricsService } from "./common/observability/metrics.service";
@@ -52,6 +53,7 @@ import { HealthController } from "./common/health.controller";
     PreviewsModule,
     StorageModule,
     UpdatesModule,
+    ExternalLibrariesModule,
     CommonModule,
   ],
   controllers: [HealthController, MetricsController],

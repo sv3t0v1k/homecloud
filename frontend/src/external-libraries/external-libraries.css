@@ -1,0 +1,14 @@
+.external-libraries{max-width:76rem;margin-inline:auto;padding:clamp(1rem,3vw,2.5rem);display:grid;gap:1.15rem}
+.external-libraries__head,.external-libraries__admin-row,.external-libraries__form,.external-libraries__crumbs,.external-libraries__actions{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap}
+.external-libraries__head{justify-content:space-between}
+.external-libraries__head h1,.external-libraries__admin h2{margin-block:0 .4rem}
+.external-libraries__eyebrow{letter-spacing:.13em;text-transform:uppercase;font-size:.74rem;opacity:.65}
+.external-libraries__list,.external-libraries__admin{border:1px solid currentColor;border-color:color-mix(in srgb,currentColor 18%,transparent);border-radius:1rem;padding:1rem;display:grid;gap:.55rem;min-width:0}
+.external-libraries__row{display:flex;gap:.7rem;align-items:center;text-align:left;width:100%;border:0;border-radius:.65rem;background:color-mix(in srgb,currentColor 6%,transparent);color:inherit;padding:.75rem;cursor:pointer}
+.external-libraries__row:not(:disabled):hover{background:color-mix(in srgb,currentColor 12%,transparent)}
+.external-libraries__row:disabled{opacity:.55;cursor:not-allowed}
+.external-libraries__row span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.external-libraries__row svg{flex:none}
+.external-libraries__form label,.external-libraries__policy label{display:grid;gap:.35rem}
+.external-libraries__policy{display:grid;gap:.65rem;max-width:38rem}
+.external-libraries__policy button{justify-self:start}

@@ -14,6 +14,7 @@ import { LiquidCloseButton } from './ui/LiquidCloseButton'
 import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
 import { InitialsAvatar } from './ui/InitialsAvatar'
+import { ExternalLibrariesPage } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
 import { SearchSessionProvider } from './files/useGlobalSearch'
@@ -32,6 +33,7 @@ function App() {
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="search" element={<GlobalSearchPage />} />
+            <Route path="libraries" element={<ExternalLibrariesPage />} />
             <Route path="preview/holidays" element={<HolidayPreviewPage />} />
           </Route>
         </Route>
@@ -266,6 +268,9 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
+        <Link className="button button--ghost liquid-topbar-button" aria-label="Внешние библиотеки" to="/files/libraries">
+          <Icon name="folder" /><span className="liquid-topbar-label">Библиотеки</span>
+        </Link>
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

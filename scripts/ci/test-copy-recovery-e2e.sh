@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 44
+    "SELECT count(*) FROM migrations;")" = 45
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1325,7 +1325,10 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "PublicFolderShowcase1792832600000");
+        assert.equal(row.name, "CreateExternalLibraries1792832700000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [showcase] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(showcase.name, "PublicFolderShowcase1792832600000");
         await db.undoLastMigration({ transaction: "all" });
         const [ssdFilename] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(ssdFilename.name, "FinalizeOwnerSsdFilename1792832500000");
@@ -1436,7 +1439,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 44
+    'SELECT count(*) FROM public.migrations')" = 45
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1458,7 +1461,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_44_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_45_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1486,7 +1489,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 44
+  "SELECT count(*) FROM migrations")" = 45
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

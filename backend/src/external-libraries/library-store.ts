@@ -3,46 +3,7 @@ import type { DataSource, EntityManager } from "typeorm";
 import { LibraryAccess, type LibraryFolderRule } from "./library-access";
 import type { LibrarySnapshot, LibrarySnapshotStore } from "./library-index";
 
-// Schema draft: not auto-migrated until Backup/Restore recognizes the exact catalog.
-export async function createLibraryTables(db: EntityManager): Promise<void> {
-  await db.query(`
-    CREATE TABLE external_libraries (
-      id uuid PRIMARY KEY,
-      name varchar(120) NOT NULL CHECK (length(name) > 0),
-      source_identity varchar(240) NOT NULL CHECK (length(source_identity) > 0),
-      revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
-      generation uuid
-    );
-    CREATE TABLE external_library_nodes (
-      library_id uuid NOT NULL REFERENCES external_libraries(id) ON DELETE CASCADE,
-      generation uuid NOT NULL,
-      path_key bytea NOT NULL CHECK (octet_length(path_key) = 32),
-      parent_key bytea NOT NULL CHECK (octet_length(parent_key) = 32),
-      node_path text[] NOT NULL CHECK (cardinality(node_path) > 0 AND array_ndims(node_path) = 1),
-      kind varchar(6) NOT NULL CHECK (kind IN ('file', 'folder')),
-      identity varchar(240) NOT NULL CHECK (length(identity) > 0),
-      bytes bigint CHECK (bytes >= 0),
-      CHECK ((kind = 'folder' AND bytes IS NULL) OR (kind = 'file' AND bytes IS NOT NULL)),
-      PRIMARY KEY (library_id, generation, path_key)
-    );
-    CREATE INDEX external_library_nodes_children_idx ON external_library_nodes
-      (library_id, generation, parent_key);
-    CREATE TABLE external_library_acl (
-      library_id uuid NOT NULL REFERENCES external_libraries(id) ON DELETE CASCADE,
-      path_key bytea NOT NULL CHECK (octet_length(path_key) = 32),
-      folder_identity varchar(240) NOT NULL CHECK (length(folder_identity) > 0),
-      read_mode varchar(6) CHECK (read_mode IN ('closed', 'all', 'users')),
-      read_users integer[],
-      upload_users integer[],
-      publish_users integer[],
-      CHECK ((read_mode IS NOT DISTINCT FROM 'users') = (read_users IS NOT NULL)),
-      CHECK (read_users IS NULL OR (0 < ALL(read_users) AND array_position(read_users, NULL) IS NULL)),
-      CHECK (upload_users IS NULL OR (0 < ALL(upload_users) AND array_position(upload_users, NULL) IS NULL)),
-      CHECK (publish_users IS NULL OR (0 < ALL(publish_users) AND array_position(publish_users, NULL) IS NULL)),
-      PRIMARY KEY (library_id, path_key)
-    );
-  `);
-}
+export { createExternalLibrarySchema as createLibraryTables } from "./library-schema-v1";
 
 export interface LibraryScanBaseline {
   readonly id: string;
@@ -50,7 +11,7 @@ export interface LibraryScanBaseline {
   readonly generation: string | null;
 }
 
-function pathKey(path: readonly string[]): string {
+export function libraryPathKey(path: readonly string[]): string {
   return createHash("sha256").update(JSON.stringify(path)).digest("hex");
 }
 
@@ -71,8 +32,8 @@ export class SqlLibrarySnapshotStore implements LibrarySnapshotStore {
       throw new Error("Library index exceeds entry budget");
     const rows = JSON.stringify(
       snapshot.entries.map((entry) => ({
-        path_key: pathKey(entry.path),
-        parent_key: pathKey(entry.path.slice(0, -1)),
+        path_key: libraryPathKey(entry.path),
+        parent_key: libraryPathKey(entry.path.slice(0, -1)),
         node_path: entry.path,
         kind: entry.kind,
         identity: entry.identity,
@@ -133,7 +94,7 @@ type ActiveFolderRow = {
 
 /** Compile one committed index + ACL snapshot. The caller must still verify the live disk before serving it. */
 export async function readLibraryAccess(
-  db: DataSource,
+  db: Pick<EntityManager, "query">,
   id: string,
 ): Promise<LibraryAccess | undefined> {
   const rows = await db.query<ActiveFolderRow[]>(
@@ -155,7 +116,7 @@ export async function readLibraryAccess(
              a.read_mode, a.read_users, a.upload_users
       FROM folders f LEFT JOIN external_library_acl a
         ON a.library_id = f.library_id AND a.path_key = f.path_key`,
-    [id, pathKey([])],
+    [id, libraryPathKey([])],
   );
   if (rows.length === 0) return undefined;
   return new LibraryAccess(
