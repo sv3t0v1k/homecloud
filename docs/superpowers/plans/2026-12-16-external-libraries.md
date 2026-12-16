@@ -12,7 +12,7 @@
 
 ## Global constraints and review focus
 
-- No changes to existing PRs, public sharing, uploads, quotas or backup ownership. Never write to the source. User identities come from authenticated sessions.
+- No changes to existing PRs or the semantics of existing managed-folder sharing, uploads, quotas or backup ownership. Never write to the source. User identities come from authenticated sessions.
 - No fallback directory, path supplied by API clients, hidden metadata in accessible parent listings, or reuse of an old grant for a replacement folder.
 - Do not attach outputs to public sharing, global search or previews in this slice. Alternate filesystems and NAS require separate acceptance.
 
@@ -36,7 +36,8 @@
 - [ ] Integrate limited upload staging, no-replace atomic publication inside the verified folder, audit receipt and index refresh. Two writes to the same name must not clobber and interrupted attempts cannot expose partial files. Test no room, invalid source, cancellation, revocation, conflict, failed index refresh and retry with provenance.
 - [ ] Add a folder permission editor and upload entry point only when current service capabilities and grant allow it. Run real end-to-end admission, publishing, update and recovery on VM100; qualify read-only and upload-enabled installations separately.
 
-### 5. Public-share compatibility (acceptance, not permission to enable guest access)
-- [ ] Compare the existing managed-folder public links with this branch: no-account upload when explicitly enabled on the existing link, read-only link, password, expiry and revocation. Test browser HTTP with no authenticated account and use a disposable target: first round of three existing HTTP suites passed 14/14 before the new storage was wired.
-- [ ] Ensure external folder IDs cannot be used to create or resolve legacy public-folder shares, directly or indirectly, while external public sharing is disabled. User membership and inherited upload rights never authorize a guest. Recheck after the actual external endpoints and DB are connected.
-- [ ] If the owner explicitly approves public links for external folders, expand the design before implementation: dedicated link target bound to registering volume/real folder, separate read and deposit capabilities, no listing/metadata in upload-only mode, opt-in anonymous scope at the link, secure limits and no-clobber publication. Acceptance: password, revoked/expired link, mount offline/replaced, cancelled/partial upload, no-account upload once to exactly the selected folder and no listing for drop-only links. Test on VM100, never with actual customer files.
+### 5. Public-share compatibility and approved external guest links
+- [ ] Compare existing managed-folder links with this branch: no-account upload when explicitly enabled, read-only link, password, expiry and revocation. Test browser HTTP with no authenticated account and use a disposable target: three existing HTTP suites passed 14/14 before the new storage was wired.
+- [ ] Implement a distinct external guest link policy in `backend/src/external-libraries/library-guest-access.ts`: opt-in read/deposit capabilities and bound enrolled target identity. Legacy link targets stay disjoint. Password, expiry, revocation and mount replacement are enforced before sensitive response and again at finalization when appropriate.
+- [ ] Integrate external link administration and public viewer/deposit UI. Deposit is allowed only in the selected folder and must not reveal other files in deposit-only mode. Apply separate rate/size/volume guards and use the no-clobber publisher. Verify behavior in VM100 on a disposable disk: missing account, separate modes and both together, closed child branch, invalid credentials, target offline or replaced, partial/retried submission, expiry and revoke during upload. Confirm original checksums, and rerun all managed-link regressions.
+- [ ] Verify share stability for managed in-place rename and move, and that leaving a folder share removes visibility through its parent link. Moving across internal/external storage is not implemented as part of this acceptance; never rebind an old link to a copy or bypass target policy.
