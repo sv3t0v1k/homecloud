@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { NotFoundException } from "@nestjs/common";
+import { ConflictException, NotFoundException } from "@nestjs/common";
 import type { Request } from "express";
 import { DataSource } from "typeorm";
 import {
@@ -86,7 +86,7 @@ postgres("external account upload transaction", () => {
             );
           }
           return commit(
-            { bytes: size, sha256: "d".repeat(64), inode: "1:2:3" },
+            { bytes: size, sha256: createHash("sha256").update(Buffer.concat(chunks)).digest("hex"), inode: "1:2:3" },
             () => {
               publications++;
               return true;
@@ -102,14 +102,14 @@ postgres("external account upload transaction", () => {
       await db.destroy();
     }
   });
-  function upload(requestId: string): Request {
+  function upload(requestId: string, body = "hello"): Request {
     const headers: Record<string, string> = {
       "content-type": "application/octet-stream",
       "content-length": "5",
       "x-upload-name": "original.txt",
       "x-upload-request": requestId,
     };
-    return Object.assign(Readable.from([Buffer.from("hello")]), {
+    return Object.assign(Readable.from([Buffer.from(body)]), {
       get: (name: string) => headers[name],
       complete: true,
     }) as unknown as Request;
@@ -123,6 +123,8 @@ postgres("external account upload transaction", () => {
     await expect(
       uploads.account(actor, id, root, upload(operation)),
     ).resolves.toMatchObject({ received: true });
+    await expect(uploads.account(actor, id, root, upload(operation, "world")))
+      .rejects.toBeInstanceOf(ConflictException);
     expect(publications).toBe(1);
     expect(
       await db.query(

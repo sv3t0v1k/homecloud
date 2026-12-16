@@ -19,19 +19,21 @@ import {
   type DeliveryTarget,
 } from "./library-delivery-target";
 import { externalLibraryId } from "./library-navigation";
-import { externalUploadMaxBytes } from "./library-publish-stream";
+import { collectExternalUpload, externalUploadMaxBytes } from "./library-publish-stream";
 import { externalUploadName } from "./library-publisher";
 
 type UploadPrincipal = {
   target: DeliveryTarget;
   principal: string;
   guest: boolean;
+  beforeNewCapture?: (requestId: string) => Promise<void>;
 };
 type Authorizer = (manager: EntityManager) => Promise<UploadPrincipal>;
 type Journal = {
   state: string;
   principal: string;
   bytes: string;
+  body_sha256: string | null;
   original_name: string;
   output_name: string;
   folder: string;
@@ -134,7 +136,7 @@ export class ExternalLibraryUploadsService {
         if (!this.libraries.writerEnabled(owner.target.sourceIdentity))
           throw new ServiceUnavailableException("External upload unavailable");
         const [prior] = await manager.query<Journal[]>(
-          `SELECT state,principal,bytes,original_name,output_name,folder_identity,encode(folder_key,'hex') AS folder
+          `SELECT state,principal,bytes,body_sha256,original_name,output_name,folder_identity,encode(folder_key,'hex') AS folder
            FROM external_library_uploads WHERE library_id=$1::uuid AND request_id=$2::uuid`,
           [owner.target.libraryId, input.id],
         );
@@ -183,12 +185,7 @@ export class ExternalLibraryUploadsService {
         );
         return { owner, output };
       });
-      if (admission.prior) {
-        req.resume();
-        return { received: true, indexed: false };
-      }
-      reserved = admission.owner;
-      const { target, principal, guest } = reserved;
+      const { target, principal, guest } = admission.owner;
       const verify = (active: UploadPrincipal) => {
         if (
           active.principal !== principal ||
@@ -196,8 +193,31 @@ export class ExternalLibraryUploadsService {
         )
           throw new ConflictException("External library changed during upload");
       };
+      if (admission.prior) {
+        let digest: string;
+        try {
+          const receipt = await collectExternalUpload(
+            req,
+            { append: async () => {} },
+            input.bytes,
+            controller.signal,
+          );
+          digest = receipt.sha256;
+        } catch {
+          throw new BadRequestException("Invalid upload body");
+        }
+        if (digest !== admission.prior.body_sha256)
+          throw new ConflictException("This upload request already exists");
+        await this.db.transaction(async (manager) => {
+          verify(await authorize(manager));
+        });
+        return { received: true, indexed: false };
+      }
+      reserved = admission.owner;
       let durable: boolean;
       try {
+        await reserved.beforeNewCapture?.(input.id);
+        controller.signal.throwIfAborted();
         durable = await this.libraries
           .writer(target.sourceIdentity)
           .stage(
