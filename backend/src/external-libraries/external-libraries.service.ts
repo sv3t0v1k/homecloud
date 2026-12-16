@@ -9,7 +9,7 @@ import {
   ServiceUnavailableException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { DataSource } from "typeorm";
+import { DataSource, type EntityManager } from "typeorm";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { hasActiveAuthFamily } from "../auth/auth-family";
 import {
@@ -464,23 +464,30 @@ export class ExternalLibrariesService {
     return { saved: true };
   }
 
-  async openDownload(
-    actor: UserInfo,
-    id: string,
+  openDownload(actor: UserInfo, id: string, target: string) {
+    return this.openAuthorizedDownload(target, () => ({ actor, id }));
+  }
+
+  async openAuthorizedDownload(
     target: string,
-    scopeRoot?: string,
+    authorize: (
+      manager: EntityManager,
+    ) =>
+      | { actor: UserInfo; id: string; scopeRoot?: string }
+      | Promise<{ actor: UserInfo; id: string; scopeRoot?: string }>,
   ): Promise<{
     name: string;
     size: number;
     identity: string;
     lease: ExternalReadLease;
   }> {
-    requireLibraryId(id);
     requireFolderKey(target);
     if (!this.sources.size) throw new NotFoundException();
     let lease: ExternalReadLease | undefined;
     try {
       return await this.db.transaction("REPEATABLE READ", async (manager) => {
+        const { actor, id, scopeRoot } = await authorize(manager);
+        requireLibraryId(id);
         const actorRows = await manager.query<unknown[]>(
           'SELECT id FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2',
           [actor.userId, actor.sessionVersion],

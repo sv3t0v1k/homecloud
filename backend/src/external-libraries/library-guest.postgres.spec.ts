@@ -148,6 +148,21 @@ postgres("external guest links backed by PostgreSQL", () => {
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 
+  it("lists a normal guest folder using a single repeatable-read transaction", async () => {
+    const link = await create(true, false);
+    const transactions = jest.spyOn(db, "transaction");
+    try {
+      const result = await guest.entries(link.token, undefined, undefined, 0);
+      expect(result.entries.map((entry) => entry.name)).toEqual([
+        "Document.pdf",
+      ]);
+      expect(transactions).toHaveBeenCalledTimes(1);
+      expect(transactions.mock.calls[0]?.[0]).toBe("REPEATABLE READ");
+    } finally {
+      transactions.mockRestore();
+    }
+  });
+
   it("withdraws a live link when its creator loses publication permission or explicitly revokes it", async () => {
     const link = await create(true, true);
     await db.query(

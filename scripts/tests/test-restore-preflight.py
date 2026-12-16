@@ -78,7 +78,7 @@ class RestorePreflight(unittest.TestCase):
                     legacy_copy=False, legacy_admin=False, legacy_session=False,
                     legacy_preview=False, legacy_viewer=False, legacy_bound_viewer=False,
                     missing_ssd_migration=False,
-                    preview_catalog_fail=False, viewer_reset_fail=False):
+                    preview_catalog_fail=False, viewer_reset_fail=False, external_reset_fail=False):
         if tables is None:
             tables = PREVIEW if legacy_preview else VIEWER if legacy_viewer or legacy_bound_viewer else CURRENT
         source = (ROOT / 'scripts/restore.sh').read_text()
@@ -104,6 +104,7 @@ class RestorePreflight(unittest.TestCase):
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
                        TEST_VIEWER_RESET_FAIL=str(int(viewer_reset_fail)),
+                       TEST_EXTERNAL_RESET_FAIL=str(int(external_reset_fail)),
                        TEST_INITIAL_MIGRATIONS=inventory(
                            COPY_MIGRATIONS if legacy_copy else
                            ADMIN_MIGRATIONS if legacy_admin else
@@ -179,6 +180,8 @@ docker() {
         *"SELECT NOT EXISTS (SELECT 1 FROM public.viewer_capabilities)"*) printf 't\n' ;;
         *'UPDATE public.refresh_tokens SET "authFamilyId" = NULL'*)
           if [ "$TEST_VIEWER_RESET_FAIL" = 1 ]; then printf 'f\n'; else printf 't\n'; fi ;;
+        *"UPDATE public.external_library_links SET revoked_at"*)
+          if [ "$TEST_EXTERNAL_RESET_FAIL" = 1 ]; then printf 'f\n'; else printf 't\n'; fi ;;
         *"SELECT count(*) FROM users"*) printf '0\n' ;;
         *) local sql; sql=$(cat)
            if [[ "$sql" == *'DO $recovery_pending$'* ]]; then
@@ -293,6 +296,18 @@ docker() {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Viewer authorization families must be cleared', result.stderr)
         self.assert_no_production_changes(calls)
+
+    def test_external_delivery_reset_is_required_before_production(self):
+        result, calls = self.run_fixture(external_reset_fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('External library delivery must be disabled', result.stderr)
+        self.assert_no_production_changes(calls)
+
+    def test_external_delivery_reset_precedes_restore_completion(self):
+        source = (ROOT / 'scripts/restore.sh').read_text()
+        fenced = source[source.index('log "  Migrations: OK"'):]
+        self.assertLess(fenced.index('disable_restored_external_delivery'),
+                        fenced.index('complete "$RESTORE_TOKEN"'))
 
     def test_current_missing_required_columns_blocks_before_production(self):
         result, calls = self.run_fixture(columns_fail=True)

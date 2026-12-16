@@ -1,4 +1,4 @@
-import type { DataSource } from "typeorm";
+import type { DataSource, EntityManager } from "typeorm";
 import { libraryPathKey, readLibraryAccess } from "./library-store";
 
 const rootKey = libraryPathKey([]);
@@ -30,6 +30,28 @@ export async function readNavigation(
   limit = 100,
   scopeRoot?: string,
 ): Promise<LibraryNavigation | undefined> {
+  return db.transaction("REPEATABLE READ", (manager) =>
+    readNavigationSnapshot(
+      manager,
+      id,
+      userId,
+      parent,
+      offset,
+      limit,
+      scopeRoot,
+    ),
+  );
+}
+
+export async function readNavigationSnapshot(
+  manager: EntityManager,
+  id: string,
+  userId: string,
+  parent: string | null,
+  offset = 0,
+  limit = 100,
+  scopeRoot?: string,
+): Promise<LibraryNavigation | undefined> {
   if (
     !externalLibraryId.test(id) ||
     (parent !== null && !folderKey.test(parent)) ||
@@ -43,36 +65,35 @@ export async function readNavigation(
   )
     return undefined;
 
-  return db.transaction("REPEATABLE READ", async (manager) => {
-    const access = await readLibraryAccess(manager, id);
-    if (!access || (parent !== null && !access.canRead(parent, userId)))
-      return undefined;
+  const access = await readLibraryAccess(manager, id);
+  if (!access || (parent !== null && !access.canRead(parent, userId)))
+    return undefined;
 
-    if (
-      scopeRoot !== undefined &&
-      (parent === null || !access.canPublishInside(scopeRoot, parent, userId))
-    )
-      return undefined;
+  if (
+    scopeRoot !== undefined &&
+    (parent === null || !access.canPublishInside(scopeRoot, parent, userId))
+  )
+    return undefined;
 
-    const visibleFolders =
-      parent === null
-        ? access.entryPoints(userId)
-        : access.visibleChildren(parent, userId);
-    const guestVisibleFolders =
-      scopeRoot === undefined
-        ? visibleFolders
-        : visibleFolders.filter((child) =>
-            access.canPublishInside(scopeRoot, child, userId),
-          );
-    if (parent === null && visibleFolders.length === 0) return undefined;
-    const rootVisible = visibleFolders.includes(rootKey);
-    const [library] = await manager.query<{ name: string }[]>(
-      "SELECT name FROM external_libraries WHERE id = $1::uuid",
-      [id],
-    );
-    if (!library) return undefined;
-    const entries = await manager.query<LibraryNavigationEntry[]>(
-      `WITH visited AS (
+  const visibleFolders =
+    parent === null
+      ? access.entryPoints(userId)
+      : access.visibleChildren(parent, userId);
+  const guestVisibleFolders =
+    scopeRoot === undefined
+      ? visibleFolders
+      : visibleFolders.filter((child) =>
+          access.canPublishInside(scopeRoot, child, userId),
+        );
+  if (parent === null && visibleFolders.length === 0) return undefined;
+  const rootVisible = visibleFolders.includes(rootKey);
+  const [library] = await manager.query<{ name: string }[]>(
+    "SELECT name FROM external_libraries WHERE id = $1::uuid",
+    [id],
+  );
+  if (!library) return undefined;
+  const entries = await manager.query<LibraryNavigationEntry[]>(
+    `WITH visited AS (
          SELECT encode(n.path_key, 'hex') AS id,
                 n.node_path[cardinality(n.node_path)] AS name, n.kind, n.bytes::text AS bytes
          FROM external_library_nodes n JOIN external_libraries l
@@ -84,23 +105,22 @@ export async function readNavigation(
          UNION ALL
          SELECT $4, $5, 'folder', NULL WHERE $6::boolean
        ) SELECT * FROM visited ORDER BY kind DESC, name COLLATE "C", id LIMIT $7 OFFSET $8`,
-      [
-        id,
-        parent,
-        guestVisibleFolders,
-        rootKey,
-        library.name,
-        rootVisible,
-        limit + 1,
-        offset,
-      ],
-    );
-    return {
-      name: library.name,
-      canUpload: parent !== null && access.canUpload(parent, userId),
-      canPublish: parent !== null && access.canPublish(parent, userId),
-      entries: entries.slice(0, limit),
-      nextOffset: entries.length > limit ? offset + limit : null,
-    };
-  });
+    [
+      id,
+      parent,
+      guestVisibleFolders,
+      rootKey,
+      library.name,
+      rootVisible,
+      limit + 1,
+      offset,
+    ],
+  );
+  return {
+    name: library.name,
+    canUpload: parent !== null && access.canUpload(parent, userId),
+    canPublish: parent !== null && access.canPublish(parent, userId),
+    entries: entries.slice(0, limit),
+    nextOffset: entries.length > limit ? offset + limit : null,
+  };
 }

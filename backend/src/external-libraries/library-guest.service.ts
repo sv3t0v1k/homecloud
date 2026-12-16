@@ -21,7 +21,10 @@ import type { UserInfo } from "../auth/jwt.strategy";
 import { ExternalLibrariesService } from "./external-libraries.service";
 import { decideGuestLibraryAccess } from "./library-guest-access";
 import { resolveDeliveryTarget } from "./library-delivery-target";
-import { externalLibraryId, readNavigation } from "./library-navigation";
+import {
+  externalLibraryId,
+  readNavigationSnapshot,
+} from "./library-navigation";
 import { ExternalLibraryUploadsService } from "./library-uploads.service";
 
 export const externalGuestToken = /^[a-f0-9]{64}$/;
@@ -178,7 +181,7 @@ export class ExternalLibraryGuestService {
   }
 
   async discover(token: string, proof: string | undefined) {
-    return this.db.transaction(async (manager) => {
+    return this.db.transaction("REPEATABLE READ", async (manager) => {
       const link = await this.load(manager, token);
       this.checkProof(link, proof);
       const { target, access } = await resolveDeliveryTarget(
@@ -232,36 +235,49 @@ export class ExternalLibraryGuestService {
   ) {
     if (parent !== undefined && !pathKey.test(parent))
       throw new NotFoundException();
-    const grant = await this.db.transaction((manager) =>
-      this.authorize(manager, token, proof, "read", parent, false),
-    );
-    const list = await readNavigation(
-      this.db,
-      grant.link.library_id,
-      String(grant.actor.userId),
-      parent ?? grant.link.folder,
-      offset,
-      100,
-      grant.link.folder,
-    );
-    if (!list) throw new NotFoundException();
-    return {
-      name: list.name,
-      entries: list.entries,
-      nextOffset: list.nextOffset,
-    };
+    return this.db.transaction("REPEATABLE READ", async (manager) => {
+      const grant = await this.authorize(
+        manager,
+        token,
+        proof,
+        "read",
+        parent,
+        false,
+      );
+      const list = await readNavigationSnapshot(
+        manager,
+        grant.link.library_id,
+        String(grant.actor.userId),
+        parent ?? grant.link.folder,
+        offset,
+        100,
+        grant.link.folder,
+      );
+      if (!list) throw new NotFoundException();
+      return {
+        name: list.name,
+        entries: list.entries,
+        nextOffset: list.nextOffset,
+      };
+    });
   }
 
   async download(token: string, proof: string | undefined, file: string) {
-    const grant = await this.db.transaction((manager) =>
-      this.authorize(manager, token, proof, "read", undefined, false),
-    );
-    return this.libraries.openDownload(
-      grant.actor,
-      grant.link.library_id,
-      file,
-      grant.link.folder,
-    );
+    return this.libraries.openAuthorizedDownload(file, async (manager) => {
+      const grant = await this.authorize(
+        manager,
+        token,
+        proof,
+        "read",
+        undefined,
+        false,
+      );
+      return {
+        actor: grant.actor,
+        id: grant.link.library_id,
+        scopeRoot: grant.link.folder,
+      };
+    });
   }
 
   upload(token: string, proof: string | undefined, req: Request) {
