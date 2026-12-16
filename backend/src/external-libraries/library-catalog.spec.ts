@@ -26,6 +26,13 @@ describe("operator enrollment of external libraries", () => {
     expect(first?.identity).not.toBe(later?.identity);
   });
 
+  it("can enroll XFS when the real mount and inode identity are available", () => {
+    const source = parseExternalSources(
+      JSON.stringify([{ ...entry, filesystemType: "xfs" }]),
+    ).get("archive");
+    expect(source?.binding.expectedMount.filesystemType).toBe("xfs");
+  });
+
   it.each(
     [
       [{ ...entry, root: "/storage" }],

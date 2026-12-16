@@ -30,9 +30,9 @@ def approved_mount(path, mountinfo):
     if len(matches) != 1 or any(item[0].startswith(point + "/") for item in items):
         raise ValueError("A single mount without child mounts is required")
     _, fsroot, kind, source, options, super_options = matches[0]
-    if kind != "ext4" or not source.startswith("/dev/"):
-        raise ValueError("Only a local ext4 mount can be enrolled")
-    return fsroot, source, "ro" in options or "ro" in super_options
+    if kind not in ("ext4", "xfs") or not source.startswith("/dev/"):
+        raise ValueError("Only a local ext4 or XFS mount can be enrolled")
+    return fsroot, source, kind, "ro" in options or "ro" in super_options
 
 
 def birthday_ns(value):
@@ -61,13 +61,13 @@ def plan(sources, writers, mountinfo=None):
     for spec in sources:
         key, mark, expected_uuid = spec.partition("=")
         if mark != "=" or not KEY.fullmatch(key) or not UUID.fullmatch(expected_uuid) or key in used:
-            raise ValueError("Expected distinct key=ext4-UUID entries")
+            raise ValueError("Expected distinct key=filesystem-UUID entries")
         used.add(key)
         path = BASE / key
         metadata = path.lstat()
         if path.resolve(strict=True) != path or not stat.S_ISDIR(metadata.st_mode):
             raise ValueError("Expected a canonical operator mount directory")
-        fsroot, source, readonly = approved_mount(path, mountinfo)
+        fsroot, source, kind, readonly = approved_mount(path, mountinfo)
         uuid = cli_text(["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(path)])
         if uuid.casefold() != expected_uuid.casefold():
             raise ValueError("Mounted filesystem UUID differs from approval")
@@ -79,7 +79,7 @@ def plan(sources, writers, mountinfo=None):
             raise ValueError("Mount changed during enrollment")
         root = "/external-libraries/" + key
         entries.append(dict(key=key, root=root, source=source, filesystemRoot=fsroot,
-                            filesystemType="ext4", device=str(metadata.st_dev),
+                            filesystemType=kind, device=str(metadata.st_dev),
                             inode=str(inode), birthtimeNs=str(birth)))
         mounts.append(bind(path, root, True))
         if key in writers:

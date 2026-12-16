@@ -79,7 +79,7 @@ export function parseExternalSources(
       !source.startsWith("/dev/") ||
       posix.normalize(source) !== source ||
       posix.resolve(filesystemRoot) !== filesystemRoot ||
-      filesystemType !== "ext4"
+      !["ext4", "xfs"].includes(filesystemType)
     )
       invalid();
     const dev = integer(item.device);
