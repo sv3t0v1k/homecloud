@@ -7,6 +7,7 @@ export interface LibraryFolderPolicy {
   readonly id: string;
   readonly parentId: string | null;
   readonly rule?: LibraryFolderRule;
+  readonly uploadUserIds?: readonly string[];
   readonly suspended?: boolean;
 }
 
@@ -29,6 +30,7 @@ export class LibraryAccess {
   private readonly folders = new Map<string, string | null>();
   private readonly children = new Map<string, string[]>();
   private readonly effective = new Map<string, EffectiveRule>();
+  private readonly uploaders = new Map<string, ReadonlySet<string>>();
 
   constructor(policies: readonly LibraryFolderPolicy[]) {
     const byId = new Map<string, LibraryFolderPolicy>();
@@ -38,6 +40,9 @@ export class LibraryAccess {
         throw new Error("Invalid library folder ID");
       byId.set(policy.id, policy);
       this.folders.set(policy.id, policy.parentId);
+      if (policy.uploadUserIds?.length) {
+        this.uploaders.set(policy.id, new Set(policy.uploadUserIds));
+      }
       if (policy.parentId === null) {
         if (root !== null) throw new Error("Multiple external library roots");
         root = policy.id;
@@ -76,6 +81,15 @@ export class LibraryAccess {
     const readers = this.effective.get(folderId)?.readers;
     if (readers === undefined || readers === "closed") return false;
     return readers === "all" || readers.has(userId);
+  }
+
+  /** Authorization only; admission must separately verify source and write capability. */
+  canUpload(folderId: string, userId: string | null): boolean {
+    return (
+      userId !== null &&
+      this.canRead(folderId, userId) &&
+      this.uploaders.get(folderId)?.has(userId) === true
+    );
   }
 
   visibleChildren(folderId: string, userId: string | null): string[] {
