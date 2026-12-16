@@ -1269,6 +1269,9 @@ echo "PREVIEW_SCHEMA_SEMANTIC_NEGATIVE_CONTROLS_PASS: 10/10"
 
 echo "=== MIGRATION INVENTORY NEWLINE FORGERY ==="
 
+MIGRATION_ROWS_BEFORE=$(validator_sql -c 'SELECT count(*) FROM public.migrations')
+[[ "$MIGRATION_ROWS_BEFORE" =~ ^[1-9][0-9]*$ ]]
+
 # Одна физическая запись не должна имитировать
 # две строки прежнего текстового inventory.
 PREVIEW_MIGRATION_ID=$(validator_sql -c 'SELECT id FROM public.migrations WHERE timestamp=1792831800000')
@@ -1286,7 +1289,7 @@ validator_sql -c "
 " >/dev/null
 
 test "$(validator_sql -c \
-  'SELECT count(*) FROM public.migrations')" = 43
+  'SELECT count(*) FROM public.migrations')" = "$((MIGRATION_ROWS_BEFORE - 1))"
 
 validator_refuses historical \
   "Schema migration set differs from confirmed inventory"
@@ -1304,6 +1307,7 @@ validator_sql -c "
   COMMIT;
 " >/dev/null
 
+test "$(validator_sql -c 'SELECT count(*) FROM public.migrations')" = "$MIGRATION_ROWS_BEFORE"
 validate_restored_database current
 
 echo "MIGRATION_INVENTORY_NEWLINE_FORGERY_REJECTED"
