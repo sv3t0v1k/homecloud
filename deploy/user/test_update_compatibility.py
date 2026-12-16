@@ -327,5 +327,92 @@ class UploadComposeCompatibilityTests(unittest.TestCase):
                 installed_lock=self.installed_lock, candidate_lock=self.candidate_lock)
 
 
+class ExternalComposeCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        UploadComposeCompatibilityTests.setUp(self)
+        self.before = copy.deepcopy(self.candidate)
+        self.external = {'environment': {
+            'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES': '[{"key":"archive","root":"/external-libraries/archive"}]',
+            'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS': 'archive',
+            'HOMECLOUD_EXTERNAL_LINK_REGISTRY': '{"device":"123","inode":"2","birthtimeNs":"300"}',
+        }, 'volumes': [
+            bind('/mnt/homecloud-external/archive', '/external-libraries/archive', True),
+            bind('/mnt/homecloud-external/archive', '/external-deposits/archive'),
+            bind('/mnt/homecloud-guest-registry', '/external-link-registry'),
+        ]}
+        backend = self.candidate['services']['backend']
+        backend['environment'].update(self.external['environment'])
+        backend['volumes'].extend(copy.deepcopy(self.external['volumes']))
+
+    def check(self):
+        candidate = compatibility.without_qualified_external(self.candidate, self.external)
+        return compatibility.check_upload_compose(
+            self.installed, candidate, upload_backend=self.expected,
+            installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
+            installed_lock=self.installed_lock, candidate_lock=self.candidate_lock)
+
+    def test_external_only_removal_and_ssd(self):
+        original = copy.deepcopy(self.candidate)
+        self.assertEqual(compatibility.without_qualified_external(self.candidate, self.external), self.before)
+        self.assertEqual(self.check(), self.refs)
+        self.assertEqual(self.candidate, original)
+        self.assertIs(compatibility.without_qualified_external(self.before, None), self.before)
+        self.candidate['services']['backend']['volumes'][-1].pop('read_only')
+        self.assertEqual(self.check(), self.refs)
+
+    def test_invalid_external_projection(self):
+        original = copy.deepcopy(self.candidate)
+        for edit in (
+            lambda project, backend: backend['volumes'].pop(),
+            lambda project, backend: backend['volumes'][-1]['bind'].update(create_host_path=True),
+            lambda project, backend: backend['volumes'][-3].update(read_only=False),
+            lambda project, backend: backend['volumes'].append(copy.deepcopy(backend['volumes'][-1])),
+            lambda project, backend: backend['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_UNKNOWN='x'),
+            lambda project, backend: project['services']['db']['environment'].update(self.external['environment']),
+        ):
+            with self.subTest(edit=edit):
+                self.candidate = copy.deepcopy(original)
+                edit(self.candidate, self.candidate['services']['backend'])
+                with self.assertRaisesRegex(compatibility.Incompatible, 'EXTERNAL_LIBRARY_COMPOSE_CONTRACT_CHANGED'):
+                    compatibility.without_qualified_external(self.candidate, self.external)
+
+    def test_mount_namespaces_and_aliases_reserved_even_without_profile(self):
+        for origin, target in (
+            ('/data', '/external-libraries'),
+            ('/data', '/external-libraries/unknown'),
+            ('/data', '/external-link-registry/child'),
+            ('/mnt/homecloud-external/archive/child', '/alias'),
+            ('/mnt', '/alias'),
+            ('/mnt/homecloud-guest-registry', '/alias'),
+        ):
+            with self.subTest(origin=origin, target=target):
+                project = copy.deepcopy(self.before)
+                project['services']['frontend'].setdefault('volumes', []).append(bind(origin, target))
+                with self.assertRaisesRegex(compatibility.Incompatible, 'EXTERNAL_LIBRARY_COMPOSE_CONTRACT_CHANGED'):
+                    compatibility.without_qualified_external(project, None)
+
+    def test_malformed_expected_contract_is_rejected(self):
+        for edit in (
+            lambda expected: expected['volumes'][0].update(source='/mnt/unapproved/archive'),
+            lambda expected: expected['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_WRITERS='unknown'),
+            lambda expected: expected['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_SOURCES='not JSON'),
+        ):
+            bad = copy.deepcopy(self.external)
+            edit(bad)
+            with self.assertRaisesRegex(compatibility.Incompatible, 'EXTERNAL_LIBRARY_COMPOSE_CONTRACT_CHANGED'):
+                compatibility.without_qualified_external(self.candidate, bad)
+
+    def test_existing_off_contract(self):
+        old, old_lock, _ = rendered(OLD_ROOT, 'a')
+        new, new_lock, refs = rendered(NEW_ROOT, 'b')
+        backend = new['services']['backend']
+        backend['environment'].update(self.external['environment'])
+        backend['volumes'].extend(copy.deepcopy(self.external['volumes']))
+        self.assertEqual(compatibility.check_compose(old,
+            compatibility.without_qualified_external(new, self.external),
+            installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
+            installed_lock=old_lock, candidate_lock=new_lock), refs)
+
+
 if __name__ == '__main__':
     unittest.main()
