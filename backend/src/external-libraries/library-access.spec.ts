@@ -1,13 +1,18 @@
 import { LibraryAccess } from "./library-access";
 
 describe("external library folder access", () => {
-  const ordinaryTree = () => new LibraryAccess([
-    { id: "archive", parentId: null, rule: { kind: "all" } },
-    { id: "photos", parentId: "archive" },
-    { id: "contracts", parentId: "archive", rule: { kind: "users", userIds: ["maria"] } },
-    { id: "2026", parentId: "contracts" },
-    { id: "drafts", parentId: "archive", rule: { kind: "closed" } },
-  ]);
+  const ordinaryTree = () =>
+    new LibraryAccess([
+      { id: "archive", parentId: null, rule: { kind: "all" } },
+      { id: "photos", parentId: "archive" },
+      {
+        id: "contracts",
+        parentId: "archive",
+        rule: { kind: "users", userIds: ["maria"] },
+      },
+      { id: "2026", parentId: "contracts" },
+      { id: "drafts", parentId: "archive", rule: { kind: "closed" } },
+    ]);
 
   it("defaults to closed without an explicit rule", () => {
     const access = new LibraryAccess([{ id: "root", parentId: null }]);
@@ -22,7 +27,10 @@ describe("external library folder access", () => {
   it("lets a private rule override an open parent without exposing private sibling IDs", () => {
     const access = ordinaryTree();
     expect(access.visibleChildren("archive", "ivan")).toEqual(["photos"]);
-    expect(access.visibleChildren("archive", "maria")).toEqual(["photos", "contracts"]);
+    expect(access.visibleChildren("archive", "maria")).toEqual([
+      "photos",
+      "contracts",
+    ]);
     expect(access.canRead("2026", "maria")).toBe(true);
     expect(access.canRead("2026", "ivan")).toBe(false);
   });
@@ -31,7 +39,11 @@ describe("external library folder access", () => {
     const access = new LibraryAccess([
       { id: "private", parentId: null },
       { id: "neighbor", parentId: "private" },
-      { id: "selected", parentId: "private", rule: { kind: "users", userIds: ["maria"] } },
+      {
+        id: "selected",
+        parentId: "private",
+        rule: { kind: "users", userIds: ["maria"] },
+      },
       { id: "child", parentId: "selected" },
     ]);
     expect(access.entryPoints("maria")).toEqual(["selected"]);
@@ -52,12 +64,22 @@ describe("external library folder access", () => {
   });
 
   it("rejects incomplete or inconsistent snapshots", () => {
-    expect(() => new LibraryAccess([{ id: "orphan", parentId: "missing" }])).toThrow();
-    expect(() => new LibraryAccess([
-      { id: "a", parentId: "b" }, { id: "b", parentId: "a" },
-    ])).toThrow();
-    expect(() => new LibraryAccess([
-      { id: "same", parentId: null }, { id: "same", parentId: null },
-    ])).toThrow();
+    expect(
+      () => new LibraryAccess([{ id: "orphan", parentId: "missing" }]),
+    ).toThrow();
+    expect(
+      () =>
+        new LibraryAccess([
+          { id: "a", parentId: "b" },
+          { id: "b", parentId: "a" },
+        ]),
+    ).toThrow();
+    expect(
+      () =>
+        new LibraryAccess([
+          { id: "same", parentId: null },
+          { id: "same", parentId: null },
+        ]),
+    ).toThrow();
   });
 });

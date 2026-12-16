@@ -34,7 +34,8 @@ export class LibraryAccess {
     const byId = new Map<string, LibraryFolderPolicy>();
     let root: string | null = null;
     for (const policy of policies) {
-      if (!policy.id || byId.has(policy.id)) throw new Error("Invalid library folder ID");
+      if (!policy.id || byId.has(policy.id))
+        throw new Error("Invalid library folder ID");
       byId.set(policy.id, policy);
       this.folders.set(policy.id, policy.parentId);
       if (policy.parentId === null) {
@@ -42,7 +43,8 @@ export class LibraryAccess {
         root = policy.id;
       } else {
         const siblings = this.children.get(policy.parentId) ?? [];
-        if (!this.children.has(policy.parentId)) this.children.set(policy.parentId, siblings);
+        if (!this.children.has(policy.parentId))
+          this.children.set(policy.parentId, siblings);
         siblings.push(policy.id);
       }
     }
@@ -52,17 +54,21 @@ export class LibraryAccess {
     for (let cursor = 0; cursor < queue.length; cursor++) {
       const id = queue[cursor]!;
       const policy = byId.get(id)!;
-      const parent = policy.parentId === null ? undefined : this.effective.get(policy.parentId);
+      const parent =
+        policy.parentId === null
+          ? undefined
+          : this.effective.get(policy.parentId);
       const suspended = parent?.suspended === true || policy.suspended === true;
       const readers = suspended
         ? "closed"
         : policy.rule === undefined
-          ? parent?.readers ?? "closed"
+          ? (parent?.readers ?? "closed")
           : readersFor(policy.rule);
       this.effective.set(id, { suspended, readers });
       for (const child of this.children.get(id) ?? []) queue.push(child);
     }
-    if (this.effective.size !== byId.size) throw new Error("Disconnected library folder tree");
+    if (this.effective.size !== byId.size)
+      throw new Error("Disconnected library folder tree");
   }
 
   canRead(folderId: string, userId: string | null): boolean {
@@ -74,14 +80,19 @@ export class LibraryAccess {
 
   visibleChildren(folderId: string, userId: string | null): string[] {
     if (!this.canRead(folderId, userId)) return [];
-    return (this.children.get(folderId) ?? []).filter((id) => this.canRead(id, userId));
+    return (this.children.get(folderId) ?? []).filter((id) =>
+      this.canRead(id, userId),
+    );
   }
 
   entryPoints(userId: string | null): string[] {
     if (!userId) return [];
     const result: string[] = [];
     for (const [id, parentId] of this.folders) {
-      if (this.canRead(id, userId) && (parentId === null || !this.canRead(parentId, userId))) {
+      if (
+        this.canRead(id, userId) &&
+        (parentId === null || !this.canRead(parentId, userId))
+      ) {
         result.push(id);
       }
     }

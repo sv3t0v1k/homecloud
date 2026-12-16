@@ -1,11 +1,20 @@
-import { LibraryIndexer, type LibraryScan, type LibrarySnapshot } from "./library-index";
+import {
+  LibraryIndexer,
+  type LibraryScan,
+  type LibrarySnapshot,
+} from "./library-index";
 
 function fixture(scan: LibraryScan) {
   const previous: LibrarySnapshot = { sourceIdentity: "old", entries: [] };
   let active = previous;
-  const indexer = new LibraryIndexer({
-    async publish(_id, candidate) { active = candidate; },
-  }, { maxEntries: 4, maxDepth: 3 });
+  const indexer = new LibraryIndexer(
+    {
+      async publish(_id, candidate) {
+        active = candidate;
+      },
+    },
+    { maxEntries: 4, maxDepth: 3 },
+  );
   return { indexer, scan, active: () => active, previous };
 }
 
@@ -15,8 +24,10 @@ describe("external library index generations", () => {
       sourceIdentity: "mounted-disk",
       async verify() {},
       async *children(path) {
-        if (path.length === 0) yield { name: "Photos", kind: "folder", identity: "folder" };
-        else yield { name: "pic.jpg", kind: "file", identity: "file", size: 11 };
+        if (path.length === 0)
+          yield { name: "Photos", kind: "folder", identity: "folder" };
+        else
+          yield { name: "pic.jpg", kind: "file", identity: "file", size: 11 };
       },
     });
     await f.indexer.reindex("library", f.scan);
@@ -24,7 +35,12 @@ describe("external library index generations", () => {
       sourceIdentity: "mounted-disk",
       entries: [
         { path: ["Photos"], kind: "folder", identity: "folder" },
-        { path: ["Photos", "pic.jpg"], kind: "file", identity: "file", size: 11 },
+        {
+          path: ["Photos", "pic.jpg"],
+          kind: "file",
+          identity: "file",
+          size: 11,
+        },
       ],
     });
   });
@@ -38,7 +54,9 @@ describe("external library index generations", () => {
         throw new Error("Сбой чтения");
       },
     });
-    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow("Сбой чтения");
+    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow(
+      "Сбой чтения",
+    );
     expect(f.active()).toBe(f.previous);
   });
 
@@ -53,7 +71,9 @@ describe("external library index generations", () => {
         yield { name: "pic.jpg", kind: "file", identity: "file", size: 11 };
       },
     });
-    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow("Диск отключён");
+    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow(
+      "Диск отключён",
+    );
     expect(f.active()).toBe(f.previous);
   });
 
@@ -62,10 +82,13 @@ describe("external library index generations", () => {
       sourceIdentity: "mounted-disk",
       async verify() {},
       async *children() {
-        for (let n = 0; n < 5; n++) yield { name: String(n), kind: "file", identity: String(n), size: 0 };
+        for (let n = 0; n < 5; n++)
+          yield { name: String(n), kind: "file", identity: String(n), size: 0 };
       },
     });
-    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow("entry limit");
+    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow(
+      "entry limit",
+    );
     expect(f.active()).toBe(f.previous);
   });
 
@@ -80,7 +103,9 @@ describe("external library index generations", () => {
       },
     });
     const first = f.indexer.reindex("library", f.scan, controller.signal);
-    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow("already running");
+    await expect(f.indexer.reindex("library", f.scan)).rejects.toThrow(
+      "already running",
+    );
     await expect(first).rejects.toHaveProperty("name", "AbortError");
     expect(f.active()).toBe(f.previous);
     await f.indexer.reindex("library", f.scan);
