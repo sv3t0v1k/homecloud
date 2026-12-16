@@ -16,20 +16,20 @@ jobs:
       matrix:
         include:
           - role: postgres
-            artifact_id: '15590244800'
-            artifact_digest: 'sha256:a1a91b8040544919591dc70fcac6c43a16ed8eaf1557e784862ff3632b610723'
+            artifact_id: '17004144127'
+            artifact_digest: 'sha256:c9c7fab5018504b499c404e4454f91ba32126434cb15086441dc63c5f796507b'
           - role: ingress
-            artifact_id: '15589992486'
-            artifact_digest: 'sha256:08b8d0112e95b91020d112cffeb7058f8bd03e3f38492d157770395004cb4fcd'
+            artifact_id: '17004049180'
+            artifact_digest: 'sha256:3e9fbe238241324930f786ed9d93dead888ea34fef675fc4f838572995036da3'
           - role: buildkit
-            artifact_id: '15588719495'
-            artifact_digest: 'sha256:367f02a08359a2af6597632762acc17c37d1e2c5ee824149f2a7af8d837da10f'
+            artifact_id: '17003058664'
+            artifact_digest: 'sha256:f7cd888ba89380b17c718e0567e54168effccbee27750881dd490b32913e47d4'
           - role: gitleaks
-            artifact_id: '15589169374'
-            artifact_digest: 'sha256:62b1a482a97c47936320ca435882d80e0d39cb0b4d463c25e1a2e62ad60812e2'
+            artifact_id: '17003844377'
+            artifact_digest: 'sha256:bcd9f853506ae966990de34c56302c03ff447feed3320711643ed7e5b6bfaa21'
           - role: compose
-            artifact_id: '15590658212'
-            artifact_digest: 'sha256:31bb6a46a35e8fc20947913ff43283292b9a4b6c69a1d6aa54856e2e75143f2f'
+            artifact_id: '17002239115'
+            artifact_digest: 'sha256:ec3b1518b75247fa3794a96d4a037c6b3d22f2909f64ee6102ae6af9a159b7c5'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -39,14 +39,14 @@ jobs:
       attestations: write
       id-token: write
     env:
-      BUILD_SHA: 2180da5717f2fa7a6b150e0f5458cb360ca1bc40
-      BUILD_RUN: '46854302082'
+      BUILD_SHA: fc98e3ee7e57257c39c76409840f42165c68ab53
+      BUILD_RUN: '49805751252'
       BUILD_ATTEMPT: '1'
       PREDICATE_TYPE: https://github.com/sv3t0v1k/homecloud/attestations/sec03-oci-transfer/v1
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: 2180da5717f2fa7a6b150e0f5458cb360ca1bc40
+          ref: fc98e3ee7e57257c39c76409840f42165c68ab53
           persist-credentials: false
       - name: Получить исходный архив только из закреплённого build run
         env:
