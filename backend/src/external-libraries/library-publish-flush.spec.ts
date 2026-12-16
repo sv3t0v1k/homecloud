@@ -1,8 +1,8 @@
 import { LibraryPublishFlush } from "./library-publish-flush";
 
 it("keeps the descriptor pinned after timeout and allows only one outstanding fsync", async () => {
-  let complete!: (error: NodeJS.ErrnoException | null) => void;
-  let closed!: (error: NodeJS.ErrnoException | null) => void;
+  let complete!: (error: Error | null) => void;
+  let closed!: (error: Error | null) => void;
   const sync = jest.fn((_fd, callback) => {
     complete = callback;
   });
@@ -12,9 +12,8 @@ it("keeps the descriptor pinned after timeout and allows only one outstanding fs
   const flush = new LibraryPublishFlush(sync, close);
   const timeout = new AbortController();
   const first = flush.wait(() => 20, timeout.signal);
-  const reported = expect(first).rejects.toThrow("deadline");
   timeout.abort(new Error("deadline"));
-  await reported;
+  await expect(first).rejects.toThrow("deadline");
   expect(close).not.toHaveBeenCalled();
   const next = new AbortController();
   const duplicate = jest.fn(() => 21);

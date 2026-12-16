@@ -48,6 +48,7 @@ type Link = {
   password_hash: string | null;
   can_read: boolean;
   can_deposit: boolean;
+  deposit_ready: boolean;
   expires_at: Date;
   revoked_at: Date | null;
 };
@@ -248,6 +249,7 @@ export class ExternalLibraryGuestService {
       this.libraries.checkSource(target.sourceIdentity);
       const deposit =
         link.can_deposit &&
+        link.deposit_ready &&
         access.canUpload(link.folder, String(actor.userId)) &&
         this.libraries.writerEnabled(target.sourceIdentity);
       if (!link.can_read && !deposit) throw new NotFoundException();
@@ -394,7 +396,7 @@ export class ExternalLibraryGuestService {
         folderIdentity: link.folder_identity,
         creatorId: reader,
         read: link.can_read,
-        deposit: link.can_deposit,
+        deposit: link.can_deposit && link.deposit_ready,
         active: link.revoked_at === null,
         validUntilMs: link.expires_at.getTime(),
       },
@@ -445,7 +447,8 @@ export class ExternalLibraryGuestService {
 
   private async load(manager: EntityManager, token: string, lock = false) {
     const [link] = await manager.query<Link[]>(
-      `SELECT l.*,encode(folder_key,'hex') AS folder FROM external_library_links l
+      `SELECT l.*,encode(folder_key,'hex') AS folder,
+        deposit_resume_at<=clock_timestamp() AS deposit_ready FROM external_library_links l
         WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() ${lock ? "FOR SHARE" : ""}`,
       [digest(token)],
     );

@@ -172,7 +172,7 @@ docker() {
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
-        *"Exact external library delivery catalog"*) printf '216d64bf6e8a50b744d31349e33b007431867fc2182f81030be9a90731f75315\n' ;;
+        *"Exact external library delivery catalog"*) printf 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a\n' ;;
         *"Exact external library catalog"*) printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n' ;;
         *"Exact public folder showcase catalog"*) printf 't\n' ;;
         *"Exact SSD final filename guard"*) printf 't\n' ;;
@@ -307,7 +307,8 @@ docker() {
         source = (ROOT / 'scripts/restore.sh').read_text()
         action = source[source.index('disable_restored_external_delivery() {'):
                         source.index('remove_restore_migration_container() {')]
-        self.assertNotIn('UPDATE public.external_library_links', action)
+        self.assertNotIn('SET revoked_at', action)
+        self.assertIn("SET deposit_resume_at=GREATEST(deposit_resume_at,clock_timestamp()+interval '24 hours')", action)
         fenced = source[source.index('log "  Migrations: OK"'):]
         self.assertLess(fenced.index('disable_restored_external_delivery'),
                         fenced.index('complete "$RESTORE_TOKEN"'))

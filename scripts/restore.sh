@@ -652,7 +652,7 @@ THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'
 ELSE 'incomplete' END FROM evidence;
 EXTERNAL_DELIVERY_SQL
           )") || die "External library delivery catalog check failed"
-          [ "$EXTERNAL_DELIVERY_CATALOG" = "216d64bf6e8a50b744d31349e33b007431867fc2182f81030be9a90731f75315" ] \
+          [ "$EXTERNAL_DELIVERY_CATALOG" = "c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a" ] \
             || die "External library delivery catalog differs from confirmed schema"
         fi
 
@@ -906,12 +906,18 @@ clear_restored_viewer_auth_families() {
 disable_restored_external_delivery() {
   local disabled
   disabled=$(validation_psql -qAt --single-transaction \
+    -c "UPDATE public.external_library_links
+        SET deposit_resume_at=GREATEST(deposit_resume_at,clock_timestamp()+interval '24 hours')
+        WHERE can_deposit AND revoked_at IS NULL AND expires_at>clock_timestamp()" \
     -c "UPDATE public.external_library_acl
         SET upload_users=CASE WHEN upload_users IS NULL THEN NULL ELSE '{}'::integer[] END,
             publish_users=CASE WHEN publish_users IS NULL THEN NULL ELSE '{}'::integer[] END
         WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0" \
-    -c 'SELECT NOT EXISTS (SELECT 1 FROM public.external_library_acl
-          WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0)') \
+    -c "SELECT NOT EXISTS (SELECT 1 FROM public.external_library_acl
+          WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0)
+        AND NOT EXISTS (SELECT 1 FROM public.external_library_links
+          WHERE can_deposit AND revoked_at IS NULL AND expires_at>clock_timestamp()
+            AND deposit_resume_at<clock_timestamp()+interval '23 hours 59 minutes')") \
     || die "Could not disable restored external library delivery"
   [ "$disabled" = t ] || die "External library delivery must be disabled after database replay"
 }

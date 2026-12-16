@@ -1,7 +1,7 @@
 import { close, fsync } from "node:fs";
 type DescriptorOperation = (
   fd: number,
-  done: (error: NodeJS.ErrnoException | null) => void,
+  done: (error: Error | null) => void,
 ) => void;
 
 /** An aborted wait does not cancel a syscall or release its descriptor. */
@@ -22,7 +22,7 @@ export class LibraryPublishFlush {
     return new Promise<void>((resolve, reject) => {
       const abort = () => reject(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
-      const synced = (error: NodeJS.ErrnoException | null) => {
+      const synced = (error: Error | null) => {
         this.release(fd, (closeError) => {
           this.active = false;
           signal.removeEventListener("abort", abort);

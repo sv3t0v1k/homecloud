@@ -19,6 +19,7 @@ export async function createExternalDeliverySchema(
       expires_at timestamptz NOT NULL,
       revoked_at timestamptz,
       created_at timestamptz NOT NULL DEFAULT now(),
+      deposit_resume_at timestamptz NOT NULL DEFAULT '-infinity',
       CHECK (can_read OR can_deposit)
     );
     CREATE INDEX external_library_links_owner_idx ON external_library_links (created_by, library_id);

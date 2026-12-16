@@ -194,6 +194,26 @@ postgres("external guest links backed by PostgreSQL", () => {
     ).toBeUndefined();
   });
 
+  it("keeps a preserved link readable while deposits wait out restored quota history", async () => {
+    const link = await create(true, true);
+    await db.query(
+      "UPDATE external_library_links SET deposit_resume_at=clock_timestamp()+interval '24 hours' WHERE id=$1",
+      [link.id],
+    );
+    await expect(guest.discover(link.token, undefined)).resolves.toEqual({
+      read: true,
+      deposit: false,
+    });
+    await db.query(
+      "UPDATE external_library_links SET deposit_resume_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+      [link.id],
+    );
+    await expect(guest.discover(link.token, undefined)).resolves.toEqual({
+      read: true,
+      deposit: true,
+    });
+  });
+
   it("withdraws a live link when its creator loses publication permission or explicitly revokes it", async () => {
     const link = await create(true, true);
     await db.query(
