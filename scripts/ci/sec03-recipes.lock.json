@@ -25,9 +25,9 @@
     "scripts/ci/compose/source.lock.json": "e143e3a5062b2ba58da9bcd00f7d2138b46a05da96da15f0fde8c4bb5482dab7",
     "scripts/ci/gitleaks/Dockerfile": "250e1bc81f2aa40dd4bbcedff7873255d761d9e4c049b027ba72c1b40b7010b2",
     "scripts/ci/gitleaks/build.sh": "cda876b851b1ba8fbca016ec06fdaf383c22b9081170ab5ae03f078244b389ec",
-    "scripts/ci/gitleaks/go.mod": "0d21d8af0e74395d5b88a1fd5ca4f421818c45b3f7a2b38100566eeca61ad675",
-    "scripts/ci/gitleaks/go.sum": "2d491d6ab38b4c7eeae4dc0033811dc459b1b1e8a27bc2131a3c5fa55949b8c9",
-    "scripts/ci/gitleaks/source.lock.json": "bdc0330260ae71b35a39916195eda9484e6ec264d12848cdc5bf4cba111de004",
+    "scripts/ci/gitleaks/go.mod": "94b0998b9eafb219a7b90e72c3fbd062450651778ab37a96a9cb53e97cc67160",
+    "scripts/ci/gitleaks/go.sum": "e27870f9207a0bf87bbcb3ee1f1fae8368afd9fcdcf56e88cdb6372ea5bd5c04",
+    "scripts/ci/gitleaks/source.lock.json": "da49364c7d436e2fef482cb731b90f12f42e06066452abaa050263d66a0c14e6",
     "scripts/ci/ingress/Dockerfile": "d84f0e833f61784d4cb1456d1b5e3c7ab9bac773bccf77f479be6439771b9a4e"
   },
   "release_authorized": false,
