@@ -15,7 +15,7 @@ mkdir -m 700 "$DEST"
 
 DEST="$(cd "$DEST" && pwd -P)"
 
-export GOTOOLCHAIN=go1.27.4
+export GOTOOLCHAIN=go1.27.5
 export GOENV=off
 export GOWORK=off
 export GOFLAGS=
@@ -178,8 +178,19 @@ go build \
   -o "$DEST/linux/buildkitd" \
   ./cmd/buildkitd
 
+go build \
+  -p=2 \
+  -mod=readonly \
+  -tags 'osusergo,netgo,static_build,seccomp,grpcnotrace' \
+  -trimpath \
+  -buildvcs=false \
+  -ldflags '-X github.com/moby/buildkit/version.Version=v0.35.1 -X github.com/moby/buildkit/version.Revision=412cc86ad3c4252b82e929f9b1b1ad167376ded8 -X github.com/moby/buildkit/version.Package=github.com/moby/buildkit' \
+  -o "$DEST/linux/buildctl" \
+  ./cmd/buildctl
+
 verify_manifests buildkit
 verify_binary buildkitd
+verify_binary buildctl
 
 go mod verify
 

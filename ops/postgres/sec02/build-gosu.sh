@@ -6,9 +6,9 @@ umask 077
 VERSION="v0.0.0-20261025094355-29b939aa5bd4"
 MODULE="github.com/tianon/gosu"
 
-EXPECTED="81b8e04f7ec075babb1bd154c4dbdb3b9e07c8a3eb21f3f7537c7d5bc88d351a"
+EXPECTED="cc7fced7ffaf14113d986d96e856b986e3411bb990e90359f820f63127a1568e"
 
-export GOTOOLCHAIN=go1.27.4
+export GOTOOLCHAIN=go1.27.5
 export GOENV=off
 export GOWORK=off
 export GOFLAGS=
@@ -41,7 +41,7 @@ export CGO_ENABLED=0
 
 echo "=== PINNED GO TOOLCHAIN ==="
 
-test "$(go env GOVERSION)" = "go1.27.4"
+test "$(go env GOVERSION)" = "go1.27.5"
 
 go version
 
