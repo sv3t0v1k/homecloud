@@ -27,6 +27,140 @@ SPEC = importlib.util.spec_from_file_location(
 worker = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(worker)
 
+class ExternalLibraryLifecycleTest(unittest.TestCase):
+    def config(self):
+        return {
+            'channel': 'test', 'compose_project_dir': '/opt/homecloud',
+            'runtime_env': '/etc/homecloud/runtime.env',
+            'docker_config': '/etc/homecloud/docker',
+        }
+
+    def test_fixed_qualified_overlay_is_used_after_ssd(self):
+        receipt = {'mode': 'on', 'override': '/etc/homecloud/upload-ssd.compose.json'}
+        external = {'path': '/etc/homecloud/external-libraries.compose.json',
+                    'sha256': '1' * 64, 'backend': {}}
+        with mock.patch.object(worker, 'qualified_external_compose', create=True, return_value=external):
+            command = worker.compose_command(self.config(), 'up', upload_receipt=receipt)
+        self.assertEqual(command[-5:], [
+            '-f', receipt['override'], '-f', external['path'], 'up'])
+
+    def test_unqualified_profile_never_falls_back_to_empty_mounted_directory(self):
+        with mock.patch.object(worker, 'qualified_external_compose', create=True,
+                               side_effect=worker.Refusal('external library mount changed')):
+            with self.assertRaises(worker.Refusal):
+                worker.compose_command(self.config(), 'up')
+
+    def test_enrolled_overlay_must_match_current_signed_planner_bytes(self):
+        plan = {'services': {'backend': {'environment': {}, 'volumes': []}}}
+        inventory = {'ssd': {'mount': '/srv/db'}, 'hdd': {'mount': '/srv/files'},
+                     'upload': {'mount': '/srv/buffer'}}
+        raw = (worker.canonical(plan) + "\n").encode()
+        signed = mock.Mock(return_value=plan)
+        with (mock.patch.object(worker.os.path, 'lexists', return_value=True),
+              mock.patch.object(worker, 'verify_deployment_parents'),
+              mock.patch.object(worker, 'verify_deployment_directory'),
+              mock.patch.object(worker, 'load_signed_module', return_value={'qualify_external_profile': signed}),
+              mock.patch.object(worker, 'read_upload_lifecycle_inventory', return_value=(Path('/etc/homecloud'), inventory, b'inventory')),
+              mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value={'mode': 'on'}),
+              mock.patch.object(worker, 'read_upload_config_bytes', return_value=raw) as saved):
+            binding = worker.qualified_external_compose(self.config(), {})
+            self.assertEqual(binding['sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertIn(Path('/srv/files'), signed.call_args.kwargs['protected_paths'])
+            saved.return_value = b'{}'
+            with self.assertRaisesRegex(worker.Refusal, 'current approved mount'):
+                worker.qualified_external_compose(self.config(), {})
+            with self.assertRaisesRegex(worker.Refusal, 'signed TEST'):
+                worker.qualified_external_compose(dict(self.config(), channel='release'), {})
+
+    def test_leftover_overlay_cannot_fall_back_to_no_profile(self):
+        with mock.patch.object(worker.os.path, 'lexists', side_effect=[False, True]):
+            with self.assertRaisesRegex(worker.Refusal, 'profile missing'):
+                worker.qualified_external_compose(self.config(), {})
+
+    def test_candidate_cannot_downgrade_external_profile_verifier(self):
+        with self.assertRaisesRegex(worker.Refusal, 'cannot preserve'):
+            worker.normalize_external_compose({}, {'services': {}}, {'backend': {}})
+        self.assertEqual(worker.normalize_external_compose({}, {'services': {}}, None),
+                         {'services': {}})
+
+    def test_resume_offline_enrollment_never_overwrites_approval(self):
+        for running in (False, True):
+            with self.subTest(running=running), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                config = self.config()
+                ssd = {'mode': 'on', 'override': str(root / 'upload-ssd.compose.json')}
+                backend = 'backend@sha256:' + '0' * 64
+                frontend = 'frontend@sha256:' + '1' * 64
+                model = {'name': 'homecloud-user', 'services': {
+                    'db': {}, 'ingress': {}, 'backend': {'image': backend},
+                    'frontend': {'image': frontend}}}
+                binding = {'path': str(root / worker.EXTERNAL_OVERLAY_NAME),
+                           'payload': b'overlay', 'ssd': ssd}
+                approval = root / worker.EXTERNAL_PROFILE_NAME
+                approval.write_bytes(b'approval')  # process stopped after publishing first file
+                def read(path, mode, limit):
+                    return b'{}' if path == Path(ssd['override']) else b'approval'
+                def issue(_config, _deps, argv, **_):
+                    if 'ps' in argv:
+                        return 'live' if running else ''
+                    if 'config' in argv:
+                        return json.dumps(model)
+                    return ''
+                mocks = {
+                    'load_config': dict(return_value=config), 'check_ssd_setup': {},
+                    'acquire_operation_locks': {}, 'verify_ssd_rollback_locks': {},
+                    'release_operation_locks': {}, 'assert_no_foreign_operation': {},
+                    'journal_exists': dict(return_value=False), 'load_public_key': {},
+                    'read_installed_lock': dict(return_value=({}, b'manifest')),
+                    'verify_local_deployment': dict(return_value=({}, b'manifest')),
+                    'verify_ssd_update_source_protocol': {}, 'require_bound_runtime_launcher': {},
+                    'verify_recovery_runtime': dict(return_value=('homecloud-user', 'f' * 64)),
+                    'read_upload_lifecycle_contract': dict(return_value=ssd),
+                    'read_upload_config_bytes': dict(side_effect=read),
+                    'qualified_external_compose': dict(return_value=binding),
+                    'check_output': dict(side_effect=issue),
+                    'write_private_file': {}, 'render_release': dict(return_value=model),
+                    'load_signed_module': dict(return_value={'without_qualified_upload': mock.Mock()}),
+                    'normalize_external_compose': dict(return_value=model),
+                    'lock_image_refs': dict(return_value=(backend, frontend)),
+                    'compose_command': dict(return_value=['docker', 'compose', 'up']),
+                    'qualify_upload_runtime': {},
+                }
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(worker.os, 'geteuid', return_value=0))
+                    stack.enter_context(mock.patch.object(worker, 'CONFIG_PATH', root / 'update-worker.json'))
+                    stack.enter_context(mock.patch.object(worker, 'BASE_DIR', root / 'updates'))
+                    patched = {key: stack.enter_context(mock.patch.object(worker, key, **options))
+                               for key, options in mocks.items()}
+                    if running:
+                        with self.assertRaisesRegex(worker.Refusal, 'stop the verified TEST stack'):
+                            worker.activate_external_libraries_test(mock.Mock())
+                        patched['write_private_file'].assert_not_called()
+                        self.assertEqual(patched['check_output'].call_count, 1)
+                    else:
+                        # Provide the exact SSD backend override when rendered.
+                        patched['read_upload_config_bytes'].side_effect = lambda path, *args: (
+                            b'{"services":{"backend":{}}}' if path == Path(ssd['override'])
+                            else b'approval')
+                        worker.activate_external_libraries_test(mock.Mock())
+                        patched['write_private_file'].assert_called_once_with(
+                            Path(binding['path']), binding['payload'], gid=worker.ROOT_GID)
+                        patched['qualify_upload_runtime'].assert_called_once()
+
+    def test_drain_includes_external_writes_only_for_enrolled_profile(self):
+        session = object.__new__(worker.SSDDrainPostgresSession)
+        session.acquired = True
+        session._query = mock.Mock(return_value=b'busy')
+        session.external = False
+        self.assertEqual(session.writer_state(0), 'busy')
+        self.assertNotIn('external_library_uploads', session._query.call_args.args[0])
+        session.external = True
+        self.assertEqual(session.writer_state(0), 'busy')
+        self.assertIn("state IN ('capturing','prepared','uncertain')", session._query.call_args.args[0])
+        self.assertIn('public.external_library_uploads', session._query.call_args.args[0])
+
+
 OPENSSL = os.environ.get('HOMECLOUD_OPENSSL', 'openssl')
 RELEASE_PY = Path(__file__).resolve().parents[2] / 'scripts' / 'ci' / 'release.py'
 

@@ -76,6 +76,8 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=runtime-dist /app/dist ./dist
 COPY --from=builder /app/native/secure-fs.node ./native/secure-fs.node
+COPY --from=builder /app/native/external-read.node ./native/external-read.node
+COPY --from=builder /app/native/external-publish.node ./native/external-publish.node
 COPY --from=builder /app/native/preview-decoder ./native/preview-decoder
 COPY --from=builder /app/package.json ./
 

@@ -1470,7 +1470,74 @@ def compose_file_paths(config):
     return tuple(str(Path(config['compose_project_dir']) / name) for name in names)
 
 
-def compose_command(config, *args, upload_receipt=None):
+EXTERNAL_PROFILE_NAME = 'external-libraries.json'
+EXTERNAL_PENDING_NAME = 'external-libraries.pending.json'
+EXTERNAL_OVERLAY_NAME = 'external-libraries.compose.json'
+EXTERNAL_HANDOFF = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
+EXTERNAL_PROFILE_PROTOCOL = 'external-libraries-v1'
+
+
+def qualified_external_compose(config, verified_lock=None, *, enrollment=False):
+    """Use only the exact root-managed fragment produced by signed preflight."""
+    root = CONFIG_PATH.parent
+    profile = root / (EXTERNAL_PENDING_NAME if enrollment else EXTERNAL_PROFILE_NAME)
+    overlay = root / EXTERNAL_OVERLAY_NAME
+    if not os.path.lexists(profile):
+        require(enrollment or not os.path.lexists(overlay), 'external library profile missing')
+        return None
+    require(configured_channel(config) == 'test'
+            and config.get('runtime_env') == str(root / 'runtime.env'),
+            'external library profile requires the signed TEST environment')
+    try:
+        verify_deployment_parents(profile)
+        verify_deployment_directory(root, evidence=True)
+        if verified_lock is None:
+            verified_lock, _ = verify_local_deployment(config, Deps(), load_public_key())
+        preflight = load_signed_module(config, verified_lock, 'preflight.py',
+                                       directory='deploy/linux')
+        qualify = preflight.get('qualify_external_profile')
+        require(callable(qualify), 'signed generation lacks external library profile support')
+        _, inventory, raw = read_upload_lifecycle_inventory()
+        ssd = read_upload_lifecycle_contract(config, verified_lock)
+        require(ssd['mode'] == 'on' and type(inventory.get('upload')) is dict,
+                'external profiles require signed SSD ON maintenance fencing on TEST')
+        protected = [Path(config['compose_project_dir']), root, BASE_DIR]
+        for role in ('ssd', 'hdd', 'upload'):
+            entry = inventory[role]
+            for field in ('mount', 'data'):
+                if field in entry:
+                    require(type(entry[field]) is str and Path(entry[field]).is_absolute(),
+                            'invalid protected host disk path')
+                    protected.append(Path(entry[field]))
+        planned = qualify(profile, protected_paths=protected)
+        require(type(planned) is dict and set(planned) == {'services'}
+                and type(planned['services']) is dict and set(planned['services']) == {'backend'}
+                and type(planned['services']['backend']) is dict,
+                'invalid signed external library plan')
+        wanted = (canonical(planned) + '\n').encode('ascii')
+        require(len(wanted) <= 32768, 'external library overlay too large')
+        if not enrollment:
+            require(read_upload_config_bytes(overlay, 0o600, 32768) == wanted,
+                    'external library overlay does not match the current approved mount')
+        require(read_upload_lifecycle_inventory()[2] == raw,
+                'protected disks changed during external library qualification')
+        return {'path': str(overlay), 'sha256': hashlib.sha256(wanted).hexdigest(),
+                'backend': planned['services']['backend'], 'payload': wanted,
+                'ssd': ssd}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        raise Refusal('external library profile or mounts unavailable') from error
+
+
+def normalize_external_compose(compatibility, project, binding):
+    helper = compatibility.get('without_qualified_external')
+    if helper is None:
+        require(binding is None, 'signed generation cannot preserve external libraries')
+        return project
+    require(callable(helper), 'invalid signed external library verifier')
+    return helper(project, binding['backend'] if binding is not None else None)
+
+
+def base_compose_command(config, *, upload_receipt=None):
     base = ['docker', '--config', config['docker_config'],
             '--host', 'unix:///var/run/docker.sock',
             'compose', '--project-directory', config['compose_project_dir'],
@@ -1496,6 +1563,21 @@ def compose_command(config, *args, upload_receipt=None):
         else:
             require(override is None, 'SSD OFF cannot supply an override')
 
+    return base
+
+
+def compose_command(config, *args, upload_receipt=None):
+    binding = qualified_external_compose(config)
+    if binding is not None:
+        if upload_receipt is None:
+            upload_receipt = binding['ssd']
+        elif 'ssd' in binding:
+            require(upload_receipt == binding['ssd'], 'external and SSD authorities differ')
+    base = base_compose_command(config, upload_receipt=upload_receipt)
+    if binding is not None:
+        require(binding['path'] == str(CONFIG_PATH.parent / EXTERNAL_OVERLAY_NAME),
+                'invalid external library overlay reference')
+        base += ['-f', binding['path']]
     return base + list(args)
 
 
@@ -1965,6 +2047,17 @@ def qualify_upload_compose_pair(config, deps, installed_lock, staged, candidate_
             or (installed, candidate, receipt) == expected_pair,
             'prepared Compose pair changed before compatibility')
     module = load_signed_module(staged, candidate_lock, 'update-compatibility.py')
+    before = qualified_external_compose(config, installed_lock)
+    after = qualified_external_compose(staged, candidate_lock)
+    require(before == after, 'approved external library configuration changed between generations')
+    if before is not None:
+        previous_module = load_signed_module(config, installed_lock, 'update-compatibility.py')
+        normalize_external_compose(previous_module, installed, before)
+        next_worker = load_signed_module(staged, candidate_lock, 'update-worker.py')
+        require(next_worker.get('EXTERNAL_PROFILE_PROTOCOL') == EXTERNAL_PROFILE_PROTOCOL,
+                'candidate signed worker cannot resume external libraries')
+    installed = normalize_external_compose(module, installed, before)
+    candidate = normalize_external_compose(module, candidate, after)
     options = dict(installed_root=config['compose_project_dir'],
                    candidate_root=staged['compose_project_dir'],
                    installed_lock=installed_lock, candidate_lock=candidate_lock)
@@ -7905,7 +7998,8 @@ class SSDDrainPostgresSession:
     All SQL here is constant, read-only apart from advisory locks/settings.
     """
 
-    def __init__(self, argv, env, deadline):
+    def __init__(self, argv, env, deadline, *, external=False):
+        self.external = external
         require(time.monotonic() < deadline, 'SSD drain connection deadline expired')
         self.process = subprocess.Popen(
             argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -7973,7 +8067,11 @@ class SSDDrainPostgresSession:
             "EXISTS (SELECT 1 FROM public.ssd_finalization_operations WHERE state IS NULL "
             "OR state NOT IN ('committed','cancelled') OR \"cleanupState\" IS DISTINCT FROM 'cleaned') OR "
             "EXISTS (SELECT 1 FROM public.file_copy_operations WHERE state IS NULL "
-            "OR state NOT IN ('committed','released')) THEN 'busy' ELSE 'idle' END", deadline)
+            "OR state NOT IN ('committed','released'))"
+            + (" OR EXISTS (SELECT 1 FROM public.external_library_uploads "
+               "WHERE state IN ('capturing','prepared','uncertain'))"
+               if getattr(self, 'external', False) else "")
+            + " THEN 'busy' ELSE 'idle' END", deadline)
         require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')
         return value.decode('ascii')
 
@@ -8028,7 +8126,9 @@ def bind_ssd_drain_session(config, deps, installed, project, upload):
 
     def open_session(deadline):
         confirm_runtime()
-        return SSDDrainPostgresSession(argv, compose_env(config), deadline)
+        external = qualified_external_compose(config, installed) is not None
+        options = {'external': True} if external else {}
+        return SSDDrainPostgresSession(argv, compose_env(config), deadline, **options)
 
     return open_session, confirm_runtime
 
@@ -8547,6 +8647,89 @@ def resume_ssd(deps, *, channel):
             return execute_bound_ssd_forward_transaction(
                 config, deps, load_public_key(), identity, descriptors)
         return recover_checkpoint(config, deps, descriptors, resume=True)
+    finally:
+        release_operation_locks(descriptors)
+
+
+def activate_external_libraries_test(deps):
+    """Apply or resume enrollment on a deliberately stopped signed TEST stack."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'external enrollment requires root Linux host')
+    config = load_config()
+    check_ssd_setup(config, 'test')
+    descriptors = acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors)
+        assert_no_foreign_operation()
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json'),
+                'external enrollment requires an idle TEST updater')
+        root = CONFIG_PATH.parent
+        approved = root / EXTERNAL_PROFILE_NAME
+        overlay = root / EXTERNAL_OVERLAY_NAME
+        pending = root / EXTERNAL_PENDING_NAME
+        key = load_public_key()
+        installed, installed_payload = read_installed_lock()
+        deployment, payload = verify_local_deployment(config, deps, key)
+        require(payload == installed_payload, 'signed TEST generation differs from installed lock')
+        verify_ssd_update_source_protocol(config, deployment)
+        require_bound_runtime_launcher(config, deployment)
+        project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+        ssd = read_upload_lifecycle_contract(config, deployment)
+        raw = read_upload_config_bytes(pending, 0o600, 16384)
+        if os.path.lexists(approved):
+            require(read_upload_config_bytes(approved, 0o600, 16384) == raw,
+                    'pending external profile differs from the active approval')
+        else:
+            require(not os.path.lexists(overlay), 'external overlay lacks an active approval')
+        binding = qualified_external_compose(config, deployment, enrollment=True)
+        require(binding is not None and binding['ssd'] == ssd,
+                'no qualified pending external library profile')
+        configured = os.path.lexists(approved) and os.path.lexists(overlay)
+        docker = ['docker', '--config', config['docker_config'],
+                  '--host', 'unix:///var/run/docker.sock']
+        listed = check_output(config, deps, docker + [
+            'ps', '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + project,
+        ])
+        if listed:
+            require(configured, 'stop the verified TEST stack before external enrollment')
+            require(qualified_external_compose(config, deployment) == binding,
+                    'stop the verified TEST stack before refreshing its external binds')
+            qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
+            print('EXTERNAL_LIBRARIES_TEST_COMPOSE_READY')
+            return
+
+        # No running project service is interrupted. The immutable approval is
+        # written first, then its derivation. A retry can complete either write
+        # from the same independently validated pending profile.
+        require(read_upload_config_bytes(pending, 0o600, 16384) == raw
+                and qualified_external_compose(config, deployment, enrollment=True) == binding,
+                'external enrollment authority changed')
+        if not os.path.lexists(approved):
+            write_private_file(approved, raw, gid=ROOT_GID)
+        write_private_file(overlay, binding['payload'], gid=ROOT_GID)
+        require(qualified_external_compose(config, deployment) == binding,
+                'external enrollment differs from published configuration')
+        rendered = render_release(config, deps, upload_receipt=ssd)
+        compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
+        comparison = normalize_external_compose(compatibility, rendered, binding)
+        ssd_raw = read_upload_config_bytes(Path(ssd['override']), 0o600, 16384)
+        compatibility['without_qualified_upload'](
+            comparison, json.loads(ssd_raw, object_pairs_hook=unique_upload_json)['services']['backend'])
+        baseline = json.loads(check_output(config, deps, base_compose_command(
+            config, upload_receipt=ssd) + ['config', '--format', 'json']))
+        roles = {'db', 'backend', 'frontend', 'ingress'}
+        require(comparison == baseline and rendered.get('name') == project
+                and set(rendered['services']) in (roles, roles | {'preview-worker'}),
+                'external enrollment changed signed project identity')
+        for role, expected in zip(('backend', 'frontend'), lock_image_refs(installed)):
+            require(rendered['services'][role]['image'] == expected,
+                    'external enrollment changed signed runtime image')
+        # All service labels must bind the same qualified ordered file list.
+        check_output(config, deps, compose_command(config, 'up', '--detach',
+                     '--no-build', '--pull', 'never', '--force-recreate', '--wait',
+                     '--wait-timeout', '180', upload_receipt=ssd), timeout=240)
+        qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
+        print('EXTERNAL_LIBRARIES_TEST_COMPOSE_READY')
     finally:
         release_operation_locks(descriptors)
 
@@ -9464,10 +9647,13 @@ def qualify_upload_runtime(config, deps, installed, project, *,
 def verify_upload_container_env(config, deps, docker, role, container, service, *,
                                 prepared_backend=False):
     """Inspect SSD variables only; never return the container's secret env."""
+    def scoped(key):
+        return key.startswith(('UPLOAD_SSD_', 'HOMECLOUD_EXTERNAL_'))
+
     expected = service.get('environment', {})
     require(type(expected) is dict, 'invalid upload runtime environment contract')
     expected = {key: value for key, value in expected.items()
-                if key.startswith('UPLOAD_SSD_')}
+                if scoped(key)}
     entries = json.loads(check_output(config, deps, docker + [
         'container', 'inspect', '--format', '{{json .Config.Env}}', container]))
     require(type(entries) is list and all(type(item) is str for item in entries),
@@ -9489,7 +9675,7 @@ def verify_upload_container_env(config, deps, docker, role, container, service, 
     actual = {}
     for item in entries:
         key, separator, value = item.partition('=')
-        if key.startswith('UPLOAD_SSD_'):
+        if scoped(key):
             require(separator == '=' and key not in actual,
                     'duplicate or invalid actual upload environment: ' + role)
             actual[key] = value
@@ -9611,9 +9797,9 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     runtime = read_runtime_values(config)
     base = compose_command(config, upload_receipt=upload_receipt)
     docker = base[:base.index('compose')]
-    files = list(compose_file_paths(config))
-    if upload_receipt is not None and upload_receipt['mode'] == 'on':
-        files.append(upload_receipt['override'])
+    compose_index = base.index('compose')
+    files = [base[i + 1] for i in range(compose_index + 1, len(base) - 1) if base[i] == '-f']
+    external = qualified_external_compose(config, installed)
 
     def readonly(*args):
         return check_output(config, deps, base + list(args))
@@ -9643,6 +9829,7 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
                     and len(set(roles)) == len(roles),
                     'invalid upload runtime inspection roles')
         compatibility = load_signed_module(config, installed, 'update-compatibility.py')
+        comparison = normalize_external_compose(compatibility, rendered, external)
         if upload_receipt['mode'] == 'on':
             raw = read_upload_config_bytes(Path(upload_receipt['override']), 0o600, 16384)
             require(hashlib.sha256(raw).hexdigest() == upload_receipt['override_sha256'],
@@ -9650,11 +9837,11 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             backend = json.loads(raw, object_pairs_hook=unique_upload_json)['services']['backend']
             check = compatibility.get('without_qualified_upload')
             require(callable(check), 'signed runtime lacks SSD verification')
-            check(rendered, backend)
+            check(comparison, backend)
         else:
             check = compatibility.get('require_upload_lifecycle_off')
             require(callable(check), 'signed runtime lacks SSD OFF verification')
-            check(rendered)
+            check(comparison)
 
     require(
         type(services) is dict
@@ -9879,7 +10066,9 @@ def recovery_child_environment(
         'invalid recovery runtime fingerprint',
     )
 
+    external = qualified_external_compose(config)
     return {
+        **({EXTERNAL_HANDOFF: external['sha256']} if external is not None else {}),
         'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
         'HOME': '/root',
         'LC_ALL': 'C',
@@ -10295,7 +10484,7 @@ def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
-                                        'approve-share-policy', 'repair-launcher',
+                                        'approve-share-policy', 'repair-launcher', 'activate-external-libraries-test',
                                         'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
@@ -10326,6 +10515,8 @@ def main(argv=None, deps=None):
 
     require(args.generation is None, 'unexpected worker argument')
 
+    if args.mode == 'activate-external-libraries-test':
+        return activate_external_libraries_test(deps)
     if args.mode == 'install':
         channel = signed_ssd_lifecycle_channel()
         if channel is not None and not os.path.lexists(checkpoint_intent()):

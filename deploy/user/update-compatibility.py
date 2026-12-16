@@ -379,6 +379,117 @@ def without_qualified_upload(project, expected):
     return clean
 
 
+def without_qualified_external(project, external_backend):
+    """Strip exactly the external backend projection qualified by the host planner."""
+    import copy
+    import json
+
+    code = 'EXTERNAL_LIBRARY_COMPOSE_CONTRACT_CHANGED'
+    read_root, write_root, registry = '/external-libraries', '/external-deposits', '/external-link-registry'
+    host_root, host_registry = '/mnt/homecloud-external', '/mnt/homecloud-guest-registry'
+    source_key = 'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'
+    writer_key = 'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS'
+    registry_key = 'HOMECLOUD_EXTERNAL_LINK_REGISTRY'
+    key_pattern = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+
+    def external_env(key):
+        return key.startswith(('HOMECLOUD_EXTERNAL_LIBRARY_', 'HOMECLOUD_EXTERNAL_LINK_'))
+
+    def mount(origin, target, readonly):
+        return {'type': 'bind', 'source': origin, 'target': target,
+                'read_only': readonly, 'bind': {'create_host_path': False}}
+
+    def canonical(path):
+        return (type(path) is str and path.startswith('/') and not path.startswith('//')
+                and posixpath.normpath(path) == path and '\0' not in path)
+
+    def overlaps(a, b):
+        return a == b or a.startswith(b.rstrip('/') + '/') or b.startswith(a.rstrip('/') + '/')
+
+    def index_mounts(mounts):
+        require(type(mounts) is list, code)
+        by_target = {}
+        for entry in mounts:
+            require(type(entry) is dict, code)
+            target = entry.get('target')
+            require(canonical(target) and target not in by_target, code)
+            by_target[target] = entry
+        return by_target
+
+    env, targets = {}, {}
+    if external_backend is not None:
+        require(type(external_backend) is dict
+                and set(external_backend) == {'environment', 'volumes'}, code)
+        env = external_backend['environment']
+        require(type(env) is dict and set(env) in (
+            {source_key, writer_key}, {source_key, writer_key, registry_key})
+            and all(type(value) is str and len(value) <= 16 * 1024 for value in env.values()), code)
+        try:
+            sources = json.loads(env[source_key])
+        except (ValueError, RecursionError):
+            raise Incompatible(code) from None
+        require(type(sources) is list and 1 <= len(sources) <= 16, code)
+        keys = set()
+        for source in sources:
+            require(type(source) is dict, code)
+            key = source.get('key')
+            require(type(key) is str and key_pattern.fullmatch(key) and key not in keys
+                    and source.get('root') == read_root + '/' + key, code)
+            keys.add(key)
+            target = read_root + '/' + key
+            targets[target] = mount(host_root + '/' + key, target, True)
+        writers = env[writer_key].split(',') if env[writer_key] else []
+        require(len(writers) == len(set(writers)) and set(writers) <= keys, code)
+        for key in writers:
+            target = write_root + '/' + key
+            targets[target] = mount(host_root + '/' + key, target, False)
+        if registry_key in env:
+            require(bool(env[registry_key]), code)
+            targets[registry] = mount(host_registry, registry, False)
+        planned = index_mounts(external_backend['volumes'])
+        require(planned == targets and all(
+            type(item.get('read_only')) is bool
+            and item['bind']['create_host_path'] is False for item in planned.values()), code)
+
+    require(type(project) is dict, code)
+    clean = copy.deepcopy(project) if external_backend is not None else project
+    services = clean.get('services')
+    require(type(services) is dict and 'backend' in services, code)
+    for role, service in services.items():
+        require(type(service) is dict and not service.get('volumes_from'), code)
+        actual_env = service.get('environment', {})
+        require(type(actual_env) is dict and all(type(k) is str for k in actual_env), code)
+        require({k: v for k, v in actual_env.items() if external_env(k)}
+                == (env if role == 'backend' else {}), code)
+        found, remaining = set(), []
+        for target, entry in index_mounts(service.get('volumes', [])).items():
+            if role == 'backend' and target in targets:
+                actual = dict(entry)
+                actual.setdefault('read_only', False)
+                require(actual == targets[target] and type(actual['read_only']) is bool
+                        and actual['bind']['create_host_path'] is False, code)
+                found.add(target)
+                continue
+            require(not any(overlaps(target, root) for root in (read_root, write_root, registry)), code)
+            if entry.get('type') == 'bind':
+                origin = entry.get('source')
+                require(type(origin) is str and origin.startswith('/') and '\0' not in origin, code)
+                # Existing signed marker binds can contain '..' in the rendered source.
+                normalized = posixpath.normpath('/' + origin.lstrip('/'))
+                require(not any(overlaps(normalized, root)
+                                for root in (host_root, host_registry)), code)
+            remaining.append(entry)
+        if role == 'backend':
+            require(found == set(targets), code)
+            if external_backend is not None:
+                service['environment'] = {k: v for k, v in actual_env.items() if not external_env(k)}
+                if remaining:
+                    service['volumes'] = remaining
+                else:
+                    service.pop('volumes', None)
+    return clean
+
+
 def check_upload_compose(installed, candidate, *, upload_backend, **options):
     """Compare SSD ON renderings without opening the operational admission API."""
     return check_compose(without_qualified_upload(installed, upload_backend),

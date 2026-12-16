@@ -104,6 +104,41 @@ class ConfigTests(unittest.TestCase):
         cls.config = cls.compose_merge(cls.ENV_VALUES)
         cls.inventory=json.loads(Path(__file__).with_name('host-disks.example.json').read_text())
 
+    def test_external_profile_and_ssd_render_identically_after_qualification(self):
+        import runpy
+        rules = runpy.run_path(str(ROOT / 'deploy/user/update-compatibility.py'))
+        disk = {
+            'mount': '/srv/upload', 'uuid': 'upload-uuid', 'serial': 'SSD-UPLOAD',
+            'min_free_bytes': 4096, 'min_free_inodes': 100,
+            'data': '/srv/upload/homecloud-upload', 'mount_source': '/dev/sdc1',
+            'filesystem_type': 'ext4',
+        }
+        upload, _ = p.upload_configuration(disk)
+        source = '/mnt/homecloud-external/archive'
+        external = {'environment': {
+            'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES': json.dumps([
+                {'key': 'archive', 'root': '/external-libraries/archive'}]),
+            'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS': 'archive',
+            'HOMECLOUD_EXTERNAL_LINK_REGISTRY': '{"device":"2066","inode":"2","birthtimeNs":"100"}',
+        }, 'volumes': [
+            p._ext_bind(Path(source), '/external-libraries/archive', True),
+            p._ext_bind(Path(source), '/external-deposits/archive', False),
+            p._ext_bind(Path('/mnt/homecloud-guest-registry'), '/external-link-registry', False),
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            ssd_file = Path(directory) / 'ssd.json'
+            external_file = Path(directory) / 'external.json'
+            ssd_file.write_text(json.dumps(upload))
+            external_file.write_text(json.dumps({'services': {'backend': external}}))
+            values = dict(self.ENV_VALUES, UPDATE_CHANNEL='test',
+                          UPDATE_RELEASE_PUBLIC_KEY='MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
+            updates = ROOT / 'docker-compose.production-updates.yml'
+            baseline = self.compose_merge(values, updates, ssd_file)
+            actual = self.compose_merge(values, updates, ssd_file, external_file)
+            normalize = rules['without_qualified_external']
+            self.assertEqual(normalize(actual, external), baseline)
+            self.assertEqual(normalize(baseline, None), baseline)
+
     def test_optional_upload_override_render(self):
         disk = {
             'mount': '/srv/upload',

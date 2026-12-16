@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE))
@@ -541,6 +541,27 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
         self.assertEqual(plan['manifest_sha256'], 'a' * 64)
         self.assertEqual(plan['runtime_sha256'], 'c' * 64)
         self.receipt.assert_called_with({'compose_project_dir': str(self.root), 'runtime_env': self.config.USER_RUNTIME_ENV}, self.manifest)
+
+    def test_external_checkpoint_appends_only_current_qualified_override(self):
+        self.set_mode(True)
+        self.runtime['UPDATE_CHANNEL'] = 'test'
+        key = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
+        fixed = str(self.directory / 'external-libraries.compose.json')
+        self.env[key] = 'f' * 64
+        binding = {
+            'path': fixed, 'ssd': self.receipt.return_value, 'sha256': self.env[key],
+        }
+        qualify = Mock(return_value=binding)
+        self.worker['qualified_external_compose'] = qualify
+        plan = self.plan()
+        self.assertEqual(plan['external_override'], fixed)
+        self.assertEqual(plan['compose_argv'][-4:],
+                         ['-f', self.receipt.return_value['override'], '-f', fixed])
+        self.assertEqual(qualify.call_args.args[0]['channel'], 'test')
+        self.assertEqual(qualify.call_count, 2)
+        self.env[key] = '1' * 64
+        with self.assertRaisesRegex(ConfigError, 'external library checkpoint handoff'):
+            self.plan()
 
     def test_unsigned_or_changed_source_refused(self):
         for name in (self.relative, self.config.USER_COMPOSE_FILES[1]):
