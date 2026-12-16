@@ -1,0 +1,90 @@
+export type LibraryFolderRule =
+  | { readonly kind: "closed" }
+  | { readonly kind: "all" }
+  | { readonly kind: "users"; readonly userIds: readonly string[] };
+
+export interface LibraryFolderPolicy {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly rule?: LibraryFolderRule;
+  readonly suspended?: boolean;
+}
+
+type Readers = "closed" | "all" | ReadonlySet<string>;
+type EffectiveRule = { readonly suspended: boolean; readonly readers: Readers };
+
+function readersFor(rule: LibraryFolderRule): Readers {
+  switch (rule.kind) {
+    case "all":
+    case "closed":
+      return rule.kind;
+    case "users":
+      return new Set(rule.userIds);
+  }
+  throw new Error("Invalid external library access rule");
+}
+
+/** One library and one consistent generation, populated only from server-owned data. */
+export class LibraryAccess {
+  private readonly folders = new Map<string, string | null>();
+  private readonly children = new Map<string, string[]>();
+  private readonly effective = new Map<string, EffectiveRule>();
+
+  constructor(policies: readonly LibraryFolderPolicy[]) {
+    const byId = new Map<string, LibraryFolderPolicy>();
+    let root: string | null = null;
+    for (const policy of policies) {
+      if (!policy.id || byId.has(policy.id)) throw new Error("Invalid library folder ID");
+      byId.set(policy.id, policy);
+      this.folders.set(policy.id, policy.parentId);
+      if (policy.parentId === null) {
+        if (root !== null) throw new Error("Multiple external library roots");
+        root = policy.id;
+      } else {
+        const siblings = this.children.get(policy.parentId) ?? [];
+        if (!this.children.has(policy.parentId)) this.children.set(policy.parentId, siblings);
+        siblings.push(policy.id);
+      }
+    }
+    if (root === null) throw new Error("Missing external library root");
+
+    const queue = [root];
+    for (let cursor = 0; cursor < queue.length; cursor++) {
+      const id = queue[cursor]!;
+      const policy = byId.get(id)!;
+      const parent = policy.parentId === null ? undefined : this.effective.get(policy.parentId);
+      const suspended = parent?.suspended === true || policy.suspended === true;
+      const readers = suspended
+        ? "closed"
+        : policy.rule === undefined
+          ? parent?.readers ?? "closed"
+          : readersFor(policy.rule);
+      this.effective.set(id, { suspended, readers });
+      for (const child of this.children.get(id) ?? []) queue.push(child);
+    }
+    if (this.effective.size !== byId.size) throw new Error("Disconnected library folder tree");
+  }
+
+  canRead(folderId: string, userId: string | null): boolean {
+    if (!userId) return false;
+    const readers = this.effective.get(folderId)?.readers;
+    if (readers === undefined || readers === "closed") return false;
+    return readers === "all" || readers.has(userId);
+  }
+
+  visibleChildren(folderId: string, userId: string | null): string[] {
+    if (!this.canRead(folderId, userId)) return [];
+    return (this.children.get(folderId) ?? []).filter((id) => this.canRead(id, userId));
+  }
+
+  entryPoints(userId: string | null): string[] {
+    if (!userId) return [];
+    const result: string[] = [];
+    for (const [id, parentId] of this.folders) {
+      if (this.canRead(id, userId) && (parentId === null || !this.canRead(parentId, userId))) {
+        result.push(id);
+      }
+    }
+    return result;
+  }
+}
