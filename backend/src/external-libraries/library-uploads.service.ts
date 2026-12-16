@@ -271,7 +271,7 @@ export class ExternalLibraryUploadsService {
                   throw new ConflictException(
                     "External upload receipt no longer matches",
                   );
-                const confirmed = link(admission.output);
+                const confirmed = await link(admission.output);
                 await manager.query(
                   `UPDATE external_library_uploads SET state=$3 WHERE library_id=$1::uuid AND request_id=$2::uuid AND state='prepared'`,
                   [

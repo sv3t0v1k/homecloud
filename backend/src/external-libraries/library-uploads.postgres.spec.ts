@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { ConflictException, NotFoundException } from "@nestjs/common";
+import {
+  ConflictException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 import type { Request } from "express";
 import { DataSource } from "typeorm";
 import {
@@ -27,6 +31,7 @@ postgres("external account upload transaction", () => {
   let indexedAncestry: unknown;
 
   let db: DataSource, uploads: ExternalLibraryUploadsService;
+  let confirmed = true;
   let revokeDuringStaging = false,
     publications = 0;
   beforeAll(async () => {
@@ -84,7 +89,7 @@ postgres("external account upload transaction", () => {
           _signal: AbortSignal,
           commit: (
             receipt: { bytes: number; sha256: string; inode: string },
-            link: (name: string) => boolean,
+            link: (name: string) => Promise<boolean>,
           ) => Promise<boolean>,
         ) {
           indexedAncestry = identity;
@@ -105,9 +110,9 @@ postgres("external account upload transaction", () => {
                 .digest("hex"),
               inode: "1:2:3",
             },
-            () => {
+            async () => {
               publications++;
-              return true;
+              return confirmed;
             },
           );
         },
@@ -158,6 +163,30 @@ postgres("external account upload transaction", () => {
       uploads.account(actor, id, nested, upload(randomUUID())),
     ).resolves.toMatchObject({ received: true });
     expect(indexedAncestry).toEqual(["10:20:30", "10:21:31"]);
+  });
+
+  it("records uncertain when a linked deposit cannot confirm directory durability", async () => {
+    const operation = randomUUID();
+    const before = publications;
+    confirmed = false;
+    try {
+      await expect(
+        uploads.account(actor, id, root, upload(operation)),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(publications).toBe(before + 1);
+      expect(
+        await db.query(
+          "SELECT state FROM external_library_uploads WHERE request_id=$1",
+          [operation],
+        ),
+      ).toEqual([{ state: "uncertain" }]);
+      await expect(
+        uploads.account(actor, id, root, upload(operation)),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(publications).toBe(before + 1);
+    } finally {
+      confirmed = true;
+    }
   });
 
   it("checks account permissions again after staging and before making the file visible", async () => {

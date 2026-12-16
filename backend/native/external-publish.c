@@ -120,7 +120,20 @@ static napi_value stage(napi_env env,napi_callback_info info) {
   if (fd<0) return failure(env,errno);
   return take_fd(env,fd);
 }
-static napi_value publish(napi_env env,napi_callback_info info) {
+/* Keep a private descriptor for libuv fsync, including after a timeout. */
+static napi_value duplicate(napi_env env,napi_callback_info info) {
+  napi_value arg;
+  int fd;
+  struct stat st;
+  if (!inputs(env,info,&arg,1) || (fd=fd_arg(env,arg))<0) return failure(env,EINVAL);
+  if (fstat(fd,&st)<0) return failure(env,errno);
+  if (!S_ISDIR(st.st_mode) &&
+      (!S_ISREG(st.st_mode) || st.st_uid!=geteuid() || st.st_nlink!=0))
+    return failure(env,EPERM);
+  int copy=fcntl(fd,F_DUPFD_CLOEXEC,0);
+  return copy<0 ? failure(env,errno) : take_fd(env,copy);
+}
+static napi_value link_file(napi_env env,napi_callback_info info) {
   napi_value args[3],result;
   int dir, fd;
   char leaf[NAME_MAX + 1], name[32];
@@ -130,7 +143,7 @@ static napi_value publish(napi_env env,napi_callback_info info) {
   if (writable(dir,&parent)<0) return failure(env,errno);
   if (fstat(fd,&file)<0 || !S_ISREG(file.st_mode) || file.st_uid!=geteuid() ||
       file.st_dev!=parent.st_dev || file.st_nlink!=0) return failure(env,EPERM);
-  if (fsync(fd)<0) return failure(env,errno);
+  if (napi_get_undefined(env,&result)!=napi_ok) return failure(env,ENOMEM);
   int proc=open("/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
   if (proc<0) return failure(env,errno);
   struct statfs procfs;
@@ -140,14 +153,13 @@ static napi_value publish(napi_env env,napi_callback_info info) {
   int rc=linkat(proc,name,dir,leaf,AT_SYMLINK_FOLLOW), problem=errno;
   close(proc);
   if (rc<0) return failure(env,problem);
-  bool durable=fsync(dir)==0;
-  if (napi_get_boolean(env,durable,&result)!=napi_ok) return failure(env,ENOMEM);
   return result;
 }
 NAPI_MODULE_INIT() {
   const napi_property_descriptor methods[]={
     {.utf8name="root",.method=root},{.utf8name="directory",.method=directory},
-    {.utf8name="mountId",.method=mount_id},{.utf8name="stage",.method=stage},{.utf8name="publish",.method=publish},
+    {.utf8name="mountId",.method=mount_id},{.utf8name="stage",.method=stage},{.utf8name="link",.method=link_file},
+    {.utf8name="duplicateForSync",.method=duplicate},
   };
   if (napi_define_properties(env,exports,sizeof(methods)/sizeof(methods[0]),methods)!=napi_ok)
     return failure(env,EINVAL);

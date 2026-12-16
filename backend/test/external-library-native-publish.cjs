@@ -4,7 +4,14 @@ const path = require("node:path");
 const test = require("node:test");
 const writer = require("../native/external-publish.node");
 
-test("external publication exposes only complete files and never replaces an existing name", () => {
+const fsync = fd => new Promise((resolve, reject) =>
+  fs.fsync(fd, error => error ? reject(error) : resolve()));
+async function flush(fd) {
+  const duplicate = writer.duplicateForSync(fd);
+  try { await fsync(duplicate); }
+  finally { fs.closeSync(duplicate); }
+}
+test("external publication exposes only complete files and never replaces an existing name", async () => {
   const temp = fs.mkdtempSync(path.join(process.env.HC_EXTERNAL_WRITE_TEST_ROOT, "hc-publish-"));
   const root = writer.root(temp);
   const target = writer.directory(root, ".");
@@ -19,14 +26,16 @@ test("external publication exposes only complete files and never replaces an exi
     try {
       fs.writeSync(complete, "first");
       assert.deepEqual(fs.readdirSync(temp), []);
-      assert.equal(writer.publish(target, complete, "report.txt"), true);
+      await flush(complete);
+      writer.link(target, complete, "report.txt");
+      await flush(target);
       assert.equal(fs.readFileSync(path.join(temp, "report.txt"), "utf8"), "first");
     } finally { fs.closeSync(complete); }
 
     const duplicate = writer.stage(target);
     try {
       fs.writeSync(duplicate, "second");
-      assert.throws(() => writer.publish(target, duplicate, "report.txt"), { code: "EEXIST" });
+      assert.throws(() => writer.link(target, duplicate, "report.txt"), { code: "EEXIST" });
       assert.equal(fs.readFileSync(path.join(temp, "report.txt"), "utf8"), "first");
       assert.equal(fs.fstatSync(duplicate).nlink, 0);
     } finally { fs.closeSync(duplicate); }

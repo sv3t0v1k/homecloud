@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { linuxMountIdentity } from "../storage/storage-mount-registry";
 import type { RegisteredLibrarySource } from "./library-catalog";
+import { LibraryPublishFlush } from "./library-publish-flush";
 import { collectExternalUpload } from "./library-publish-stream";
 import { libraryDescriptorIdentity } from "./library-scan";
 import { LibrarySource } from "./library-source";
@@ -12,7 +13,8 @@ interface PublishPort {
   directory(root: number, key: string): number;
   mountId(fd: number): string;
   stage(directory: number): number;
-  publish(directory: number, staged: number, name: string): boolean;
+  duplicateForSync(fd: number): number;
+  link(directory: number, staged: number, name: string): void;
 }
 
 export type ExternalUploadReceipt = {
@@ -22,6 +24,7 @@ export type ExternalUploadReceipt = {
 };
 
 const loadNative = createRequire(__filename);
+const depositFlush = new LibraryPublishFlush();
 const reserveBytes = 256n * 1024n * 1024n;
 
 export function parseWriterKeys(input: unknown): ReadonlySet<string> {
@@ -182,7 +185,7 @@ export class LibraryPublisher {
     signal: AbortSignal,
     commit: (
       receipt: ExternalUploadReceipt,
-      link: (name: string) => boolean,
+      link: (name: string) => Promise<boolean>,
     ) => Promise<T>,
   ): Promise<T> {
     const approved = this.liveWriter();
@@ -203,22 +206,37 @@ export class LibraryPublisher {
         declared,
         signal,
       );
+      await depositFlush.wait(() => this.writer.duplicateForSync(fd), signal);
       let attempted = false;
-      return await commit({ ...receipt, inode: objectIdentity(fd) }, (name) => {
-        if (attempted)
-          throw new Error("External publication already attempted");
-        attempted = true;
-        signal.throwIfAborted();
-        this.matchRoot(root, approved.fingerprint);
-        const confirm = this.openIndexedDirectory(root, path, ancestry);
-        try {
-          if (objectIdentity(confirm) !== objectIdentity(parent))
-            throw new Error("External library folder changed");
-          return this.writer.publish(parent, fd, externalUploadName(name));
-        } finally {
-          closeSync(confirm);
-        }
-      });
+      return await commit(
+        { ...receipt, inode: objectIdentity(fd) },
+        async (name) => {
+          if (attempted)
+            throw new Error("External publication already attempted");
+          attempted = true;
+          signal.throwIfAborted();
+          this.matchRoot(root, approved.fingerprint);
+          const confirm = this.openIndexedDirectory(root, path, ancestry);
+          try {
+            if (objectIdentity(confirm) !== objectIdentity(parent))
+              throw new Error("External library folder changed");
+            this.writer.link(parent, fd, externalUploadName(name));
+          } finally {
+            closeSync(confirm);
+          }
+          try {
+            await depositFlush.wait(
+              () => this.writer.duplicateForSync(parent),
+              signal,
+            );
+            return true;
+          } catch {
+            // linkat succeeded but durability is unconfirmed. Never retry
+            // publication or unlink the visible file to resolve ambiguity.
+            return false;
+          }
+        },
+      );
     } finally {
       try {
         if (staged !== undefined) closeSync(staged);
