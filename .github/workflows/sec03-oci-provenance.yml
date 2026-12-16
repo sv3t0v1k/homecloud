@@ -1,3 +1,4 @@
+# Requalify all five support images after the December Go toolchain refresh. Include the Gitleaks dependency refresh.
 name: SEC-03 Доверенная сборка OCI
 on:
   push:

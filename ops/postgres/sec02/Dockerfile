@@ -6,7 +6,7 @@ COPY --chown=0:0 --chmod=0755 gosu /usr/local/bin/gosu
 
 RUN --network=none --mount=type=bind,source=libxml2-2.13.9-r5.apk,target=/tmp/libxml2.apk \
     printf '%s  %s\n' \
-      '81b8e04f7ec075babb1bd154c4dbdb3b9e07c8a3eb21f3f7537c7d5bc88d351a' '/usr/local/bin/gosu' \
+      'cc7fced7ffaf14113d986d96e856b986e3411bb990e90359f820f63127a1568e' '/usr/local/bin/gosu' \
       'b7d56295eab909875e724992b53ccc242fa792b40d682f303595f958a97b0224' '/tmp/libxml2.apk' \
       | sha256sum -c - \
     && apk verify /tmp/libxml2.apk \

@@ -44,9 +44,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -B scripts/ci/sec03-provenance.py --role postgres --reference ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:4a1bd431c00b35835f90460ca4769717fad5840dee58f40060bc3f78097c9fc1
-          python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:82e7a3b7a5a74759d884f466fd4ed0f92c89d5e602934ed1819ff8fec933db55
-          python3 -B scripts/ci/sec03-provenance.py --role ingress --reference ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:418d49c5ab67537f3ba278841f6b89e1a214f9df9ec29d1470d4dd0ed2eec80d
+          python3 -B scripts/ci/sec03-provenance.py --role postgres --reference ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:287c71688a2e28112a4533a5110618fb9f51ca5b481cb772e144caf053db560c
+          python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:77db52d9ca859736760a9f8faa5564ad6a7fcbd634b99a697e6746921b7e6bcd
+          python3 -B scripts/ci/sec03-provenance.py --role ingress --reference ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:16f2213e3ab559a94517e06dc1f7986324f61b72381ea043a35df3c4a8ff8770
           python3 -B scripts/ci/sec03-provenance.py --role gitleaks
           python3 -B scripts/ci/sec03-provenance.py --role compose
   configuration:
@@ -111,11 +111,11 @@ jobs:
       - name: Verify signed BuildKit provenance before image build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:82e7a3b7a5a74759d884f466fd4ed0f92c89d5e602934ed1819ff8fec933db55
+        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:77db52d9ca859736760a9f8faa5564ad6a7fcbd634b99a697e6746921b7e6bcd
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:82e7a3b7a5a74759d884f466fd4ed0f92c89d5e602934ed1819ff8fec933db55
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:77db52d9ca859736760a9f8faa5564ad6a7fcbd634b99a697e6746921b7e6bcd
       - name: Build offline OCI provenance candidate
         id: offline
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0

@@ -1,12 +1,13 @@
 {
   "binaries": {
-    "buildkit-cni-bridge": "af3d31905b5625aadebb686cf3646296831802f7d26842e67e23368f678dfae7",
-    "buildkit-cni-firewall": "71465712b398d1a94a77467b6f80dcf3d1b20b01e774cdfaf51697acc8e08619",
-    "buildkit-cni-host-local": "6743804f34f2154b3ec6b5c1af4b6d7223d339147ba01f2d3cef41db81073ff4",
-    "buildkit-cni-loopback": "10ab6e686f510341dff89e1ce7ea9ab08bed9db1a81732dfe491a74819567b9a",
-    "buildkitd": "8de0251bb9703fcf4d247e5b16eed2790fe08d61dca3e1c2f16a75455258dfad"
+    "buildctl": "e042a37ef923eaa22f510e5161f7d038a36de19e4e45c27b4cde2b01d50a6af8",
+    "buildkit-cni-bridge": "06291e5bb901f49c2f715639f5affc317192152944ae610cb7c60fca9a51e2e4",
+    "buildkit-cni-firewall": "fee94700be9b2c37bd5fb7e2024c5738ba70c80d3dc44f53d43d01eae42cddb1",
+    "buildkit-cni-host-local": "de03bc21769210e38675cd00191959108c596d168e126d8317108c4404e584a7",
+    "buildkit-cni-loopback": "a7c7667e196e8ca4bb9840d6804959ee8fea4a0e1a3d0d742860f242a0608ef7",
+    "buildkitd": "03eb4cda5704dc810233166760347c4af4dc4caf9c8be1ebb79882a49dfc8f0c"
   },
-  "go_version": "go1.27.4",
+  "go_version": "go1.27.5",
   "platform": "linux/amd64",
   "sources": {
     "buildkit": {
@@ -15,8 +16,8 @@
       "Sum": "h1:5eMfbpfMFsznXL18kdc8JgxbnHtZsXptuRjzgTvyk3A=",
       "Version": "v0.35.1",
       "commit": "412cc86ad3c4252b82e929f9b1b1ad167376ded8",
-      "go_mod_sha256": "1637ce44a6a3b2e9be851286a14af31d2b52cf6306940acb447d0e7df30e3b84",
-      "go_sum_sha256": "531e8f04269585a18f646509918e4767de9775817c93ccd866617a7fc45808ee"
+      "go_mod_sha256": "a0cb6f29ab57e60354e0209fbedc064a3a61d3ba5310b2db57d42e7f55915fab",
+      "go_sum_sha256": "44f943277bfc10796f6860793f6144fe47feee6a593488ba70d2e73456083518"
     },
     "cni": {
       "GoModSum": "h1:fj7kS55qg3o/RgS+WGsF3+ZxwIImMPusQZKzBpcSr4c=",

@@ -22,7 +22,7 @@ case "$1" in
     test "$2" = '--platform'
     test "$3" = 'linux/amd64'
     case "$4" in
-      ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c|ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539|ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474)
+      ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c|ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:b8f7326f64e0438659ef686ec8d051b2dd5a9a66b89a547bb2b186df90ce2369|ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:2da63357be43841221447784d4d12387cca54ee6d5f7f613ef1f36c05a5dbaaf)
         ;;
       *) exit 77 ;;
     esac
@@ -90,14 +90,14 @@ class InstallerTests(unittest.TestCase):
 
             image_digests = {
                 "trivy": "2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c",
-                "gitleaks": "4df3e9ef3c7763fef9c656be10e6135220db04a803bddfc7d0a3200f228a1539",
-                "compose": "dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474",
+                "gitleaks": "b8f7326f64e0438659ef686ec8d051b2dd5a9a66b89a547bb2b186df90ce2369",
+                "compose": "2da63357be43841221447784d4d12387cca54ee6d5f7f613ef1f36c05a5dbaaf",
             }
 
             binary_digests = {
                 "trivy": "ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37",
-                "gitleaks": "b37d4b1499ebfa3281183e357c21dd8e1f678d9760ff1508a6cab9e1585668ea",
-                "compose": "a9e710eba0ded73a609b47c9c9383711686778acf8aed71407850c14a627287d",
+                "gitleaks": "08d065b993c8eac08a88c9ab7eaf6589a2b4f0e9e8e34b25998271776c2e2909",
+                "compose": "723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0",
             }
 
             if tool in binary_digests and not missing and not wrong_binary:

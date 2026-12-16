@@ -1,7 +1,7 @@
 # Disposable test tooling only; no host data or socket is mounted at runtime.
 # The existing node-ci INDEX pin (images.platforms.json) includes native ARM64
 # and AMD64. The old single AMD64 manifest cannot host native ARM64 DinD.
-FROM --platform=linux/amd64 ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:dc201a5cbe73e689576e0051b8790a7f66edc3a83860a01a2fb9f53cc4e1c474 AS sec02-compose-amd64
+FROM --platform=linux/amd64 ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:2da63357be43841221447784d4d12387cca54ee6d5f7f613ef1f36c05a5dbaaf AS sec02-compose-amd64
 
 FROM docker.io/library/node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS runner-base
 ARG TARGETARCH
@@ -27,7 +27,7 @@ architecture = os.environ["TARGETARCH"]
 
 if architecture == "amd64":
     source = Path("/tmp/homecloud-compose-amd64")
-    expected = "a9e710eba0ded73a609b47c9c9383711686778acf8aed71407850c14a627287d"
+    expected = "723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
     with source.open("rb") as stream:
         binary = stream.read(100 * 1024 * 1024 + 1)
 elif architecture == "arm64":
