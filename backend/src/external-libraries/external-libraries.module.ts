@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import { AuthModule } from "../auth/auth.module";
 import { GuestLinkRegistry } from "./library-guest-registry";
 import {
   ExternalLibrariesController,
@@ -12,6 +13,7 @@ import { LibraryDownloadTickets } from "./library-download-ticket";
 import { ExternalLibrariesService } from "./external-libraries.service";
 
 @Module({
+  imports: [AuthModule],
   controllers: [
     ExternalLibrariesController,
     ExternalLibraryGuestController,
