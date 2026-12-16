@@ -16,6 +16,8 @@ import { createExternalDeliverySchema } from "./library-delivery-schema-v1";
 import type { ExternalLibrariesService } from "./external-libraries.service";
 import { ExternalLibraryUploadsService } from "./library-uploads.service";
 
+import { SSD_UPDATE_ADMISSION_LOCK_KEY } from "../uploads/ssd-update-admission";
+
 const database = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const postgres = database ? describe : describe.skip;
 postgres("external account upload transaction", () => {
@@ -157,6 +159,63 @@ postgres("external account upload transaction", () => {
       ),
     ).toEqual([{ state: "done" }]);
   });
+
+  it.each(["account", "guest"] as const)(
+    "fences new %s captures but verifies completed retries during maintenance",
+    async (kind) => {
+      const run = (operation: string, body?: string) =>
+        kind === "account"
+          ? uploads.account(actor, id, root, upload(operation, body))
+          : uploads.upload(upload(operation, body), async () => ({
+              target: {
+                libraryId: id,
+                sourceIdentity: "example-volume",
+                folderKey: root,
+                folderIdentity: "example-volume",
+                path: [],
+              },
+              principal: "guest:test",
+              guest: true,
+            }));
+      const done = randomUUID();
+      await expect(run(done)).resolves.toMatchObject({ received: true });
+      const before = publications;
+      const pending = randomUUID();
+      const updater = db.createQueryRunner();
+      await updater.connect();
+      try {
+        await updater.query("SELECT pg_advisory_lock($1::bigint)", [
+          SSD_UPDATE_ADMISSION_LOCK_KEY,
+        ]);
+        await expect(run(pending)).rejects.toMatchObject({
+          response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
+        });
+        expect(
+          await db.query(
+            "SELECT state FROM external_library_uploads WHERE request_id=$1",
+            [pending],
+          ),
+        ).toEqual([]);
+        await expect(run(done)).resolves.toEqual({
+          received: true,
+          indexed: false,
+        });
+        await expect(run(done, "world")).rejects.toBeInstanceOf(
+          ConflictException,
+        );
+        expect(publications).toBe(before);
+      } finally {
+        try {
+          await updater.query("SELECT pg_advisory_unlock($1::bigint)", [
+            SSD_UPDATE_ADMISSION_LOCK_KEY,
+          ]);
+        } finally {
+          await updater.release();
+        }
+      }
+      await expect(run(pending)).resolves.toMatchObject({ received: true });
+    },
+  );
 
   it("passes the complete indexed directory chain to the publication gate", async () => {
     await expect(

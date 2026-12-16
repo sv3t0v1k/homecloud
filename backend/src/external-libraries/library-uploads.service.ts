@@ -12,6 +12,7 @@ import type { Request } from "express";
 import { DataSource, type EntityManager } from "typeorm";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { hasActiveAuthFamily } from "../auth/auth-family";
+import { requireSsdUpdateAdmission } from "../uploads/ssd-update-admission";
 import { ExternalLibrariesService } from "./external-libraries.service";
 import {
   resolveDeliveryTarget,
@@ -173,6 +174,8 @@ export class ExternalLibraryUploadsService {
             "Upload budget exhausted",
             HttpStatus.TOO_MANY_REQUESTS,
           );
+        // Hold the shared maintenance lock until the capture reservation commits.
+        await requireSsdUpdateAdmission(manager);
         const output = owner.guest ? guestOutputName(input.name) : input.name;
         await manager.query(
           `INSERT INTO external_library_uploads(library_id,request_id,principal,folder_key,folder_identity,original_name,output_name,bytes,state)
