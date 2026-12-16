@@ -78,6 +78,10 @@ jobs:
     needs: [validate, ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 85
+    outputs:
+      qualified_gh_id: ${{ steps.qualified_gh.outputs.artifact-id }}
+      qualified_gh_digest: ${{ steps.qualified_gh.outputs.artifact-digest }}
+      qualified_gh_sha256: ${{ steps.publication_tools.outputs.gh_sha256 }}
     permissions:
       contents: read
       packages: write
@@ -92,23 +96,9 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Remove unused hosted .NET SDK before release workload; retain evidence
-        run: python3 scripts/ci/minimize-runner.py
       - name: Minimize standalone publication environment
         shell: bash
-        run: |
-          set -euo pipefail
-
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,ImageOS,ImageVersion,RUNNER_OS,RUNNER_ARCH,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_JOB,GITHUB_SHA,GITHUB_WORKSPACE,RUNNER_TEMP \
-            /usr/bin/python3 -I -S \
-            scripts/ci/minimize-publication.py remove \
-            > "$RUNNER_TEMP/sec04-minimization.json"
-
-          /usr/bin/python3 -I -S \
-            scripts/ci/minimize-publication.py verify
-
-          cat "$RUNNER_TEMP/sec04-minimization.json"
-
+        run: bash scripts/ci/release-publication-environment.sh minimize
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: production-qualification-${{ github.run_attempt }}
@@ -167,11 +157,26 @@ jobs:
           REPOSITORY: ${{ steps.names.outputs.repository }}
         run: |
           python3 scripts/ci/release.py verify-qualified --qualification qualified/production-qualification.json --commit "$COMMIT" --tag "$TAG" --repository "$REPOSITORY" --backend-archive qualified/backend.oci.tar --frontend-archive qualified/frontend.oci.tar --backend-proof qualified/offline-backend.json --frontend-proof qualified/offline-frontend.json --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Install checksum-pinned publication tools
+        run: bash scripts/ci/release-publication-environment.sh install
+      - name: Qualify actual static publication environment
+        id: publication_tools
+        run: bash scripts/ci/release-publication-environment.sh qualify
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: release-publication-environment-${{ github.run_attempt }}
+          path: release-environment
+          if-no-files-found: error
+          retention-days: 90
       - name: Проверить происхождение support-образов до публикации
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
+          test "$(command -v gh)" = "$RUNNER_TEMP/homecloud-publication/bin/gh"
+          python3 scripts/ci/environment-evidence.py publication-check release-environment
           for role in postgres ingress buildkit gitleaks compose; do
             if [[ "$role" = postgres || "$role" = ingress || "$role" = buildkit ]]; then
               image=$(python3 - "$role" <<'PY'
@@ -188,221 +193,14 @@ jobs:
             fi
             python3 -B scripts/ci/sec03-provenance.py --role "$role" --reference "$image"
           done
-      - name: Install checksum-pinned publication tools
-        run: |
-          set -euo pipefail
-
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-          export PATH=/usr/bin:/bin
-
-          work="$RUNNER_TEMP/homecloud-publication"
-          mkdir -p "$work/bin" release-environment
-
-          curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' \
-            https://download.docker.com/linux/static/stable/x86_64/docker-29.10.1.tgz \
-            -o "$work/docker.tgz"
-
-          echo "061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962  $work/docker.tgz" \
-            | sha256sum --check
-
-          tar -xOf "$work/docker.tgz" docker/docker > "$work/bin/docker"
-          chmod 755 "$work/bin/docker"
-
-          curl --fail --silent --show-error --location \
-            --proto '=https' --proto-redir '=https' \
-            https://go.dev/dl/go1.27.5.linux-amd64.tar.gz \
-            -o "$work/go.tgz"
-
-          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $work/go.tgz" \
-            | sha256sum --check
-
-          tar -xzf "$work/go.tgz" -C "$work"
-
-          export PATH="$work/go/bin:$work/bin:$PATH"
-          export GOTOOLCHAIN=local GOENV=off GOWORK=off
-          export GOOS=linux GOARCH=amd64 CGO_ENABLED=0
-          export GOPATH="$work/gopath"
-          export GOBIN="$work/bin"
-          export GOMODCACHE="$work/modcache"
-          export GOCACHE="$work/buildcache"
-          export GOPROXY=https://proxy.golang.org
-          export GOSUMDB=sum.golang.org
-          export GOPRIVATE='' GONOSUMDB='' GONOPROXY=''
-          export GOINSECURE='' GOFLAGS=''
-          export GOVCS='*:off'
-
-          test "$(go env GOVERSION)" = go1.27.5
-
-          (
-            cd "$work"
-            go mod download -json go.podman.io/skopeo@v1.25.1 \
-              > "$GITHUB_WORKSPACE/release-environment/skopeo-module.json"
-
-            source=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["Sum"]=="h1:nBWldHLD/l3CDIDeNb1g65Da52I4YmyUFTbMHBmdJmQ="; assert m["GoModSum"]=="h1:XW7/MBxUWyG3TjQwl7y1dohh5HxOkkC4BaFxQYhCcWs="; print(m["Dir"])' "$GITHUB_WORKSPACE/release-environment/skopeo-module.json")
-
-            cp -R "$source" "$work/skopeo-src"
-            cd "$work/skopeo-src"
-            chmod u+w . go.mod go.sum
-
-            evidence="$GITHUB_WORKSPACE/release-environment"
-
-            go list -mod=mod -m all > "$evidence/skopeo-modules-before.txt"
-
-            go get github.com/go-jose/go-jose/v4@v4.1.6 golang.org/x/net@v0.64.0
-
-            go build -mod=readonly -trimpath -buildvcs=false \
-              -tags 'exclude_graphdriver_btrfs containers_image_openpgp' \
-              -o "$work/bin/skopeo" ./cmd/skopeo
-
-            go mod verify
-            go list -mod=readonly -m all > "$evidence/skopeo-modules-after.txt"
-
-            cp go.mod "$evidence/skopeo-patched.go.mod"
-            cp go.sum "$evidence/skopeo-patched.go.sum"
-
-          )
-
-          go version -m "$work/bin/skopeo" \
-            > release-environment/skopeo-build-info.txt
-
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          module = json.loads(
-              Path("release-environment/skopeo-module.json").read_text()
-          )
-          info = Path(
-              "release-environment/skopeo-build-info.txt"
-          ).read_text()
-
-          assert module["Path"] == "go.podman.io/skopeo"
-          assert module["Version"] == "v1.25.1"
-          assert module["Sum"].startswith("h1:")
-          assert module["GoModSum"].startswith("h1:")
-          assert not module.get("Error")
-
-          assert "go1.27.5" in info
-          assert "\tmod\tgo.podman.io/skopeo\t" in info
-          assert "\tdep\tgithub.com/go-jose/go-jose/v4\tv4.1.6\t" in info
-          assert "\tdep\tgolang.org/x/net\tv0.64.0\t" in info
-
-          def graph(name):
-              lines = Path("release-environment", name).read_text().splitlines()
-              return dict(line.split(maxsplit=1) for line in lines[1:])
-
-          before = graph("skopeo-modules-before.txt")
-          after = graph("skopeo-modules-after.txt")
-
-          expected_changes = {
-              "github.com/go-jose/go-jose/v4": ("v4.1.5", "v4.1.6"),
-              "golang.org/x/crypto": ("v0.58.0", "v0.60.0"),
-              "golang.org/x/mod": ("v0.41.0", "v0.42.0"),
-              "golang.org/x/net": ("v0.60.0", "v0.64.0"),
-              "golang.org/x/sync": ("v0.24.0", "v0.25.0"),
-              "golang.org/x/sys": ("v0.49.0", "v0.50.0"),
-              "golang.org/x/term": ("v0.47.0", "v0.48.0"),
-              "golang.org/x/text": ("v0.43.0", "v0.44.0"),
-              "golang.org/x/tools": ("v0.51.0", "v0.52.0"),
-          }
-          for module_name, (previous, next_version) in expected_changes.items():
-              assert before[module_name] == previous
-              before[module_name] = next_version
-
-          assert before == after, "Unexpected dependency graph changes"
-          assert "CGO_ENABLED=0" in info
-          PY
-
-          echo "$work/bin" >> "$GITHUB_PATH"
-
-      - name: Qualify actual static publication environment
-        run: |
-          set -euo pipefail
-          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
-          mkdir -p release-environment
-
-          for tool in docker skopeo; do
-            binary="$(command -v "$tool")"
-
-            test "$binary" = \
-              "$RUNNER_TEMP/homecloud-publication/bin/$tool"
-
-            LC_ALL=C readelf -lW "$binary" \
-              > "release-environment/$tool-elf-program.txt"
-
-            LC_ALL=C readelf -dW "$binary" \
-              > "release-environment/$tool-elf-dynamic.txt"
-
-            if grep -Eq '^[[:space:]]*INTERP[[:space:]]' \
-              "release-environment/$tool-elf-program.txt"; then
-              echo "Dynamic interpreter is not permitted"
-              exit 1
-            fi
-
-            if grep -Fq '(NEEDED)' \
-              "release-environment/$tool-elf-dynamic.txt"; then
-              echo "Unexpected dynamic dependency"
-              exit 1
-            fi
-          done
-
-          sh scripts/ci/install-trivy.sh "$RUNNER_TEMP/homecloud-trivy"
-
-          python3 -c 'import json,shutil,sys; names=("docker","gh","skopeo"); tools=[dict(id=name,path=shutil.which(name)) for name in names]; assert all(tool["path"] for tool in tools); json.dump(tools,open(sys.argv[1],"w"))' \
-            "$RUNNER_TEMP/release-tools.json"
-
-          sh scripts/ci/scan-environment.sh \
-            "$RUNNER_TEMP/homecloud-trivy/trivy" \
-            release-images-static none release-environment \
-            "$RUNNER_TEMP/release-tools.json"
-
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import shutil
-          from pathlib import Path
-
-          evidence = json.loads(
-              Path("release-environment/environment.json").read_text()
-          )
-
-          assert evidence["evidence_status"] == "PASS"
-          assert evidence["environment_id"] == "release-images-static"
-          assert evidence["source_commit"] == os.environ["GITHUB_SHA"]
-          assert evidence["github"]["run_id"] == os.environ["GITHUB_RUN_ID"]
-          assert evidence["github"]["run_attempt"] == os.environ["GITHUB_RUN_ATTEMPT"]
-
-          tools = evidence["executed_tools"]
-          assert len(tools) == 4
-          assert {tool["id"] for tool in tools} == {
-              "docker", "skopeo", "gh", "trivy"
-          }
-
-          for tool in tools:
-              actual = Path(tool["real_path"])
-              digest = hashlib.sha256(actual.read_bytes()).hexdigest()
-
-              assert digest == tool["sha256"]
-              assert digest == tool["postscan_real_sha256"]
-              assert digest == tool["postscan_staged_sha256"]
-
-              if tool["id"] in ("docker", "skopeo"):
-                  assert Path(shutil.which(tool["id"])).resolve() == actual
-
-          print("PUBLICATION_TOOLS_STATIC_PASS")
-          PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+      - name: Transfer the qualified gh to the signing job
+        id: qualified_gh
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-publication-environment-${{ github.run_attempt }}
-          path: release-environment
+          name: release-draft-gh-${{ github.run_attempt }}
+          path: release-environment/executed-tools/gh
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 7
       - name: Recheck qualified publication environment before registry access
         run: |
           set -euo pipefail
@@ -487,6 +285,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: read
     env:
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ needs.validate.outputs.commit }}
@@ -501,6 +300,12 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-lock-${{ github.run_attempt }}
+      - name: Verify and install the same-run qualified gh
+        env:
+          QUALIFIED_GH_ID: ${{ needs.images.outputs.qualified_gh_id }}
+          QUALIFIED_GH_DIGEST: ${{ needs.images.outputs.qualified_gh_digest }}
+          QUALIFIED_GH_SHA256: ${{ needs.images.outputs.qualified_gh_sha256 }}
+        run: python3 scripts/ci/publication-gh.py
       - name: Sign release lock; unsigned release is never created
         env:
           RELEASE_SIGNING_PRIVATE_KEY_B64: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_B64 }}
@@ -510,9 +315,14 @@ jobs:
           cp -- deploy/user/bootstrap.py upgrade-bootstrap.py
           python3 scripts/ci/release.py sign-lock --lock upgrade-bootstrap.py --signature upgrade-bootstrap.py.sig --public-key deploy/user/release-public.b64
       - name: Create draft only; never overwrite
+        env:
+          QUALIFIED_GH_SHA256: ${{ needs.images.outputs.qualified_gh_sha256 }}
         run: |
+          set -euo pipefail
+          qualified_gh="$RUNNER_TEMP/qualified-release-gh/bin/gh"
+          printf '%s  %s\n' "$QUALIFIED_GH_SHA256" "$qualified_gh" | sha256sum --check
           python3 scripts/ci/release.py verify-tag --tag "$TAG" --commit "$COMMIT"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
+          test "$("$qualified_gh" api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
           test "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT"
           python3 -c 'import json,sys; sys.path.insert(0,"scripts/ci"); import release; x=json.load(open("release-lock.json")); release.shape(x); assert x["tag"]==__import__("os").environ["TAG"] and x["commit"]==__import__("os").environ["COMMIT"] and x["tag_object"]==__import__("os").environ["TAG_OBJECT"]'
           python3 scripts/ci/release.py verify-lock-sig --lock release-lock.json --signature release-lock.json.sig --public-key deploy/user/release-public.b64
@@ -543,4 +353,4 @@ jobs:
           Статус: NOT_DEPLOYED. Mini-PC не обновлялся. Production NO_GO.
           Это кандидат CI, не квалифицированный D1 release-manifest и не доказательство target health/backup/rollback.
           NOTES
-          gh release create "$TAG" release-lock.json release-lock.json.sig upgrade-bootstrap.py upgrade-bootstrap.py.sig --verify-tag --draft --prerelease --target "$COMMIT" --title "HomeCloud $TAG — кандидат этапа D5.1" --notes-file "$RUNNER_TEMP/notes.md"
+          "$qualified_gh" release create "$TAG" release-lock.json release-lock.json.sig upgrade-bootstrap.py upgrade-bootstrap.py.sig --verify-tag --draft --prerelease --target "$COMMIT" --title "HomeCloud $TAG — кандидат этапа D5.1" --notes-file "$RUNNER_TEMP/notes.md"
