@@ -148,3 +148,5 @@ jobs:
             ${{ runner.temp }}/${{ matrix.role }}.scan.evidence.json
           if-no-files-found: warn
           retention-days: 30
+
+# Повторная квалификация всех пяти образов с исправлениями Alpine.
