@@ -90,23 +90,24 @@ jobs:
                              for path in scripts_diff.split(bytes([0])) if path}
           changed = bool(deploy_changed or scripts_changed)
           deploy_qualified = verifier.get('DEPLOY_ONLY_CHANGES', frozenset())
-          deploy_within_qualified = deploy_changed <= deploy_qualified
+          scripts_qualified = verifier['CI_ONLY_SCRIPT_CHANGES']
+
+          if not deploy_changed <= deploy_qualified:
+              expected_refusal = 'deploy changes outside qualified set; separate qualification required'
+          elif not scripts_changed <= scripts_qualified:
+              expected_refusal = 'root helper tree changed; separate qualification required'
+          else:
+              expected_refusal = None
+
           try:
               verifier['target_sources'](manifest, modules['test_contract'], source)
           except ValueError as error:
-              assert changed and str(error) in (
-                  'deploy changes outside qualified set; separate qualification required',
-                  'root helper tree changed; separate qualification required',
-              ), str(error)
-              if deploy_within_qualified:
-                  raise AssertionError('qualified deploy change was rejected')
+              assert expected_refusal is not None, 'qualified source change was rejected'
+              assert str(error) == expected_refusal, str(error)
               print('PASS: helper tree change refused by target gate')
           else:
+              assert expected_refusal is None, 'unqualified helper tree change was accepted'
               if changed:
-                  if not deploy_within_qualified:
-                      raise AssertionError('unqualified deploy change was accepted')
-                  assert scripts_changed <= verifier['CI_ONLY_SCRIPT_CHANGES'], \
-                      'accepted helper tree change outside the CI-only whitelist'
                   print('PASS: qualified deploy or CI-only script change accepted by target gate')
               else:
                   print('PASS: unchanged helper tree and target sources accepted')
