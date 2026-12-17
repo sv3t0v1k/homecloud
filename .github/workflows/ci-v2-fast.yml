@@ -49,11 +49,11 @@ jobs:
       - name: Recheck signed BuildKit provenance before TEST publication
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:77db52d9ca859736760a9f8faa5564ad6a7fcbd634b99a697e6746921b7e6bcd
+        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:570c3bf76aefb14ad3a475badf7f68d4b0c9bce053d6bf96e13d52fd53fb8641
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:77db52d9ca859736760a9f8faa5564ad6a7fcbd634b99a697e6746921b7e6bcd
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:570c3bf76aefb14ad3a475badf7f68d4b0c9bce053d6bf96e13d52fd53fb8641
       - uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
           registry: ghcr.io

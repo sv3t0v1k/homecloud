@@ -485,6 +485,26 @@ test('RELEASE rejects invalid dispatch instead of skipping publication', () => {
   assert.ok(draft);
   assert.equal(draft.if, undefined);
   assert.equal(draft['continue-on-error'], undefined);
-  assert.match(draft.run, /verify-lock-sig/);
-  assert.match(draft.run, /gh release create/);
+  const install = jobs.draft.steps.findIndex(step =>
+    step.run === 'python3 scripts/ci/publication-gh.py'
+  );
+  assert.ok(install >= 0 && install < jobs.draft.steps.indexOf(draft));
+  assert.deepEqual(jobs.draft.steps[install].env, {
+    QUALIFIED_GH_ID: '${{ needs.images.outputs.qualified_gh_id }}',
+    QUALIFIED_GH_DIGEST: '${{ needs.images.outputs.qualified_gh_digest }}',
+    QUALIFIED_GH_SHA256: '${{ needs.images.outputs.qualified_gh_sha256 }}',
+  });
+  assert.equal(
+    draft.env.QUALIFIED_GH_SHA256,
+    '${{ needs.images.outputs.qualified_gh_sha256 }}'
+  );
+  assert.match(draft.run, /^qualified_gh="\$RUNNER_TEMP\/qualified-release-gh\/bin\/gh"$/m);
+  assert.doesNotMatch(draft.run, /^\s*gh\s+release\s+create\b/m);
+
+  const command = /^"\$qualified_gh" release create "\$TAG" .* --verify-tag --draft --prerelease /m;
+  const create = draft.run.search(command);
+  const checksum = draft.run.indexOf(' | sha256sum --check');
+  const lock = draft.run.indexOf('verify-lock-sig --lock release-lock.json ');
+  const bootstrap = draft.run.indexOf('verify-lock-sig --lock upgrade-bootstrap.py ');
+  assert.ok(checksum >= 0 && checksum < lock && lock < bootstrap && bootstrap < create);
 });
