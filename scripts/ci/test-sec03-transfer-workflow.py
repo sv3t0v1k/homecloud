@@ -12,14 +12,14 @@ import unittest
 
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/sec03-oci-transfer.yml"
-BUILD_SHA = "fc98e3ee7e57257c39c76409840f42165c68ab53"
+BUILD_SHA = "16913ef7113adf9ed001aa45b2d81d90de1a8fe5"
 
 
 def validate(text):
-    for value in (f"ref: {BUILD_SHA}", f"BUILD_SHA: {BUILD_SHA}", "BUILD_RUN: '49805751252'",
+    for value in (f"ref: {BUILD_SHA}", f"BUILD_SHA: {BUILD_SHA}", "BUILD_RUN: '50007036716'",
                   "BUILD_ATTEMPT: '1'", "--expected \"$RUNNER_TEMP/sec03-built/$ROLE.build.json\"",
-                  "artifact_id: '17004144127'", "artifact_id: '17003058664'",
-                  "artifact_id: '17003844377'", "artifact_id: '17002239115'",
+                  "artifact_id: '17094196937'", "artifact_id: '17094920094'",
+                  "artifact_id: '17093192866'", "artifact_id: '17093253217'",
                   "artifact.get('digest') != os.environ['ARTIFACT_DIGEST']",
                   "run.get('run_attempt') != 1",
                   "certificate'].get('runInvocationURI') != expected_run",
@@ -52,7 +52,7 @@ class TransferWorkflowTests(unittest.TestCase):
 
     def test_five_role_custody_and_publication_scope(self):
         text = WORKFLOW.read_text()
-        self.assertIn("artifact_id: '17004049180'", text)
+        self.assertIn("artifact_id: '17094136242'", text)
         self.assertIn("homecloud-sec03-ingress", text)
         self.assertEqual(text.count("artifact_id:"), 5)
         self.assertEqual(text.count("artifact_digest:"), 5)
