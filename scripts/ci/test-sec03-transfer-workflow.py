@@ -50,6 +50,29 @@ class TransferWorkflowTests(unittest.TestCase):
     def test_real_workflow_has_build_proof_then_exact_transfer(self):
         validate(WORKFLOW.read_text())
 
+    def test_exact_transfer_source_qualifies_skopeo_only_after_build_verification(self):
+        text = WORKFLOW.read_text()
+        verify = text.index("Проверить build-time подпись")
+        checkout = text.index("uses: actions/checkout@", verify)
+        login = text.index("uses: docker/login-action@")
+        self.assertLess(checkout, login)
+        self.assertIn("ref: " + BUILD_SHA, text[:verify])
+        qualification = text[checkout:login]
+        for marker in (
+            "actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5",
+            "ref: ${{ github.sha }}", "persist-credentials: false",
+            "path: .transfer-qualification", "sparse-checkout: scripts/ci",
+            "working-directory: .transfer-qualification", "set -euo pipefail",
+            'test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$BUILD_SHA"',
+            'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+            'bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"',
+        ):
+            self.assertIn(marker, qualification)
+        self.assertLess(qualification.index('git rev-parse HEAD'), qualification.index('qualify-apt-tool.sh'))
+        self.assertEqual(text.count('qualify-apt-tool.sh skopeo'), 1)
+        for bypass in ("continue-on-error:", "if: always()", "|| true", "apt-get install"):
+            self.assertNotIn(bypass, text[:login])
+
     def test_five_role_custody_and_publication_scope(self):
         text = WORKFLOW.read_text()
         self.assertIn("artifact_id: '17094136242'", text)

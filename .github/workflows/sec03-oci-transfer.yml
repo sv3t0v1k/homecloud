@@ -134,8 +134,22 @@ jobs:
           if not result['verifiedTimestamps']:
               raise SystemExit('Signed build timestamp missing')
           PY
+      # The root checkout stays pinned to BUILD_SHA for archive verification.
+      # Only the runner qualification uses the immutable transfer source.
+      - name: Получить проверку инструмента из коммита переноса
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          path: .transfer-qualification
+          sparse-checkout: scripts/ci
+          persist-credentials: false
       - name: Квалифицировать фактически установленный skopeo
-        run: bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"
+        working-directory: .transfer-qualification
+        run: |
+          set -euo pipefail
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$BUILD_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"
       - uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
           registry: ghcr.io

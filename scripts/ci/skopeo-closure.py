@@ -838,8 +838,15 @@ def validate_evidence(evidence, rootfs_report, source_commit, run_id, attempt, i
             raise ValueError('Rootfs vulnerability is not bound to its package inventory')
         if identity in closure_names:
             strict_findings.append(finding)
-    if any(item.get('Severity') in ('HIGH', 'CRITICAL') for item in strict_findings):
-        raise ValueError('High/Critical finding in strict skopeo dependency closure')
+    blocked = [item for item in strict_findings if item['Severity'] in ('HIGH', 'CRITICAL')]
+    if blocked:
+        # Keep the host scan private. Only print bounded identifiers from this tool's closure.
+        def label(value):
+            return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+:~_-]{0,95}', value) else '?'
+        fields = ('Severity', 'VulnerabilityID', 'PkgName', 'InstalledVersion', 'FixedVersion')
+        details = [' '.join(label(item.get(key)) for key in fields) for item in blocked[:8]]
+        raise ValueError(f'High/Critical finding in strict {tool} dependency closure '
+                         f'({len(blocked)}; severity id package installed fixed): ' + '; '.join(details))
     return dict(gate='PASS', packages=len(installed), strict_findings=len(strict_findings),
                 closure_sha256=hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest())
 
