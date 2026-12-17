@@ -12,14 +12,14 @@ import unittest
 
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/sec03-oci-transfer.yml"
-BUILD_SHA = "fc98e3ee7e57257c39c76409840f42165c68ab53"
+BUILD_SHA = "16913ef7113adf9ed001aa45b2d81d90de1a8fe5"
 
 
 def validate(text):
-    for value in (f"ref: {BUILD_SHA}", f"BUILD_SHA: {BUILD_SHA}", "BUILD_RUN: '49805751252'",
+    for value in (f"ref: {BUILD_SHA}", f"BUILD_SHA: {BUILD_SHA}", "BUILD_RUN: '50007036716'",
                   "BUILD_ATTEMPT: '1'", "--expected \"$RUNNER_TEMP/sec03-built/$ROLE.build.json\"",
-                  "artifact_id: '17004144127'", "artifact_id: '17003058664'",
-                  "artifact_id: '17003844377'", "artifact_id: '17002239115'",
+                  "artifact_id: '17094196937'", "artifact_id: '17094920094'",
+                  "artifact_id: '17093192866'", "artifact_id: '17093253217'",
                   "artifact.get('digest') != os.environ['ARTIFACT_DIGEST']",
                   "run.get('run_attempt') != 1",
                   "certificate'].get('runInvocationURI') != expected_run",
@@ -50,9 +50,32 @@ class TransferWorkflowTests(unittest.TestCase):
     def test_real_workflow_has_build_proof_then_exact_transfer(self):
         validate(WORKFLOW.read_text())
 
+    def test_exact_transfer_source_qualifies_skopeo_only_after_build_verification(self):
+        text = WORKFLOW.read_text()
+        verify = text.index("Проверить build-time подпись")
+        checkout = text.index("uses: actions/checkout@", verify)
+        login = text.index("uses: docker/login-action@")
+        self.assertLess(checkout, login)
+        self.assertIn("ref: " + BUILD_SHA, text[:verify])
+        qualification = text[checkout:login]
+        for marker in (
+            "actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5",
+            "ref: ${{ github.sha }}", "persist-credentials: false",
+            "path: .transfer-qualification", "sparse-checkout: scripts/ci",
+            "working-directory: .transfer-qualification", "set -euo pipefail",
+            'test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$BUILD_SHA"',
+            'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+            'bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"',
+        ):
+            self.assertIn(marker, qualification)
+        self.assertLess(qualification.index('git rev-parse HEAD'), qualification.index('qualify-apt-tool.sh'))
+        self.assertEqual(text.count('qualify-apt-tool.sh skopeo'), 1)
+        for bypass in ("continue-on-error:", "if: always()", "|| true", "apt-get install"):
+            self.assertNotIn(bypass, text[:login])
+
     def test_five_role_custody_and_publication_scope(self):
         text = WORKFLOW.read_text()
-        self.assertIn("artifact_id: '17004049180'", text)
+        self.assertIn("artifact_id: '17094136242'", text)
         self.assertIn("homecloud-sec03-ingress", text)
         self.assertEqual(text.count("artifact_id:"), 5)
         self.assertEqual(text.count("artifact_digest:"), 5)

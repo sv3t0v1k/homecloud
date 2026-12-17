@@ -41,11 +41,11 @@
 
 Для первой установки на чистый сервер **Linux x86_64** изучите [требования и параметры установщика](docs/updates/user-installer-phase2.md). Понадобятся Git, Docker с Compose, Python 3, OpenSSL и права администратора.
 
-Следующие команды используют [стабильный выпуск 1.0.2](https://github.com/sv3t0v1k/homecloud/releases/tag/v1.0.2).
+Замените `vX.Y.Z` на тег [последнего стабильного выпуска](https://github.com/sv3t0v1k/homecloud/releases/latest), включая начальную букву `v`. Не берите тег из общего списка: там есть и неопубликованные кандидаты.
 
 ```bash
-git clone --branch v1.0.2 --depth 1 https://github.com/sv3t0v1k/homecloud.git
-cd homecloud
+git clone --branch vX.Y.Z --depth 1 https://github.com/sv3t0v1k/homecloud.git &&
+cd homecloud &&
 sudo ./deploy/user/install.sh
 ```
 

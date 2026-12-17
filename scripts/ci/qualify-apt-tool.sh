@@ -23,9 +23,22 @@ with open(result, 'w') as stream:
     json.dump(dict(command=['apt-get', 'update', '--error-on=any'], exit_code=0,
                    log_path=log, log_sha256=digest), stream, sort_keys=True)
 PY
-# Explicitly update glibc before capturing the dependency closure.
-sudo apt-get install --download-only --no-install-recommends -y "$tool" libc6
-sudo apt-get install --no-install-recommends -y "$tool" libc6
+# Upgrade relevant runner dependencies inside the captured APT transaction.
+# Noble's skopeo depends on passwd via libgpgme, gnupg, dirmngr and adduser.
+security_deps=(libc6)
+if [[ "$tool" == skopeo ]]; then security_deps+=(passwd); fi
+sudo apt-get install --download-only --no-install-recommends -y "$tool" "${security_deps[@]}"
+sudo apt-get install --no-install-recommends -y "$tool" "${security_deps[@]}"
+if [[ "$tool" == skopeo ]]; then
+  # CVE-2026-150246: never accept a stale mirror or merely unpacked package.
+  passwd_record=$(dpkg-query -W -f='${db:Status-Status} ${Version}' passwd)
+  read -r passwd_state passwd_version <<< "$passwd_record"
+  if [[ "$passwd_state" != installed || -z "$passwd_version" ]] ||
+      ! dpkg --compare-versions "$passwd_version" ge '1:4.13+dfsg1-4ubuntu3.4'; then
+    echo 'Skopeo requires installed Ubuntu Noble passwd >= 1:4.13+dfsg1-4ubuntu3.4' >&2
+    exit 2
+  fi
+fi
 python3 scripts/ci/skopeo-closure.py capture --tool "$tool" --baseline "$output/baseline.json" \
   --output "$output/closure.json" --binary "$(command -v "$tool")" --apt-update-status "$output/apt-update.json"
 sh scripts/ci/install-trivy.sh "$output/scanner"
@@ -33,6 +46,8 @@ workspace=$(realpath "${GITHUB_WORKSPACE:?}")
 cache="$output/scanner/cache"
 skip="/proc,/sys,/dev,/run,/tmp,/var/tmp,/var/lib/docker,/var/lib/containerd,$workspace,$output,$cache"
 "$output/scanner/trivy" --cache-dir "$cache" rootfs --config /dev/null \
+  --db-repository ghcr.io/aquasecurity/trivy-db:2 \
+  --db-repository mirror.gcr.io/aquasec/trivy-db:2 \
   --java-db-repository ghcr.io/aquasecurity/trivy-java-db:1 \
   --java-db-repository mirror.gcr.io/aquasec/trivy-java-db:1 \
   --skip-dirs "$skip" --scanners vuln --ignore-unfixed=false --ignorefile /dev/null \

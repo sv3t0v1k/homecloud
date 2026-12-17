@@ -4,17 +4,12 @@ FROM docker.io/moby/buildkit@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c9
 
 COPY --chown=0:0 --chmod=0755 buildkit-cni-bridge buildkit-cni-firewall buildkit-cni-host-local buildkit-cni-loopback buildkitd buildctl buildkit-runc /usr/bin/
 
-# SEC-03: адресное исправление BusyBox и OpenSSL.
+# Security floors on signed packages from the pinned base release branch.
+# Promotion requires scanning and signed provenance of the exact output digest.
 RUN apk add --no-cache --upgrade \
-    busybox=1.37.0-r32 \
-    busybox-binsh=1.37.0-r32 \
-    ssl_client=1.37.0-r32 \
-    libcrypto3=3.5.10-r0 \
-    libssl3=3.5.10-r0 \
-    openssl=3.5.10-r0 \
- && apk info -v | grep -Fx 'busybox-1.37.0-r32' \
- && apk info -v | grep -Fx 'busybox-binsh-1.37.0-r32' \
- && apk info -v | grep -Fx 'ssl_client-1.37.0-r32' \
- && apk info -v | grep -Fx 'libcrypto3-3.5.10-r0' \
- && apk info -v | grep -Fx 'libssl3-3.5.10-r0' \
- && apk info -v | grep -Fx 'openssl-3.5.10-r0'
+    'busybox>=1.37.0-r34' \
+    'busybox-binsh>=1.37.0-r34' \
+    'ssl_client>=1.37.0-r34' \
+    'libcrypto3>=3.5.10-r0' \
+    'libssl3>=3.5.10-r0' \
+    'openssl>=3.5.10-r0'

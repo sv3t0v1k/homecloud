@@ -16,20 +16,20 @@ jobs:
       matrix:
         include:
           - role: postgres
-            artifact_id: '17004144127'
-            artifact_digest: 'sha256:c9c7fab5018504b499c404e4454f91ba32126434cb15086441dc63c5f796507b'
+            artifact_id: '17094196937'
+            artifact_digest: 'sha256:9a0c4413e5b3980d92e6f39c04f549ecfe1a8cec3824d16a3efe515129586bbe'
           - role: ingress
-            artifact_id: '17004049180'
-            artifact_digest: 'sha256:3e9fbe238241324930f786ed9d93dead888ea34fef675fc4f838572995036da3'
+            artifact_id: '17094136242'
+            artifact_digest: 'sha256:a2429435c90f142e84418457bb68da2cdd9a498492f3cada83c9c1053783888c'
           - role: buildkit
-            artifact_id: '17003058664'
-            artifact_digest: 'sha256:f7cd888ba89380b17c718e0567e54168effccbee27750881dd490b32913e47d4'
+            artifact_id: '17094920094'
+            artifact_digest: 'sha256:f8f77df73c6140b2efc0469b034bc1cc4934fd8c0cc7ba92326cae996e06bcd4'
           - role: gitleaks
-            artifact_id: '17003844377'
-            artifact_digest: 'sha256:bcd9f853506ae966990de34c56302c03ff447feed3320711643ed7e5b6bfaa21'
+            artifact_id: '17093192866'
+            artifact_digest: 'sha256:86d9e382c9635d4a53f2538741193ce8fdd6678e692d9fc94a39b7dcbfbb2b19'
           - role: compose
-            artifact_id: '17002239115'
-            artifact_digest: 'sha256:ec3b1518b75247fa3794a96d4a037c6b3d22f2909f64ee6102ae6af9a159b7c5'
+            artifact_id: '17093253217'
+            artifact_digest: 'sha256:df7ebc78b4fe92a6bdfeb0c341979006b924073336c8bed5ca371b71f787fe93'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -39,14 +39,14 @@ jobs:
       attestations: write
       id-token: write
     env:
-      BUILD_SHA: fc98e3ee7e57257c39c76409840f42165c68ab53
-      BUILD_RUN: '49805751252'
+      BUILD_SHA: 16913ef7113adf9ed001aa45b2d81d90de1a8fe5
+      BUILD_RUN: '50007036716'
       BUILD_ATTEMPT: '1'
       PREDICATE_TYPE: https://github.com/sv3t0v1k/homecloud/attestations/sec03-oci-transfer/v1
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: fc98e3ee7e57257c39c76409840f42165c68ab53
+          ref: 16913ef7113adf9ed001aa45b2d81d90de1a8fe5
           persist-credentials: false
       - name: Получить исходный архив только из закреплённого build run
         env:
@@ -134,8 +134,22 @@ jobs:
           if not result['verifiedTimestamps']:
               raise SystemExit('Signed build timestamp missing')
           PY
+      # The root checkout stays pinned to BUILD_SHA for archive verification.
+      # Only the runner qualification uses the immutable transfer source.
+      - name: Получить проверку инструмента из коммита переноса
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          path: .transfer-qualification
+          sparse-checkout: scripts/ci
+          persist-credentials: false
       - name: Квалифицировать фактически установленный skopeo
-        run: bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"
+        working-directory: .transfer-qualification
+        run: |
+          set -euo pipefail
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$BUILD_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/ci/qualify-apt-tool.sh skopeo "$RUNNER_TEMP/apt-skopeo-transfer-${{ matrix.role }}"
       - uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
           registry: ghcr.io

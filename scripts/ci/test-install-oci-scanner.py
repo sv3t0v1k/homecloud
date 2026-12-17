@@ -22,7 +22,7 @@ case "$1" in
     test "$2" = '--platform'
     test "$3" = 'linux/amd64'
     case "$4" in
-      ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c|ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:b8f7326f64e0438659ef686ec8d051b2dd5a9a66b89a547bb2b186df90ce2369|ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:2da63357be43841221447784d4d12387cca54ee6d5f7f613ef1f36c05a5dbaaf)
+      ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c|ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:2c18fed3f051481f6e1947245c20ac297b1a04302b40fd84eec8083c8fbf6465|ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:e86f5abb9dc79f8a2073e375049c6aaeecae21159bd1b7ae55e67d5930c4781e)
         ;;
       *) exit 77 ;;
     esac
@@ -90,8 +90,8 @@ class InstallerTests(unittest.TestCase):
 
             image_digests = {
                 "trivy": "2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c",
-                "gitleaks": "b8f7326f64e0438659ef686ec8d051b2dd5a9a66b89a547bb2b186df90ce2369",
-                "compose": "2da63357be43841221447784d4d12387cca54ee6d5f7f613ef1f36c05a5dbaaf",
+                "gitleaks": "2c18fed3f051481f6e1947245c20ac297b1a04302b40fd84eec8083c8fbf6465",
+                "compose": "e86f5abb9dc79f8a2073e375049c6aaeecae21159bd1b7ae55e67d5930c4781e",
             }
 
             binary_digests = {

@@ -228,6 +228,31 @@ class ReleaseTests(unittest.TestCase):
         check('http://fixture.blob.core.windows.net/gh.zip', False)
         check('https://example.invalid/gh.zip', False)
 
+    def test_app_alpine_security_upgrades_require_floors_not_disappearing_exact_revisions(self):
+        import re
+        checkout = Path(__file__).resolve().parents[2]
+        base = {'busybox', 'busybox-binsh', 'ssl_client', 'libcrypto3', 'libssl3'}
+        node = base | {'musl', 'musl-utils', 'zlib'}
+        nginx = base | {'brotli-libs', 'curl', 'libcurl', 'libx11', 'libexpat',
+                        'libxslt', 'pcre2', 'tiff'}
+        for component, names in (('backend', [node]), ('frontend', [node, nginx])):
+            dockerfile = (checkout / component / 'Dockerfile').read_text()
+            blocks = re.findall(r'^RUN (?:[^\n]*\\\n)*[^\n]*', dockerfile, re.MULTILINE)
+            updates = [run for run in blocks if 'apk add --no-cache --upgrade' in run]
+            self.assertEqual(len(updates), len(names), component)
+            for update, expected in zip(updates, names):
+                match = re.findall(r"'([-a-z0-9_]+)>=([a-z0-9+_.-]+)'", update)
+                self.assertEqual(len(match), len(expected))
+                self.assertEqual({p for p, _ in match}, expected)
+                self.assertIn('apk add --no-cache --upgrade "$@"', update)
+                self.assertIn('apk info --exists "$@"', update)
+                self.assertLess(update.index('apk add --no-cache --upgrade "$@"'),
+                                update.index('apk info --exists "$@"'))
+                self.assertIn('apk info -v', update)
+                for unsafe in ('--allow-untrusted', '--force', '--repositories-file',
+                               '--check-certificate=no', '|| true'):
+                    self.assertNotIn(unsafe, update)
+
     def support_fixture(self):
         raw = {
             role: json.dumps({

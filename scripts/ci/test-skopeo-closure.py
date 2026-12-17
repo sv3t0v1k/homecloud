@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -14,6 +15,18 @@ spec.loader.exec_module(closure)
 
 
 class SkopeoClosureTests(unittest.TestCase):
+    def test_strict_apt_scan_prefers_publisher_database(self):
+        script = (HERE / 'qualify-apt-tool.sh').read_text()
+        invocation = script.split('rootfs --config /dev/null', 1)[1].split('python3 - "$output"', 1)[0]
+        self.assertEqual(
+            [line.split()[1] for line in invocation.splitlines()
+             if line.lstrip().startswith('--db-repository ')],
+            ['ghcr.io/aquasecurity/trivy-db:2', 'mirror.gcr.io/aquasec/trivy-db:2'],
+        )
+        self.assertIn('--scanners vuln --ignore-unfixed=false --ignorefile /dev/null', invocation)
+        self.assertNotIn('--skip-db-update', invocation)
+        self.assertNotIn('--offline-scan', invocation)
+
     @staticmethod
     def compare_versions(actual, operator, expected):
         left, right = tuple(map(int, actual.split('.'))), tuple(map(int, expected.split('.')))
@@ -273,6 +286,64 @@ class SkopeoClosureTests(unittest.TestCase):
                     dict(VulnerabilityID='CVE-CLOSURE', PkgName='libc6', InstalledVersion='2.39', Severity=severity)]
                 with self.assertRaisesRegex(ValueError, 'High/Critical'):
                     self.check()
+
+    def test_strict_error_only_includes_bounded_closure_identifiers(self):
+        findings = self.rootfs['Results'][0]['Vulnerabilities']
+        findings.append(dict(VulnerabilityID='CVE-2026-150246', PkgName='libc6',
+                             InstalledVersion='2.39', FixedVersion='2.40',
+                             Description='arbitrary text', Severity='HIGH'))
+        with self.assertRaisesRegex(ValueError, 'High/Critical') as error:
+            self.check()
+        detail = str(error.exception)
+        for value in ('CVE-2026-150246', 'libc6', '2.39', '2.40'):
+            self.assertIn(value, detail)
+        self.assertNotIn('CVE-PLATFORM', detail)
+        self.assertNotIn('arbitrary text', detail)
+        findings[-1].update(VulnerabilityID='bad\n::warning::', FixedVersion='x' * 8192)
+        with self.assertRaisesRegex(ValueError, 'High/Critical') as error:
+            self.check()
+        self.assertNotIn('::warning::', str(error.exception))
+        self.assertLess(len(str(error.exception)), 512)
+
+    def test_skopeo_installs_and_checks_signed_shadow_fix_before_capture(self):
+        script = (HERE / 'qualify-apt-tool.sh').read_text()
+        start = script.index('PY\n', script.index('json.dump(dict(command=')) + 3
+        end = script.index('python3 scripts/ci/skopeo-closure.py capture', start)
+        self.assertLess(script.index('skopeo-closure.py baseline'), start)
+        self.assertLess(end, script.index('skopeo-closure.py evaluate'))
+        # No real APT calls, even when running this test as root.
+        fixture = r'''
+set -euo pipefail
+PATH=/nonexistent
+tool=$1
+status=$2
+sudo() { printf '%s\n' "$*"; }
+dpkg-query() {
+    [[ "$*" == '-W -f=${db:Status-Status} ${Version} passwd' ]] || return 9
+    printf '%s\n' "$status"
+}
+dpkg() {
+    printf '%s\n' "$*"
+    [[ "$*" == '--compare-versions 1:4.13+dfsg1-4ubuntu3.4 ge 1:4.13+dfsg1-4ubuntu3.4' ]]
+}
+'''
+        def simulate(tool, status):
+            return subprocess.run(['bash', '-c', fixture + script[start:end] + '\necho CAPTURE',
+                                   'test', tool, status], text=True, capture_output=True)
+        for tool in ('skopeo', 'age'):
+            result = simulate(tool, 'installed 1:4.13+dfsg1-4ubuntu3.4')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = tool + ' libc6' + (' passwd' if tool == 'skopeo' else '')
+            self.assertEqual(result.stdout.splitlines()[:2], [
+                'apt-get install --download-only --no-install-recommends -y ' + expected,
+                'apt-get install --no-install-recommends -y ' + expected])
+            self.assertIn('CAPTURE', result.stdout)
+            self.assertEqual('--compare-versions' in result.stdout, tool == 'skopeo')
+        for status in ('installed 1:4.13+dfsg1-4ubuntu3.2',
+                       'unpacked 1:4.13+dfsg1-4ubuntu3.4', ''):
+            failed = simulate('skopeo', status)
+            self.assertNotEqual(failed.returncode, 0, status)
+            self.assertNotIn('CAPTURE', failed.stdout)
 
     def test_missing_closure_package_in_scan_blocks(self):
         self.rootfs['Results'][0]['Packages'] = self.rootfs['Results'][0]['Packages'][1:]

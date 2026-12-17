@@ -21,15 +21,12 @@ RUN --network=none --mount=type=bind,source=libxml2-2.13.9-r5.apk,target=/tmp/li
 
 # ENTRYPOINT, CMD, USER, ENV и VOLUME наследуются от base.
 
-# SEC-03: адресное исправление BusyBox и OpenSSL.
+# Security floors on signed packages from the pinned base release branch.
+# Promotion requires scanning and signed provenance of the exact output digest.
 RUN apk add --no-cache --upgrade \
-    busybox=1.37.0-r32 \
-    busybox-binsh=1.37.0-r32 \
-    ssl_client=1.37.0-r32 \
-    libcrypto3=3.5.10-r0 \
-    libssl3=3.5.10-r0 \
- && apk info -v | grep -Fx 'busybox-1.37.0-r32' \
- && apk info -v | grep -Fx 'busybox-binsh-1.37.0-r32' \
- && apk info -v | grep -Fx 'ssl_client-1.37.0-r32' \
- && apk info -v | grep -Fx 'libcrypto3-3.5.10-r0' \
- && apk info -v | grep -Fx 'libssl3-3.5.10-r0'
+    'busybox>=1.37.0-r34' \
+    'busybox-binsh>=1.37.0-r34' \
+    'ssl_client>=1.37.0-r34' \
+    'libcrypto3>=3.5.10-r0' \
+    'libssl3>=3.5.10-r0' \
+    'krb5-libs>=1.22.4-r0'
