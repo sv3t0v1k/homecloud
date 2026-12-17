@@ -15,6 +15,18 @@ spec.loader.exec_module(closure)
 
 
 class SkopeoClosureTests(unittest.TestCase):
+    def test_strict_apt_scan_prefers_publisher_database(self):
+        script = (HERE / 'qualify-apt-tool.sh').read_text()
+        invocation = script.split('rootfs --config /dev/null', 1)[1].split('python3 - "$output"', 1)[0]
+        self.assertEqual(
+            [line.split()[1] for line in invocation.splitlines()
+             if line.lstrip().startswith('--db-repository ')],
+            ['ghcr.io/aquasecurity/trivy-db:2', 'mirror.gcr.io/aquasec/trivy-db:2'],
+        )
+        self.assertIn('--scanners vuln --ignore-unfixed=false --ignorefile /dev/null', invocation)
+        self.assertNotIn('--skip-db-update', invocation)
+        self.assertNotIn('--offline-scan', invocation)
+
     @staticmethod
     def compare_versions(actual, operator, expected):
         left, right = tuple(map(int, actual.split('.'))), tuple(map(int, expected.split('.')))

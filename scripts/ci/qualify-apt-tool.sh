@@ -46,6 +46,8 @@ workspace=$(realpath "${GITHUB_WORKSPACE:?}")
 cache="$output/scanner/cache"
 skip="/proc,/sys,/dev,/run,/tmp,/var/tmp,/var/lib/docker,/var/lib/containerd,$workspace,$output,$cache"
 "$output/scanner/trivy" --cache-dir "$cache" rootfs --config /dev/null \
+  --db-repository ghcr.io/aquasecurity/trivy-db:2 \
+  --db-repository mirror.gcr.io/aquasec/trivy-db:2 \
   --java-db-repository ghcr.io/aquasecurity/trivy-java-db:1 \
   --java-db-repository mirror.gcr.io/aquasec/trivy-java-db:1 \
   --skip-dirs "$skip" --scanners vuln --ignore-unfixed=false --ignorefile /dev/null \
