@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef,
 import { flushSync } from 'react-dom'
 import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
+import { ObjectName, OpenObjectButton } from './FileOpenControls'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { ActionMenu } from '../ui/ActionMenu'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
@@ -1273,23 +1274,6 @@ function DirectoryTable({
       {action ? <OperationDialog key={`${action.kind}-${action.item.id}-${action.action}`} action={action} busy={pending} currentPath={currentPath} error={error} onClose={() => { setAction(null); setError(null) }} onSubmit={mutate} /> : null}
     </div>
   )
-}
-
-function ObjectName({ name, onOpen }: { name: string; onOpen(): void }) {
-  return <button className="file-name" type="button" title={name}
-    onClick={(event) => {
-      // Native keyboard and assistive-technology activation produces a click with detail 0.
-      if (event.detail === 0) {
-        event.stopPropagation()
-        onOpen()
-      }
-    }}
-    onDoubleClick={(event) => { event.currentTarget.focus(); onOpen() }}
-  ><span>{name}</span></button>
-}
-
-function OpenObjectButton({ icon, label, onOpen }: { icon: 'chevron' | 'preview'; label: string; onOpen(): void }) {
-  return <button className="icon-button open-object" type="button" aria-label={label} title={label} onClick={event => { event.currentTarget.focus(); onOpen() }}><Icon name={icon} /></button>
 }
 
 function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {

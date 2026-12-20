@@ -3,17 +3,10 @@ import { Link } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { getAdminUsers, type AdminUser } from '../account/api'
 import { useSession } from '../auth/SessionContext'
-import { nativeDownloadUrl } from '../files/download'
-import { LibraryUpload } from './LibraryUpload'
-import { LibraryLinks } from './LibraryLinks'
-import { Icon } from '../ui/Icon'
-import { formatBytes } from '../ui/formatBytes'
+import { LibraryDirectory, LibraryMount, type Library } from './LibraryDirectory'
 import './external-libraries.css'
 
 const endpoint = '/external-libraries'
-type Library = { id: string; name: string; available: boolean }
-type Node = { id: string; name: string; kind: 'folder' | 'file'; bytes: string | null }
-type Directory = { name: string; entries: Node[]; nextOffset: number | null; canUpload: boolean; canPublish: boolean }
 type AdminPanel = {
   sources: { key: string; available: boolean; registered: boolean }[]
   libraries: { id: string; name: string; indexed: boolean; scanning: boolean }[]
@@ -62,15 +55,7 @@ function LibraryShelfContent() {
   return <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
     <h3 id="external-library-shelf-title">Внешние библиотеки</h3>
     <ul className="external-library-shelf__rows">
-      {libraries.map(library => <li key={library.id}>
-        {library.available
-          ? <Link className="external-libraries__row" draggable={false} to={`/files/libraries/${encodeURIComponent(library.id)}`}>
-            <Icon name="folder" /><span>{library.name}</span>
-          </Link>
-          : <div className="external-libraries__row external-libraries__row--offline">
-            <Icon name="folder" /><span>{library.name}</span><small>Диск недоступен</small>
-          </div>}
-      </li>)}
+      {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
     </ul>
   </section>
 }
@@ -78,81 +63,15 @@ function LibraryShelfContent() {
 export function ExternalLibrariesPage({ libraryId }: { libraryId: string }) {
   const { libraries, failed, retry } = useLibraryList()
   const library = libraries?.find(item => item.id === libraryId)
-  return <section className="external-libraries">
-    <nav aria-label="Путь к библиотеке"><Link className="text-link" to="/files">Мои файлы</Link></nav>
-    <header className="external-libraries__head">
-      <div>
-        <p className="external-libraries__eyebrow">Внешняя библиотека</p>
-        <h1>{library?.name ?? 'Внешняя библиотека'}</h1>
-      </div>
-    </header>
+  if (library?.available) return <LibraryDirectory key={library.id} library={library} />
+  return <section className="files-page library-directory">
+    <nav className="breadcrumbs" aria-label="Путь к библиотеке"><Link className="text-link" to="/files">Мои файлы</Link></nav>
+    <header className="files-page-header"><div className="page-heading"><h2>{library?.name ?? 'Внешняя библиотека'}</h2></div></header>
     {failed ? <p className="inline-alert" role="alert">{listError} <button className="text-link" type="button" onClick={retry}>Повторить</button></p> : null}
     {!libraries && !failed ? <p role="status">Загружаем библиотеку…</p> : null}
     {libraries && !library ? <p role="alert">Библиотека недоступна или у вас нет доступа.</p> : null}
     {library && !library.available ? <p role="status">Диск недоступен. <button className="text-link" type="button" onClick={retry}>Проверить снова</button></p> : null}
-    {library?.available ? <LibraryDirectory key={library.id} library={library} /> : null}
   </section>
-}
-
-function LibraryDirectory({ library }: { library: Library }) {
-  const [trail, setTrail] = useState<Node[]>([])
-  const [page, setPage] = useState<Directory | null>(null)
-  const [offset, setOffset] = useState(0)
-  const [error, setError] = useState('')
-  const [refresh, setRefresh] = useState(0)
-  const parent = trail[trail.length - 1]?.id
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void apiRequest<Directory>({ url: `${endpoint}/${library.id}/entries`, params: { parent, offset }, signal: controller.signal }).then(
-      (value) => { if (!controller.signal.aborted) setPage(value) },
-      () => { if (!controller.signal.aborted) { setPage(null); setError('Папка недоступна. Проверьте подключение диска и права.') } },
-    )
-    return () => controller.abort()
-  }, [library.id, parent, offset, refresh])
-
-  const reset = () => { setOffset(0); setPage(null); setError('') }
-  function openFolder(folder: Node) { reset(); setTrail((previous) => [...previous, folder]) }
-  function goToDepth(depth: number) {
-    if (depth === trail.length && offset === 0) return
-    reset(); setTrail(trail.slice(0, depth))
-  }
-  async function download(node: Node) {
-    setError('')
-    try {
-      const result = await apiRequest<{downloadPath: string}>({
-        method: 'POST', url: `/external-library-downloads/${library.id}/${node.id}/prepare`, withCredentials: true,
-      })
-      if (!/^\/external-library-downloads\/[a-f0-9]{32}$/.test(result.downloadPath)) throw new Error('Invalid download path')
-      const anchor = document.createElement('a')
-      anchor.href = nativeDownloadUrl(result.downloadPath)
-      anchor.rel = 'noreferrer'
-      anchor.hidden = true
-      document.body.append(anchor)
-      try { anchor.click() } finally { anchor.remove() }
-    } catch { setError('Не удалось начать скачивание. Возможно, файл или права изменились.') }
-  }
-
-  return <div className="external-libraries__list">
-    {error ? <p role="alert" className="inline-alert">{error}</p> : null}
-      <nav className="external-libraries__crumbs" aria-label="Путь библиотеки">
-        <button className="button button--ghost" type="button" onClick={() => goToDepth(0)}>{library.name}</button>
-        {trail.map((folder, i) => <button key={folder.id} className="button button--ghost" type="button" aria-current={i === trail.length - 1 ? 'page' : undefined} onClick={() => goToDepth(i + 1)}>{folder.name}</button>)}
-      </nav>
-      {!page && !error ? <p role="status">Загружаем папку…</p> : null}
-      {parent && page?.canUpload ? <LibraryUpload key={parent} path={`${endpoint}/${library.id}/folders/${parent}/upload`}
-        onUploaded={() => setRefresh((value)=>value+1)} /> : null}
-      {parent && page?.canPublish ? <LibraryLinks key={parent} endpoint={`${endpoint}/${library.id}/folders/${parent}/links`} canUpload={page.canUpload} /> : null}
-      {page?.entries.length === 0 ? <p>Здесь пока пусто.</p> : null}
-      {page?.entries.map((node) => <button key={node.id} className="external-libraries__row" type="button" onClick={() => node.kind === 'folder' ? openFolder(node) : void download(node)}>
-        <Icon name={node.kind === 'folder' ? 'folder' : 'file'} /><span>{node.name}</span>
-        {node.kind === 'file' ? <small>{formatBytes(Number(node.bytes))}</small> : null}
-      </button>)}
-      <div className="external-libraries__actions">
-        {offset > 0 ? <button className="button button--ghost" type="button" onClick={() => { setPage(null); setOffset(Math.max(0, offset - 100)) }}>Назад</button> : null}
-        {page?.nextOffset != null ? <button className="button button--ghost" type="button" onClick={() => { setOffset(page.nextOffset!); setPage(null) }}>Дальше</button> : null}
-      </div>
-  </div>
 }
 
 export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationBusyChange(value: boolean): void; onUpdate?(): void }) {
