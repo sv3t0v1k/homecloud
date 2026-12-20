@@ -182,15 +182,15 @@ function FileWorkspaceScope({ children }: { children: ReactNode }) {
   </FileWorkspaceContext.Provider>
 }
 
-export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
+export function FileBrowserPage({ revision = 0, rootContent }: { revision?: number; rootContent?: ReactNode }) {
   const workspace = useContext(FileWorkspaceContext)
   if (!workspace) {
-    return <FileWorkspaceProvider><FileBrowserContent revision={revision} /></FileWorkspaceProvider>
+    return <FileWorkspaceProvider><FileBrowserContent revision={revision} rootContent={rootContent} /></FileWorkspaceProvider>
   }
-  return <FileBrowserContent revision={revision} />
+  return <FileBrowserContent revision={revision} rootContent={rootContent} />
 }
 
-function FileBrowserContent({ revision }: { revision: number }) {
+function FileBrowserContent({ revision, rootContent }: { revision: number; rootContent?: ReactNode }) {
   const { undoRevision } = useFileWorkspace()
   const { folderId: folderIdParam } = useParams()
   const location = useLocation()
@@ -375,6 +375,7 @@ function FileBrowserContent({ revision }: { revision: number }) {
         </div>
       ) : null}
       </div>
+      {folderIdParam === undefined ? rootContent : null}
       {page.status === 'loading' ? (
         <div aria-live="polite" className="directory-loading" role="status"><p className="sr-only">Загрузка файлов…</p>{[1, 2, 3, 4].map((row) => <div aria-hidden="true" className="skeleton-row" key={row}><span className="skeleton-icon" /><span className="skeleton-line" /><span className="skeleton-line skeleton-short" /></div>)}</div>
       ) : null}
