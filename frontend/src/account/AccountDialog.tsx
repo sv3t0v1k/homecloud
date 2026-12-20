@@ -13,7 +13,9 @@ import { UpdatesSection } from './UpdatesSection'
 import { UsersSection } from './UsersSection'
 import { ShareAppearanceSection } from './ShareAppearanceSection'
 
-type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance'
+import { AdminLibraries } from '../external-libraries/ExternalLibrariesPage'
+
+type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries'
 
 const personalSections = [
   { id: 'profile', label: 'Профиль', icon: 'user' },
@@ -21,13 +23,13 @@ const personalSections = [
   { id: 'security', label: 'Безопасность', icon: 'lock' },
 ] as const
 
-export function AccountDialog({ onClose }: { onClose(): void }) {
+export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void; onLibrariesChanged?(): void }) {
   const session = useSession()
   const [section, setSection] = useState<SettingsSection>('profile')
   const [canUpdate, setCanUpdate] = useState(false)
   const isAdmin = session.user?.role === 'ADMIN'
   const activeSection =
-    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance') && !isAdmin) ? 'profile' : section
+    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries') && !isAdmin) ? 'profile' : section
   const lock = useRef(false)
   const close = () => { if (!lock.current) onClose() }
   const dialogRef = useDialogFocus(close)
@@ -80,7 +82,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
   }
   function selectSection(next: SettingsSection) {
     if (lock.current || next === activeSection) return
-    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance') && !isAdmin)) return
+    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance' || next === 'libraries') && !isAdmin)) return
 
     setError(null)
     setNotice(null)
@@ -165,6 +167,19 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
                 <Icon name="link" />
                 <span>Публичные ссылки</span>
               </button> : null}
+              {isAdmin ? <button
+                aria-pressed={activeSection === 'libraries'}
+                className="settings-nav-button"
+                disabled={busy}
+                onClick={(event) => {
+                  event.currentTarget.focus()
+                  selectSection('libraries')
+                }}
+                type="button"
+              >
+                <Icon name="folder" />
+                <span>Внешние библиотеки</span>
+              </button> : null}
             </div>
           ) : null}
         </nav>
@@ -194,6 +209,7 @@ export function AccountDialog({ onClose }: { onClose(): void }) {
             session.updateUser({ ...session.user, ...updated, avatar: session.user.avatar })
           }}
         /> : null}
+        {activeSection === 'libraries' && isAdmin ? <AdminLibraries onMutationBusyChange={setMutationBusy} onUpdate={onLibrariesChanged} /> : null}
         {activeSection === 'share-appearance' && isAdmin ? <ShareAppearanceSection onMutationBusyChange={setMutationBusy} /> : null}
 
         {activeSection === 'security' ? (

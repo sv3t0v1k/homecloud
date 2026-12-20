@@ -12,3 +12,13 @@
 .external-libraries__form label,.external-libraries__policy label{display:grid;gap:.35rem}
 .external-libraries__policy{display:grid;gap:.65rem;max-width:38rem}
 .external-libraries__policy button{justify-self:start}
+
+.external-library-shelf{display:grid;gap:.45rem;margin-block:0 .9rem;min-width:0}
+.external-library-shelf h3{margin:0;color:var(--text-secondary);font-size:.875rem}
+.external-library-shelf__rows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.5rem;list-style:none;padding:0;margin:0}
+.external-library-shelf__rows li{min-width:0}
+.external-library-shelf .external-libraries__row{min-height:44px;text-decoration:none}
+.external-library-shelf .external-libraries__row span{white-space:normal;overflow-wrap:anywhere}
+.external-library-shelf .external-libraries__row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.external-library-shelf .external-libraries__row--offline{color:var(--text-secondary);cursor:default}
+.external-library-shelf .external-libraries__row--offline:hover{background:color-mix(in srgb,currentColor 6%,transparent)}
