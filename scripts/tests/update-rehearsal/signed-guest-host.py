@@ -8,7 +8,7 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 A="4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9"
 B="79af2f59f99102e0f010549311fd93d67426b4cc"
-GUEST_PIN="26c0a45137bfb7ef0c99fd39bd534ad96be6d303d21d2cc43e6204718571ec2f"
+GUEST_PIN="a888bd7bc2a037b9c7cde71723f11ea4162a1b5b0f7cf45cb67db428650812b4"
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
@@ -22,6 +22,17 @@ libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcom
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
 STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","INSTALL_A","SOURCE_UI","SIGNED_DISCOVERY_OR_UI"}
 MODES={"guest-preflight":"host-only","signed-A-to-B":"signed-ui"}
+
+BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
+               "NSS_DB_CREATE","LOOPBACK_CERT","LOOPBACK_HTTPS","NSS_TRUST","CHROMIUM_PROBE",
+               "CHROMIUM_LAUNCH","CHROMIUM_CONTEXT","HTTPS_RELAY","HTTPS_BODY","CHROMIUM_CLEANUP",
+               "NATIVE_HTTPS","NATIVE_RESPONSE","ROUTE_FETCH","ROUTE_FULFILL","RELAY_GOTO_BEFORE_ROUTE",
+               "RELAY_GOTO_DURING_ROUTE","RELAY_GOTO_AFTER_FULFILL","RELAY_RESPONSE","PROBE_ORIGIN",
+               "LOOPBACK_CLEANUP","NSS_CLEANUP"}
+BROWSER_KINDS={"COMMAND_FAILED","TIMEOUT","MISSING_FILE","PERMISSION_DENIED","IO_ERROR","ASSERTION_FAILED","UNEXPECTED"}
+BROWSER_SPECIFIC={"SANDBOX_REFUSED":{"CHROMIUM_LAUNCH"},"MISSING_RUNTIME":{"CHROMIUM_LAUNCH"},
+                  "TLS_REJECTED":{"HTTPS_RELAY","NATIVE_HTTPS","ROUTE_FETCH"},
+                  "RESPONSE_MISMATCH":{"HTTPS_BODY","NATIVE_RESPONSE","ROUTE_FETCH","RELAY_RESPONSE"}}
 
 def need(x,message):
     if not x: raise ValueError(message)
@@ -99,6 +110,11 @@ def accepted(x,mode,seen,source_id):
     phases=["HOST_READY"]+(["A_WINDOW","A_READY","UI_DONE"] if mode=="signed-A-to-B" else [])
     name=x.get("phase")
     if name=="STOP":
+        if set(x)=={"phase","stage","browserPhase","kind"} and x.get("stage")=="BROWSER_SETUP":
+            phase,kind=x["browserPhase"],x["kind"]
+            need(type(phase) is str and type(kind) is str and phase in BROWSER_PHASES
+                 and (kind in BROWSER_KINDS or phase in BROWSER_SPECIFIC.get(kind,())),"malformed refusal")
+            raise ValueError(f"guest stopped at BROWSER_SETUP {phase}: {kind}")
         need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
         raise ValueError("guest stopped at "+x["stage"])
     need(len(seen)<len(phases) and name==phases[len(seen)],"out-of-order guest evidence")
