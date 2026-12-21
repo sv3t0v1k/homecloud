@@ -2,6 +2,8 @@
 
 **Это не обновление VM100 или PROD.** Workflow на GitHub-hosted Linux/KVM работает со случайным владельцем и новыми виртуальными дисками. Права GitHub только `contents: read`, секретов подписи и API-записи нет. Ни этот workflow, ни его гость не выполняют merge или публикацию.
 
+Для обоих signed TEST install-режимов единственный origin — `https://hc-ui-update-<fixtureId>.example.test:8443`. Штатный production backend v1.0.6 отвергает `https://127.0.0.1:8443` в `FRONTEND_URL`, поэтому чистый гость добавляет одно имя в свой root-owned `/etc/hosts` и требует, чтобы оно разрешалось только в IPv4 `127.0.0.1`. Ingress по-прежнему слушает только `127.0.0.1`; TLS SAN генерируется штатным установщиком. Observer, update runner и root probe сверяют exact fixture ID/name/port; TLS и запрет редиректов сохраняются. Чистый browser-only preflight остаётся на числовом loopback, не меняет hosts и ничего не устанавливает.
+
 Ручной режим `guest-preflight` сохраняет изолированную проверку Docker, Chromium с sandbox и локального TLS без установки HomeCloud. `signed-A-to-B` доступен только владельцу из защищённой default-`main`; выбирайте его для этой фиксированной пары после отдельного согласования. Никаких входных SHA, PR, ключей или URL у workflow нет.
 
 ## Если A уже официально подписан, а первая установка не дошла до A_READY

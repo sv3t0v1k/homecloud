@@ -2,8 +2,7 @@
 // A's acceptance gate is strictly read-only apart from normal owner sign-in.
 const fs = require('node:fs');
 const { chromium } = require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE);
-const { relayLocalResponse, assertSource, validatePlan, verifySourceProof, assertLabSource } = require('./browser.cjs');
-const origin = 'https://127.0.0.1:8443';
+const { relayLocalResponse, assertSource, validatePlan, verifySourceProof, assertLabSource, fixtureBrowserArgs } = require('./browser.cjs');
 const checkRoute = '/api/v1/updates';
 const statusRoute = '/api/v1/updates/installations/current';
 function check(ok) { if (!ok) throw new Error('SOURCE_UI_REFUSED'); }
@@ -18,14 +17,16 @@ async function main() {
   const raw = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   check(raw && Object.keys(raw).every(key => ['origin','fixtureId','channel','baseline','sourceProof'].includes(key)));
   const p = validatePlan({ ...raw, mode:'observe' });
-  check(p.origin === origin && p.channel === 'test' && p.target === null);
+  check(p.channel === 'test' && p.target === null);
+  const origin = p.origin;
   const A = p.baseline.commit;
   verifySourceProof(p);
   assertLabSource(p);
+  const args = await fixtureBrowserArgs(p);
   const password = fs.readFileSync(0,'utf8').replace(/\r?\n$/, '');
   check(!/[\r\n]/.test(password) && password.length >= 12 && password.length <= 72);
   const executablePath = process.env.HOMECLOUD_CHROMIUM_BIN;
-  const b = await chromium.launch({executablePath,headless:true,chromiumSandbox:true});
+  const b = await chromium.launch({args,executablePath,headless:true,chromiumSandbox:true});
   try {
     let blockedUpdate = false;
     const context = await b.newContext({serviceWorkers:'block'});
@@ -42,6 +43,7 @@ async function main() {
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     await page.goto(origin+'/login',{waitUntil:'domcontentloaded'});
+    check(new URL(page.url()).origin === origin);
     await page.getByLabel('Электронная почта',{exact:true}).fill('hc-ui-update-'+p.fixtureId+'@example.test');
     await page.getByLabel('Пароль',{exact:true}).fill(password);
     await Promise.all([

@@ -8,7 +8,7 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='8619267becb177a18036247c3738f6d62df36563dea784c10746acc846d667d4'
+GUEST_PIN='deb4c7d683263965a15caab1287d7bebb862eb9b119db8bce956463e1d6f5ff5'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
@@ -17,15 +17,15 @@ MERGE_PIN='945f6550c7953be165e88962f7c0ebd49c6fe64ac0aff0a58681e8ba56160a47'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","978937558fe7bdfbed28e087498c3cadb6cb6288349f4a01c63c7cbd356dc7a1"),
- "host-probe.py":("scripts/tests/signed-update-host-probe.py","fc827e42a0fbe0cf5f354297c6ec6268a6adcad9d8995e7e2de436612fb92564"),
- "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","513b65e9d95957ed0b8777c28dcc4b1df455bb2e48f0b554782ada02de34ac9a"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","13d67c2fc59892e790774cd300e39bb2f6de1e0b394226091fa69bfc20397b24"),
+ "host-probe.py":("scripts/tests/signed-update-host-probe.py","aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949"),
+ "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a"),
 }
 GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-compose-v2 apparmor libnss3-tools
 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
-STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","FIXTURE_ORIGIN","REFERENCE_CHECKOUT","WAIT_SIGNED_A","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
 MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui"}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
