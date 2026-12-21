@@ -73,3 +73,27 @@ test("only permitted fixture origin, assets, read and synthetic writes can reach
     ["POST","/api/v1/auth/login",{email:"other@example.test",password:"synthetic"}],
   ]) assert.equal(request(method,url,data),false,url);
 });
+
+test("SSD clean receipts allow only an absent or empty owned directory and zero chunk rows", async () => {
+  const {proveCleanSsd}=require("./folder-hdd-proof.cjs");
+  const uid="550e8400-e29b-41d4-a716-446655440000";
+  const ss=await mkdtemp(path.join(tmpdir(),"hc-ssd-proof-"));
+  const file=path.join(ss,uid);
+  const transfer={uploadId:uid,tempPath:file,status:"completed",chunkCount:0};
+  try {
+    assert.equal(await proveCleanSsd([transfer],ss),1);
+    await mkdir(file);
+    assert.equal(await proveCleanSsd([transfer],ss),1);
+    await assert.rejects(proveCleanSsd([{...transfer,chunkCount:1}],ss),/durable chunk rows/);
+    await assert.rejects(proveCleanSsd([{...transfer,status:"uploading"}],ss),/session not completed/);
+    await assert.rejects(proveCleanSsd([{...transfer,uploadId:"550e8400-e29b-41d4-a716-446655440001"}],ss),/owner path/);
+    await writeFile(path.join(file,"unknown"),"payload");
+    await assert.rejects(proveCleanSsd([transfer],ss),/Residual SSD payload/);
+    await rm(file,{recursive:true});
+    await symlink(ss,file);
+    await assert.rejects(proveCleanSsd([transfer],ss));
+    await rm(file);
+    const provisionedDev=await require("node:fs/promises").stat(ss,{bigint:true});
+    await assert.rejects(proveCleanSsd([],ss,provisionedDev.dev+1n),/SSD device changed/);
+  } finally {await rm(ss,{recursive:true,force:true});}
+});

@@ -141,4 +141,36 @@ function allowBrowserRequest({origin,url,method,resource,data,allowedNames,allow
   if (route === "/api/v1/uploads/session") return allowedFiles.has(data?.filename) && key.test(data?.requestKey);
   return Boolean(session.exec(route)?.[1]);
 }
-module.exports = {inspectMountLayout, proveFolder, allowBrowserRequest};
+async function proveCleanSsd(transfers, root, expectedDevice) {
+  const resolved=path.resolve(root);
+  assert.equal(await fsp.realpath(resolved),resolved,"SSD root is not canonical");
+  const rootStat=await fsp.stat(resolved,{bigint:true});
+  assert.ok(rootStat.isDirectory());
+  const device=expectedDevice??rootStat.dev;
+  assert.equal(rootStat.dev,device,"SSD device changed");
+  const visited=new Set();
+  for(const item of transfers) {
+    assert.equal(item.status,"completed","SSD session not completed");
+    assert.equal(Number(item.chunkCount),0,"Nonzero durable chunk rows");
+    const id=item.uploadId, at=item.tempPath;
+    assert.ok(typeof at==="string"&&at.startsWith(resolved+path.sep)&&new RegExp("^"+UUID+"$").test(id)&&
+      path.resolve(at)===at&&path.basename(at)===id&&!visited.has(at),"Invalid SSD owner path");
+    visited.add(at);
+    const parent=path.dirname(at);
+    assert.equal(await fsp.realpath(parent),parent,"SSD session parent is not canonical");
+    assert.equal((await fsp.stat(parent,{bigint:true})).dev,device,"SSD device changed");
+    let handle;
+    try {handle=await fsp.open(at,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);}
+    catch(error) {if(error.code!=="ENOENT") throw error; continue;}
+    try {
+      const current=await handle.stat({bigint:true});
+      assert.ok(current.isDirectory()&&current.dev===device,"SSD device changed");
+      const pinned=await fsp.readdir("/proc/self/fd/"+handle.fd);
+      assert.equal(pinned.length,0,"Residual SSD payload");
+      const visible=await fsp.lstat(at,{bigint:true});
+      assert.ok(visible.isDirectory()&&visible.ino===current.ino&&visible.dev===current.dev,"SSD directory changed");
+    } finally {await handle.close();}
+  }
+  return visited.size;
+}
+module.exports = {inspectMountLayout, proveFolder, allowBrowserRequest, proveCleanSsd};

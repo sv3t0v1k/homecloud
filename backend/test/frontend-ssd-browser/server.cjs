@@ -17,7 +17,7 @@ if(originalUrl.hostname !== 'fixture-db' || originalUrl.pathname !== '/frontend_
 if(process.env.STORAGE_PATH !== '/storage' || process.env.UPLOAD_SSD_PATH !== '/ssd') throw Error('Exact owned storage roots required');
 const dualFolder = process.env.HOMECLOUD_FOLDER_DUAL_DISK_FIXTURE === '1';
 const fixtureOwners = new Set();
-let folderDevices;
+let folderDevices, fixtureSsdDevice;
 if (dualFolder) {
  mark('mount-layout');
   if (process.env.FIXTURE_SSD !== 'true') throw Error('Folder gate needs active SSD');
@@ -26,6 +26,7 @@ if (dualFolder) {
   assert.match(pgDevice ?? '', /^\d+:\d+$/, 'PG mount must be verified inside its separate fixture container');
   folderDevices = [...inspectMountLayout(fs.readFileSync('/proc/self/mountinfo','utf8'), ['/storage','/ssd']), pgDevice];
   assert.equal(new Set(folderDevices).size, 3, 'SSD/HDD/PG must have three distinct kernel devices');
+  fixtureSsdDevice=fs.statSync("/ssd",{bigint:true}).dev;
 }
 const schema = 'browser_' + randomUUID().replaceAll('-', '');
 let app, admin;
@@ -72,6 +73,7 @@ async function boot(){
  app.use(async(req,res,next)=>{
   if(req.path.startsWith('/__fixture')){
    if(req.get('x-fixture-control')!==controlKey)return res.status(403).end();
+   let proofPhase='proof-invalid';
    try{
 
     // Test process only: the existing fixture opt-in, Linux UID,
@@ -132,6 +134,7 @@ async function boot(){
           !Array.isArray(dirs) || !Array.isArray(files) || dirs.length+files.length > 1000 ||
           files.some(file => !file || typeof file.path !== 'string' || !Number.isSafeInteger(file.size) || file.size <= 0 ||
             !/^[0-9a-f]{64}$/.test(file.digest))) return res.status(400).end();
+      proofPhase='proof-inventory';
       const folders = await query('SELECT id,name,"parentId" FROM folders WHERE "userId"=$1 AND NOT "isDeleted"', [ownerId]);
       const rows = await query(`SELECT f.id,f.name,f.size,f."parentId",f."storagePath",f."relativeObjectKey" AS "objectKey",
         f."userId" AS "ownerId",f."storageLocationId",s."uploadId",s."workspaceId",s.status AS "sessionStatus",
@@ -141,24 +144,22 @@ async function boot(){
         WHERE f."userId"=$1 AND NOT f."isDeleted" AND NOT f."isFolder"`, [ownerId]);
       const receipts = await query(`SELECT kind,count(*)::int count FROM owner_admission_receipts WHERE "ownerId"=$1 GROUP BY kind ORDER BY kind`, [ownerId]);
       const sessions = (await query('SELECT count(*)::int count FROM upload_sessions WHERE "userId"=$1',[ownerId]))[0].count;
+      proofPhase='proof-receipts';
       assert.deepEqual(receipts, [{kind:'folder',count:dirs.length},{kind:'session',count:files.length}]);
       assert.equal(sessions, files.length, 'Unexpected additional sessions');
-      const {proveFolder} = require('./folder-hdd-proof.cjs');
+      const {proveFolder,proveCleanSsd} = require('./folder-hdd-proof.cjs');
       const {LEGACY_STORAGE_ID} = require('/app/dist/storage/storage-placement');
       const {SSD_UPLOAD_WORKSPACE_ID} = require('/app/dist/entities/upload-workspace.entity');
       const usage = (await query('SELECT "storageUsed"::text AS "storageUsed" FROM users WHERE id=$1', [ownerId]))[0];
+      proofPhase='proof-ssd';
       const transfers = await query(
-        `SELECT "tempPath",status FROM upload_sessions WHERE "userId"=$1`, [ownerId],
+        `SELECT s."uploadId",s."tempPath",s.status,
+           (SELECT count(*)::int FROM upload_chunks c WHERE c."sessionId"=s.id) AS "chunkCount"
+         FROM upload_sessions s WHERE s."userId"=$1`, [ownerId],
       );
-      let pending = 0;
-      for (const transfer of transfers) {
-        assert.match(transfer.tempPath, /^\/ssd\/(?:[A-Za-z0-9_.-]+\/)*[a-f0-9-]{36}$/);
-        assert.ok(!transfer.tempPath.split('/').includes('..'));
-        if (transfer.status !== 'completed') pending++;
-        try { await require('node:fs/promises').lstat(transfer.tempPath); pending++; }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-      }
-      const proof = await proveFolder({folders,files:rows,storageUsed:usage.storageUsed,pending}, {
+      assert.equal(await proveCleanSsd(transfers,'/ssd',fixtureSsdDevice),files.length);
+      proofPhase='proof-hdd';
+      const proof = await proveFolder({folders,files:rows,storageUsed:usage.storageUsed,pending:0}, {
         ownerId, dirs, files, initialStorageUsed:'0', root:'/storage', hddId:LEGACY_STORAGE_ID, ssdId:SSD_UPLOAD_WORKSPACE_ID,
       });
       return res.json({...proof, sessionReceipts:files.length, folderReceipts:dirs.length, devices:folderDevices});
@@ -167,7 +168,7 @@ async function boot(){
     if(req.path==='/__fixture/state')return res.json({schema,mode,controls,events,sessions:await query('SELECT "uploadId",filename,"expectedSha256","workspaceId",status,"uploadedCount","totalChunks" FROM upload_sessions ORDER BY id'),files:await query('SELECT id,name,size,"storagePath" as path,"relativeObjectKey","storageLocationId","uploadId" FROM files ORDER BY id'),receipts:await query('SELECT "uploadId",state,"cleanupState" FROM ssd_finalization_operations')});
     if(req.path==='/__fixture/quota' && req.method==='POST'){await query('UPDATE users SET "storageQuota"=1073741824 WHERE email=$1',[req.body.email]);return res.json({ok:true});}
     return res.status(404).end();
-   }catch(error){return res.status(500).json({message:dualFolder?'Folder fixture proof failed':error.message});}
+   }catch(error){return res.status(500).json({message:dualFolder?proofPhase:error.message});}
   }
   if(!dualFolder && req.path.startsWith('/api/v1/uploads')){
    event('request',{method:req.method,path:req.path});

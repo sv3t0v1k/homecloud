@@ -33,6 +33,10 @@ const primaryFilename = "00-resume.txt";
 const secondFilename = "01-retry.txt";
 const report = { ok:false, stage:"setup", checks:[], limitations:["Disposable virtual ext4/XFS; not a physical throughput test."] };
 const seen = { mkdir:[], admission:[], retry:[], complete:[] };
+const proofReasons=new Set(["proof-invalid","proof-inventory","proof-receipts","proof-ssd","proof-hdd"]);
+report.proof={reason:"not-started",files:0,sessions:0,acks:0};
+function fault(code) { return Object.assign(Error("Sealed folder fixture assertion"),{fixtureReason:code}); }
+
 let chromiumBrowser, faultError, midway, targetSession, acceptedIndex, resuming=false, dropChunks=false;
 let lostMkdir = false, lostAdmission = false, lostCompletion = false, rateLimited = false;
 
@@ -43,6 +47,10 @@ async function ctl(route, body, query = "") {
     headers:{"x-fixture-control":fixture.controlKey,"Content-Type":"application/json"},
     body:body ? JSON.stringify(body) : undefined, redirect:"error", signal:AbortSignal.timeout(45_000),
   });
+  if(route==="folder-proof"&&r.status!==200) {
+    const failure=await r.json().catch(()=>({}));
+    throw fault(proofReasons.has(failure.message)?failure.message:"proof-http");
+  }
   assert.equal(r.status, 200, `Owned fixture ${route} requires success`);
   return r.json();
 }
@@ -91,13 +99,13 @@ async function syntheticFolder() {
 async function serverResponse(route, expected) {
   // The fake failure starts only after this real, same-origin request returns.
   const response = await route.fetch({maxRedirects:0, timeout:90_000});
-  assert.equal(response.status(),expected,"Real upstream response did not commit");
+  if(response.status()!==expected)throw fault("unexpected-upstream");
   return response;
 }
 function chunkIndex(request) {
   const prefix = request.postDataBuffer()?.subarray(0, 2048).toString("utf8") ?? "";
   const index = /^Content-Disposition: form-data; name="chunkIndex"\r?\n\r?\n(\d+)\r?$/im.exec(prefix)?.[1];
-  assert.ok(index !== undefined, "Fixture must know the actual posted part index");
+  if(index===undefined)throw fault("chunk-index");
   return index;
 }
 async function simulate(route) {
@@ -138,7 +146,7 @@ async function simulate(route) {
   }
   if (targetSession && ep === `/api/v1/uploads/session/${targetSession}/chunk`) {
     if (dropChunks) return route.abort("internetdisconnected");
-    if (resuming) assert.notEqual(chunkIndex(request),acceptedIndex,"Browser resent a confirmed part after reload");
+    if (resuming&&chunkIndex(request)===acceptedIndex)throw fault("confirmed-chunk-resent");
     // Let Chromium send multipart bytes natively. route.fetch is used only
     // for the small JSON/empty writes whose successful replies are discarded.
     return route.continue();
@@ -180,7 +188,7 @@ async function run() {
       const data = type.startsWith("application/json") ? request.postDataJSON() : undefined;
       if (!allowBrowserRequest({origin:base.origin,url:request.url(),method:request.method(),
           resource:request.resourceType(),data,allowedNames,allowedFiles,credential:{email,password}})) {
-        throw Error("Blocked unapproved fixture browser request");
+        throw fault("route-denied");
       }
       if (!url.pathname.startsWith("/api/v1/")) return route.continue();
       await simulate(route);
@@ -229,13 +237,21 @@ async function run() {
   report.stage="irreversible-publish-proof-on-fixture-hdd";
   const proof = await waitFor("all files durably committed and cleaned", 240_000, async () => {
     const current = await state();
+    for(const n of [current.files,current.sessions.length,seen.complete.length])
+      if(!Number.isSafeInteger(n)||n<0||n>1000)throw fault("count-shape");
+    Object.assign(report.proof,{files:current.files,sessions:current.sessions.length,acks:seen.complete.length});
     if (current.files > manifest.files.length || current.sessions.length > manifest.files.length)
-      throw Error("Duplicate file/session count after restart");
-    if (current.files !== manifest.files.length || current.sessions.length !== manifest.files.length ||
-        seen.complete.length < 2 || !lostCompletion) return false;
-    try { return await ctl("folder-proof",{ownerId:account.id,...manifest}); }
-    catch { return false; }
+      throw fault("duplicate");
+    if (current.files !== manifest.files.length || current.sessions.length !== manifest.files.length) {
+      report.proof.reason="await-transfer"; return false;
+    }
+    if(seen.complete.length < 2 || !lostCompletion) {
+      report.proof.reason="await-completion-ack"; return false;
+    }
+    try { const result=await ctl("folder-proof",{ownerId:account.id,...manifest}); report.proof.reason="proof-verified"; return result; }
+    catch(error) { report.proof.reason=error.fixtureReason??"proof-http"; return false; }
   });
+  report.stage="post-proof-assertions";
   assert.equal(proof.files,manifest.files.length);
   assert.equal(proof.folders,manifest.dirs.length);
   assert.equal(proof.bytes,manifest.files.reduce((sum,file)=>sum+file.size,0));
@@ -244,6 +260,7 @@ async function run() {
   assert.equal(new Set(proof.devices).size,3);
   assert.ok(rateLimited && seen.retry.length >= 2 && seen.retry[1]-seen.retry[0] >= 1000, "Retry-After respected");
   assert.equal(new Set(seen.admission.map(item=>item.id)).size,1);
+  report.stage="ui-completion";
   const dock = page.getByRole("button",{name:"Пульт загрузок",exact:true});
   await dock.waitFor();
   if (await dock.getAttribute("aria-expanded") === "false") await dock.click();
@@ -258,6 +275,8 @@ async function run() {
 }
 run().catch(error => {
   // Store stage/result only, never raw request bodies, tokens, cookies or temporary root paths.
+  if(new Set(["count-shape","duplicate","route-denied","unexpected-upstream","chunk-index","confirmed-chunk-resent"]).has(error.fixtureReason))
+    report.proof.reason=error.fixtureReason;
   console.error(`Folder browser fixture failed in ${report.stage}: ${error.name}`);
   process.exitCode=1;
 }).finally(async () => {
