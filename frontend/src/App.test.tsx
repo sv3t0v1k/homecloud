@@ -125,6 +125,71 @@ describe('authentication UX', () => {
   beforeEach(() => tokenStorage.clear())
   afterEach(cleanup)
 
+  it('opens an allowed library directly from My Files and hides the old launcher and admin tools', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    const requests: string[] = []
+    apiClient.defaults.adapter = async (config) => {
+      requests.push(config.url ?? '')
+      if (config.url === '/external-libraries') return response(config, { success: true, data: [
+        { id: 'archive', name: 'Семейный архив', available: true },
+        { id: 'offline', name: 'Офлайн архив', available: false },
+      ] })
+      if (config.url === '/external-libraries/archive/entries') return response(config, { success: true, data: {
+        name: 'Семейный архив', entries: [{ id: 'photos', name: 'Фото', kind: 'folder', bytes: null }], nextOffset: null,
+        canUpload: false, canPublish: false,
+      } })
+      return isDirectoryRequest(config.url) ? emptyDirectoryResponse(config) : userResponse(config)
+    }
+    renderApp('/files')
+    const user = userEvent.setup()
+    expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeVisible()
+    expect(await screen.findByText('Диск недоступен')).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'Офлайн архив' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Внешние библиотеки' })).toBeNull()
+    await user.click(screen.getByRole('link', { name: 'Семейный архив' }))
+    expect(await screen.findByRole('button', { name: 'Фото' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Настроить библиотеки' })).toBeNull()
+    await user.click(screen.getByRole('link', { name: 'Мои файлы' }))
+    expect(await screen.findByRole('link', { name: 'Семейный архив' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Открыть аккаунт: Owner' }))
+    expect(screen.queryByRole('button', { name: 'Внешние библиотеки' })).toBeNull()
+    expect(requests).not.toContain('/external-libraries/admin')
+  })
+
+  it('offers configuration only in the administrator settings', async () => {
+    tokenStorage.set({ accessToken: 'stale', refreshToken: 'refresh' })
+    sessionClient.defaults.adapter = async (config) => response(config, { success: true, data: { accessToken: 'access', refreshToken: 'rotated' } })
+    let indexed = false
+    apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/users/me') {
+        const owner = userResponse(config)
+        return response(config, { ...owner.data, data: { ...owner.data.data, role: 'ADMIN' } })
+      }
+      if (config.url === '/external-libraries') return response(config, { success: true, data: indexed ? [
+        { id: 'archive', name: 'Мой архив', available: true },
+      ] : [] })
+      if (config.url === '/external-libraries/admin') return response(config, { success: true, data: {
+        sources: [], libraries: [{ id: 'archive', name: 'Мой архив', indexed, scanning: false }],
+      } })
+      if (config.method === 'post' && config.url === '/external-libraries/admin/archive/scan') {
+        indexed = true
+        return response(config, { success: true, data: {} })
+      }
+      return emptyDirectoryResponse(config)
+    }
+    renderApp('/files/libraries')
+    const user = userEvent.setup()
+    expect(await screen.findByRole('heading', { name: 'Мои файлы' })).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Внешние библиотеки' })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Открыть аккаунт: Owner' }))
+    await user.click(screen.getByRole('button', { name: 'Внешние библиотеки' }))
+    await user.click(await screen.findByRole('button', { name: 'Индексировать' }))
+    expect(await screen.findByRole('button', { name: 'Обновить индекс' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Закрыть' }))
+    expect(await screen.findByRole('link', { name: 'Мой архив' })).toBeVisible()
+  })
+
   it('signs in through the real contract and opens the protected area', async () => {
     apiClient.defaults.adapter = async (config) => {
       if (config.url === '/auth/login') {

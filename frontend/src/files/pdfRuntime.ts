@@ -4,6 +4,7 @@ import { HomeCloudPdfRangeTransport } from './pdfRangeTransport'
 
 export const PDFJS_VERSION = '6.5.438'
 export const MAX_PDF_BYTES = 256 * 1024 ** 2
+export const MAX_BUFFERED_PDF_BYTES = 16 * 1024 ** 2
 export const MAX_PDF_PAGES = 2000
 
 const RANGE_CHUNK_BYTES = 1024 ** 2
@@ -77,6 +78,25 @@ export function createPdfDocument(
   signal?: AbortSignal,
   onFailure?: (error: unknown) => void,
 ): PdfDocumentHandle {
+  return openPdf({ session }, signal, onFailure)
+}
+
+/** The authenticated library download is single-use, not a range session. */
+export function createBufferedPdfDocument(
+  data: Uint8Array,
+  signal?: AbortSignal,
+  onFailure?: (error: unknown) => void,
+): PdfDocumentHandle {
+  if (data.byteLength < 1 || data.byteLength > MAX_BUFFERED_PDF_BYTES) throw new PdfViewerLimitError()
+  return openPdf({ data }, signal, onFailure)
+}
+
+function openPdf(
+  source: { session: ViewerSession } | { data: Uint8Array },
+  signal?: AbortSignal,
+  onFailure?: (error: unknown) => void,
+): PdfDocumentHandle {
+  const session = 'session' in source ? source.session : undefined
   let port: Worker | undefined
   let worker: PDFWorker | undefined
   let task: DocumentTask | undefined
@@ -85,7 +105,7 @@ export function createPdfDocument(
   try {
     if (signal?.aborted) throw cancelled()
 
-    const url = validateSession(session)
+    const url = session ? validateSession(session) : undefined
     const assets = assetRoot()
 
     // Explicit Worker port avoids PDF.js automatic fake-worker setup.
@@ -96,17 +116,13 @@ export function createPdfDocument(
 
     worker = PDFWorker.create({ port })
 
-    transport = new HomeCloudPdfRangeTransport(
-      url,
-      session.size,
-      onTransportFailure,
-    )
+    if (session && url) transport = new HomeCloudPdfRangeTransport(url, session.size, onTransportFailure)
 
     task = getDocument({
-      range: transport,
+      ...('data' in source ? { data: source.data } : { range: transport }),
       worker,
-      withCredentials: true,
-      disableRange: false,
+      withCredentials: session !== undefined,
+      disableRange: session === undefined,
       disableStream: true,
       disableAutoFetch: true,
       rangeChunkSize: RANGE_CHUNK_BYTES,
@@ -135,7 +151,7 @@ export function createPdfDocument(
       worker?.destroy()
     } finally {
       port?.terminate()
-      void session.close()
+      void session?.close()
     }
 
     throw error
@@ -191,10 +207,10 @@ export function createPdfDocument(
     ownedPort.removeEventListener('messageerror', onWorkerError)
 
     stopped(reason)
-    ownedTransport.abort()
+    ownedTransport?.abort()
 
     // Revocation does not wait for parser destruction.
-    void session.close()
+    void session?.close()
 
     let finished = false
     const forceDeadline = setTimeout(
