@@ -44,6 +44,7 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
           python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
           python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py
+          python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
       - name: Prepare the same pinned isolated browser fixture
         run: |
           set -euo pipefail

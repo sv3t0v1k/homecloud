@@ -190,6 +190,25 @@ BROWSER_EXIT = {
     36: ('HTTPS_RELAY', 'COMMAND_FAILED'),
     37: ('HTTPS_BODY', 'RESPONSE_MISMATCH'),
     38: ('CHROMIUM_CLEANUP', 'COMMAND_FAILED'),
+    40: ('NATIVE_HTTPS', 'TLS_REJECTED'),
+    41: ('NATIVE_HTTPS', 'COMMAND_FAILED'),
+    42: ('NATIVE_HTTPS', 'TIMEOUT'),
+    43: ('NATIVE_RESPONSE', 'RESPONSE_MISMATCH'),
+    44: ('ROUTE_FETCH', 'TLS_REJECTED'),
+    45: ('ROUTE_FETCH', 'COMMAND_FAILED'),
+    46: ('ROUTE_FETCH', 'TIMEOUT'),
+    47: ('ROUTE_FETCH', 'RESPONSE_MISMATCH'),
+    48: ('ROUTE_FULFILL', 'COMMAND_FAILED'),
+    49: ('RELAY_GOTO_BEFORE_ROUTE', 'COMMAND_FAILED'),
+    50: ('RELAY_GOTO_AFTER_FULFILL', 'COMMAND_FAILED'),
+    51: ('RELAY_GOTO_BEFORE_ROUTE', 'TIMEOUT'),
+    52: ('RELAY_GOTO_AFTER_FULFILL', 'TIMEOUT'),
+    53: ('RELAY_RESPONSE', 'RESPONSE_MISMATCH'),
+    54: ('PROBE_ORIGIN', 'ASSERTION_FAILED'),
+    55: ('NATIVE_RESPONSE', 'COMMAND_FAILED'),
+    56: ('RELAY_RESPONSE', 'COMMAND_FAILED'),
+    57: ('RELAY_GOTO_DURING_ROUTE', 'COMMAND_FAILED'),
+    58: ('RELAY_GOTO_DURING_ROUTE', 'TIMEOUT'),
 }
 
 
@@ -228,7 +247,93 @@ const {chromium}=require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE);
 function knownTLS(e) {
   return /DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|ERR_CERT_|self.signed certificate|unable to verify the first certificate/i.test(String(e && e.message));
 }
+const timedOut = e => /TimeoutError|timed?\s*out|Timeout .*exceeded/i.test(String(e && (e.name + ' ' + e.message)));
+const abort = r => r.abort().catch(()=>{});
+const sameGet = (r,url) => r.url()===url && r.method()==='GET' && !r.redirectedFrom();
+const respMatches = (x,url) => x && x.status()===200 && x.url()===url;
+const desiredBody = 'private fixture';
+
+// Establish a same-origin document without using the local server. Then require an
+// actual native Chromium request to the synthetic HTTPS server with its NSS peer.
+async function nativeHTTPS(b,url) {
+  const seed=new URL('/fixture-probe-origin',url).href;
+  let p, certRefusal=false;
+  try {
+    p=await b.newPage({serviceWorkers:'block'});
+    p.on('requestfailed',r=>{
+      if(r.url()===url && knownTLS({message:r.failure()?.errorText})) certRefusal=true;
+    });
+    await p.route('**/*', r=>{
+      const q=r.request();
+      if(sameGet(q,seed)&&q.isNavigationRequest())
+        return r.fulfill({status:200,contentType:'text/html',body:'<!doctype html><title>Local probe</title>'}).catch(()=>abort(r));
+      if(sameGet(q,url)&&!q.isNavigationRequest()) return r.continue().catch(()=>abort(r));
+      return abort(r);
+    });
+  } catch { return 34; }
+  try {
+    if(!respMatches(await p.goto(seed,{timeout:10000}),seed)) return 41;
+    const r=await p.evaluate(async href=>{
+      let x;
+      try {
+        x=await fetch(href,{redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(10000)});
+      } catch(e) { return {failed:true,timeout:e?.name==='TimeoutError'}; }
+      try { return {status:x.status,url:x.url,body:await x.text()}; }
+      catch { return {bodyFailed:true}; }
+    },url);
+    if(r.failed) return certRefusal?40:r.timeout?42:41;
+    if(r.bodyFailed) return 55;
+    return r.status===200 && r.url===url && r.body===desiredBody ? 0 : 43;
+  } catch(e) { return certRefusal || knownTLS(e) ? 40 : timedOut(e) ? 42 : 41; }
+}
+
+async function relayHTTPS(b,url) {
+  let p, pending, stage='before', failed=0;
+  try {
+    p=await b.newPage({serviceWorkers:'block'});
+    await p.route('**/*',r=>{
+      const q=r.request();
+      if(!sameGet(q,url)||!q.isNavigationRequest()||stage!=='before') return abort(r);
+      stage='during';
+      pending=(async()=>{
+        let response;
+        try {
+          response=await r.fetch({maxRedirects:0,timeout:10000});
+          if(!respMatches(response,url)) { failed=47; return abort(r); }
+        } catch(e) { failed=knownTLS(e)?44:timedOut(e)?46:45; return abort(r); }
+        try { await r.fulfill({response}); }
+        catch { failed=48; return abort(r); }
+        stage='after';
+      })();
+      return pending;
+    });
+  } catch { return 34; }
+  let x;
+  try { x=await p.goto(url,{timeout:16000,waitUntil:'domcontentloaded'}); }
+  catch(e) {
+    return failed || (stage==='before' ? (timedOut(e)?51:49)
+      : stage==='after' ? (timedOut(e)?52:50) : (timedOut(e)?58:57));
+  }
+  // Browser navigation may report DOM ready before the fulfill acknowledgement reaches Node.
+  if(stage==='during' && pending) {
+    let timer;
+    try {
+      const settled=await Promise.race([pending.then(()=>true),new Promise(r=>{timer=setTimeout(()=>r(false),1500);})]);
+      if(!settled) return 58;
+    } finally { clearTimeout(timer); }
+  }
+  if(failed) return failed;
+  if(stage!=='after' || !respMatches(x,url)) return 53;
+  try { return (await x.text())===desiredBody ? 0 : 53; } catch { return 56; }
+}
+
 (async()=>{
+  let url;
+  try {
+    if(!/^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/?$/.test(process.argv[1])) { process.exitCode=54; return; }
+    url=new URL(process.argv[1]);
+    if(!url.port) { process.exitCode=54; return; }
+  } catch { process.exitCode=54; return; }
   let browser;
   try {
     browser=await chromium.launch({executablePath:process.env.HOMECLOUD_CHROMIUM_BIN,chromiumSandbox:true});
@@ -240,23 +345,34 @@ function knownTLS(e) {
     return;
   }
   try {
-    let p, transport=36;
-    try {
-      p=await browser.newPage();
-      await p.route('**/*',async r=>{
-        try { await r.fulfill({response:await r.fetch({maxRedirects:0})}); }
-        catch(e) { transport=knownTLS(e)?35:36; await r.abort().catch(()=>{}); }
-      });
-    } catch { process.exitCode=34; return; }
-    try {
-      const result=await p.goto(process.argv[1]);
-      if (!result || result.status()!==200 || (await result.text())!=='private fixture') process.exitCode=37;
-    } catch { process.exitCode=transport; }
+    const native=await nativeHTTPS(browser,url.href);
+    const relay=await relayHTTPS(browser,url.href);
+    // Keep the original relay as the primary diagnostic if both checks fail.
+    process.exitCode=relay || native;
   } finally {
     try { await browser.close(); } catch { if (!process.exitCode) process.exitCode=38; }
   }
 })().catch(()=>{if(!process.exitCode) process.exitCode=31;});
 """
+
+
+class ProbeHTTPServer(http.server.ThreadingHTTPServer):
+    """Do not perform TLS in the accepting loop; each peer has a bounded handshake."""
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, context, handler, *, deadline=5):
+        self.context, self.deadline = context, deadline
+        super().__init__(('127.0.0.1', 0), handler)
+
+    def finish_request(self, request, address):
+        request.settimeout(self.deadline)
+        try:
+            with self.context.wrap_socket(request, server_side=True) as peer:
+                super().finish_request(peer, address)
+        except (ssl.SSLError, TimeoutError, ConnectionError):
+            # A stalled or untrusted peer cannot block or disclose anything to the next peer.
+            pass
 
 
 def setup_browser():
@@ -308,10 +424,9 @@ def setup_browser():
                 '-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1',
                 '-keyout',str(key),'-out',str(pem))
         with browser_phase('LOOPBACK_HTTPS'):
-            server = http.server.HTTPServer(('127.0.0.1',0),Handler)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(str(pem),str(key))
-            server.socket = ctx.wrap_socket(server.socket,server_side=True)
+            server = ProbeHTTPServer(ctx, Handler)
             worker = threading.Thread(target=server.serve_forever,daemon=True)
             worker.start()
         imported = failed = False
@@ -321,7 +436,7 @@ def setup_browser():
                 imported = True
             with browser_phase('CHROMIUM_PROBE'):
                 browser_cmd([app/'node','-e',BROWSER_PROBE,
-                             'https://127.0.0.1:'+str(server.server_port)],pem=pem,timeout=60)
+                             'https://127.0.0.1:'+str(server.server_port)],pem=pem,timeout=80)
         except BrowserFailure:
             failed = True
             raise
