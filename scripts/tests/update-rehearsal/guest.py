@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Signed TEST rehearsal guest. Runs only inside the designated disposable KVM."""
+import contextlib
 import hashlib
 import http.server
 import json
@@ -172,31 +173,239 @@ def browser_cmd(args, *, pem=None, chrome=True, **kw):
     )
 
 
+class BrowserFailure(Exception):
+    """Fixed diagnostic only; callers never serialize an exception buffer."""
+    def __init__(self, phase, kind):
+        super().__init__('browser preflight refused')
+        self.phase, self.kind = phase, kind
+
+
+# Codes are generated exclusively by the small local Node loopback probe below.
+BROWSER_EXIT = {
+    31: ('CHROMIUM_LAUNCH', 'COMMAND_FAILED'),
+    32: ('CHROMIUM_LAUNCH', 'SANDBOX_REFUSED'),
+    33: ('CHROMIUM_LAUNCH', 'MISSING_RUNTIME'),
+    34: ('CHROMIUM_CONTEXT', 'COMMAND_FAILED'),
+    35: ('HTTPS_RELAY', 'TLS_REJECTED'),
+    36: ('HTTPS_RELAY', 'COMMAND_FAILED'),
+    37: ('HTTPS_BODY', 'RESPONSE_MISMATCH'),
+    38: ('CHROMIUM_CLEANUP', 'COMMAND_FAILED'),
+    40: ('NATIVE_HTTPS', 'TLS_REJECTED'),
+    41: ('NATIVE_HTTPS', 'COMMAND_FAILED'),
+    42: ('NATIVE_HTTPS', 'TIMEOUT'),
+    43: ('NATIVE_RESPONSE', 'RESPONSE_MISMATCH'),
+    44: ('ROUTE_FETCH', 'TLS_REJECTED'),
+    45: ('ROUTE_FETCH', 'COMMAND_FAILED'),
+    46: ('ROUTE_FETCH', 'TIMEOUT'),
+    47: ('ROUTE_FETCH', 'RESPONSE_MISMATCH'),
+    48: ('ROUTE_FULFILL', 'COMMAND_FAILED'),
+    49: ('RELAY_GOTO_BEFORE_ROUTE', 'COMMAND_FAILED'),
+    50: ('RELAY_GOTO_AFTER_FULFILL', 'COMMAND_FAILED'),
+    51: ('RELAY_GOTO_BEFORE_ROUTE', 'TIMEOUT'),
+    52: ('RELAY_GOTO_AFTER_FULFILL', 'TIMEOUT'),
+    53: ('RELAY_RESPONSE', 'RESPONSE_MISMATCH'),
+    54: ('PROBE_ORIGIN', 'ASSERTION_FAILED'),
+    55: ('NATIVE_RESPONSE', 'COMMAND_FAILED'),
+    56: ('RELAY_RESPONSE', 'COMMAND_FAILED'),
+    57: ('RELAY_GOTO_DURING_ROUTE', 'COMMAND_FAILED'),
+    58: ('RELAY_GOTO_DURING_ROUTE', 'TIMEOUT'),
+}
+
+
+@contextlib.contextmanager
+def browser_phase(phase):
+    try:
+        yield
+    except BrowserFailure:
+        raise
+    except Exception as error:
+        if isinstance(error, sp.CalledProcessError):
+            if phase == 'CHROMIUM_PROBE' and error.returncode in BROWSER_EXIT:
+                raise BrowserFailure(*BROWSER_EXIT[error.returncode]) from None
+            kind = 'COMMAND_FAILED'
+        elif isinstance(error, sp.TimeoutExpired):
+            kind = 'TIMEOUT'
+        elif isinstance(error, FileNotFoundError):
+            kind = 'MISSING_FILE'
+        elif isinstance(error, PermissionError):
+            kind = 'PERMISSION_DENIED'
+        elif isinstance(error, OSError):
+            kind = 'IO_ERROR'
+        elif isinstance(error, ValueError):
+            kind = 'ASSERTION_FAILED'
+        else:
+            kind = 'UNEXPECTED'
+        raise BrowserFailure(phase, kind) from None
+
+
+def browser_event(error):
+    return {'stage': 'BROWSER_SETUP', 'browserPhase': error.phase, 'kind': error.kind}
+
+
+BROWSER_PROBE = r"""
+const {chromium}=require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE);
+function knownTLS(e) {
+  return /DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|ERR_CERT_|self.signed certificate|unable to verify the first certificate/i.test(String(e && e.message));
+}
+const timedOut = e => /TimeoutError|timed?\s*out|Timeout .*exceeded/i.test(String(e && (e.name + ' ' + e.message)));
+const abort = r => r.abort().catch(()=>{});
+const sameGet = (r,url) => r.url()===url && r.method()==='GET' && !r.redirectedFrom();
+const respMatches = (x,url) => x && x.status()===200 && x.url()===url;
+const desiredBody = 'private fixture';
+
+// Establish a same-origin document without using the local server. Then require an
+// actual native Chromium request to the synthetic HTTPS server with its NSS peer.
+async function nativeHTTPS(b,url) {
+  const seed=new URL('/fixture-probe-origin',url).href;
+  let p, certRefusal=false;
+  try {
+    p=await b.newPage({serviceWorkers:'block'});
+    p.on('requestfailed',r=>{
+      if(r.url()===url && knownTLS({message:r.failure()?.errorText})) certRefusal=true;
+    });
+    await p.route('**/*', r=>{
+      const q=r.request();
+      if(sameGet(q,seed)&&q.isNavigationRequest())
+        return r.fulfill({status:200,contentType:'text/html',body:'<!doctype html><title>Local probe</title>'}).catch(()=>abort(r));
+      if(sameGet(q,url)&&!q.isNavigationRequest()) return r.continue().catch(()=>abort(r));
+      return abort(r);
+    });
+  } catch { return 34; }
+  try {
+    if(!respMatches(await p.goto(seed,{timeout:10000}),seed)) return 41;
+    const r=await p.evaluate(async href=>{
+      let x;
+      try {
+        x=await fetch(href,{redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(10000)});
+      } catch(e) { return {failed:true,timeout:e?.name==='TimeoutError'}; }
+      try { return {status:x.status,url:x.url,body:await x.text()}; }
+      catch { return {bodyFailed:true}; }
+    },url);
+    if(r.failed) return certRefusal?40:r.timeout?42:41;
+    if(r.bodyFailed) return 55;
+    return r.status===200 && r.url===url && r.body===desiredBody ? 0 : 43;
+  } catch(e) { return certRefusal || knownTLS(e) ? 40 : timedOut(e) ? 42 : 41; }
+}
+
+async function relayHTTPS(b,url) {
+  let p, pending, stage='before', failed=0;
+  try {
+    p=await b.newPage({serviceWorkers:'block'});
+    await p.route('**/*',r=>{
+      const q=r.request();
+      if(!sameGet(q,url)||!q.isNavigationRequest()||stage!=='before') return abort(r);
+      stage='during';
+      pending=(async()=>{
+        let response;
+        try {
+          response=await r.fetch({maxRedirects:0,timeout:10000});
+          if(!respMatches(response,url)) { failed=47; return abort(r); }
+        } catch(e) { failed=knownTLS(e)?44:timedOut(e)?46:45; return abort(r); }
+        try { await r.fulfill({response}); }
+        catch { failed=48; return abort(r); }
+        stage='after';
+      })();
+      return pending;
+    });
+  } catch { return 34; }
+  let x;
+  try { x=await p.goto(url,{timeout:16000,waitUntil:'domcontentloaded'}); }
+  catch(e) {
+    return failed || (stage==='before' ? (timedOut(e)?51:49)
+      : stage==='after' ? (timedOut(e)?52:50) : (timedOut(e)?58:57));
+  }
+  // Browser navigation may report DOM ready before the fulfill acknowledgement reaches Node.
+  if(stage==='during' && pending) {
+    let timer;
+    try {
+      const settled=await Promise.race([pending.then(()=>true),new Promise(r=>{timer=setTimeout(()=>r(false),1500);})]);
+      if(!settled) return 58;
+    } finally { clearTimeout(timer); }
+  }
+  if(failed) return failed;
+  if(stage!=='after' || !respMatches(x,url)) return 53;
+  try { return (await x.text())===desiredBody ? 0 : 53; } catch { return 56; }
+}
+
+(async()=>{
+  let url;
+  try {
+    if(!/^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/?$/.test(process.argv[1])) { process.exitCode=54; return; }
+    url=new URL(process.argv[1]);
+    if(!url.port) { process.exitCode=54; return; }
+  } catch { process.exitCode=54; return; }
+  let browser;
+  try {
+    browser=await chromium.launch({executablePath:process.env.HOMECLOUD_CHROMIUM_BIN,chromiumSandbox:true});
+  } catch(e) {
+    const m=String(e && e.message);
+    if (/error while loading shared libraries|cannot open shared object file|Host system is missing dependencies/i.test(m)) process.exitCode=33;
+    else if (/No usable sandbox|Failed to move to new namespace|Failed to unshare|sandbox.*userns.*Operation not permitted/i.test(m)) process.exitCode=32;
+    else process.exitCode=31;
+    return;
+  }
+  try {
+    const native=await nativeHTTPS(browser,url.href);
+    const relay=await relayHTTPS(browser,url.href);
+    // Keep the original relay as the primary diagnostic if both checks fail.
+    process.exitCode=relay || native;
+  } finally {
+    try { await browser.close(); } catch { if (!process.exitCode) process.exitCode=38; }
+  }
+})().catch(()=>{if(!process.exitCode) process.exitCode=31;});
+"""
+
+
+class ProbeHTTPServer(http.server.ThreadingHTTPServer):
+    """Do not perform TLS in the accepting loop; each peer has a bounded handshake."""
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, context, handler, *, deadline=5):
+        self.context, self.deadline = context, deadline
+        super().__init__(('127.0.0.1', 0), handler)
+
+    def finish_request(self, request, address):
+        request.settimeout(self.deadline)
+        try:
+            with self.context.wrap_socket(request, server_side=True) as peer:
+                super().finish_request(peer, address)
+        except (ssl.SSLError, TimeoutError, ConnectionError):
+            # A stalled or untrusted peer cannot block or disclose anything to the next peer.
+            pass
+
+
 def setup_browser():
     app = Path('/opt/hc-browser')
-    app.mkdir()
-    cmd('tar', '-xzf', str(TOOL/'browser.tar.gz'), '-C', str(app), '--no-same-owner')
-    cmd('useradd', '--create-home', '--shell', '/usr/sbin/nologin', USER)
-    exe = browser_cmd([app/'node','-p',
-                       'require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE).chromium.executablePath()'],
-                      chrome=False).decode().strip()
-    binary = Path(exe).resolve(strict=True)
-    require((app/'browsers') in binary.parents and binary.stat().st_uid == 0
-            and not binary.stat().st_mode & 0o022, 'untrusted browser path')
-    (BASE/'chromium-path').write_text(str(binary))
-    # Ubuntu Noble may require a userns grant for this exact Chromium executable.
-    restriction = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
-    if restriction.exists() and restriction.read_text().strip() == '1':
-        require(re.fullmatch(r'[/a-zA-Z0-9._-]+', str(binary)), 'unsafe AppArmor path')
-        profile = Path('/etc/apparmor.d/hc-disposable-chromium')
-        require(not profile.exists(), 'profile already exists')
-        profile.write_text('abi <abi/4.0>,\ninclude <tunables/global>\nprofile hc-disposable-chromium '
-                           + str(binary) + ' flags=(unconfined) {\n  userns,\n}\n')
-        cmd('apparmor_parser', '-a', str(profile))
+    with browser_phase('ARCHIVE_EXTRACT'):
+        app.mkdir()
+        cmd('tar', '-xzf', str(TOOL/'browser.tar.gz'), '-C', str(app), '--no-same-owner')
+    with browser_phase('USER_CREATE'):
+        cmd('useradd', '--create-home', '--shell', '/usr/sbin/nologin', USER)
+    with browser_phase('NODE_PROBE'):
+        exe = browser_cmd([app/'node','-p',
+                           'require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE).chromium.executablePath()'],
+                          chrome=False).decode().strip()
+    with browser_phase('BINARY_PATH'):
+        binary = Path(exe).resolve(strict=True)
+        require((app/'browsers') in binary.parents and binary.stat().st_uid == 0
+                and not binary.stat().st_mode & 0o022, 'untrusted browser path')
+        (BASE/'chromium-path').write_text(str(binary))
+    # Keep the existing per-binary Ubuntu userns policy and Chromium sandbox.
+    with browser_phase('APPARMOR_LOAD'):
+        restriction = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
+        if restriction.exists() and restriction.read_text().strip() == '1':
+            require(re.fullmatch(r'[/a-zA-Z0-9._-]+', str(binary)), 'unsafe AppArmor path')
+            profile = Path('/etc/apparmor.d/hc-disposable-chromium')
+            require(not profile.exists(), 'profile already exists')
+            profile.write_text('abi <abi/4.0>,\ninclude <tunables/global>\nprofile hc-disposable-chromium '
+                               + str(binary) + ' flags=(unconfined) {\n  userns,\n}\n')
+            cmd('apparmor_parser', '-a', str(profile))
     nss = '/home/' + USER + '/.pki/nssdb'
-    Path(nss).mkdir(parents=True, mode=0o700)
-    cmd('chown', '-R', USER+':'+USER, '/home/'+USER+'/.pki')
-    browser_cmd(['certutil','-N','--empty-password','-d','sql:'+nss])
+    with browser_phase('NSS_DB_CREATE'):
+        Path(nss).mkdir(parents=True, mode=0o700)
+        cmd('chown', '-R', USER+':'+USER, '/home/'+USER+'/.pki')
+        browser_cmd(['certutil','-N','--empty-password','-d','sql:'+nss])
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -210,32 +419,43 @@ def setup_browser():
     with tempfile.TemporaryDirectory(dir='/run') as private:
         pem = BASE/'host-preflight.crt'
         key = Path(private)/'key'
-        cmd('openssl','req','-x509','-newkey','rsa:2048','-sha256','-nodes','-days','1',
-            '-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1',
-            '-keyout',str(key),'-out',str(pem))
-        server = http.server.HTTPServer(('127.0.0.1',0),Handler)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(str(pem),str(key))
-        server.socket = ctx.wrap_socket(server.socket,server_side=True)
-        worker = threading.Thread(target=server.serve_forever,daemon=True)
-        worker.start()
-        browser_cmd(['certutil','-A','-t','P,,','-n','fixture-preflight','-i',str(pem),'-d','sql:'+nss])
+        with browser_phase('LOOPBACK_CERT'):
+            cmd('openssl','req','-x509','-newkey','rsa:2048','-sha256','-nodes','-days','1',
+                '-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1',
+                '-keyout',str(key),'-out',str(pem))
+        with browser_phase('LOOPBACK_HTTPS'):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(pem),str(key))
+            server = ProbeHTTPServer(ctx, Handler)
+            worker = threading.Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+        imported = failed = False
         try:
-            browser_cmd([app/'node','-e',
-                """const {chromium}=require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE);
-                (async()=>{const b=await chromium.launch({executablePath:process.env.HOMECLOUD_CHROMIUM_BIN,
-                chromiumSandbox:true});try{const p=await b.newPage();
-                await p.route('**/*',async r=>r.fulfill({response:await r.fetch({maxRedirects:0})}));
-                const x=await p.goto(process.argv[1]);
-                if(x.status()!==200||(await x.text())!=='private fixture')throw Error('wrong response');
-                }finally{await b.close()}})().catch(()=>process.exit(1));""",
-                'https://127.0.0.1:'+str(server.server_port)],pem=pem,timeout=60)
+            with browser_phase('NSS_TRUST'):
+                browser_cmd(['certutil','-A','-t','P,,','-n','fixture-preflight','-i',str(pem),'-d','sql:'+nss])
+                imported = True
+            with browser_phase('CHROMIUM_PROBE'):
+                browser_cmd([app/'node','-e',BROWSER_PROBE,
+                             'https://127.0.0.1:'+str(server.server_port)],pem=pem,timeout=80)
+        except BrowserFailure:
+            failed = True
+            raise
         finally:
-            server.shutdown()
-            server.server_close()
-            worker.join()
-            browser_cmd(['certutil','-D','-n','fixture-preflight','-d','sql:'+nss])
-            pem.unlink()
+            # Do not let a secondary cleanup error erase the original stage.
+            try:
+                with browser_phase('LOOPBACK_CLEANUP'):
+                    server.shutdown()
+                    server.server_close()
+                    worker.join(timeout=10)
+                    require(not worker.is_alive(), 'loopback thread did not terminate')
+                if imported:
+                    with browser_phase('NSS_CLEANUP'):
+                        browser_cmd(['certutil','-D','-n','fixture-preflight','-d','sql:'+nss])
+                with browser_phase('LOOPBACK_CLEANUP'):
+                    pem.unlink()
+            except BrowserFailure:
+                if not failed:
+                    raise
 
 
 def verify_tools():
@@ -424,6 +644,11 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except BrowserFailure as error:
+        try:
+            emit('STOP', **browser_event(error))
+        finally:
+            sys.exit(1)
     except Exception:
         # pexpect, subprocess and browser exceptions can contain credentials. Never print their buffers.
         try:

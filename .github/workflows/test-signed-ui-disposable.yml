@@ -42,6 +42,8 @@ jobs:
           test -c /dev/kvm
           python3 -IB scripts/tests/update-rehearsal/test_host_only.py
           python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
+          python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py
+          python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
           python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
           node --test scripts/tests/signed-update-browser.test.cjs
       - name: Prepare disposable tools from pinned official sources
