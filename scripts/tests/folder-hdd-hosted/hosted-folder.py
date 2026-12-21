@@ -76,7 +76,7 @@ def checked_receipt(line):
     need(isinstance(evidence,dict), "invalid proof")
     if evidence.get("phase")=="STOP":
         if set(evidence)=={"phase","stage","step","browser","exit","oom"}:
-            need(evidence["stage"]=="fixture" and evidence["step"] in {name for _,name in DIAG["STEPS"]}|{"unknown"}
+            need(evidence["stage"]=="fixture" and evidence["step"] in DIAG["SHELL_STEPS"]
                  and evidence["browser"] in DIAG["STAGES"]|{"unavailable"}
                  and type(evidence["exit"]) is int and 1<=evidence["exit"]<=255
                  and (evidence["oom"] is None or type(evidence["oom"]) is bool), "invalid fixture diagnostic")
@@ -98,7 +98,7 @@ def seed(work, nonce, mark):
             file.truncate(2*1024**3)
         run("mkfs.ext4","-q","-F","-m","0","-U",image_ids[dev],str(work/(dev+".raw")))
     diagnostic_inputs=[{"path":"/opt/hc-folder/"+file,"permissions":"0644","content":(HERE/file).read_text()}
-                       for file in ("fixture-shell-receipt.sh","fixture-diagnostic.py")]
+                       for file in ("fixture-staged-runner.py","fixture-diagnostic.py")]
     env = {"HC_SHA":SOURCE,"HC_ID":nonce,"HC_MARK":mark,"HDD_UUID":image_ids["storage"],
            "SSD_UUID":image_ids["upload"],"PG_UUID":image_ids["db"]}
     config = {"hostname":"hc-folder-"+nonce,"disable_root":True,"ssh_pwauth":False,"users":[],
