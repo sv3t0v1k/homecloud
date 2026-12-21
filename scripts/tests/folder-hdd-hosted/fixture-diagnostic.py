@@ -5,6 +5,13 @@ STAGES = {"setup","actual-folder-selection","accepted-chunk-before-reload","irre
 import runpy
 MARKERS=runpy.run_path(str(Path(__file__).with_name("fixture-staged-runner.py")))["MARKERS"]
 SHELL_STEPS=frozenset(MARKERS.values())|{"unknown"}
+API_STEPS=frozenset({"unavailable","exited","oom"})
+RELAY_STEPS=frozenset({"unavailable","identity","scope","address","network-input","container-input","cli","listen","portfile","unknown"})
+def enum_receipt(path, allowed):
+    raw=regular(path,40)
+    candidate=raw[:-1].decode("ascii",errors="replace") if raw.endswith(b"\n") else ""
+    return candidate if candidate in allowed else "unavailable"
+
 def regular(path, cap):
     try:
         # Atomic final-component nofollow; nonblocking open never waits on
@@ -37,6 +44,8 @@ def classify(root, code, before, after):
         except (ValueError,TypeError):
             pass
     return {"phase":"STOP","stage":"fixture","step":phase,"browser":stage,"exit":code,
-            "oom":None if after<before or before<0 else after>before}
+            "oom":None if after<before or before<0 else after>before,
+            "api":enum_receipt(root/"run/api-verdict",API_STEPS),
+            "relay":enum_receipt(root/"run/relay-verdict",RELAY_STEPS)}
 if __name__=="__main__":
     print(json.dumps(classify(Path("/home/fixture-owner"),*(int(x) for x in sys.argv[1:])),separators=(",",":")))

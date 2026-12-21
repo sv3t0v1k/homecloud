@@ -10,7 +10,7 @@ import runpy
 import unittest
 
 decode=runpy.run_path(str(Path(__file__).with_name("hosted-folder.py")))["checked_receipt"]
-STOP=dict(phase="STOP",stage="fixture",step="api-ready",browser="unavailable",exit=1,oom=False)
+STOP=dict(phase="STOP",stage="fixture",step="api-ready",browser="unavailable",exit=1,oom=False,api="unavailable",relay="unavailable")
 
 class TestStop(unittest.TestCase):
     def reason(self, proof):
@@ -22,17 +22,23 @@ class TestStop(unittest.TestCase):
 
     def test_exact_valid_enriched_stop_preserves_reason(self):
         self.assertEqual(self.reason(STOP),
-                         "guest step=api-ready; browser=unavailable; exit=1; oom=False")
+                         "guest step=api-ready; browser=unavailable; exit=1; oom=False; api=unavailable; relay=unavailable")
         self.assertEqual(self.reason({**STOP, "step":"unknown","oom":None}),
-                         "guest step=unknown; browser=unavailable; exit=1; oom=None")
+                         "guest step=unknown; browser=unavailable; exit=1; oom=None; api=unavailable; relay=unavailable")
         self.assertEqual(self.reason({**STOP,"step":"browser","browser":"accepted-chunk-before-reload"}),
-                         "guest step=browser; browser=accepted-chunk-before-reload; exit=1; oom=False")
+                         "guest step=browser; browser=accepted-chunk-before-reload; exit=1; oom=False; api=unavailable; relay=unavailable")
 
     def test_unknown_enum_or_extra_field_is_not_relayed(self):
         for mutation in ({"step":"private-value"},{"browser":"private-value"},{"exit":True},
-                         {"exit":0},{"oom":"private-value"},{"stage":"private-value"}):
+                         {"exit":0},{"oom":"private-value"},{"stage":"private-value"},
+                         {"api":"private-value"},{"relay":"private-value"}):
             self.assertEqual(self.reason({**STOP,**mutation}),"invalid fixture diagnostic")
         self.assertNotIn("private-value",self.reason({**STOP,"dump":"private-value"}))
+
+    def test_enriched_stop_relay_codes(self):
+        message=self.reason({**STOP,"step":"api-relay-wait","api":"exited","relay":"address"})
+        self.assertEqual(message,"guest step=api-relay-wait; browser=unavailable; exit=1; oom=False; api=exited; relay=address")
+        self.assertEqual(self.reason({key:value for key,value in STOP.items() if key!="relay"}),"invalid stop")
 
     def test_original_outer_stop_still_valid(self):
         self.assertEqual(self.reason({"phase":"STOP","stage":"disks"}),"guest stopped at disks")
