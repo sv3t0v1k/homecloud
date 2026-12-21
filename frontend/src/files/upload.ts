@@ -21,6 +21,7 @@ export interface RetryBudget {
 export interface UploadLimits {
   storageMode?: 'legacy' | 'ssd'
   wholeSha256Required?: boolean
+  ownerAdmissionReplay?: boolean
   maxFileBytes: number | null
   maxActiveBytes: number | null
   maxChunkBytes: number

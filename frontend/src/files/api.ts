@@ -27,8 +27,8 @@ function confirmedMutation<T>(result: T): T {
   return result
 }
 
-export function createFolder(name: string, parentId?: number) {
-  return apiRequest<FileItem & { folderId: number }>({ method: 'POST', url: '/files/folders', data: { name, ...(parentId === undefined ? {} : { parentId }) } }).then(confirmedMutation)
+export function createFolder(name: string, parentId?: number, requestKey?: string) {
+  return apiRequest<FileItem & { folderId: number }>({ method: 'POST', url: '/files/folders', data: { name, ...(parentId === undefined ? {} : { parentId }), ...(requestKey ? { requestKey } : {}) } }).then(confirmedMutation)
 }
 
 export function renameFile(id: number, name: string) {

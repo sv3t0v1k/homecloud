@@ -1,3 +1,4 @@
+import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "../uploads/owner-admission-replay";
 import { parseDatabaseSize } from "../common/database-size";
 import {
   Injectable,
@@ -341,11 +342,12 @@ export class FilesService {
     }
   }
 
-  async createFolder(userId: number, name: string, parentId?: number) {
+  async createFolder(userId: number, name: string, parentId?: number, ownerRequestKey?: string) {
     if (!name || !name.trim()) {
       throw new BadRequestException("Folder name must not be empty");
     }
 
+    const operation = ownerAdmissionOperation(userId, "folder", ownerRequestKey, [name, parentId ?? null]);
     await this.assertFolderOwnership(userId, parentId);
 
     const queryRunner =
@@ -358,6 +360,15 @@ export class FilesService {
         `SELECT id FROM users WHERE id=$1 FOR UPDATE`,
         [userId],
       );
+      const priorId = await findOwnerAdmissionReceipt(queryRunner.manager, operation);
+      if (priorId !== undefined) {
+        const file = await queryRunner.manager.findOne(FileEntity, { where: { id: priorId, userId, isFolder: true, isDeleted: false } });
+        const folder = file?.folderId ? await queryRunner.manager.findOne(FolderEntity, { where: { id: file.folderId, userId, isDeleted: false } }) : null;
+        if (!file || !folder || (folder.parentId ?? null) !== (parentId ?? null))
+          throw new NotFoundException("Previously created folder is no longer at this location");
+        await queryRunner.commitTransaction();
+        return file;
+      }
       const chosenName = await allocateNamespaceName(
         queryRunner.manager,
         userId,
@@ -385,6 +396,7 @@ export class FilesService {
       });
 
       await queryRunner.manager.save(file);
+      await recordOwnerAdmissionReceipt(queryRunner.manager, operation, file.id);
 
       await queryRunner.commitTransaction();
 
