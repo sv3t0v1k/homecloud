@@ -44,6 +44,49 @@ describe('private folder upload through the existing queue', () => {
     expect(q.continueTreeFile).toHaveBeenCalledWith(file, 31, undefined, expect.any(String))
     expect(q.trackTreeFile).toHaveBeenCalledTimes(1)
   })
+  it('requires explicit abandonment of an expired ledger before creating a new batch', async () => {
+    let count = 0
+    vi.stubGlobal('crypto', { randomUUID: () => `102cd6df-74fe-40ea-ac74-${String(++count).padStart(12, '0')}`, subtle: { digest: async () => new Uint8Array(32).buffer } })
+    const old = `${Date.now() - 24 * 60 * 60_000}.102cd6df-74fe-40ea-ac74-000000000001`
+    let saved: string | undefined = JSON.stringify({ keys: [old, old], done: [true, false] })
+    const q = {
+      ownerTreeLedger: async () => ({ get: () => saved, set: (_name: string, value: string) => { saved = value; return true }, remove: () => { saved = undefined } }),
+      continueTreeFile: vi.fn(async () => 'file'),
+      trackTreeFile: vi.fn(),
+      offerTreeRecovery: vi.fn<(recovery: unknown) => void>(),
+    }
+    const entries = [{ kind: 'file' as const, path: 'root/leaf.txt', file }]
+    await expect(enqueueTree(entries, q as unknown as UploadQueue, 9)).rejects.toThrow('Срок безопасного продолжения')
+    expect(createFolder).not.toHaveBeenCalled()
+    const recovery = q.offerTreeRecovery.mock.calls[0]?.[0] as unknown as { run: () => Promise<void>; label: string }
+    expect(recovery?.label).toContain('новую')
+    vi.mocked(createFolder).mockResolvedValueOnce({ folderId: 31 } as never)
+    await recovery.run()
+    expect(createFolder).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(createFolder).mock.calls[0][2]).not.toBe(old)
+    expect(q.continueTreeFile).toHaveBeenCalledTimes(1)
+  })
+  it('warns before any folder writes without persistent storage and uses the same keys after explicit approval', async () => {
+    let count = 0
+    vi.stubGlobal('crypto', { randomUUID: () => `102cd6df-74fe-40ea-ac74-${String(++count).padStart(12, '0')}`, subtle: { digest: async () => new Uint8Array(32).buffer } })
+    let saved: string | undefined
+    const q = {
+      ownerTreeLedger: async () => ({ get: () => saved, set: (_name: string, value: string) => { saved = value; return false }, remove: () => { saved = undefined } }),
+      continueTreeFile: vi.fn(async () => 'file'),
+      trackTreeFile: vi.fn(),
+      offerTreeRecovery: vi.fn<(recovery: unknown) => void>(),
+      warnTreeDurability: vi.fn(),
+    }
+    const entries = [{ kind: 'file' as const, path: 'root/leaf.txt', file }]
+    await expect(enqueueTree(entries, q as unknown as UploadQueue, 9)).rejects.toThrow('Браузер не может сохранить')
+    expect(createFolder).not.toHaveBeenCalled()
+    const key = JSON.parse(saved!).keys[0]
+    const recovery = q.offerTreeRecovery.mock.calls[0]?.[0] as unknown as { run: () => Promise<void> }
+    vi.mocked(createFolder).mockResolvedValueOnce({ folderId: 31 } as never)
+    await recovery.run()
+    expect(createFolder).toHaveBeenCalledWith('root', 9, key)
+    expect(q.warnTreeDurability).toHaveBeenCalled()
+  })
   it('never uses a mirror file ID when a folder response is missing folderId', async () => {
     const q = queue()
     vi.mocked(createFolder).mockResolvedValueOnce({ id: 300 } as never)

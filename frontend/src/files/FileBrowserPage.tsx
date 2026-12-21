@@ -1485,13 +1485,25 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       uploading.reduce((sum, item) => sum + item.size, 0))
     : null
   const destinations = useUploadDestinations(items)
-  if (!items.length) return null
+  const treeRecovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
+  const treeDurability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
+  const treeNotice = treeRecovery || treeDurability ? <div className="inline-alert" role="status">
+    <p>{treeRecovery?.message ?? treeDurability}</p>
+    {treeRecovery ? <button className="button button--ghost" onClick={() => {
+      queue.offerTreeRecovery(null)
+      void treeRecovery.run().catch((error: unknown) => {
+        if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')
+      })
+    }} type="button">{treeRecovery.label}</button> : null}
+  </div> : null
+  if (!items.length) return treeNotice
   return <section
     className="upload-manager liquid-upload-dock"
     aria-label="Загрузки"
     data-collapsed={collapsed ? 'true' : 'false'}
     data-completed={completed === items.length ? 'true' : 'false'}
   >
+    {treeNotice}
     <button
       className="button button--ghost upload-summary"
       aria-expanded={!collapsed}
