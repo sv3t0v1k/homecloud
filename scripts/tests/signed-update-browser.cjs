@@ -20,6 +20,8 @@ const REVIEWED_TARGET_TREE = 'a98170e9c2c55a455d43001058239685effcd3f9';
 const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
 const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
 const B_HEAD = 'b226b2a18114a90fccd3a205ff71ecdb68456f98';
+const PUBLISHED_B = '0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd';
+const PUBLISHED_B_MANIFEST = '103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea';
 const MERGE_PROOF = 'homecloud-ui-update-merge-proof-v1';
 const REFERENCE_A = '/var/lib/hc-rehearsal/reference-a';
 const REFERENCE_PAIR = '/var/lib/hc-rehearsal/reference';
@@ -208,6 +210,15 @@ function assertReady(plan, check, job, host, now = Date.now()) {
     Number.isSafeInteger(candidate.expiresAt) && candidate.expiresAt * 1000 > now &&
     matchesOffer(candidate.available, plan.target), 'WRONG_HOST_CANDIDATE');
 }
+function historicalOfferObserved(plan, check, job, host, now = Date.now()) {
+  requireCheck(plan.mode === 'observe' && plan.channel === 'test' &&
+    plan.target?.commit === PUBLISHED_B && plan.target.version === `test-${PUBLISHED_B}` &&
+    plan.target.manifestSha256 === PUBLISHED_B_MANIFEST, 'INVALID_TARGET');
+  assertReady(plan, check, job, host, now);
+  requireCheck(host.receipt === null, 'QUEUE_NOT_IDLE');
+  requireCheck(host.candidate.expiresAt * 1000 <= now + 305_000, 'WRONG_HOST_CANDIDATE');
+  return 'PUBLISHED_B_OBSERVED';
+}
 function matchesTerminal(plan, receipt, installed, startedAt, now = Date.now()) {
   const time = typeof receipt?.updatedAt === 'string' ? Date.parse(receipt.updatedAt) : NaN;
   return receipt?.format === 'homecloud-update-status-v1' && receipt?.status === 'INSTALLED' && receipt.phase === 'COMPLETE' &&
@@ -234,6 +245,11 @@ function createSubmissionGate(expected) {
     get submissions() { return submissions; },
     get violations() { return violations; },
   };
+}
+
+function submissionGateForPlan(plan) {
+  // Observation cannot arm even if passed a valid signed target.
+  return createSubmissionGate(plan.mode === 'install' ? plan.target?.manifestSha256 : null);
 }
 
 function requireLabHost(plan) {
@@ -368,7 +384,7 @@ async function verifyLabel(ui, plan, identity) {
 async function main() {
   let browser;
   let gate;
-  const report = { result: 'FAILED', phase: 'validate_plan', submissions: 0 };
+  const report = { result: 'FAILED', phase: 'validate_plan', submissions: 0, queueAcknowledged: false };
   try {
     requireCheck(process.argv.length === 3, 'INVALID_PLAN');
     const plan = validatePlan(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
@@ -385,7 +401,7 @@ async function main() {
     const executablePath = process.env.HOMECLOUD_CHROMIUM_BIN;
     browser = await chromium.launch({ args, headless: true, chromiumSandbox: plan.mode === 'install' || plan.channel === 'test',
       ...(executablePath ? { executablePath } : {}) });
-    gate = createSubmissionGate(plan.target?.manifestSha256);
+    gate = submissionGateForPlan(plan);
     const ui = await openUpdates(browser, plan, password, gate, report);
     report.phase = 'source_verified';
     await verifyLabel(ui, plan, plan.baseline);
@@ -401,6 +417,16 @@ async function main() {
       await ui.section.getByText('Новой проверенной сборки нет.', { exact: true }).waitFor();
     }
     if (plan.mode === 'observe') {
+      if (plan.channel === 'test' && plan.target) {
+        report.phase = 'observe_published_b';
+        historicalOfferObserved(plan, ui.result, ui.observed.job, hostState());
+        await ui.section.getByRole('button', { name: `Установить ${plan.target.version}`, exact: true }).waitFor();
+        requireCheck(gate.submissions === 0 && gate.violations === 0, 'UNEXPECTED_SUBMISSION');
+        report.result = historicalOfferObserved(plan, ui.result, ui.observed.job, hostState());
+        report.target = plan.target.commit;
+        report.manifestSha256 = plan.target.manifestSha256;
+        return;
+      }
       if (ui.result.status !== 'available' || ui.observed.job.status !== 'NO_JOB') {
         requireCheck(await ui.section.getByRole('button', { name: /^Установить / }).count() === 0, 'UNEXPECTED_INSTALL_CONTROL');
       }
@@ -436,6 +462,7 @@ async function main() {
     requireCheck(queued.status === 'QUEUED' && queued.manifestSha256 === plan.target.manifestSha256 &&
       gate.submissions === 1 && gate.violations === 0, 'REQUEST_NOT_QUEUED');
 
+    report.queueAcknowledged = true;
     report.phase = 'await_host_terminal';
     let lastProbe = 0;
     await waitForValue(() => {
@@ -484,5 +511,6 @@ async function main() {
 }
 
 module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
-  createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs };
+  createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs,
+  historicalOfferObserved, submissionGateForPlan };
 if (require.main === module) void main();

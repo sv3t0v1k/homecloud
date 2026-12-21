@@ -25,7 +25,7 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '297d7f19136099a8ad9f7f6ca4af09de421ba56cf641d05981692b0bfa91eed0',
+    'browser.cjs': '585fde738bdcdf57e60eac88771da974bc74ce3d8d1dfcba86bb78f1efed9e3b',
     'signed-update-file-canary.cjs': '76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
     'host-probe.py': 'aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949',
@@ -62,7 +62,7 @@ def validate_plan(p):
     require(set(p) == {'id', 'host', 'mode', 'source', 'target', 'disks', 'ssd'}, 'plan schema')
     require(type(p['id']) is str and re.fullmatch(r'[0-9a-f]{12}', p['id'])
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
-    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only') and type(p['ssd']) is bool, 'mode')
+    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only', MERGE.OBSERVE_MODE) and type(p['ssd']) is bool, 'mode')
     require(p['target'] == MERGE.B_HEAD and
             (p['source'] is None if p['mode'] == 'host-only' else p['source'] == MERGE.PUBLISHED_A),
             'wrong fixed PR pair or actual source merge')
@@ -138,7 +138,7 @@ def fixture_hosts_append(data, domain):
 def configure_fixture_origin(p):
     if p['mode'] == 'host-only':
         return
-    require(p['mode'] in ('install-a-only','signed-ui') and os.geteuid() == 0,
+    require(p['mode'] in ('install-a-only','signed-ui',MERGE.OBSERVE_MODE) and os.geteuid() == 0,
             'not a fresh disposable installer')
     domain = fixture_domain(p)
     fd = os.open(FIXTURE_HOSTS_FILE, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -531,7 +531,7 @@ def select_install_compose(p):
     # requires the exact project-qualified normalization of explicit bind flags.
     if p['mode'] == 'host-only':
         return
-    require(p['mode'] in ('install-a-only','signed-ui'),'invalid Compose fixture mode')
+    require(p['mode'] in ('install-a-only','signed-ui',MERGE.OBSERVE_MODE),'invalid Compose fixture mode')
     source = TOOL/'docker-compose.bin'
     require(has_exact_compose(source) and not os.path.lexists(COMPOSE_PLUGIN),
             'missing pinned Compose or nonfresh plugin path')
@@ -578,9 +578,32 @@ def checked_guest_memory(raw):
         raise INSTALL.InstallFailure('GUEST_MEMORY','MEMORY_INSUFFICIENT')
 
 
+def published_b_entry():
+    entry = official_entry()
+    require(entry['tag'] == 'test-'+MERGE.PUBLISHED_B and
+            entry['manifestSha256'] == MERGE.PUBLISHED_B_MANIFEST and
+            MERGE.test_tip(Path(REF)) == MERGE.PUBLISHED_B,
+            'fixed signed TEST B is not current')
+    return entry
+
+
+def historical_fetch_command(p):
+    validate_plan(p)
+    require(p['mode'] == MERGE.OBSERVE_MODE and p['ssd'], 'historic signed observation only')
+    code = """import json,runpy,sys
+m=runpy.run_path(sys.argv[1])
+print(json.dumps(m['fetch_signed_test'](sys.argv[2],sys.argv[4],m['trusted_test_public_key'](),expected_identity=sys.argv[3])))"""
+    destination = str(Path('/opt')/p['host']/'repo')
+    return ('/usr/bin/python3','-I','-B','-c',code,str(TOOL/'bootstrap.py'),
+            'test-'+MERGE.PUBLISHED_A,MERGE.PUBLISHED_A_MANIFEST,destination)
+
+
 def already_published_source(p):
-    require(p['mode'] in ('install-a-only','signed-ui') and p['source'] == MERGE.PUBLISHED_A,
+    require(p['mode'] in ('install-a-only','signed-ui',MERGE.OBSERVE_MODE) and p['source'] == MERGE.PUBLISHED_A,
             'exact published A required')
+    if p['mode'] == MERGE.OBSERVE_MODE:
+        published_b_entry()
+        return MERGE.PUBLISHED_A_MANIFEST
     e = official_entry()
     require(e['tag'] == 'test-' + MERGE.PUBLISHED_A
             and e['manifestSha256'] == MERGE.PUBLISHED_A_MANIFEST
@@ -600,7 +623,10 @@ def install_source(p, expected):
         return json.loads(cmd('/usr/bin/python3','-I','-B',str(TOOL/'bootstrap.py'),*args,timeout=420))
     with INSTALL.phase('FETCH'):
         root.mkdir(mode=0o755)
-        info = bootstrap('fetch','--latest-test','--dest',str(repo))
+        if p['mode'] == MERGE.OBSERVE_MODE:
+            info = json.loads(cmd(*historical_fetch_command(p),timeout=420))
+        else:
+            info = bootstrap('fetch','--latest-test','--dest',str(repo))
     with INSTALL.phase('VERIFY_LOCAL'):
         require(info == bootstrap('verify-local','--channel','test','--repo-dir',str(repo)),
                 'source not verifiable')
@@ -667,6 +693,30 @@ def install_source(p, expected):
     return ident, pwd
 
 
+class ClosedUiFailure(Exception):
+    def __init__(self, details):
+        super().__init__('signed browser refused')
+        self.details = details
+
+
+def closed_ui_refusal(error, mode):
+    if (mode not in ('install','observe') or error.returncode not in (1,77)
+            or type(error.output) is not bytes or not 0 < len(error.output) <= 4096):
+        return None
+    try:
+        report = json.loads(error.output, object_pairs_hook=MERGE.no_duplicates)
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+    if type(report) is not dict or (report.get('result'),report.get('channel'),report.get('mode')) != (
+            'FAILED' if error.returncode == 1 else 'NOT_RUN','test',mode):
+        return None
+    phase, kind, count, ack = (report.get(key) for key in ('phase','error','submissions','queueAcknowledged'))
+    if (type(phase) is not str or phase not in MERGE.UPDATE_UI_PHASES or type(count) is not int
+            or count not in ((0,) if mode == 'observe' else (0,1)) or type(ack) is not bool or ack and count != 1):
+        return None
+    return phase, kind if type(kind) is str and kind in MERGE.UPDATE_UI_CODES else 'OTHER', count, ack
+
+
 def run_browser(plan, script, pwd, timeout):
     out = BASE/(script+'.json')
     out.write_text(json.dumps(plan))
@@ -675,7 +725,7 @@ def run_browser(plan, script, pwd, timeout):
         return json.loads(browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
                                      input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout))
     except sp.CalledProcessError as error:
-        # Never pass raw stdout/stderr. Sample only the two enumerated signed TEST failures.
+        # Never pass raw stdout/stderr. Preserve the two existing file-continuity failure types.
         if script == 'browser.cjs' and error.returncode == 1 and isinstance(error.output, bytes) and 0 < len(error.output) <= 4096:
             try:
                 report = json.loads(error.output)
@@ -687,7 +737,62 @@ def run_browser(plan, script, pwd, timeout):
                         and type(kind) is str and kind in FILE_FAILURES and type(submissions) is int
                         and submissions == FILE_FAILURES[kind]):
                     raise FileCheckFailure(kind, submissions) from None
+        if script == 'browser.cjs' and plan.get('channel') == 'test':
+            closed = closed_ui_refusal(error,plan.get('mode'))
+            if closed is not None:
+                raise ClosedUiFailure(closed) from None
         raise
+
+
+def await_candidate(proof, ident, a, b, timeout):
+    global STAGE
+    deadline = time.monotonic()+timeout
+    last = 'MISSING'
+    while time.monotonic() < deadline:
+        STAGE = 'SIGNED_PROBE'
+        observed = proof()
+        STAGE = 'SIGNED_RECEIPT'
+        candidate = read_offer(observed,ident,time.time(),a,b)
+        if candidate:
+            return candidate
+        raw = observed.get('candidate')
+        if not raw:
+            last = 'MISSING'
+        elif not receipt(observed,ident,time.time(),a):
+            last = 'STALE'
+        else:
+            last = {'current':'CURRENT','check_unavailable':'UNAVAILABLE'}.get(raw['status'],'OTHER')
+        time.sleep(15)
+    STAGE = 'OFFER_TIMEOUT_'+last
+    raise ValueError('official candidate unavailable')
+
+
+def observe_published_b(readonly, ident, pwd, proof):
+    global STAGE
+    a, b = readonly['baseline']['commit'], MERGE.PUBLISHED_B
+    dest = await_candidate(proof,ident,a,b,12*60)
+    STAGE = 'SIGNED_CATALOGUE'
+    require(dest == MERGE.PUBLISHED_B_MANIFEST,'candidate differs from fixed published B')
+    published_b_entry()
+    plan = {**readonly,'mode':'observe',
+            'target':{'version':'test-'+b,'commit':b,'manifestSha256':dest},
+            'sourceProof':source_proof(REF)}
+    STAGE = 'SIGNED_BROWSER'
+    report = run_browser(plan,'browser.cjs',pwd,120)
+    STAGE = 'SIGNED_REPORT'
+    require(report.get('result') == 'PUBLISHED_B_OBSERVED' and report.get('channel') == 'test'
+            and report.get('mode') == 'observe' and report.get('baseline') == a and report.get('target') == b
+            and report.get('manifestSha256') == dest and type(report.get('submissions')) is int
+            and report['submissions'] == 0 and report.get('queueAcknowledged') is False,
+            'historic A did not observe the reviewed B without a submission')
+    STAGE = 'SIGNED_PROBE'
+    after = proof()
+    STAGE = 'SIGNED_RECEIPT'
+    require(after['receipt'] is None and read_offer(after,ident,time.time(),a,b) == dest,
+            'baseline or offer drifted after read-only UI')
+    STAGE = 'SIGNED_CATALOGUE'
+    published_b_entry()
+    emit('HISTORICAL_B_OBSERVED',source=a,sourceId=ident,target=b,targetId=dest,submissions=0)
 
 
 def observe(p, ident, pwd):
@@ -708,6 +813,11 @@ def observe(p, ident, pwd):
     rule.chmod(0o440)
     cmd('visudo','-c','-f',str(rule))
     proof = lambda: json.loads(browser_cmd(['/usr/bin/sudo','-n',PROBE]))
+    source = {'version':'test-'+a,'commit':a,'manifestSha256':ident}
+    readonly = {'origin':fixture_origin(p),'fixtureId':p['id'],'channel':'test','baseline':source}
+    if p['mode'] == MERGE.OBSERVE_MODE:
+        observe_published_b(readonly,ident,pwd,proof)
+        return
     until = time.monotonic()+360
     ready = False
     while time.monotonic() < until and not ready:
@@ -715,8 +825,6 @@ def observe(p, ident, pwd):
         if not ready:
             time.sleep(10)
     require(ready,'A discovery never became current')
-    source = {'version':'test-'+a,'commit':a,'manifestSha256':ident}
-    readonly = {'origin':fixture_origin(p),'fixtureId':p['id'],'channel':'test','baseline':source}
     check = run_browser({**readonly,'sourceProof':source_proof(REF_A)},'observe-source.cjs',pwd,120)
     require(check == {'result':'SOURCE_UI_VERIFIED','source':a,'submissions':0}
             and read_current(proof(),ident,time.time(),a),'A source UI and host did not agree')
@@ -730,21 +838,17 @@ def observe(p, ident, pwd):
     STAGE = 'WAIT_MERGED_B'
     b = prepare_target(a, ident, proof)
     emit('B_MERGED',source=a,target=b,sourceId=ident,tree=MERGE.B_TREE)
-    STAGE = 'SIGNED_DISCOVERY_OR_UI'
-    deadline = time.monotonic()+70*60
-    dest = None
-    while time.monotonic() < deadline and dest is None:
-        dest = read_offer(proof(),ident,time.time(),a,b)
-        if not dest:
-            time.sleep(15)
-    require(dest is not None,'official B unavailable')
+    dest = await_candidate(proof,ident,a,b,70*60)
+    STAGE = 'SIGNED_CATALOGUE'
     built = official_entry()
     require(built['tag'] == 'test-'+b and built['manifestSha256'] == dest
             and MERGE.test_tip(Path(REF)) == b, 'B receipt and live signed catalogue disagree')
     plan = {**readonly,'mode':'install','timeoutSeconds':900,
             'target':{'version':'test-'+b,'commit':b,'manifestSha256':dest},
             'sourceProof':source_proof(REF)}
+    STAGE = 'SIGNED_BROWSER'
     report = run_browser(plan,'browser.cjs',pwd,1140)
+    STAGE = 'SIGNED_REPORT'
     require(report.get('result') == 'INSTALLED_UI' and report.get('submissions') == 1
             and report.get('baseline') == a and report.get('target') == b
             and report.get('manifestSha256') == dest and report.get('files') == FILE_CANARY_PASS,
@@ -773,7 +877,15 @@ def fetch_reviewed_refs(repo):
         MERGE.fetch_tree(repo,rev,tree)
 
 
-def prepare_source(a, *, paired):
+def prepare_source(a, *, paired, historical=False):
+    if historical:
+        require(not paired and a == MERGE.PUBLISHED_A,'distinct historical source mode required')
+        repo = Path(REF)
+        MERGE.new_repo(repo)
+        require(MERGE.admit_published_pair(repo) == (a,MERGE.PUBLISHED_B),'historic signed pair changed')
+        fetch_reviewed_refs(repo)
+        freeze_reference(REF,a)
+        return
     repo = Path(REF_A)
     MERGE.new_repo(repo)
     MERGE.admit(repo,'A',exact=a)
@@ -811,7 +923,7 @@ def prepare_target(a, ident, proof):
 
 
 def install_runtime(error, plan):
-    if not INSTALL.needs_runtime(error) or plan.get('mode') not in ('install-a-only','signed-ui'):
+    if not INSTALL.needs_runtime(error) or plan.get('mode') not in ('install-a-only','signed-ui',MERGE.OBSERVE_MODE):
         return None
     try:
         assert_vm(plan, txt('systemd-detect-virt','--vm'), socket.gethostname(),
@@ -859,10 +971,10 @@ def main():
         configure_fixture_origin(p)
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
-        prepare_source(p['source'], paired=p['mode'] == 'signed-ui')
+        prepare_source(p['source'], paired=p['mode'] == 'signed-ui', historical=p['mode'] == MERGE.OBSERVE_MODE)
     emit('HOST_READY')
     if p['mode'] != 'host-only':
-        STAGE = 'PUBLISHED_A'
+        STAGE = 'SIGNED_CATALOGUE' if p['mode'] == MERGE.OBSERVE_MODE else 'PUBLISHED_A'
         expected = already_published_source(p)
         STAGE = 'INSTALL_A'
         try:
@@ -883,6 +995,12 @@ if __name__ == '__main__':
     except FileCheckFailure as error:
         try:
             emit('STOP', stage='SIGNED_DISCOVERY_OR_UI', fileCheck=error.kind, submissions=error.submissions)
+        finally:
+            sys.exit(1)
+    except ClosedUiFailure as error:
+        try:
+            phase,kind,count,ack = error.details
+            emit('STOP',stage='SIGNED_BROWSER',updatePhase=phase,kind=kind,submissions=count,queued=ack)
         finally:
             sys.exit(1)
     except BrowserFailure as error:

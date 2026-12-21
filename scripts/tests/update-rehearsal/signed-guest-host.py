@@ -8,16 +8,16 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='065509974ae763c8f88ddefb3a9b441a46bfbad9ff8767ac045206afd34ca6e3'
+GUEST_PIN='1dab0d15e5384790ba03daa10520cd75254eb76fdf730e7c0a0703b466d2f905'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='ec6d55a2e569af3c83357cd3c8b5d5ea0dc481d84ae021990007e8494c2cef95'
+MERGE_PIN='6d251d357ca7e253e5cfcb08238a8a85ef895e8daeeef50bb37d715fbf2a6ec3'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","297d7f19136099a8ad9f7f6ca4af09de421ba56cf641d05981692b0bfa91eed0"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","585fde738bdcdf57e60eac88771da974bc74ce3d8d1dfcba86bb78f1efed9e3b"),
  "signed-update-file-canary.cjs":("scripts/tests/signed-update-file-canary.cjs","76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f"),
  "host-probe.py":("scripts/tests/signed-update-host-probe.py","aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949"),
  "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a"),
@@ -26,8 +26,10 @@ GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-c
 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
-STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","FIXTURE_ORIGIN","REFERENCE_CHECKOUT","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
-MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui"}
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","FIXTURE_ORIGIN","REFERENCE_CHECKOUT","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI","SIGNED_PROBE","SIGNED_RECEIPT",
+       "OFFER_TIMEOUT_MISSING","OFFER_TIMEOUT_STALE","OFFER_TIMEOUT_CURRENT","OFFER_TIMEOUT_UNAVAILABLE",
+       "OFFER_TIMEOUT_OTHER","SIGNED_CATALOGUE","SIGNED_BROWSER","SIGNED_REPORT"}
+MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui",merge.OBSERVE_INTENT:merge.OBSERVE_MODE}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
                "NSS_DB_CREATE","LOOPBACK_CERT","LOOPBACK_HTTPS","NSS_TRUST","CHROMIUM_PROBE",
@@ -66,7 +68,7 @@ def plan(n,mode,source=None):
 def stage_install_compose(p,browser,media):
     if p["mode"]=="host-only":
         return
-    need(p["mode"] in ("install-a-only","signed-ui"),"invalid Compose fixture mode")
+    need(p["mode"] in ("install-a-only","signed-ui",merge.OBSERVE_MODE),"invalid Compose fixture mode")
     source=browser.parent/"hc-ui-qualified-compose"
     private_regular(source,96*1024**2,COMPOSE_SHA256)
     shutil.copyfile(source,media/"docker-compose.bin")
@@ -133,13 +135,15 @@ def phases(mode):
     need(mode in MODES,"invalid evidence mode")
     if mode=="guest-preflight":return ["HOST_READY"]
     if mode=="guest-install-a":return ["HOST_READY","A_INSTALL_VERIFIED"]
+    if mode==merge.OBSERVE_INTENT:return ["HOST_READY","HISTORICAL_B_OBSERVED"]
     return ["HOST_READY","A_READY","B_MERGED","UI_DONE"]
 
 
 def ok_marker(mode):
     return {"guest-preflight":"BROWSER_HOST_ONLY_NOT_AN_UPDATE",
             "guest-install-a":"SIGNED_TEST_A_INSTALLED_NOT_AN_UPDATE",
-            "signed-A-to-B":"SIGNED_TEST_UI_VERIFIED"}[mode]
+            "signed-A-to-B":"SIGNED_TEST_UI_VERIFIED",
+            merge.OBSERVE_INTENT:"SIGNED_TEST_B_OBSERVED_NOT_AN_UPDATE"}[mode]
 
 
 FILE_CANARY_PASS="STOCK_FILE_CONTINUITY_VERIFIED"
@@ -149,6 +153,13 @@ def accepted(x,mode,seen,source_id):
     order=phases(mode)
     name=x.get("phase")
     if name=="STOP":
+        if set(x)=={"phase","stage","updatePhase","kind","submissions","queued"} and x.get("stage")=="SIGNED_BROWSER":
+            phase,kind,count,ack=x["updatePhase"],x["kind"],x["submissions"],x["queued"]
+            need(mode in ("signed-A-to-B",merge.OBSERVE_INTENT) and [row["phase"] for row in seen]==order[:-1]
+                 and type(phase) is str and phase in merge.UPDATE_UI_PHASES and type(kind) is str and kind in merge.UPDATE_UI_CODES
+                 and type(count) is int and count in ((0,) if mode==merge.OBSERVE_INTENT else (0,1))
+                 and type(ack) is bool and (not ack or count==1),"malformed refusal")
+            raise ValueError(f"SIGNED_BROWSER {phase}: {kind}; admitted {count}; queued {int(ack)}")
         if set(x)=={"phase","stage","fileCheck","submissions"} and x.get("stage")=="SIGNED_DISCOVERY_OR_UI":
             kind,count=x["fileCheck"],x["submissions"]
             need(mode=="signed-A-to-B" and [row["phase"] for row in seen]==order[:-1]
@@ -181,13 +192,20 @@ def accepted(x,mode,seen,source_id):
             need(set(x)==fields,"malformed refusal")
             raise ValueError(f"guest stopped at INSTALL_A {stage}: {kind}")
         need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
-        raise ValueError("guest stopped at "+x["stage"])
+        suffix="; admissions unknown" if x["stage"] in ("SIGNED_BROWSER","SIGNED_REPORT") else ""
+        raise ValueError("guest stopped at "+x["stage"]+suffix)
     need(len(seen)<len(order) and name==order[len(seen)],"out-of-order guest evidence")
     if name=="HOST_READY":
         need(set(x)=={"phase"},"nonminimal readiness")
     elif name in ("A_INSTALL_VERIFIED","A_READY"):
         need(set(x)=={"phase","source","sourceId"} and x["source"]==merge.PUBLISHED_A
              and x["sourceId"]==merge.PUBLISHED_A_MANIFEST,"exact installed A evidence missing")
+        source_id=x["sourceId"]
+    elif name=="HISTORICAL_B_OBSERVED":
+        need(set(x)=={"phase","source","target","sourceId","targetId","submissions"}
+             and (x["source"],x["sourceId"],x["target"],x["targetId"])==
+                 (merge.PUBLISHED_A,merge.PUBLISHED_A_MANIFEST,merge.PUBLISHED_B,merge.PUBLISHED_B_MANIFEST)
+             and type(x["submissions"]) is int and x["submissions"]==0,"historical observation proof missing")
         source_id=x["sourceId"]
     elif name=="B_MERGED":
         need(set(x)=={"phase","source","target","sourceId","tree"} and x["source"]==seen[1]["source"]
@@ -206,6 +224,9 @@ def live_binding(repo,source,x):
     if x["phase"]=="HOST_READY":
         return
     need(x.get("source")==source,"guest actual A differs from admitted GitHub merge")
+    if x["phase"]=="HISTORICAL_B_OBSERVED":
+        need(merge.admit_published_pair(repo)==(source,x["target"]),"historic pair differs at supervisor")
+        return
     if x["phase"]=="B_MERGED":
         # Guest and supervisor independently see the same GitHub PR and exact current TEST commit.
         for i in range(3):
@@ -220,7 +241,7 @@ def live_binding(repo,source,x):
         need(merge.test_tip(repo)==needed,"canonical TEST moved before guest evidence")
 
 def follow(p,d,mode,repo=None,source=None):
-    seen=[];at=0;ident=None;deadline=time.monotonic()+{"guest-preflight":35,"guest-install-a":75,"signed-A-to-B":230}[mode]*60
+    seen=[];at=0;ident=None;deadline=time.monotonic()+{"guest-preflight":35,"guest-install-a":75,"signed-A-to-B":230,merge.OBSERVE_INTENT:75}[mode]*60
     terminal=phases(mode)[-1]
     while True:
         rc=p.poll();out=d/"events"
@@ -266,7 +287,7 @@ def host_available_memory(meminfo, cgroup, root):
 
 def run(intent):
     guard(os.environ,intent)
-    if intent=="signed-A-to-B":merge.approved_pull("B")
+    if intent in ("signed-A-to-B",merge.OBSERVE_INTENT):merge.approved_pull("B")
     need(sys.platform=="linux" and os.geteuid()!=0 and os.access("/dev/kvm",os.R_OK|os.W_OK),"unprivileged nested KVM required")
     tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     need(shutil.disk_usage(tmp).free>=9*1024**3,"need 9 GiB physical free before VM")
@@ -284,7 +305,10 @@ def run(intent):
             repo=d/"verified-github-commits"
             merge.new_repo(repo)
             try:
-                source=merge.admit(repo,"A",exact=merge.PUBLISHED_A)
+                if intent==merge.OBSERVE_INTENT:
+                    source,_=merge.admit_published_pair(repo)
+                else:
+                    source=merge.admit(repo,"A",exact=merge.PUBLISHED_A)
                 if intent=="signed-A-to-B":
                     need(merge.pull("B") is None,"approved B already merged before A")
             except merge.Pending:
