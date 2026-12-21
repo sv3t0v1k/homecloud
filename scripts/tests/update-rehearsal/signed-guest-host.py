@@ -8,16 +8,16 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='b831675bae581c6fedb8d0f544e746846e3b6242a98042c0da61e1b61428ea91'
+GUEST_PIN='065509974ae763c8f88ddefb3a9b441a46bfbad9ff8767ac045206afd34ca6e3'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='594f6bf7e92901de60bf825ae6fbc82df56c1c0c949ad29b66820f620fed2fde'
+MERGE_PIN='6926c906b8bd7962cdfb896298fec327da19493256bd8c5231811274c93682f0'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","13d5ae71ce69d169389418a544159efefa2752f5b660a9fde24b2d8e8fd8e63e"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","297d7f19136099a8ad9f7f6ca4af09de421ba56cf641d05981692b0bfa91eed0"),
  "signed-update-file-canary.cjs":("scripts/tests/signed-update-file-canary.cjs","76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f"),
  "host-probe.py":("scripts/tests/signed-update-host-probe.py","aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949"),
  "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a"),
