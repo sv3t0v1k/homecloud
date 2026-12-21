@@ -12,6 +12,22 @@ def enum_receipt(path, allowed):
     candidate=raw[:-1].decode("ascii",errors="replace") if raw.endswith(b"\n") else ""
     return candidate if candidate in allowed else "unavailable"
 
+BOOT_PHASES=frozenset(['dependencies', 'environment', 'guard', 'listen', 'migration-apply', 'migration-close', 'migration-connect', 'migration-load', 'mount-layout', 'nest-create', 'nest-load', 'nest-middleware', 'nest-routes', 'nest-schema', 'nest-validation', 'pg-connect', 'pg-schema', 'ready', 'ssd-layout', 'ssd-mapping'])
+BOOT_ERRORS=frozenset(['23505', '28P01', '3D000', '3F000', '42501', '42703', '42P01', '55000', 'EACCES', 'EADDRINUSE', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EEXIST', 'EINVAL', 'ELOOP', 'ENOENT', 'ENOTFOUND', 'EPERM', 'EROFS', 'ERR_ASSERTION', 'ERR_DLOPEN_FAILED', 'ETIMEDOUT', 'MODULE_NOT_FOUND', 'other', 'pending'])
+def valid_bootstrap(value):
+    if not isinstance(value,str): return False
+    if value=="unavailable": return True
+    phase,sep,error=value.partition(":")
+    return bool(sep) and phase in BOOT_PHASES and error in BOOT_ERRORS
+def bootstrap_receipt(path):
+    raw=regular(path,64)
+    value=raw[:-1].decode("ascii",errors="replace") if raw.endswith(b"\n") else ""
+    return value if valid_bootstrap(value) else "unavailable"
+def api_exit_receipt(path):
+    raw=regular(path,4)
+    if not raw.endswith(b"\n") or not raw[:-1].isdigit(): return None
+    value=int(raw)
+    return value if 0<=value<=255 else None
 def regular(path, cap):
     try:
         # Atomic final-component nofollow; nonblocking open never waits on
@@ -46,6 +62,8 @@ def classify(root, code, before, after):
     return {"phase":"STOP","stage":"fixture","step":phase,"browser":stage,"exit":code,
             "oom":None if after<before or before<0 else after>before,
             "api":enum_receipt(root/"run/api-verdict",API_STEPS),
-            "relay":enum_receipt(root/"run/relay-verdict",RELAY_STEPS)}
+            "relay":enum_receipt(root/"run/relay-verdict",RELAY_STEPS),
+            "bootstrap":bootstrap_receipt(root/"run/api-bootstrap-verdict"),
+            "apiExit":api_exit_receipt(root/"run/api-exit")}
 if __name__=="__main__":
     print(json.dumps(classify(Path("/home/fixture-owner"),*(int(x) for x in sys.argv[1:])),separators=(",",":")))
