@@ -71,7 +71,7 @@ cleanup() {
   # until that owned VM is destroyed. Never rm -rf a mount.
 }
 trap cleanup EXIT
-node --test backend/test/frontend-ssd-browser/{folder-hdd-proof,folder-private-relay}.test.cjs
+node --test backend/test/frontend-ssd-browser/{folder-hdd-proof,folder-private-relay,folder-api-bootstrap}.test.cjs
 docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$BASE_IMG" backend
 CLEAN_BACKEND=1
 docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$WEB_IMG" frontend
@@ -145,8 +145,13 @@ unset PASSWORD
 # Internal Docker bridges need no published ports. Use the exact private API endpoint.
 API_ID=$(docker inspect -f '{{.Id}}' "$API")
 # Record only bounded health status; never inspect container environment or logs.
+api_bootstrap_verdict() {
+  # Docker cp addresses only this owned container and one fixed marker.
+  # It also works after the process has exited. No docker logs are exported.
+  docker cp "$API:/tmp/folder-api-bootstrap-verdict" "$WORK/api-bootstrap-verdict" >/dev/null 2>&1 || :
+}
 api_state() {
-  local state
+  local state exit_value
   state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$API")
   case "$state" in
     "running 0 false") return 0 ;;
@@ -154,6 +159,11 @@ api_state() {
     "exited "*" false"|"dead "*" false") printf '%s\n' exited > "$WORK/api-verdict" ;;
     *) printf '%s\n' unavailable > "$WORK/api-verdict" ;;
   esac
+  if [[ "$state" =~ ^(exited|dead)\ ([0-9]{1,3})\ (true|false)$ ]]; then
+    exit_value=${BASH_REMATCH[2]}
+    printf '%s\n' "$exit_value" > "$WORK/api-exit"
+  fi
+  api_bootstrap_verdict
   return 1
 }
 api_state
@@ -175,7 +185,11 @@ for attempt in {1..120}; do
   if curl --noproxy '*' --proto '=http' -fsS --max-time 2 "$URL/login" >/dev/null 2>&1; then break; fi
   sleep 1
 done
-curl --noproxy '*' --proto '=http' -fsS --max-time 2 "$URL/login" >/dev/null
+if ! curl --noproxy '*' --proto '=http' -fsS --max-time 2 "$URL/login" >/dev/null; then
+  api_state
+  api_bootstrap_verdict
+  exit 1
+fi
 TEST_ID="$ID" TEST_URL="$URL" TEST_CONTROL="$CONTROL" node -e '
   const fs=require("node:fs"),path=require("node:path"),e=process.env;
   fs.writeFileSync(path.join(e.HOMECLOUD_BROWSER_WORKDIR,"folder-fixture-private.json"),JSON.stringify({
