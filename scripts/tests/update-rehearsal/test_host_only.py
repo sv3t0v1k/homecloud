@@ -9,7 +9,7 @@ def mod(k,f):
     m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
 h=mod("host","host-only.py");g=mod("guest","host-only-guest.py")
 BASE={"GITHUB_ACTIONS":"true","CI_RUNNER_KIND":"github-hosted","RUNNER_OS":"Linux","RUNNER_ARCH":"X64","GITHUB_REPOSITORY":"sv3t0v1k/homecloud"}
-PR=dict(BASE,GITHUB_EVENT_NAME="pull_request",GITHUB_ACTOR="sv3t0v1k",GITHUB_BASE_REF="main",GITHUB_HEAD_REF="test/hc-ui-rehearsal-host",CI_HEAD_REPO="sv3t0v1k/homecloud",CI_EVENT_ACTION="labeled",CI_EVENT_LABEL="hc-run-host-fixture",GITHUB_REF="refs/pull/177/merge")
+PR=dict(BASE,GITHUB_EVENT_NAME="pull_request",GITHUB_ACTOR="sv3t0v1k",GITHUB_BASE_REF="main",GITHUB_HEAD_REF="work/hc-ui-rehearsal-host",CI_HEAD_REPO="sv3t0v1k/homecloud",CI_EVENT_ACTION="labeled",CI_EVENT_LABEL="hc-run-host-fixture",GITHUB_REF="refs/pull/177/merge")
 READY={"phase":"KVM_HOST_ONLY_READY","tcp":"GHCR_HTTPS","disks":3,"testCommit":"b"*40,"docker":"29.1.1","compose":"2.36.1"}
 class Host(unittest.TestCase):
     def test_owner_opt_in(self):

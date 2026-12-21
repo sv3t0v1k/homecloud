@@ -17,7 +17,7 @@ jobs:
        (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
         github.actor == 'sv3t0v1k' && github.event.label.name == 'hc-run-host-fixture' &&
         github.event.pull_request.head.repo.full_name == 'sv3t0v1k/homecloud' &&
-        github.base_ref == 'main' && github.head_ref == 'test/hc-ui-rehearsal-host'))
+        github.base_ref == 'main' && github.head_ref == 'work/hc-ui-rehearsal-host'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     concurrency:

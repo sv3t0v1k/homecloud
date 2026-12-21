@@ -28,7 +28,7 @@ def guard(e):
         need(e.get("GITHUB_REF")=="refs/heads/main" and e.get("GITHUB_REF_PROTECTED")=="true","requires protected main")
         return
     need(e.get("GITHUB_EVENT_NAME")=="pull_request" and e.get("GITHUB_ACTOR")=="sv3t0v1k"
-         and e.get("GITHUB_BASE_REF")=="main" and e.get("GITHUB_HEAD_REF")=="test/hc-ui-rehearsal-host"
+         and e.get("GITHUB_BASE_REF")=="main" and e.get("GITHUB_HEAD_REF")=="work/hc-ui-rehearsal-host"
          and e.get("CI_HEAD_REPO")==basic["GITHUB_REPOSITORY"] and e.get("CI_EVENT_ACTION")=="labeled"
          and e.get("CI_EVENT_LABEL")=="hc-run-host-fixture" and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge",e.get("GITHUB_REF","")),
          "unapproved PR; no guest")
