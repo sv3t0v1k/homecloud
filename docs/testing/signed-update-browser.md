@@ -76,8 +76,8 @@ sudo install -o root -g root -m 0444 /path/to/lab-marker.json /run/homecloud-ui-
 "sourceProof": {
   "format": "homecloud-ui-update-merge-proof-v1",
   "repository": "/var/lib/hc-rehearsal/reference",
-  "reviewedTargetCommit": "3530e38eaadaef812005796941c78c12722c6ca5",
-  "reviewedTargetTree": "1a2ead487b62f1bbad45b3a40a4048f521c9479b"
+  "reviewedTargetCommit": "d77aa8a85aec3b4d6adebf69f42dbdb475776351",
+  "reviewedTargetTree": "a98170e9c2c55a455d43001058239685effcd3f9"
 }
 ```
 

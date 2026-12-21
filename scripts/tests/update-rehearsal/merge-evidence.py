@@ -11,14 +11,14 @@ REPO = 'sv3t0v1k/homecloud'
 REMOTE = 'https://github.com/' + REPO + '.git'
 API = 'https://api.github.com/repos/' + REPO + '/pulls/'
 PUBLIC = '9f76b4b71fed2af1cb4ba562511b145e604424cf'
-REVIEW = '3530e38eaadaef812005796941c78c12722c6ca5'
+REVIEW = 'd77aa8a85aec3b4d6adebf69f42dbdb475776351'
 PRE_TEST = 'b62f0832842c321249acf19d96471aee3cab6dbe'
 A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9'
 PUBLISHED_A = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48'
 PUBLISHED_A_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1'
-B_HEAD = 'd1e8eea03ce470026561966df70d4e52f243c149'
+B_HEAD = 'b226b2a18114a90fccd3a205ff71ecdb68456f98'
 A_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9'
-B_TREE = '1a2ead487b62f1bbad45b3a40a4048f521c9479b'
+B_TREE = 'a98170e9c2c55a455d43001058239685effcd3f9'
 PULLS = {
     'A': (175, 'work/ui-rehearsal-v1.0.6', A_HEAD),
     # Owner must pin a new, independently reviewed canonical PR on protected main.

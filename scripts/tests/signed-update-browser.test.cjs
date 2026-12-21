@@ -119,13 +119,13 @@ test('relays only original nonredirect responses from permitted local requests',
 
 const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
 const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
-const B_HEAD = 'd1e8eea03ce470026561966df70d4e52f243c149';
+const B_HEAD = 'b226b2a18114a90fccd3a205ff71ecdb68456f98';
 const MERGE_A = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
 const TEST_A_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
 const MERGE_B = 'b4'.repeat(20);
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
-const REVIEW_COMMIT = '3530e38eaadaef812005796941c78c12722c6ca5';
-const REVIEW_TREE = '1a2ead487b62f1bbad45b3a40a4048f521c9479b';
+const REVIEW_COMMIT = 'd77aa8a85aec3b4d6adebf69f42dbdb475776351';
+const REVIEW_TREE = 'a98170e9c2c55a455d43001058239685effcd3f9';
 const sourceProof = { format: 'homecloud-ui-update-merge-proof-v1', repository: '/var/lib/hc-rehearsal/reference',
   reviewedTargetCommit: REVIEW_COMMIT, reviewedTargetTree: REVIEW_TREE };
 const domain = 'hc-ui-update-'+plan.fixtureId+'.example.test';
