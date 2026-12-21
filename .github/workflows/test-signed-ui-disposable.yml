@@ -46,6 +46,7 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_merge_evidence.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_install_runtime_observation.py
+          python3 -IB scripts/tests/update-rehearsal/test_start_outcomes.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_resume.py
           python3 -IB scripts/tests/update-rehearsal/test_qualified_compose.py
           python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py

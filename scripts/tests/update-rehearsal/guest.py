@@ -583,6 +583,7 @@ def install_source(p, expected):
                      device_serial(p,'upload'),str(10*1024**3),'10000']
         pwd = 'Hc1!' + secrets.token_urlsafe(27)
     capture = INSTALL.Capture()
+    installer_start = int(time.time())
     with INSTALL.phase('PTY_START',capture):
         from pexpect import EOF, spawn
         terminal = spawn('/bin/sh',args,encoding='utf-8',timeout=1200,echo=False,
@@ -606,6 +607,17 @@ def install_source(p, expected):
             terminal.close()
             require(terminal.exitstatus == 0,'stock installer failed')
         failed = False
+    except INSTALL.InstallFailure as error:
+        if INSTALL.needs_runtime(error):
+            error.started_at = installer_start
+            try:
+                # Read only actual stock shell exit; never report termination
+                # by our cleanup as the inner Compose process's return code.
+                if not terminal.isalive():
+                    error.stock_exit = terminal.exitstatus
+            except Exception:
+                pass
+        raise
     finally:
         try:
             with INSTALL.phase('INSTALLER_EXIT',capture):
@@ -749,7 +761,13 @@ def install_runtime(error, plan):
                   Path('/sys/class/dmi/id/product_serial').read_text().strip())
         require(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd',
                 'not the disposable rootful guest')
-        return INSTALL.collect_runtime(plan['host'])
+        runtime = INSTALL.collect_runtime(plan['host'])
+        if error.started_at is not None:
+            try:
+                error.startup = INSTALL.startup_observation(plan['host'], error.started_at, error.stock_exit)
+            except Exception:
+                pass
+        return runtime
     except Exception:
         # A diagnostic failure may not obscure the original stock refusal.
         return None
@@ -796,7 +814,8 @@ def main():
             ident, pwd = install_source(p,expected)
         except INSTALL.InstallFailure as error:
             try:
-                emit('STOP', **INSTALL.event(error, install_runtime(error, p)))
+                runtime = install_runtime(error, p)
+                emit('STOP', **INSTALL.event(error, runtime, error.startup))
             finally:
                 sys.exit(1)
         STAGE = 'SOURCE_UI'
