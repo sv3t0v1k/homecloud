@@ -74,6 +74,25 @@ trap cleanup EXIT
 node --test backend/test/frontend-ssd-browser/{folder-hdd-proof,folder-private-relay,folder-api-bootstrap}.test.cjs
 docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$BASE_IMG" backend
 CLEAN_BACKEND=1
+# Exact runtime image, cwd and UID; no mounts, network, DB or credentials.
+docker run --rm --network none --read-only --user 1001:1001 \
+  --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$BASE_IMG" -e '
+    const assert=require("node:assert/strict"), fs=require("node:fs");
+    assert.equal(process.cwd(),"/app"); assert.equal(process.getuid(),1001);
+    for(const dir of ["/app","/app/test","/app/test/frontend-ssd-browser","/app/dist"]) {
+      const mode=fs.lstatSync(dir);
+      assert.ok(mode.isDirectory()&&(mode.mode&0o022)===0);
+      fs.accessSync(dir,fs.constants.X_OK);
+    }
+    for(const file of ["test/frontend-ssd-browser/server.cjs","test/frontend-ssd-browser/folder-api-bootstrap.cjs",
+      "test/frontend-ssd-browser/folder-hdd-proof.cjs","dist/data-source.js","native/secure-fs.node"]) {
+      const mode=fs.lstatSync(file);
+      assert.ok(mode.isFile()&&(mode.mode&0o022)===0);
+      fs.accessSync(file,fs.constants.R_OK);
+    }
+    for(const pkg of ["reflect-metadata","express","typeorm","@nestjs/core"]) require.resolve(pkg);
+    console.log("FIXTURE_IMAGE_UID1001_PREFLIGHT_PASS");
+  '
 docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$WEB_IMG" frontend
 CLEAN_FRONTEND=1
 [[ $(docker image inspect -f '{{index .Config.Labels "io.homecloud.folder-qa.source"}}' "$BASE_IMG") = "$HOMECLOUD_FOLDER_TEST_SHA" ]]
