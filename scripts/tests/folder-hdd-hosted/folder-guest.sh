@@ -48,7 +48,15 @@ fi
 stage=user
 useradd --create-home --shell /usr/sbin/nologin --groups docker fixture-owner
 install -d -o fixture-owner -g fixture-owner -m 700 /home/fixture-owner/source
-runuser -u fixture-owner -- tar --extract --gzip --no-same-owner --file /mnt/hc-folder-input/source.tar.gz --directory /home/fixture-owner/source
+# The enclosing source directory stays 0700; only its checked archive entries
+# need their portability modes for subsequent Docker COPY into the image.
+runuser -u fixture-owner -- /bin/sh -eu -c '
+  umask 022
+  exec tar --extract --gzip --no-same-owner --file "$1" --directory "$2"
+' hc-fixture-unpack /mnt/hc-folder-input/source.tar.gz /home/fixture-owner/source
+test "$(stat -c %a /home/fixture-owner/source)" = 700
+test "$(stat -c %a /home/fixture-owner/source/backend/test/frontend-ssd-browser)" = 755
+test "$(stat -c %a /home/fixture-owner/source/backend/test/frontend-ssd-browser/server.cjs)" = 644
 for role in hdd ssd postgres; do chown fixture-owner:fixture-owner "/mnt/hc-folder-qa-$HC_MARK/$role"; done
 systemctl start docker
 test -S /var/run/docker.sock

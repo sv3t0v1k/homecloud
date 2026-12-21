@@ -17,9 +17,9 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SOURCE = "8fe6a50e67ecffe683f688789ea8aa7e1c3f6391"
+SOURCE = "b1567bcd7936b61264c5bd6dc76b0249296908ec"
 DIAG = runpy.run_path(str(HERE/"fixture-diagnostic.py"))
-TREE = "0feb9b87a2bebd43e13b09232ee75e53b1b99ad1"
+TREE = "c94161a63b5718f6797ffd40e3abec07dbf6de4a"
 PINS = {
     "build-browser.py": "aca3c8aba99d5cdb814547643e5e604d603709b645e9024a5444c5f1df6d7645",
     "host-only.py": "57a1bc784df3b789d53ae6ad6eb89ec364663b534574e9a9f8c256129330cdd3",
@@ -39,9 +39,9 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run(*args, timeout=180, env=None, cwd=None):
+def run(*args, timeout=180, env=None, cwd=None, umask=-1):
     return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, check=True, timeout=timeout, env=env, cwd=cwd).stdout
+                          stderr=subprocess.PIPE, check=True, timeout=timeout, env=env, cwd=cwd, umask=umask).stdout
 
 
 def guard(env):
@@ -62,11 +62,17 @@ def pack_source(checkout, directory, output):
         git = lambda *args: run("git",*args,env=clean,cwd=directory)
         git("init","-q")
         git("-c","protocol.file.allow=always","fetch","--depth=1",checkout.as_uri(),SOURCE)
-        git("checkout","-q","--detach","FETCH_HEAD")
+        # Docker COPY as root preserves these tracked source modes. Only
+        # checkout's child umask differs; the enclosing source dir remains 0700.
+        run("git","checkout","-q","--detach","FETCH_HEAD",env=clean,cwd=directory,umask=0o022)
+        need((directory.stat().st_mode & 0o077)==0, "source archive boundary must stay private")
+        need((directory/"backend/test/frontend-ssd-browser").stat().st_mode & 0o777==0o755
+             and (directory/"backend/test/frontend-ssd-browser/server.cjs").stat().st_mode & 0o777==0o644,
+             "tracked fixture source modes must survive Docker ownership change")
         need(git("rev-parse","HEAD","HEAD^{tree}").decode().splitlines() == [SOURCE,TREE], "source commit/tree mismatch")
         need(not git("status","--porcelain") and not git("remote"), "unexpected source mutation or remotes")
         need(digest(directory/"backend/test/frontend-ssd-browser/run-folder-browser-on-guest.sh") ==
-             "784598b3d155b2a16ea5e669ce94f026357c12b8e0d11048e6244900a5ae399a", "fixture diagnostic no longer matches exact runner")
+             "67a050d24ff21fb9eb167c10ccbcaf9dc4d9d69dc9c353714fb6f9412a922c03", "fixture diagnostic no longer matches exact runner")
         # Heads alone pin content; no remote, runner config, auth, hooks or external credential files are copied.
         run("tar","-czf",str(output),"--exclude=.git/hooks","--exclude=.git/FETCH_HEAD","-C",str(directory),".")
 
