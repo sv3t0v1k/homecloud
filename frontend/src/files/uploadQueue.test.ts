@@ -101,6 +101,55 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  for (const submitTogether of [false, true]) {
+    it(`does not contend with its own SSD workspace operation (batch=${submitTogether})`, async () => {
+      const fixtureServer = fixture()
+      const original = request.getMockImplementation()!
+      let active = false
+      let conflicts = 0
+      const firstInComplete = deferred()
+      const releaseFirst = deferred()
+      request.mockImplementation(async (config) => {
+        if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd' }
+        if (config.method !== 'POST') return original(config)
+        if (active) {
+          conflicts++
+          throw new ApiError('SSD workspace unavailable or busy', 'busy', 503)
+        }
+        active = true
+        try {
+          if (config.url === '/uploads/session/u1/complete') {
+            firstInComplete.resolve()
+            await releaseFirst.promise
+          }
+          return await original(config)
+        } finally { active = false }
+      })
+      function ssdFile(name: string) {
+        const input = file(name, 3)
+        const slice = input.slice.bind(input)
+        vi.spyOn(input, 'slice').mockImplementation((...args) => {
+          const blob = slice(...args)
+          if (typeof blob.arrayBuffer !== 'function') Object.defineProperty(blob, 'arrayBuffer', { value: () => read(blob) })
+          return blob
+        })
+        return input
+      }
+      const q = queue()
+      q.enqueue(submitTogether ? [ssdFile('one'), ssdFile('two')] : [ssdFile('one')])
+      try {
+        await vi.waitFor(() => expect(q.getSnapshot().some(item => item.state === 'completing')).toBe(true))
+        await firstInComplete.promise
+        // Both readers can progress before the slow finalization releases its workspace.
+        await new Promise(resolve => setTimeout(resolve, 300))
+      } finally { releaseFirst.resolve() }
+      if (!submitTogether) q.enqueue([ssdFile('two')])
+      await vi.waitFor(() => expect(q.getSnapshot().every(item => item.state === 'completed')).toBe(true), { timeout: 3500 })
+      expect(fixtureServer.creates()).toBe(2)
+      expect(conflicts).toBe(0)
+    }, 5000)
+  }
+
   it('overlaps two finalizations with transfers while bounding both network calls and staged files', async () => {
     const server = fixture(true)
     const completions = deferred()
