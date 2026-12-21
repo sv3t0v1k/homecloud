@@ -12,10 +12,13 @@ import sys
 import tempfile
 import time
 import uuid
+
+
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SOURCE = "91d76441603d1c2d4ac3c7500f8972a840b67ad0"
+DIAG = runpy.run_path(str(HERE/"fixture-diagnostic.py"))
 TREE = "bd873183ad9d8f717c892f3e79cbd4931d3de9ee"
 PINS = {
     "build-browser.py": "aca3c8aba99d5cdb814547643e5e604d603709b645e9024a5444c5f1df6d7645",
@@ -62,6 +65,8 @@ def pack_source(checkout, directory, output):
         git("checkout","-q","--detach","FETCH_HEAD")
         need(git("rev-parse","HEAD","HEAD^{tree}").decode().splitlines() == [SOURCE,TREE], "source commit/tree mismatch")
         need(not git("status","--porcelain") and not git("remote"), "unexpected source mutation or remotes")
+        need(digest(directory/"backend/test/frontend-ssd-browser/run-folder-browser-on-guest.sh") ==
+             "46cbea8edd71911f444b6260f65aefa43d97f32d67881b8ac3235a58ce0ff407", "fixture diagnostic no longer matches exact runner")
         # Heads alone pin content; no remote, runner config, auth, hooks or external credential files are copied.
         run("tar","-czf",str(output),"--exclude=.git/hooks","--exclude=.git/FETCH_HEAD","-C",str(directory),".")
 
@@ -70,6 +75,12 @@ def checked_receipt(line):
     evidence=json.loads(line)
     need(isinstance(evidence,dict), "invalid proof")
     if evidence.get("phase")=="STOP":
+        if set(evidence)=={"phase","stage","step","browser","exit","oom"}:
+            need(evidence["stage"]=="fixture" and evidence["step"] in {name for _,name in DIAG["STEPS"]}|{"unknown"}
+                 and evidence["browser"] in DIAG["STAGES"]|{"unavailable"}
+                 and type(evidence["exit"]) is int and 1<=evidence["exit"]<=255
+                 and (evidence["oom"] is None or type(evidence["oom"]) is bool), "invalid fixture diagnostic")
+            raise ValueError(f'guest step={evidence["step"]}; browser={evidence["browser"]}; exit={evidence["exit"]}; oom={evidence["oom"]}')
         need(set(evidence)=={"phase","stage"} and evidence["stage"] in STAGES, "invalid stop")
         raise ValueError("guest stopped at "+evidence["stage"])
     need(set(evidence)==RECEIPT and evidence["phase"]=="PASS" and evidence["source"]==SOURCE
@@ -86,6 +97,8 @@ def seed(work, nonce, mark):
         with (work/(dev+".raw")).open("xb") as file:
             file.truncate(2*1024**3)
         run("mkfs.ext4","-q","-F","-m","0","-U",image_ids[dev],str(work/(dev+".raw")))
+    diagnostic_inputs=[{"path":"/opt/hc-folder/"+file,"permissions":"0644","content":(HERE/file).read_text()}
+                       for file in ("fixture-shell-receipt.sh","fixture-diagnostic.py")]
     env = {"HC_SHA":SOURCE,"HC_ID":nonce,"HC_MARK":mark,"HDD_UUID":image_ids["storage"],
            "SSD_UUID":image_ids["upload"],"PG_UUID":image_ids["db"]}
     config = {"hostname":"hc-folder-"+nonce,"disable_root":True,"ssh_pwauth":False,"users":[],
@@ -93,7 +106,7 @@ def seed(work, nonce, mark):
                   "libasound2t64","libatk-bridge2.0-0t64","libgbm1","libgtk-3-0t64","libnss3","libxdamage1","libxrandr2","libxkbcommon0"],
               "write_files":[{"path":"/etc/hc-folder-test.env","permissions":"0600",
                   "content":"\n".join(f"{key}={value}" for key,value in env.items())+"\n"},
-                  {"path":"/opt/hc-folder/guest.sh","permissions":"0700","content":(HERE/"folder-guest.sh").read_text()}],
+                  {"path":"/opt/hc-folder/guest.sh","permissions":"0700","content":(HERE/"folder-guest.sh").read_text()}]+diagnostic_inputs,
               "runcmd":[["/bin/bash","/opt/hc-folder/guest.sh"]],
               "power_state":{"mode":"poweroff","delay":"now","timeout":30,"condition":True}}
     (work/"user-data").write_text("#cloud-config\n"+json.dumps(config))

@@ -53,11 +53,22 @@ for role in hdd ssd postgres; do chown fixture-owner:fixture-owner "/mnt/hc-fold
 systemctl start docker
 test -S /var/run/docker.sock
 stage=fixture
-runuser -u fixture-owner -- env -i HOME=/home/fixture-owner PATH=/opt/hc-folder:/usr/bin:/bin LANG=C.UTF-8 \
+install -m 0644 /opt/hc-folder/fixture-shell-receipt.sh /home/fixture-owner/fixture-shell-receipt.sh
+oom_count() { awk '$1=="oom_kill"{print $2; found=1} END{if(!found)print -1}' /proc/vmstat; }
+oom_before=$(oom_count)
+if runuser -u fixture-owner -- env -i HOME=/home/fixture-owner PATH=/opt/hc-folder:/usr/bin:/bin LANG=C.UTF-8 \
+  BASH_ENV=/home/fixture-owner/fixture-shell-receipt.sh HC_FIXTURE_DIAG_FILE=/home/fixture-owner/fixture-shell.receipt \
   HOMECLOUD_CHROMIUM_BINARY="$CHROMIUM" HOMECLOUD_PLAYWRIGHT_DIR=/opt/hc-folder/node_modules/playwright \
   HOMECLOUD_FOLDER_TEST_SHA="$HC_SHA" HOMECLOUD_FOLDER_GUEST_MARK="$HC_MARK" \
   HOMECLOUD_BROWSER_WORKDIR=/home/fixture-owner/run \
-  /bin/bash /home/fixture-owner/source/backend/test/frontend-ssd-browser/run-folder-browser-on-guest.sh
+  /bin/bash /home/fixture-owner/source/backend/test/frontend-ssd-browser/run-folder-browser-on-guest.sh </dev/null >/dev/null 2>&1; then
+  :
+else
+  rc=$?
+  trap - ERR
+  /usr/bin/python3 -IB /opt/hc-folder/fixture-diagnostic.py "$rc" "$oom_before" "$(oom_count)" > "$STATUS"
+  exit "$rc"
+fi
 stage=proof
 /opt/hc-folder/node - /home/fixture-owner/run/folder-browser-result.json "$HC_SHA" > "$STATUS" <<'NODE'
 const fs=require("node:fs"), assert=require("node:assert/strict"); const result=JSON.parse(fs.readFileSync(process.argv[2],"utf8"));
