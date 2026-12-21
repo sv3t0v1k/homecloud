@@ -1,0 +1,41 @@
+name: HomeCloud UI rehearsal runner preflight
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+    paths: ['.github/workflows/ui-rehearsal-host-probe.yml']
+
+permissions: {}
+
+jobs:
+  host:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'work/ui-rehearsal-host-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check disposable runner capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          sudo docker info --format '{{.OSType}}' | grep -Fx linux
+          sudo docker compose version
+          test "$(ps -p 1 -o comm=)" = systemd
+          curl --fail --silent --show-error --max-time 20 https://api.github.com/zen >/dev/null
+          code="$(curl --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_code}' https://ghcr.io/v2/)"
+          test "$code" = 401
+          sudo python3 - <<'PY'
+          import fcntl
+          import os
+          with open('/dev/kvm', 'r+b', buffering=0) as kvm:
+              assert fcntl.ioctl(kvm, 0xAE00, 0) == 12, 'KVM API version mismatch'
+              vm = fcntl.ioctl(kvm, 0xAE01, 0)
+              os.close(vm)
+          PY
+          echo 'HOST_PREFLIGHT_ONLY: KVM guest creation, rootful Docker, Compose, systemd, GitHub and GHCR available'
