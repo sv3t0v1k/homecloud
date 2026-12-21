@@ -19,6 +19,26 @@ PUBLISHED_A_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed
 B_HEAD = 'b226b2a18114a90fccd3a205ff71ecdb68456f98'
 A_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9'
 B_TREE = 'a98170e9c2c55a455d43001058239685effcd3f9'
+PUBLISHED_B = '0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd'
+PUBLISHED_B_MANIFEST = '103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'
+OBSERVE_INTENT = 'guest-observe-b'
+OBSERVE_MODE = 'observe-published-b'
+# Closed diagnostic wire values; raw child text is never evidence.
+UPDATE_UI_PHASES = frozenset((
+    'validate_plan', 'launch_browser', 'login', 'open_updates', 'source_verified',
+    'observe_published_b', 'candidate_and_queue', 'file_canary_source', 'confirm_once',
+    'await_host_terminal', 'fresh_browser_after_update', 'file_canary_target', 'complete',
+))
+UPDATE_UI_CODES = frozenset((
+    'INVALID_PLAN', 'INVALID_ORIGIN', 'INVALID_BASELINE', 'INVALID_TARGET',
+    'INVALID_SOURCE_PROOF', 'SOURCE_PROOF_UNAVAILABLE', 'SOURCE_TREE_MISMATCH',
+    'SOURCE_PARENTS_MISMATCH', 'UNSAFE_ORIGIN_ADDRESS', 'WRONG_SOURCE',
+    'WRONG_ORIGIN', 'WRONG_CANDIDATE', 'WRONG_HOST_CANDIDATE',
+    'WRONG_HOST_SOURCE', 'WRONG_HOST_TARGET', 'HOST_PROBE_UNAVAILABLE',
+    'NO_VERIFIED_CANDIDATE', 'QUEUE_NOT_IDLE', 'JOB_UNAVAILABLE', 'HOST_REFUSED_UPDATE',
+    'TERMINAL_NOT_PROVEN', 'REQUEST_NOT_QUEUED', 'UNEXPECTED_SUBMISSION',
+    'UNEXPECTED_HTTP_STATUS', 'INVALID_API_RESPONSE', 'RUNNER_ERROR', 'OTHER',
+))
 PULLS = {
     'A': (175, 'work/ui-rehearsal-v1.0.6', A_HEAD),
     # Owner must pin a new, independently reviewed canonical PR on protected main.
@@ -173,3 +193,14 @@ def admit(repo, role, source=None, exact=None):
         raise Pending('approved GitHub PR is not merged')
     require(exact is None or actual == exact, 'canonical PR merge does not match the observed evidence')
     return verify_current(repo, role, actual, source)
+
+
+def admit_published_pair(repo):
+    """For observation only: authenticate historic A without making it current."""
+    actual = pull('A')
+    if actual is None:
+        raise Pending('approved historic A merge is unavailable')
+    require(actual == PUBLISHED_A, 'historic A merge differs from the fixed source')
+    fetch_tree(repo, actual, A_TREE)
+    merge_parents(git(repo, 'cat-file', '-p', actual), A_TREE, (PRE_TEST, A_HEAD))
+    return actual, admit(repo, 'B', source=actual, exact=PUBLISHED_B)

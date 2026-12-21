@@ -10,6 +10,7 @@ on:
         options:
           - guest-preflight
           - guest-install-a
+          - guest-observe-b
           - signed-A-to-B
 permissions:
   contents: read
@@ -20,7 +21,7 @@ jobs:
       github.triggering_actor == 'sv3t0v1k' && github.repository == 'sv3t0v1k/homecloud' &&
       github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.intent == 'guest-install-a' && 100 || 270 }}
+    timeout-minutes: ${{ (inputs.intent == 'guest-install-a' || inputs.intent == 'guest-observe-b') && 100 || 270 }}
     concurrency:
       group: hc-single-disposable-signed-update
       cancel-in-progress: false
@@ -44,6 +45,7 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_host_only.py
           python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
           python3 -IB scripts/tests/update-rehearsal/test_merge_evidence.py
+          python3 -IB scripts/tests/update-rehearsal/test_historical_observe.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_install_runtime_observation.py
           python3 -IB scripts/tests/update-rehearsal/test_start_outcomes.py
@@ -54,7 +56,7 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
           python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
           node --test scripts/tests/signed-update-browser.test.cjs scripts/tests/signed-update-file-canary.test.cjs
-          if [ "$HC_GUEST_INTENT" = signed-A-to-B ]; then
+          if [ "$HC_GUEST_INTENT" = signed-A-to-B ] || [ "$HC_GUEST_INTENT" = guest-observe-b ]; then
             python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_pull"]("B")'
           fi
       - name: Prepare disposable tools from pinned official sources
@@ -95,6 +97,9 @@ jobs:
       - name: A_INSTALL_VERIFIED (already signed A only, no B or update)
         if: inputs.intent == 'guest-install-a'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_INSTALL_VERIFIED
+      - name: HISTORICAL_B_OBSERVED (verified TEST offer; no submission)
+        if: inputs.intent == 'guest-observe-b'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" HISTORICAL_B_OBSERVED
       - name: A_READY (official installation and owner UI)
         if: inputs.intent == 'signed-A-to-B'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_READY

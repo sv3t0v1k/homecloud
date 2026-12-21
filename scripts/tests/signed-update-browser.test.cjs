@@ -256,3 +256,24 @@ test('both browser paths require the real resolver to return only IPv4 loopback'
   await assert.rejects(() => fixtureBrowserArgs({...validated,origin:plan.origin},once),{code:'INVALID_ORIGIN'});
   assert.deepEqual(await fixtureBrowserArgs(validatePlan(plan),once),[]);
 });
+
+test('already-published TEST observation cannot arm and binds the exact approved offered target', () => {
+  const { historicalOfferObserved, submissionGateForPlan } = require('./signed-update-browser.cjs');
+  const a = {version:'test-f153b5680e8be2b7f2ac13a3df7ed41c16e21f48',commit:'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48',manifestSha256:'44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1'};
+  const b = {version:'test-0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',commit:'0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',manifestSha256:'103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'};
+  const observe = {mode:'observe',channel:'test',baseline:a,target:b};
+  const state = {channel:'test',status:'available',installed:{version:a.version,gitSha:a.commit},
+    available:{version:b.version,gitSha:b.commit,manifestSha256:b.manifestSha256}};
+  const host = {installed:{...lock(a),format:'homecloud-test-bundle-v1',channel:'test'},receipt:null,
+    candidate:{format:'homecloud-release-candidate-v1',channel:'test',installedManifestSha256:a.manifestSha256,
+      status:'available',available:state.available,expiresAt:Math.floor(now/1000)+60}};
+  assert.equal(submissionGateForPlan(observe).arm(), false);
+  assert.equal(submissionGateForPlan({ ...observe, mode:'install' }).arm(), true);
+  const offer = historicalOfferObserved(observe,state,{status:'NO_JOB'},host,now);
+  assert.equal(offer,'PUBLISHED_B_OBSERVED');
+  assert.throws(() => historicalOfferObserved({...observe,mode:'install'},state,{status:'NO_JOB'},host,now));
+  assert.throws(() => historicalOfferObserved({...observe,target:{...b,manifestSha256:'f'.repeat(64)}},state,{status:'NO_JOB'},host,now));
+  assert.throws(() => historicalOfferObserved(observe,state,{status:'RUNNING'},host,now));
+  assert.throws(() => historicalOfferObserved(observe,state,{status:'NO_JOB'},{...host,receipt:{}},now));
+  assert.throws(() => historicalOfferObserved(observe,state,{status:'NO_JOB'},{...host,candidate:{...host.candidate,expiresAt:Math.floor(now/1000)+500}},now));
+});
