@@ -33,6 +33,9 @@ REF_A = '/var/lib/hc-rehearsal/reference-a'
 REF = '/var/lib/hc-rehearsal/reference'
 BASE = Path('/var/lib/hc-rehearsal')
 TOOL = Path('/mnt/hc-tools')
+COMPOSE_VERSION = '5.8.1'
+COMPOSE_SHA256 = '723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0'
+COMPOSE_PLUGIN = Path('/usr/local/lib/docker/cli-plugins/docker-compose')
 USER = 'hcbrowser'
 ORIGIN = 'https://127.0.0.1:8443'
 PROBE = '/usr/local/libexec/homecloud-ui-update-status'
@@ -461,6 +464,36 @@ def setup_browser():
                     raise
 
 
+def has_exact_compose(path):
+    if not path.is_file() or path.is_symlink() or not (0 < path.stat().st_size <= 96*1024**2):
+        return False
+    with path.open('rb') as binary:
+        return hashlib.file_digest(binary,'sha256').hexdigest() == COMPOSE_SHA256
+
+
+def select_install_compose(p):
+    # The browser-only preflight still uses Ubuntu's apt Compose. A stock install
+    # requires the exact project-qualified normalization of explicit bind flags.
+    if p['mode'] == 'host-only':
+        return
+    require(p['mode'] in ('install-a-only','signed-ui'),'invalid Compose fixture mode')
+    source = TOOL/'docker-compose.bin'
+    require(has_exact_compose(source) and not os.path.lexists(COMPOSE_PLUGIN),
+            'missing pinned Compose or nonfresh plugin path')
+    cmd('install','-D','-m','0755',str(source),str(COMPOSE_PLUGIN))
+    require(has_exact_compose(COMPOSE_PLUGIN),'installed Compose hash mismatch')
+    # Installer uses a dedicated empty Docker config at generation time. Check
+    # the system plugin through the same CLI boundary without writing to it.
+    with tempfile.TemporaryDirectory(prefix='hc-compose-check-',dir='/run') as clean:
+        argv = ['docker','--config',clean,'--host','unix:///var/run/docker.sock']
+        env = {'HOME':'/root','PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C.UTF-8'}
+        plugins = json.loads(txt(*argv,'info','--format','{{json .ClientInfo.Plugins}}',env=env))
+        chosen = [item for item in plugins if item.get('Name') == 'compose']
+        require(len(chosen)==1 and chosen[0].get('Path')==str(COMPOSE_PLUGIN)
+                and txt(*argv,'compose','version','--short',env=env).removeprefix('v')==COMPOSE_VERSION,
+                'Docker did not select the pinned Compose system plugin')
+
+
 def verify_tools():
     for key, expected in PIN.items():
         require(hashlib.sha256((TOOL/key).read_bytes()).hexdigest() == expected, 'wrong trusted fixture tool')
@@ -723,6 +756,10 @@ def main():
     require(not txt('docker','--host','unix:///var/run/docker.sock','ps','-aq'),'existing containers')
     require('rootless' not in txt('docker','--host','unix:///var/run/docker.sock','info',
                                  '--format','{{json .SecurityOptions}}'),'rootless docker')
+    if p['mode'] != 'host-only':
+        STAGE = 'COMPOSE_PIN'
+        select_install_compose(p)
+        STAGE = 'SYSTEMD_DOCKER'
     cmd('docker','compose','version')
     for key in ('db','storage') + (('upload',) if p['ssd'] else ()):
         mount_private_disk(p,key)

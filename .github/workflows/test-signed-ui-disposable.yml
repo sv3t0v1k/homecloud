@@ -46,6 +46,7 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_merge_evidence.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_resume.py
+          python3 -IB scripts/tests/update-rehearsal/test_qualified_compose.py
           python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
           python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
@@ -60,6 +61,27 @@ jobs:
           test -r /usr/share/OVMF/OVMF_VARS_4M.fd
           sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
           python3 -IB scripts/tests/update-rehearsal/build-browser.py "$RUNNER_TEMP/hc-ui-browser.tar.gz"
+      - name: Build exact HomeCloud-qualified Compose for installation
+        if: inputs.intent != 'guest-preflight'
+        run: |
+          set -euo pipefail
+          python3 -IB - <<'PY'
+          import hashlib, os, shutil, subprocess, tempfile
+          from pathlib import Path
+          tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          expected="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
+          with tempfile.TemporaryDirectory(prefix="hc-compose-build-",dir=tmp) as private:
+              work=Path(private)/"work"
+              subprocess.run(["bash","scripts/ci/compose/build.sh",str(work)],check=True,timeout=1200)
+              binary=work/"docker-compose"
+              with binary.open("rb") as source:
+                  if hashlib.file_digest(source,"sha256").hexdigest()!=expected:
+                      raise SystemExit("fixture Compose build identity mismatch")
+                  source.seek(0)
+                  with (tmp/"hc-ui-qualified-compose").open("xb") as target:
+                      shutil.copyfileobj(source,target)
+              print("Using exact CI Compose v5.8.1 for signed install guest")
+          PY
       - name: Start single job-scoped VM
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py launch "$HC_GUEST_INTENT"
       - name: HOST_READY (browser and independent Linux services)
