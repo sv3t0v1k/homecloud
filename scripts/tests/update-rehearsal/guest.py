@@ -25,9 +25,9 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '978937558fe7bdfbed28e087498c3cadb6cb6288349f4a01c63c7cbd356dc7a1',
-    'observe-source.cjs': '513b65e9d95957ed0b8777c28dcc4b1df455bb2e48f0b554782ada02de34ac9a',
-    'host-probe.py': 'fc827e42a0fbe0cf5f354297c6ec6268a6adcad9d8995e7e2de436612fb92564',
+    'browser.cjs': '13d67c2fc59892e790774cd300e39bb2f6de1e0b394226091fa69bfc20397b24',
+    'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
+    'host-probe.py': 'aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949',
 }
 REF_A = '/var/lib/hc-rehearsal/reference-a'
 REF = '/var/lib/hc-rehearsal/reference'
@@ -37,7 +37,8 @@ COMPOSE_VERSION = '5.8.1'
 COMPOSE_SHA256 = '723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0'
 COMPOSE_PLUGIN = Path('/usr/local/lib/docker/cli-plugins/docker-compose')
 USER = 'hcbrowser'
-ORIGIN = 'https://127.0.0.1:8443'
+FIXTURE_HTTPS_PORT = 8443
+FIXTURE_HOSTS_FILE = Path('/etc/hosts')
 PROBE = '/usr/local/libexec/homecloud-ui-update-status'
 REPORT = '/dev/virtio-ports/hc.status'
 STAGE = 'GUARD'
@@ -103,12 +104,57 @@ def mount_private_disk(p, k):
     require(txt('findmnt', '-n', '-o', 'UUID', '-M', str(path)) == p['disks'][k], 'mount identity')
 
 
+def fixture_domain(p):
+    require(type(p.get('id')) is str and re.fullmatch(r'[0-9a-f]{12}',p['id'])
+            and p.get('host') == 'hc-ui-update-'+p['id'], 'wrong disposable DNS identity')
+    return p['host']+'.example.test'
+
+
+def fixture_origin(p):
+    return f'https://{fixture_domain(p)}:{FIXTURE_HTTPS_PORT}'
+
+
+def fixture_hosts_append(data, domain):
+    require(type(data) is bytes and 0 < len(data) <= 65536
+            and type(domain) is str and re.fullmatch(r'hc-ui-update-[0-9a-f]{12}\.example\.test',domain),
+            'invalid disposable hosts data')
+    name = domain.encode('ascii')
+    for line in data.splitlines():
+        fields = line.partition(b'#')[0].split()
+        require(all(alias.lower().rstrip(b'.') != name for alias in fields[1:]),
+                'existing disposable DNS alias')
+    return (b'' if data.endswith(b'\n') else b'\n') + b'127.0.0.1 ' + name + b'\n'
+
+
+def configure_fixture_origin(p):
+    if p['mode'] == 'host-only':
+        return
+    require(p['mode'] in ('install-a-only','signed-ui') and os.geteuid() == 0,
+            'not a fresh disposable installer')
+    domain = fixture_domain(p)
+    fd = os.open(FIXTURE_HOSTS_FILE, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd,'r+b',buffering=0) as hosts:
+        info = os.fstat(hosts.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                and info.st_nlink == 1 and not (info.st_mode & 0o022)
+                and 0 < info.st_size <= 65536, 'unsafe guest hosts file')
+        data = hosts.read(65537)
+        require(len(data) == info.st_size,'guest hosts changed')
+        tail = fixture_hosts_append(data,domain)
+        require(hosts.write(tail) == len(tail),'guest hosts mapping incomplete')
+        os.fsync(hosts.fileno())
+    addresses = socket.getaddrinfo(domain,None,family=socket.AF_UNSPEC,type=socket.SOCK_STREAM)
+    require(addresses and all(x[0] == socket.AF_INET and x[4][0] == '127.0.0.1' for x in addresses),
+            'guest resolver did not pin the disposable API origin to IPv4 loopback')
+
+
 def answers(p, images):
     root = '/opt/' + p['host']
     d = p['disks']
     return {
         'project_name': p['host'], 'project_root': root + '/repo', 'install_root': root,
-        'public_host': '127.0.0.1', 'public_bind_ip': '127.0.0.1', 'https_port': 8443, 'http_port': 8080,
+        'public_host': fixture_domain(p), 'public_bind_ip': '127.0.0.1',
+        'https_port': FIXTURE_HTTPS_PORT, 'http_port': 8080,
         'update_channel': 'test', 'backend_image': images['backend'], 'frontend_image': images['frontend'],
         'postgres_uid': 70, 'postgres_gid': 70, 'backend_uid': 1001, 'backend_gid': 65533,
         'tls_cert_dir': root + '/.runtime/tls', 'acme_webroot_dir': root + '/.runtime/acme',
@@ -649,7 +695,7 @@ def observe(p, ident, pwd):
                  '-i',str(BASE/'fixture.crt'),'-d','sql:'+db])
     marker = Path('/run/homecloud-ui-update-acceptance.json')
     marker.write_text(json.dumps({'format':'homecloud-ui-update-disposable-v1','fixtureId':p['id'],
-                      'bootId':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'origin':ORIGIN}))
+                      'bootId':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'origin':fixture_origin(p)}))
     marker.chmod(0o444)
     cmd('install','-D','-m','0755',str(TOOL/'host-probe.py'),PROBE)
     rule = Path('/etc/sudoers.d/hc-disposable-probe')
@@ -665,7 +711,7 @@ def observe(p, ident, pwd):
             time.sleep(10)
     require(ready,'A discovery never became current')
     source = {'version':'test-'+a,'commit':a,'manifestSha256':ident}
-    readonly = {'origin':ORIGIN,'fixtureId':p['id'],'channel':'test','baseline':source}
+    readonly = {'origin':fixture_origin(p),'fixtureId':p['id'],'channel':'test','baseline':source}
     check = run_browser({**readonly,'sourceProof':source_proof(REF_A)},'observe-source.cjs',pwd,120)
     require(check == {'result':'SOURCE_UI_VERIFIED','source':a,'submissions':0}
             and read_current(proof(),ident,time.time(),a),'A source UI and host did not agree')
@@ -798,6 +844,8 @@ def main():
     STAGE = 'BROWSER_SETUP'
     setup_browser()
     if p['mode'] != 'host-only':
+        STAGE = 'FIXTURE_ORIGIN'
+        configure_fixture_origin(p)
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
         prepare_source(p['source'])

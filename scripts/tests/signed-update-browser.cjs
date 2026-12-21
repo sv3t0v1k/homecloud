@@ -3,6 +3,7 @@
 // Browser acceptance only. Never provisions a host, fabricates a receipt,
 // changes catalogue/key configuration or invokes an update API directly.
 const fs = require('node:fs');
+const dns = require('node:dns/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -36,17 +37,43 @@ function requireCheck(ok, code) { if (!ok) throw new AcceptanceError(code); }
 function object(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
 function keys(v, allowed) { return object(v) && Object.keys(v).every(key => allowed.includes(key)); }
 
+function fixtureDns(fixt) {
+  requireCheck(typeof fixt === 'string' && /^[a-f0-9]{12}$/.test(fixt), 'INVALID_PLAN');
+  return `hc-ui-update-${fixt}.example.test`;
+}
+
+function parseOrigin(url, mode, channel, fixtureId) {
+  const name = fixtureDns(fixtureId);
+  requireCheck(['observe','install'].includes(mode) && ['release','test'].includes(channel), 'INVALID_PLAN');
+  let origin;
+  try { origin = new URL(url); } catch { throw new AcceptanceError('INVALID_ORIGIN'); }
+  const oldLoopback = typeof url === 'string' && /^https?:\/\/127\.0\.0\.1(?::[1-9]\d{0,4})?$/.test(url);
+  requireCheck(typeof url === 'string' &&
+    (channel === 'test' ? url === `https://${name}:8443` : oldLoopback &&
+      (mode !== 'install' || origin.protocol === 'https:')), 'INVALID_ORIGIN');
+  return origin;
+}
+
+async function fixtureBrowserArgs(plan, lookup = dns.lookup) {
+  const origin = parseOrigin(plan.origin, plan.mode, plan.channel, plan.fixtureId);
+  if (origin.hostname === '127.0.0.1') return [];
+  let rows;
+  try { rows = await lookup(origin.hostname,{ all:true, order:'verbatim' }); }
+  catch { throw new AcceptanceError('UNSAFE_ORIGIN_ADDRESS'); }
+  requireCheck(Array.isArray(rows) && rows.length > 0 &&
+    rows.every(row => row?.family === 4 && row.address === '127.0.0.1'), 'UNSAFE_ORIGIN_ADDRESS');
+  // Playwright's Node route.fetch checks the verified system resolution
+  // separately. Chromium cannot use a different DNS path for this host.
+  return [`--host-resolver-rules=MAP ${origin.hostname} 127.0.0.1`];
+}
+
 function validatePlan(raw) {
   requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof']), 'INVALID_PLAN');
   const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null } = raw;
-  requireCheck(['observe', 'install'].includes(mode) && /^[a-f0-9]{12}$/.test(fixtureId) &&
+  requireCheck(['observe', 'install'].includes(mode) && typeof fixtureId === 'string' && /^[a-f0-9]{12}$/.test(fixtureId) &&
     ['release', 'test'].includes(channel) && Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 900,
   'INVALID_PLAN');
-  const url = raw.origin;
-  requireCheck(typeof url === 'string' && /^https?:\/\/127\.0\.0\.1(?::[1-9]\d{0,4})?$/.test(url) &&
-    ((mode !== 'install' && channel !== 'test') || url.startsWith('https://')), 'INVALID_ORIGIN');
-  let origin;
-  try { origin = new URL(url).origin; } catch { throw new AcceptanceError('INVALID_ORIGIN'); }
+  const origin = parseOrigin(raw.origin,mode,channel,fixtureId).origin;
   const identity = value => keys(value, ['version', 'commit', 'manifestSha256']) &&
     typeof value.commit === 'string' && SHA.test(value.commit) &&
     typeof value.manifestSha256 === 'string' && HASH.test(value.manifestSha256) &&
@@ -341,12 +368,13 @@ async function main() {
     const proof = verifySourceProof(plan);
     if (proof) report.verifiedSourceTrees = proof;
     if (plan.mode === 'install' || plan.channel === 'test') assertLabSource(plan);
+    const args = await fixtureBrowserArgs(plan);
     const password = fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');
     requireCheck(Buffer.byteLength(password) >= 12 && Buffer.byteLength(password) <= 72 && !/[\r\n]/.test(password), 'INVALID_FIXTURE_PASSWORD');
     report.phase = 'launch_browser';
     const { chromium } = require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE || 'playwright');
     const executablePath = process.env.HOMECLOUD_CHROMIUM_BIN;
-    browser = await chromium.launch({ headless: true, chromiumSandbox: plan.mode === 'install' || plan.channel === 'test',
+    browser = await chromium.launch({ args, headless: true, chromiumSandbox: plan.mode === 'install' || plan.channel === 'test',
       ...(executablePath ? { executablePath } : {}) });
     gate = createSubmissionGate(plan.target?.manifestSha256);
     const ui = await openUpdates(browser, plan, password, gate, report);
@@ -433,5 +461,5 @@ async function main() {
 }
 
 module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
-  createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource };
+  createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs };
 if (require.main === module) void main();

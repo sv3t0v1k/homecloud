@@ -8,7 +8,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const {
   BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady,
-  matchesTerminal, createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject,
+  matchesTerminal, createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, fixtureBrowserArgs,
 } = require('./signed-update-browser.cjs');
 
 const target = { version: 'v1.0.7', commit: 'a'.repeat(40), manifestSha256: 'b'.repeat(64) };
@@ -48,11 +48,11 @@ test('requires a literal loopback origin and strict HTTPS for an update', () => 
 test('starts at exact public v1.0.6; TEST never reuses a release identity', () => {
   fails(() => validatePlan({ ...plan, baseline: { ...baseline, commit: 'c'.repeat(40) } }), 'INVALID_BASELINE');
   fails(() => validatePlan({ ...plan, baseline: { ...baseline, manifestSha256: 'c'.repeat(64) } }), 'INVALID_BASELINE');
-  fails(() => validatePlan({ ...plan, channel: 'test' }), 'INVALID_SOURCE_PROOF');
+  fails(() => validatePlan({ ...plan, channel: 'test' }), 'INVALID_ORIGIN');
   fails(() => validatePlan({ ...plan, target: { ...target, version: 'v1.0.5' } }), 'INVALID_TARGET');
   fails(() => validatePlan({ ...plan, target: { ...target, manifestSha256: BASE_RELEASE } }), 'INVALID_TARGET');
   fails(() => validatePlan({ ...plan, target: null }), 'INVALID_TARGET');
-  fails(() => validatePlan({ ...plan, channel: 'test', baseline: { ...baseline, version: 'test-' + BASE_COMMIT, manifestSha256: 'd'.repeat(64) },
+  fails(() => validatePlan({ ...plan, channel: 'test', origin: fixtureOrigin, baseline: { ...baseline, version: 'test-' + BASE_COMMIT, manifestSha256: 'd'.repeat(64) },
     target: { ...target, version: 'test-' + target.commit } }), 'INVALID_SOURCE_PROOF');
 });
 
@@ -127,7 +127,9 @@ const REVIEW_COMMIT = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
 const REVIEW_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
 const sourceProof = { format: 'homecloud-ui-update-merge-proof-v1', repository: '/var/lib/hc-rehearsal/reference',
   reviewedTargetCommit: REVIEW_COMMIT, reviewedTargetTree: REVIEW_TREE };
-const rehearsal = { ...plan, channel: 'test', sourceProof,
+const domain = 'hc-ui-update-'+plan.fixtureId+'.example.test';
+const fixtureOrigin = 'https://'+domain+':8443';
+const rehearsal = { ...plan, origin: fixtureOrigin, channel: 'test', sourceProof,
   baseline: { commit: MERGE_A, version: 'test-' + MERGE_A, manifestSha256: 'e'.repeat(64) },
   target: { commit: MERGE_B, version: 'test-' + MERGE_B, manifestSha256: 'f'.repeat(64) },
 };
@@ -220,4 +222,32 @@ test('git cat-file verifies raw ordered parents even for shallow commit; noncomm
   assert.equal(git(['rev-list', '--parents', '-1', merge]), merge);
   assert.deepEqual(gitCommitObject(repo, merge), { tree, parents: [one, two] });
   fails(() => gitCommitObject(repo, tree), 'INVALID_COMMIT_OBJECT');
+});
+
+test('TEST binds its exact reserved HTTPS DNS name to this fixture id and fixed port', () => {
+  assert.equal(validatePlan(rehearsal).origin, fixtureOrigin);
+  for (const origin of [plan.origin, 'http://'+domain+':8443', fixtureOrigin+'/', fixtureOrigin+'?x=1',
+    'https://'+domain+':18443', 'https://'+domain+'.external.test:8443',
+    'https://'+domain.toUpperCase()+':8443', 'https://other.example.test:8443']) {
+    fails(() => validatePlan({ ...rehearsal, origin }), 'INVALID_ORIGIN');
+  }
+  fails(() => validatePlan({ ...rehearsal, fixtureId: ['0123456789ab'] }), 'INVALID_PLAN');
+  const releaseDns = {...plan,origin:'https://'+domain+':18443'};
+  fails(() => validatePlan(releaseDns),'INVALID_ORIGIN');
+});
+
+test('both browser paths require the real resolver to return only IPv4 loopback', async () => {
+  const validated=validatePlan(rehearsal);
+  const once=async (name,options) => {
+    assert.equal(name,domain);
+    assert.deepEqual(options,{all:true,order:'verbatim'});
+    return [{address:'127.0.0.1',family:4}];
+  };
+  assert.deepEqual(await fixtureBrowserArgs(validated,once),['--host-resolver-rules=MAP '+domain+' 127.0.0.1']);
+  for (const rows of [[],[{address:'::1',family:6}],[{address:'127.0.0.2',family:4}],
+    [{address:'127.0.0.1',family:4},{address:'198.18.0.1',family:4}]]) {
+    await assert.rejects(() => fixtureBrowserArgs(validated,async () => rows),{code:'UNSAFE_ORIGIN_ADDRESS'});
+  }
+  await assert.rejects(() => fixtureBrowserArgs({...validated,origin:plan.origin},once),{code:'INVALID_ORIGIN'});
+  assert.deepEqual(await fixtureBrowserArgs(validatePlan(plan),once),[]);
 });

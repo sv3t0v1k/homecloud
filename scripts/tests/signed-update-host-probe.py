@@ -48,6 +48,27 @@ def read_json(path, gid, mode, limit, *, optional=False, links=(1,)):
     return result
 
 
+def check_fixture_endpoint(fixture_id, origin, config):
+    require(type(fixture_id) is str and re.fullmatch(r'[a-f0-9]{12}',fixture_id) and type(origin) is str)
+    parsed = urlsplit(origin)
+    domain = f'hc-ui-update-{fixture_id}.example.test'
+    channel = config.get('channel','release')
+    port = parsed.port or 443
+    # TEST is this one hosted rehearsal only; RELEASE keeps its old literal
+    # IPv4 loopback-only origin contract.
+    host = domain if channel == 'test' else '127.0.0.1'
+    require(channel in ('test','release') and parsed.hostname == host
+            and type(config.get('https_port')) is int and config['https_port'] == port
+            and (parsed.port is None or 1 <= parsed.port <= 65535)
+            and parsed.hostname == config.get('public_host')
+            and origin == 'https://'+parsed.hostname+(f':{parsed.port}' if parsed.port else ''))
+    if channel == 'test':
+        require(origin == f'https://{domain}:8443')
+    if parsed.hostname == domain:
+        rows = socket.getaddrinfo(domain,None,family=socket.AF_UNSPEC,type=socket.SOCK_STREAM)
+        require(rows and all(row[0] == socket.AF_INET and row[4][0] == '127.0.0.1' for row in rows))
+
+
 def project_fixture():
     marker = read_json(MARKER, 0, 0o444, 1024)
     fixture_id = marker.get('fixtureId')
@@ -56,13 +77,11 @@ def project_fixture():
             and marker['format'] == 'homecloud-ui-update-disposable-v1'
             and type(fixture_id) is str and re.fullmatch(r'[a-f0-9]{12}', fixture_id)
             and socket.gethostname() == f'hc-ui-update-{fixture_id}'
-            and marker['bootId'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-            and type(origin) is str and re.fullmatch(r'https://127\.0\.0\.1(?::[1-9]\d{0,4})?', origin))
+            and marker['bootId'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip())
     config = read_json(CONFIG, 0, 0o600, 8192)
     require(config.get('format') == 'homecloud-user-update-worker-v1'
-            and config.get('compose_project_dir') == f'/opt/hc-ui-update-{fixture_id}/repo'
-            and config.get('public_host') == '127.0.0.1'
-            and config.get('https_port') == (urlsplit(origin).port or 443))
+            and config.get('compose_project_dir') == f'/opt/hc-ui-update-{fixture_id}/repo')
+    check_fixture_endpoint(fixture_id,origin,config)
     trusted_directory(BASE, 0, 0o750)
     trusted_directory(STATUS, GID, 0o750)
 
