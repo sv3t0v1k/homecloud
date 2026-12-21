@@ -6,6 +6,7 @@ const fsp = require("node:fs/promises");
 const path = require("node:path");
 const { randomBytes, createHash } = require("node:crypto");
 const { allowBrowserRequest } = require("./folder-hdd-proof.cjs");
+const { observeUpstream } = require("./folder-upstream.cjs");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const work = fs.realpathSync(process.env.HOMECLOUD_BROWSER_WORKDIR ?? ".");
@@ -35,6 +36,7 @@ const report = { ok:false, stage:"setup", checks:[], limitations:["Disposable vi
 const seen = { mkdir:[], admission:[], retry:[], complete:[] };
 const proofReasons=new Set(["proof-invalid","proof-inventory","proof-receipts","proof-ssd","proof-hdd"]);
 report.proof={reason:"not-started",files:0,sessions:0,acks:0};
+report.upstream=null;
 function fault(code) { return Object.assign(Error("Sealed folder fixture assertion"),{fixtureReason:code}); }
 
 let chromiumBrowser, faultError, midway, targetSession, acceptedIndex, resuming=false, dropChunks=false;
@@ -96,11 +98,12 @@ async function syntheticFolder() {
   }
   return {dirs,files};
 }
-async function serverResponse(route, expected) {
-  // The fake failure starts only after this real, same-origin request returns.
-  const response = await route.fetch({maxRedirects:0, timeout:90_000});
-  if(response.status()!==expected)throw fault("unexpected-upstream");
-  return response;
+async function serverResponse(route,label) {
+  let observed;
+  try {observed=await observeUpstream(route,label,value=>{report.upstream=value;});}
+  catch {report.upstream={route:label,status:null};throw fault("upstream-fetch");}
+  if(observed.verdict==="fatal")throw fault("unexpected-upstream");
+  return observed;
 }
 function chunkIndex(request) {
   const prefix = request.postDataBuffer()?.subarray(0, 2048).toString("utf8") ?? "";
@@ -118,7 +121,8 @@ async function simulate(route) {
     const data = request.postDataJSON();
     if (data.name !== folderName) return route.continue();
     assert.match(data.requestKey, /^\d{13}\.[0-9a-f-]{36}$/);
-    const response = await serverResponse(route,201);
+    const {response,verdict} = await serverResponse(route,"root-mkdir");
+    if(verdict==="transient") return route.fulfill({response});
     const result = await response.json();
     seen.mkdir.push({key:data.requestKey,id:result.data.folderId});
     if (!lostMkdir) { lostMkdir=true; return route.abort("connectionreset"); }
@@ -136,7 +140,9 @@ async function simulate(route) {
     }
     if (data.filename !== primaryFilename) return route.continue();
     assert.match(data.requestKey, /^\d{13}\.[0-9a-f-]{36}$/);
-    const response = await serverResponse(route,201), info = (await response.json()).data;
+    const {response,verdict} = await serverResponse(route,"primary-session");
+    if(verdict==="transient") return route.fulfill({response});
+    const info = (await response.json()).data;
     assert.ok(typeof info.uploadId === "string");
     if (targetSession !== undefined) assert.equal(info.uploadId,targetSession);
     targetSession = info.uploadId;
@@ -152,7 +158,8 @@ async function simulate(route) {
     return route.continue();
   }
   if (targetSession && ep === `/api/v1/uploads/session/${targetSession}/complete`) {
-    const response = await serverResponse(route,200);
+    const {response,verdict} = await serverResponse(route,"primary-complete");
+    if(verdict==="transient") return route.fulfill({response});
     seen.complete.push(response.status());
     if (!lostCompletion) { lostCompletion=true; return route.abort("connectionreset"); }
     return route.fulfill({response});
@@ -275,7 +282,7 @@ async function run() {
 }
 run().catch(error => {
   // Store stage/result only, never raw request bodies, tokens, cookies or temporary root paths.
-  if(new Set(["count-shape","duplicate","route-denied","unexpected-upstream","chunk-index","confirmed-chunk-resent"]).has(error.fixtureReason))
+  if(new Set(["count-shape","duplicate","route-denied","unexpected-upstream","upstream-fetch","chunk-index","confirmed-chunk-resent"]).has(error.fixtureReason))
     report.proof.reason=error.fixtureReason;
   console.error(`Folder browser fixture failed in ${report.stage}: ${error.name}`);
   process.exitCode=1;

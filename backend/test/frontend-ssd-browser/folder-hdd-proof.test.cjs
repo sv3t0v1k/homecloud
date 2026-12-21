@@ -97,3 +97,37 @@ test("SSD clean receipts allow only an absent or empty owned directory and zero 
     await assert.rejects(proveCleanSsd([],ss,provisionedDev.dev+1n),/SSD device changed/);
   } finally {await rm(ss,{recursive:true,force:true});}
 });
+
+test("upstream observation counts only exact native ACK and preserves real transfer failures",async()=>{
+  const {observeUpstream,upstreamVerdict}=require("./folder-upstream.cjs");
+  const assert=require("node:assert/strict"), http=require("node:http");
+  const active=http.createServer((req,res)=>{
+    const code=Number(req.url.slice(1));res.writeHead(code,{"Retry-After":"3","Content-Type":"text/plain"});res.end("synthetic transfer");
+  });
+  await new Promise(resolve=>active.listen(0,"127.0.0.1",resolve));
+  try {
+    const memo=[];
+    for(const [label,status,expected] of [
+      ["root-mkdir",201,"ack"],["primary-session",201,"ack"],["primary-complete",200,"ack"],
+      ["root-mkdir",429,"transient"],["primary-session",503,"transient"],["primary-complete",503,"transient"],
+      ["root-mkdir",200,"fatal"],["primary-session",409,"fatal"],["primary-complete",201,"fatal"],
+      ["primary-complete",500,"fatal"],["root-mkdir",404,"fatal"],
+    ]) {
+      let precise;
+      const response=await observeUpstream({fetch:async opts=>{
+        assert.equal(opts.maxRedirects,0);
+        const raw=await fetch(`http://127.0.0.1:${active.address().port}/${status}`,{redirect:"manual"});
+        precise={status:()=>raw.status,raw};
+        return precise;
+      }},label,value=>memo.push(value));
+      assert.equal(response.response,precise);
+      assert.equal(response.verdict,expected);
+      assert.equal(response.response.raw.headers.get("retry-after"),"3");
+      assert.equal(await response.response.raw.text(),"synthetic transfer");
+      if(expected!=="ack")assert.deepEqual(memo.at(-1),{route:label,status});
+    }
+    assert.equal(memo.length,8);
+    assert.throws(()=>upstreamVerdict("unapproved-route",201));
+    assert.throws(()=>upstreamVerdict("root-mkdir",601));
+  } finally {await new Promise(resolve=>active.close(resolve));}
+});
