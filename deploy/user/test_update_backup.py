@@ -1165,6 +1165,27 @@ class CheckpointInterruptionTests(unittest.TestCase):
             )
         self.assertEqual(verified, receipt)
 
+    def test_external_capture_hash_is_durable_before_the_first_stop(self):
+        self._prepare_operational_ssd()
+        authority = '9' * 64
+        self.environment[backup.EXTERNAL_AUTHORITY_HANDOFF] = authority
+        self.ssd_plan.update(external_override='/etc/homecloud/external-libraries.compose.json',
+                             external_authority_sha256=authority)
+
+        def stop(*args, **kwargs):
+            self.assertEqual(args[0], 'stop')
+            self.assertEqual(self.record()['external_authority_sha256'], authority)
+
+        self.stop.side_effect = stop
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(backup.subprocess, 'run', side_effect=self._ssd_backup_artifacts)):
+            receipt = self.capture()
+        self.stop.assert_called_once()
+        signed_intent, _ = backup.read_ssd_record(self.directory, backup.SSD_INTENT_FILE)
+        raw = (self.directory / backup.CAPTURE_FILE).read_bytes()
+        self.assertEqual(signed_intent['capture_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(receipt['format'], backup.SSD_RECEIPT_FORMAT)
+
     def test_operational_ssd_capture_failure_keeps_inhibitor(self):
         self._prepare_operational_ssd()
         self.ssd_fail = True

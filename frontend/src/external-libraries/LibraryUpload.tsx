@@ -2,8 +2,8 @@ import { useState, type FormEvent } from 'react'
 import { apiRequest } from '../api/client'
 import './external-libraries.css'
 
-export function LibraryUpload({ path, guest = false, onUploaded }: {
-  path: string; guest?: boolean; onUploaded?(): void
+export function LibraryUpload({ path, guest = false, onUploaded, onBusyChange }: {
+  path: string; guest?: boolean; onUploaded?(): void; onBusyChange?(busy: boolean): void
 }) {
   const [picked, setPicked] = useState<{ file: File; id: string } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -15,6 +15,7 @@ export function LibraryUpload({ path, guest = false, onUploaded }: {
     event.preventDefault()
     if (!picked || busy) return
     const form = event.currentTarget
+    onBusyChange?.(true)
     setBusy(true); setProgress(0); setStatus(''); setError('')
     try {
       const result = await apiRequest<{ received: boolean; indexed?: boolean }>({
@@ -33,7 +34,7 @@ export function LibraryUpload({ path, guest = false, onUploaded }: {
       setPicked(null); form.reset()
       onUploaded?.()
     } catch { setError('Загрузка не подтверждена. Проверьте доступ, размер и имя файла.') }
-    finally { setBusy(false) }
+    finally { onBusyChange?.(false); setBusy(false) }
   }
   return <form className="external-libraries__form" onSubmit={(event) => void send(event)}>
     <label>Файл для загрузки<input type="file" disabled={busy} onChange={(event) => {

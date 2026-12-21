@@ -166,7 +166,8 @@ def load_config():
     if mode == 'user-recovery-v1':
         if path:
             raise ConfigError('conflicting recovery configuration')
-        if ('HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256' in env
+        if (('HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256' in env
+                or 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256' in env)
                 and 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' not in env):
             raise ConfigError('external library recovery requires the SSD update checkpoint')
 
@@ -503,8 +504,9 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
 
         external = None
         external_key = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
+        authority_key = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
         fixed_path = config_dir / 'external-libraries.compose.json'
-        if (external_key in environment or os.path.lexists(fixed_path)
+        if (external_key in environment or authority_key in environment or os.path.lexists(fixed_path)
                 or os.path.lexists(config_dir / 'external-libraries.json')):
             qualify_external = worker.get('qualified_external_compose')
             if not callable(qualify_external) or contract['mode'] != 'on':
@@ -515,6 +517,7 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 raise ConfigError('external library recovery mount qualification refused') from None
             if (external is None or external['path'] != str(fixed_path)
                     or external['sha256'] != environment.get(external_key)
+                    or external.get('authority_sha256') != environment.get(authority_key)
                     or external['ssd'] != contract):
                 raise ConfigError('external library checkpoint handoff differs from signed authority')
             argv.extend(('-f', str(fixed_path)))
@@ -544,6 +547,8 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             except worker['Refusal']:
                 raise ConfigError('external library checkpoint qualification refused') from None
             plan['external_override'] = external['path']
+            if 'authority_sha256' in external:
+                plan['external_authority_sha256'] = external['authority_sha256']
         if verify_physical:
             plan['upload_physical'] = physical
         return plan
