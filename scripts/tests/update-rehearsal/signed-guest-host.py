@@ -6,21 +6,22 @@ HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[2]
 spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.py")
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
-A="4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9"
-B="79af2f59f99102e0f010549311fd93d67426b4cc"
-GUEST_PIN="a888bd7bc2a037b9c7cde71723f11ea4162a1b5b0f7cf45cb67db428650812b4"
+shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
+merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
+GUEST_PIN='1b27628707be88ab5b3d3b70a13ef3dccfe4208147eff9fb855e32cbd27cf8fa'
+MERGE_PIN='945f6550c7953be165e88962f7c0ebd49c6fe64ac0aff0a58681e8ba56160a47'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","1e5ed7d436fa588e7fd9986879e399fa8919236de9a4cdc7202645198dc0e8f4"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","978937558fe7bdfbed28e087498c3cadb6cb6288349f4a01c63c7cbd356dc7a1"),
  "host-probe.py":("scripts/tests/signed-update-host-probe.py","fc827e42a0fbe0cf5f354297c6ec6268a6adcad9d8995e7e2de436612fb92564"),
- "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","af0f3628323d058228c3f2e710f0730565b87efdc2c71b336c018c38d6949317"),
+ "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","513b65e9d95957ed0b8777c28dcc4b1df455bb2e48f0b554782ada02de34ac9a"),
 }
 GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-compose-v2 apparmor libnss3-tools
 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
-STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","INSTALL_A","SOURCE_UI","SIGNED_DISCOVERY_OR_UI"}
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
 MODES={"guest-preflight":"host-only","signed-A-to-B":"signed-ui"}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
@@ -51,14 +52,16 @@ def private_regular(p,limit,pin=None):
     if pin:
         with p.open("rb") as f:need(hashlib.file_digest(f,"sha256").hexdigest()==pin,"tool identity differs; review required")
 
-def plan(n,mode):
+def plan(n,mode,source=None):
     need(re.fullmatch(r"[a-f0-9]{12}",n) and mode in MODES,"invalid plan")
-    return {"id":n,"host":"hc-ui-update-"+n,"mode":MODES[mode],"ssd":True,"source":A,"target":B,
+    need(source is None if mode=="guest-preflight" else merge.actual_sha(source),"expected actual source merge")
+    return {"id":n,"host":"hc-ui-update-"+n,"mode":MODES[mode],"ssd":True,"source":source,"target":merge.B_HEAD,
             "disks":{r:str(uuid.uuid4()) for r in host.ROLES}}
 
 def build(d,p,browser):
     # No guest or host path, key or endpoint is configurable by the dispatching user.
     guest=HERE/"guest.py";private_regular(guest,128*1024,GUEST_PIN)
+    helper=HERE/"merge-evidence.py";private_regular(helper,64*1024,MERGE_PIN)
     private_regular(browser,1024**3)
     media=d/"tools";media.mkdir(mode=0o700)
     for name,(relative,checksum) in TOOL_PINS.items():
@@ -83,6 +86,7 @@ exec /usr/bin/python3 -IB /opt/hc-fixture/guest.py
 '''
     data=[{"path":"/etc/hc-fixture.json","permissions":"0600","content":json.dumps(p)},
           {"path":"/opt/hc-fixture/guest.py","permissions":"0644","content":guest.read_text()},
+          {"path":"/opt/hc-fixture/merge-evidence.py","permissions":"0644","content":helper.read_text()},
           {"path":"/opt/hc-fixture/start","permissions":"0700","content":launcher}]
     config={"hostname":p["host"],"preserve_hostname":False,"disable_root":True,"ssh_pwauth":False,"users":[],
             "package_update":True,"packages":GUEST_APT,"write_files":data,"runcmd":[["/opt/hc-fixture/start"]],
@@ -107,7 +111,7 @@ def ev(raw):
     return x
 
 def accepted(x,mode,seen,source_id):
-    phases=["HOST_READY"]+(["A_WINDOW","A_READY","UI_DONE"] if mode=="signed-A-to-B" else [])
+    phases=["HOST_READY"]+(["A_WINDOW","A_READY","B_MERGED","UI_DONE"] if mode=="signed-A-to-B" else [])
     name=x.get("phase")
     if name=="STOP":
         if set(x)=={"phase","stage","browserPhase","kind"} and x.get("stage")=="BROWSER_SETUP":
@@ -118,20 +122,46 @@ def accepted(x,mode,seen,source_id):
         need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
         raise ValueError("guest stopped at "+x["stage"])
     need(len(seen)<len(phases) and name==phases[len(seen)],"out-of-order guest evidence")
-    if name in ("HOST_READY","A_WINDOW"):need(set(x)=={"phase"},"nonminimal readiness")
+    if name=="HOST_READY":
+        need(set(x)=={"phase"},"nonminimal readiness")
+    elif name=="A_WINDOW":
+        need(set(x)=={"phase","source"} and merge.actual_sha(x["source"]),"missing actual A merge")
     elif name=="A_READY":
-        need(set(x)=={"phase","source","sourceId"} and x["source"]==A and type(x["sourceId"]) is str
-             and re.fullmatch(r"[a-f0-9]{64}",x["sourceId"]),"baseline identity missing")
+        need(set(x)=={"phase","source","sourceId"} and x["source"]==seen[1]["source"]
+             and type(x["sourceId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["sourceId"]),
+             "baseline identity missing")
         source_id=x["sourceId"]
+    elif name=="B_MERGED":
+        need(set(x)=={"phase","source","target","sourceId","tree"} and x["source"]==seen[1]["source"]
+             and x["sourceId"]==source_id and merge.actual_sha(x["target"])
+             and x["target"]!=x["source"] and x["tree"]==merge.B_TREE,"B merge binding missing")
     else:
         need(set(x)=={"phase","source","target","sourceId","targetId","submissions","result"} and
-             (x["source"],x["target"],x["sourceId"],x["result"])==(A,B,source_id,"INSTALLED_UI") and
+             (x["source"],x["target"],x["sourceId"],x["result"])==
+             (seen[1]["source"],seen[3]["target"],source_id,"INSTALLED_UI") and
              type(x["targetId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["targetId"]) and x["targetId"]!=source_id
              and type(x["submissions"]) is int and x["submissions"]==1,"positive UI proof missing")
     return source_id
 
-def follow(p,d,mode):
-    seen=[];at=0;ident=None;deadline=time.monotonic()+(205 if mode=="signed-A-to-B" else 35)*60
+def live_binding(repo,source,x):
+    if x["phase"]=="HOST_READY":
+        return
+    need(x.get("source")==source,"guest actual A differs from admitted GitHub merge")
+    if x["phase"]=="B_MERGED":
+        # Guest and supervisor independently see the same GitHub PR and exact current TEST commit.
+        for i in range(3):
+            try:
+                merge.admit(repo,"B",source=source,exact=x["target"])
+                return
+            except merge.Pending:
+                if i==2:raise ValueError("canonical B merge evidence unavailable to supervisor") from None
+                time.sleep(8)
+    else:
+        needed=x["target"] if x["phase"]=="UI_DONE" else source
+        need(merge.test_tip(repo)==needed,"canonical TEST moved before guest evidence")
+
+def follow(p,d,mode,repo=None,source=None):
+    seen=[];at=0;ident=None;deadline=time.monotonic()+(230 if mode=="signed-A-to-B" else 35)*60
     terminal="UI_DONE" if mode=="signed-A-to-B" else "HOST_READY"
     while True:
         rc=p.poll();out=d/"events"
@@ -140,10 +170,12 @@ def follow(p,d,mode):
             raw=out.read_bytes();complete=raw[:raw.rfind(b"\n")+1].splitlines()
             need(len(complete)>=at,"guest event history truncated")
             for line in complete[at:]:
-                x=ev(line);ident=accepted(x,mode,seen,ident);seen.append(x["phase"]);at+=1
+                x=ev(line);ident=accepted(x,mode,seen,ident)
+                if mode=="signed-A-to-B":live_binding(repo,source,x)
+                seen.append(x);at+=1
                 print("HC_REHEARSAL "+json.dumps(x,separators=(",",":")),flush=True)
         if rc is not None:
-            need(rc==0 and seen and seen[-1]==terminal and out.exists() and out.read_bytes().endswith(b"\n"),
+            need(rc==0 and seen and seen[-1]['phase']==terminal and out.exists() and out.read_bytes().endswith(b"\n"),
                  "guest exited without final evidence");return
         need(time.monotonic()<deadline,"guest timed out; no live fallback")
         time.sleep(2)
@@ -160,11 +192,19 @@ def run(intent):
     def cancel(*_):raise KeyboardInterrupt
     signal.signal(signal.SIGTERM,cancel)
     with tempfile.TemporaryDirectory(prefix="hc-ui-positive-",dir=tmp) as name:
-        d=Path(name);n=secrets.token_hex(6)
+        d=Path(name);n=secrets.token_hex(6);repo=None;source=None
+        if intent=="signed-A-to-B":
+            repo=d/"verified-github-commits"
+            merge.new_repo(repo)
+            try:
+                source=merge.admit(repo,"A")
+                need(merge.pull("B") is None,"approved B already merged before A")
+            except merge.Pending:
+                raise ValueError("approved merged A or open B evidence unavailable before guest launch") from None
         print("HC_REHEARSAL preparing verified disposable media",flush=True)
-        host.image(d);build(d,plan(n,intent),browser)
+        host.image(d);build(d,plan(n,intent,source),browser)
         p=subprocess.Popen(command(d,n),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        try:follow(p,d,intent)
+        try:follow(p,d,intent,repo,source)
         finally:
             if p.poll() is None:
                 p.terminate()

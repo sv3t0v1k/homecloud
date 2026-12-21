@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import re
+import runpy
 import secrets
 import socket
 import ssl
@@ -15,20 +16,19 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 from pathlib import Path
 
-A = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9'
-B = '79af2f59f99102e0f010549311fd93d67426b4cc'
-PUBLIC = '9f76b4b71fed2af1cb4ba562511b145e604424cf'
-REVIEW = '27868b50ac4c9694a22744b16d03ce5d6f15e016'
-TREES = ('ae8dd797f713ea592d581f9ff169583cb7c88bc9', 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb')
+MERGE = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('merge-evidence.py'))))
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '1e5ed7d436fa588e7fd9986879e399fa8919236de9a4cdc7202645198dc0e8f4',
+    'browser.cjs': '978937558fe7bdfbed28e087498c3cadb6cb6288349f4a01c63c7cbd356dc7a1',
+    'observe-source.cjs': '513b65e9d95957ed0b8777c28dcc4b1df455bb2e48f0b554782ada02de34ac9a',
     'host-probe.py': 'fc827e42a0fbe0cf5f354297c6ec6268a6adcad9d8995e7e2de436612fb92564',
 }
+REF_A = '/var/lib/hc-rehearsal/reference-a'
 REF = '/var/lib/hc-rehearsal/reference'
 BASE = Path('/var/lib/hc-rehearsal')
 TOOL = Path('/mnt/hc-tools')
@@ -49,7 +49,9 @@ def validate_plan(p):
     require(type(p['id']) is str and re.fullmatch(r'[0-9a-f]{12}', p['id'])
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
     require(p['mode'] in ('host-only', 'signed-ui') and type(p['ssd']) is bool, 'mode')
-    require((p['source'], p['target']) == (A, B), 'wrong pair')
+    require(p['target'] == MERGE.B_HEAD and
+            (p['source'] is None if p['mode'] == 'host-only' else MERGE.actual_sha(p['source'])),
+            'wrong fixed PR pair or actual source merge')
     disks = p['disks']
     require(set(disks) == {'db', 'storage', 'upload'} and len(set(disks.values())) == 3, 'disk plan')
     require(all(str(uuid.UUID(v, version=4)) == v for v in disks.values()), 'not unique v4 disks')
@@ -119,21 +121,21 @@ def digest(value):
     return type(value) is str and re.fullmatch(r'[a-f0-9]{64}', value)
 
 
-def source_id(info, lock):
-    require(info['tag'] == lock['tag'] == 'test-' + A and lock['commit'] == A and lock['channel'] == 'test'
+def source_id(info, lock, source):
+    require(info['tag'] == lock['tag'] == 'test-' + source and lock['commit'] == source and lock['channel'] == 'test'
             and digest(lock['manifest_sha256']), 'official bootstrap did not fetch A')
     return lock['manifest_sha256']
 
 
-def installed_source(proof, ident):
+def installed_source(proof, ident, source):
     lock = proof['installed']
     require(lock['format'] == 'homecloud-test-bundle-v1' and lock['repository'] == 'sv3t0v1k/homecloud'
-            and lock['channel'] == 'test' and lock['commit'] == A and lock['tag'] == 'test-' + A
+            and lock['channel'] == 'test' and lock['commit'] == source and lock['tag'] == 'test-' + source
             and lock['manifest_sha256'] == ident, 'source changed')
 
 
-def receipt(proof, ident, now):
-    installed_source(proof, ident)
+def receipt(proof, ident, now, source):
+    installed_source(proof, ident, source)
     candidate = proof.get('candidate')
     if not candidate:
         return None
@@ -144,18 +146,18 @@ def receipt(proof, ident, now):
     return candidate
 
 
-def read_offer(proof, ident, now):
-    x = receipt(proof, ident, now)
+def read_offer(proof, ident, now, source, target):
+    x = receipt(proof, ident, now, source)
     if not x or x['status'] != 'available':
         return None
     offer = x['available']
-    require(offer['version'] == 'test-' + B and offer['gitSha'] == B
+    require(offer['version'] == 'test-' + target and offer['gitSha'] == target
             and digest(offer['manifestSha256']) and offer['manifestSha256'] != ident, 'unapproved genuine offer')
     return offer['manifestSha256']
 
 
-def read_current(proof, ident, now):
-    x = receipt(proof, ident, now)
+def read_current(proof, ident, now, source):
+    x = receipt(proof, ident, now, source)
     require(not x or x['status'] != 'available', 'candidate offered before baseline gate')
     return bool(x and x['status'] == 'current' and x['available'] is None and proof['receipt'] is None)
 
@@ -474,10 +476,13 @@ print(json.dumps(m['catalogue_entry'](channel='test', test_public_der=m['trusted
     return x
 
 
-def await_source_publication():
+def await_source_publication(p):
+    source = p['source']
     initial = official_entry()
-    require(initial['tag'] not in ('test-'+A, 'test-'+B), 'publication already advanced before A window')
-    emit('A_WINDOW')
+    require(initial['tag'] == 'test-' + MERGE.PRE_TEST, 'signed TEST feed advanced before A window')
+    require(MERGE.test_tip(Path(REF_A)) == source and MERGE.pull('B') is None,
+            'canonical TEST moved before A publication window')
+    emit('A_WINDOW', source=source)
     until = time.monotonic() + 55 * 60
     while time.monotonic() < until:
         try:
@@ -485,8 +490,10 @@ def await_source_publication():
         except (ValueError, KeyError, sp.SubprocessError):
             time.sleep(15)
             continue
-        require(value['tag'] != 'test-'+B, 'B published before A installation')
-        if value['tag'] == 'test-'+A:
+        require(value['tag'] in ('test-' + MERGE.PRE_TEST, 'test-' + source),
+                'unapproved signed TEST appeared before A installation')
+        if value['tag'] == 'test-' + source:
+            require(MERGE.test_tip(Path(REF_A)) == source, 'canonical TEST moved before fetching A')
             return value['manifestSha256']
         time.sleep(15)
     raise ValueError('official A unavailable')
@@ -503,7 +510,7 @@ def install_source(p, expected):
     require(info == bootstrap('verify-local','--channel','test','--repo-dir',str(repo)),
             'source not verifiable')
     lock = json.loads((repo/'.homecloud-release/release-lock.json').read_bytes())
-    ident = source_id(info,lock)
+    ident = source_id(info,lock,p['source'])
     require(ident == expected,'official A changed between discovery and fetch')
     cfg = BASE/'answers.json'
     cfg.touch(mode=0o600,exist_ok=False)
@@ -544,6 +551,7 @@ def run_browser(plan, script, pwd, timeout):
 
 def observe(p, ident, pwd):
     global STAGE
+    a = p['source']
     root = Path('/opt')/p['host']
     db = '/home/'+USER+'/.pki/nssdb'
     cmd('install','-m','0644',str(root/'.runtime/tls/current/fullchain.pem'),str(BASE/'fixture.crt'))
@@ -562,49 +570,94 @@ def observe(p, ident, pwd):
     until = time.monotonic()+360
     ready = False
     while time.monotonic() < until and not ready:
-        ready = read_current(proof(),ident,time.time())
+        ready = read_current(proof(),ident,time.time(),a)
         if not ready:
             time.sleep(10)
     require(ready,'A discovery never became current')
-    source = {'version':'test-'+A,'commit':A,'manifestSha256':ident}
+    source = {'version':'test-'+a,'commit':a,'manifestSha256':ident}
     readonly = {'origin':ORIGIN,'fixtureId':p['id'],'channel':'test','baseline':source}
-    check = run_browser(readonly,'observe-source.cjs',pwd,120)
-    require(check == {'result':'SOURCE_UI_VERIFIED','source':A,'submissions':0}
-            and read_current(proof(),ident,time.time()),'A source UI and host did not agree')
-    emit('A_READY',source=A,sourceId=ident)
+    check = run_browser({**readonly,'sourceProof':source_proof(REF_A)},'observe-source.cjs',pwd,120)
+    require(check == {'result':'SOURCE_UI_VERIFIED','source':a,'submissions':0}
+            and read_current(proof(),ident,time.time(),a),'A source UI and host did not agree')
+    require(MERGE.test_tip(Path(REF_A)) == a and MERGE.pull('B') is None,
+            'B merged or canonical TEST moved before A_READY')
+    emit('A_READY',source=a,sourceId=ident)
+    STAGE = 'WAIT_MERGED_B'
+    b = prepare_target(a, ident, proof)
+    emit('B_MERGED',source=a,target=b,sourceId=ident,tree=MERGE.B_TREE)
     STAGE = 'SIGNED_DISCOVERY_OR_UI'
     deadline = time.monotonic()+70*60
     dest = None
     while time.monotonic() < deadline and dest is None:
-        dest = read_offer(proof(),ident,time.time())
+        dest = read_offer(proof(),ident,time.time(),a,b)
         if not dest:
             time.sleep(15)
     require(dest is not None,'official B unavailable')
     built = official_entry()
-    require(built['tag'] == 'test-'+B and built['manifestSha256'] == dest,
-            'B receipt and live signed catalogue disagree')
+    require(built['tag'] == 'test-'+b and built['manifestSha256'] == dest
+            and MERGE.test_tip(Path(REF)) == b, 'B receipt and live signed catalogue disagree')
     plan = {**readonly,'mode':'install','timeoutSeconds':900,
-            'target':{'version':'test-'+B,'commit':B,'manifestSha256':dest},
-            'sourceProof':{'format':'homecloud-ui-update-source-proof-v1','repository':REF,
-                           'reviewedTargetCommit':REVIEW,'reviewedTargetTree':TREES[1]}}
+            'target':{'version':'test-'+b,'commit':b,'manifestSha256':dest},
+            'sourceProof':source_proof(REF)}
     report = run_browser(plan,'browser.cjs',pwd,1020)
     require(report.get('result') == 'INSTALLED_UI' and report.get('submissions') == 1
-            and report.get('baseline') == A and report.get('target') == B
+            and report.get('baseline') == a and report.get('target') == b
             and report.get('manifestSha256') == dest,'UI proof incomplete')
-    emit('UI_DONE',source=A,target=B,sourceId=ident,targetId=dest,submissions=1,result='INSTALLED_UI')
+    emit('UI_DONE',source=a,target=b,sourceId=ident,targetId=dest,submissions=1,result='INSTALLED_UI')
 
 
-def reference_checkout():
-    cmd('git','init','-q',REF)
-    for rev,tree in ((PUBLIC,TREES[0]),(A,TREES[0]),(REVIEW,TREES[1]),(B,TREES[1])):
-        cmd('git','-C',REF,'fetch','--quiet','--depth=1','https://github.com/sv3t0v1k/homecloud.git',rev,timeout=200)
-        require(txt('git','-C',REF,'rev-parse',rev+'^{tree}') == tree,'wrong reference tree')
-    cmd('chown','-R',USER+':'+USER,REF)
-    cmd('mount','--bind',REF,REF)
-    cmd('mount','-o','remount,bind,ro,nodev,nosuid,noexec',REF)
-    require('ro' in txt('findmnt','-n','-o','OPTIONS','-M',REF).split(','),'reference not readonly')
-    require(browser_cmd(['git','-C',REF,'rev-parse',A+'^{tree}']).decode().strip() == TREES[0],
+def source_proof(path):
+    return {'format':'homecloud-ui-update-merge-proof-v1','repository':path,
+            'reviewedTargetCommit':MERGE.REVIEW,'reviewedTargetTree':MERGE.B_TREE}
+
+
+def freeze_reference(path, a):
+    cmd('mount','--bind',path,path)
+    cmd('mount','-o','remount,bind,ro,nodev,nosuid,noexec',path)
+    require('ro' in txt('findmnt','-n','-o','OPTIONS','-M',path).split(','),'reference not readonly')
+    require(browser_cmd(['git','-c','safe.directory='+path,'--git-dir='+path,
+                         'rev-parse',a+'^{tree}']).decode().strip() == MERGE.A_TREE,
             'browser cannot verify source tree')
+
+
+def fetch_reviewed_refs(repo):
+    for rev,tree in ((MERGE.PUBLIC,MERGE.A_TREE),(MERGE.A_HEAD,MERGE.A_TREE),
+                     (MERGE.REVIEW,MERGE.B_TREE),(MERGE.B_HEAD,MERGE.B_TREE)):
+        MERGE.fetch_tree(repo,rev,tree)
+
+
+def prepare_source(a):
+    repo = Path(REF_A)
+    MERGE.new_repo(repo)
+    require(MERGE.pull('B') is None, 'B is not an open fixed PR')
+    MERGE.admit(repo,'A',exact=a)
+    fetch_reviewed_refs(repo)
+    freeze_reference(REF_A,a)
+
+
+def prepare_target(a, ident, proof):
+    repo = Path(REF)
+    MERGE.new_repo(repo)
+    deadline = time.monotonic()+25*60
+    b = None
+    while time.monotonic() < deadline:
+        try:
+            b = MERGE.admit(repo,'B',source=a)
+            break
+        except MERGE.Pending:
+            # One request per 75 s stays under the unauthenticated GitHub budget for this window.
+            time.sleep(75)
+    require(b is not None, 'actual B merge unavailable')
+    fetch_reviewed_refs(repo)
+    MERGE.fetch_tree(repo,a,MERGE.A_TREE)
+    MERGE.merge_parents(MERGE.git(repo,'cat-file','-p',a),
+                        MERGE.A_TREE,(MERGE.PRE_TEST,MERGE.A_HEAD))
+    freeze_reference(REF,a)
+    current = official_entry()
+    require(current['tag'] == 'test-'+a and current['manifestSha256'] == ident
+            and read_current(proof(),ident,time.time(),a) and MERGE.test_tip(repo) == b,
+            'B was published early or installed A/TEST changed')
+    return b
 
 
 def main():
@@ -614,7 +667,7 @@ def main():
               Path('/sys/class/dmi/id/product_serial').read_text().strip())
     require(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd','fresh rootful systemd required')
     require(not any(os.path.lexists(s) for s in ('/etc/homecloud','/opt/'+p['host'],'/var/lib/homecloud-update',
-        REF,PROBE,'/run/homecloud-ui-update-acceptance.json','/etc/sudoers.d/hc-disposable-probe')),'nonempty guest')
+        REF_A,REF,PROBE,'/run/homecloud-ui-update-acceptance.json','/etc/sudoers.d/hc-disposable-probe')),'nonempty guest')
     os.umask(0o022)
     BASE.mkdir(mode=0o755)
     STAGE = 'SYSTEMD_DOCKER'
@@ -630,11 +683,11 @@ def main():
     if p['mode'] == 'signed-ui':
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
-        reference_checkout()
+        prepare_source(p['source'])
     emit('HOST_READY')
     if p['mode'] == 'signed-ui':
         STAGE = 'WAIT_SIGNED_A'
-        expected = await_source_publication()
+        expected = await_source_publication(p)
         STAGE = 'INSTALL_A'
         ident, pwd = install_source(p,expected)
         STAGE = 'SOURCE_UI'

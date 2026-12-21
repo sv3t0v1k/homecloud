@@ -11,6 +11,14 @@ const { setTimeout: delay } = require('node:timers/promises');
 const BASE_COMMIT = '9f76b4b71fed2af1cb4ba562511b145e604424cf';
 const BASE_RELEASE = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe';
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
+const REVIEWED_TARGET_COMMIT = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
+const REVIEWED_TARGET_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
+const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
+const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
+const B_HEAD = '79af2f59f99102e0f010549311fd93d67426b4cc';
+const MERGE_PROOF = 'homecloud-ui-update-merge-proof-v1';
+const REFERENCE_A = '/var/lib/hc-rehearsal/reference-a';
+const REFERENCE_PAIR = '/var/lib/hc-rehearsal/reference';
 const API = '/api/v1';
 const REQUEST = `${API}/updates/installations`;
 const JOB = `${REQUEST}/current`;
@@ -36,22 +44,19 @@ function validatePlan(raw) {
   'INVALID_PLAN');
   const url = raw.origin;
   requireCheck(typeof url === 'string' && /^https?:\/\/127\.0\.0\.1(?::[1-9]\d{0,4})?$/.test(url) &&
-    (mode !== 'install' || url.startsWith('https://')), 'INVALID_ORIGIN');
+    ((mode !== 'install' && channel !== 'test') || url.startsWith('https://')), 'INVALID_ORIGIN');
   let origin;
   try { origin = new URL(url).origin; } catch { throw new AcceptanceError('INVALID_ORIGIN'); }
   const identity = value => keys(value, ['version', 'commit', 'manifestSha256']) &&
     typeof value.commit === 'string' && SHA.test(value.commit) &&
     typeof value.manifestSha256 === 'string' && HASH.test(value.manifestSha256) &&
     typeof value.version === 'string';
-  if (sourceProof !== null) {
-    requireCheck(channel === 'test' && target !== null, 'INVALID_SOURCE_PROOF');
-    assertProofShape(sourceProof);
-  }
+  if (channel === 'test') assertProofShape(sourceProof, proofRepository(mode, target));
+  else requireCheck(sourceProof === null, 'INVALID_SOURCE_PROOF');
   requireCheck(identity(baseline) &&
     (channel === 'release'
       ? baseline.commit === BASE_COMMIT && baseline.version === 'v1.0.6' && baseline.manifestSha256 === BASE_RELEASE
-      : (baseline.commit === BASE_COMMIT || sourceProof !== null) &&
-        baseline.version === `test-${baseline.commit}` && baseline.manifestSha256 !== BASE_RELEASE), 'INVALID_BASELINE');
+      : baseline.version === `test-${baseline.commit}` && baseline.manifestSha256 !== BASE_RELEASE), 'INVALID_BASELINE');
   if (target !== null || mode === 'install') {
     requireCheck(identity(target) && target.commit !== baseline.commit && target.manifestSha256 !== baseline.manifestSha256 &&
       target.manifestSha256 !== BASE_RELEASE && (channel === 'test' ? target.version === `test-${target.commit}` :
@@ -60,41 +65,82 @@ function validatePlan(raw) {
   return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof };
 }
 
-function assertProofShape(proof) {
+function proofRepository(mode, target) {
+  return mode === 'observe' && target === null ? REFERENCE_A : REFERENCE_PAIR;
+}
+
+function assertProofShape(proof, expectedRepository) {
   requireCheck(keys(proof, ['format', 'repository', 'reviewedTargetCommit', 'reviewedTargetTree']) &&
-    proof.format === 'homecloud-ui-update-source-proof-v1' && typeof proof.repository === 'string' &&
-    path.isAbsolute(proof.repository) && path.resolve(proof.repository) === proof.repository && !proof.repository.includes('\0') &&
-    typeof proof.reviewedTargetCommit === 'string' && SHA.test(proof.reviewedTargetCommit) &&
-    typeof proof.reviewedTargetTree === 'string' && SHA.test(proof.reviewedTargetTree), 'INVALID_SOURCE_PROOF');
+    proof.format === MERGE_PROOF && proof.repository === expectedRepository &&
+    proof.reviewedTargetCommit === REVIEWED_TARGET_COMMIT && proof.reviewedTargetTree === REVIEWED_TARGET_TREE,
+  'INVALID_SOURCE_PROOF');
 }
 
-function gitCommitTree(repository, commit) {
-  requireCheck(typeof commit === 'string' && SHA.test(commit), 'INVALID_SOURCE_PROOF');
-  const result = spawnSync('/usr/bin/git', ['--no-pager', '-c', 'log.showSignature=false', '-C', repository, 'show', '-s', '--format=%H:%T', `${commit}^{commit}`], {
-    env: { PATH: '/usr/bin:/bin', GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' },
-    encoding: 'utf8', timeout: 5000, maxBuffer: 4096,
-  });
-  const [observed, tree, extra] = result.stdout?.trim().split(':') ?? [];
-  requireCheck(result.status === 0 && observed === commit && extra === undefined && SHA.test(tree ?? ''), 'SOURCE_PROOF_UNAVAILABLE');
-  return tree;
+function parseCommitObject(raw) {
+  requireCheck(typeof raw === 'string', 'INVALID_COMMIT_OBJECT');
+  const end = raw.indexOf('\n\n');
+  requireCheck(end > 0, 'INVALID_COMMIT_OBJECT');
+  const headers = raw.slice(0, end).split('\n');
+  const tree = /^tree ([a-f0-9]{40})$/.exec(headers[0])?.[1];
+  requireCheck(tree, 'INVALID_COMMIT_OBJECT');
+  const parents = [];
+  let i = 1;
+  for (; i < headers.length && headers[i].startsWith('parent '); i++) {
+    const parent = /^parent ([a-f0-9]{40})$/.exec(headers[i])?.[1];
+    requireCheck(parent, 'INVALID_COMMIT_OBJECT');
+    parents.push(parent);
+  }
+  const other = headers.slice(i);
+  requireCheck(!other.some(h => /^(?:tree|parent)(?:\s|$)/.test(h)) &&
+    other.filter(h => h.startsWith('author ')).length === 1 &&
+    other.filter(h => h.startsWith('committer ')).length === 1, 'INVALID_COMMIT_OBJECT');
+  return { tree, parents };
 }
 
-function verifySourceProof(plan, resolve = gitCommitTree) {
-  if (!plan.sourceProof) return null;
+function gitCommitObject(repository, commit) {
+  requireCheck(typeof commit === 'string' && SHA.test(commit) && path.isAbsolute(repository), 'INVALID_SOURCE_PROOF');
+  try { requireCheck(fs.realpathSync(repository) === repository, 'INVALID_SOURCE_PROOF'); }
+  catch { throw new AcceptanceError('INVALID_SOURCE_PROOF'); }
+  const read = (...command) => {
+    const result = spawnSync('/usr/bin/git', ['--no-pager', '-c', `safe.directory=${repository}`,
+      `--git-dir=${repository}`, ...command], {
+      env: { PATH: '/usr/bin:/bin', GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' },
+      encoding: 'utf8', timeout: 5000, maxBuffer: 128 * 1024,
+    });
+    requireCheck(result.status === 0 && !result.error, 'SOURCE_PROOF_UNAVAILABLE');
+    return result.stdout;
+  };
+  requireCheck(read('rev-parse', '--is-bare-repository') === 'true\n', 'INVALID_SOURCE_PROOF');
+  requireCheck(read('cat-file', '-t', commit) === 'commit\n', 'INVALID_COMMIT_OBJECT');
+  // Read the underlying object: rev-list --parents hides parents at a shallow boundary.
+  return parseCommitObject(read('cat-file', '-p', commit));
+}
+
+function verifySourceProof(plan, resolve = gitCommitObject) {
+  if (!plan.sourceProof) {
+    requireCheck(plan.channel === 'release', 'INVALID_SOURCE_PROOF');
+    return null;
+  }
   const proof = plan.sourceProof;
-  assertProofShape(proof);
-  requireCheck(plan.channel === 'test' && plan.target && SHA.test(plan.baseline?.commit ?? '') &&
-    SHA.test(plan.target?.commit ?? ''), 'INVALID_SOURCE_PROOF');
+  assertProofShape(proof, proofRepository(plan.mode, plan.target));
+  requireCheck(plan.channel === 'test' && SHA.test(plan.baseline?.commit ?? '') &&
+    (plan.target ? SHA.test(plan.target.commit ?? '') : plan.mode === 'observe'), 'INVALID_SOURCE_PROOF');
   const read = commit => resolve(proof.repository, commit);
-  const referenceTree = read(BASE_COMMIT);
-  const baselineTree = read(plan.baseline.commit);
-  const reviewedTree = read(proof.reviewedTargetCommit);
-  const targetTree = read(plan.target.commit);
-  requireCheck(referenceTree === BASE_TREE && baselineTree === referenceTree &&
-    reviewedTree === proof.reviewedTargetTree && targetTree === reviewedTree, 'SOURCE_TREE_MISMATCH');
-  return { format: 'homecloud-ui-update-verified-source-trees-v1', releaseReferenceCommit: BASE_COMMIT,
-    baselineCommit: plan.baseline.commit, baselineTree, reviewedTargetCommit: proof.reviewedTargetCommit,
-    targetCommit: plan.target.commit, targetTree };
+  const a = read(plan.baseline.commit);
+  requireCheck(read(BASE_COMMIT).tree === BASE_TREE && a.tree === BASE_TREE, 'SOURCE_TREE_MISMATCH');
+  const exactParents = (actual, expected) => Array.isArray(actual) && actual.length === expected.length &&
+    actual.every((parent, i) => parent === expected[i]);
+  requireCheck(exactParents(a.parents, [TEST_PREVIOUS, A_HEAD]), 'SOURCE_PARENTS_MISMATCH');
+  const baselineProof = { format: 'homecloud-ui-update-verified-merge-proof-v1', releaseReferenceCommit: BASE_COMMIT,
+    baselineCommit: plan.baseline.commit, baselineTree: a.tree, baselineParents: a.parents };
+  if (!plan.target) return baselineProof;
+  const b = read(plan.target.commit);
+  requireCheck(read(REVIEWED_TARGET_COMMIT).tree === REVIEWED_TARGET_TREE && b.tree === REVIEWED_TARGET_TREE,
+    'SOURCE_TREE_MISMATCH');
+  requireCheck(exactParents(b.parents, [plan.baseline.commit, B_HEAD]), 'SOURCE_PARENTS_MISMATCH');
+  return { ...baselineProof, reviewedTargetCommit: REVIEWED_TARGET_COMMIT, targetCommit: plan.target.commit,
+    targetTree: b.tree, targetParents: b.parents };
 }
 
 function newerStable(version) {
@@ -187,6 +233,11 @@ function hostState() {
   const proof = JSON.parse(read.stdout);
   requireCheck(proof?.format === 'homecloud-ui-update-proof-v1' && object(proof.installed), 'UNSAFE_HOST_EVIDENCE');
   return proof;
+}
+
+function assertLabSource(plan) {
+  requireLabHost(plan);
+  requireCheck(matchesLock(hostState().installed, plan.baseline, plan.channel), 'WRONG_HOST_SOURCE');
 }
 
 async function waitForValue(fn, timeout, failure) {
@@ -289,16 +340,13 @@ async function main() {
     report.mode = plan.mode;
     const proof = verifySourceProof(plan);
     if (proof) report.verifiedSourceTrees = proof;
-    if (plan.mode === 'install') {
-      requireLabHost(plan);
-      requireCheck(matchesLock(hostState().installed, plan.baseline, plan.channel), 'WRONG_HOST_SOURCE');
-    }
+    if (plan.mode === 'install' || plan.channel === 'test') assertLabSource(plan);
     const password = fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');
     requireCheck(Buffer.byteLength(password) >= 12 && Buffer.byteLength(password) <= 72 && !/[\r\n]/.test(password), 'INVALID_FIXTURE_PASSWORD');
     report.phase = 'launch_browser';
     const { chromium } = require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE || 'playwright');
     const executablePath = process.env.HOMECLOUD_CHROMIUM_BIN;
-    browser = await chromium.launch({ headless: true, chromiumSandbox: plan.mode === 'install',
+    browser = await chromium.launch({ headless: true, chromiumSandbox: plan.mode === 'install' || plan.channel === 'test',
       ...(executablePath ? { executablePath } : {}) });
     gate = createSubmissionGate(plan.target?.manifestSha256);
     const ui = await openUpdates(browser, plan, password, gate, report);
@@ -384,5 +432,6 @@ async function main() {
   }
 }
 
-module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal, createSubmissionGate, relayLocalResponse, verifySourceProof };
+module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
+  createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource };
 if (require.main === module) void main();

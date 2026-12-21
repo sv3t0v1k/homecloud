@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Read only the two approved GitHub pull requests; no API/token/listing/publisher."""
+import json
+import re
+import ssl
+import subprocess
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+REPO = 'sv3t0v1k/homecloud'
+REMOTE = 'https://github.com/' + REPO + '.git'
+API = 'https://api.github.com/repos/' + REPO + '/pulls/'
+PUBLIC = '9f76b4b71fed2af1cb4ba562511b145e604424cf'
+REVIEW = '27868b50ac4c9694a22744b16d03ce5d6f15e016'
+PRE_TEST = 'b62f0832842c321249acf19d96471aee3cab6dbe'
+A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9'
+B_HEAD = '79af2f59f99102e0f010549311fd93d67426b4cc'
+A_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9'
+B_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb'
+PULLS = {
+    'A': (175, 'work/ui-rehearsal-v1.0.6', A_HEAD),
+    'B': (181, 'work/ui-rehearsal-candidate', B_HEAD),
+}
+SAFE_ENV = {'HOME': '/nonexistent', 'PATH': '/usr/bin:/bin', 'LANG': 'C',
+            'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+            'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0',
+            'GIT_ALLOW_PROTOCOL': 'https'}
+
+
+class Pending(OSError):
+    """Retryable transport or an approved PR still open; nothing was admitted."""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(value):
+    return type(value) is str and re.fullmatch(r'[0-9a-f]{40}', value) is not None
+
+
+def actual_sha(value):
+    return sha(value) and value not in (PRE_TEST, PUBLIC, REVIEW, A_HEAD, B_HEAD, '0'*40)
+
+
+def no_duplicates(pairs):
+    x = {}
+    for key, value in pairs:
+        require(key not in x, 'duplicate GitHub evidence field')
+        x[key] = value
+    return x
+
+
+def parse_pull(role, x):
+    """Return no SHA for unmerged PRs, even if GitHub exposes a synthetic merge SHA."""
+    number, branch, head = PULLS[role]
+    require(isinstance(x, dict), 'invalid PR response')
+    base, h = x.get('base'), x.get('head')
+    require(isinstance(base, dict) and isinstance(h, dict), 'invalid GitHub PR branch evidence')
+    for record in (base, h):
+        repo = record.get('repo')
+        require(isinstance(repo, dict) and repo.get('full_name') == REPO,
+                'wrong GitHub PR repository')
+    require(type(x.get('number')) is int and x['number'] == number and base.get('ref') == 'test'
+            and h.get('ref') == branch and h.get('sha') == head
+            and type(x.get('merged')) is bool, 'wrong fixed PR, branch or approved head')
+    if x.get('state') == 'open' and x['merged'] is False:
+        require(x.get('merged_at') is None, 'inconsistent GitHub PR state')
+        return None
+    require(x.get('state') == 'closed' and x['merged'] is True and x.get('draft') is False
+            and type(x.get('merged_at')) is str
+            and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', x['merged_at'])
+            and actual_sha(x.get('merge_commit_sha')), 'not an actual approved merged PR')
+    return x['merge_commit_sha']
+
+
+def pull(role):
+    url = API + str(PULLS[role][0])
+    request = Request(url, headers={'Accept': 'application/vnd.github+json',
+                                   'X-GitHub-Api-Version': '2022-11-28',
+                                   'User-Agent': 'HomeCloud-disposable-TEST-rehearsal',
+                                   'Cache-Control': 'no-cache'})
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
+    try:
+        with opener.open(request, timeout=15) as result:
+            require(result.geturl() == url and result.status == 200 and
+                    result.headers.get_content_type() == 'application/json', 'noncanonical GitHub PR response')
+            raw = result.read(256 * 1024 + 1)
+    except HTTPError as error:
+        if error.code in (403, 429, 500, 502, 503, 504):
+            raise Pending('GitHub PR evidence temporarily unavailable') from None
+        raise ValueError('canonical GitHub PR evidence refused') from None
+    except (TimeoutError, URLError) as error:
+        if isinstance(getattr(error, 'reason', None), ssl.SSLCertVerificationError):
+            raise ValueError('GitHub PR peer verification refused') from None
+        raise Pending('GitHub PR evidence temporarily unavailable') from None
+    require(len(raw) <= 256 * 1024, 'oversize GitHub PR evidence')
+    return parse_pull(role, json.loads(raw, object_pairs_hook=no_duplicates))
+
+
+def git(repo, *args, timeout=60):
+    return subprocess.run(['git', '--git-dir=' + str(repo), '-c', 'http.sslVerify=true',
+                           '-c', 'http.followRedirects=false', *args], env=SAFE_ENV, check=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout).stdout
+
+
+def new_repo(repo):
+    repo.mkdir(mode=0o755)
+    git(repo, 'init', '--bare', '-q')
+
+
+def fetch_tree(repo, rev, expected):
+    require(sha(rev) and sha(expected), 'invalid fixed Git object identity')
+    git(repo, 'fetch', '-q', '--no-tags', '--depth=1', REMOTE, rev, timeout=180)
+    require(git(repo, 'cat-file', '-t', rev).strip() == b'commit'
+            and git(repo, 'rev-parse', '--verify', rev + '^{tree}').strip() == expected.encode(),
+            'entire Git tree does not match the reviewed tree')
+
+
+def test_tip(repo):
+    out = git(repo, 'ls-remote', '--exit-code', REMOTE, 'refs/heads/test', timeout=30)
+    pattern = rb'([0-9a-f]{40})\trefs/heads/test\n'
+    match = re.fullmatch(pattern, out)
+    require(match is not None, 'canonical GitHub TEST ref unavailable')
+    return match.group(1).decode('ascii')
+
+
+def merge_parents(raw, tree, parents):
+    """Read object headers rather than rev-list, which hides shallow parents."""
+    require(len(raw) <= 64 * 1024 and b'\n\n' in raw and sha(tree)
+            and all(sha(p) for p in parents), 'invalid merge commit headers')
+    headers = raw.split(b'\n\n', 1)[0].splitlines()
+    require(headers and headers[0] == b'tree ' + tree.encode('ascii') and
+            [s[7:] for s in headers if s.startswith(b'parent ')] ==
+            [p.encode('ascii') for p in parents], 'merge parent order or entire tree differs')
+
+
+def verify_current(repo, role, actual, source=None):
+    approved_head, tree, first = (A_HEAD, A_TREE, PRE_TEST) if role == 'A' else (B_HEAD, B_TREE, source)
+    require(role in PULLS and actual_sha(actual) and sha(first) and actual != first,
+            'invalid actual merge identity')
+    if role == 'B':
+        require(actual_sha(source), 'B requires admitted actual A')
+    require(test_tip(repo) == actual, 'actual merge is not the current canonical TEST tip')
+    fetch_tree(repo, actual, tree)
+    merge_parents(git(repo, 'cat-file', '-p', actual), tree, (first, approved_head))
+    require(test_tip(repo) == actual, 'canonical TEST moved during merge verification')
+    return actual
+
+
+def admit(repo, role, source=None, exact=None):
+    actual = pull(role)
+    if actual is None:
+        raise Pending('approved GitHub PR is not merged')
+    require(exact is None or actual == exact, 'canonical PR merge does not match the observed evidence')
+    return verify_current(repo, role, actual, source)
