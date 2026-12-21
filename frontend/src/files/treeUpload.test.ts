@@ -3,7 +3,7 @@ import { createFolder } from './api'
 import { enqueueTree } from './treeUpload'
 import type { UploadQueue } from './uploadQueue'
 vi.mock('./api', () => ({ createFolder: vi.fn() }))
-afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { vi.mocked(createFolder).mockReset(); vi.unstubAllGlobals() })
 const file = new File(['content'], 'leaf.txt')
 function queue() { return { enqueue: vi.fn() } as unknown as UploadQueue }
 describe('private folder upload through the existing queue', () => {
@@ -65,6 +65,27 @@ describe('private folder upload through the existing queue', () => {
     expect(createFolder).toHaveBeenCalledTimes(1)
     expect(vi.mocked(createFolder).mock.calls[0][2]).not.toBe(old)
     expect(q.continueTreeFile).toHaveBeenCalledTimes(1)
+  })
+  it('rejects a recovery click from folder A after navigation to folder B', async () => {
+    let count = 0
+    vi.stubGlobal('crypto', { randomUUID: () => `102cd6df-74fe-40ea-ac74-${String(++count).padStart(12, '0')}`, subtle: { digest: async () => new Uint8Array(32).buffer } })
+    const old = `${Date.now() - 24 * 60 * 60_000}.102cd6df-74fe-40ea-ac74-000000000001`
+    let saved: string | undefined = JSON.stringify({ keys: [old, old], done: [true, false] })
+    let openFolder = 9
+    const q = {
+      ownerTreeLedger: async () => ({ get: () => saved, set: (_name: string, value: string) => { saved = value; return true }, remove: () => { saved = undefined } }),
+      continueTreeFile: vi.fn(),
+      trackTreeFile: vi.fn(),
+      offerTreeRecovery: vi.fn<(recovery: unknown) => void>(),
+    }
+    const entries = [{ kind: 'file' as const, path: 'root/leaf.txt', file }]
+    await expect(enqueueTree(entries, q as unknown as UploadQueue, 9, undefined, undefined, 'Мои файлы / А', { scopeIsCurrent: () => openFolder === 9 })).rejects.toThrow('Срок безопасного продолжения')
+    const recovery = q.offerTreeRecovery.mock.calls[0][0] as unknown as { run: () => Promise<void>; destination: string }
+    vi.mocked(createFolder).mockResolvedValueOnce({ folderId: 31 } as never)
+    openFolder = 10
+    await expect(recovery.run()).rejects.toThrow('Папка назначения уже не открыта')
+    expect(recovery.destination).toBe('Мои файлы / А')
+    expect(createFolder).not.toHaveBeenCalled()
   })
   it('warns before any folder writes without persistent storage and uses the same keys after explicit approval', async () => {
     let count = 0

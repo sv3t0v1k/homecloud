@@ -191,6 +191,18 @@ export function FileBrowserPage({ revision = 0, rootContent }: { revision?: numb
   return <FileBrowserContent revision={revision} rootContent={rootContent} />
 }
 
+function useTreeRecoveryScope(queue: UploadQueue, destination: number | null | undefined) {
+  const scope = useMemo(() => ({ active: false }), [queue, destination])
+  useLayoutEffect(() => {
+    scope.active = true
+    return () => {
+      scope.active = false
+      queue.clearOutdatedTreeRecovery()
+    }
+  }, [queue, scope])
+  return () => scope.active
+}
+
 function FileBrowserContent({ revision, rootContent }: { revision: number; rootContent?: ReactNode }) {
   const { undoRevision } = useFileWorkspace()
   const { folderId: folderIdParam } = useParams()
@@ -210,6 +222,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
   const motionHistory = sharedMotionHistory ?? localMotionHistory
   const [fallbackQueue] = useState(() => new UploadQueue(0, null))
   const queue = providedQueue ?? fallbackQueue
+  const treeScopeIsCurrent = useTreeRecoveryScope(queue, folderId)
   const [dragging, setDragging] = useState(false)
   const [dropError, setDropError] = useState<string | null>(null)
   const dragDepth = useRef(0)
@@ -298,7 +311,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
         collectionLock.current = true; setCollecting(true); setDropError(null)
         const target = folderId ?? undefined
         void droppedEntries(event.dataTransfer.items ?? [] as unknown as DataTransferItemList, event.dataTransfer.files)
-          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath))
+          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath, { scopeIsCurrent: treeScopeIsCurrent }))
           .catch((cause: unknown) => { if (alive.current) setDropError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить дерево папки. Уже добавленные объекты сохранены. Проверьте папку перед повтором.')) })
           .finally(() => { collectionLock.current = false; if (alive.current) setCollecting(false) })
       }}>
@@ -1405,6 +1418,7 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
 
 function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
+  const treeScopeIsCurrent = useTreeRecoveryScope(queue, parentId)
   const [createOpen, setCreateOpen] = useState(false)
   const [createBusy, setCreateBusy] = useState(false)
   useEffect(() => setCreateOpen(false), [parentId])
@@ -1424,7 +1438,7 @@ function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }
   async function add(entries: Parameters<typeof enqueueTree>[0], target = parentId) {
     if (busy.current || !enabled) return
     busy.current = true; setCollecting(true); setTreeError(null)
-    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath) }
+    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath, { scopeIsCurrent: treeScopeIsCurrent }) }
     catch (cause) { if (alive.current) setTreeError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить папку. Уже добавленные объекты сохранены. Проверьте результат перед повтором.')) }
     finally { busy.current = false; if (alive.current) setCollecting(false) }
   }
@@ -1487,14 +1501,16 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const destinations = useUploadDestinations(items)
   const treeRecovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
   const treeDurability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
-  const treeNotice = treeRecovery || treeDurability ? <div className="inline-alert" role="status">
-    <p>{treeRecovery?.message ?? treeDurability}</p>
-    {treeRecovery ? <button className="button button--ghost" onClick={() => {
+  const activeTreeRecovery = treeRecovery?.isCurrent() ? treeRecovery : null
+  const treeNotice = activeTreeRecovery || treeDurability ? <div className="inline-alert" role="status">
+    <p>{activeTreeRecovery?.message ?? treeDurability}</p>
+    {activeTreeRecovery ? <p>Папка назначения: <strong>{activeTreeRecovery.destination}</strong></p> : null}
+    {activeTreeRecovery ? <button className="button button--ghost" onClick={() => {
       queue.offerTreeRecovery(null)
-      void treeRecovery.run().catch((error: unknown) => {
+      void activeTreeRecovery.run().catch((error: unknown) => {
         if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')
       })
-    }} type="button">{treeRecovery.label}</button> : null}
+    }} type="button">{activeTreeRecovery.label}</button> : null}
   </div> : null
   if (!items.length) return treeNotice
   return <section

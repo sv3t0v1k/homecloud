@@ -9,7 +9,7 @@ interface TreeBatch {
   done: boolean[]
 }
 
-interface RecoveryChoice { replace?: string; volatile?: string }
+interface RecoveryChoice { replace?: string; volatile?: string; scopeIsCurrent?: () => boolean }
 const VOLATILE_MESSAGE = 'Браузер не может сохранить состояние папки. Если продолжить, после закрытия или обновления вкладки автоматического восстановления не будет.'
 const activeBatches = new WeakMap<UploadQueue, Set<string>>()
 
@@ -22,9 +22,9 @@ async function identity(nodes: TreeEntry[], parentId?: number) {
 
 function loadBatch(saved: string | undefined, nodes: TreeEntry[]): TreeBatch {
   if (!saved) return { keys: nodes.map(newOwnerAdmissionKey), done: nodes.map(() => false) }
-  const value = JSON.parse(saved) as Partial<TreeBatch> & { expired?: boolean }
-  if (value.expired) throw new Error('Срок безопасного продолжения папки истёк. Проверьте уже загруженные файлы.')
-  if (!Array.isArray(value.keys) || value.keys.length !== nodes.length || !value.keys.every(validOwnerAdmissionKey) ||
+  const value = JSON.parse(saved) as (Partial<TreeBatch> & { expired?: boolean }) | null
+  if (value?.expired) throw new Error('Срок безопасного продолжения папки истёк. Проверьте уже загруженные файлы.')
+  if (!value || !Array.isArray(value.keys) || value.keys.length !== nodes.length || !value.keys.every(validOwnerAdmissionKey) ||
       !Array.isArray(value.done) || value.done.length !== nodes.length || !value.done.every(entry => typeof entry === 'boolean')) {
     throw new Error('Не удалось безопасно восстановить загрузку папки. Проверьте уже добавленные объекты.')
   }
@@ -37,6 +37,12 @@ function loadBatch(saved: string | undefined, nodes: TreeEntry[]): TreeBatch {
 export async function enqueueTree(entries: TreeEntry[], queue: UploadQueue, parentId?: number, alive = () => true, onFolder = () => {}, destinationPath?: string, choice: RecoveryChoice = {}) {
   const nodes = manifest(entries).sort((a, b) => a.path.split('/').length - b.path.split('/').length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   if (!nodes.length) throw new Error('Браузер не передал содержимое папки. Пустую папку можно создать через «Добавить».')
+  const current = () => alive() && (choice.scopeIsCurrent?.() ?? true)
+  const recovering = choice.replace !== undefined || choice.volatile !== undefined
+  const verifyCurrent = () => {
+    if (recovering && !current()) throw new Error('Папка назначения уже не открыта. Вернитесь в неё и выберите исходную папку.')
+  }
+  verifyCurrent()
   if (!alive()) return
   const ledger = nodes.some(node => node.kind === 'folder') ? await queue.ownerTreeLedger?.() : null
   if (!alive()) return
@@ -52,12 +58,19 @@ export async function enqueueTree(entries: TreeEntry[], queue: UploadQueue, pare
     const parents = new Map<string, number | undefined>([['', parentId]])
     let changed = false
     try {
+      verifyCurrent()
       if (!alive()) return
       const saved = ledger?.get(digest)
       if (choice.replace !== undefined && saved !== choice.replace)
         throw new Error('Состояние папки изменилось. Снова выберите её, прежде чем начинать новую загрузку.')
       const offer = (message: string, label: string, next: RecoveryChoice) => {
-        queue.offerTreeRecovery?.({ message, label, run: () => enqueueTree(entries, queue, parentId, alive, onFolder, destinationPath, next) })
+        if (!current()) return
+        queue.offerTreeRecovery?.({
+          message, label,
+          destination: destinationPath ?? (parentId === undefined ? 'Мои файлы' : `Папка №${parentId}`),
+          isCurrent: current,
+          run: () => enqueueTree(entries, queue, parentId, alive, onFolder, destinationPath, { ...next, scopeIsCurrent: current }),
+        })
       }
       const restart = (message: string, raw?: string) => {
         if (raw !== undefined) offer(

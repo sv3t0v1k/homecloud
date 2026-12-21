@@ -20,6 +20,8 @@ export const uploadStateLabels: Record<UploadQueueState, string> = {
 export interface TreeRecoveryOffer {
   label: string
   message: string
+  destination: string
+  isCurrent(): boolean
   run(): Promise<void>
 }
 
@@ -220,6 +222,10 @@ export class UploadQueue {
   offerTreeRecovery(offer: TreeRecoveryOffer | null) {
     this.treeRecovery = offer
     this.publish()
+  }
+
+  clearOutdatedTreeRecovery() {
+    if (this.treeRecovery && !this.treeRecovery.isCurrent()) this.offerTreeRecovery(null)
   }
 
   warnTreeDurability(message: string | null) {
