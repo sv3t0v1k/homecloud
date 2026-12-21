@@ -1,0 +1,125 @@
+#!/usr/bin/python3 -I
+"""Read-only evidence for an independently provisioned disposable UI fixture."""
+
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import sys
+from urllib.parse import urlsplit
+
+BASE = Path('/var/lib/homecloud-update')
+STATUS = BASE / 'status'
+MARKER = Path('/run/homecloud-ui-update-acceptance.json')
+CONFIG = Path('/etc/homecloud/update-worker.json')
+GID = 65533
+
+
+def require(ok):
+    if not ok:
+        raise ValueError('unsafe or incomplete fixture evidence')
+
+
+def trusted_directory(path, gid, mode):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_gid == gid
+            and stat.S_IMODE(info.st_mode) == mode and path.resolve(strict=True) == path)
+
+
+def read_json(path, gid, mode, limit, *, optional=False, links=(1,)):
+    try:
+        opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    with os.fdopen(opened, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_gid == gid
+                and stat.S_IMODE(info.st_mode) == mode and info.st_nlink in links
+                and 0 < info.st_size <= limit)
+        content = stream.read(limit + 1)
+    require(len(content) == info.st_size)
+    result = json.loads(content)
+    require(type(result) is dict)
+    return result
+
+
+def project_fixture():
+    marker = read_json(MARKER, 0, 0o444, 1024)
+    fixture_id = marker.get('fixtureId')
+    origin = marker.get('origin')
+    require(set(marker) == {'format', 'fixtureId', 'bootId', 'origin'}
+            and marker['format'] == 'homecloud-ui-update-disposable-v1'
+            and type(fixture_id) is str and re.fullmatch(r'[a-f0-9]{12}', fixture_id)
+            and socket.gethostname() == f'hc-ui-update-{fixture_id}'
+            and marker['bootId'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            and type(origin) is str and re.fullmatch(r'https://127\.0\.0\.1(?::[1-9]\d{0,4})?', origin))
+    config = read_json(CONFIG, 0, 0o600, 8192)
+    require(config.get('format') == 'homecloud-user-update-worker-v1'
+            and config.get('compose_project_dir') == f'/opt/hc-ui-update-{fixture_id}/repo'
+            and config.get('public_host') == '127.0.0.1'
+            and config.get('https_port') == (urlsplit(origin).port or 443))
+    trusted_directory(BASE, 0, 0o750)
+    trusted_directory(STATUS, GID, 0o750)
+
+
+def project(value, *names):
+    return None if value is None else {name: value[name] for name in names if name in value}
+
+
+def terminal_receipt(installed_id):
+    current = read_json(STATUS / 'current.json', GID, 0o640, 4096, optional=True, links=(1, 2))
+    if current is not None:
+        return current
+    if not isinstance(installed_id, str) or not re.fullmatch(r'[a-f0-9]{64}', installed_id):
+        return None
+    archive = STATUS / 'archive'
+    if not os.path.lexists(archive):
+        return None
+    trusted_directory(archive, 0, 0o700)
+    latest = None
+    count = 0
+    for path in archive.iterdir():
+        count += 1
+        require(count <= 1024)
+        if not re.fullmatch(installed_id + r'-[a-f0-9]{16}\.json', path.name):
+            continue
+        receipt = read_json(path, GID, 0o640, 4096, links=(1, 2))
+        require(receipt.get('manifestSha256') == installed_id and type(receipt.get('updatedAt')) is str)
+        date = datetime.datetime.fromisoformat(receipt['updatedAt'])
+        require(date.tzinfo is not None)
+        if latest is None or latest[0] < date:
+            latest = date, receipt
+    return None if latest is None else latest[1]
+
+
+def main():
+    try:
+        require(len(sys.argv) == 1 and os.geteuid() == 0 and sys.platform == 'linux')
+        project_fixture()
+        installed = read_json(STATUS / 'installed-lock.json', GID, 0o640, 8 * 1024 * 1024)
+        candidate = read_json(STATUS / 'release-candidate.json', GID, 0o640, 8192, optional=True)
+        receipt = terminal_receipt(installed.get('manifest_sha256'))
+        if candidate is not None:
+            available = candidate.get('available')
+            require(available is None or type(available) is dict)
+            candidate = project(candidate, 'format', 'channel', 'installedManifestSha256', 'expiresAt', 'status')
+            candidate['available'] = project(available, 'version', 'gitSha', 'manifestSha256')
+        print(json.dumps({
+            'format': 'homecloud-ui-update-proof-v1',
+            'installed': project(installed, 'format', 'repository', 'tag', 'commit', 'manifest_sha256', 'channel'),
+            'candidate': candidate,
+            'receipt': project(receipt, 'format', 'status', 'phase', 'manifestSha256', 'updatedAt'),
+        }))
+        return 0
+    except (OSError, ValueError, TypeError, RecursionError):
+        print('STOP: cannot prove disposable update fixture', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
