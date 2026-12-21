@@ -11,6 +11,17 @@ if (process.env.HOMECLOUD_BROWSER_FIXTURE !== '1' || process.platform !== 'linux
 const originalUrl = new URL(process.env.DATABASE_URL);
 if(originalUrl.hostname !== 'fixture-db' || originalUrl.pathname !== '/frontend_ssd_fixture') throw Error('Dedicated fixture DB required');
 if(process.env.STORAGE_PATH !== '/storage' || process.env.UPLOAD_SSD_PATH !== '/ssd') throw Error('Exact owned storage roots required');
+const dualFolder = process.env.HOMECLOUD_FOLDER_DUAL_DISK_FIXTURE === '1';
+const fixtureOwners = new Set();
+let folderDevices;
+if (dualFolder) {
+  if (process.env.FIXTURE_SSD !== 'true') throw Error('Folder gate needs active SSD');
+  const {inspectMountLayout} = require('./folder-hdd-proof.cjs');
+  const pgDevice = process.env.FIXTURE_PG_DEVICE;
+  assert.match(pgDevice ?? '', /^\d+:\d+$/, 'PG mount must be verified inside its separate fixture container');
+  folderDevices = [...inspectMountLayout(fs.readFileSync('/proc/self/mountinfo','utf8'), ['/storage','/ssd']), pgDevice];
+  assert.equal(new Set(folderDevices).size, 3, 'SSD/HDD/PG must have three distinct kernel devices');
+}
 const schema = 'browser_' + randomUUID().replaceAll('-', '');
 let app, admin;
 let mode = process.env.FIXTURE_SSD === 'true';
@@ -83,6 +94,7 @@ async function boot(){
 
         assert.equal(rows.length,1);
         assert.equal(rows[0].role,'USER');
+        if (dualFolder) fixtureOwners.add(rows[0].id);
 
         return res.json({id:rows[0].id,role:'USER'});
       } catch {
@@ -90,13 +102,51 @@ async function boot(){
         return res.status(500).json({message:'Fixture account preparation failed'});
       }
     }
-    if(req.path==='/__fixture/control' && req.method==='POST'){Object.assign(controls,req.body);return res.json({mode,controls});}
+    if (dualFolder && req.path === '/__fixture/folder-state' && req.method === 'GET') {
+      const ownerId = Number(req.query.ownerId);
+      if (!Number.isSafeInteger(ownerId) || !fixtureOwners.has(ownerId)) return res.status(403).end();
+      const sessions = await query(
+        'SELECT "uploadId", filename, status, "uploadedCount", "totalChunks" FROM upload_sessions WHERE "userId"=$1 ORDER BY id',
+        [ownerId],
+      );
+      const count = (await query(
+        'SELECT count(*)::int count FROM files WHERE "userId"=$1 AND NOT "isDeleted" AND NOT "isFolder"',
+        [ownerId],
+      ))[0].count;
+      return res.json({sessions, files:count, devices:folderDevices});
+    }
+    if (dualFolder && req.path === '/__fixture/folder-proof' && req.method === 'POST') {
+      const {ownerId, dirs, files} = req.body ?? {};
+      if (!Number.isSafeInteger(ownerId) || !fixtureOwners.has(ownerId) ||
+          !Array.isArray(dirs) || !Array.isArray(files) || dirs.length+files.length > 1000 ||
+          files.some(file => !file || typeof file.path !== 'string' || !Number.isSafeInteger(file.size) || file.size <= 0 ||
+            !/^[0-9a-f]{64}$/.test(file.digest))) return res.status(400).end();
+      const folders = await query('SELECT id,name,"parentId" FROM folders WHERE "userId"=$1 AND NOT "isDeleted"', [ownerId]);
+      const rows = await query(`SELECT f.id,f.name,f.size,f."parentId",f."storagePath",f."relativeObjectKey" AS "objectKey",
+        f."userId" AS "ownerId",f."storageLocationId",s."uploadId",s."workspaceId",s.status AS "sessionStatus",
+        o.state AS "operationState",o."cleanupState"
+        FROM files f LEFT JOIN upload_sessions s ON s."uploadId"=f."uploadId" AND s."userId"=f."userId"
+        LEFT JOIN ssd_finalization_operations o ON o."uploadId"=s."uploadId" AND o."userId"=s."userId"
+        WHERE f."userId"=$1 AND NOT f."isDeleted" AND NOT f."isFolder"`, [ownerId]);
+      const receipts = await query(`SELECT kind,count(*)::int count FROM owner_admission_receipts WHERE "ownerId"=$1 GROUP BY kind ORDER BY kind`, [ownerId]);
+      const sessions = (await query('SELECT count(*)::int count FROM upload_sessions WHERE "userId"=$1',[ownerId]))[0].count;
+      assert.deepEqual(receipts, [{kind:'folder',count:dirs.length},{kind:'session',count:files.length}]);
+      assert.equal(sessions, files.length, 'Unexpected additional sessions');
+      const {proveFolder} = require('./folder-hdd-proof.cjs');
+      const {LEGACY_STORAGE_ID} = require('/app/dist/storage/storage-placement');
+      const {SSD_UPLOAD_WORKSPACE_ID} = require('/app/dist/entities/upload-workspace.entity');
+      const proof = await proveFolder({folders,files:rows}, {
+        ownerId, dirs, files, root:'/storage', hddId:LEGACY_STORAGE_ID, ssdId:SSD_UPLOAD_WORKSPACE_ID,
+      });
+      return res.json({...proof, sessionReceipts:files.length, folderReceipts:dirs.length, devices:folderDevices});
+    }
+    if(!dualFolder && req.path==='/__fixture/control' && req.method==='POST'){Object.assign(controls,req.body);return res.json({mode,controls});}
     if(req.path==='/__fixture/state')return res.json({schema,mode,controls,events,sessions:await query('SELECT "uploadId",filename,"expectedSha256","workspaceId",status,"uploadedCount","totalChunks" FROM upload_sessions ORDER BY id'),files:await query('SELECT id,name,size,"storagePath" as path,"relativeObjectKey","storageLocationId","uploadId" FROM files ORDER BY id'),receipts:await query('SELECT "uploadId",state,"cleanupState" FROM ssd_finalization_operations')});
     if(req.path==='/__fixture/quota' && req.method==='POST'){await query('UPDATE users SET "storageQuota"=1073741824 WHERE email=$1',[req.body.email]);return res.json({ok:true});}
     return res.status(404).end();
-   }catch(error){return res.status(500).json({message:error.message});}
+   }catch(error){return res.status(500).json({message:dualFolder?'Folder fixture proof failed':error.message});}
   }
-  if(req.path.startsWith('/api/v1/uploads')){
+  if(!dualFolder && req.path.startsWith('/api/v1/uploads')){
    event('request',{method:req.method,path:req.path});
    if(req.method==='POST' && req.path==='/api/v1/uploads/session') event('admission',{filename:req.body.filename,totalSize:req.body.totalSize,expectedSha256:req.body.expectedSha256});
    const busyRoute=controls.busyStage==='admission'?req.path==='/api/v1/uploads/session':req.path.endsWith('/complete');
@@ -115,7 +165,7 @@ async function boot(){
  app.useGlobalFilters(new HttpExceptionFilter());app.useGlobalInterceptors(new TransformInterceptor());app.setGlobalPrefix('api/v1');
  const {PostgresSsdFinalizationStore}=require('/app/dist/uploads/ssd-finalization-store');
  const store=app.get(PostgresSsdFinalizationStore),commit=store.commit.bind(store);
- store.commit=async(id)=>{const value=await commit(id);if(controls.loseCompleteResponse>0){controls.loseCompleteResponse--;event('injected-postcommit-http500');throw Error('Fixture durable response loss');}return value;};
+ if(!dualFolder)store.commit=async(id)=>{const value=await commit(id);if(controls.loseCompleteResponse>0){controls.loseCompleteResponse--;event('injected-postcommit-http500');throw Error('Fixture durable response loss');}return value;};
  await app.listen(3000,'0.0.0.0');event('boot',{mode});
  fs.writeFileSync('/tmp/browser-ready.json',JSON.stringify({ready:true,schema,mode,devices:{hdd:String(fs.statSync('/storage').dev),ssd:String(fs.statSync('/ssd').dev)}}));
 }

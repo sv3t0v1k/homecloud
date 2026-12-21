@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Run only INSIDE a disposable, provisioned Linux guest. Never mount host disks here.
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
+REPO=$(pwd -P)
+: "${HOMECLOUD_FOLDER_TEST_SHA:?Pass the exact authorized fixture source SHA}"
+: "${HOMECLOUD_BROWSER_WORKDIR:?Pass a new temporary directory outside source}"
+: "${HOMECLOUD_PLAYWRIGHT_DIR:?Pass a pinned local Playwright module}"
+: "${HOMECLOUD_FOLDER_GUEST_MARK:?Pass the fixture mount ownership nonce}"
+[[ $(uname -s) = Linux && $EUID -ne 0 ]]
+[[ "$HOMECLOUD_FOLDER_TEST_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ $(git rev-parse HEAD) = "$HOMECLOUD_FOLDER_TEST_SHA" ]]
+git diff --exit-code HEAD >/dev/null
+test -z "$(git status --porcelain --untracked-files=normal)"
+[[ "$HOMECLOUD_FOLDER_GUEST_MARK" =~ ^[0-9a-f]{32}$ ]]
+[[ "$HOMECLOUD_BROWSER_WORKDIR" = /* && ! -e "$HOMECLOUD_BROWSER_WORKDIR" ]]
+WORK_PARENT=$(realpath -e "$(dirname -- "$HOMECLOUD_BROWSER_WORKDIR")")
+[[ "$WORK_PARENT" != "$REPO" && "$WORK_PARENT/" != "$REPO/"* ]]
+mkdir -m 700 -- "$HOMECLOUD_BROWSER_WORKDIR"
+WORK=$(realpath -e "$HOMECLOUD_BROWSER_WORKDIR")
+[[ "$WORK/" != "$REPO/"* ]]
+export HOMECLOUD_BROWSER_WORKDIR="$WORK"
+
+# Three roots prepared and labelled by the guest provisioner, not user-supplied arbitrary mounts.
+MOUNTS="/mnt/hc-folder-qa-$HOMECLOUD_FOLDER_GUEST_MARK"
+[[ $(realpath -e "$MOUNTS") = "$MOUNTS" ]]
+DEVICE_LIST=()
+for role in hdd ssd postgres; do
+  mount="$MOUNTS/$role"
+  [[ $(realpath -e "$mount") = "$mount" ]]
+  [[ $(cat "$mount/hc-fixture-owned") = "homecloud-folder-qa:$HOMECLOUD_FOLDER_GUEST_MARK:$role" ]]
+  read -r type device < <(findmnt -rn -M "$mount" -o FSTYPE,MAJ:MIN)
+  [[ "$type" = ext4 || "$type" = xfs ]]
+  [[ "$device" =~ ^[0-9]+:[0-9]+$ ]]
+  DEVICE_LIST+=("$device")
+  [[ ! -e "$mount/data" ]]
+  mkdir -m 700 -- "$mount/data"
+done
+test "$(printf '%s\n' "${DEVICE_LIST[@]}" | sort -u | wc -l)" -eq 3
+
+PG_IMAGE=$(awk '$1 == "image:" && $2 ~ /^ghcr.io\/sv3t0v1k\/homecloud-sec02c-postgres@sha256:/ {print $2; exit}' docker-compose.production.yml)
+[[ "$PG_IMAGE" =~ ^ghcr[.]io/sv3t0v1k/homecloud-sec02c-postgres@sha256:[0-9a-f]{64}$ ]]
+# Builds use the committed native Dockerfile pins and package lockfiles, never signed publishing.
+ID="hc-folder-ssd-$(openssl rand -hex 5)"
+BASE_IMG="$ID-backend:local"
+WEB_IMG="$ID-frontend:local"
+NET="$ID-net"
+DB="$ID-db"
+API="$ID-api"
+EXTRACT="$ID-extract"
+CLEAN_NET=0; CLEAN_DB=0; CLEAN_API=0; CLEAN_EXTRACT=0; CLEAN_BACKEND=0; CLEAN_FRONTEND=0
+cleanup() {
+  set +e
+  [[ "$CLEAN_API" = 0 ]] || docker rm -f "$API" >/dev/null 2>&1
+  [[ "$CLEAN_DB" = 0 ]] || docker rm -f "$DB" >/dev/null 2>&1
+  [[ "$CLEAN_EXTRACT" = 0 ]] || docker rm -f "$EXTRACT" >/dev/null 2>&1
+  [[ "$CLEAN_NET" = 0 ]] || docker network rm "$NET" >/dev/null 2>&1
+  [[ "$CLEAN_FRONTEND" = 0 ]] || docker image rm "$WEB_IMG" >/dev/null 2>&1
+  [[ "$CLEAN_BACKEND" = 0 ]] || docker image rm "$BASE_IMG" >/dev/null 2>&1
+  rm -f -- "$WORK/folder-fixture-private.json"
+  # Mounted data belong to the VM provisioner and survive for inspection
+  # until that owned VM is destroyed. Never rm -rf a mount.
+}
+trap cleanup EXIT
+node --test backend/test/frontend-ssd-browser/folder-hdd-proof.test.cjs
+docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$BASE_IMG" backend
+CLEAN_BACKEND=1
+docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$WEB_IMG" frontend
+CLEAN_FRONTEND=1
+[[ $(docker image inspect -f '{{index .Config.Labels "io.homecloud.folder-qa.source"}}' "$BASE_IMG") = "$HOMECLOUD_FOLDER_TEST_SHA" ]]
+[[ $(docker image inspect -f '{{index .Config.Labels "io.homecloud.folder-qa.source"}}' "$WEB_IMG") = "$HOMECLOUD_FOLDER_TEST_SHA" ]]
+docker create --name "$EXTRACT" "$WEB_IMG" sh -c 'exit 0' >/dev/null
+CLEAN_EXTRACT=1
+mkdir "$WORK/candidate-dist"
+docker cp "$EXTRACT:/app/dist/." "$WORK/candidate-dist/"
+test -f "$WORK/candidate-dist/index.html"
+chmod -R a+rX -- "$WORK/candidate-dist"
+docker pull "$PG_IMAGE"
+docker network create --internal "$NET" >/dev/null
+CLEAN_NET=1
+# No privileged workload. Only temporary, marker-owned HDD and SSD roots
+# receive one chown inside a throwaway setup container.
+docker run --rm --network none \
+  --mount "type=bind,source=$MOUNTS/hdd/data,target=/storage" \
+  --mount "type=bind,source=$MOUNTS/ssd/data,target=/ssd" \
+  --entrypoint sh "$BASE_IMG" -c 'chmod 700 /storage /ssd && chown 1001:1001 /storage /ssd'
+PASSWORD=$(openssl rand -hex 24)
+CONTROL=$(openssl rand -hex 24)
+docker run -d --name "$DB" --network "$NET" --network-alias fixture-db \
+  --mount "type=bind,source=$MOUNTS/postgres/data,target=/var/lib/postgresql/data" \
+  -e PGDATA=/var/lib/postgresql/data/pgdata -e POSTGRES_DB=frontend_ssd_fixture \
+  -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
+CLEAN_DB=1
+for attempt in {1..120}; do
+  if docker exec "$DB" pg_isready -h 127.0.0.1 -U fixture -d frontend_ssd_fixture >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+docker exec "$DB" pg_isready -h 127.0.0.1 -U fixture -d frontend_ssd_fixture >/dev/null
+mapfile -t PG_MOUNTS < <(docker exec "$DB" awk '$5=="/var/lib/postgresql/data" {for(i=6;i<NF;i++) if($i=="-" && ($(i+1)=="ext4" || $(i+1)=="xfs")) print $3}' /proc/self/mountinfo)
+[[ "${#PG_MOUNTS[@]}" = 1 && "${PG_MOUNTS[0]}" = "${DEVICE_LIST[2]}" ]]
+docker run -d --name "$API" --network "$NET" --publish 127.0.0.1::3000 --user 1001:1001 \
+  --mount "type=bind,source=$MOUNTS/hdd/data,target=/storage" \
+  --mount "type=bind,source=$MOUNTS/ssd/data,target=/ssd" \
+  --mount "type=bind,source=$WORK/candidate-dist,target=/candidate-dist,readonly" \
+  --mount "type=bind,source=$WORK/candidate-dist,target=/baseline-dist,readonly" \
+  -e HOMECLOUD_BROWSER_FIXTURE=1 -e HOMECLOUD_FOLDER_DUAL_DISK_FIXTURE=1 \
+  -e FIXTURE_SSD=true -e FIXTURE_CONTROL_KEY="$CONTROL" -e FIXTURE_PG_DEVICE="${PG_MOUNTS[0]}" \
+  -e DATABASE_URL="postgresql://fixture:$PASSWORD@fixture-db:5432/frontend_ssd_fixture" \
+  -e STORAGE_PATH=/storage -e UPLOAD_SSD_PATH=/ssd -e UPLOAD_SSD_RECOVERY_MODE=manual \
+  -e FRONTEND_URL=http://localhost --entrypoint node "$BASE_IMG" test/frontend-ssd-browser/server.cjs >/dev/null
+CLEAN_API=1
+unset PASSWORD
+PORT_LINE=$(docker port "$API" 3000/tcp)
+[[ "$PORT_LINE" =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
+URL="http://$PORT_LINE"
+for attempt in {1..120}; do
+  if curl --noproxy '*' --proto '=http' -fsS --max-time 2 "$URL/login" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+curl --noproxy '*' --proto '=http' -fsS --max-time 2 "$URL/login" >/dev/null
+TEST_ID="$ID" TEST_URL="$URL" TEST_CONTROL="$CONTROL" node -e '
+  const fs=require("node:fs"),path=require("node:path"),e=process.env;
+  fs.writeFileSync(path.join(e.HOMECLOUD_BROWSER_WORKDIR,"folder-fixture-private.json"),JSON.stringify({
+    id:e.TEST_ID,url:e.TEST_URL,mode:"disposable-dual-filesystem",controlKey:e.TEST_CONTROL,
+  }),{mode:0o600,flag:"wx"});
+'
+unset CONTROL
+node backend/test/frontend-ssd-browser/folder-browser.cjs
+grep -F '"ok": true' "$WORK/folder-browser-result.json"
