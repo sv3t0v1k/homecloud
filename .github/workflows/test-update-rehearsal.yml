@@ -1,0 +1,52 @@
+name: HomeCloud disposable guest (host only)
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+    paths:
+      - ".github/workflows/test-update-rehearsal.yml"
+      - "scripts/tests/update-rehearsal/**"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest:
+    if: >-
+      github.repository == 'sv3t0v1k/homecloud' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected) ||
+       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+        github.actor == 'sv3t0v1k' && github.event.label.name == 'hc-run-host-fixture' &&
+        github.event.pull_request.head.repo.full_name == 'sv3t0v1k/homecloud' &&
+        github.base_ref == 'main' && github.head_ref == 'test/hc-ui-rehearsal-host'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: hc-read-only-disposable-guest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate checkout and egress-only host plan
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -IB scripts/tests/update-rehearsal/test_host_only.py
+      - name: Install public Ubuntu guest runner packages
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo apt-get -q update
+          sudo apt-get -qy --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils ovmf e2fsprogs ubuntu-keyring acl libslirp0 genisoimage
+          test -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+          test -r /usr/share/OVMF/OVMF_CODE_4M.fd
+          test -r /usr/share/OVMF/OVMF_VARS_4M.fd
+          sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
+      - name: Boot a new anonymous guest (no application installation)
+        env:
+          CI_RUNNER_KIND: ${{ runner.environment }}
+          CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_EVENT_ACTION: ${{ github.event.action }}
+          CI_EVENT_LABEL: ${{ github.event.label.name }}
+        run: python3 -IB scripts/tests/update-rehearsal/host-only.py
