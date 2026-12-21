@@ -12,11 +12,13 @@ const { setTimeout: delay } = require('node:timers/promises');
 const BASE_COMMIT = '9f76b4b71fed2af1cb4ba562511b145e604424cf';
 const BASE_RELEASE = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe';
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
-const REVIEWED_TARGET_COMMIT = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
-const REVIEWED_TARGET_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
+const TEST_BASELINE_COMMIT = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
+const TEST_BASELINE_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
+const REVIEWED_TARGET_COMMIT = '3530e38eaadaef812005796941c78c12722c6ca5';
+const REVIEWED_TARGET_TREE = '1a2ead487b62f1bbad45b3a40a4048f521c9479b';
 const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
 const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
-const B_HEAD = '79af2f59f99102e0f010549311fd93d67426b4cc';
+const B_HEAD = 'd1e8eea03ce470026561966df70d4e52f243c149';
 const MERGE_PROOF = 'homecloud-ui-update-merge-proof-v1';
 const REFERENCE_A = '/var/lib/hc-rehearsal/reference-a';
 const REFERENCE_PAIR = '/var/lib/hc-rehearsal/reference';
@@ -83,7 +85,8 @@ function validatePlan(raw) {
   requireCheck(identity(baseline) &&
     (channel === 'release'
       ? baseline.commit === BASE_COMMIT && baseline.version === 'v1.0.6' && baseline.manifestSha256 === BASE_RELEASE
-      : baseline.version === `test-${baseline.commit}` && baseline.manifestSha256 !== BASE_RELEASE), 'INVALID_BASELINE');
+      : baseline.commit === TEST_BASELINE_COMMIT && baseline.version === `test-${TEST_BASELINE_COMMIT}` &&
+        baseline.manifestSha256 === TEST_BASELINE_MANIFEST), 'INVALID_BASELINE');
   if (target !== null || mode === 'install') {
     requireCheck(identity(target) && target.commit !== baseline.commit && target.manifestSha256 !== baseline.manifestSha256 &&
       target.manifestSha256 !== BASE_RELEASE && (channel === 'test' ? target.version === `test-${target.commit}` :
@@ -151,7 +154,8 @@ function verifySourceProof(plan, resolve = gitCommitObject) {
   }
   const proof = plan.sourceProof;
   assertProofShape(proof, proofRepository(plan.mode, plan.target));
-  requireCheck(plan.channel === 'test' && SHA.test(plan.baseline?.commit ?? '') &&
+  requireCheck(plan.channel === 'test' && plan.baseline?.commit === TEST_BASELINE_COMMIT &&
+    plan.baseline.manifestSha256 === TEST_BASELINE_MANIFEST &&
     (plan.target ? SHA.test(plan.target.commit ?? '') : plan.mode === 'observe'), 'INVALID_SOURCE_PROOF');
   const read = commit => resolve(proof.repository, commit);
   const a = read(plan.baseline.commit);

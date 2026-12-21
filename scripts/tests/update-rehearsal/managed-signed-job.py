@@ -76,7 +76,7 @@ def wait(d,mode,goal):
     goals=["EXIT_OK",*outer.phases(mode)]
     ck(goal in goals,"bad gate for mode")
     # Per-gate upper bounds; the guest and overall Actions timeouts are independent limits.
-    limit={"HOST_READY":45,"A_WINDOW":12,"A_READY":95,"B_MERGED":36,"UI_DONE":100,"A_INSTALL_VERIFIED":70,"EXIT_OK":10}[goal]*60
+    limit={"HOST_READY":45,"A_READY":95,"B_MERGED":36,"UI_DONE":100,"A_INSTALL_VERIFIED":70,"EXIT_OK":10}[goal]*60
     end=time.monotonic()+limit
     while time.monotonic()<end:
         out=d/"out";ck(out.stat().st_size<=32768,"oversized supervisor output")
@@ -89,7 +89,7 @@ def wait(d,mode,goal):
             raise ValueError(last[-1] if last else "guest exited before required gate")
         for obj in rows:
             if obj["phase"]==goal:
-                if goal in ("A_WINDOW","A_READY","B_MERGED"):
+                if goal in ("A_READY","B_MERGED"):
                     ck(rows[-1]["phase"]==goal and not (d/"exit").exists(),"publication gate is no longer current")
                     ident=json.loads((d/"identity").read_text())
                     ck(child_matches(d,ident["pid"],ident["token"]),"publication gate has no live supervisor")

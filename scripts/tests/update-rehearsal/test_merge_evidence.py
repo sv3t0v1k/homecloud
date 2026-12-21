@@ -22,7 +22,13 @@ def evidence(role="A",actual=A):
 class Canonical(unittest.TestCase):
     def test_exact_merge_both(self):
         self.assertEqual(e.parse_pull("A",evidence()),A)
-        self.assertEqual(e.parse_pull("B",evidence("B",B)),B)
+        # Positive transport fixture only; the checked-in B PR remains unassigned.
+        branch,head=e.PULLS["B"][1:]
+        with patch.dict(e.PULLS,{"B":(9001,branch,head)}):
+            value=evidence("B",B)
+            self.assertEqual(e.parse_pull("B",value),B)
+            for other in (dict(value,number=181),dict(value,head=dict(value["head"],sha=e.REVIEW))):
+                with self.assertRaises(ValueError):e.parse_pull("B",other)
     def test_open_never_uses_synthetic_merge(self):
         x=evidence();x.update(state="open",merged=False,merged_at=None,draft=True)
         self.assertIsNone(e.parse_pull("A",x))
@@ -71,7 +77,10 @@ class Canonical(unittest.TestCase):
             with self.subTest(x=x),self.assertRaises(ValueError):e.merge_parents(x,tree,good)
     def test_transport_no_secrets_or_foreign_sources(self):
         self.assertEqual(e.REPO,"sv3t0v1k/homecloud")
-        self.assertEqual(e.PULLS["A"][0],175);self.assertEqual(e.PULLS["B"][0],181)
+        self.assertEqual(e.PULLS["A"][0],175)
+        branch,head=e.PULLS["B"][1:]
+        for obsolete in (None,181,True,"9001"):
+            with patch.dict(e.PULLS,{"B":(obsolete,branch,head)}),self.assertRaises(ValueError):e.approved_pull("B")
         self.assertNotIn("GH_TOKEN",e.SAFE_ENV);self.assertEqual(e.SAFE_ENV["GIT_ALLOW_PROTOCOL"],"https")
         with self.assertRaises(ValueError):e.no_duplicates([("merge_commit_sha",A),("merge_commit_sha",B)])
 if __name__=="__main__":unittest.main(verbosity=2)

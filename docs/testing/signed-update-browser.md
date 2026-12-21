@@ -68,14 +68,14 @@ sudo install -o root -g root -m 0444 /path/to/lab-marker.json /run/homecloud-ui-
 
 Для `install` поставить `"mode": "install"`, заменить `target` объектом из точно проверенных `version`, `commit`, `manifestSha256` официального кандидата. Для TEST `version` для базы и цели имеет формат `test-<полный commit>`, `manifestSha256` берётся из соответствующего подписанного TEST-бандла. Пара должна принадлежать **одному каналу**, заранее устанавливается только исходная сборка; указывайте только доступную пару, не выдумывайте целевой manifest для PR. Задать `timeoutSeconds` (30–900) только при необходимости.
 
-Для TEST `baseline.commit` и `target.commit` — фактические merge SHA, подтверждённые в [репетиции TEST](../../scripts/tests/update-rehearsal/SIGNED-TEST.md); approved heads #175 и #181, preview GitHub и неподписанные коммиты указывать нельзя. `manifestSha256` берётся только из штатной подписанной поставки. Для финального install обязательны:
+Для TEST `baseline.commit` и `target.commit` — фактические merge SHA, подтверждённые в [репетиции TEST](../../scripts/tests/update-rehearsal/SIGNED-TEST.md); head PR, GitHub preview и неподписанные коммиты указывать нельзя. Старый #181 не подходит. `manifestSha256` берётся только из штатной подписанной поставки. Для финального install обязательны:
 
 ```json
 "sourceProof": {
   "format": "homecloud-ui-update-merge-proof-v1",
   "repository": "/var/lib/hc-rehearsal/reference",
-  "reviewedTargetCommit": "27868b50ac4c9694a22744b16d03ce5d6f15e016",
-  "reviewedTargetTree": "c4a6e44001694316c2ebb0dfbdb72426f040c5bb"
+  "reviewedTargetCommit": "3530e38eaadaef812005796941c78c12722c6ca5",
+  "reviewedTargetTree": "1a2ead487b62f1bbad45b3a40a4048f521c9479b"
 }
 ```
 

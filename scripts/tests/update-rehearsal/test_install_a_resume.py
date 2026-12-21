@@ -52,13 +52,13 @@ class AAlreadySigned(unittest.TestCase):
     def test_exact_existing_a_only(self):
         p={"mode":"install-a-only","source":A}
         e={"tag":"test-"+A,"manifestSha256":DIGEST}
-        with patch.object(guest,"official_entry",return_value=e),patch.object(guest.MERGE,"test_tip",return_value=A),patch.object(guest.MERGE,"pull",return_value=None):
+        with patch.object(guest,"official_entry",return_value=e),patch.object(guest.MERGE,"test_tip",return_value=A),patch.object(guest.MERGE,"pull") as pull:
             self.assertEqual(guest.already_published_source(p),DIGEST)
-            with self.assertRaises(ValueError):guest.already_published_source(dict(p,mode="signed-ui"))
-        with patch.object(guest,"official_entry",return_value=e),patch.object(guest.MERGE,"test_tip",return_value=A),patch.object(guest.MERGE,"pull",return_value="d"*40),self.assertRaises(ValueError):
-            guest.already_published_source(p)
-        with patch.object(guest,"official_entry",return_value=dict(e,tag="test-"+guest.MERGE.PRE_TEST)),self.assertRaises(ValueError):
-            guest.already_published_source(p)
+            pull.assert_not_called()
+        for altered,tip in ((e,"d"*40),(dict(e,tag="test-"+guest.MERGE.PRE_TEST),A),
+                            (dict(e,manifestSha256="d"*64),A)):
+            with patch.object(guest,"official_entry",return_value=altered),patch.object(guest.MERGE,"test_tip",return_value=tip),self.assertRaises(ValueError):
+                guest.already_published_source(p)
     def test_no_fake_publication_window_or_b_in_diagnostic_mode(self):
         self.assertEqual(outer.phases(MODE),["HOST_READY","A_INSTALL_VERIFIED"])
         self.assertEqual(outer.ok_marker(MODE),"SIGNED_TEST_A_INSTALLED_NOT_AN_UPDATE")

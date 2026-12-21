@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       intent:
-        description: "Browser preflight, install only existing signed TEST A, or signed TEST A -> B"
+        description: "Browser preflight, install existing signed TEST A, or update that exact A to reviewed signed B"
         required: true
         default: guest-preflight
         type: choice
@@ -54,6 +54,9 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
           python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
           node --test scripts/tests/signed-update-browser.test.cjs
+          if [ "$HC_GUEST_INTENT" = signed-A-to-B ]; then
+            python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_pull"]("B")'
+          fi
       - name: Prepare disposable tools from pinned official sources
         run: |
           set -euo pipefail
@@ -92,9 +95,6 @@ jobs:
       - name: A_INSTALL_VERIFIED (already signed A only, no B or update)
         if: inputs.intent == 'guest-install-a'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_INSTALL_VERIFIED
-      - name: A_WINDOW (guest waiting for official A)
-        if: inputs.intent == 'signed-A-to-B'
-        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_WINDOW
       - name: A_READY (official installation and owner UI)
         if: inputs.intent == 'signed-A-to-B'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_READY

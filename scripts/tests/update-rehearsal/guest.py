@@ -55,7 +55,7 @@ def validate_plan(p):
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
     require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only') and type(p['ssd']) is bool, 'mode')
     require(p['target'] == MERGE.B_HEAD and
-            (p['source'] is None if p['mode'] == 'host-only' else MERGE.actual_sha(p['source'])),
+            (p['source'] is None if p['mode'] == 'host-only' else p['source'] == MERGE.PUBLISHED_A),
             'wrong fixed PR pair or actual source merge')
     disks = p['disks']
     require(set(disks) == {'db', 'storage', 'upload'} and len(set(disks.values())) == 3, 'disk plan')
@@ -556,29 +556,6 @@ print(json.dumps(m['catalogue_entry'](channel='test', test_public_der=m['trusted
     return x
 
 
-def await_source_publication(p):
-    source = p['source']
-    initial = official_entry()
-    require(initial['tag'] == 'test-' + MERGE.PRE_TEST, 'signed TEST feed advanced before A window')
-    require(MERGE.test_tip(Path(REF_A)) == source and MERGE.pull('B') is None,
-            'canonical TEST moved before A publication window')
-    emit('A_WINDOW', source=source)
-    until = time.monotonic() + 55 * 60
-    while time.monotonic() < until:
-        try:
-            value = official_entry()
-        except (ValueError, KeyError, sp.SubprocessError):
-            time.sleep(15)
-            continue
-        require(value['tag'] in ('test-' + MERGE.PRE_TEST, 'test-' + source),
-                'unapproved signed TEST appeared before A installation')
-        if value['tag'] == 'test-' + source:
-            require(MERGE.test_tip(Path(REF_A)) == source, 'canonical TEST moved before fetching A')
-            return value['manifestSha256']
-        time.sleep(15)
-    raise ValueError('official A unavailable')
-
-
 def checked_guest_memory(raw):
     wanted = {'MemTotal':7*1024**3, 'MemAvailable':2*1024**3}
     seen = {}
@@ -593,11 +570,15 @@ def checked_guest_memory(raw):
 
 
 def already_published_source(p):
-    require(p['mode']=='install-a-only','already-published A is not a publication window')
+    require(p['mode'] in ('install-a-only','signed-ui') and p['source'] == MERGE.PUBLISHED_A,
+            'exact published A required')
     e = official_entry()
-    require(e['tag']=='test-'+p['source'] and MERGE.test_tip(Path(REF_A))==p['source']
-            and MERGE.pull('B') is None,
+    require(e['tag'] == 'test-' + MERGE.PUBLISHED_A
+            and e['manifestSha256'] == MERGE.PUBLISHED_A_MANIFEST
+            and MERGE.test_tip(Path(REF_A)) == MERGE.PUBLISHED_A,
             'exact published A or current protected TEST is unavailable')
+    if p['mode'] == 'signed-ui':
+        require(MERGE.pull('B') is None, 'approved B merged before A installation')
     return e['manifestSha256']
 
 
@@ -715,8 +696,9 @@ def observe(p, ident, pwd):
     check = run_browser({**readonly,'sourceProof':source_proof(REF_A)},'observe-source.cjs',pwd,120)
     require(check == {'result':'SOURCE_UI_VERIFIED','source':a,'submissions':0}
             and read_current(proof(),ident,time.time(),a),'A source UI and host did not agree')
-    require(MERGE.test_tip(Path(REF_A)) == a and MERGE.pull('B') is None,
-            'B merged or canonical TEST moved before A_READY')
+    require(MERGE.test_tip(Path(REF_A)) == a, 'canonical TEST moved before A_READY')
+    if p['mode'] == 'signed-ui':
+        require(MERGE.pull('B') is None, 'approved B merged before A_READY')
     if p['mode'] == 'install-a-only':
         emit('A_INSTALL_VERIFIED',source=a,sourceId=ident)
         return
@@ -760,17 +742,20 @@ def freeze_reference(path, a):
 
 
 def fetch_reviewed_refs(repo):
-    for rev,tree in ((MERGE.PUBLIC,MERGE.A_TREE),(MERGE.A_HEAD,MERGE.A_TREE),
-                     (MERGE.REVIEW,MERGE.B_TREE),(MERGE.B_HEAD,MERGE.B_TREE)):
+    for rev,tree in {MERGE.PUBLIC:MERGE.A_TREE, MERGE.A_HEAD:MERGE.A_TREE,
+                     MERGE.REVIEW:MERGE.B_TREE, MERGE.B_HEAD:MERGE.B_TREE}.items():
         MERGE.fetch_tree(repo,rev,tree)
 
 
-def prepare_source(a):
+def prepare_source(a, *, paired):
     repo = Path(REF_A)
     MERGE.new_repo(repo)
-    require(MERGE.pull('B') is None, 'B is not an open fixed PR')
     MERGE.admit(repo,'A',exact=a)
-    fetch_reviewed_refs(repo)
+    if paired:
+        require(MERGE.pull('B') is None, 'B is not an open fixed PR')
+        fetch_reviewed_refs(repo)
+    else:
+        MERGE.fetch_tree(repo,MERGE.PUBLIC,MERGE.A_TREE)
     freeze_reference(REF_A,a)
 
 
@@ -848,15 +833,11 @@ def main():
         configure_fixture_origin(p)
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
-        prepare_source(p['source'])
+        prepare_source(p['source'], paired=p['mode'] == 'signed-ui')
     emit('HOST_READY')
     if p['mode'] != 'host-only':
-        if p['mode'] == 'install-a-only':
-            STAGE = 'PUBLISHED_A'
-            expected = already_published_source(p)
-        else:
-            STAGE = 'WAIT_SIGNED_A'
-            expected = await_source_publication(p)
+        STAGE = 'PUBLISHED_A'
+        expected = already_published_source(p)
         STAGE = 'INSTALL_A'
         try:
             ident, pwd = install_source(p,expected)

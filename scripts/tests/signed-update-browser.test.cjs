@@ -119,18 +119,19 @@ test('relays only original nonredirect responses from permitted local requests',
 
 const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
 const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
-const B_HEAD = '79af2f59f99102e0f010549311fd93d67426b4cc';
-const MERGE_A = 'c3'.repeat(20);
+const B_HEAD = 'd1e8eea03ce470026561966df70d4e52f243c149';
+const MERGE_A = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
+const TEST_A_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
 const MERGE_B = 'b4'.repeat(20);
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
-const REVIEW_COMMIT = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
-const REVIEW_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
+const REVIEW_COMMIT = '3530e38eaadaef812005796941c78c12722c6ca5';
+const REVIEW_TREE = '1a2ead487b62f1bbad45b3a40a4048f521c9479b';
 const sourceProof = { format: 'homecloud-ui-update-merge-proof-v1', repository: '/var/lib/hc-rehearsal/reference',
   reviewedTargetCommit: REVIEW_COMMIT, reviewedTargetTree: REVIEW_TREE };
 const domain = 'hc-ui-update-'+plan.fixtureId+'.example.test';
 const fixtureOrigin = 'https://'+domain+':8443';
 const rehearsal = { ...plan, origin: fixtureOrigin, channel: 'test', sourceProof,
-  baseline: { commit: MERGE_A, version: 'test-' + MERGE_A, manifestSha256: 'e'.repeat(64) },
+  baseline: { commit: MERGE_A, version: 'test-' + MERGE_A, manifestSha256: TEST_A_MANIFEST },
   target: { commit: MERGE_B, version: 'test-' + MERGE_B, manifestSha256: 'f'.repeat(64) },
 };
 const actualObjects = {
@@ -149,7 +150,11 @@ test('TEST refuses unsigned aliases and admits only the pinned merge-proof shape
   }
   fails(() => validatePlan({ ...plan, sourceProof }), 'INVALID_SOURCE_PROOF');
   fails(() => validatePlan({ ...rehearsal, target: null }), 'INVALID_TARGET');
-  fails(() => validatePlan({ ...rehearsal, baseline: { ...rehearsal.baseline, manifestSha256: BASE_RELEASE } }), 'INVALID_BASELINE');
+  for (const baseline of [{ ...rehearsal.baseline, manifestSha256: BASE_RELEASE },
+    { ...rehearsal.baseline, manifestSha256: 'a'.repeat(64) },
+    { ...rehearsal.baseline, commit: A_HEAD, version: 'test-' + A_HEAD }]) {
+    fails(() => validatePlan({ ...rehearsal, baseline }), 'INVALID_BASELINE');
+  }
   fails(() => validatePlan({ ...rehearsal, mode: 'observe', origin: 'http://127.0.0.1:18443', target: null }), 'INVALID_ORIGIN');
   assert.equal(verifySourceProof(validatePlan(plan)), null);
 });
