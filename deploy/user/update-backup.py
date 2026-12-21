@@ -23,6 +23,8 @@ FORMAT = 'homecloud-update-checkpoint-v1'
 CAPTURE_FILE = 'capture.json'
 CAPTURE_FORMAT = 'homecloud-update-capture-v2'
 SSD_CHECKPOINT_HANDOFF = 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'
+EXTERNAL_AUTHORITY_HANDOFF = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
+EXTERNAL_AUTHORITY_KEY = 'external_authority_sha256'
 SSD_SIGNED_POLICY_HANDOFF = '__homecloud_signed_recovery_config__'
 SSD_CHECKPOINT_TRANSACTION = 'fenced-sql-and-journal-v1'
 SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
@@ -170,12 +172,16 @@ def parse_control(data, installed_manifest, *, allow_incomplete=False):
 
 def parse_capture(data, environment):
     record = json.loads(data)
+    external_authority = environment.get(EXTERNAL_AUTHORITY_HANDOFF)
+    expected = {'format', 'installed_manifest_sha256', 'runtime_sha256', 'marker_identity',
+                'storage_identity', 'service_identities', 'operation_id'}
+    if external_authority is not None:
+        require(type(external_authority) is str and HASH.fullmatch(external_authority),
+                'invalid external library checkpoint authority')
+        expected.add(EXTERNAL_AUTHORITY_KEY)
     require(
-        type(record) is dict and set(record) == {
-            'format', 'installed_manifest_sha256', 'runtime_sha256', 'marker_identity',
-            'storage_identity', 'service_identities',
-            'operation_id',
-        }
+        type(record) is dict and set(record) == expected
+        and record.get(EXTERNAL_AUTHORITY_KEY) == external_authority
         and record.get('format') == CAPTURE_FORMAT
         and record.get('installed_manifest_sha256') == environment['HOMECLOUD_RECOVERY_MANIFEST_SHA256']
         and record.get('runtime_sha256') == environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256']
@@ -377,6 +383,10 @@ def capture_active(storage, root, inherited_fds, environment, directory, *, drai
     operation_id = secrets.token_hex(32)
 
     upload_plan = None
+    external_authority = environment.get(EXTERNAL_AUTHORITY_HANDOFF)
+    if external_authority is not None:
+        require(type(external_authority) is str and HASH.fullmatch(external_authority)
+                and SSD_CHECKPOINT_HANDOFF in environment, 'invalid external library checkpoint authority')
     if SSD_CHECKPOINT_HANDOFF in environment:
         from recovery_config import qualify_user_upload_recovery_config
         upload_plan = qualify_user_upload_recovery_config(
@@ -385,6 +395,9 @@ def capture_active(storage, root, inherited_fds, environment, directory, *, drai
                 'SSD checkpoint requires ON authority')
         require(str(directory) == environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR'),
                 'SSD checkpoint destination differs from handoff')
+        require(upload_plan.get(EXTERNAL_AUTHORITY_KEY) == external_authority
+                and ('external_override' in upload_plan) == (external_authority is not None),
+                'external library checkpoint authority differs from the qualified plan')
 
     capture_timeout = configured_timeout(
         environment, 'HOMECLOUD_UPDATE_CAPTURE_TIMEOUT',
@@ -401,6 +414,8 @@ def capture_active(storage, root, inherited_fds, environment, directory, *, drai
             'storage_identity': snapshot['bind_identity'],
             'service_identities': {name: list(pair) for name, pair in services.items()},
         }
+        if external_authority is not None:
+            record[EXTERNAL_AUTHORITY_KEY] = external_authority
         write_control(directory, record, CAPTURE_FILE)
 
     options = {} if upload_plan is None else {'upload_plan': upload_plan}

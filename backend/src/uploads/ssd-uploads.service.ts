@@ -1,3 +1,4 @@
+import { findOwnerAdmissionReceipt, recordOwnerAdmissionReceipt, type OwnerAdmissionOperation } from "./owner-admission-replay";
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
@@ -206,8 +207,9 @@ export class SsdUploadsService {
     const [settings] = await manager.query("SELECT current_setting('fsync') fsync,current_setting('full_page_writes') pages");
     if (settings.fsync !== "on" || settings.pages !== "on") throw new ServiceUnavailableException("Durable database settings required");
   }
-  async createUploadSession(userId: number, filename: string, totalSize: number, chunkSize: number, parentId?: number | null, expectedSha256?: string, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
+  async createUploadSession(userId: number, filename: string, totalSize: number, chunkSize: number, parentId?: number | null, expectedSha256?: string, access?: PublicUploadAccess, operation?: OwnerAdmissionOperation): Promise<UploadSessionEntity> {
     this.requireEnabled();
+    if (operation && (access || operation.ownerId !== userId || operation.kind !== "session")) throw new BadRequestException("Invalid owner upload operation");
     if (typeof filename !== "string" || !filename.trim() || [".", ".."].includes(filename) || filename.length > 255 || filename.includes("/") || filename.includes("\\") || [...filename].some((character) => { const code = character.charCodeAt(0); return code < 32 || (code >= 127 && code <= 159); })) throw new BadRequestException("Invalid filename");
     if (!expectedSha256 || expectedSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(expectedSha256)) throw new BadRequestException("SSD uploads require whole-file SHA256");
     if (!Number.isSafeInteger(totalSize) || totalSize <= 0 || !Number.isSafeInteger(chunkSize) || chunkSize <= 0 || chunkSize > this.maxChunkSize || (this.maxFileSize && totalSize > this.maxFileSize) || Math.ceil(totalSize / chunkSize) > this.maxChunks) throw new BadRequestException("Invalid upload size");
@@ -215,13 +217,23 @@ export class SsdUploadsService {
     const capability = await this.lock();
     let session: UploadSessionEntity | undefined;
     try {
-      if (!access) await this.capacity(capability.root, totalSize);
+      if (!access && !operation) await this.capacity(capability.root, totalSize);
       const uploadId = randomUUID();
       session = await this.db.transaction("READ COMMITTED", async (manager) => {
         await this.durable(manager);
         const user = await manager.findOne(UserEntity, { where: { id: userId }, lock: { mode: "pessimistic_write" } });
         if (!user || user.isActive !== true) {
           throw new ForbiddenException("User not found");
+        }
+
+        const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
+        if (priorOwnerId !== undefined) {
+          if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } })))
+            throw new ForbiddenException("Target folder unavailable");
+          const prior = await manager.findOne(UploadSessionEntity, { where: { id: priorOwnerId, userId, origin: "owner", workspaceId: SSD_UPLOAD_WORKSPACE.id } });
+          if (!prior || prior.status === "aborted" || (prior.expiresAt !== null && prior.expiresAt <= new Date()))
+            throw new NotFoundException("Previously admitted upload is no longer available");
+          return prior;
         }
 
         if (access) {
@@ -274,10 +286,11 @@ export class SsdUploadsService {
           shareRootFolderId: access?.shareRootFolderId ?? null,
           userId, uploadId, filename, totalSize, chunkSize, totalChunks: Math.ceil(totalSize / chunkSize), uploadedSize: 0, uploadedCount: 0, accountingInitialized: true, workspaceId: SSD_UPLOAD_WORKSPACE.id, tempPath: path.join(capability.root, uploadId), expectedSha256, parentId: parentId ?? null, status: "pending", expiresAt: new Date(Date.now() + this.ttlMs) }));
         await access?.receipt?.(manager, saved);
+        await recordOwnerAdmissionReceipt(manager, operation, saved.id);
         return saved;
       });
       if (session.status === "completed" || session.status === "aborted") return session;
-      if (access) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
+      if (access || operation) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
       capability.filesystem.mkdir(session.tempPath);
       capability.filesystem.sync(session.tempPath, true);
       capability.filesystem.sync(capability.root, true);
@@ -285,7 +298,7 @@ export class SsdUploadsService {
     } catch (error) {
       // Never delete an uncheckpointed directory. Its terminal row is retained.
       // A public receipt must remain resumable if directory preparation fails.
-      if (session && !access) await this.db.getRepository(UploadSessionEntity).update({ id: session.id }, { status: "aborted" }).catch(() => this.logger.error("SSD admission compensation pending"));
+      if (session && !access && !operation) await this.db.getRepository(UploadSessionEntity).update({ id: session.id }, { status: "aborted" }).catch(() => this.logger.error("SSD admission compensation pending"));
       throw error;
     } finally { capability.release(); }
   }

@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef,
 import { flushSync } from 'react-dom'
 import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
+import { ObjectName, OpenObjectButton } from './FileOpenControls'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { ActionMenu } from '../ui/ActionMenu'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
@@ -182,15 +183,27 @@ function FileWorkspaceScope({ children }: { children: ReactNode }) {
   </FileWorkspaceContext.Provider>
 }
 
-export function FileBrowserPage({ revision = 0 }: { revision?: number }) {
+export function FileBrowserPage({ revision = 0, rootContent }: { revision?: number; rootContent?: ReactNode }) {
   const workspace = useContext(FileWorkspaceContext)
   if (!workspace) {
-    return <FileWorkspaceProvider><FileBrowserContent revision={revision} /></FileWorkspaceProvider>
+    return <FileWorkspaceProvider><FileBrowserContent revision={revision} rootContent={rootContent} /></FileWorkspaceProvider>
   }
-  return <FileBrowserContent revision={revision} />
+  return <FileBrowserContent revision={revision} rootContent={rootContent} />
 }
 
-function FileBrowserContent({ revision }: { revision: number }) {
+function useTreeRecoveryScope(queue: UploadQueue, destination: number | null | undefined) {
+  const scope = useMemo(() => ({ active: false }), [queue, destination])
+  useLayoutEffect(() => {
+    scope.active = true
+    return () => {
+      scope.active = false
+      queue.clearOutdatedTreeRecovery()
+    }
+  }, [queue, scope])
+  return () => scope.active
+}
+
+function FileBrowserContent({ revision, rootContent }: { revision: number; rootContent?: ReactNode }) {
   const { undoRevision } = useFileWorkspace()
   const { folderId: folderIdParam } = useParams()
   const location = useLocation()
@@ -209,6 +222,7 @@ function FileBrowserContent({ revision }: { revision: number }) {
   const motionHistory = sharedMotionHistory ?? localMotionHistory
   const [fallbackQueue] = useState(() => new UploadQueue(0, null))
   const queue = providedQueue ?? fallbackQueue
+  const treeScopeIsCurrent = useTreeRecoveryScope(queue, folderId)
   const [dragging, setDragging] = useState(false)
   const [dropError, setDropError] = useState<string | null>(null)
   const dragDepth = useRef(0)
@@ -297,7 +311,7 @@ function FileBrowserContent({ revision }: { revision: number }) {
         collectionLock.current = true; setCollecting(true); setDropError(null)
         const target = folderId ?? undefined
         void droppedEntries(event.dataTransfer.items ?? [] as unknown as DataTransferItemList, event.dataTransfer.files)
-          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath))
+          .then((entries) => enqueueTree(entries, queue, target, () => alive.current, () => { if (alive.current) setReloadKey((key) => key + 1) }, directoryPath, { scopeIsCurrent: treeScopeIsCurrent }))
           .catch((cause: unknown) => { if (alive.current) setDropError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить дерево папки. Уже добавленные объекты сохранены. Проверьте папку перед повтором.')) })
           .finally(() => { collectionLock.current = false; if (alive.current) setCollecting(false) })
       }}>
@@ -375,6 +389,7 @@ function FileBrowserContent({ revision }: { revision: number }) {
         </div>
       ) : null}
       </div>
+      {folderIdParam === undefined ? rootContent : null}
       {page.status === 'loading' ? (
         <div aria-live="polite" className="directory-loading" role="status"><p className="sr-only">Загрузка файлов…</p>{[1, 2, 3, 4].map((row) => <div aria-hidden="true" className="skeleton-row" key={row}><span className="skeleton-icon" /><span className="skeleton-line" /><span className="skeleton-line skeleton-short" /></div>)}</div>
       ) : null}
@@ -1274,23 +1289,6 @@ function DirectoryTable({
   )
 }
 
-function ObjectName({ name, onOpen }: { name: string; onOpen(): void }) {
-  return <button className="file-name" type="button" title={name}
-    onClick={(event) => {
-      // Native keyboard and assistive-technology activation produces a click with detail 0.
-      if (event.detail === 0) {
-        event.stopPropagation()
-        onOpen()
-      }
-    }}
-    onDoubleClick={(event) => { event.currentTarget.focus(); onOpen() }}
-  ><span>{name}</span></button>
-}
-
-function OpenObjectButton({ icon, label, onOpen }: { icon: 'chevron' | 'preview'; label: string; onOpen(): void }) {
-  return <button className="icon-button open-object" type="button" aria-label={label} title={label} onClick={event => { event.currentTarget.focus(); onOpen() }}><Icon name={icon} /></button>
-}
-
 function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'handed-off'>('idle')
   const [downloadError, setDownloadError] = useState<string | null>(null)
@@ -1420,6 +1418,7 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
 
 function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }: { destinationPath: string; enabled: boolean; parentId?: number; onUploaded(): void; queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
+  const treeScopeIsCurrent = useTreeRecoveryScope(queue, parentId)
   const [createOpen, setCreateOpen] = useState(false)
   const [createBusy, setCreateBusy] = useState(false)
   useEffect(() => setCreateOpen(false), [parentId])
@@ -1439,7 +1438,7 @@ function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }
   async function add(entries: Parameters<typeof enqueueTree>[0], target = parentId) {
     if (busy.current || !enabled) return
     busy.current = true; setCollecting(true); setTreeError(null)
-    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath) }
+    try { await enqueueTree(entries, queue, target, () => alive.current, onUploaded, destinationPath, { scopeIsCurrent: treeScopeIsCurrent }) }
     catch (cause) { if (alive.current) setTreeError(localFileReadError(cause) ?? (cause instanceof Error && !(cause instanceof ApiError) ? cause.message : 'Не удалось добавить папку. Уже добавленные объекты сохранены. Проверьте результат перед повтором.')) }
     finally { busy.current = false; if (alive.current) setCollecting(false) }
   }
@@ -1485,6 +1484,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const cancelled = items.filter((item) => item.state === 'cancelled').length
   const problems = items.filter((item) => item.state === 'error' || item.needsFile || item.state === 'paused').length
   const pending = items.length - uploading.length - saving - completed - cancelled - problems
+  const retryable = items.filter(item => item.state === 'error' && item.canRetry && !item.cancellationPending).length
   const phases = [
     uploading.length ? `Загружается: ${uploading.length}` : null,
     saving ? `Сохраняется: ${saving}` : null,
@@ -1499,13 +1499,27 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       uploading.reduce((sum, item) => sum + item.size, 0))
     : null
   const destinations = useUploadDestinations(items)
-  if (!items.length) return null
+  const treeRecovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
+  const treeDurability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
+  const activeTreeRecovery = treeRecovery?.isCurrent() ? treeRecovery : null
+  const treeNotice = activeTreeRecovery || treeDurability ? <div className="inline-alert" role="status">
+    <p>{activeTreeRecovery?.message ?? treeDurability}</p>
+    {activeTreeRecovery ? <p>Папка назначения: <strong>{activeTreeRecovery.destination}</strong></p> : null}
+    {activeTreeRecovery ? <button className="button button--ghost" onClick={() => {
+      queue.offerTreeRecovery(null)
+      void activeTreeRecovery.run().catch((error: unknown) => {
+        if (!queue.getTreeRecovery()) queue.warnTreeDurability(error instanceof Error ? error.message : 'Не удалось продолжить папку.')
+      })
+    }} type="button">{activeTreeRecovery.label}</button> : null}
+  </div> : null
+  if (!items.length) return treeNotice
   return <section
     className="upload-manager liquid-upload-dock"
     aria-label="Загрузки"
     data-collapsed={collapsed ? 'true' : 'false'}
     data-completed={completed === items.length ? 'true' : 'false'}
   >
+    {treeNotice}
     <button
       className="button button--ghost upload-summary"
       aria-expanded={!collapsed}
@@ -1533,6 +1547,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     <span className="sr-only" role="status">{phases}</span>
     <div id="upload-list" hidden={collapsed}>
       <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
+      {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
       {completed + cancelled > 0 ? (
         <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
       ) : null}
@@ -1591,6 +1606,8 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
   const completed = item.state === 'completed'
   const stateLabel = item.state === 'uploading' ? 'Загружается'
     : item.state === 'completing' ? 'Сохраняется'
+    : item.state === 'retrying' && item.retryReason === 'network' ? 'Ждём сеть'
+    : item.state === 'retrying' && item.retryReason === 'server' ? 'Ждём сервер'
     : completed ? 'Готово' : uploadStateLabels[item.state]
   const percent = item.state === 'hashing'
     ? item.hashPercent

@@ -90,6 +90,16 @@ function fixture(large = false) {
 }
 function queue(storage: Storage | null = null) { const result = new UploadQueue(42, storage); queues.push(result); return result }
 function file(name = 'artifact.bin', size = 10) { return new File([Uint8Array.from({ length: size }, (_, index) => index)], name, { type: 'application/octet-stream', lastModified: 1234 }) }
+function ssdFile(name: string, size = 3) {
+  const input = file(name, size)
+  const slice = input.slice.bind(input)
+  vi.spyOn(input, 'slice').mockImplementation((...args) => {
+    const blob = slice(...args)
+    if (typeof blob.arrayBuffer !== 'function') Object.defineProperty(blob, 'arrayBuffer', { value: () => read(blob) })
+    return blob
+  })
+  return input
+}
 function deferred() { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done }); return { promise, resolve } }
 function read(blob: Blob) { return new Promise<ArrayBuffer>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result as ArrayBuffer); reader.readAsArrayBuffer(blob) }) }
 // Deterministic digest double: these tests verify identity/reconciliation decisions, not WebCrypto itself.
@@ -101,6 +111,90 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  for (const submitTogether of [false, true]) {
+    it(`does not contend with its own SSD workspace operation (batch=${submitTogether})`, async () => {
+      const fixtureServer = fixture()
+      const original = request.getMockImplementation()!
+      let active = false
+      let conflicts = 0
+      const firstInComplete = deferred()
+      const releaseFirst = deferred()
+      request.mockImplementation(async (config) => {
+        if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd' }
+        if (config.method !== 'POST') return original(config)
+        if (active) {
+          conflicts++
+          throw new ApiError('SSD workspace unavailable or busy', 'busy', 503)
+        }
+        active = true
+        try {
+          if (config.url === '/uploads/session/u1/complete') {
+            firstInComplete.resolve()
+            await releaseFirst.promise
+          }
+          return await original(config)
+        } finally { active = false }
+      })
+      const q = queue()
+      q.enqueue(submitTogether ? [ssdFile('one'), ssdFile('two')] : [ssdFile('one')])
+      try {
+        await vi.waitFor(() => expect(q.getSnapshot().some(item => item.state === 'completing')).toBe(true))
+        await firstInComplete.promise
+        // Both readers can progress before the slow finalization releases its workspace.
+        await new Promise(resolve => setTimeout(resolve, 300))
+      } finally { releaseFirst.resolve() }
+      if (!submitTogether) q.enqueue([ssdFile('two')])
+      await vi.waitFor(() => expect(q.getSnapshot().every(item => item.state === 'completed')).toBe(true), { timeout: 3500 })
+      expect(fixtureServer.creates()).toBe(2)
+      expect(conflicts).toBe(0)
+    }, 5000)
+  }
+
+  it('automatically reconciles an SSD file after short network retry exhaustion without resending accepted chunks', async () => {
+    const server = fixture()
+    const original = request.getMockImplementation()!
+    request.mockImplementation(async (config) => {
+      if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd' }
+      return original(config)
+    })
+    let outages = 0
+    server.onChunk = async (_session, index) => {
+      if (index === 1 && outages++ < 3) throw new ApiError('offline', 'network')
+    }
+    const q = queue()
+    const [id] = q.enqueue([ssdFile('offline-and-resume', 6)])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'), { timeout: 3500 })
+    expect(server.creates()).toBe(1)
+    expect(server.chunkIndexes()).toEqual([0, 1, 1, 1, 1])
+  }, 4500)
+
+  it('recovers a lost SSD create response with the same negotiated owner request key', async () => {
+    const server = fixture()
+    const original = request.getMockImplementation()!
+    let accepted: unknown
+    let admissionCalls = 0
+    const keys: unknown[] = []
+    vi.stubGlobal('crypto', { ...globalThis.crypto, randomUUID: () => '8d515c36-d0ed-42e5-b164-c0a4723393a8' })
+    request.mockImplementation(async (config) => {
+      if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd', ownerAdmissionReplay: true }
+      if (config.method === 'POST' && config.url === '/uploads/session') {
+        keys.push(config.data.requestKey)
+        if (++admissionCalls === 1) {
+          accepted = await original(config)
+          throw new ApiError('lost ACK', 'network')
+        }
+        if (typeof keys[0] !== 'string' || keys[0] !== keys[1]) throw new ApiError('missing operation key', 'validation', 422)
+        return accepted
+      }
+      return original(config)
+    })
+    const q = queue()
+    const [id] = q.enqueue([ssdFile('receipt-lost')])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'), { timeout: 3500 })
+    expect(keys).toHaveLength(2)
+    expect(server.creates()).toBe(1)
+  }, 4500)
+
   it('overlaps two finalizations with transfers while bounding both network calls and staged files', async () => {
     const server = fixture(true)
     const completions = deferred()
