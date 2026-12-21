@@ -1470,6 +1470,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const cancelled = items.filter((item) => item.state === 'cancelled').length
   const problems = items.filter((item) => item.state === 'error' || item.needsFile || item.state === 'paused').length
   const pending = items.length - uploading.length - saving - completed - cancelled - problems
+  const retryable = items.filter(item => item.state === 'error' && item.canRetry && !item.cancellationPending).length
   const phases = [
     uploading.length ? `Загружается: ${uploading.length}` : null,
     saving ? `Сохраняется: ${saving}` : null,
@@ -1518,6 +1519,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     <span className="sr-only" role="status">{phases}</span>
     <div id="upload-list" hidden={collapsed}>
       <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
+      {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
       {completed + cancelled > 0 ? (
         <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
       ) : null}
@@ -1576,6 +1578,8 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
   const completed = item.state === 'completed'
   const stateLabel = item.state === 'uploading' ? 'Загружается'
     : item.state === 'completing' ? 'Сохраняется'
+    : item.state === 'retrying' && item.retryReason === 'network' ? 'Ждём сеть'
+    : item.state === 'retrying' && item.retryReason === 'server' ? 'Ждём сервер'
     : completed ? 'Готово' : uploadStateLabels[item.state]
   const percent = item.state === 'hashing'
     ? item.hashPercent

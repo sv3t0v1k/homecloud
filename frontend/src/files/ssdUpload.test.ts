@@ -245,20 +245,32 @@ describe('SSD upload queue regression gates', () => {
     }
   })
 
-  it('stops persistent busy503 admission after three attempts without creating a session', async () => {
+  it('bounds persistent SSD busy retries without creating a session or reserving storage', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    vi.stubGlobal('window', { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout })
     const backend = server()
     backend.failAdmissions(20, rejected503('Upload buffer is busy'))
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const q = queue()
-    const [id] = q.enqueue([makeFile(bytesFor(100))])
-    await vi.waitFor(() => expect(item(q, id).state).toBe('error'), { timeout: 2500 })
-    expect(backend.admissionCalls()).toHaveLength(3)
-    expect(item(q, id).error).toContain('занято')
-    expect(item(q, id).error).not.toContain('Недостаточно')
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    expect(backend.admissionCalls()).toHaveLength(3)
-    expect(backend.sessions.size).toBe(0)
-    expect(backend.reservedBytes).toBe(0)
+    try {
+      const [id] = q.enqueue([makeFile(bytesFor(100))])
+      await vi.waitFor(() => expect(item(q, id).state).toBe('retrying'))
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(item(q, id).state).toBe('error')
+      expect(backend.admissionCalls()).toHaveLength(15)
+      expect(item(q, id).error).toContain('занято')
+      expect(item(q, id).error).not.toContain('Недостаточно')
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(backend.admissionCalls()).toHaveLength(15)
+      expect(backend.sessions.size).toBe(0)
+      expect(backend.reservedBytes).toBe(0)
+    } finally {
+      q.dispose()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+      vi.stubGlobal('window', { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout })
+    }
   })
 
   it('pauses known busy503 admission backoff and resumes after Retry-After without ambiguous creation or duplicate reservation', async () => {
@@ -362,7 +374,7 @@ describe('SSD upload queue regression gates', () => {
     expect(backend.calls.some((call) => call.method === 'DELETE')).toBe(false)
   })
 
-  it('stops three failed cleanup replays at actionable99 for an already published restored file', async () => {
+  it('retries cleanup of an already published restored file without duplicate publication or premature 100%', async () => {
     const backend = server()
     const bytes = bytesFor(100)
     const uploadId = backend.seedPublished(bytes)
@@ -375,25 +387,21 @@ describe('SSD upload queue regression gates', () => {
     const q = queue(saved)
     const history = snapshots(q)
     await q.reselect('restored', makeFile(bytes))
-    await vi.waitFor(() => expect(item(q, 'restored').state).toBe('error'), { timeout: 2500 })
-    expect(item(q, 'restored')).toMatchObject({ percent: 99, committedBytes: bytes.length })
-    expect(item(q, 'restored').error).toContain('Продолжить')
-    expect(history.some((entry) => entry.state === 'completed' || entry.percent === 100)).toBe(false)
-    expect(backend.calls.filter((call) => call.method === 'POST' && call.url?.endsWith('/complete'))).toHaveLength(3)
+    await vi.waitFor(() => {
+      expect(backend.calls.filter((call) => call.method === 'POST' && call.url?.endsWith('/complete'))).toHaveLength(3)
+      expect(item(q, 'restored')).toMatchObject({ percent: 99, committedBytes: bytes.length })
+    }, { timeout: 2500 })
+    expect(history.some(entry => entry.state === 'completed' || entry.percent === 100)).toBe(false)
     expect(backend.pendingCleanupCount).toBe(1)
     expect(backend.publications).toBe(1)
-    expect(backend.usedBytes).toBe(bytes.length)
-    expect(backend.reservedBytes).toBe(0)
     expect(saved.getItem('homecloud.uploads.v1.owner.42')).not.toBeNull()
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    expect(backend.calls.filter((call) => call.url?.endsWith('/complete'))).toHaveLength(3)
-    expect(backend.calls.some((call) => call.method === 'DELETE')).toBe(false)
-    // Only the explicit user action opens another bounded retry window.
-    q.resume('restored')
     await vi.waitFor(() => expect(item(q, 'restored').state).toBe('completed'), { timeout: 2500 })
+    expect(backend.calls.filter(call => call.method === 'POST' && call.url?.endsWith('/complete'))).toHaveLength(4)
     expect(backend.pendingCleanupCount).toBe(0)
     expect(backend.publications).toBe(1)
     expect(backend.usedBytes).toBe(bytes.length)
+    expect(backend.reservedBytes).toBe(0)
+    expect(backend.calls.some(call => call.method === 'DELETE')).toBe(false)
   })
 
   it('rejects reselected file after reload when sampled identity matches but unsent whole bytes changed', async () => {

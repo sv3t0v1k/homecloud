@@ -434,6 +434,80 @@ async function run() {
   app = undefined;
 
   await boot(true);
+  if (process.env.HOMECLOUD_SSD_ADMISSION_COMPARE === "1") {
+    // Compare ordinary upload requests, holding one worker at a deterministic
+    // middleware boundary so the native Linux workspace lock truly overlaps.
+    const slowBytes = Buffer.from("usual-upload-a");
+    const secondBytes = Buffer.from("usual-upload-b");
+    const slow = await create("batch-first.bin", slowBytes);
+    const service = app.get(require("../dist/uploads/ssd-uploads.service").SsdUploadsService);
+    const originalDigest = service.digest;
+    const entered = deferred();
+    const released = deferred();
+    let hold = true;
+    service.digest = async function (...args) {
+      if (hold) {
+        hold = false;
+        entered.resolve();
+        await released.promise;
+      }
+      return originalDigest.apply(this, args);
+    };
+    const uploadA = chunk(slow, slowBytes);
+    try {
+      await bounded(entered.promise, "real SSD ingress lock held by normal upload");
+      await request("POST", "/uploads/session", 503, {
+        filename: "batch-second.bin", totalSize: secondBytes.length,
+        chunkSize: secondBytes.length, expectedSha256: sha256(secondBytes),
+      });
+    } finally { released.resolve(); }
+    await uploadA;
+    service.digest = originalDigest;
+    const second = await create("batch-second.bin", secondBytes);
+    await chunk(second, secondBytes);
+    assert.notEqual(slow.uploadId, second.uploadId);
+    for (const [session, bytes] of [[slow, slowBytes], [second, secondBytes]]) {
+      const row = await sessionRow(session);
+      const entries = await query('SELECT sha256 FROM upload_chunks WHERE "sessionId"=$1', [row.id]);
+      assert.deepEqual(entries.map(row => row.sha256), [sha256(bytes)]);
+      await cancel(session);
+    }
+    record("ordinary-ssd-uploads-real-http-shared-lock", { overlappingCreate: 503, sequentialCreate: 201, verifiedDurableChunks: 2, finalization: "not qualified" });
+    const keyFolder = `${Date.now()}.${randomUUID()}`;
+    const folderFirst = await request("POST", "/files/folders", 201, { name: "work", requestKey: keyFolder });
+    // Two callers (e.g., a resumed tab and a retry) can observe the same receipt.
+    const [folderSecond, folderThird] = await Promise.all([1, 2].map(() =>
+      request("POST", "/files/folders", 201, { name: "work", requestKey: keyFolder })));
+    assert.equal(folderSecond.folderId, folderFirst.folderId);
+    assert.equal(folderThird.folderId, folderFirst.folderId);
+    await request("POST", "/files/folders", 409, { name: "different", requestKey: keyFolder });
+
+    const admissionPayload = {
+      filename: "admission.txt", totalSize: 4, chunkSize: 4,
+      expectedSha256: sha256(Buffer.from("data")), parentId: folderFirst.folderId,
+      requestKey: `${Date.now()}.${randomUUID()}`,
+    };
+    const uploadFirst = await request("POST", "/uploads/session", 201, admissionPayload);
+    await chunk(uploadFirst, Buffer.from("data"));
+    const uploadSecond = await request("POST", "/uploads/session", 201, admissionPayload);
+    assert.equal(uploadSecond.uploadId, uploadFirst.uploadId);
+    assert.equal(uploadSecond.uploadedSize, 4);
+    await request("POST", "/uploads/session", 409, { ...admissionPayload, filename: "changed.txt" });
+    assert.equal((await query("SELECT count(*)::int count FROM owner_admission_receipts"))[0].count, 2);
+    assert.equal((await query('SELECT count(*)::int count FROM folders WHERE "parentId" IS NULL AND name=$1', ["work"]))[0].count, 1);
+    assert.equal((await query("SELECT count(*)::int count FROM upload_sessions WHERE filename=$1", ["admission.txt"]))[0].count, 1);
+    await cancel(uploadFirst);
+    await request("POST", "/uploads/session", 404, admissionPayload);
+    await request("POST", "/files/folders", 410, { name: "expired", requestKey: `${Date.now()-25*60*60*1000}.${randomUUID()}` });
+    record("owner-folder-and-ssd-session-replay-real-postgres", {
+      stableFolderIds: true, stableSessionIds: true, reusedCommittedBytes: 4,
+      conflictingPayloadRejected: 409, expiredKeyRejected: 410, cancelledReplayRejected: 404,
+    });
+    evidence.success = true;
+    save();
+    console.log(JSON.stringify(evidence));
+    return;
+  }
   await chunk(legacy, legacyBytes.subarray(legacyPart), 1);
   const legacyFile = await complete(legacy);
   assert.deepEqual(

@@ -31,6 +31,8 @@ export interface UploadQueueItem {
   needsFile: boolean
   cancellationPending?: boolean
   error?: string
+  canRetry?: boolean
+  retryReason?: 'network' | 'server'
   uploadId?: string
   completedFile?: FileItem
 }
@@ -61,6 +63,7 @@ interface SavedUpload {
   lastModified?: number
   notBefore?: number
   cancellationPending?: boolean
+  ownerKey?: string
 }
 
 export interface UploadTransport {
@@ -72,6 +75,8 @@ export interface UploadTransport {
 
 interface Job {
   createKey?: string
+  ownerKey?: string
+  preparedChunkSize?: number
   createDeadline?: number
   view: UploadQueueItem
   file?: File
@@ -147,6 +152,7 @@ export class UploadQueue {
   private readonly requests = new UploadSlots(4)
   private readonly cancellationRequests = new UploadSlots(1)
   private readonly finalizers = new UploadSlots(2)
+  private readonly treeMemory = new Map<string, string>()
   private readonly ssdTransfers = new UploadSlots(1)
   private ssdBackoffUntil = 0
   private disposed = false
@@ -178,13 +184,14 @@ export class UploadQueue {
     this.publish()
   }
 
-  enqueue(files: File[], parentId?: number, start = true, destinationPath?: string): string[] {
+  enqueue(files: File[], parentId?: number, start = true, destinationPath?: string, ownerKey?: string): string[] {
     if (this.disposed) return []
     const ids = files.map((file) => {
       const id = `local-${Date.now()}-${++this.sequence}`
       const valid = Number.isSafeInteger(file.size) && file.size > 0
       this.jobs.set(id, {
         createKey: this.transport ? crypto.randomUUID() : undefined,
+        ownerKey: !this.transport && files.length === 1 ? ownerKey : undefined,
         view: { id, name: file.name, size: file.size, parentId, destinationPath, state: valid ? (start ? 'queued' : 'selected') : 'error',
           committedBytes: 0, percent: 0, needsFile: false,
           error: valid ? undefined : 'Пустые файлы пока не поддерживаются. Размер должен быть положительным.' },
@@ -198,6 +205,53 @@ export class UploadQueue {
     return ids
   }
 
+  async ownerTreeLedger() {
+    if (this.transport || typeof crypto.randomUUID !== 'function' || !crypto.subtle) return null
+    if (!(await getUploadLimits()).ownerAdmissionReplay) return null
+    const key = (digest: string) => `${this.storageKey}.tree.${digest}`
+    return {
+      get: (digest: string) => {
+        if (this.treeMemory.has(digest)) return this.treeMemory.get(digest)
+        try { return this.storage?.getItem(key(digest)) ?? undefined } catch { return undefined }
+      },
+      set: (digest: string, value: string) => {
+        try {
+          if (this.storage) {
+            this.storage.setItem(key(digest), value)
+            this.treeMemory.delete(digest)
+            return
+          }
+        } catch { /* same-page recovery still works */ }
+        this.treeMemory.set(digest, value)
+      },
+      remove: (digest: string) => {
+        this.treeMemory.delete(digest)
+        try { this.storage?.removeItem(key(digest)) } catch { /* same-page recovery still works */ }
+      },
+    }
+  }
+
+  async continueTreeFile(file: File, parentId: number | undefined, destinationPath: string | undefined, key: string) {
+    const prior = [...this.jobs.values()].find(job => job.ownerKey === key)
+    if (!prior) return this.enqueue([file], parentId, true, destinationPath, key)[0]
+    if (prior.view.needsFile) await this.reselect(prior.view.id, file)
+    else if ((prior.view.state === 'error' && prior.view.canRetry) || prior.view.state === 'paused') this.resume(prior.view.id)
+    return prior.view.id
+  }
+
+  trackTreeFile(id: string, done: () => void) {
+    const existing = this.jobs.get(id)
+    if (!existing) return
+    if (terminal(existing)) { done(); return }
+    const clean = this.subscribe(() => {
+      const current = this.jobs.get(id)
+      if (!current || terminal(current)) {
+        clean()
+        if (current) done()
+      }
+    })
+  }
+
   startAll() {
     if (this.disposed) return
     for (const job of this.jobs.values()) {
@@ -205,6 +259,12 @@ export class UploadQueue {
     }
     this.publish()
     this.pump()
+  }
+
+  retryFailed() {
+    for (const job of this.jobs.values()) {
+      if (job.view.state === 'error' && job.view.canRetry && !job.cancellationPending) this.resume(job.view.id)
+    }
   }
 
   pause(id: string) {
@@ -221,7 +281,7 @@ export class UploadQueue {
     const job = this.jobs.get(id)
     if (!job || this.disposed || terminal(job) || job.busy) return
     if (job.cancellationPending) { this.cancel(id); return }
-    if (job.creationUncertain && !this.transport) {
+    if (job.creationUncertain && !this.transport && !job.ownerKey) {
       job.view.error = 'Ответ создания сессии потерян. Найденные серверные загрузки показаны отдельно: выберите исходный файл в нужной строке. Отмените эту локальную строку.'
       this.publish()
       void this.discover().catch(() => { /* Retry is explicit; no duplicate create request. */ })
@@ -238,6 +298,8 @@ export class UploadQueue {
     job.autoRetries = 0
     job.pauseRequested = false
     job.view.error = undefined
+    job.view.canRetry = undefined
+    job.view.retryReason = undefined
     job.view.state = 'queued'
     job.verifyCommitted = Boolean(job.view.uploadId)
     // Explicit Resume opens a new bounded retry window, while retaining Retry-After.
@@ -361,8 +423,8 @@ export class UploadQueue {
       const file = job.file!
       job.view.state = 'preparing'
       this.publish()
-      let chunkSize: number | undefined
-      if (!job.view.uploadId) {
+      let chunkSize = job.preparedChunkSize
+      if (!job.view.uploadId && !chunkSize) {
         job.fingerprint = await sampleFingerprint(file)
         job.lastModified = file.lastModified
         if (this.stopped(job)) return
@@ -370,16 +432,23 @@ export class UploadQueue {
           () => this.transport ? this.transport.limits() : getUploadLimits(), job.control?.signal,
         ), job.control?.signal, 250, job.budget)
         if (this.stopped(job)) return
-        if (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes) {
+        if (!job.ownerKey && (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes)) {
           throw new Error('Размер файла превышает доступную квоту или предел загрузки.')
         }
         chunkSize = selectChunkSize(file.size, limits)
         job.storageMode = limits.storageMode ?? 'legacy'
+        if (job.ownerKey && !limits.ownerAdmissionReplay) throw new Error('Сервер больше не поддерживает безопасное продолжение этой папки.')
+        if (!this.transport && !job.ownerKey && limits.ownerAdmissionReplay && typeof crypto.randomUUID === 'function')
+          job.ownerKey = newOwnerAdmissionKey()
+        if (job.ownerKey || job.storageMode === 'ssd') job.preparedChunkSize = chunkSize
         job.concurrency = this.transport ? 1 : chunkConcurrency(file.size, limits)
         if (limits.wholeSha256Required || limits.storageMode === 'ssd') {
           await this.hashWholeFile(job)
           if (this.stopped(job)) return
         }
+      } else if (!job.view.uploadId && job.storageMode === 'ssd' && job.hashVerifiedFile !== file) {
+        await this.hashWholeFile(job)
+        if (this.stopped(job)) return
       }
       // The SSD workspace lock spans create, chunk ingress and completion.
       // Keep at most one authenticated SSD transfer active in this queue;
@@ -406,7 +475,7 @@ export class UploadQueue {
         (isUploadBusyError(error) || isUploadCapacityError(error) || !['network', 'server'].includes(error.kind))) {
         job.creationUncertain = false
       }
-      if (job.creationUncertain && !this.transport && !this.disposed) {
+      if (job.creationUncertain && !this.transport && !job.ownerKey && !this.disposed) {
         void this.discover().catch(() => { /* Resume offers discovery again without another create. */ })
       }
       if (job.cancellationPending) return
@@ -416,6 +485,7 @@ export class UploadQueue {
         return
       } else {
         job.view.state = job.file ? 'error' : 'needs-file'
+        job.view.canRetry = Boolean(job.file && this.canDelay(error) && (!job.creationUncertain || job.ownerKey))
         job.view.error = `${job.view.completedFile ? 'Файл сохранён на HDD, но сервер не подтвердил завершение финализации. ' : ''}${this.transport?.errorMessage?.(error) ?? errorMessage(error)}${job.view.uploadId && !(error instanceof ApiError && /session.*expired|сесси.*истек/i.test(error.message)) ? ' Прогресс сохранён. Нажмите «Продолжить» или отмените загрузку.' : ''}`
       }
       this.publish()
@@ -457,7 +527,7 @@ export class UploadQueue {
   }
 
   private scheduleDeferredRetry(job: Job, error: unknown): boolean {
-    if (this.transport || job.storageMode === 'legacy' || !job.file || job.creationUncertain ||
+    if (this.transport || job.storageMode === 'legacy' || !job.file || (job.creationUncertain && !job.ownerKey) ||
       (!job.view.uploadId && job.storageMode !== 'ssd') || !this.canDelay(error) ||
       (job.autoRetries ?? 0) >= MAX_DEFERRED_RETRIES) return false
     const now = Date.now()
@@ -465,11 +535,13 @@ export class UploadQueue {
     if (until - now > MAX_DEFERRED_WAIT_MS) return false
     job.autoRetries = (job.autoRetries ?? 0) + 1
     job.view.state = 'retrying'
+    job.view.retryReason = error instanceof ApiError && error.kind === 'network' ? 'network' : 'server'
     job.view.error = undefined
     job.retryTimer = window.setTimeout(() => {
       job.retryTimer = undefined
       if (this.disposed || job.pauseRequested || job.cancellationPending || terminal(job)) return
       job.view.state = 'queued'
+      job.view.retryReason = undefined
       this.publish()
       this.pump()
     }, until - now)
@@ -480,7 +552,8 @@ export class UploadQueue {
   private async transfer(job: Job, file: File, chunkSize?: number) {
     if (!job.view.uploadId) {
       if (!chunkSize) throw new Error('Не удалось определить размер части.')
-      const session = await withAdmissionRetry(() => this.requests.run(async () => {
+      const retryAdmission = job.ownerKey ? withChunkRetry : withAdmissionRetry
+      const session = await retryAdmission(() => this.requests.run(async () => {
         if (this.transport) {
           job.createDeadline ??= Date.now() + 23 * 60 * 60_000
           if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
@@ -490,6 +563,7 @@ export class UploadQueue {
           return await this.request<Session>({ method: 'POST', url: '/uploads/session',
             ...(job.createKey ? { headers: { 'Idempotency-Key': job.createKey } } : {}),
             data: { filename: file.name, totalSize: file.size, chunkSize,
+              ...(job.ownerKey ? { requestKey: job.ownerKey } : {}),
               ...(job.expectedSha256 ? { expectedSha256: job.expectedSha256 } : {}),
               ...(job.view.parentId === undefined ? {} : { parentId: job.view.parentId }) }, timeout: REQUEST_TIMEOUT_MS })
         } catch (error) {
@@ -503,9 +577,13 @@ export class UploadQueue {
       job.creationUncertain = false
       if (!this.transport) notifyStorageChanged()
       job.view.uploadId = session.uploadId
-      // Ambiguous creation responses are recovered by discovery, never replayed.
-      job.session = { ...session, filename: file.name, totalSize: file.size, chunkSize,
-        totalChunks: Math.ceil(file.size / chunkSize), uploadedSize: 0, chunks: [], parentId: job.view.parentId }
+      if (job.ownerKey && (session.uploadedSize > 0 || session.status !== 'pending')) {
+        job.session = session
+        job.verifyCommitted = true
+      } else {
+        job.session = { ...session, filename: file.name, totalSize: file.size, chunkSize,
+          totalChunks: Math.ceil(file.size / chunkSize), uploadedSize: 0, chunks: [], parentId: job.view.parentId }
+      }
       this.publish()
     }
     if (this.stopped(job)) return
@@ -736,7 +814,7 @@ export class UploadQueue {
     const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => job.view.uploadId && !terminal(job))
       .map((job) => ({ id: job.view.id, name: job.view.name, size: job.view.size, parentId: job.view.parentId,
         uploadId: job.view.uploadId!, committedBytes: job.view.committedBytes, fingerprint: job.fingerprint, expectedSha256: job.expectedSha256,
-        lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending }))
+        lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey }))
     try {
       if (saved.length) this.storage?.setItem(this.storageKey, JSON.stringify(saved))
       else this.storage?.removeItem(this.storageKey)
@@ -759,7 +837,7 @@ export class UploadQueue {
   }
 
   private restoredJob(saved: SavedUpload): Job {
-    return { view: { id: saved.id, name: saved.name, size: saved.size, parentId: saved.parentId,
+    return { ownerKey: validOwnerAdmissionKey(saved.ownerKey) ? saved.ownerKey : undefined, view: { id: saved.id, name: saved.name, size: saved.size, parentId: saved.parentId,
       uploadId: saved.uploadId, committedBytes: saved.committedBytes, percent: 0, needsFile: true,
       state: saved.cancellationPending ? 'error' : 'needs-file',
       error: saved.cancellationPending ? 'Отмена не подтверждена сервером. Нажмите «Отменить» повторно.' : undefined },
@@ -768,6 +846,12 @@ export class UploadQueue {
       cancellationPending: Boolean(saved.cancellationPending), cancelling: false, verifyCommitted: true, busy: false }
   }
 }
+
+export function validOwnerAdmissionKey(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{13}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+}
+
+export function newOwnerAdmissionKey() { return `${Date.now()}.${crypto.randomUUID()}` }
 
 function safeStorage(): Storage | null {
   try { return window.localStorage } catch { return null }

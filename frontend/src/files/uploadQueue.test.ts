@@ -168,6 +168,33 @@ describe('UploadQueue', () => {
     expect(server.chunkIndexes()).toEqual([0, 1, 1, 1, 1])
   }, 4500)
 
+  it('recovers a lost SSD create response with the same negotiated owner request key', async () => {
+    const server = fixture()
+    const original = request.getMockImplementation()!
+    let accepted: unknown
+    let admissionCalls = 0
+    const keys: unknown[] = []
+    vi.stubGlobal('crypto', { ...globalThis.crypto, randomUUID: () => '8d515c36-d0ed-42e5-b164-c0a4723393a8' })
+    request.mockImplementation(async (config) => {
+      if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd', ownerAdmissionReplay: true }
+      if (config.method === 'POST' && config.url === '/uploads/session') {
+        keys.push(config.data.requestKey)
+        if (++admissionCalls === 1) {
+          accepted = await original(config)
+          throw new ApiError('lost ACK', 'network')
+        }
+        if (typeof keys[0] !== 'string' || keys[0] !== keys[1]) throw new ApiError('missing operation key', 'validation', 422)
+        return accepted
+      }
+      return original(config)
+    })
+    const q = queue()
+    const [id] = q.enqueue([ssdFile('receipt-lost')])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'), { timeout: 3500 })
+    expect(keys).toHaveLength(2)
+    expect(server.creates()).toBe(1)
+  }, 4500)
+
   it('overlaps two finalizations with transfers while bounding both network calls and staged files', async () => {
     const server = fixture(true)
     const completions = deferred()
