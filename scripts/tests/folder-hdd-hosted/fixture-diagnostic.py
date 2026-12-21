@@ -1,25 +1,34 @@
 """Shape-constrained supplemental CI proof; never export source strings or logs."""
-import json,re,stat,sys
+import json,os,stat,sys
 from pathlib import Path
 STAGES = {"setup","actual-folder-selection","accepted-chunk-before-reload","irreversible-publish-proof-on-fixture-hdd","complete"}
-STEPS = [(15,"source"),(27,"docker-socket"),(42,"owned-ext4"),(49,"workspace-config"),
-         (72,"fixture-unit"),(74,"build-backend"),(78,"build-frontend"),(84,"extract-ui"),
-         (85,"pull-postgres"),(95,"isolated-runtime-setup"),(105,"postgres-ready"),
-         (107,"postgres-ext4"),(119,"api-start"),(121,"api-port"),(127,"api-ready"),
-         (134,"private-bootstrap"),(136,"browser")]
+import runpy
+MARKERS=runpy.run_path(str(Path(__file__).with_name("fixture-staged-runner.py")))["MARKERS"]
+SHELL_STEPS=frozenset(MARKERS.values())|{"unknown"}
 def regular(path, cap):
     try:
-        info = path.lstat()
-        if info.st_size>cap or not stat.S_ISREG(info.st_mode):
-            return b""
-        return path.read_bytes()
+        # Atomic final-component nofollow; nonblocking open never waits on
+        # a substituted fifo. Inspect and read only this descriptor.
+        fd=os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+        try:
+            info=os.fstat(fd)
+            if info.st_size>cap or not stat.S_ISREG(info.st_mode):
+                return b""
+            with os.fdopen(os.dup(fd),"rb") as stream:
+                raw=stream.read(cap+1)
+            return raw if len(raw)<=cap else b""
+        finally:
+            os.close(fd)
     except OSError:
         return b""
 def classify(root, code, before, after):
     phase, stage="unknown","unavailable"
-    m=re.fullmatch(rb"(\d{1,3}) (\d{1,3})\n",regular(root/"fixture-shell.receipt",16))
-    if m and int(m[2])==code:
-        phase=next((name for limit,name in STEPS if 0<int(m[1])<=limit),"unknown")
+    raw=regular(root/"fixture-stages.receipt",2048)
+    if raw.endswith(b"\n"):
+        names=raw.decode("ascii",errors="replace").splitlines()
+        expected=list(MARKERS.values())
+        if names and names==expected[:len(names)]:
+            phase=names[-1]
     if phase=="browser":
         try:
             report=json.loads(regular(root/"run/folder-browser-result.json",8192))
