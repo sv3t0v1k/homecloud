@@ -2,6 +2,7 @@
 
 // Browser acceptance only. Never provisions a host, fabricates a receipt,
 // changes catalogue/key configuration or invokes an update API directly.
+const { createTestFileCanary } = require('./signed-update-file-canary.cjs');
 const fs = require('node:fs');
 const dns = require('node:dns/promises');
 const os = require('node:os');
@@ -336,10 +337,14 @@ async function openUpdates(browser, plan, password, gate, report) {
   requireCheck(new URL(page.url()).origin === plan.origin, 'WRONG_ORIGIN');
   await page.getByLabel('Электронная почта', { exact: true }).fill(`hc-ui-update-${plan.fixtureId}@example.test`);
   await page.getByLabel('Пароль', { exact: true }).fill(password);
-  await Promise.all([
+  const fileProof = plan.mode === 'install' && plan.channel === 'test';
+  const [login] = await Promise.all([
+    fileProof ? page.waitForResponse(response => response.url() === `${plan.origin}${API}/auth/login` &&
+      response.request().method() === 'POST' && response.status() === 200) : null,
     page.waitForURL(`${plan.origin}/files`, { waitUntil: 'domcontentloaded' }),
     page.getByRole('button', { name: 'Войти', exact: true }).click(),
   ]);
+  const token = login ? (await envelope(login, 200)).accessToken : null;
   report.phase = 'open_updates';
   await page.getByRole('button', { name: /^Открыть аккаунт:/ }).click();
   const settings = page.getByRole('dialog', { name: 'Настройки HomeCloud' });
@@ -351,7 +356,7 @@ async function openUpdates(browser, plan, password, gate, report) {
   ]);
   const result = await envelope(check, 200);
   await waitForValue(() => observed.job, 15000, 'JOB_UNAVAILABLE');
-  return { context, page, section, result, observed };
+  return { context, page, section, result, observed, token };
 }
 
 async function verifyLabel(ui, plan, identity) {
@@ -407,6 +412,13 @@ async function main() {
 
     report.phase = 'candidate_and_queue';
     assertReady(plan, ui.result, ui.observed.job, hostState());
+    let original;
+    if (plan.channel === 'test') {
+      report.phase = 'file_canary_source';
+      original = await createTestFileCanary(plan, ui.token).seedOriginal();
+    }
+    report.phase = 'candidate_and_queue';
+    assertReady(plan, ui.result, ui.observed.job, hostState());
     await ui.section.getByRole('button', { name: `Установить ${plan.target.version}`, exact: true }).click();
     const confirmation = ui.section.getByRole('group', { name: 'Подтверждение установки', exact: true });
     await confirmation.waitFor();
@@ -443,13 +455,20 @@ async function main() {
     const updated = await openUpdates(browser, plan, password, readOnly, report);
     await verifyLabel(updated, plan, plan.target);
     requireCheck(readOnly.violations === 0 && matchesLock(hostState().installed, plan.target, plan.channel), 'WRONG_HOST_TARGET');
+    if (plan.channel === 'test') {
+      report.phase = 'file_canary_target';
+      report.files = await createTestFileCanary(plan, updated.token).verifyAfterUpdate(original);
+      requireCheck(readOnly.violations === 0 && matchesLock(hostState().installed, plan.target, plan.channel), 'WRONG_HOST_TARGET');
+    }
     report.phase = 'complete';
     report.result = 'INSTALLED_UI';
     report.target = plan.target.commit;
     report.manifestSha256 = plan.target.manifestSha256;
   } catch (error) {
     // Browser errors may include form contents. Never output them or a trace.
-    report.error = error instanceof AcceptanceError ? error.code : 'RUNNER_ERROR';
+    report.error = report.phase === 'file_canary_source' ? 'FILE_CANARY_SOURCE_FAILED'
+      : report.phase === 'file_canary_target' ? 'FILE_CANARY_TARGET_FAILED'
+      : error instanceof AcceptanceError ? error.code : 'RUNNER_ERROR';
     if (report.error === 'NO_VERIFIED_CANDIDATE') {
       report.result = 'NOT_RUN';
       process.exitCode = 77;

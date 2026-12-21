@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline signed-guest transport contracts: these tests never create application receipts or connect to a server."""
-import importlib.util, json, os, tempfile, unittest, uuid
+import importlib.util, json, os, subprocess, tempfile, unittest, uuid
 from pathlib import Path
+from shutil import copyfile
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parent
 def mod(k,f):
@@ -12,7 +13,7 @@ ENV={"GITHUB_ACTIONS":"true","CI_RUNNER_KIND":"github-hosted","RUNNER_OS":"Linux
 A='f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';B='b2'*20
 PH=[{"phase":"HOST_READY"},{"phase":"A_READY","source":A,"sourceId":SID},
     {"phase":"B_MERGED","source":A,"sourceId":SID,"target":B,"tree":o.merge.B_TREE},
-    {"phase":"UI_DONE","source":A,"sourceId":SID,"target":B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI"}]
+    {"phase":"UI_DONE","source":A,"sourceId":SID,"target":B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI","files":"STOCK_FILE_CONTINUITY_VERIFIED"}]
 class Contracts(unittest.TestCase):
  def test_dispatch(self):o.guard(ENV,MODE)
  def test_manual_guard(self):
@@ -92,6 +93,38 @@ class Contracts(unittest.TestCase):
   o.private_regular(ROOT/"guest.py",128*1024,o.GUEST_PIN)
   o.private_regular(ROOT/"merge-evidence.py",64*1024,o.MERGE_PIN)
   for name,(relative,checksum) in o.TOOL_PINS.items():o.private_regular(ROOT.parents[2]/relative,4*1024**2,checksum)
+ def test_copied_host_tools_also_pass_the_actual_guest_verifier(self):
+  self.assertEqual(set(o.TOOL_PINS),set(g.PIN))
+  with tempfile.TemporaryDirectory() as t:
+   media=Path(t)
+   for name,(relative,_) in o.TOOL_PINS.items():copyfile(ROOT.parents[2]/relative,media/name)
+   with patch.object(g,"TOOL",media):g.verify_tools()
+ def test_valid_ui_update_receipt_without_file_continuity_is_not_final_success(self):
+  without_files={k:v for k,v in PH[3].items() if k!="files"}
+  with self.assertRaisesRegex(ValueError,"positive UI proof missing"):
+   o.accepted(without_files,MODE,PH[:3],SID)
+  with self.assertRaisesRegex(ValueError,"positive UI proof missing"):
+   o.accepted(dict(PH[3],files="UNVERIFIED"),MODE,PH[:3],SID)
+ def test_only_real_stage_failures_can_name_the_safe_file_diagnostic(self):
+  for kind,count in (("FILE_CANARY_SOURCE_FAILED",0),("FILE_CANARY_TARGET_FAILED",1)):
+   row={"phase":"STOP","stage":"SIGNED_DISCOVERY_OR_UI","fileCheck":kind,"submissions":count}
+   with self.assertRaisesRegex(ValueError,kind+"; update submissions "+str(count)):
+    o.accepted(row,MODE,PH[:3],SID)
+   for bogus in (dict(row,submissions=bool(count)),dict(row,fileCheck="raw error"),dict(row,submissions=1-count)):
+    with self.assertRaisesRegex(ValueError,"malformed refusal"):
+     o.accepted(bogus,MODE,PH[:3],SID)
+   with self.assertRaisesRegex(ValueError,"malformed refusal"):
+    o.accepted(row,MODE,PH[:2],SID)
+ def test_guest_maps_closed_file_result_without_exposing_process_output(self):
+  problem={"result":"FAILED","mode":"install","channel":"test","error":"FILE_CANARY_TARGET_FAILED","submissions":1}
+  with tempfile.TemporaryDirectory() as t:
+   for body,expected in ((problem,g.FileCheckFailure),(dict(problem,submissions=True),subprocess.CalledProcessError),
+                         (dict(problem,error="unexpected error"),subprocess.CalledProcessError)):
+    error=subprocess.CalledProcessError(1,["isolated runner"],output=json.dumps(body).encode(),stderr=b"not reported")
+    with patch.object(g,"BASE",Path(t)),patch.object(g,"browser_cmd",side_effect=error),self.assertRaises(expected) as ctx:
+     g.run_browser({},"browser.cjs","fixture-dummy-password",30)
+    if expected is g.FileCheckFailure:
+     self.assertEqual((ctx.exception.kind,ctx.exception.submissions),("FILE_CANARY_TARGET_FAILED",1))
  def test_host_independently_admits_current_b(self):
   repo=Path("/fixture")
   with patch.object(o.merge,"admit",return_value=B) as admitted:

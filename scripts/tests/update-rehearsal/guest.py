@@ -25,7 +25,8 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '13d67c2fc59892e790774cd300e39bb2f6de1e0b394226091fa69bfc20397b24',
+    'browser.cjs': '13d5ae71ce69d169389418a544159efefa2752f5b660a9fde24b2d8e8fd8e63e',
+    'signed-update-file-canary.cjs': '76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
     'host-probe.py': 'aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949',
 }
@@ -42,6 +43,14 @@ FIXTURE_HOSTS_FILE = Path('/etc/hosts')
 PROBE = '/usr/local/libexec/homecloud-ui-update-status'
 REPORT = '/dev/virtio-ports/hc.status'
 STAGE = 'GUARD'
+FILE_CANARY_PASS = 'STOCK_FILE_CONTINUITY_VERIFIED'
+FILE_FAILURES = {'FILE_CANARY_SOURCE_FAILED': 0, 'FILE_CANARY_TARGET_FAILED': 1}
+
+
+class FileCheckFailure(Exception):
+    def __init__(self, kind, submissions):
+        super().__init__('stock file continuity refused')
+        self.kind, self.submissions = kind, submissions
 
 
 def require(ok, message):
@@ -662,8 +671,23 @@ def run_browser(plan, script, pwd, timeout):
     out = BASE/(script+'.json')
     out.write_text(json.dumps(plan))
     out.chmod(0o644)
-    return json.loads(browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
-                                 input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout))
+    try:
+        return json.loads(browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
+                                     input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout))
+    except sp.CalledProcessError as error:
+        # Never pass raw stdout/stderr. Sample only the two enumerated signed TEST failures.
+        if script == 'browser.cjs' and error.returncode == 1 and isinstance(error.output, bytes) and 0 < len(error.output) <= 4096:
+            try:
+                report = json.loads(error.output)
+            except (ValueError, RecursionError):
+                report = None
+            if type(report) is dict:
+                kind, submissions = report.get('error'), report.get('submissions')
+                if ((report.get('result'), report.get('channel'), report.get('mode')) == ('FAILED','test','install')
+                        and type(kind) is str and kind in FILE_FAILURES and type(submissions) is int
+                        and submissions == FILE_FAILURES[kind]):
+                    raise FileCheckFailure(kind, submissions) from None
+        raise
 
 
 def observe(p, ident, pwd):
@@ -720,11 +744,13 @@ def observe(p, ident, pwd):
     plan = {**readonly,'mode':'install','timeoutSeconds':900,
             'target':{'version':'test-'+b,'commit':b,'manifestSha256':dest},
             'sourceProof':source_proof(REF)}
-    report = run_browser(plan,'browser.cjs',pwd,1020)
+    report = run_browser(plan,'browser.cjs',pwd,1140)
     require(report.get('result') == 'INSTALLED_UI' and report.get('submissions') == 1
             and report.get('baseline') == a and report.get('target') == b
-            and report.get('manifestSha256') == dest,'UI proof incomplete')
-    emit('UI_DONE',source=a,target=b,sourceId=ident,targetId=dest,submissions=1,result='INSTALLED_UI')
+            and report.get('manifestSha256') == dest and report.get('files') == FILE_CANARY_PASS,
+            'UI or stock file continuity proof incomplete')
+    emit('UI_DONE',source=a,target=b,sourceId=ident,targetId=dest,submissions=1,
+         result='INSTALLED_UI',files=FILE_CANARY_PASS)
 
 
 def source_proof(path):
@@ -854,6 +880,11 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except FileCheckFailure as error:
+        try:
+            emit('STOP', stage='SIGNED_DISCOVERY_OR_UI', fileCheck=error.kind, submissions=error.submissions)
+        finally:
+            sys.exit(1)
     except BrowserFailure as error:
         try:
             emit('STOP', **browser_event(error))
