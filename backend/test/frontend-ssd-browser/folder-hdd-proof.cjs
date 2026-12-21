@@ -122,7 +122,7 @@ async function proveFolder(snapshot, expected) {
 const UUID = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const key = new RegExp("^\\d{13}\\." + UUID + "$");
 const session = new RegExp("^/api/v1/uploads/session/" + UUID + "(/chunk|/complete)?$");
-const listRead = new Set(["/api/v1/users/me","/api/v1/files","/api/v1/files/folders","/api/v1/files/storage-info","/api/v1/uploads/sessions","/api/v1/external-libraries"]);
+const listRead = new Set(["/api/v1/users/me","/api/v1/files","/api/v1/files/folders","/api/v1/files/storage-info","/api/v1/uploads/sessions","/api/v1/uploads/limits","/api/v1/external-libraries"]);
 const staticRead = new Set(["/favicon.svg","/icon-192.png","/icon-512.png","/apple-touch-icon.png","/manifest.webmanifest"]);
 function allowBrowserRequest({origin,url,method,resource,data,allowedNames,allowedFiles,credential}) {
   const request = new URL(url);

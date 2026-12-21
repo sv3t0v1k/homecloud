@@ -84,3 +84,11 @@ the disposable guest, with no route to real HomeCloud services. The final HDD
 walk checks the entire synthetic owner's namespace (no exclusions), and owner
 quota delta must equal the exact payload byte count; SSD session workspaces
 must be absent after completed finalization.
+
+Reviewed browser API surface for the fixture: login and token refresh write
+only auth requests; the file workspace loads current owner, folder/file
+lists and storage quota. Folder preflight and queue read upload limits;
+reload lists upload sessions and reads the selected session's receipt.
+Only synthetic folder creation, session creation, chunk and complete are
+upload writes. This scenario uses text files, never enters preview, account,
+trash, administrative screens, or gestures requiring cancellation or removal.

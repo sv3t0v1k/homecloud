@@ -58,14 +58,18 @@ test("only permitted fixture origin, assets, read and synthetic writes can reach
   });
   assert.equal(request("GET","/login",null,"document"),true);
   assert.equal(request("GET","/assets/index-A0b.js",null,"script"),true);
-  assert.equal(request("GET","/api/v1/files?parentId=7"),true);
+  for (const read of ["/api/v1/uploads/limits","/api/v1/uploads/sessions","/api/v1/uploads/session/"+id,
+    "/api/v1/users/me","/api/v1/files?parentId=7","/api/v1/files/folders","/api/v1/files/folders/7",
+    "/api/v1/files/storage-info","/api/v1/external-libraries"]) assert.equal(request("GET",read),true,read);
+  assert.equal(request("POST","/api/v1/auth/login",{email:"synthetic@example.test",password:"synthetic"}),true);
+  assert.equal(request("POST","/api/v1/auth/refresh",{refreshToken:"fixture-issued"}),true);
   assert.equal(request("POST","/api/v1/files/folders",{name:"inner",requestKey:"1797522742000."+id}),true);
   assert.equal(request("POST","/api/v1/uploads/session",{filename:"sample.txt",requestKey:"1797522742000."+id}),true);
   assert.equal(request("POST","/api/v1/uploads/session/"+id+"/chunk"),true);
   for (const [method,url,data] of [
     ["GET","https://example.test/"], ["GET","/__fixture/state"], ["GET","/api/v1/unknown"],
     ["DELETE","/api/v1/uploads/session/"+id], ["POST","/api/v1/files/folders",{name:"outside",requestKey:"1797522742000."+id}],
-    ["POST","/api/v1/uploads/session",{filename:"outside",requestKey:"1797522742000."+id}], ["POST","/api/v1/uploads/session",{filename:"sample.txt",requestKey:id}], ["POST","/api/v1/admin"],
+    ["POST","/api/v1/uploads/session",{filename:"outside",requestKey:"1797522742000."+id}], ["POST","/api/v1/uploads/session",{filename:"sample.txt",requestKey:id}], ["POST","/api/v1/admin"], ["POST","/api/v1/uploads/limits"], ["GET","/api/v1/uploads/limits/unknown"],
     ["POST","/api/v1/auth/login",{email:"other@example.test",password:"synthetic"}],
   ]) assert.equal(request(method,url,data),false,url);
 });
