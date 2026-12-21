@@ -741,6 +741,20 @@ def prepare_target(a, ident, proof):
     return b
 
 
+def install_runtime(error, plan):
+    if not INSTALL.needs_runtime(error) or plan.get('mode') not in ('install-a-only','signed-ui'):
+        return None
+    try:
+        assert_vm(plan, txt('systemd-detect-virt','--vm'), socket.gethostname(),
+                  Path('/sys/class/dmi/id/product_serial').read_text().strip())
+        require(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd',
+                'not the disposable rootful guest')
+        return INSTALL.collect_runtime(plan['host'])
+    except Exception:
+        # A diagnostic failure may not obscure the original stock refusal.
+        return None
+
+
 def main():
     global STAGE
     p = json.loads(Path('/etc/hc-fixture.json').read_bytes())
@@ -778,7 +792,13 @@ def main():
             STAGE = 'WAIT_SIGNED_A'
             expected = await_source_publication(p)
         STAGE = 'INSTALL_A'
-        ident, pwd = install_source(p,expected)
+        try:
+            ident, pwd = install_source(p,expected)
+        except INSTALL.InstallFailure as error:
+            try:
+                emit('STOP', **INSTALL.event(error, install_runtime(error, p)))
+            finally:
+                sys.exit(1)
         STAGE = 'SOURCE_UI'
         observe(p,ident,pwd)
 
@@ -786,11 +806,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except INSTALL.InstallFailure as error:
-        try:
-            emit('STOP', **INSTALL.event(error))
-        finally:
-            sys.exit(1)
     except BrowserFailure as error:
         try:
             emit('STOP', **browser_event(error))
