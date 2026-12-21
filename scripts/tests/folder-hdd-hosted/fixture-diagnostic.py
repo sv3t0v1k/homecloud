@@ -1,7 +1,7 @@
 """Shape-constrained supplemental CI proof; never export source strings or logs."""
 import json,os,stat,sys
 from pathlib import Path
-STAGES = {"setup","actual-folder-selection","accepted-chunk-before-reload","irreversible-publish-proof-on-fixture-hdd","complete"}
+STAGES = {"setup","actual-folder-selection","accepted-chunk-before-reload","irreversible-publish-proof-on-fixture-hdd","post-proof-assertions","ui-completion","complete"}
 import runpy
 MARKERS=runpy.run_path(str(Path(__file__).with_name("fixture-staged-runner.py")))["MARKERS"]
 SHELL_STEPS=frozenset(MARKERS.values())|{"unknown"}
@@ -28,6 +28,13 @@ def api_exit_receipt(path):
     if not raw.endswith(b"\n") or not raw[:-1].isdigit(): return None
     value=int(raw)
     return value if 0<=value<=255 else None
+PROOF_REASONS=frozenset({"not-started","await-transfer","await-completion-ack","proof-invalid","proof-inventory",
+    "proof-receipts","proof-ssd","proof-hdd","proof-http","proof-verified","count-shape","duplicate","route-denied",
+    "unexpected-upstream","chunk-index","confirmed-chunk-resent"})
+def valid_proof(value):
+    return value is None or (type(value) is dict and set(value)=={"reason","files","sessions","acks"}
+         and isinstance(value["reason"],str) and value["reason"] in PROOF_REASONS
+         and all(type(value[key]) is int and 0<=value[key]<=1000 for key in ("files","sessions","acks")))
 def regular(path, cap):
     try:
         # Atomic final-component nofollow; nonblocking open never waits on
@@ -45,18 +52,19 @@ def regular(path, cap):
     except OSError:
         return b""
 def classify(root, code, before, after):
-    phase, stage="unknown","unavailable"
+    phase, stage, proof="unknown","unavailable",None
     raw=regular(root/"fixture-stages.receipt",2048)
     if raw.endswith(b"\n"):
         names=raw.decode("ascii",errors="replace").splitlines()
         expected=list(MARKERS.values())
         if names and names==expected[:len(names)]:
             phase=names[-1]
-    if phase=="browser":
+    if phase in {"browser","browser-receipt"}:
         try:
             report=json.loads(regular(root/"run/folder-browser-result.json",8192))
             if isinstance(report,dict) and isinstance(report.get("stage"),str) and report["stage"] in STAGES:
                 stage=report["stage"]
+                if valid_proof(report.get("proof")): proof=report.get("proof")
         except (ValueError,TypeError):
             pass
     return {"phase":"STOP","stage":"fixture","step":phase,"browser":stage,"exit":code,
@@ -64,6 +72,6 @@ def classify(root, code, before, after):
             "api":enum_receipt(root/"run/api-verdict",API_STEPS),
             "relay":enum_receipt(root/"run/relay-verdict",RELAY_STEPS),
             "bootstrap":bootstrap_receipt(root/"run/api-bootstrap-verdict"),
-            "apiExit":api_exit_receipt(root/"run/api-exit")}
+            "apiExit":api_exit_receipt(root/"run/api-exit"),"proof":proof}
 if __name__=="__main__":
     print(json.dumps(classify(Path("/home/fixture-owner"),*(int(x) for x in sys.argv[1:])),separators=(",",":")))

@@ -23,7 +23,7 @@ jobs:
       - name: Checkout fixed reviewed candidate
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: b1567bcd7936b61264c5bd6dc76b0249296908ec
+          ref: afc68f80cd377a5db183201db08fdf1274415e85
           path: folder-candidate
           persist-credentials: false
       - name: Disposable runner prerequisites

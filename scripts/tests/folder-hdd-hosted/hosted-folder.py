@@ -17,9 +17,9 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SOURCE = "b1567bcd7936b61264c5bd6dc76b0249296908ec"
+SOURCE = "afc68f80cd377a5db183201db08fdf1274415e85"
 DIAG = runpy.run_path(str(HERE/"fixture-diagnostic.py"))
-TREE = "c94161a63b5718f6797ffd40e3abec07dbf6de4a"
+TREE = "918d316a17c1ad782b1688435cca7fb84d4daf6a"
 PINS = {
     "build-browser.py": "aca3c8aba99d5cdb814547643e5e604d603709b645e9024a5444c5f1df6d7645",
     "host-only.py": "57a1bc784df3b789d53ae6ad6eb89ec364663b534574e9a9f8c256129330cdd3",
@@ -81,15 +81,15 @@ def checked_receipt(line):
     evidence=json.loads(line)
     need(isinstance(evidence,dict), "invalid proof")
     if evidence.get("phase")=="STOP":
-        if set(evidence)=={"phase","stage","step","browser","exit","oom","api","relay","bootstrap","apiExit"}:
+        if set(evidence)=={"phase","stage","step","browser","exit","oom","api","relay","bootstrap","apiExit","proof"}:
             need(evidence["stage"]=="fixture" and evidence["step"] in DIAG["SHELL_STEPS"]
                  and evidence["browser"] in DIAG["STAGES"]|{"unavailable"}
                  and type(evidence["exit"]) is int and 1<=evidence["exit"]<=255
                  and (evidence["oom"] is None or type(evidence["oom"]) is bool)
                  and evidence["api"] in DIAG["API_STEPS"] and evidence["relay"] in DIAG["RELAY_STEPS"]
-                 and DIAG["valid_bootstrap"](evidence["bootstrap"])
+                 and DIAG["valid_bootstrap"](evidence["bootstrap"]) and DIAG["valid_proof"](evidence["proof"])
                  and (evidence["apiExit"] is None or (type(evidence["apiExit"]) is int and 0<=evidence["apiExit"]<=255)), "invalid fixture diagnostic")
-            raise ValueError(f'guest step={evidence["step"]}; browser={evidence["browser"]}; exit={evidence["exit"]}; oom={evidence["oom"]}; api={evidence["api"]}; relay={evidence["relay"]}; bootstrap={evidence["bootstrap"]}; apiExit={evidence["apiExit"]}')
+            raise ValueError(f'guest step={evidence["step"]}; browser={evidence["browser"]}; exit={evidence["exit"]}; oom={evidence["oom"]}; api={evidence["api"]}; relay={evidence["relay"]}; bootstrap={evidence["bootstrap"]}; apiExit={evidence["apiExit"]}; proof={evidence["proof"]}')
         need(set(evidence)=={"phase","stage"} and evidence["stage"] in STAGES, "invalid stop")
         raise ValueError("guest stopped at "+evidence["stage"])
     need(set(evidence)==RECEIPT and evidence["phase"]=="PASS" and evidence["source"]==SOURCE
