@@ -100,6 +100,7 @@ class RestoreSchema(unittest.TestCase):
 
     def test_owner_admission_current_and_historical_gates(self):
         self.assertEqual(self.gate(CURRENT_TABLES, current=True).returncode, 0)
+        self.assertEqual(self.gate(CURRENT_TABLES, current=True, restored_owner_catalog=True).returncode, 0)
         self.assertEqual(self.gate(EXTERNAL_DELIVERY_TABLES).returncode, 0)
         self.assertNotEqual(self.gate(EXTERNAL_DELIVERY_TABLES, current=True).returncode, 0)
         self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=EXTERNAL_DELIVERY_MIGRATIONS).returncode, 0)
@@ -115,7 +116,7 @@ class RestoreSchema(unittest.TestCase):
 
     def gate(self, tables, count=None, query_fail=False, views=(), current=False,
              migrations=None, missing_columns='', pending=False, trigger_count=6,
-             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True, owner_catalog=True):
+             catalog_failure='', inventory_count=None, viewer_empty=True, viewer_catalog=True, cover_catalog=True, ssd_filename_catalog=True, showcase_catalog=True, external_catalog=True, delivery_catalog=True, owner_catalog=True, restored_owner_catalog=False):
         source = (ROOT / 'scripts/restore.sh').read_text()
         if BASELINE:
             start = source.index('TABLE_COUNT=$(docker compose exec')
@@ -142,7 +143,10 @@ class RestoreSchema(unittest.TestCase):
                    TEST_SSD_FILENAME_CATALOG='t' if ssd_filename_catalog else 'f',
                    TEST_SHOWCASE_CATALOG='t' if showcase_catalog else 'f',
                    TEST_EXTERNAL_CATALOG=EXTERNAL_CATALOG if external_catalog else 'wrong',
-                   TEST_OWNER_ADMISSION_CATALOG='1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78' if owner_catalog else 'wrong',
+                   TEST_OWNER_ADMISSION_CATALOG=(
+                       '87d4a1982a6ff3a63bdc28191a5b385f8d72b960381dbb4df77cde8f80495f31' if restored_owner_catalog
+                       else '1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78' if owner_catalog else 'wrong'
+                   ),
                    TEST_EXTERNAL_DELIVERY_CATALOG=EXTERNAL_DELIVERY_CATALOG if delivery_catalog else 'wrong',
                    TEST_VIEWER_EMPTY='t' if viewer_empty else 'f',
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
