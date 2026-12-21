@@ -6,6 +6,7 @@ import { DataSource } from "typeorm";
 import appDataSource from "../data-source";
 import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
+import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PostgresSsdFinalizationStore } from "./ssd-finalization-store";
 
 const url = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -145,6 +146,9 @@ postgres("Public SSD cancellation guards", () => {
   }
 
   async function moveToOwnerFilenameRollbackBoundary() {
+    expect(await newestMigration()).toBe("OwnerAdmissionReceipts1792832900000");
+    await db.undoLastMigration();
+    expect((await db.query("SELECT to_regclass('owner_admission_receipts') AS receipts"))[0].receipts).toBeNull();
     expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("CreateExternalLibraries1792832700000");
@@ -153,6 +157,34 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("FinalizeOwnerSsdFilename1792832500000");
   }
+
+  it("replays live owner receipts, refuses downgrade while active, and reapplies from the previous schema after expiry", async () => {
+    const key = `${Date.now()}.${randomUUID()}`;
+    const operation = ownerAdmissionOperation(1, "folder", key, ["shared", null])!;
+    const record = () => db.transaction(async manager => {
+      await manager.query("SELECT id FROM users WHERE id=1 FOR UPDATE");
+      await recordOwnerAdmissionReceipt(manager, operation, 1);
+    });
+    const replay = () => db.transaction(async manager => {
+      await manager.query("SELECT id FROM users WHERE id=1 FOR UPDATE");
+      return findOwnerAdmissionReceipt(manager, operation);
+    });
+    await record();
+    await expect(replay()).resolves.toBe(1);
+    await expect(db.undoLastMigration()).rejects.toThrow("Cannot drop live owner admission receipts");
+    await expect(replay()).resolves.toBe(1);
+    await db.query(
+      `UPDATE owner_admission_receipts SET key=$1, "retainUntil"=clock_timestamp()-interval '1 hour' WHERE key=$2`,
+      [`${Date.now() - 26 * 60 * 60 * 1000}.${randomUUID()}`, key],
+    );
+    await db.undoLastMigration();
+    expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
+    const applied = await db.runMigrations();
+    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000"]);
+    await expect(replay()).resolves.toBeUndefined();
+    await record();
+    await expect(replay()).resolves.toBe(1);
+  });
 
   async function moveToCancellationRollbackBoundary() {
     // Exercise TypeORM's real down() sequence until cancellation is latest.
