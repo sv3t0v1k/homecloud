@@ -12,3 +12,42 @@
 .external-libraries__form label,.external-libraries__policy label{display:grid;gap:.35rem}
 .external-libraries__policy{display:grid;gap:.65rem;max-width:38rem}
 .external-libraries__policy button{justify-self:start}
+
+.external-library-shelf{display:grid;gap:.45rem;margin-block:0 .9rem;min-width:0}
+.external-library-shelf h3{margin:0;color:var(--text-secondary);font-size:.875rem}
+.external-library-shelf__rows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.5rem;list-style:none;padding:0;margin:0}
+.external-library-shelf__rows li{min-width:0}
+
+/* Authenticated libraries share the files workspace's row and control styles. */
+.library-mount {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: 0 var(--space-3);
+}
+.library-mount .file-icon { margin: 0; }
+.library-mount .file-name { display: flex; align-items: center; max-width: none; text-decoration: none; }
+.library-mount__name, .library-mount small { color: var(--text-secondary); overflow-wrap: anywhere; }
+.library-mount small { text-align: right; }
+.library-directory__hint { color: var(--text-muted); margin: var(--space-1) 0 0; font-size: 13px; }
+.library-directory .files-page-header .page-heading { min-width: 0; overflow-wrap: anywhere; }
+.library-directory .breadcrumbs li { max-width: 100%; min-width: 0; }
+.library-directory .library-crumb { background: none; border: 0; padding: 0; min-height: 44px; min-width: 0; text-align: start; overflow-wrap: anywhere; }
+.library-directory .library-directory__list th:last-child { width: 112px; }
+.library-directory .library-directory__list .file-name { overflow-wrap: anywhere; }
+.library-directory .open-object { display: inline-flex; }
+.library-row-actions { display: flex; align-items: center; justify-content: flex-end; }
+.library-pagination { margin-block: var(--space-4); }
+.library-folder-dialog { max-width: 580px; }
+.library-folder-dialog .dialog-header > div, .library-folder-dialog .dialog-body { min-width: 0; }
+.library-folder-dialog :is(.input, input[type="file"]) { min-width: 0; max-width: 100%; }
+.library-links, .library-links__existing { min-width: 0; display: grid; gap: var(--space-3); }
+.library-links__form > p, .library-folder-dialog .dialog-item-name { color: var(--text-secondary); }
+.library-links__existing { padding-top: var(--space-4); border-top: 1px solid var(--divider); }
+.library-links__existing h3, .library-links__form p { margin: 0; }
+@media (max-width: 700px) {
+  .library-directory .library-directory__list .file-meta:nth-child(2) { margin-inline-start: 30px; }
+  .library-directory .library-directory__list .file-actions { flex: 0 0 auto; }
+}

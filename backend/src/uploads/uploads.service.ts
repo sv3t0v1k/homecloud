@@ -1,3 +1,4 @@
+import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
 import { UploadThrottleException } from "./upload-rate-limit";
 import { SsdUploadsService } from "./ssd-uploads.service";
@@ -299,9 +300,16 @@ export class UploadsService {
     parentId?: number,
     expectedSha256?: string,
     access?: PublicUploadAccess,
+    ownerRequestKey?: string,
   ): Promise<UploadSessionEntity> {
-    if (!access && this.ssdUploads?.enabled)
-      return this.ssdUploads.createUploadSession(userId, filename, totalSize, chunkSize, parentId, expectedSha256);
+    if (access && ownerRequestKey !== undefined) throw new BadRequestException("Owner key is not available in a public link");
+    const operation = ownerAdmissionOperation(userId, "session", ownerRequestKey, [filename, totalSize, chunkSize, parentId ?? null, expectedSha256 ?? null]);
+    if (!access && this.ssdUploads?.enabled) {
+      const args = [userId, filename, totalSize, chunkSize, parentId, expectedSha256] as const;
+      return operation
+        ? this.ssdUploads.createUploadSession(...args, undefined, operation)
+        : this.ssdUploads.createUploadSession(...args);
+    }
     if (expectedSha256 !== undefined && !/^[0-9a-f]{64}$/.test(expectedSha256))
       throw new BadRequestException("Invalid whole SHA256");
     this.validateFilename(filename);
@@ -380,6 +388,14 @@ export class UploadsService {
         throw new ForbiddenException("User not found");
       }
 
+      const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
+      if (priorOwnerId !== undefined) {
+        const prior = await manager.findOne(UploadSessionEntity, { where: { id: priorOwnerId, userId, origin: "owner", workspaceId: LEGACY_UPLOAD_WORKSPACE_ID } });
+        if (!prior || prior.status === "aborted" || (prior.expiresAt !== null && prior.expiresAt <= new Date()))
+          throw new NotFoundException("Previously admitted upload is no longer available");
+        return prior;
+      }
+
       if (access) {
         await access.authorize(manager, parentId!, true);
         const prior = await access.replay?.(manager);
@@ -439,6 +455,7 @@ export class UploadsService {
 
       const saved = await manager.save(session);
       await access?.receipt?.(manager, saved);
+      await recordOwnerAdmissionReceipt(manager, operation, saved.id);
       return saved;
     });
 
@@ -453,7 +470,7 @@ export class UploadsService {
     } catch {
       this.logger.error("Failed to create temp dir for session");
       // Best-effort cleanup of the orphaned session row.
-      if (!access) await this.uploadSessionRepository.delete(savedSession!.id);
+      if (!access && !operation) await this.uploadSessionRepository.delete(savedSession!.id);
       throw new BadRequestException("Failed to prepare upload session");
     }
 
@@ -857,6 +874,7 @@ export class UploadsService {
       : Number.MAX_SAFE_INTEGER;
     return {
       ...(this.ssdUploads?.enabled ? { storageMode: "ssd", wholeSha256Required: true } : {}),
+      ownerAdmissionReplay: true,
       maxFileBytes,
       maxActiveBytes: this.maxTotalSize || null,
       maxChunkBytes: this.maxChunkSize,

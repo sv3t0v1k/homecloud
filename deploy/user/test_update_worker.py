@@ -38,7 +38,7 @@ class ExternalLibraryLifecycleTest(unittest.TestCase):
     def test_fixed_qualified_overlay_is_used_after_ssd(self):
         receipt = {'mode': 'on', 'override': '/etc/homecloud/upload-ssd.compose.json'}
         external = {'path': '/etc/homecloud/external-libraries.compose.json',
-                    'sha256': '1' * 64, 'backend': {}}
+                    'sha256': '1' * 64, 'backend': {}, 'ssd': receipt}
         with mock.patch.object(worker, 'qualified_external_compose', create=True, return_value=external):
             command = worker.compose_command(self.config(), 'up', upload_receipt=receipt)
         self.assertEqual(command[-5:], [
@@ -56,21 +56,75 @@ class ExternalLibraryLifecycleTest(unittest.TestCase):
                      'upload': {'mount': '/srv/buffer'}}
         raw = (worker.canonical(plan) + "\n").encode()
         signed = mock.Mock(return_value=plan)
+        capability = {'SSD_RELEASE_BASELINE_PROTOCOL': worker.SSD_RELEASE_BASELINE_PROTOCOL}
+
+        def load(_config, _lock, name, **_kwargs):
+            if name == 'preflight.py':
+                return {'qualify_external_profile': signed}
+            self.assertEqual(name, 'update-compatibility.py')
+            return capability
+
         with (mock.patch.object(worker.os.path, 'lexists', return_value=True),
               mock.patch.object(worker, 'verify_deployment_parents'),
               mock.patch.object(worker, 'verify_deployment_directory'),
-              mock.patch.object(worker, 'load_signed_module', return_value={'qualify_external_profile': signed}),
+              mock.patch.object(worker, 'load_signed_module', side_effect=load),
               mock.patch.object(worker, 'read_upload_lifecycle_inventory', return_value=(Path('/etc/homecloud'), inventory, b'inventory')),
               mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value={'mode': 'on'}),
               mock.patch.object(worker, 'read_upload_config_bytes', return_value=raw) as saved):
-            binding = worker.qualified_external_compose(self.config(), {})
-            self.assertEqual(binding['sha256'], hashlib.sha256(raw).hexdigest())
-            self.assertIn(Path('/srv/files'), signed.call_args.kwargs['protected_paths'])
-            saved.return_value = b'{}'
-            with self.assertRaisesRegex(worker.Refusal, 'current approved mount'):
-                worker.qualified_external_compose(self.config(), {})
-            with self.assertRaisesRegex(worker.Refusal, 'signed TEST'):
-                worker.qualified_external_compose(dict(self.config(), channel='release'), {})
+            for channel in ('release', 'test'):
+                with self.subTest(channel=channel):
+                    config = dict(self.config(), channel=channel)
+                    saved.return_value = raw
+                    binding = worker.qualified_external_compose(config, {})
+                    self.assertEqual(binding['sha256'], hashlib.sha256(raw).hexdigest())
+                    self.assertIn(Path('/srv/files'), signed.call_args.kwargs['protected_paths'])
+                    saved.return_value = b'{}'
+                    with self.assertRaisesRegex(worker.Refusal, 'current approved mount'):
+                        worker.qualified_external_compose(config, {})
+                    with self.assertRaisesRegex(worker.Refusal, 'runtime authority'):
+                        worker.qualified_external_compose(dict(config, runtime_env='/staged/runtime.env'), {})
+            capability.clear()
+            for channel in ('release', 'test'):
+                with self.subTest(missing_capability_in=channel):
+                    with self.assertRaisesRegex(worker.Refusal, 'clean RELEASE SSD baseline'):
+                        worker.qualified_external_compose(dict(self.config(), channel=channel), {})
+
+    def test_enrollment_cli_supports_regular_channel_without_changing_test_alias(self):
+        for command, options in (('activate-external-libraries', {}),
+                                 ('activate-external-libraries-test', {'channel': 'test'})):
+            with self.subTest(command=command), mock.patch.object(worker, 'activate_external_libraries', create=True) as activate:
+                deps = mock.Mock()
+                worker.main([command], deps)
+                activate.assert_called_once_with(deps, **options)
+
+    def test_enrollment_rejects_signed_helper_without_durable_profile_support(self):
+        manifest = {'manifest_sha256': 'c' * 64}
+        deps = mock.Mock()
+        with (mock.patch.object(worker.os, 'geteuid', return_value=0),
+              mock.patch.object(worker.sys, 'platform', 'linux'),
+              mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                                worker.SSD_LAUNCHER_PROTOCOL, create=True),
+              mock.patch.object(worker, 'load_config', return_value=dict(self.config(), channel='release')),
+              mock.patch.object(worker, 'check_ssd_setup'),
+              mock.patch.object(worker, 'acquire_operation_locks', return_value=(10, 11)),
+              mock.patch.object(worker, 'release_operation_locks'),
+              mock.patch.object(worker, 'verify_ssd_rollback_locks'),
+              mock.patch.object(worker, 'assert_no_foreign_operation'),
+              mock.patch.object(worker, 'journal_exists', return_value=False),
+              mock.patch.object(worker.os.path, 'lexists', return_value=False),
+              mock.patch.object(worker, 'load_public_key', return_value=b'fixture'),
+              mock.patch.object(worker, 'read_installed_lock', return_value=(manifest, b'fixture')),
+              mock.patch.object(worker, 'verify_local_deployment', return_value=(manifest, b'fixture')),
+              mock.patch.object(worker, 'verify_ssd_update_source_protocol'),
+              mock.patch.object(worker, 'require_bound_runtime_launcher'),
+              mock.patch.object(worker, 'load_signed_module', return_value={}),
+              mock.patch.object(worker, 'verify_recovery_runtime',
+                                side_effect=AssertionError('capture helper must be qualified first')) as runtime,
+              mock.patch.object(worker, 'write_private_file') as write):
+            with self.assertRaisesRegex(worker.Refusal, 'external library checkpoint authority'):
+                worker.activate_external_libraries(deps)
+            runtime.assert_not_called()
+            write.assert_not_called()
 
     def test_leftover_overlay_cannot_fall_back_to_no_profile(self):
         with mock.patch.object(worker.os.path, 'lexists', side_effect=[False, True]):
@@ -120,7 +174,10 @@ class ExternalLibraryLifecycleTest(unittest.TestCase):
                     'qualified_external_compose': dict(return_value=binding),
                     'check_output': dict(side_effect=issue),
                     'write_private_file': {}, 'render_release': dict(return_value=model),
-                    'load_signed_module': dict(return_value={'without_qualified_upload': mock.Mock()}),
+                    'load_signed_module': dict(return_value={
+                        'without_qualified_upload': mock.Mock(),
+                        'EXTERNAL_AUTHORITY_HANDOFF': worker.EXTERNAL_AUTHORITY_HANDOFF,
+                    }),
                     'normalize_external_compose': dict(return_value=model),
                     'lock_image_refs': dict(return_value=(backend, frontend)),
                     'compose_command': dict(return_value=['docker', 'compose', 'up']),
@@ -129,13 +186,15 @@ class ExternalLibraryLifecycleTest(unittest.TestCase):
                 from contextlib import ExitStack
                 with ExitStack() as stack:
                     stack.enter_context(mock.patch.object(worker.os, 'geteuid', return_value=0))
+                    stack.enter_context(mock.patch.object(worker, '__homecloud_ssd_launcher_protocol__',
+                                                          worker.SSD_LAUNCHER_PROTOCOL, create=True))
                     stack.enter_context(mock.patch.object(worker, 'CONFIG_PATH', root / 'update-worker.json'))
                     stack.enter_context(mock.patch.object(worker, 'BASE_DIR', root / 'updates'))
                     patched = {key: stack.enter_context(mock.patch.object(worker, key, **options))
                                for key, options in mocks.items()}
                     if running:
-                        with self.assertRaisesRegex(worker.Refusal, 'stop the verified TEST stack'):
-                            worker.activate_external_libraries_test(mock.Mock())
+                        with self.assertRaisesRegex(worker.Refusal, 'stop the verified stack'):
+                            worker.activate_external_libraries(mock.Mock(), channel='test')
                         patched['write_private_file'].assert_not_called()
                         self.assertEqual(patched['check_output'].call_count, 1)
                     else:
@@ -143,7 +202,7 @@ class ExternalLibraryLifecycleTest(unittest.TestCase):
                         patched['read_upload_config_bytes'].side_effect = lambda path, *args: (
                             b'{"services":{"backend":{}}}' if path == Path(ssd['override'])
                             else b'approval')
-                        worker.activate_external_libraries_test(mock.Mock())
+                        worker.activate_external_libraries(mock.Mock(), channel='test')
                         patched['write_private_file'].assert_called_once_with(
                             Path(binding['path']), binding['payload'], gid=worker.ROOT_GID)
                         patched['qualify_upload_runtime'].assert_called_once()
@@ -4973,6 +5032,28 @@ finally:
         with self.assertRaisesRegex(worker.Refusal, 'terminal candidate'):
             worker.select_signed_worker()
 
+    def test_unchanged_v106_launcher_dispatches_previous_qualified_worker_after_move(self):
+        previous, _, root, _ = self._ssd_launcher_fixture('CANDIDATE_ACTIVE', 'DATABASE')
+        installed_source = subprocess.check_output([
+            'git', 'show', '9f76b4b71fed2af1cb4ba562511b145e604424cf:deploy/user/update-worker.py',
+        ], cwd=Path(worker.__file__).resolve().parents[2])
+        launcher = {'__name__': 'homecloud_v106_launcher_fixture', '__file__': str(worker.WORKER_PATH)}
+        exec(compile(installed_source, launcher['__file__'], 'exec'), launcher)
+        for key in ('BASE_DIR', 'CONFIG_PATH', 'PUBLIC_KEY_PATH', 'ROOT_UID',
+                    'ROOT_GID', 'GID', 'verify_deployment_parents'):
+            launcher[key] = getattr(worker, key)
+
+        # The permanent launcher still reads the original transaction schemas,
+        # while the original signed generation (not active candidate) owns recovery.
+        descriptors = worker.acquire_operation_locks()
+        try:
+            selected, path, payload = launcher['select_signed_worker']()
+        finally:
+            worker.release_operation_locks(descriptors)
+        self.assertEqual(selected[0], previous['manifest_sha256'])
+        self.assertEqual(path, root / 'deploy/user/update-worker.py')
+        self.assertEqual(selected[1], hashlib.sha256(payload).hexdigest())
+
     def test_ssd_launcher_foreign_intent_refused(self):
         self._ssd_launcher_fixture()
         entry, _ = worker.read_checkpoint_intent()
@@ -7623,15 +7704,153 @@ class UploadComposePlanningTests(UploadLifecycleContractFixture):
         return worker.render_upload_compose_pair(
             self.worker_config, output, self.lock, self.staged, self.candidate_lock)
 
-    def test_off_pair_preserves_exact_commands(self):
+    def test_off_pair_with_published_baseline_and_no_external_capability(self):
+        for channel in ('release', 'test'):
+            with self.subTest(channel=channel):
+                self.worker_config['channel'] = self.staged['channel'] = channel
+                deps = mock.Mock()
+                with mock.patch.object(worker, 'check_output', side_effect=['{"name":"active"}', '{"name":"staged"}']) as check:
+                    first, second, receipt = self.render(deps)
+                self.assertEqual((first['name'], second['name'], receipt['mode']), ('active', 'staged', 'off'))
+                self.assertEqual(check.call_args_list, [
+                    mock.call(config, deps, worker.compose_command(config, 'config', '--format', 'json'))
+                    for config in (self.worker_config, self.staged)
+                ])
+
+    def prepare_external(self, *, candidate_protocol=None):
+        self.prepare_on()
+        self.external_plan = {'services': {'backend': {'environment': {}, 'volumes': []}}}
+        external = self.root / worker.EXTERNAL_PROFILE_NAME
+        external.write_bytes(b'{}')
+        external.chmod(0o600)
+        overlay = self.root / worker.EXTERNAL_OVERLAY_NAME
+        overlay.write_text(worker.canonical(self.external_plan) + '\n')
+        overlay.chmod(0o600)
+
+        def write_source(path, content, lock):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(0o644)
+            root = path.parents[2]
+            lock['source_files'] = {**lock['source_files'],
+                                    str(path.relative_to(root)): hashlib.sha256(content).hexdigest()}
+
+        for preflight, lock in ((self.preflight_path, self.lock),
+                                (self.candidate_preflight, self.candidate_lock)):
+            write_source(preflight, preflight.read_bytes() + (
+                '\ndef qualify_external_profile(profile, *, protected_paths=()):\n'
+                '    assert profile.is_file()\n    return ' + repr(self.external_plan) + '\n').encode(), lock)
+            write_source(preflight.parents[2] / 'deploy/user/update-compatibility.py',
+                         ('SSD_RELEASE_BASELINE_PROTOCOL = ' + repr(worker.SSD_RELEASE_BASELINE_PROTOCOL) + '\n'
+                          'def without_qualified_external(project, external):\n    return project\n'
+                          'def check_upload_compose(*args, **kwargs):\n    return {"backend": "signed-fixture"}\n').encode(),
+                         lock)
+            write_source(preflight.parents[2] / 'deploy/user/update-backup.py',
+                         ('EXTERNAL_AUTHORITY_HANDOFF = ' + repr(worker.EXTERNAL_AUTHORITY_HANDOFF) + '\n').encode(),
+                         lock)
+        protocol = candidate_protocol or worker.EXTERNAL_PROFILE_PROTOCOL
+        write_source(self.candidate_preflight.parents[2] / 'deploy/user/update-worker.py',
+                     ('EXTERNAL_PROFILE_PROTOCOL = ' + repr(protocol) + '\n').encode(), self.candidate_lock)
+        # Model only the already verified manifest handoff. The workers still
+        # hash and execute real local Python files under that exact lock.
+        for patch in (
+                mock.patch.object(worker, 'load_public_key', return_value=b'fixture'),
+                mock.patch.object(worker, 'verify_local_deployment',
+                                  side_effect=lambda config, *_: (
+                                      self.lock if config['compose_project_dir'] == self.worker_config['compose_project_dir']
+                                      else self.candidate_lock, b'fixture'))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return overlay
+
+    def test_staged_pair_uses_generation_envs_and_same_qualified_external_overlay(self):
+        overlay = self.prepare_external()
+        for channel in ('release', 'test'):
+            with self.subTest(channel=channel):
+                self.worker_config['channel'] = self.staged['channel'] = channel
+                deps = mock.Mock()
+                with mock.patch.object(worker, 'check_output', return_value='{}') as check:
+                    _, _, receipt = self.render(deps)
+                self.assertEqual(receipt, self.contract())
+                self.assertEqual(check.call_args_list, [
+                    mock.call(config, deps, worker.base_compose_command(config, upload_receipt=receipt)
+                              + ['-f', str(overlay), 'config', '--format', 'json'])
+                    for config in (self.worker_config, self.staged)
+                ])
+
+    def test_explicit_mismatched_staged_channel_is_refused_before_compose(self):
+        self.worker_config['channel'] = 'release'
+        self.staged['channel'] = 'test'
+        with mock.patch.object(worker, 'check_output', return_value='{}') as check:
+            with self.assertRaisesRegex(worker.Refusal, 'channel'):
+                self.render(mock.Mock())
+            check.assert_not_called()
+
+    def test_missing_external_overlay_fails_before_any_compose(self):
+        overlay = self.prepare_external()
+        overlay.unlink()
+        with mock.patch.object(worker, 'check_output') as check:
+            with self.assertRaises(worker.Refusal):
+                self.render(mock.Mock())
+            check.assert_not_called()
+
+    def test_candidate_with_only_historical_test_profile_protocol_is_refused(self):
+        self.prepare_external(candidate_protocol='external-libraries-v1')
+        self.worker_config['channel'] = self.staged['channel'] = 'test'
+        with mock.patch.object(worker, 'check_output', return_value='{}'):
+            with self.assertRaisesRegex(worker.Refusal, 'candidate signed worker cannot resume external libraries'):
+                worker.qualify_upload_compose_pair(self.worker_config, mock.Mock(), self.lock,
+                                                   self.staged, self.candidate_lock)
+
+    def test_pull_uses_same_qualified_staged_compose(self):
+        overlay = self.prepare_external()
+        self.worker_config['channel'] = self.staged['channel'] = 'test'
+        image = 'ghcr.io/fixture/backend@sha256:' + 'b' * 64
+        artifact = {'reference': image, 'config_digest': 'sha256:' + 'c' * 64,
+                    'platform_digest': 'sha256:' + 'd' * 64}
         deps = mock.Mock()
-        with mock.patch.object(worker, 'check_output', side_effect=['{"name":"active"}', '{"name":"staged"}']) as check:
-            first, second, receipt = self.render(deps)
-        self.assertEqual((first['name'], second['name'], receipt['mode']), ('active', 'staged', 'off'))
-        self.assertEqual(check.call_args_list, [
-            mock.call(config, deps, worker.compose_command(config, 'config', '--format', 'json'))
-            for config in (self.worker_config, self.staged)
-        ])
+        deps.run.return_value.returncode = 0
+
+        with (mock.patch.object(worker, 'check_output', return_value='{}'),
+              mock.patch.object(worker, 'runtime_qualification', return_value={'backend': artifact}),
+              mock.patch.object(worker, 'inspect_candidate_image', side_effect=[
+                  worker.Refusal('not present'),
+                  {'Os': 'linux', 'Architecture': 'amd64', 'Id': artifact['config_digest']}]),
+              mock.patch.object(worker, 'registry_image_bytes', return_value=worker.MIB),
+              mock.patch.object(worker, 'check_pull_capacity')):
+            worker.qualify_upload_compose_pair(self.worker_config, deps, self.lock,
+                                               self.staged, self.candidate_lock)
+            worker.qualify_staged_images(self.worker_config, deps, self.candidate_lock, self.staged,
+                                         {'backend': image})
+
+        deps.run.assert_called_once_with(
+            worker.base_compose_command(self.staged, upload_receipt=self.contract())
+            + ['-f', str(overlay), 'pull', 'backend'], env=worker.compose_env(self.staged), timeout=900)
+
+    def test_share_preflight_render_uses_the_same_qualified_stage(self):
+        overlay = self.prepare_external()
+        self.worker_config['channel'] = self.staged['channel'] = 'test'
+        deps = mock.Mock()
+        with mock.patch.object(worker, 'check_output', return_value='{}') as check:
+            _, _, receipt = self.render(deps)
+            check.reset_mock()
+            self.assertEqual(worker.render_staged_release(self.worker_config, deps, self.staged,
+                                                          self.candidate_lock, upload_receipt=receipt), {})
+            check.assert_called_once_with(
+                self.staged, deps, worker.base_compose_command(self.staged, upload_receipt=receipt)
+                + ['-f', str(overlay), 'config', '--format', 'json'])
+
+    def test_missing_qualified_profile_cannot_be_removed_during_staging(self):
+        overlay = self.prepare_external()
+        self.worker_config['channel'] = self.staged['channel'] = 'test'
+        with mock.patch.object(worker, 'check_output', return_value='{}') as check:
+            self.render(mock.Mock())
+            overlay.unlink()
+            (self.root / worker.EXTERNAL_PROFILE_NAME).unlink()
+            check.reset_mock()
+            with self.assertRaisesRegex(worker.Refusal, 'external library configuration changed'):
+                self.render(mock.Mock())
+            check.assert_not_called()
 
     def test_on_pair_appends_same_local_override_last(self):
         self.prepare_on()
@@ -8417,6 +8636,63 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         self.assertFalse(worker.journal_exists())
         with self.assertRaises(worker.Refusal):
             worker.assert_upload_lifecycle_off()
+
+    def external_checkpoint_files(self):
+        profile = self.root / worker.EXTERNAL_PROFILE_NAME
+        overlay = self.root / worker.EXTERNAL_OVERLAY_NAME
+        return profile, overlay
+
+    def test_existing_profile_requires_bound_capture_before_any_rollback_kit(self):
+        for path in self.external_checkpoint_files():
+            self.put(path, b'fixture')
+        with mock.patch.object(worker, 'external_compose_pair',
+                               return_value={'authority_sha256': 'e' * 64}), \
+                mock.patch.object(worker, 'compose') as compose:
+            with self.assertRaisesRegex(worker.Refusal, 'external library checkpoint authority'):
+                self.record()
+            compose.assert_not_called()
+        self.assertFalse((self.stage / worker.ROLLBACK_RUNTIME).exists())
+
+    def test_durable_external_authority_survives_cutover_and_refuses_missing_profile_and_overlay(self):
+        profile, overlay = self.external_checkpoint_files()
+        for path in (profile, overlay):
+            self.put(path, b'fixture')
+        self.capture['external_authority_sha256'] = 'e' * 64
+        self.environment['HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'] = 'e' * 64
+        self.put(self.directory / 'capture.json', self.helper['ssd_record_bytes'](self.capture))
+        intent = self.helper['ssd_capture_intent'](self.directory, self.environment, self.evidence)
+        intent_raw = self.helper['ssd_record_bytes'](intent)
+        self.put(self.directory / 'ssd-checkpoint.intent.json', intent_raw)
+        receipt_raw = self.helper['ssd_record_bytes'](dict(
+            self.receipt, intent_sha256=hashlib.sha256(intent_raw).hexdigest()))
+        self.put(self.directory / 'ssd-checkpoint.json', receipt_raw)
+        self.entry['ssd_checkpoint_sha256'] = hashlib.sha256(receipt_raw).hexdigest()
+
+        def observed(*_):
+            if not profile.exists() and not overlay.exists():
+                return None
+            return {'authority_sha256': 'e' * 64 if profile.read_bytes() == b'fixture' else 'f' * 64}
+
+        with mock.patch.object(worker, 'external_compose_pair', side_effect=observed), \
+                mock.patch.object(worker, 'compose') as compose:
+            proposed = self.prepare_forward_journal()
+            self.assertEqual(self.verify_recovery(proposed)['capture_sha256'],
+                             hashlib.sha256((self.directory / 'capture.json').read_bytes()).hexdigest())
+            self.put(profile, b'other even though overlay same')
+            with self.assertRaisesRegex(worker.Refusal, 'external library checkpoint authority'):
+                self.verify_recovery(proposed)
+            profile.unlink()
+            overlay.unlink()
+            with self.assertRaisesRegex(worker.Refusal, 'external library checkpoint authority'):
+                self.verify_recovery(proposed)
+            current = dict(proposed, step='DATABASE')
+            self.publish_recovery_journal(current)
+            with self.assertRaisesRegex(worker.Refusal, 'external library checkpoint authority'):
+                worker.inspect_ssd_rollback_binding(self.worker_config, mock.Mock(), b'key',
+                                                    current, self.descriptors, published=True,
+                                                    recovery=True, forward=True)
+            compose.assert_not_called()
+            self.assertEqual(worker.read_bundle_journal(ssd_recovery=True, dispatch_only=True), current)
 
     def test_missing_or_changed_mandatory_gate_refused(self):
         raw = self.backend_gate.read_bytes()
@@ -10174,7 +10450,7 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
             capture.assert_called_once_with(
                 self.worker_config, b'key', self.lock, self.lock,
                 self.descriptors, self.candidate, 'capture',
-                plan=plan, allow_ssd_capture=True, drain_handoff=mock.ANY)
+                plan=plan, allow_ssd_capture=True, drain_handoff=mock.ANY, expected_external=None)
             legacy.assert_not_called()
             activate.assert_not_called()
             compose.assert_not_called()
@@ -10475,7 +10751,7 @@ class UploadStageIntegrationTests(UploadLifecycleFixture):
 
         self.installed = {
             'format': 'homecloud-ci-candidate-v1',
-            'tag': 'v1.0.0',
+            'tag': 'v1.0.6',
             'commit': '1' * 40,
             'manifest_sha256': 'c' * 64,
             'repository': worker.REPOSITORY,
@@ -10484,7 +10760,7 @@ class UploadStageIntegrationTests(UploadLifecycleFixture):
 
         self.candidate = dict(
             self.installed,
-            tag='v1.0.1',
+            tag='v1.0.7',
             commit='2' * 40,
             manifest_sha256='a' * 64,
         )

@@ -11,6 +11,8 @@ export interface LibraryNavigationEntry {
   readonly name: string;
   readonly kind: "file" | "folder";
   readonly bytes: string | null;
+  readonly canPublish?: boolean;
+  readonly canUpload?: boolean;
 }
 
 export interface LibraryNavigation {
@@ -19,6 +21,7 @@ export interface LibraryNavigation {
   readonly canPublish: boolean;
   readonly entries: readonly LibraryNavigationEntry[];
   readonly nextOffset: number | null;
+  readonly openRoot?: string;
 }
 
 export async function readNavigation(
@@ -116,11 +119,32 @@ export async function readNavigationSnapshot(
       offset,
     ],
   );
+  // Use the entire set of entry points, not just the current page. A readable
+  // descendant behind an unreadable ancestor is reachable only from the index.
+  const openRoot =
+    scopeRoot === undefined &&
+    parent === null &&
+    offset === 0 &&
+    rootVisible &&
+    visibleFolders.length === 1;
+  const page = entries.slice(0, limit);
   return {
     name: library.name,
     canUpload: parent !== null && access.canUpload(parent, userId),
     canPublish: parent !== null && access.canPublish(parent, userId),
-    entries: entries.slice(0, limit),
+    entries:
+      scopeRoot === undefined
+        ? page.map((entry) =>
+            entry.kind === "folder"
+              ? {
+                  ...entry,
+                  canPublish: access.canPublish(entry.id, userId),
+                  canUpload: access.canUpload(entry.id, userId),
+                }
+              : entry,
+          )
+        : page,
     nextOffset: entries.length > limit ? offset + limit : null,
+    ...(openRoot ? { openRoot: rootKey } : {}),
   };
 }

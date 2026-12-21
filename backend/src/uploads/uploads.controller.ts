@@ -48,14 +48,10 @@ export class UploadsController {
     @Body() dto: CreateSessionDto,
   ) {
     const userId = req.user.userId;
-    const session = await this.uploadsService.createUploadSession(
-      userId,
-      dto.filename,
-      dto.totalSize,
-      dto.chunkSize,
-      dto.parentId,
-      dto.expectedSha256,
-    );
+    const args = [userId, dto.filename, dto.totalSize, dto.chunkSize, dto.parentId, dto.expectedSha256] as const;
+    const session = dto.requestKey === undefined
+      ? await this.uploadsService.createUploadSession(...args)
+      : await this.uploadsService.createUploadSession(...args, undefined, dto.requestKey);
     return this.uploadsService.toSessionMetadata(session);
   }
 

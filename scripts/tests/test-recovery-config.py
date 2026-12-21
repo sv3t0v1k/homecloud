@@ -563,6 +563,22 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, 'external library checkpoint handoff'):
             self.plan()
 
+    def test_profile_authority_is_bound_beyond_the_overlay_bytes(self):
+        self.set_mode(True)
+        overlay_key = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
+        authority_key = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
+        self.env[overlay_key], self.env[authority_key] = 'f' * 64, 'e' * 64
+        binding = {
+            'path': str(self.directory / 'external-libraries.compose.json'),
+            'ssd': self.receipt.return_value, 'sha256': self.env[overlay_key],
+            'authority_sha256': self.env[authority_key],
+        }
+        self.worker['qualified_external_compose'] = Mock(return_value=binding)
+        self.assertEqual(self.plan()['external_authority_sha256'], self.env[authority_key])
+        binding['authority_sha256'] = '1' * 64
+        with self.assertRaisesRegex(ConfigError, 'external library checkpoint handoff'):
+            self.plan()
+
     def test_unsigned_or_changed_source_refused(self):
         for name in (self.relative, self.config.USER_COMPOSE_FILES[1]):
             with self.subTest(name=name):
