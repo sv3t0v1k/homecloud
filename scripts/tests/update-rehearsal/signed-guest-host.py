@@ -8,7 +8,8 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='46405f30d0dff1eb80f1ca5fb25f34aa21b71067930e5085ea615ce6de30df4b'
+GUEST_PIN='add5400b22226753e366f3ef9929d763801a4065345efd0893a041b3e79d284e'
+COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='db5e13cd026ea6185ad266eb2e7b3b782de28fd41dfb6fa4525a8f92b1b1bd4c'
@@ -24,7 +25,7 @@ GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-c
 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
-STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
 MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui"}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
@@ -61,6 +62,15 @@ def plan(n,mode,source=None):
     return {"id":n,"host":"hc-ui-update-"+n,"mode":MODES[mode],"ssd":True,"source":source,"target":merge.B_HEAD,
             "disks":{r:str(uuid.uuid4()) for r in host.ROLES}}
 
+def stage_install_compose(p,browser,media):
+    if p["mode"]=="host-only":
+        return
+    need(p["mode"] in ("install-a-only","signed-ui"),"invalid Compose fixture mode")
+    source=browser.parent/"hc-ui-qualified-compose"
+    private_regular(source,96*1024**2,COMPOSE_SHA256)
+    shutil.copyfile(source,media/"docker-compose.bin")
+
+
 def build(d,p,browser):
     # No guest or host path, key or endpoint is configurable by the dispatching user.
     guest=HERE/"guest.py";private_regular(guest,128*1024,GUEST_PIN)
@@ -73,6 +83,7 @@ def build(d,p,browser):
         shutil.copyfile(src,media/name)
     # Copy, do not hardlink from a caller-selected location to the read-only medium.
     shutil.copyfile(browser,media/"browser.tar.gz")
+    stage_install_compose(p,browser,media)
     host.run("genisoimage","-quiet","-iso-level","3","-r","-J","-V","HCUITOOLS","-o",str(d/"tools.iso"),str(media))
     disks=p["disks"]
     for r,uid in disks.items():
