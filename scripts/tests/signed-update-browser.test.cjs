@@ -2,9 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const {
   BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady,
-  matchesTerminal, createSubmissionGate, relayLocalResponse, verifySourceProof,
+  matchesTerminal, createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject,
 } = require('./signed-update-browser.cjs');
 
 const target = { version: 'v1.0.7', commit: 'a'.repeat(40), manifestSha256: 'b'.repeat(64) };
@@ -44,12 +48,12 @@ test('requires a literal loopback origin and strict HTTPS for an update', () => 
 test('starts at exact public v1.0.6; TEST never reuses a release identity', () => {
   fails(() => validatePlan({ ...plan, baseline: { ...baseline, commit: 'c'.repeat(40) } }), 'INVALID_BASELINE');
   fails(() => validatePlan({ ...plan, baseline: { ...baseline, manifestSha256: 'c'.repeat(64) } }), 'INVALID_BASELINE');
-  fails(() => validatePlan({ ...plan, channel: 'test' }), 'INVALID_BASELINE');
+  fails(() => validatePlan({ ...plan, channel: 'test' }), 'INVALID_SOURCE_PROOF');
   fails(() => validatePlan({ ...plan, target: { ...target, version: 'v1.0.5' } }), 'INVALID_TARGET');
   fails(() => validatePlan({ ...plan, target: { ...target, manifestSha256: BASE_RELEASE } }), 'INVALID_TARGET');
   fails(() => validatePlan({ ...plan, target: null }), 'INVALID_TARGET');
-  assert.equal(validatePlan({ ...plan, channel: 'test', baseline: { ...baseline, version: 'test-' + BASE_COMMIT, manifestSha256: 'd'.repeat(64) },
-    target: { ...target, version: 'test-' + target.commit } }).channel, 'test');
+  fails(() => validatePlan({ ...plan, channel: 'test', baseline: { ...baseline, version: 'test-' + BASE_COMMIT, manifestSha256: 'd'.repeat(64) },
+    target: { ...target, version: 'test-' + target.commit } }), 'INVALID_SOURCE_PROOF');
 });
 
 test('requires the real check to report the original exact source', () => {
@@ -113,33 +117,107 @@ test('relays only original nonredirect responses from permitted local requests',
   }
 });
 
-test('admits a TEST rehearsal alias only with independent matching full Git trees', () => {
-  const baseTree = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
-  const review = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
-  const targetTree = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
-  const a = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
-  const b = '79af2f59f99102e0f010549311fd93d67426b4cc';
-  const rehearsal = { ...plan, channel: 'test',
-    baseline: { commit: a, version: 'test-' + a, manifestSha256: 'e'.repeat(64) },
-    target: { commit: b, version: 'test-' + b, manifestSha256: 'f'.repeat(64) },
-  };
-  fails(() => validatePlan(rehearsal), 'INVALID_BASELINE');
-  const sourceProof = { format: 'homecloud-ui-update-source-proof-v1', repository: '/tmp/test-readonly-repository',
-    reviewedTargetCommit: review, reviewedTargetTree: targetTree };
+const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
+const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
+const B_HEAD = '79af2f59f99102e0f010549311fd93d67426b4cc';
+const MERGE_A = 'c3'.repeat(20);
+const MERGE_B = 'b4'.repeat(20);
+const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
+const REVIEW_COMMIT = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
+const REVIEW_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
+const sourceProof = { format: 'homecloud-ui-update-merge-proof-v1', repository: '/var/lib/hc-rehearsal/reference',
+  reviewedTargetCommit: REVIEW_COMMIT, reviewedTargetTree: REVIEW_TREE };
+const rehearsal = { ...plan, channel: 'test', sourceProof,
+  baseline: { commit: MERGE_A, version: 'test-' + MERGE_A, manifestSha256: 'e'.repeat(64) },
+  target: { commit: MERGE_B, version: 'test-' + MERGE_B, manifestSha256: 'f'.repeat(64) },
+};
+const actualObjects = {
+  [BASE_COMMIT]: { tree: BASE_TREE, parents: [] },
+  [MERGE_A]: { tree: BASE_TREE, parents: [TEST_PREVIOUS, A_HEAD] },
+  [REVIEW_COMMIT]: { tree: REVIEW_TREE, parents: [] },
+  [MERGE_B]: { tree: REVIEW_TREE, parents: [MERGE_A, B_HEAD] },
+};
+
+test('TEST refuses unsigned aliases and admits only the pinned merge-proof shape and signed identities', () => {
+  for (const bad of [null, { ...sourceProof, format: 'homecloud-ui-update-source-proof-v1' },
+    { ...sourceProof, repository: '../project' }, { ...sourceProof, repository: '/tmp/../project' },
+    { ...sourceProof, repository: '/tmp/project' },
+    { ...sourceProof, reviewedTargetCommit: 'a'.repeat(40) }, { ...sourceProof, reviewedTargetTree: 'a'.repeat(40) }]) {
+    fails(() => validatePlan({ ...rehearsal, sourceProof: bad }), 'INVALID_SOURCE_PROOF');
+  }
   fails(() => validatePlan({ ...plan, sourceProof }), 'INVALID_SOURCE_PROOF');
-  fails(() => validatePlan({ ...rehearsal, sourceProof: { ...sourceProof, repository: '../project' } }), 'INVALID_SOURCE_PROOF');
-  fails(() => validatePlan({ ...rehearsal, target: null, sourceProof }), 'INVALID_SOURCE_PROOF');
-  const proofPlan = validatePlan({ ...rehearsal, sourceProof });
-  const actualTrees = { [BASE_COMMIT]: baseTree, [a]: baseTree, [review]: targetTree, [b]: targetTree };
+  fails(() => validatePlan({ ...rehearsal, target: null }), 'INVALID_TARGET');
+  fails(() => validatePlan({ ...rehearsal, baseline: { ...rehearsal.baseline, manifestSha256: BASE_RELEASE } }), 'INVALID_BASELINE');
+  fails(() => validatePlan({ ...rehearsal, mode: 'observe', origin: 'http://127.0.0.1:18443', target: null }), 'INVALID_ORIGIN');
+  assert.equal(verifySourceProof(validatePlan(plan)), null);
+});
+
+test('TEST authentic merges are linked by ordered raw parents and exact v1.0.6/reviewed trees', () => {
+  const proofPlan = validatePlan(rehearsal);
   const proof = verifySourceProof(proofPlan, (repo, commit) => {
     assert.equal(repo, sourceProof.repository);
-    return actualTrees[commit];
+    return actualObjects[commit];
   });
-  assert.deepEqual(proof, { format: 'homecloud-ui-update-verified-source-trees-v1',
-    releaseReferenceCommit: BASE_COMMIT, baselineCommit: a, baselineTree: baseTree,
-    reviewedTargetCommit: review, targetCommit: b, targetTree });
-  for (const id of [BASE_COMMIT, a, review, b]) {
-    fails(() => verifySourceProof(proofPlan, (_repo, commit) => commit === id ? 'd'.repeat(40) : actualTrees[commit]), 'SOURCE_TREE_MISMATCH');
+  assert.deepEqual(proof, { format: 'homecloud-ui-update-verified-merge-proof-v1',
+    releaseReferenceCommit: BASE_COMMIT, baselineCommit: MERGE_A, baselineTree: BASE_TREE,
+    baselineParents: [TEST_PREVIOUS, A_HEAD], reviewedTargetCommit: REVIEW_COMMIT,
+    targetCommit: MERGE_B, targetTree: REVIEW_TREE, targetParents: [MERGE_A, B_HEAD] });
+  for (const id of [BASE_COMMIT, MERGE_A, REVIEW_COMMIT, MERGE_B]) {
+    fails(() => verifySourceProof(proofPlan, (_repo, commit) => ({
+      ...actualObjects[commit], tree: commit === id ? 'd'.repeat(40) : actualObjects[commit].tree,
+    })), 'SOURCE_TREE_MISMATCH');
   }
-  assert.equal(verifySourceProof(validatePlan(plan)), null);
+  for (const [id, parents] of [[MERGE_A, [A_HEAD, TEST_PREVIOUS]], [MERGE_A, [TEST_PREVIOUS]],
+    [MERGE_A, [TEST_PREVIOUS, A_HEAD, 'a'.repeat(40)]], [MERGE_A, ['a'.repeat(40), A_HEAD]],
+    [MERGE_B, [A_HEAD, B_HEAD]], [MERGE_B, [MERGE_A, 'b'.repeat(40)]]]) {
+    fails(() => verifySourceProof(proofPlan, (_repo, commit) => ({
+      ...actualObjects[commit], parents: commit === id ? parents : actualObjects[commit].parents,
+    })), 'SOURCE_PARENTS_MISMATCH');
+  }
+});
+
+test('read-only TEST source observation verifies the actual A merge before B exists', () => {
+  const proof = { ...sourceProof, repository: '/var/lib/hc-rehearsal/reference-a' };
+  const observed = validatePlan({ ...rehearsal, sourceProof: proof, mode: 'observe', target: null });
+  fails(() => validatePlan({ ...rehearsal, mode: 'observe', target: null }), 'INVALID_SOURCE_PROOF');
+  fails(() => validatePlan({ ...rehearsal, sourceProof: proof }), 'INVALID_SOURCE_PROOF');
+  const read = (repo, commit) => {
+    assert.equal(repo, proof.repository);
+    assert.ok([MERGE_A, BASE_COMMIT].includes(commit));
+    return actualObjects[commit];
+  };
+  assert.deepEqual(verifySourceProof(observed, read), { format: 'homecloud-ui-update-verified-merge-proof-v1',
+    releaseReferenceCommit: BASE_COMMIT, baselineCommit: MERGE_A, baselineTree: BASE_TREE,
+    baselineParents: [TEST_PREVIOUS, A_HEAD] });
+  fails(() => assertSource(observed, { channel: 'test', installed: { version: 'test-' + A_HEAD, gitSha: A_HEAD } }), 'WRONG_SOURCE');
+  assert.doesNotThrow(() => assertSource(observed, { channel: 'test', installed: { version: 'test-' + MERGE_A, gitSha: MERGE_A } }));
+});
+
+test('commit object parser ignores signed continuations and message text, rejects bad parent headers', () => {
+  const user = 'Example <fixture@example.test> 1800000000 +0000';
+  const rest = `author ${user}\ncommitter ${user}\ngpgsig synthetic\n parent ${B_HEAD}\n\nparent ${B_HEAD}\n`;
+  const raw = `tree ${BASE_TREE}\nparent ${TEST_PREVIOUS}\nparent ${A_HEAD}\n${rest}`;
+  assert.deepEqual(parseCommitObject(raw), { tree: BASE_TREE, parents: [TEST_PREVIOUS, A_HEAD] });
+  for (const bad of [raw.replace(`parent ${A_HEAD}`, 'parent deadbeef'),
+    raw.replace(`committer ${user}`, `parent ${A_HEAD}`), raw.replace(`author ${user}`, `tree ${BASE_TREE}`), 'blob']) {
+    fails(() => parseCommitObject(bad), 'INVALID_COMMIT_OBJECT');
+  }
+});
+
+test('git cat-file verifies raw ordered parents even for shallow commit; noncommit rejected', t => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hc-merge-proof-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (args, input) => execFileSync('/usr/bin/git', ['-C', repo, ...args], { input, encoding: 'utf8',
+    env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.test',
+      GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.test' } }).trim();
+  git(['init', '--quiet', '--bare', '--object-format=sha1']);
+  const tree = git(['mktree'], '');
+  const one = git(['commit-tree', tree, '-m', 'fixture 1']);
+  const two = git(['commit-tree', tree, '-m', 'fixture 2']);
+  const merge = git(['commit-tree', tree, '-p', one, '-p', two, '-m', 'merge fixture']);
+  fs.writeFileSync(path.join(repo, 'shallow'), `${merge}\n`, { flag: 'wx' });
+  assert.equal(git(['rev-list', '--parents', '-1', merge]), merge);
+  assert.deepEqual(gitCommitObject(repo, merge), { tree, parents: [one, two] });
+  fails(() => gitCommitObject(repo, tree), 'INVALID_COMMIT_OBJECT');
 });

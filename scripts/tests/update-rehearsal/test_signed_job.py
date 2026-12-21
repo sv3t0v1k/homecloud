@@ -9,14 +9,21 @@ def mod(k,f):
 o=mod("o","signed-guest-host.py");b=mod("b","managed-signed-job.py");g=mod("g","guest.py")
 MODE="signed-A-to-B";SID="1"*64;TID="2"*64
 ENV={"GITHUB_ACTIONS":"true","CI_RUNNER_KIND":"github-hosted","RUNNER_OS":"Linux","RUNNER_ARCH":"X64","GITHUB_REPOSITORY":"sv3t0v1k/homecloud","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"sv3t0v1k","GITHUB_TRIGGERING_ACTOR":"sv3t0v1k","GITHUB_REF":"refs/heads/main","GITHUB_REF_PROTECTED":"true","HC_GUEST_INTENT":MODE}
-PH=[{"phase":"HOST_READY"},{"phase":"A_WINDOW"},{"phase":"A_READY","source":o.A,"sourceId":SID},{"phase":"UI_DONE","source":o.A,"sourceId":SID,"target":o.B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI"}]
+A='a1'*20;B='b2'*20
+PH=[{"phase":"HOST_READY"},{"phase":"A_WINDOW","source":A},
+    {"phase":"A_READY","source":A,"sourceId":SID},
+    {"phase":"B_MERGED","source":A,"sourceId":SID,"target":B,"tree":o.merge.B_TREE},
+    {"phase":"UI_DONE","source":A,"sourceId":SID,"target":B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI"}]
 class Contracts(unittest.TestCase):
  def test_dispatch(self):o.guard(ENV,MODE)
  def test_manual_guard(self):
   for k,v in (("HC_GUEST_INTENT","guest-preflight"),("GITHUB_REF","refs/heads/test"),("GITHUB_ACTOR","observer"),("GITHUB_TRIGGERING_ACTOR","observer"),("GITHUB_REF_PROTECTED","false"),("GITHUB_EVENT_NAME","pull_request"),("CI_RUNNER_KIND","self-hosted")):
    with self.subTest(k=k),self.assertRaises(ValueError):o.guard(dict(ENV,**{k:v}),MODE)
  def test_plan_and_derived_os_identity_agree(self):
-  p=o.plan("123456abcdef",MODE);g.assert_vm(p,"kvm",p["host"],"hc-"+p["id"]);self.assertEqual({o.A,o.B},{g.A,g.B});self.assertTrue(p["ssd"])
+  p=o.plan("123456abcdef",MODE,A);g.assert_vm(p,"kvm",p["host"],"hc-"+p["id"]);self.assertTrue(p["ssd"])
+  for mode,source in ((MODE,None),(MODE,o.merge.A_HEAD),("guest-preflight",A)):
+   with self.assertRaises(ValueError):o.plan("123456abcdef",mode,source)
+  self.assertIsNone(o.plan("123456abcdef","guest-preflight")["source"])
  def test_shell_guard(self):
   with patch.dict(os.environ,{},clear=True),self.assertRaises(ValueError):o.run(MODE)
  def test_same_vm_qemu(self):
@@ -24,10 +31,17 @@ class Contracts(unittest.TestCase):
  def test_exact_gate_order(self):
   seen=[];i=None
   for e in PH:
-   i=o.accepted(e,MODE,seen,i);seen.append(e["phase"])
+   i=o.accepted(e,MODE,seen,i);seen.append(e)
   self.assertEqual(i,SID)
  def test_no_partial_success(self):
-  for wrong,seen,i in ((PH[2],[],None),(PH[3],["HOST_READY","A_WINDOW"],None),(dict(PH[3],sourceId=TID),["HOST_READY","A_WINDOW","A_READY"],SID),(dict(PH[3],submissions=True),["HOST_READY","A_WINDOW","A_READY"],SID),(dict(PH[3],targetId=SID),["HOST_READY","A_WINDOW","A_READY"],SID),(dict(PH[3],result="INSTALLED"),["HOST_READY","A_WINDOW","A_READY"],SID),(dict(PH[0],pwd="fake"),[],None)):
+  for wrong,seen,i in ((PH[2],[],None),(PH[4],PH[:3],SID),
+                       (dict(PH[1],source=o.merge.A_HEAD),PH[:1],None),
+                       (dict(PH[2],source=B),PH[:2],None),
+                       (dict(PH[3],sourceId=TID),PH[:3],SID),(dict(PH[3],target=o.merge.B_HEAD),PH[:3],SID),
+                       (dict(PH[3],tree=o.merge.A_TREE),PH[:3],SID),(dict(PH[3],target=A),PH[:3],SID),
+                       (dict(PH[4],target='b3'*20),PH[:4],SID),(dict(PH[4],submissions=True),PH[:4],SID),
+                       (dict(PH[4],targetId=SID),PH[:4],SID),(dict(PH[4],result="INSTALLED"),PH[:4],SID),
+                       (dict(PH[0],pwd="fake"),[],None)):
    with self.subTest(wrong=wrong),self.assertRaises(ValueError):o.accepted(wrong,MODE,seen,i)
  def test_noninstall_mode_cannot_accept_update(self):
   o.accepted(PH[0],"guest-preflight",[],None)
@@ -56,7 +70,7 @@ class Contracts(unittest.TestCase):
  def test_publish_gate_must_still_be_current(self):
   with tempfile.TemporaryDirectory() as t:
    d=Path(t);(d/"exit").write_text("0");(d/"out").write_text("".join("HC_REHEARSAL "+json.dumps(e)+"\n" for e in PH)+"SIGNED_TEST_UI_VERIFIED\n")
-   for gate in ("A_WINDOW","A_READY"):
+   for gate in ("A_WINDOW","A_READY","B_MERGED"):
     with self.assertRaisesRegex(ValueError,"no longer current"):b.wait(d,MODE,gate)
  def test_cleanup_never_signals_a_reused_numeric_pid(self):
   with tempfile.TemporaryDirectory() as t:
@@ -70,11 +84,47 @@ class Contracts(unittest.TestCase):
    (d/"out").write_text("".join("HC_REHEARSAL "+json.dumps(e)+"\n" for e in PH)+"SIGNED_TEST_UI_VERIFIED\n")
    b.wait(d,MODE,"EXIT_OK")
  def test_cloud_guest_or_maintainer_cannot_select_new_authorities(self):
-  p=o.plan("123456abcdef",MODE)
+  p=o.plan("123456abcdef",MODE,A)
   self.assertEqual(set(p),{"id","host","mode","source","target","disks","ssd"})
   for s in ["publish","release.yml","permissions: write","pull_request_target","workflow_call:","secrets."]:
    self.assertNotIn(s,(ROOT.parents[2]/".github/workflows/test-signed-ui-disposable.yml").read_text())
  def test_assets_and_hashes_match_reviewer(self):
   o.private_regular(ROOT/"guest.py",128*1024,o.GUEST_PIN)
+  o.private_regular(ROOT/"merge-evidence.py",64*1024,o.MERGE_PIN)
   for name,(relative,checksum) in o.TOOL_PINS.items():o.private_regular(ROOT.parents[2]/relative,4*1024**2,checksum)
+ def test_host_independently_admits_current_b(self):
+  repo=Path("/fixture")
+  with patch.object(o.merge,"admit",return_value=B) as admitted:
+   o.live_binding(repo,A,PH[3])
+   admitted.assert_called_once_with(repo,"B",source=A,exact=B)
+  with patch.object(o.merge,"admit") as admitted,self.assertRaises(ValueError):
+   o.live_binding(repo,'a2'*20,PH[3])
+  admitted.assert_not_called()
+  with patch.object(o.merge,"test_tip",return_value=B),self.assertRaises(ValueError):
+   o.live_binding(repo,A,PH[1])
+ def test_official_a_initial_and_final_tag_are_required(self):
+  approved={"tag":"test-"+o.merge.PRE_TEST,"manifestSha256":TID}
+  valid={"tag":"test-"+A,"manifestSha256":SID}
+  with patch.object(g,"official_entry",side_effect=[approved,valid]),patch.object(g.MERGE,"test_tip",return_value=A),patch.object(g.MERGE,"pull",return_value=None),patch.object(g,"emit") as ev:
+   self.assertEqual(g.await_source_publication({"source":A}),SID)
+   ev.assert_called_once_with("A_WINDOW",source=A)
+  with patch.object(g,"official_entry",return_value=valid),patch.object(g,"emit") as ev,self.assertRaises(ValueError):
+   g.await_source_publication({"source":A})
+  ev.assert_not_called()
+ def test_worker_still_requires_signed_test_lane_fresh_manifest_and_target(self):
+  lock={"format":"homecloud-test-bundle-v1","repository":"sv3t0v1k/homecloud",
+        "channel":"test","commit":A,"tag":"test-"+A,"manifest_sha256":SID}
+  offer={"version":"test-"+B,"gitSha":B,"manifestSha256":TID}
+  c={"format":"homecloud-release-candidate-v1","channel":"test","installedManifestSha256":SID,
+     "expiresAt":1100,"status":"available","available":offer}
+  proof={"installed":lock,"candidate":c,"receipt":None}
+  self.assertEqual(g.read_offer(proof,SID,1000,A,B),TID)
+  self.assertIsNone(g.read_offer(proof,SID,1100,A,B))
+  for altered in (dict(c,channel="release"),dict(c,installedManifestSha256=TID),
+                  dict(c,available=dict(offer,gitSha=o.merge.B_HEAD)),dict(c,available=dict(offer,manifestSha256=SID))):
+   with self.assertRaises(ValueError):g.read_offer(dict(proof,candidate=altered),SID,1000,A,B)
+  with self.assertRaises(ValueError):g.read_offer(dict(proof,installed=dict(lock,channel="release")),SID,1000,A,B)
+ def test_early_b_publication_does_not_yield_b_merge_gate(self):
+  with patch.object(g.MERGE,"new_repo"),patch.object(g.MERGE,"admit",return_value=B),patch.object(g,"fetch_reviewed_refs"),patch.object(g.MERGE,"fetch_tree"),patch.object(g.MERGE,"merge_parents"),patch.object(g.MERGE,"git"),patch.object(g,"freeze_reference"),patch.object(g,"official_entry",return_value={"tag":"test-"+B,"manifestSha256":TID}),self.assertRaisesRegex(ValueError,"published early"):
+   g.prepare_target(A,SID,lambda:{})
 if __name__=="__main__":unittest.main(verbosity=2)

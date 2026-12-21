@@ -2,8 +2,7 @@
 // A's acceptance gate is strictly read-only apart from normal owner sign-in.
 const fs = require('node:fs');
 const { chromium } = require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE);
-const { relayLocalResponse, assertSource } = require('./browser.cjs');
-const A = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
+const { relayLocalResponse, assertSource, validatePlan, verifySourceProof, assertLabSource } = require('./browser.cjs');
 const origin = 'https://127.0.0.1:8443';
 const checkRoute = '/api/v1/updates';
 const statusRoute = '/api/v1/updates/installations/current';
@@ -16,10 +15,13 @@ async function unpack(response) {
 }
 async function main() {
   check(process.argv.length === 3 && process.getuid() !== 0);
-  const p = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-  check(p.origin === origin && p.channel === 'test' && /^[a-f0-9]{12}$/.test(p.fixtureId)
-    && p.baseline.commit === A && p.baseline.version === 'test-' + A
-    && /^[a-f0-9]{64}$/.test(p.baseline.manifestSha256));
+  const raw = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  check(raw && Object.keys(raw).every(key => ['origin','fixtureId','channel','baseline','sourceProof'].includes(key)));
+  const p = validatePlan({ ...raw, mode:'observe' });
+  check(p.origin === origin && p.channel === 'test' && p.target === null);
+  const A = p.baseline.commit;
+  verifySourceProof(p);
+  assertLabSource(p);
   const password = fs.readFileSync(0,'utf8').replace(/\r?\n$/, '');
   check(!/[\r\n]/.test(password) && password.length >= 12 && password.length <= 72);
   const executablePath = process.env.HOMECLOUD_CHROMIUM_BIN;
@@ -58,10 +60,11 @@ async function main() {
     const result = await unpack(response);
     assertSource(p,result);
     check(result.status === 'current' && (await unpack(await job)).status === 'NO_JOB');
-    await section.getByText('Установленная версия: test-'+A+' ('+A.slice(0,7)+').',{exact:true}).waitFor();
+    await section.getByText('Установленная версия: '+p.baseline.version+' ('+A.slice(0,7)+').',{exact:true}).waitFor();
     await section.getByText('Канал: test.',{exact:true}).waitFor();
     await section.getByText('Новой проверенной сборки нет.',{exact:true}).waitFor();
     check(await section.getByRole('button',{name:/^Установить /}).count() === 0 && !blockedUpdate);
+    assertLabSource(p);
     process.stdout.write(JSON.stringify({result:'SOURCE_UI_VERIFIED',source:A,submissions:0})+'\n');
   } finally { await b.close(); }
 }
