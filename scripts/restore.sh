@@ -713,8 +713,12 @@ THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'
 ELSE 'incomplete' END FROM evidence;
 OWNER_ADMISSION_SQL
           )") || die "Owner admission receipt catalog check failed"
-          [ "$OWNER_ADMISSION_CATALOG" = "1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78" ] \
-            || die "Owner admission receipt catalog differs from confirmed schema"
+          # PostgreSQL 16 pg_dump/pg_restore deparses the same kind CHECK
+          # with per-element varchar casts instead of a whole-array cast.
+          case "$OWNER_ADMISSION_CATALOG" in
+            1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78|87d4a1982a6ff3a63bdc28191a5b385f8d72b960381dbb4df77cde8f80495f31) ;;
+            *) die "Owner admission receipt catalog differs from confirmed schema" ;;
+          esac
         fi
 
         if [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] ||
