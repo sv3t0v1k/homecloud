@@ -8,11 +8,11 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='add5400b22226753e366f3ef9929d763801a4065345efd0893a041b3e79d284e'
+GUEST_PIN='1fd5930ad7b24bbbb262eca4d692b7f93529613900b4be3ac16752af8639fff0'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
-DIAGNOSTICS_PIN='db5e13cd026ea6185ad266eb2e7b3b782de28fd41dfb6fa4525a8f92b1b1bd4c'
+DIAGNOSTICS_PIN='160d4b86e718dc5858276ebfabe20ac69b7651383a4aa821b5359e70d0bb3d1c'
 MERGE_PIN='945f6550c7953be165e88962f7c0ebd49c6fe64ac0aff0a58681e8ba56160a47'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
@@ -150,9 +150,21 @@ def accepted(x,mode,seen,source_id):
             need(type(phase) is str and type(kind) is str and phase in BROWSER_PHASES
                  and (kind in BROWSER_KINDS or phase in BROWSER_SPECIFIC.get(kind,())),"malformed refusal")
             raise ValueError(f"guest stopped at BROWSER_SETUP {phase}: {kind}")
-        if set(x)=={"phase","stage","installPhase","kind"} and x.get("stage")=="INSTALL_A":
+        fields={"phase","stage","installPhase","kind"}
+        if x.get("stage")=="INSTALL_A" and fields<=x.keys():
             stage,kind=x["installPhase"],x["kind"]
             need(mode!="guest-preflight" and diagnostics.accept(stage,kind),"malformed refusal")
+            if diagnostics.needs_runtime(diagnostics.InstallFailure(stage,kind)):
+                earlier=["HOST_READY"]+(["A_WINDOW"] if mode=="signed-A-to-B" else [])
+                need([row["phase"] for row in seen]==earlier and
+                     set(x) in (fields|{"compose"},fields|{"compose","runtime"}) and
+                     ("runtime" not in x or type(x["runtime"]) is dict),"malformed refusal")
+                try:summary=diagnostics.runtime_summary(x["compose"],x.get("runtime"))
+                except ValueError:raise ValueError("malformed refusal") from None
+                reason=f"guest stopped at INSTALL_A {stage}: {kind.removeprefix('INSTALLER_')}; {summary}"
+                need(len(reason)<=120,"malformed refusal")
+                raise ValueError(reason)
+            need(set(x)==fields,"malformed refusal")
             raise ValueError(f"guest stopped at INSTALL_A {stage}: {kind}")
         need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
         raise ValueError("guest stopped at "+x["stage"])
