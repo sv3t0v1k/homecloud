@@ -70,9 +70,15 @@ def check_release(text):
         raise ValueError("missing signed OCI role")
     if '"$role" --reference "$image"' not in body or 'production-images.lock.json' not in body:
         raise ValueError("release support image differs from signed reference")
-    if text.index("      - name: " + name) >= text.index(
-            "- name: Install checksum-pinned publication tools"):
-        raise ValueError("signed OCI gate runs too late")
+    scan = text.index("release-publication-environment.sh qualify")
+    provenance = text.index("      - name: " + name)
+    login = text.index("docker/login-action", scan)
+    if not scan < provenance < login:
+        raise ValueError("signed OCI gate must use qualified gh before registry writes")
+    if 'test "$(command -v gh)" = "$RUNNER_TEMP/homecloud-publication/bin/gh"' not in body:
+        raise ValueError("qualified gh path not bound for support OCI verification")
+    if "publication-check release-environment" not in body:
+        raise ValueError("qualified tool evidence not revalidated before use")
     caller = text.split("\n  ci:", 1)[1].split("\n  images:", 1)[0]
     if "      packages: read" not in caller or "      attestations: read" not in caller:
         raise ValueError("release qualification lacks attestation read permission")

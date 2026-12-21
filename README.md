@@ -41,11 +41,11 @@
 
 Для первой установки на чистый сервер **Linux x86_64** изучите [требования и параметры установщика](docs/updates/user-installer-phase2.md). Понадобятся Git, Docker с Compose, Python 3, OpenSSL и права администратора.
 
-Следующие команды используют [стабильный выпуск 1.0.0](https://github.com/sv3t0v1k/homecloud/releases/tag/v1.0.0).
+Замените `vX.Y.Z` на тег [последнего стабильного выпуска](https://github.com/sv3t0v1k/homecloud/releases/latest), включая начальную букву `v`. Не берите тег из общего списка: там есть и неопубликованные кандидаты.
 
 ```bash
-git clone --branch v1.0.0 --depth 1 https://github.com/sv3t0v1k/homecloud.git
-cd homecloud
+git clone --branch vX.Y.Z --depth 1 https://github.com/sv3t0v1k/homecloud.git &&
+cd homecloud &&
 sudo ./deploy/user/install.sh
 ```
 
@@ -62,6 +62,7 @@ sudo ./deploy/user/install.sh
 | Администрирование | [Первый администратор](docs/runbooks/admin-bootstrap.md) · [Эксплуатация](docs/runbooks/operations-runbook.md) |
 | Сохранность данных | [Резервное копирование и восстановление](docs/runbooks/backup-and-restore.md) · [Управление секретами](docs/security/secret-lifecycle.md) |
 | Разработка | [Веб-интерфейс на React](frontend/) · [Сервер на NestJS](backend/) · [Архитектура развёртывания](docs/architecture/production-topology.md) |
+| Внешние библиотеки (эксперимент TEST) | [Ограничения и настройка на стенде](docs/runbooks/external-libraries.md) |
 | История проекта | [План развития](docs/ROADMAP.md) · [Изменения](CHANGELOG.md) · [Технический справочник на момент выпуска 1.0.0](https://github.com/sv3t0v1k/homecloud/blob/v1.0.0/README.md#api-reference) |
 
 HomeCloud распространяется по [лицензии MIT](LICENSE).

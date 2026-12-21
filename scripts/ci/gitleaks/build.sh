@@ -15,7 +15,7 @@ mkdir -m 700 "$DEST"
 
 DEST="$(cd "$DEST" && pwd -P)"
 
-export GOTOOLCHAIN=go1.27.4
+export GOTOOLCHAIN=go1.27.5
 export GOENV=off
 export GOWORK=off
 export GOFLAGS=
@@ -56,7 +56,7 @@ digest() {
   fi
 }
 
-test "$(go env GOVERSION)" = "go1.27.4"
+test "$(go env GOVERSION)" = "go1.27.5"
 
 test "$(digest "$HERE/go.mod")" = \
   "$(lock_value go_mod_sha256)"

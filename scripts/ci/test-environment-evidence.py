@@ -249,10 +249,11 @@ class EvidenceTests(unittest.TestCase):
         images_end = release.index('  draft:\n', images_start)
         images = release[images_start:images_end]
         self.assertIn('Install checksum-pinned publication tools', images)
-        self.assertIn('PUBLICATION_TOOLS_STATIC_PASS', images)
-        self.assertIn('scan-environment.sh', images)
-        self.assertIn('release-images-static none', images)
-        scan = images.index('scan-environment.sh')
+        shared = (root / 'scripts/ci/release-publication-environment.sh').read_text()
+        self.assertIn('PUBLICATION_TOOLS_STATIC_PASS', shared)
+        self.assertIn('scan-environment.sh', shared)
+        self.assertIn('release-images-static none', shared)
+        scan = images.index('release-publication-environment.sh qualify')
         login = images.index('docker/login-action')
         registry_login = images.index('skopeo login')
         self.assertLess(scan, login)
@@ -607,9 +608,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn('install-npm.py', images)
         self.assertNotIn('actions/setup-node', images)
 
+        shared = (root / 'scripts/ci/release-publication-environment.sh').read_text()
+        self.assertIn('minimize-publication.py remove', shared)
+        self.assertIn('scan-environment.sh', shared)
         self.assertLess(
-            images.index('minimize-publication.py remove'),
-            images.index('scan-environment.sh'),
+            images.index('release-publication-environment.sh minimize'),
+            images.index('release-publication-environment.sh qualify'),
         )
 
         self.assertLess(

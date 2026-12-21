@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ViewerSession } from './viewerSession'
 import {
-  createBufferedPdfDocument,
   createPdfDocument,
   MAX_PDF_BYTES,
   MAX_PDF_PAGES,
@@ -91,22 +90,6 @@ describe('PDF viewer runtime', () => {
     vi.clearAllTimers()
     vi.useRealTimers()
     vi.unstubAllGlobals()
-  })
-
-  it('uses only supplied bytes with the same dedicated worker and restrictions', async () => {
-    const data = new TextEncoder().encode('%PDF-1.7')
-    const handle = createBufferedPdfDocument(data)
-    await handle.ready
-    const args = mocks.getDocument.mock.calls[0][0]
-    expect(args).toMatchObject({
-      data, disableRange: true, withCredentials: false,
-      enableXfa: false, useWasm: false, disableWorkerRendering: true,
-    })
-    expect(args).not.toHaveProperty('url')
-    expect(args).not.toHaveProperty('range')
-    handle.close()
-    await flush()
-    expect(mocks.terminate).toHaveBeenCalledOnce()
   })
 
   it('uses a dedicated same-origin parser and range loading', async () => {

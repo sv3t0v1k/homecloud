@@ -16,7 +16,7 @@ test ! -L "$DEST"
 mkdir -m 700 "$DEST"
 DEST="$(cd "$DEST" && pwd -P)"
 
-export GOTOOLCHAIN=go1.27.4
+export GOTOOLCHAIN=go1.27.5
 export GOENV=off
 export GOWORK=off
 export GOFLAGS=
@@ -152,7 +152,7 @@ cat "$DEST/output/runc-elf.txt"
 grep -Fx 'runc version 1.5.2' \
   "$DEST/output/runc-version.txt"
 
-grep -Fx 'libseccomp: 2.6.1' \
+grep -Fx 'libseccomp: 2.6.2' \
   "$DEST/output/runc-version.txt"
 
 if grep -q 'INTERP' "$DEST/output/runc-program-headers.txt"; then

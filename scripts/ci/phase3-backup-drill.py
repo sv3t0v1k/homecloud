@@ -14,7 +14,7 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = 'ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:4a1bd431c00b35835f90460ca4769717fad5840dee58f40060bc3f78097c9fc1'
+IMAGE = 'ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:de0b85b24ab4e04babcfd59660a3ded467a69c574da3c4dadf7f1ced5acd6643'
 BACKUP_ID = '20261103_000000_1234abcd'
 DB_USER = 'hc_dr'
 DB_NAME = 'hc_dr'
