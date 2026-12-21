@@ -8,7 +8,7 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 A="4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9"
 B="79af2f59f99102e0f010549311fd93d67426b4cc"
-GUEST_PIN="26c0a45137bfb7ef0c99fd39bd534ad96be6d303d21d2cc43e6204718571ec2f"
+GUEST_PIN="c3553d515bdeea28a12b9a59e35879ee66e4c4c11e87400e33c084799226828c"
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
@@ -23,11 +23,29 @@ libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 li
 STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","INSTALL_A","SOURCE_UI","SIGNED_DISCOVERY_OR_UI"}
 MODES={"guest-preflight":"host-only","signed-A-to-B":"signed-ui"}
 
+BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
+               "NSS_DB_CREATE","LOOPBACK_CERT","LOOPBACK_HTTPS","NSS_TRUST","CHROMIUM_PROBE",
+               "CHROMIUM_LAUNCH","CHROMIUM_CONTEXT","HTTPS_RELAY","HTTPS_BODY","CHROMIUM_CLEANUP",
+               "LOOPBACK_CLEANUP","NSS_CLEANUP"}
+BROWSER_KINDS={"COMMAND_FAILED","TIMEOUT","MISSING_FILE","PERMISSION_DENIED","IO_ERROR","ASSERTION_FAILED","UNEXPECTED"}
+BROWSER_SPECIFIC={"SANDBOX_REFUSED":"CHROMIUM_LAUNCH","MISSING_RUNTIME":"CHROMIUM_LAUNCH",
+                  "TLS_REJECTED":"HTTPS_RELAY","RESPONSE_MISMATCH":"HTTPS_BODY"}
+
 def need(x,message):
     if not x: raise ValueError(message)
 
 def guard(env,intent):
     need(intent in MODES,"explicit approved mode required")
+    if env.get("GITHUB_EVENT_NAME")=="pull_request":
+        basic={"GITHUB_ACTIONS":"true","CI_RUNNER_KIND":"github-hosted","RUNNER_OS":"Linux","RUNNER_ARCH":"X64",
+               "GITHUB_REPOSITORY":"sv3t0v1k/homecloud","CI_HEAD_REPO":"sv3t0v1k/homecloud",
+               "GITHUB_ACTOR":"sv3t0v1k","GITHUB_TRIGGERING_ACTOR":"sv3t0v1k","GITHUB_BASE_REF":"main",
+               "GITHUB_HEAD_REF":"work/hc-ui-browser-preflight","CI_EVENT_ACTION":"labeled",
+               "CI_EVENT_LABEL":"hc-run-browser-preflight","HC_GUEST_INTENT":"guest-preflight"}
+        need(intent=="guest-preflight" and all(env.get(k)==v for k,v in basic.items())
+             and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge",env.get("GITHUB_REF","")),
+             "unapproved PR; no guest")
+        return
     # Only an owner dispatch on the protected main workflow may ever install even a fixture.
     need(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_ACTOR")=="sv3t0v1k"
          and env.get("GITHUB_TRIGGERING_ACTOR","sv3t0v1k")=="sv3t0v1k","owner dispatch only")
@@ -99,6 +117,11 @@ def accepted(x,mode,seen,source_id):
     phases=["HOST_READY"]+(["A_WINDOW","A_READY","UI_DONE"] if mode=="signed-A-to-B" else [])
     name=x.get("phase")
     if name=="STOP":
+        if set(x)=={"phase","stage","browserPhase","kind"} and x.get("stage")=="BROWSER_SETUP":
+            phase,kind=x["browserPhase"],x["kind"]
+            need(type(phase) is str and type(kind) is str and phase in BROWSER_PHASES
+                 and (kind in BROWSER_KINDS or BROWSER_SPECIFIC.get(kind)==phase),"malformed refusal")
+            raise ValueError(f"guest stopped at BROWSER_SETUP {phase}: {kind}")
         need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
         raise ValueError("guest stopped at "+x["stage"])
     need(len(seen)<len(phases) and name==phases[len(seen)],"out-of-order guest evidence")

@@ -1,0 +1,58 @@
+name: HomeCloud browser diagnostic guest only
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+    paths:
+      - ".github/workflows/test-browser-guest-diagnostic.yml"
+permissions:
+  contents: read
+jobs:
+  browser-preflight:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.actor == 'sv3t0v1k' && github.triggering_actor == 'sv3t0v1k' &&
+      github.event.label.name == 'hc-run-browser-preflight' &&
+      github.repository == 'sv3t0v1k/homecloud' &&
+      github.event.pull_request.head.repo.full_name == 'sv3t0v1k/homecloud' &&
+      github.base_ref == 'main' && github.head_ref == 'work/hc-ui-browser-preflight'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    concurrency:
+      group: hc-disposable-browser-preflight
+      cancel-in-progress: false
+    env:
+      HC_GUEST_INTENT: guest-preflight
+      CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      CI_EVENT_ACTION: ${{ github.event.action }}
+      CI_EVENT_LABEL: ${{ github.event.label.name }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm exact checkout and refusal checks
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          printf 'CI_RUNNER_KIND=github-hosted\n' >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -c /dev/kvm
+          python3 -IB scripts/tests/update-rehearsal/test_host_only.py
+          python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
+          python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
+          python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py
+      - name: Prepare the same pinned isolated browser fixture
+        run: |
+          set -euo pipefail
+          sudo apt-get -q update
+          sudo apt-get -qy --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils ovmf e2fsprogs ubuntu-keyring acl libslirp0 genisoimage
+          test -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+          test -r /usr/share/OVMF/OVMF_CODE_4M.fd
+          test -r /usr/share/OVMF/OVMF_VARS_4M.fd
+          sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
+          python3 -IB scripts/tests/update-rehearsal/build-browser.py "$RUNNER_TEMP/hc-ui-browser.tar.gz"
+      - name: Browser preflight ONLY (no installer or update)
+        run: python3 -IB scripts/tests/update-rehearsal/signed-guest-host.py guest-preflight
