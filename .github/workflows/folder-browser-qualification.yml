@@ -1,0 +1,45 @@
+name: HomeCloud disposable folder HDD qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  folder:
+    if: >-
+      github.actor == 'sv3t0v1k' && github.triggering_actor == 'sv3t0v1k' &&
+      github.repository == 'sv3t0v1k/homecloud' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    concurrency:
+      group: hc-single-disposable-folder-hdd
+      cancel-in-progress: false
+    steps:
+      - name: Checkout protected wrapper
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Checkout fixed reviewed candidate
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 91d76441603d1c2d4ac3c7500f8972a840b67ad0
+          path: folder-candidate
+          persist-credentials: false
+      - name: Disposable runner prerequisites
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          echo "RUNNER_ENVIRONMENT=$KIND" >> "$GITHUB_ENV"
+          test -c /dev/kvm
+          sudo apt-get -q update
+          sudo apt-get -qy --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils ovmf e2fsprogs ubuntu-keyring acl libslirp0 genisoimage
+          test -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+          sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
+      - name: Run exact candidate on disposable KVM guest
+        run: |
+          set -euo pipefail
+          python3 -IB scripts/tests/folder-hdd-hosted/hosted-folder.py folder-candidate "$RUNNER_TEMP/folder-browser-proof.json"
+          python3 -m json.tool "$RUNNER_TEMP/folder-browser-proof.json" >> "$GITHUB_STEP_SUMMARY"
