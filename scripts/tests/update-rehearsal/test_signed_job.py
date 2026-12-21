@@ -53,6 +53,16 @@ class Contracts(unittest.TestCase):
   with tempfile.TemporaryDirectory() as t:
    d=Path(t);(d/"out").write_text("HC_REHEARSAL "+json.dumps(PH[0])+"\nSTOP: guest stopped at INSTALL_A\n");(d/"exit").write_text("1")
    with self.assertRaisesRegex(ValueError,"INSTALL_A"):b.wait(d,MODE,"HOST_READY")
+ def test_publish_gate_must_still_be_current(self):
+  with tempfile.TemporaryDirectory() as t:
+   d=Path(t);(d/"exit").write_text("0");(d/"out").write_text("".join("HC_REHEARSAL "+json.dumps(e)+"\n" for e in PH)+"SIGNED_TEST_UI_VERIFIED\n")
+   for gate in ("A_WINDOW","A_READY"):
+    with self.assertRaisesRegex(ValueError,"no longer current"):b.wait(d,MODE,gate)
+ def test_cleanup_never_signals_a_reused_numeric_pid(self):
+  with tempfile.TemporaryDirectory() as t:
+   d=Path(t);(d/"identity").write_text(json.dumps({"pid":123,"start":"1","token":"x"}))
+   with patch.object(b.os,"pidfd_open",return_value=53),patch.object(b,"child_matches",return_value=False),patch.object(b.signal,"pidfd_send_signal") as send,patch.object(b.os,"close") as close:
+    b.cleanup(d);send.assert_not_called();close.assert_called_once_with(53)
  def test_final_gate_requires_final_proof_and_clean_exit(self):
   with tempfile.TemporaryDirectory() as t:
    d=Path(t);(d/"exit").write_text("0");(d/"out").write_text("SIGNED_TEST_UI_VERIFIED\n")

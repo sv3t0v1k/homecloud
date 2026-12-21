@@ -89,6 +89,10 @@ def wait(d,mode,goal):
             raise ValueError(last[-1] if last else "guest exited before required gate")
         for obj in rows:
             if obj["phase"]==goal:
+                if goal in ("A_WINDOW","A_READY"):
+                    ck(rows[-1]["phase"]==goal and not (d/"exit").exists(),"publication gate is no longer current")
+                    ident=json.loads((d/"identity").read_text())
+                    ck(child_matches(d,ident["pid"],ident["token"]),"publication gate has no live supervisor")
                 print("Verified guest evidence: "+json.dumps(obj,separators=(",",":")),flush=True);return
         if (d/"exit").is_file():
             success=(d/"exit").read_text()=="0"
@@ -108,12 +112,18 @@ def cleanup(d):
     trusted(d)
     if not (d/"identity").exists() or (d/"exit").exists():return
     x=json.loads((d/"identity").read_text())
-    if child_matches(d,x["pid"],x["token"]):
-        os.kill(x["pid"],signal.SIGTERM)
+    # Hold a kernel reference before checking identity: a reused numeric PID must never receive SIGTERM.
+    try:fd=os.pidfd_open(x["pid"],0)
+    except ProcessLookupError:return
+    try:
+        if not child_matches(d,x["pid"],x["token"]):return
+        try:signal.pidfd_send_signal(fd,signal.SIGTERM)
+        except ProcessLookupError:return
         for _ in range(30):
             if (d/"exit").exists() or not alive(x["pid"],x["start"]):return
             time.sleep(1)
         raise ValueError("supervisor cleanup deferred to GitHub runner teardown")
+    finally:os.close(fd)
 
 def entry(argv):
     ck(len(argv) in (2,3),"invalid invocation")
