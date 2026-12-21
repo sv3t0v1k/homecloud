@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 MERGE = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('merge-evidence.py'))))
+INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install-a-diagnostics.py'))))
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
@@ -48,7 +49,7 @@ def validate_plan(p):
     require(set(p) == {'id', 'host', 'mode', 'source', 'target', 'disks', 'ssd'}, 'plan schema')
     require(type(p['id']) is str and re.fullmatch(r'[0-9a-f]{12}', p['id'])
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
-    require(p['mode'] in ('host-only', 'signed-ui') and type(p['ssd']) is bool, 'mode')
+    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only') and type(p['ssd']) is bool, 'mode')
     require(p['target'] == MERGE.B_HEAD and
             (p['source'] is None if p['mode'] == 'host-only' else MERGE.actual_sha(p['source'])),
             'wrong fixed PR pair or actual source merge')
@@ -499,45 +500,89 @@ def await_source_publication(p):
     raise ValueError('official A unavailable')
 
 
+def checked_guest_memory(raw):
+    wanted = {'MemTotal':7*1024**3, 'MemAvailable':2*1024**3}
+    seen = {}
+    for line in raw.splitlines():
+        m = re.fullmatch(r'(MemTotal|MemAvailable):\s+([0-9]+)\s+kB', line)
+        if m:
+            require(m[1] not in seen,'duplicate guest memory counter')
+            seen[m[1]] = int(m[2])*1024
+    require(set(seen)==set(wanted),'guest memory counters unavailable')
+    if not all(seen[k]>=v for k,v in wanted.items()):
+        raise INSTALL.InstallFailure('GUEST_MEMORY','MEMORY_INSUFFICIENT')
+
+
+def already_published_source(p):
+    require(p['mode']=='install-a-only','already-published A is not a publication window')
+    e = official_entry()
+    require(e['tag']=='test-'+p['source'] and MERGE.test_tip(Path(REF_A))==p['source']
+            and MERGE.pull('B') is None,
+            'exact published A or current protected TEST is unavailable')
+    return e['manifestSha256']
+
+
 def install_source(p, expected):
-    from pexpect import EOF, spawn
+    with INSTALL.phase('GUEST_MEMORY'):
+        checked_guest_memory(Path('/proc/meminfo').read_text())
     root = Path('/opt')/p['host']
-    root.mkdir(mode=0o755)
     repo = root/'repo'
     def bootstrap(*args):
         return json.loads(cmd('/usr/bin/python3','-I','-B',str(TOOL/'bootstrap.py'),*args,timeout=420))
-    info = bootstrap('fetch','--latest-test','--dest',str(repo))
-    require(info == bootstrap('verify-local','--channel','test','--repo-dir',str(repo)),
-            'source not verifiable')
-    lock = json.loads((repo/'.homecloud-release/release-lock.json').read_bytes())
-    ident = source_id(info,lock,p['source'])
-    require(ident == expected,'official A changed between discovery and fetch')
-    cfg = BASE/'answers.json'
-    cfg.touch(mode=0o600,exist_ok=False)
-    cfg.write_text(json.dumps(answers(p,info['images'])))
-    args = [str(repo/'deploy/user/install.sh'),'--root',str(root),'--name',p['host'],
-            '--channel','test','--defaults','--answers',str(cfg)]
-    if p['ssd']:
-        args += ['--enable-upload-ssd',mountpoint('upload'),p['disks']['upload'],
-                 device_serial(p,'upload'),str(10*1024**3),'10000']
-    pwd = 'Hc1!' + secrets.token_urlsafe(27)
-    terminal = spawn('/bin/sh',args,encoding='utf-8',timeout=1200,echo=False,
-                     env={'HOME':'/root','PATH':'/usr/sbin:/usr/bin:/sbin:/bin','TERM':'dumb','LANG':'C.UTF-8'})
-    terminal.logfile = None
+    with INSTALL.phase('FETCH'):
+        root.mkdir(mode=0o755)
+        info = bootstrap('fetch','--latest-test','--dest',str(repo))
+    with INSTALL.phase('VERIFY_LOCAL'):
+        require(info == bootstrap('verify-local','--channel','test','--repo-dir',str(repo)),
+                'source not verifiable')
+    with INSTALL.phase('SIGNATURE_LOCK'):
+        lock = json.loads((repo/'.homecloud-release/release-lock.json').read_bytes())
+        ident = source_id(info,lock,p['source'])
+        require(ident == expected,'official A changed between discovery and fetch')
+    with INSTALL.phase('ANSWERS'):
+        cfg = BASE/'answers.json'
+        cfg.touch(mode=0o600,exist_ok=False)
+        cfg.write_text(json.dumps(answers(p,info['images'])))
+        args = [str(repo/'deploy/user/install.sh'),'--root',str(root),'--name',p['host'],
+                '--channel','test','--defaults','--answers',str(cfg)]
+        if p['ssd']:
+            args += ['--enable-upload-ssd',mountpoint('upload'),p['disks']['upload'],
+                     device_serial(p,'upload'),str(10*1024**3),'10000']
+        pwd = 'Hc1!' + secrets.token_urlsafe(27)
+    capture = INSTALL.Capture()
+    with INSTALL.phase('PTY_START',capture):
+        from pexpect import EOF, spawn
+        terminal = spawn('/bin/sh',args,encoding='utf-8',timeout=1200,echo=False,
+                         env={'HOME':'/root','PATH':'/usr/sbin:/usr/bin:/sbin:/bin','TERM':'dumb','LANG':'C.UTF-8'})
+        terminal.logfile = None
+        terminal.logfile_read = capture
+    failed = True
     try:
-        for prompt, answer in [('Email администратора:',p['host']+'@example.test'),
-                               ('Имя администратора [Administrator]:','Fixture'),
-                               ('New administrator password:',pwd),('Repeat administrator password:',pwd)]:
-            terminal.expect_exact(prompt)
-            terminal.sendline(answer)
-        terminal.expect(EOF)
-        terminal.close()
-        require(terminal.exitstatus == 0,'stock installer failed')
+        prompts = [
+            ('PROMPT_EMAIL','Email администратора:',p['host']+'@example.test'),
+            ('PROMPT_NAME','Имя администратора [Administrator]:','Fixture'),
+            ('PROMPT_PASSWORD','New administrator password:',pwd),
+            ('PROMPT_REPEAT','Repeat administrator password:',pwd),
+        ]
+        for stage,prompt,answer in prompts:
+            with INSTALL.phase(stage,capture):
+                terminal.expect_exact(prompt)
+                terminal.sendline(answer)
+        with INSTALL.phase('INSTALLER_EXIT',capture):
+            terminal.expect(EOF)
+            terminal.close()
+            require(terminal.exitstatus == 0,'stock installer failed')
+        failed = False
     finally:
-        if terminal.isalive():
-            terminal.close(force=True)
-    for unit in ('homecloud-user-update.path','homecloud-user-update-archive.timer'):
-        require(txt('systemctl','is-active',unit) == 'active','worker not armed')
+        try:
+            with INSTALL.phase('INSTALLER_EXIT',capture):
+                if terminal.isalive():terminal.close(force=True)
+        except INSTALL.InstallFailure:
+            if not failed:raise
+    for stage,unit in (('WORKER_PATH','homecloud-user-update.path'),
+                       ('WORKER_ARCHIVE_TIMER','homecloud-user-update-archive.timer')):
+        with INSTALL.phase(stage,capture):
+            require(txt('systemctl','is-active',unit) == 'active','worker not armed')
     return ident, pwd
 
 
@@ -581,6 +626,9 @@ def observe(p, ident, pwd):
             and read_current(proof(),ident,time.time(),a),'A source UI and host did not agree')
     require(MERGE.test_tip(Path(REF_A)) == a and MERGE.pull('B') is None,
             'B merged or canonical TEST moved before A_READY')
+    if p['mode'] == 'install-a-only':
+        emit('A_INSTALL_VERIFIED',source=a,sourceId=ident)
+        return
     emit('A_READY',source=a,sourceId=ident)
     STAGE = 'WAIT_MERGED_B'
     b = prepare_target(a, ident, proof)
@@ -680,14 +728,18 @@ def main():
         mount_private_disk(p,key)
     STAGE = 'BROWSER_SETUP'
     setup_browser()
-    if p['mode'] == 'signed-ui':
+    if p['mode'] != 'host-only':
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
         prepare_source(p['source'])
     emit('HOST_READY')
-    if p['mode'] == 'signed-ui':
-        STAGE = 'WAIT_SIGNED_A'
-        expected = await_source_publication(p)
+    if p['mode'] != 'host-only':
+        if p['mode'] == 'install-a-only':
+            STAGE = 'PUBLISHED_A'
+            expected = already_published_source(p)
+        else:
+            STAGE = 'WAIT_SIGNED_A'
+            expected = await_source_publication(p)
         STAGE = 'INSTALL_A'
         ident, pwd = install_source(p,expected)
         STAGE = 'SOURCE_UI'
@@ -697,6 +749,11 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except INSTALL.InstallFailure as error:
+        try:
+            emit('STOP', **INSTALL.event(error))
+        finally:
+            sys.exit(1)
     except BrowserFailure as error:
         try:
             emit('STOP', **browser_event(error))
