@@ -7,6 +7,7 @@ const path = require("node:path");
 const { randomBytes, createHash } = require("node:crypto");
 const { allowBrowserRequest } = require("./folder-hdd-proof.cjs");
 const { observeUpstream } = require("./folder-upstream.cjs");
+const { proofClock } = require("./folder-proof-clock.cjs");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const work = fs.realpathSync(process.env.HOMECLOUD_BROWSER_WORKDIR ?? ".");
@@ -37,6 +38,7 @@ const seen = { mkdir:[], admission:[], retry:[], complete:[] };
 const proofReasons=new Set(["proof-invalid","proof-inventory","proof-receipts","proof-ssd","proof-hdd"]);
 report.proof={reason:"not-started",files:0,sessions:0,acks:0};
 report.upstream=null;
+report.timing=null;
 function fault(code) { return Object.assign(Error("Sealed folder fixture assertion"),{fixtureReason:code}); }
 
 let chromiumBrowser, faultError, midway, targetSession, acceptedIndex, resuming=false, dropChunks=false;
@@ -242,11 +244,30 @@ async function run() {
   dropChunks=false;
   await input.setInputFiles(root);
   report.stage="irreversible-publish-proof-on-fixture-hdd";
-  const proof = await waitFor("all files durably committed and cleaned", 240_000, async () => {
+  const finishClock=proofClock();
+  let proof;
+  for(;;) {
+    if(faultError)throw faultError;
+    Object.assign(report.timing??={chunks:0},finishClock.evaluate());
+    if(report.timing.stop!=="none")throw fault("proof-budget");
+    const result=await sampleProof();
+    if(result) {proof=result;break;}
+    await delay(1000);
+  }
+  async function sampleProof() {
     const current = await state();
     for(const n of [current.files,current.sessions.length,seen.complete.length])
       if(!Number.isSafeInteger(n)||n<0||n>1000)throw fault("count-shape");
     Object.assign(report.proof,{files:current.files,sessions:current.sessions.length,acks:seen.complete.length});
+    let chunks=0;
+    for(const session of current.sessions) {
+      if(!Number.isSafeInteger(session.uploadedCount)||session.uploadedCount<0||session.uploadedCount>1000)
+        throw fault("count-shape");
+      chunks+=session.uploadedCount;
+    }
+    if(chunks>1000)throw fault("count-shape");
+    Object.assign(report.timing,finishClock.observe(current.files,current.sessions.length,chunks),{chunks});
+    if(report.timing.stop!=="none")throw fault("proof-budget");
     if (current.files > manifest.files.length || current.sessions.length > manifest.files.length)
       throw fault("duplicate");
     if (current.files !== manifest.files.length || current.sessions.length !== manifest.files.length) {
@@ -255,9 +276,14 @@ async function run() {
     if(seen.complete.length < 2 || !lostCompletion) {
       report.proof.reason="await-completion-ack"; return false;
     }
-    try { const result=await ctl("folder-proof",{ownerId:account.id,...manifest}); report.proof.reason="proof-verified"; return result; }
+    let result;
+    try { result=await ctl("folder-proof",{ownerId:account.id,...manifest}); }
     catch(error) { report.proof.reason=error.fixtureReason??"proof-http"; return false; }
-  });
+    // A long HTTP proof request cannot turn an already expired budget into PASS.
+    Object.assign(report.timing,finishClock.evaluate());
+    if(report.timing.stop!=="none")throw fault("proof-budget");
+    report.proof.reason="proof-verified"; return result;
+  }
   report.stage="post-proof-assertions";
   assert.equal(proof.files,manifest.files.length);
   assert.equal(proof.folders,manifest.dirs.length);

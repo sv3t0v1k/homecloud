@@ -131,3 +131,25 @@ test("upstream observation counts only exact native ACK and preserves real trans
     assert.throws(()=>upstreamVerdict("root-mkdir",601));
   } finally {await new Promise(resolve=>active.close(resolve));}
 });
+
+test("bounded proof tracks durable advance, detects silent stalls, and caps continuous progress",()=>{
+  const {proofClock,HARD_MS,QUIET_MS}=require("./folder-proof-clock.cjs");
+  const assert=require("node:assert/strict");
+  let time=0;
+  let clock=proofClock(()=>time);
+  clock.observe(0,1,1);
+  time=QUIET_MS-1; assert.equal(clock.observe(0,1,1).stop,"none");
+  time=QUIET_MS; assert.equal(clock.observe(0,0,0).stop,"no-progress");
+  clock=proofClock(()=>time);
+  clock.observe(0,1,1);
+  time+=QUIET_MS-1; assert.equal(clock.observe(0,1,2).quietSec,0);
+  time+=QUIET_MS; assert.equal(clock.observe(0,1,2).stop,"no-progress");
+  clock=proofClock(()=>time);
+  const started=time;
+  for(let n=1;n<9;n++){time=started+n*100000;assert.equal(clock.observe(n,n,n).stop,"none");}
+  time=started+HARD_MS;
+  assert.equal(clock.observe(9,9,9).stop,"deadline");
+  assert.throws(()=>clock.observe(9,9,NaN));
+  time--;
+  assert.throws(()=>clock.evaluate());
+});
