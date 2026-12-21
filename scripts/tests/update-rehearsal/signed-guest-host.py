@@ -13,7 +13,7 @@ COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='6d251d357ca7e253e5cfcb08238a8a85ef895e8daeeef50bb37d715fbf2a6ec3'
+MERGE_PIN='285d8e623cf6ac827f06de069c078d65f5b3f9aca2903763f7c2977af8aa5ac3'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
@@ -304,15 +304,12 @@ def run(intent):
         if intent!="guest-preflight":
             repo=d/"verified-github-commits"
             merge.new_repo(repo)
-            try:
-                if intent==merge.OBSERVE_INTENT:
-                    source,_=merge.admit_published_pair(repo)
-                else:
-                    source=merge.admit(repo,"A",exact=merge.PUBLISHED_A)
-                if intent=="signed-A-to-B":
-                    need(merge.pull("B") is None,"approved B already merged before A")
-            except merge.Pending:
-                raise ValueError("approved merged A or open B evidence unavailable before guest launch") from None
+            if intent==merge.OBSERVE_INTENT:
+                source,_=merge.admit_published_pair(repo,prelaunch=True)
+            else:
+                source=merge.admit(repo,"A",exact=merge.PUBLISHED_A,prelaunch=True)
+            if intent=="signed-A-to-B":
+                need(merge.pull_before_guest("B",merged=False) is None,"approved B already merged before A")
         print("HC_REHEARSAL preparing verified disposable media",flush=True)
         host.image(d);build(d,plan(n,intent,source),browser)
         p=subprocess.Popen(command(d,n,intent),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

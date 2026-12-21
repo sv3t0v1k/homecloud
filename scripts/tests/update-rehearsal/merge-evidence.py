@@ -4,6 +4,8 @@ import json
 import re
 import ssl
 import subprocess
+import time
+from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -51,8 +53,32 @@ SAFE_ENV = {'HOME': '/nonexistent', 'PATH': '/usr/bin:/bin', 'LANG': 'C',
             'GIT_ALLOW_PROTOCOL': 'https'}
 
 
+HTTP_RETRY = {403: 'HTTP_403', 429: 'HTTP_429', **dict.fromkeys((500, 502, 503, 504), 'HTTP_5XX')}
+PULL_TIMEOUT = 15
+
+
 class Pending(OSError):
-    """Retryable transport or an approved PR still open; nothing was admitted."""
+    """Closed diagnostic only: transport or an approved PR still open."""
+
+    def __init__(self, role, kind, retry_after=0):
+        require(role in PULLS and kind in (*HTTP_RETRY.values(), 'TRANSPORT', 'STILL_OPEN'),
+                'invalid pending PR evidence')
+        super().__init__(f'PR_EVIDENCE {role} {kind}')
+        self.kind, self.retry_after = kind, retry_after
+
+
+def response_wait(headers):
+    # For this endpoint GitHub supplies Retry-After seconds or a primary reset epoch.
+    # Never emit header values or take another route to get around a wait.
+    if headers is None:
+        return 0
+
+    def number(key):
+        value = headers.get(key, '').strip()
+        return int(value) if re.fullmatch(r'[0-9]{1,14}', value) else 0
+
+    reset = number('X-RateLimit-Reset') if headers.get('X-RateLimit-Remaining') == '0' else 0
+    return max(0, number('Retry-After'), reset - time.time())
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -120,20 +146,51 @@ def pull(role):
                                    'Cache-Control': 'no-cache'})
     opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
     try:
-        with opener.open(request, timeout=15) as result:
+        with opener.open(request, timeout=PULL_TIMEOUT) as result:
             require(result.geturl() == url and result.status == 200 and
                     result.headers.get_content_type() == 'application/json', 'noncanonical GitHub PR response')
             raw = result.read(256 * 1024 + 1)
     except HTTPError as error:
-        if error.code in (403, 429, 500, 502, 503, 504):
-            raise Pending('GitHub PR evidence temporarily unavailable') from None
-        raise ValueError('canonical GitHub PR evidence refused') from None
-    except (TimeoutError, URLError) as error:
-        if isinstance(getattr(error, 'reason', None), ssl.SSLCertVerificationError):
+        try:
+            if error.code in HTTP_RETRY:
+                raise Pending(role, HTTP_RETRY[error.code], response_wait(error.headers)) from None
+            raise ValueError('canonical GitHub PR evidence refused') from None
+        finally:
+            error.close()
+    except (TimeoutError, ConnectionError, IncompleteRead, URLError, ssl.SSLCertVerificationError) as error:
+        if isinstance(getattr(error, 'reason', error), ssl.SSLCertVerificationError):
             raise ValueError('GitHub PR peer verification refused') from None
-        raise Pending('GitHub PR evidence temporarily unavailable') from None
+        raise Pending(role, 'TRANSPORT') from None
     require(len(raw) <= 256 * 1024, 'oversize GitHub PR evidence')
     return parse_pull(role, json.loads(raw, object_pairs_hook=no_duplicates))
+
+
+def require_merged(role, actual):
+    if actual is None:
+        raise Pending(role, 'STILL_OPEN')
+    return actual
+
+
+def pull_before_guest(role, *, merged):
+    # Only the fixed public PR GET is retried, within a fraction of HOST_READY.
+    # Git object and protected TEST evidence below always run independently.
+    deadline = time.monotonic() + 300
+    for attempt, delay in enumerate((5, 15, 45, None), 1):
+        try:
+            actual = pull(role)
+            return require_merged(role, actual) if merged else actual
+        except Pending as error:
+            reason = f'{error}; attempts {attempt}'
+            if delay is None:
+                raise ValueError(reason) from None
+            if error.kind in ('HTTP_403', 'HTTP_429'):
+                delay = max(delay, 60 * 2**(attempt-1))
+            delay = max(delay, error.retry_after)
+            if time.monotonic() + delay + PULL_TIMEOUT > deadline:
+                raise ValueError(reason + '; retry budget') from None
+            time.sleep(delay)
+            if time.monotonic() + PULL_TIMEOUT > deadline:
+                raise ValueError(reason + '; retry budget') from None
 
 
 def git(repo, *args, timeout=60):
@@ -187,20 +244,16 @@ def verify_current(repo, role, actual, source=None):
     return actual
 
 
-def admit(repo, role, source=None, exact=None):
-    actual = pull(role)
-    if actual is None:
-        raise Pending('approved GitHub PR is not merged')
+def admit(repo, role, source=None, exact=None, *, prelaunch=False):
+    actual = pull_before_guest(role, merged=True) if prelaunch else require_merged(role, pull(role))
     require(exact is None or actual == exact, 'canonical PR merge does not match the observed evidence')
     return verify_current(repo, role, actual, source)
 
 
-def admit_published_pair(repo):
+def admit_published_pair(repo, *, prelaunch=False):
     """For observation only: authenticate historic A without making it current."""
-    actual = pull('A')
-    if actual is None:
-        raise Pending('approved historic A merge is unavailable')
+    actual = pull_before_guest('A', merged=True) if prelaunch else require_merged('A', pull('A'))
     require(actual == PUBLISHED_A, 'historic A merge differs from the fixed source')
     fetch_tree(repo, actual, A_TREE)
     merge_parents(git(repo, 'cat-file', '-p', actual), A_TREE, (PRE_TEST, A_HEAD))
-    return actual, admit(repo, 'B', source=actual, exact=PUBLISHED_B)
+    return actual, admit(repo, 'B', source=actual, exact=PUBLISHED_B, prelaunch=prelaunch)
