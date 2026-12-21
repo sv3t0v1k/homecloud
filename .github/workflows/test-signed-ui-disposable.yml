@@ -3,12 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       intent:
-        description: "Preflight only, or explicitly wait for signed TEST A -> B (one browser submission)"
+        description: "Browser preflight, install only existing signed TEST A, or signed TEST A -> B"
         required: true
         default: guest-preflight
         type: choice
         options:
           - guest-preflight
+          - guest-install-a
           - signed-A-to-B
 permissions:
   contents: read
@@ -19,7 +20,7 @@ jobs:
       github.triggering_actor == 'sv3t0v1k' && github.repository == 'sv3t0v1k/homecloud' &&
       github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: 270
+    timeout-minutes: ${{ inputs.intent == 'guest-install-a' && 100 || 270 }}
     concurrency:
       group: hc-single-disposable-signed-update
       cancel-in-progress: false
@@ -43,6 +44,8 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_host_only.py
           python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
           python3 -IB scripts/tests/update-rehearsal/test_merge_evidence.py
+          python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
+          python3 -IB scripts/tests/update-rehearsal/test_install_a_resume.py
           python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
           python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
@@ -61,6 +64,9 @@ jobs:
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py launch "$HC_GUEST_INTENT"
       - name: HOST_READY (browser and independent Linux services)
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" HOST_READY
+      - name: A_INSTALL_VERIFIED (already signed A only, no B or update)
+        if: inputs.intent == 'guest-install-a'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_INSTALL_VERIFIED
       - name: A_WINDOW (guest waiting for official A)
         if: inputs.intent == 'signed-A-to-B'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_WINDOW

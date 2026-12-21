@@ -8,7 +8,10 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='1b27628707be88ab5b3d3b70a13ef3dccfe4208147eff9fb855e32cbd27cf8fa'
+GUEST_PIN='46405f30d0dff1eb80f1ca5fb25f34aa21b71067930e5085ea615ce6de30df4b'
+diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
+diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
+DIAGNOSTICS_PIN='db5e13cd026ea6185ad266eb2e7b3b782de28fd41dfb6fa4525a8f92b1b1bd4c'
 MERGE_PIN='945f6550c7953be165e88962f7c0ebd49c6fe64ac0aff0a58681e8ba56160a47'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
@@ -21,8 +24,8 @@ GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-c
 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
-STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
-MODES={"guest-preflight":"host-only","signed-A-to-B":"signed-ui"}
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
+MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui"}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
                "NSS_DB_CREATE","LOOPBACK_CERT","LOOPBACK_HTTPS","NSS_TRUST","CHROMIUM_PROBE",
@@ -62,6 +65,7 @@ def build(d,p,browser):
     # No guest or host path, key or endpoint is configurable by the dispatching user.
     guest=HERE/"guest.py";private_regular(guest,128*1024,GUEST_PIN)
     helper=HERE/"merge-evidence.py";private_regular(helper,64*1024,MERGE_PIN)
+    diagnostic=HERE/"install-a-diagnostics.py";private_regular(diagnostic,64*1024,DIAGNOSTICS_PIN)
     private_regular(browser,1024**3)
     media=d/"tools";media.mkdir(mode=0o700)
     for name,(relative,checksum) in TOOL_PINS.items():
@@ -87,6 +91,7 @@ exec /usr/bin/python3 -IB /opt/hc-fixture/guest.py
     data=[{"path":"/etc/hc-fixture.json","permissions":"0600","content":json.dumps(p)},
           {"path":"/opt/hc-fixture/guest.py","permissions":"0644","content":guest.read_text()},
           {"path":"/opt/hc-fixture/merge-evidence.py","permissions":"0644","content":helper.read_text()},
+          {"path":"/opt/hc-fixture/install-a-diagnostics.py","permissions":"0644","content":diagnostic.read_text()},
           {"path":"/opt/hc-fixture/start","permissions":"0700","content":launcher}]
     config={"hostname":p["host"],"preserve_hostname":False,"disable_root":True,"ssh_pwauth":False,"users":[],
             "package_update":True,"packages":GUEST_APT,"write_files":data,"runcmd":[["/opt/hc-fixture/start"]],
@@ -95,9 +100,11 @@ exec /usr/bin/python3 -IB /opt/hc-fixture/guest.py
     (d/"meta-data").write_text(f"instance-id: {p['host']}\nlocal-hostname: {p['host']}\n")
     host.run("cloud-localds",str(d/"seed.img"),str(d/"user-data"),str(d/"meta-data"))
 
-def command(d,n):
+def command(d,n,mode="guest-preflight"):
+    need(mode in MODES,"invalid VM mode")
     argv=host.qemu(d,n)
-    argv[argv.index("-m")+1]="5120"
+    # Stock v1.0.6 preflight requires >= 7 GiB MemTotal inside the guest.
+    argv[argv.index("-m")+1]="5120" if mode=="guest-preflight" else "8192"
     return argv+["-drive",f"if=none,id=tools,format=raw,file={d}/tools.iso,readonly=on",
                  "-device","scsi-cd,bus=scsi.0,drive=tools"]
 
@@ -110,8 +117,21 @@ def ev(raw):
     x=json.loads(raw,object_pairs_hook=nodups);need(isinstance(x,dict),"invalid event")
     return x
 
+def phases(mode):
+    need(mode in MODES,"invalid evidence mode")
+    if mode=="guest-preflight":return ["HOST_READY"]
+    if mode=="guest-install-a":return ["HOST_READY","A_INSTALL_VERIFIED"]
+    return ["HOST_READY","A_WINDOW","A_READY","B_MERGED","UI_DONE"]
+
+
+def ok_marker(mode):
+    return {"guest-preflight":"BROWSER_HOST_ONLY_NOT_AN_UPDATE",
+            "guest-install-a":"SIGNED_TEST_A_INSTALLED_NOT_AN_UPDATE",
+            "signed-A-to-B":"SIGNED_TEST_UI_VERIFIED"}[mode]
+
+
 def accepted(x,mode,seen,source_id):
-    phases=["HOST_READY"]+(["A_WINDOW","A_READY","B_MERGED","UI_DONE"] if mode=="signed-A-to-B" else [])
+    order=phases(mode)
     name=x.get("phase")
     if name=="STOP":
         if set(x)=={"phase","stage","browserPhase","kind"} and x.get("stage")=="BROWSER_SETUP":
@@ -119,11 +139,20 @@ def accepted(x,mode,seen,source_id):
             need(type(phase) is str and type(kind) is str and phase in BROWSER_PHASES
                  and (kind in BROWSER_KINDS or phase in BROWSER_SPECIFIC.get(kind,())),"malformed refusal")
             raise ValueError(f"guest stopped at BROWSER_SETUP {phase}: {kind}")
+        if set(x)=={"phase","stage","installPhase","kind"} and x.get("stage")=="INSTALL_A":
+            stage,kind=x["installPhase"],x["kind"]
+            need(mode!="guest-preflight" and diagnostics.accept(stage,kind),"malformed refusal")
+            raise ValueError(f"guest stopped at INSTALL_A {stage}: {kind}")
         need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
         raise ValueError("guest stopped at "+x["stage"])
-    need(len(seen)<len(phases) and name==phases[len(seen)],"out-of-order guest evidence")
+    need(len(seen)<len(order) and name==order[len(seen)],"out-of-order guest evidence")
     if name=="HOST_READY":
         need(set(x)=={"phase"},"nonminimal readiness")
+    elif name=="A_INSTALL_VERIFIED":
+        need(set(x)=={"phase","source","sourceId"} and merge.actual_sha(x["source"])
+             and type(x["sourceId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["sourceId"]),
+             "installed A evidence missing")
+        source_id=x["sourceId"]
     elif name=="A_WINDOW":
         need(set(x)=={"phase","source"} and merge.actual_sha(x["source"]),"missing actual A merge")
     elif name=="A_READY":
@@ -161,8 +190,8 @@ def live_binding(repo,source,x):
         need(merge.test_tip(repo)==needed,"canonical TEST moved before guest evidence")
 
 def follow(p,d,mode,repo=None,source=None):
-    seen=[];at=0;ident=None;deadline=time.monotonic()+(230 if mode=="signed-A-to-B" else 35)*60
-    terminal="UI_DONE" if mode=="signed-A-to-B" else "HOST_READY"
+    seen=[];at=0;ident=None;deadline=time.monotonic()+{"guest-preflight":35,"guest-install-a":75,"signed-A-to-B":230}[mode]*60
+    terminal=phases(mode)[-1]
     while True:
         rc=p.poll();out=d/"events"
         if out.exists():
@@ -171,7 +200,7 @@ def follow(p,d,mode,repo=None,source=None):
             need(len(complete)>=at,"guest event history truncated")
             for line in complete[at:]:
                 x=ev(line);ident=accepted(x,mode,seen,ident)
-                if mode=="signed-A-to-B":live_binding(repo,source,x)
+                if mode!="guest-preflight":live_binding(repo,source,x)
                 seen.append(x);at+=1
                 print("HC_REHEARSAL "+json.dumps(x,separators=(",",":")),flush=True)
         if rc is not None:
@@ -180,20 +209,47 @@ def follow(p,d,mode,repo=None,source=None):
         need(time.monotonic()<deadline,"guest timed out; no live fallback")
         time.sleep(2)
 
+def host_available_memory(meminfo, cgroup, root):
+    rows=re.findall(r"^MemAvailable:\s+([0-9]+)\s+kB$",meminfo,re.M)
+    need(len(rows)==1,"host MemAvailable unavailable")
+    available=int(rows[0])*1024
+    unified=[line[3:] for line in cgroup.splitlines() if line.startswith("0::")]
+    # The hosted Ubuntu runner uses cgroup v2; honor finite limits in this process's ancestors too.
+    if unified:
+        need(len(unified)==1 and unified[0].startswith("/") and ".." not in Path(unified[0]).parts,
+             "invalid host memory cgroup")
+        root=root.resolve(strict=True)
+        leaf=(root/unified[0].lstrip("/")).resolve(strict=True)
+        need(leaf==root or root in leaf.parents,"host memory cgroup outside root")
+        for group in (leaf,*leaf.parents):
+            maximum,current=group/"memory.max",group/"memory.current"
+            if maximum.exists():
+                limit=maximum.read_text().strip()
+                if limit!="max":
+                    used=current.read_text().strip()
+                    need(limit.isascii() and used.isascii() and limit.isdecimal() and used.isdecimal(),
+                         "invalid cgroup memory counters")
+                    available=min(available,max(0,int(limit)-int(used)))
+            if group==root:break
+    return available
+
+
 def run(intent):
     guard(os.environ,intent)
     need(sys.platform=="linux" and os.geteuid()!=0 and os.access("/dev/kvm",os.R_OK|os.W_OK),"unprivileged nested KVM required")
     tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     need(shutil.disk_usage(tmp).free>=9*1024**3,"need 9 GiB physical free before VM")
-    avail=int(re.search(r"^MemAvailable:\s+([0-9]+)",Path("/proc/meminfo").read_text(),re.M).group(1))*1024
-    need(avail>=6*1024**3,"need 6 GiB available before the guest; no fallback to another host")
+    avail=host_available_memory(Path("/proc/meminfo").read_text(),
+                               Path("/proc/self/cgroup").read_text(),Path("/sys/fs/cgroup"))
+    minimum=6 if intent=="guest-preflight" else 10
+    need(avail>=minimum*1024**3,f"need {minimum} GiB available for this guest; no existing host fallback")
     browser=tmp/"hc-ui-browser.tar.gz"
     os.umask(0o077)
     def cancel(*_):raise KeyboardInterrupt
     signal.signal(signal.SIGTERM,cancel)
     with tempfile.TemporaryDirectory(prefix="hc-ui-positive-",dir=tmp) as name:
         d=Path(name);n=secrets.token_hex(6);repo=None;source=None
-        if intent=="signed-A-to-B":
+        if intent!="guest-preflight":
             repo=d/"verified-github-commits"
             merge.new_repo(repo)
             try:
@@ -203,14 +259,14 @@ def run(intent):
                 raise ValueError("approved merged A or open B evidence unavailable before guest launch") from None
         print("HC_REHEARSAL preparing verified disposable media",flush=True)
         host.image(d);build(d,plan(n,intent,source),browser)
-        p=subprocess.Popen(command(d,n),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        p=subprocess.Popen(command(d,n,intent),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         try:follow(p,d,intent,repo,source)
         finally:
             if p.poll() is None:
                 p.terminate()
                 try:p.wait(timeout=10)
                 except subprocess.TimeoutExpired:p.kill();p.wait(timeout=10)
-    print("SIGNED_TEST_UI_VERIFIED" if intent=="signed-A-to-B" else "BROWSER_HOST_ONLY_NOT_AN_UPDATE",flush=True)
+    print(ok_marker(intent),flush=True)
 
 if __name__=="__main__":
     try:

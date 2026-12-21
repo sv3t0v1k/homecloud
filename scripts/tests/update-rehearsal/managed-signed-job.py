@@ -73,10 +73,10 @@ def parse(text,mode):
     return rows
 
 def wait(d,mode,goal):
-    goals=["HOST_READY","EXIT_OK"]+(["A_WINDOW","A_READY","B_MERGED","UI_DONE"] if mode=="signed-A-to-B" else [])
+    goals=["EXIT_OK",*outer.phases(mode)]
     ck(goal in goals,"bad gate for mode")
     # Per-gate upper bounds; the guest and overall Actions timeouts are independent limits.
-    limit={"HOST_READY":45,"A_WINDOW":12,"A_READY":95,"B_MERGED":36,"UI_DONE":100,"EXIT_OK":10}[goal]*60
+    limit={"HOST_READY":45,"A_WINDOW":12,"A_READY":95,"B_MERGED":36,"UI_DONE":100,"A_INSTALL_VERIFIED":70,"EXIT_OK":10}[goal]*60
     end=time.monotonic()+limit
     while time.monotonic()<end:
         out=d/"out";ck(out.stat().st_size<=32768,"oversized supervisor output")
@@ -96,8 +96,8 @@ def wait(d,mode,goal):
                 print("Verified guest evidence: "+json.dumps(obj,separators=(",",":")),flush=True);return
         if (d/"exit").is_file():
             success=(d/"exit").read_text()=="0"
-            expected="SIGNED_TEST_UI_VERIFIED" if mode=="signed-A-to-B" else "BROWSER_HOST_ONLY_NOT_AN_UPDATE"
-            if goal=="EXIT_OK" and success and expected in text.splitlines() and rows and rows[-1]["phase"]==("UI_DONE" if mode=="signed-A-to-B" else "HOST_READY"):
+            expected=outer.ok_marker(mode)
+            if goal=="EXIT_OK" and success and expected in text.splitlines() and rows and rows[-1]["phase"]==outer.phases(mode)[-1]:
                 print(expected);return
             # Only bounded sanitized producer reason, never raw QEMU or cloud-init log.
             last=[x for x in text.splitlines() if re.fullmatch(r"STOP: [A-Za-z0-9 _,.;:-]{1,120}",x)]
