@@ -35,7 +35,7 @@ class HistoricalObserve(unittest.TestCase):
         fetch.assert_called_once_with(REPO,A,m.A_TREE)
         git.assert_called_once_with(REPO,'cat-file','-p',A)
         parents.assert_called_once_with(b'raw',m.A_TREE,(m.PRE_TEST,m.A_HEAD))
-        admit.assert_called_once_with(REPO,'B',source=A,exact=B)
+        admit.assert_called_once_with(REPO,'B',source=A,exact=B,prelaunch=False)
         for wrong in (None,B,'a'*40):
             with patch.object(m,'pull',return_value=wrong),patch.object(m,'admit') as admit,\
                  self.assertRaises((ValueError,m.Pending)):

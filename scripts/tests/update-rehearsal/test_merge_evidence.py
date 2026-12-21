@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Offline regression for fixed PR identities, actual ordered parents and phase admission."""
 import importlib.util
+import io
+import json
+import ssl
+import time
+from email.message import Message
 import subprocess
 import tempfile
 import unittest
@@ -83,4 +88,99 @@ class Canonical(unittest.TestCase):
             with patch.dict(e.PULLS,{"B":(obsolete,branch,head)}),self.assertRaises(ValueError):e.approved_pull("B")
         self.assertNotIn("GH_TOKEN",e.SAFE_ENV);self.assertEqual(e.SAFE_ENV["GIT_ALLOW_PROTOCOL"],"https")
         with self.assertRaises(ValueError):e.no_duplicates([("merge_commit_sha",A),("merge_commit_sha",B)])
+
+class HostEvidenceRetry(unittest.TestCase):
+    def http_error(self, code, **headers):
+        values = Message()
+        for key, value in headers.items():
+            values[key.replace('_','-')] = value
+        return e.HTTPError('https://api.github.com/private-marker',code,'raw reply',values,io.BytesIO(b"raw reply body"))
+
+    def json_reply(self, role, actual, *, opened=False):
+        result = evidence(role,actual)
+        if opened:
+            result.update(state='open',merged=False,merged_at=None,draft=True)
+        headers = Message()
+        headers['Content-Type'] = 'application/json'
+        reply = io.BytesIO(json.dumps(result).encode())
+        reply.geturl = lambda: e.API+str(e.PULLS[role][0])
+        reply.status, reply.headers = 200, headers
+        return reply
+
+    def test_pull_labels_only_closed_retryable_response_classes(self):
+        for fault, label in ((self.http_error(403),'HTTP_403'),(self.http_error(429),'HTTP_429'),
+                             (self.http_error(503),'HTTP_5XX'),(e.URLError('raw transport details'),'TRANSPORT'),
+                             (TimeoutError('raw timeout'),'TRANSPORT')):
+            with self.subTest(label=label),patch.object(e,'build_opener') as opener:
+                opener.return_value.open.side_effect = fault
+                with self.assertRaisesRegex(e.Pending,rf'\APR_EVIDENCE A {label}\Z'):
+                    e.pull('A')
+
+    def test_historical_prelaunch_retries_b_without_repeating_a_or_accepting_other_refs(self):
+        rp = Path('/synthetic')
+        pack = {e.PUBLISHED_A:f'tree {e.A_TREE}\nparent {e.PRE_TEST}\nparent {e.A_HEAD}\n\nmerge\n'.encode(),
+                e.PUBLISHED_B:f'tree {e.B_TREE}\nparent {e.PUBLISHED_A}\nparent {e.B_HEAD}\n\nmerge\n'.encode()}
+        with patch.object(e,'build_opener') as opener,patch.object(time,'sleep') as sleep, \
+             patch.object(e,'fetch_tree') as fetch,patch.object(e,'git',side_effect=lambda _,__,___,sha:pack[sha]), \
+             patch.object(e,'test_tip',side_effect=[e.PUBLISHED_B,e.PUBLISHED_B]):
+            open_url = opener.return_value.open
+            open_url.side_effect=[self.json_reply('A',e.PUBLISHED_A),self.http_error(503),
+                                  self.json_reply('B',e.PUBLISHED_B)]
+            self.assertEqual(e.admit_published_pair(rp,prelaunch=True),(e.PUBLISHED_A,e.PUBLISHED_B))
+        self.assertEqual([x.args[0].full_url for x in open_url.call_args_list],
+                         [e.API+'175',e.API+'201',e.API+'201'])
+        self.assertEqual([x.args[1] for x in fetch.call_args_list],[e.PUBLISHED_A,e.PUBLISHED_B])
+        sleep.assert_called_once_with(5)
+
+    def test_merged_gate_stops_with_b_open_and_no_fifth_request(self):
+        with patch.object(e,'build_opener') as opener,patch.object(time,'sleep') as sleep:
+            open_url = opener.return_value.open
+            open_url.side_effect = [self.json_reply('B',e.PUBLISHED_B,opened=True) for _ in range(4)]
+            with self.assertRaisesRegex(ValueError,r'\APR_EVIDENCE B STILL_OPEN; attempts 4\Z'):
+                e.pull_before_guest('B',merged=True)
+        self.assertEqual(open_url.call_count,4)
+        self.assertEqual([x.args[0] for x in sleep.call_args_list],[5,15,45])
+
+    def test_paired_gate_may_observe_a_real_open_b_without_retry(self):
+        with patch.object(e,'build_opener') as opener,patch.object(time,'sleep') as sleep:
+            opener.return_value.open.return_value = self.json_reply('B',e.PUBLISHED_B,opened=True)
+            self.assertIsNone(e.pull_before_guest('B',merged=False))
+        sleep.assert_not_called()
+
+    def test_rate_hint_is_honored_or_refused_without_retrying_early(self):
+        with patch.object(e,'build_opener') as opener,patch.object(time,'sleep') as sleep:
+            opener.return_value.open.side_effect=[self.http_error(429,Retry_After='75'),
+                                                   self.json_reply('A',e.PUBLISHED_A)]
+            self.assertEqual(e.pull_before_guest('A',merged=True),e.PUBLISHED_A)
+        sleep.assert_called_once_with(75)
+        with patch.object(e,'build_opener') as opener,patch.object(time,'sleep') as sleep, \
+             patch.object(time,'time',return_value=1000):
+            open_url = opener.return_value.open
+            open_url.side_effect = self.http_error(403,X_RateLimit_Remaining='0',X_RateLimit_Reset='4600')
+            with self.assertRaisesRegex(ValueError,r'\APR_EVIDENCE A HTTP_403; attempts 1; retry budget\Z'):
+                e.pull_before_guest('A',merged=True)
+        self.assertEqual(open_url.call_count,1)
+        sleep.assert_not_called()
+
+    def test_elapsed_retry_budget_forbids_an_extra_public_request(self):
+        with patch.object(e,'build_opener') as opener,patch.object(time,'sleep'), \
+             patch.object(time,'monotonic',side_effect=[0,0,301]):
+            open_url = opener.return_value.open
+            open_url.side_effect=[self.http_error(503),self.json_reply('A',e.PUBLISHED_A)]
+            with self.assertRaisesRegex(ValueError,r'\APR_EVIDENCE A HTTP_5XX; attempts 1; retry budget\Z'):
+                e.pull_before_guest('A',merged=True)
+        self.assertEqual(open_url.call_count,1)
+
+    def test_canonical_source_and_tls_refusals_do_not_retry(self):
+        for fault, label in ((self.http_error(302),'canonical GitHub PR evidence refused'),
+                             (self.http_error(404),'canonical GitHub PR evidence refused'),
+                             (e.URLError(ssl.SSLCertVerificationError('raw cert')),'peer verification refused')):
+            with self.subTest(label=label),patch.object(e,'build_opener') as opener,patch.object(time,'sleep') as sleep:
+                open_url = opener.return_value.open
+                open_url.side_effect = fault
+                with self.assertRaisesRegex(ValueError,label):
+                    e.pull_before_guest('A',merged=True)
+                self.assertEqual(open_url.call_count,1)
+                sleep.assert_not_called()
+
 if __name__=="__main__":unittest.main(verbosity=2)
