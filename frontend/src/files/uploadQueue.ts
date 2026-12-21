@@ -77,6 +77,7 @@ interface Job {
   file?: File
   session?: Session
   concurrency?: number
+  storageMode?: UploadLimits['storageMode']
   expectedSha256?: string
   fingerprint?: string
   lastModified?: number
@@ -142,6 +143,7 @@ export class UploadQueue {
   private readonly requests = new UploadSlots(4)
   private readonly cancellationRequests = new UploadSlots(1)
   private readonly finalizers = new UploadSlots(2)
+  private readonly ssdTransfers = new UploadSlots(1)
   private disposed = false
   private storage: Storage | null
   private storageKey: string
@@ -349,6 +351,7 @@ export class UploadQueue {
       const file = job.file!
       job.view.state = 'preparing'
       this.publish()
+      let chunkSize: number | undefined
       if (!job.view.uploadId) {
         job.fingerprint = await sampleFingerprint(file)
         job.lastModified = file.lastModified
@@ -360,118 +363,25 @@ export class UploadQueue {
         if (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes) {
           throw new Error('Размер файла превышает доступную квоту или предел загрузки.')
         }
-        const chunkSize = selectChunkSize(file.size, limits)
+        chunkSize = selectChunkSize(file.size, limits)
+        job.storageMode = limits.storageMode ?? 'legacy'
         job.concurrency = this.transport ? 1 : chunkConcurrency(file.size, limits)
         if (limits.wholeSha256Required || limits.storageMode === 'ssd') {
           await this.hashWholeFile(job)
           if (this.stopped(job)) return
         }
-        const session = await withAdmissionRetry(() => this.requests.run(async () => {
-          if (this.transport) {
-            job.createDeadline ??= Date.now() + 23 * 60 * 60_000
-            if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
-          }
-          job.creationUncertain = true
-          try {
-            return await this.request<Session>({ method: 'POST', url: '/uploads/session',
-              ...(job.createKey ? { headers: { 'Idempotency-Key': job.createKey } } : {}),
-              data: { filename: file.name, totalSize: file.size, chunkSize,
-                ...(job.expectedSha256 ? { expectedSha256: job.expectedSha256 } : {}),
-                ...(job.view.parentId === undefined ? {} : { parentId: job.view.parentId }) }, timeout: REQUEST_TIMEOUT_MS })
-          } catch (error) {
-            // A rejected attempt did not reserve a session. Interrupting its
-            // subsequent backoff must not be mistaken for a lost create ACK.
-            if (error instanceof ApiError && (isUploadBusyError(error) || isUploadCapacityError(error) ||
-              !['network', 'server'].includes(error.kind))) job.creationUncertain = false
-            throw error
-          }
-        }, job.control?.signal), job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
-        job.creationUncertain = false
-        if (!this.transport) notifyStorageChanged()
-        job.view.uploadId = session.uploadId
-        // Ambiguous creation responses are recovered by discovery, never replayed.
-        job.session = { ...session, filename: file.name, totalSize: file.size, chunkSize,
-          totalChunks: Math.ceil(file.size / chunkSize), uploadedSize: 0, chunks: [], parentId: job.view.parentId }
-        this.publish()
       }
-      if (this.stopped(job)) return
-      let session = job.session!
-      if (job.verifyCommitted || !session?.chunks) {
-        session = await this.reconcile(job)
-        if (terminal(job) || this.stopped(job)) return
-        if (job.expectedSha256 && job.hashVerifiedFile !== file) {
-          await this.hashWholeFile(job)
-          if (this.stopped(job)) return
-        }
-        if (job.verifyCommitted) {
-          for (const chunk of session.chunks ?? []) {
-            if (this.stopped(job)) return
-            const start = chunk.chunkIndex * session.chunkSize
-            const hash = await digest(file.slice(start, Math.min(start + session.chunkSize, file.size)))
-            if (hash !== chunk.sha256.toLowerCase()) {
-              job.file = undefined
-              job.view.needsFile = true
-              throw new Error('Сохранённые части не совпадают с выбранным файлом. Выберите исходный файл.')
-            }
-          }
-          job.verifyCommitted = false
-        }
+      // The SSD workspace lock spans create, chunk ingress and completion.
+      // Keep at most one authenticated SSD transfer active in this queue;
+      // existing sessions of unknown mode take the conservative path.
+      const transfer = () => this.transfer(job, file, chunkSize)
+      if (!this.transport && job.storageMode !== 'legacy') {
+        job.view.state = 'queued'
+        this.publish()
+        await this.ssdTransfers.run(transfer, job.control?.signal)
+      } else {
+        await transfer()
       }
-      const accepted = new Set((session.chunks ?? []).map((chunk) => chunk.chunkIndex))
-      // Restored sessions may belong to SSD storage. Keep them serial until their mode is known.
-      await runChunkPipeline(session.totalChunks, job.concurrency ?? 1, async (index, scheduling) => {
-        if (accepted.has(index)) return
-        const start = index * session.chunkSize
-        const chunk = file.slice(start, Math.min(start + session.chunkSize, file.size))
-        await this.requests.run(() => withChunkRetry(async () => {
-          if (job.view.state !== 'uploading') {
-            job.view.state = 'uploading'
-            this.publish()
-          }
-          if (scheduling.aborted) throw new DOMException('Upload paused', 'AbortError')
-          const form = new FormData()
-          form.append('chunkIndex', String(index))
-          form.append('chunk', chunk, file.name)
-          await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: chunkTimeoutMs(chunk.size) })
-        }, scheduling, 250, job.budget, () => {
-          if (scheduling.aborted) return
-          job.view.state = 'retrying'
-          this.publish()
-        }), scheduling)
-        // Out-of-order acknowledgements count only the bytes actually confirmed.
-        job.view.committedBytes += chunk.size
-        this.publish()
-      }, job.control?.signal)
-      if (this.stopped(job)) return
-      // Keep the transfer slot until a finalizer accepts the file. Otherwise
-      // slow disks could leave an entire batch staged but unpublished.
-      job.view.state = 'queued'
-      this.publish()
-      const completed = await this.finalizers.run(() => {
-        job.view.state = 'completing'
-        this.publish()
-        // Keep the existing public and SSD admission bounds, including recovered sessions of unknown mode.
-        if (!this.transport && job.concurrency && !job.expectedSha256) {
-          this.transfers.delete(job)
-          this.pump()
-        }
-        return withChunkRetry(
-          () => this.requests.run(() => this.complete(session.uploadId, undefined, (receipt) => {
-            if (!this.transport) notifyStorageChanged()
-            job.view.completedFile = receipt
-            this.publish()
-          }), job.control?.signal), job.control?.signal, 250, job.budget,
-        )
-      }, job.control?.signal)
-      // A late Pause/Cancel cannot pretend that a successfully finalized file is still an upload.
-      job.cancellationPending = false
-      job.view.state = 'completed'
-      if (!this.transport) notifyStorageChanged()
-      job.view.completedFile = completed
-      job.view.committedBytes = file.size
-      job.file = undefined
-      job.view.needsFile = false
-      this.publish()
     } catch (error) {
       job.verifyCommitted = Boolean(job.view.uploadId)
       if (job.creationUncertain && error instanceof ApiError &&
@@ -490,6 +400,117 @@ export class UploadQueue {
       }
       this.publish()
     }
+  }
+
+  private async transfer(job: Job, file: File, chunkSize?: number) {
+    if (!job.view.uploadId) {
+      if (!chunkSize) throw new Error('Не удалось определить размер части.')
+      const session = await withAdmissionRetry(() => this.requests.run(async () => {
+        if (this.transport) {
+          job.createDeadline ??= Date.now() + 23 * 60 * 60_000
+          if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
+        }
+        job.creationUncertain = true
+        try {
+          return await this.request<Session>({ method: 'POST', url: '/uploads/session',
+            ...(job.createKey ? { headers: { 'Idempotency-Key': job.createKey } } : {}),
+            data: { filename: file.name, totalSize: file.size, chunkSize,
+              ...(job.expectedSha256 ? { expectedSha256: job.expectedSha256 } : {}),
+              ...(job.view.parentId === undefined ? {} : { parentId: job.view.parentId }) }, timeout: REQUEST_TIMEOUT_MS })
+        } catch (error) {
+          // A rejected attempt did not reserve a session. Interrupting its
+          // subsequent backoff must not be mistaken for a lost create ACK.
+          if (error instanceof ApiError && (isUploadBusyError(error) || isUploadCapacityError(error) ||
+            !['network', 'server'].includes(error.kind))) job.creationUncertain = false
+          throw error
+        }
+      }, job.control?.signal), job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
+      job.creationUncertain = false
+      if (!this.transport) notifyStorageChanged()
+      job.view.uploadId = session.uploadId
+      // Ambiguous creation responses are recovered by discovery, never replayed.
+      job.session = { ...session, filename: file.name, totalSize: file.size, chunkSize,
+        totalChunks: Math.ceil(file.size / chunkSize), uploadedSize: 0, chunks: [], parentId: job.view.parentId }
+      this.publish()
+    }
+    if (this.stopped(job)) return
+    let session = job.session!
+    if (job.verifyCommitted || !session?.chunks) {
+      session = await this.reconcile(job)
+      if (terminal(job) || this.stopped(job)) return
+      if (job.expectedSha256 && job.hashVerifiedFile !== file) {
+        await this.hashWholeFile(job)
+        if (this.stopped(job)) return
+      }
+      if (job.verifyCommitted) {
+        for (const chunk of session.chunks ?? []) {
+          if (this.stopped(job)) return
+          const start = chunk.chunkIndex * session.chunkSize
+          const hash = await digest(file.slice(start, Math.min(start + session.chunkSize, file.size)))
+          if (hash !== chunk.sha256.toLowerCase()) {
+            job.file = undefined
+            job.view.needsFile = true
+            throw new Error('Сохранённые части не совпадают с выбранным файлом. Выберите исходный файл.')
+          }
+        }
+        job.verifyCommitted = false
+      }
+    }
+    const accepted = new Set((session.chunks ?? []).map((chunk) => chunk.chunkIndex))
+    // Restored sessions may belong to SSD storage. Keep them serial until their mode is known.
+    await runChunkPipeline(session.totalChunks, job.concurrency ?? 1, async (index, scheduling) => {
+      if (accepted.has(index)) return
+      const start = index * session.chunkSize
+      const chunk = file.slice(start, Math.min(start + session.chunkSize, file.size))
+      await this.requests.run(() => withChunkRetry(async () => {
+        if (job.view.state !== 'uploading') {
+          job.view.state = 'uploading'
+          this.publish()
+        }
+        if (scheduling.aborted) throw new DOMException('Upload paused', 'AbortError')
+        const form = new FormData()
+        form.append('chunkIndex', String(index))
+        form.append('chunk', chunk, file.name)
+        await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: chunkTimeoutMs(chunk.size) })
+      }, scheduling, 250, job.budget, () => {
+        if (scheduling.aborted) return
+        job.view.state = 'retrying'
+        this.publish()
+      }), scheduling)
+      // Out-of-order acknowledgements count only the bytes actually confirmed.
+      job.view.committedBytes += chunk.size
+      this.publish()
+    }, job.control?.signal)
+    if (this.stopped(job)) return
+    // Keep the transfer slot until a finalizer accepts the file. Otherwise
+    // slow disks could leave an entire batch staged but unpublished.
+    job.view.state = 'queued'
+    this.publish()
+    const completed = await this.finalizers.run(() => {
+      job.view.state = 'completing'
+      this.publish()
+      // Keep the existing public and SSD admission bounds, including recovered sessions of unknown mode.
+      if (!this.transport && job.storageMode === 'legacy' && job.concurrency && !job.expectedSha256) {
+        this.transfers.delete(job)
+        this.pump()
+      }
+      return withChunkRetry(
+        () => this.requests.run(() => this.complete(session.uploadId, undefined, (receipt) => {
+          if (!this.transport) notifyStorageChanged()
+          job.view.completedFile = receipt
+          this.publish()
+        }), job.control?.signal), job.control?.signal, 250, job.budget,
+      )
+    }, job.control?.signal)
+    // A late Pause/Cancel cannot pretend that a successfully finalized file is still an upload.
+    job.cancellationPending = false
+    job.view.state = 'completed'
+    if (!this.transport) notifyStorageChanged()
+    job.view.completedFile = completed
+    job.view.committedBytes = file.size
+    job.file = undefined
+    job.view.needsFile = false
+    this.publish()
   }
 
   private async hashWholeFile(job: Job) {
