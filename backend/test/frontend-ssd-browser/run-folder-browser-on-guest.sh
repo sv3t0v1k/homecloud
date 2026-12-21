@@ -91,6 +91,22 @@ docker run --rm --network none \
   --mount "type=bind,source=$MOUNTS/hdd/data,target=/storage" \
   --mount "type=bind,source=$MOUNTS/ssd/data,target=/ssd" \
   --entrypoint sh "$BASE_IMG" -c 'chmod 700 /storage /ssd && chown 1001:1001 /storage /ssd'
+# The pinned entrypoint chowns PGDATA, not its bind-mounted parent.
+# Give only the image's postgres account traversal on the fresh 0700 parent.
+[[ -d "$MOUNTS/postgres/data" && ! -L "$MOUNTS/postgres/data" ]]
+docker run --rm --network none --read-only --user 0:0 --cap-drop ALL \
+  --cap-add CHOWN --cap-add DAC_OVERRIDE --security-opt no-new-privileges \
+  --mount "type=bind,source=$MOUNTS/postgres/data,target=/fixture-pg-parent" \
+  --entrypoint sh "$PG_IMAGE" -eu -c '
+    uid=$(id -u postgres); gid=$(id -g postgres)
+    case "$uid" in ""|0|*[!0-9]*) exit 1;; esac
+    case "$gid" in ""|0|*[!0-9]*) exit 1;; esac
+    p=/fixture-pg-parent
+    test "$(stat -c %a "$p")" = 700
+    test -z "$(ls -A "$p")"
+    chown -- "$uid:$gid" "$p"
+    test "$(stat -c %a:%u:%g "$p")" = "700:$uid:$gid"
+  '
 PASSWORD=$(openssl rand -hex 24)
 CONTROL=$(openssl rand -hex 24)
 docker run -d --name "$DB" --network "$NET" --network-alias fixture-db \
@@ -98,10 +114,17 @@ docker run -d --name "$DB" --network "$NET" --network-alias fixture-db \
   -e PGDATA=/var/lib/postgresql/data/pgdata -e POSTGRES_DB=frontend_ssd_fixture \
   -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD="$PASSWORD" "$PG_IMAGE" >/dev/null
 CLEAN_DB=1
+postgres_state() {
+  local state
+  state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$DB")
+  [[ "$state" == "running 0 false" ]] || { echo "Fixture PostgreSQL exited before readiness" >&2; return 1; }
+}
 for attempt in {1..120}; do
+  postgres_state
   if docker exec "$DB" pg_isready -h 127.0.0.1 -U fixture -d frontend_ssd_fixture >/dev/null 2>&1; then break; fi
   sleep 1
 done
+postgres_state
 docker exec "$DB" pg_isready -h 127.0.0.1 -U fixture -d frontend_ssd_fixture >/dev/null
 mapfile -t PG_MOUNTS < <(docker exec "$DB" awk '$5=="/var/lib/postgresql/data" {for(i=6;i<NF;i++) if($i=="-" && ($(i+1)=="ext4" || $(i+1)=="xfs")) print $3}' /proc/self/mountinfo)
 [[ "${#PG_MOUNTS[@]}" = 1 && "${PG_MOUNTS[0]}" = "${DEVICE_LIST[2]}" ]]
