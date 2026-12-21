@@ -27,7 +27,7 @@ describe('private folder upload through the existing queue', () => {
     const q = {
       enqueue: vi.fn(),
       ownerTreeLedger: async () => ({ get: (name: string) => ledger.get(name), set: (name: string, value: string) => { ledger.set(name, value) }, remove: (name: string) => { ledger.delete(name) } }),
-      continueTreeFile: vi.fn(async (_file: File, _parent: number | undefined, _path: string | undefined, _key: string) => 'pending'),
+      continueTreeFile: vi.fn<UploadQueue['continueTreeFile']>().mockResolvedValue('pending'),
       trackTreeFile: vi.fn(),
     }
     let key = 0
