@@ -55,9 +55,11 @@ NET="$ID-net"
 DB="$ID-db"
 API="$ID-api"
 EXTRACT="$ID-extract"
+RELAY_PID=""
 CLEAN_NET=0; CLEAN_DB=0; CLEAN_API=0; CLEAN_EXTRACT=0; CLEAN_BACKEND=0; CLEAN_FRONTEND=0
 cleanup() {
   set +e
+  if [[ -n "$RELAY_PID" ]]; then kill "$RELAY_PID" >/dev/null 2>&1; wait "$RELAY_PID" >/dev/null 2>&1; fi
   [[ "$CLEAN_API" = 0 ]] || docker rm -f "$API" >/dev/null 2>&1
   [[ "$CLEAN_DB" = 0 ]] || docker rm -f "$DB" >/dev/null 2>&1
   [[ "$CLEAN_EXTRACT" = 0 ]] || docker rm -f "$EXTRACT" >/dev/null 2>&1
@@ -69,7 +71,7 @@ cleanup() {
   # until that owned VM is destroyed. Never rm -rf a mount.
 }
 trap cleanup EXIT
-node --test backend/test/frontend-ssd-browser/folder-hdd-proof.test.cjs
+node --test backend/test/frontend-ssd-browser/{folder-hdd-proof,folder-private-relay}.test.cjs
 docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$BASE_IMG" backend
 CLEAN_BACKEND=1
 docker build --target builder --label "io.homecloud.folder-qa.source=$HOMECLOUD_FOLDER_TEST_SHA" -t "$WEB_IMG" frontend
@@ -128,7 +130,7 @@ postgres_state
 docker exec "$DB" pg_isready -h 127.0.0.1 -U fixture -d frontend_ssd_fixture >/dev/null
 mapfile -t PG_MOUNTS < <(docker exec "$DB" awk '$5=="/var/lib/postgresql/data" {for(i=6;i<NF;i++) if($i=="-" && ($(i+1)=="ext4" || $(i+1)=="xfs")) print $3}' /proc/self/mountinfo)
 [[ "${#PG_MOUNTS[@]}" = 1 && "${PG_MOUNTS[0]}" = "${DEVICE_LIST[2]}" ]]
-docker run -d --name "$API" --network "$NET" --publish 127.0.0.1::3000 --user 1001:1001 \
+docker run -d --name "$API" --network "$NET" --user 1001:1001 \
   --mount "type=bind,source=$MOUNTS/hdd/data,target=/storage" \
   --mount "type=bind,source=$MOUNTS/ssd/data,target=/ssd" \
   --mount "type=bind,source=$WORK/candidate-dist,target=/candidate-dist,readonly" \
@@ -140,7 +142,18 @@ docker run -d --name "$API" --network "$NET" --publish 127.0.0.1::3000 --user 10
   -e FRONTEND_URL=http://localhost --entrypoint node "$BASE_IMG" test/frontend-ssd-browser/server.cjs >/dev/null
 CLEAN_API=1
 unset PASSWORD
-PORT_LINE=$(docker port "$API" 3000/tcp)
+# Internal Docker bridges need no published ports. Use the exact private API endpoint.
+API_ID=$(docker inspect -f '{{.Id}}' "$API")
+docker network inspect -f '{"Name":{{json .Name}},"Id":{{json .Id}},"Driver":{{json .Driver}},"Internal":{{json .Internal}},"IPAM":{{json .IPAM}},"Containers":{{json .Containers}}}' "$NET" > "$WORK/relay-network.json"
+docker inspect -f '{"Id":{{json .Id}},"Ports":{{json .HostConfig.PortBindings}},"Networks":{{json .NetworkSettings.Networks}}}' "$API" > "$WORK/relay-container.json"
+node backend/test/frontend-ssd-browser/folder-private-relay.cjs "$WORK/relay-network.json" "$WORK/relay-container.json" "$API_ID" "$NET" "$WORK/relay-port" &
+RELAY_PID=$!
+for attempt in {1..30}; do
+  [[ ! -s "$WORK/relay-port" ]] || break
+  kill -0 "$RELAY_PID"
+  sleep 0.1
+done
+PORT_LINE=$(cat "$WORK/relay-port")
 [[ "$PORT_LINE" =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
 URL="http://$PORT_LINE"
 for attempt in {1..120}; do
