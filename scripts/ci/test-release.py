@@ -49,25 +49,209 @@ class ReleaseTests(unittest.TestCase):
         r.verify_tag('v0.9.1-beta.1', self.commit)
 
     def test_release_publication_tools_are_strictly_scanned_before_registry_writes(self):
-        workflow = Path(__file__).parents[2]/'.github/workflows/release.yml'
-        text = workflow.read_text()
-        prepare = text.index('Install checksum-pinned publication tools')
-        scan = text.index('scan-environment.sh', prepare)
-        verified = text.index('PUBLICATION_TOOLS_STATIC_PASS', scan)
+        root = Path(__file__).parents[2]
+        text = (root / '.github/workflows/release.yml').read_text()
+        script = (root / 'scripts/ci/release-publication-environment.sh').read_text()
+        prepare = text.index('release-publication-environment.sh install')
+        scan = text.index('release-publication-environment.sh qualify', prepare)
+        verified = text.index('publication-check release-environment', scan)
         login = text.index('docker/login-action', verified)
         publish = text.index('Publish the qualified archives without rebuilding')
         self.assertLess(prepare, scan)
         self.assertLess(scan, verified)
         self.assertLess(verified, login)
         self.assertLess(login, publish)
-        self.assertIn('sha256sum --check', text[prepare:scan])
-        self.assertIn('GOSUMDB=sum.golang.org', text[prepare:scan])
-        self.assertIn('CGO_ENABLED=0', text[prepare:scan])
-        self.assertIn('readelf -lW', text[prepare:scan])
-        self.assertIn('readelf -dW', text[prepare:scan])
-        self.assertIn('release-images-static none', text[scan:verified])
-        self.assertIn('postscan_real_sha256', text[scan:verified])
-        self.assertIn('postscan_staged_sha256', text[scan:verified])
+        self.assertIn('sha256sum --check', script)
+        self.assertIn('GOSUMDB=sum.golang.org', script)
+        self.assertIn('CGO_ENABLED=0', script)
+        self.assertIn('readelf -lW', script)
+        self.assertIn('readelf -dW', script)
+        self.assertIn('release-images-static none', script)
+        self.assertIn('postscan_real_sha256', script)
+        self.assertIn('postscan_staged_sha256', script)
+        self.assertLess(script.index('scripts/ci/scan-environment.sh'),
+                        script.index('PUBLICATION_TOOLS_STATIC_PASS'))
+
+    def test_static_tools_and_draft_gh_custody(self):
+        text = (Path(__file__).parents[2] / '.github/workflows/release.yml').read_text()
+        images, draft = text.split('\n  images:\n')[1].split('\n  draft:\n')
+        shared = (Path(__file__).with_name('release-publication-environment.sh')).read_text()
+        self.assertIn('docker-29.10.2.tgz', shared)
+        self.assertIn('scripts/ci/build-publication-go-tools.sh', shared)
+        self.assertNotIn('scripts/ci/install-trivy.sh', shared)
+        self.assertIn('for tool in docker gh skopeo trivy; do', shared)
+        verified = images.index('release-publication-environment.sh qualify')
+        provenance = images.index('Проверить происхождение support-образов до публикации')
+        transfer = images.index('name: Transfer the qualified gh to the signing job')
+        login = images.index('docker/login-action')
+        self.assertLess(verified, provenance)
+        self.assertLess(provenance, transfer)
+        self.assertLess(transfer, login)
+        self.assertIn('path: release-environment/executed-tools/gh', images)
+        self.assertIn('qualified_gh_id: ${{ steps.qualified_gh.outputs.artifact-id }}', images)
+        self.assertIn('qualified_gh_digest: ${{ steps.qualified_gh.outputs.artifact-digest }}', images)
+        self.assertIn('qualified_gh_sha256: ${{ steps.publication_tools.outputs.gh_sha256 }}', images)
+        self.assertLess(draft.index('publication-gh.py'), draft.index('Sign release lock'))
+        self.assertIn('actions: read', draft)
+        self.assertIn('QUALIFIED_GH_ID: ${{ needs.images.outputs.qualified_gh_id }}', draft)
+        self.assertIn('QUALIFIED_GH_DIGEST: ${{ needs.images.outputs.qualified_gh_digest }}', draft)
+        self.assertIn('QUALIFIED_GH_SHA256: ${{ needs.images.outputs.qualified_gh_sha256 }}', draft)
+        self.assertIn('sha256sum --check', draft)
+        self.assertIn('"$qualified_gh" api ', draft)
+        self.assertIn('"$qualified_gh" release create ', draft)
+        self.assertNotIn('\n          gh release create ', draft)
+
+    def test_tagless_workflow_shares_actual_release_environment_without_write_permissions(self):
+        root = Path(__file__).parents[2]
+        workflows = root / '.github/workflows'
+        release = (workflows / 'release.yml').read_text()
+        preflight = (workflows / 'publication-tools-preflight.yml').read_text()
+        script = 'bash scripts/ci/release-publication-environment.sh'
+        calls = [f'{script} {phase}' for phase in ('minimize', 'install', 'qualify')]
+        for workflow in (release.split('\n  images:\n')[1].split('\n  draft:\n')[0], preflight):
+            self.assertIn('runs-on: ubuntu-24.04', workflow)
+            self.assertIn('timeout-minutes: 85', workflow)
+            self.assertEqual([line.split('run: ', 1)[1] for line in workflow.splitlines()
+                              if 'run: ' + script in line], calls)
+        self.assertIn("branches: ['квалификация-публикации']", preflight)
+        self.assertIn('test "$GITHUB_REF" = refs/heads/квалификация-публикации', preflight)
+        self.assertIn('test "$GITHUB_REF_PROTECTED" = true', preflight)
+        self.assertIn('test "$GITHUB_SHA" = "$REQUESTED_SHA"', preflight)
+        self.assertIn('ref: ${{ github.sha }}', preflight)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', preflight)
+        self.assertIn('persist-credentials: false', preflight)
+        self.assertIn('\npermissions:\n  contents: read\nconcurrency:', preflight)
+        self.assertEqual(preflight.count('permissions:'), 1)
+        for keyword in ('environment:', 'secrets.', 'packages:', 'id-token:', 'attestations:',
+                        'continue-on-error:', 'docker/login-action', 'verify-tag', 'release create',
+                        'release.yml', 'skopeo copy', 'sign-lock'):
+            self.assertNotIn(keyword, preflight)
+        self.assertIn('publication-check release-environment', preflight)
+        self.assertLess(preflight.index(calls[-1]), preflight.index('publication-check release-environment'))
+        self.assertIn('if: always()', preflight)
+        self.assertIn('name: publication-tools-preflight-${{ github.run_attempt }}', preflight)
+
+    def test_qualified_draft_gh_accepts_only_exact_binary_from_same_run(self):
+        import hashlib
+        import zipfile
+        verifier = load('publication_gh', 'publication-gh.py')
+        good = b'qualified gh fixture'
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, 'w') as archive:
+            archive.writestr('gh', good)
+        data = raw.getvalue()
+        digest = hashlib.sha256(data).hexdigest()
+        binary_digest = hashlib.sha256(good).hexdigest()
+        ctx = verifier.Context(123, digest, binary_digest, 456, 2, 'a' * 40)
+        metadata = {
+            'id': 123, 'name': 'release-draft-gh-2',
+            'expired': False, 'digest': f'sha256:{digest}',
+            'size_in_bytes': len(data),
+            'workflow_run': {
+                'id': 456, 'head_sha': 'a' * 40, 'head_branch': 'main',
+                'repository_id': 1361208027, 'head_repository_id': 1361208027,
+            },
+        }
+        self.assertEqual(verifier.validate_artifact(metadata, ctx), len(data))
+        self.assertEqual(verifier.verify_gh_zip(data, ctx), good)
+        for key, value in (('id', 333), ('name', 'release-draft-gh-1'),
+                           ('expired', True), ('size_in_bytes', 0),
+                           ('digest', 'sha256:' + 'b' * 64)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verifier.validate_artifact(dict(metadata, **{key: value}), ctx)
+        for key, value in (('id', 333), ('head_sha', 'b' * 40),
+                           ('head_branch', 'other'), ('head_repository_id', 4)):
+            with self.subTest(origin=key), self.assertRaises(ValueError):
+                wrong = dict(metadata['workflow_run'], **{key: value})
+                verifier.validate_artifact(dict(metadata, workflow_run=wrong), ctx)
+        with self.assertRaisesRegex(ValueError, 'Archive digest'):
+            verifier.verify_gh_zip(data + b'changed', ctx)
+        with self.assertRaisesRegex(ValueError, 'Binary digest'):
+            verifier.verify_gh_zip(data, ctx._replace(binary_sha256='b' * 64))
+        for filename, mode in (('subfolder/gh', 0o100755), ('gh', 0o120777),
+                               ('README', 0o100644)):
+            with self.subTest(filename=filename, mode=mode), self.assertRaises(ValueError):
+                fixture = io.BytesIO()
+                entry = zipfile.ZipInfo(filename)
+                entry.create_system = 3
+                entry.external_attr = mode << 16
+                with zipfile.ZipFile(fixture, 'w') as archive:
+                    archive.writestr(entry, good)
+                payload = fixture.getvalue()
+                verifier.verify_gh_zip(payload, ctx._replace(archive_sha256=hashlib.sha256(payload).hexdigest()))
+
+    def test_qualified_draft_gh_redirect_does_not_forward_token(self):
+        import hashlib
+        from urllib.error import HTTPError
+        import zipfile
+        verifier = load('publication_gh', 'publication-gh.py')
+        binary = b'qualified gh fixture'
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, 'w') as archive:
+            archive.writestr('gh', binary)
+        payload = raw.getvalue()
+        ctx = verifier.Context(123, hashlib.sha256(payload).hexdigest(),
+                               hashlib.sha256(binary).hexdigest(), 456, 2, 'a' * 40)
+        metadata = {
+            'id': 123, 'name': 'release-draft-gh-2', 'expired': False,
+            'digest': f'sha256:{ctx.archive_sha256}', 'size_in_bytes': len(payload),
+            'workflow_run': {
+                'id': 456, 'head_sha': 'a' * 40, 'head_branch': 'main',
+                'repository_id': 1361208027, 'head_repository_id': 1361208027,
+            },
+        }
+        def check(location, allowed):
+            calls = []
+            def open_request(request, timeout):
+                calls.append(request)
+                if len(calls) == 1:
+                    return io.BytesIO(json.dumps(metadata).encode())
+                if len(calls) == 2:
+                    raise HTTPError(request.full_url, 302, 'Found',
+                                    {'Location': location}, io.BytesIO())
+                return io.BytesIO(payload)
+            class Client:
+                open = staticmethod(open_request)
+            with patch.object(verifier, 'build_opener', return_value=Client()):
+                if allowed:
+                    self.assertEqual(verifier.read_artifact(ctx, 'fixture'), binary)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Untrusted'):
+                        verifier.read_artifact(ctx, 'fixture')
+            self.assertEqual(len(calls), 3 if allowed else 2)
+            for request in calls[:2]:
+                self.assertEqual(request.host, 'api.github.com')
+                self.assertEqual(request.get_header('Authorization'), 'Bearer fixture')
+            if allowed:
+                self.assertIsNone(calls[2].get_header('Authorization'))
+        check('https://fixture.blob.core.windows.net/gh.zip?fixture', True)
+        check('http://fixture.blob.core.windows.net/gh.zip', False)
+        check('https://example.invalid/gh.zip', False)
+
+    def test_app_alpine_security_upgrades_require_floors_not_disappearing_exact_revisions(self):
+        import re
+        checkout = Path(__file__).resolve().parents[2]
+        base = {'busybox', 'busybox-binsh', 'ssl_client', 'libcrypto3', 'libssl3'}
+        node = base | {'musl', 'musl-utils', 'zlib'}
+        nginx = base | {'brotli-libs', 'curl', 'libcurl', 'libx11', 'libexpat',
+                        'libxslt', 'pcre2', 'tiff'}
+        for component, names in (('backend', [node]), ('frontend', [node, nginx])):
+            dockerfile = (checkout / component / 'Dockerfile').read_text()
+            blocks = re.findall(r'^RUN (?:[^\n]*\\\n)*[^\n]*', dockerfile, re.MULTILINE)
+            updates = [run for run in blocks if 'apk add --no-cache --upgrade' in run]
+            self.assertEqual(len(updates), len(names), component)
+            for update, expected in zip(updates, names):
+                match = re.findall(r"'([-a-z0-9_]+)>=([a-z0-9+_.-]+)'", update)
+                self.assertEqual(len(match), len(expected))
+                self.assertEqual({p for p, _ in match}, expected)
+                self.assertIn('apk add --no-cache --upgrade "$@"', update)
+                self.assertIn('apk info --exists "$@"', update)
+                self.assertLess(update.index('apk add --no-cache --upgrade "$@"'),
+                                update.index('apk info --exists "$@"'))
+                self.assertIn('apk info -v', update)
+                for unsafe in ('--allow-untrusted', '--force', '--repositories-file',
+                               '--check-certificate=no', '|| true'):
+                    self.assertNotIn(unsafe, update)
 
     def support_fixture(self):
         raw = {

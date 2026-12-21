@@ -1,0 +1,74 @@
+name: Проверка инструментов публикации без релиза
+on:
+  push:
+    branches: ['квалификация-публикации']
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Полный SHA проверяемого commit защищённой main
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: homecloud-publication-preflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'sv3t0v1k/homecloud'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - name: Require exact read-only preflight source
+        env:
+          REQUESTED_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              test "$GITHUB_REF" = refs/heads/квалификация-публикации
+              ;;
+            workflow_dispatch)
+              test "$GITHUB_REF" = refs/heads/main
+              test "$GITHUB_REF_PROTECTED" = true
+              test "$GITHUB_SHA" = "$REQUESTED_SHA"
+              ;;
+            *) exit 1 ;;
+          esac
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Bind exact checkout to the preflight run
+        run: |
+          set -euo pipefail
+          mkdir -p release-environment
+          printf '%s\n' "source=$GITHUB_SHA" "run=$GITHUB_RUN_ID" \
+            "attempt=$GITHUB_RUN_ATTEMPT" \
+            > release-environment/preflight-source.txt
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Minimize standalone publication environment
+        run: bash scripts/ci/release-publication-environment.sh minimize
+      - name: Install checksum-pinned publication tools
+        run: bash scripts/ci/release-publication-environment.sh install
+      - name: Qualify actual static publication environment
+        id: publication_tools
+        run: bash scripts/ci/release-publication-environment.sh qualify
+      - name: Recheck qualified tool evidence without registry access
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/homecloud-publication/bin:/usr/bin:/bin"
+          python3 scripts/ci/environment-evidence.py publication-check release-environment
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: publication-tools-preflight-${{ github.run_attempt }}
+          path: |
+            release-environment
+            ${{ runner.temp }}/homecloud-runner-minimization.json
+            ${{ runner.temp }}/sec04-minimization.json
+          if-no-files-found: warn
+          retention-days: 7

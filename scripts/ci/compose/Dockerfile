@@ -8,15 +8,11 @@ LABEL org.opencontainers.image.description="HomeCloud Docker Compose binary tran
 ENTRYPOINT ["/docker-compose"]
 CMD ["version"]
 
-# SEC-03: адресное исправление BusyBox и OpenSSL.
+# Security floors on signed packages from the pinned base release branch.
+# Promotion requires scanning and signed provenance of the exact output digest.
 RUN apk add --no-cache --upgrade \
-    busybox=1.37.0-r32 \
-    busybox-binsh=1.37.0-r32 \
-    ssl_client=1.37.0-r32 \
-    libcrypto3=3.5.10-r0 \
-    libssl3=3.5.10-r0 \
- && apk info -v | grep -Fx 'busybox-1.37.0-r32' \
- && apk info -v | grep -Fx 'busybox-binsh-1.37.0-r32' \
- && apk info -v | grep -Fx 'ssl_client-1.37.0-r32' \
- && apk info -v | grep -Fx 'libcrypto3-3.5.10-r0' \
- && apk info -v | grep -Fx 'libssl3-3.5.10-r0'
+    'busybox>=1.37.0-r34' \
+    'busybox-binsh>=1.37.0-r34' \
+    'ssl_client>=1.37.0-r34' \
+    'libcrypto3>=3.5.10-r0' \
+    'libssl3>=3.5.10-r0'

@@ -15,7 +15,7 @@ import { AccountDialog } from './account/AccountDialog'
 import { QuotaBadge } from './account/QuotaBadge'
 import { InitialsAvatar } from './ui/InitialsAvatar'
 import { LibraryGuestPage } from './external-libraries/LibraryGuestPage'
-import { ExternalLibrariesPage, LibraryShelf } from './external-libraries/ExternalLibrariesPage'
+import { ExternalLibrariesPage } from './external-libraries/ExternalLibrariesPage'
 import { PublicSharePage } from './sharing/PublicSharePage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
 import { SearchSessionProvider } from './files/useGlobalSearch'
@@ -31,12 +31,11 @@ function App() {
         <Route path="/library-share/:token" element={<LibraryGuestRoute />} />
         <Route element={<ProtectedRoute />}>
           <Route path="/files" element={<FileBrowserLayout />}>
-            <Route index element={<DirectoryRoute root />} />
+            <Route index element={<DirectoryRoute />} />
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="search" element={<GlobalSearchPage />} />
-            <Route path="libraries" element={<Navigate to="/files" replace />} />
-            <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
+            <Route path="libraries" element={<ExternalLibrariesPage />} />
             <Route path="preview/holidays" element={<HolidayPreviewPage />} />
           </Route>
         </Route>
@@ -65,16 +64,9 @@ function NotFoundPage() {
   )
 }
 
-function LibraryDirectoryRoute() {
-  const { libraryId } = useParams()
-  const { user } = useSession()
-  const { libraryRevision } = useOutletContext<{ libraryRevision: number }>()
-  return <ExternalLibrariesPage key={`${user?.id}:${libraryId}:${libraryRevision}`} libraryId={libraryId!} />
-}
-
-function DirectoryRoute({ root = false }: { root?: boolean }) {
-  const { revision, libraryRevision } = useOutletContext<{ revision: number; libraryRevision: number }>()
-  return <FileBrowserPage revision={revision} rootContent={root ? <LibraryShelf key={libraryRevision} /> : undefined} />
+function DirectoryRoute() {
+  const { revision } = useOutletContext<{ revision: number }>()
+  return <FileBrowserPage revision={revision} />
 }
 
 function useOffline(): boolean {
@@ -100,7 +92,6 @@ function FileBrowserLayout() {
   const [accountOpen, setAccountOpen] = useState(false)
   const [trashOpen, setTrashOpen] = useState(trash)
   const [revision, setRevision] = useState(0)
-  const [libraryRevision, setLibraryRevision] = useState(0)
   const backgroundRef = useRef<HTMLDivElement>(null)
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
@@ -128,13 +119,13 @@ function FileBrowserLayout() {
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
         <Navbar onOpenAccount={() => setAccountOpen(true)} />
-        <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision }} /></main>
+        <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision }} /></main>
         <div className="workspace-dock" ref={setDockHost}>
           <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
         </div>
       </div>
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
-      {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
+      {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} /> : null}
       <HolidayDecorAuto />
     </div>
   </FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
@@ -284,6 +275,9 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
+        <Link className="button button--ghost liquid-topbar-button" aria-label="Внешние библиотеки" to="/files/libraries">
+          <Icon name="folder" /><span className="liquid-topbar-label">Библиотеки</span>
+        </Link>
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

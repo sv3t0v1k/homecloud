@@ -1,3 +1,4 @@
+# Requalify all five support images after the December Go toolchain refresh. Include the Gitleaks dependency refresh.
 name: SEC-03 Доверенная сборка OCI
 on:
   push:
@@ -147,3 +148,5 @@ jobs:
             ${{ runner.temp }}/${{ matrix.role }}.scan.evidence.json
           if-no-files-found: warn
           retention-days: 30
+
+# Повторная квалификация всех пяти образов с исправлениями Alpine.

@@ -3,11 +3,11 @@
   "Path": "github.com/docker/compose/v5",
   "Sum": "h1:b6Y695MqWVstDjC3QWbKq2N8Gd3Au8rt5+qMao00xD8=",
   "Version": "v5.8.1",
-  "binary_sha256": "a9e710eba0ded73a609b47c9c9383711686778acf8aed71407850c14a627287d",
+  "binary_sha256": "723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0",
   "commit": "60046ef6022f64924562cb01806aaee0353ea5a1",
-  "go_mod_sha256": "fb3590b0952da18fa3bae04d4446448324779fd28b45127cb28ce53f599bac97",
-  "go_sum_sha256": "c457253346bb6c9237632eac855e9c04172e877a1d66f553d83d97e91ad55ce1",
-  "go_version": "1.27.4",
+  "go_mod_sha256": "7cb97bccb7c5c15b8850fc48ea947163310845f9f1b1fce54e8565d128999e97",
+  "go_sum_sha256": "3a1f6885f76f5d6229251b8e296ac15ffc596eaa85b8d5681e20526aca610d89",
+  "go_version": "1.27.5",
   "platform": "linux/amd64",
   "version": "5.8.1"
 }

@@ -1,5 +1,5 @@
 # SEC-02: сборка runc с сохранением seccomp.
-FROM docker.io/library/golang@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM docker.io/library/golang@sha256:36cfc34f83827376c65008785f9be4be7928cfc9ac6c211f891b5380c15e4f5c AS builder
 
 ENV GOENV=off \
     GOWORK=off \
@@ -12,8 +12,8 @@ ENV GOENV=off \
 RUN apk add --no-cache \
     gcc=15.2.0-r5 \
     musl-dev=1.2.6-r3 \
-    libseccomp-dev=2.6.1-r0 \
-    libseccomp-static=2.6.1-r0 \
+    libseccomp-dev=2.6.2-r0 \
+    libseccomp-static=2.6.2-r0 \
     pkgconf=2.5.1-r0 \
     binutils=2.45.1-r1 \
     file=5.47-r2
@@ -22,7 +22,7 @@ WORKDIR /src
 
 COPY . .
 
-RUN test "$(go env GOVERSION)" = go1.27.4 \
+RUN test "$(go env GOVERSION)" = go1.27.5 \
     && test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64 \
     && mkdir /out \
     && apk list --installed | LC_ALL=C sort > /out/builder-packages.txt
