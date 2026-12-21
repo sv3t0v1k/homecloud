@@ -22,9 +22,8 @@ B_TREE = 'a98170e9c2c55a455d43001058239685effcd3f9'
 PULLS = {
     'A': (175, 'work/ui-rehearsal-v1.0.6', A_HEAD),
     # Owner must pin a new, independently reviewed canonical PR on protected main.
-    # #181 lacks the uploader fix. None stops the paired job; never discover a PR
-    # by open branch, accept an input pin, or fallback to #181.
-    'B': (None, 'work/test-homecloud-next-integrated', B_HEAD),
+    # Accept only the reviewed integrated TEST candidate and its exact merge.
+    'B': (201, 'work/test-homecloud-next-integrated', B_HEAD),
 }
 SAFE_ENV = {'HOME': '/nonexistent', 'PATH': '/usr/bin:/bin', 'LANG': 'C',
             'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
