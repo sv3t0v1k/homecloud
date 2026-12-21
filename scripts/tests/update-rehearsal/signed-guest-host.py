@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""One disposable VM stays alive between two independently published, official TEST bundles."""
+import hashlib, importlib.util, json, os, re, secrets, shutil, signal, stat, subprocess, sys, tempfile, time, uuid
+from pathlib import Path
+HERE=Path(__file__).resolve().parent
+REPO=HERE.parents[2]
+spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.py")
+host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
+A="4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9"
+B="79af2f59f99102e0f010549311fd93d67426b4cc"
+GUEST_PIN="26c0a45137bfb7ef0c99fd39bd534ad96be6d303d21d2cc43e6204718571ec2f"
+TOOL_PINS={
+ "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
+ "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","1e5ed7d436fa588e7fd9986879e399fa8919236de9a4cdc7202645198dc0e8f4"),
+ "host-probe.py":("scripts/tests/signed-update-host-probe.py","fc827e42a0fbe0cf5f354297c6ec6268a6adcad9d8995e7e2de436612fb92564"),
+ "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","af0f3628323d058228c3f2e710f0730565b87efdc2c71b336c018c38d6949317"),
+}
+GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-compose-v2 apparmor libnss3-tools
+libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
+libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
+libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","BROWSER_SETUP","REFERENCE_CHECKOUT","WAIT_SIGNED_A","INSTALL_A","SOURCE_UI","SIGNED_DISCOVERY_OR_UI"}
+MODES={"guest-preflight":"host-only","signed-A-to-B":"signed-ui"}
+
+def need(x,message):
+    if not x: raise ValueError(message)
+
+def guard(env,intent):
+    need(intent in MODES,"explicit approved mode required")
+    # Only an owner dispatch on the protected main workflow may ever install even a fixture.
+    need(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_ACTOR")=="sv3t0v1k"
+         and env.get("GITHUB_TRIGGERING_ACTOR","sv3t0v1k")=="sv3t0v1k","owner dispatch only")
+    host.guard(env)
+    need(env.get("HC_GUEST_INTENT")==intent,"requested and observed workflow inputs differ")
+
+def private_regular(p,limit,pin=None):
+    s=p.lstat()
+    need(stat.S_ISREG(s.st_mode) and not p.is_symlink() and 0<s.st_size<=limit,"unsafe tool asset")
+    if pin:
+        with p.open("rb") as f:need(hashlib.file_digest(f,"sha256").hexdigest()==pin,"tool identity differs; review required")
+
+def plan(n,mode):
+    need(re.fullmatch(r"[a-f0-9]{12}",n) and mode in MODES,"invalid plan")
+    return {"id":n,"host":"hc-ui-update-"+n,"mode":MODES[mode],"ssd":True,"source":A,"target":B,
+            "disks":{r:str(uuid.uuid4()) for r in host.ROLES}}
+
+def build(d,p,browser):
+    # No guest or host path, key or endpoint is configurable by the dispatching user.
+    guest=HERE/"guest.py";private_regular(guest,128*1024,GUEST_PIN)
+    private_regular(browser,1024**3)
+    media=d/"tools";media.mkdir(mode=0o700)
+    for name,(relative,checksum) in TOOL_PINS.items():
+        src=REPO/relative;private_regular(src,4*1024**2,checksum)
+        shutil.copyfile(src,media/name)
+    # Copy, do not hardlink from a caller-selected location to the read-only medium.
+    shutil.copyfile(browser,media/"browser.tar.gz")
+    host.run("genisoimage","-quiet","-iso-level","3","-r","-J","-V","HCUITOOLS","-o",str(d/"tools.iso"),str(media))
+    disks=p["disks"]
+    for r,uid in disks.items():
+        path=d/(r+".raw")
+        with path.open("xb") as f:f.truncate((28 if r=="storage" else 16)*1024**3)
+        host.run("mkfs.ext4","-q","-F","-m","0","-U",uid,str(path))
+    # No default guest account, root password, SSH port or SSH key. Mount only the fixture ISO.
+    launcher='''#!/bin/sh
+set -eu
+fail() { printf '%s\\n' '{"phase":"STOP","stage":"BOOT"}' >/dev/virtio-ports/hc.status || :; exit 1; }
+test -c /dev/virtio-ports/hc.status || exit 1
+mkdir -p /mnt/hc-tools || fail
+mount -t iso9660 -o ro,nosuid,nodev,noexec LABEL=HCUITOOLS /mnt/hc-tools || fail
+exec /usr/bin/python3 -IB /opt/hc-fixture/guest.py
+'''
+    data=[{"path":"/etc/hc-fixture.json","permissions":"0600","content":json.dumps(p)},
+          {"path":"/opt/hc-fixture/guest.py","permissions":"0644","content":guest.read_text()},
+          {"path":"/opt/hc-fixture/start","permissions":"0700","content":launcher}]
+    config={"hostname":p["host"],"preserve_hostname":False,"disable_root":True,"ssh_pwauth":False,"users":[],
+            "package_update":True,"packages":GUEST_APT,"write_files":data,"runcmd":[["/opt/hc-fixture/start"]],
+            "power_state":{"mode":"poweroff","delay":"now","timeout":30,"condition":True}}
+    (d/"user-data").write_text("#cloud-config\n"+json.dumps(config))
+    (d/"meta-data").write_text(f"instance-id: {p['host']}\nlocal-hostname: {p['host']}\n")
+    host.run("cloud-localds",str(d/"seed.img"),str(d/"user-data"),str(d/"meta-data"))
+
+def command(d,n):
+    argv=host.qemu(d,n)
+    argv[argv.index("-m")+1]="5120"
+    return argv+["-drive",f"if=none,id=tools,format=raw,file={d}/tools.iso,readonly=on",
+                 "-device","scsi-cd,bus=scsi.0,drive=tools"]
+
+def ev(raw):
+    def nodups(kvs):
+        result={}
+        for k,v in kvs:
+            need(k not in result,"duplicate event field");result[k]=v
+        return result
+    x=json.loads(raw,object_pairs_hook=nodups);need(isinstance(x,dict),"invalid event")
+    return x
+
+def accepted(x,mode,seen,source_id):
+    phases=["HOST_READY"]+(["A_WINDOW","A_READY","UI_DONE"] if mode=="signed-A-to-B" else [])
+    name=x.get("phase")
+    if name=="STOP":
+        need(set(x)=={"phase","stage"} and x.get("stage") in STOPS,"malformed refusal")
+        raise ValueError("guest stopped at "+x["stage"])
+    need(len(seen)<len(phases) and name==phases[len(seen)],"out-of-order guest evidence")
+    if name in ("HOST_READY","A_WINDOW"):need(set(x)=={"phase"},"nonminimal readiness")
+    elif name=="A_READY":
+        need(set(x)=={"phase","source","sourceId"} and x["source"]==A and type(x["sourceId"]) is str
+             and re.fullmatch(r"[a-f0-9]{64}",x["sourceId"]),"baseline identity missing")
+        source_id=x["sourceId"]
+    else:
+        need(set(x)=={"phase","source","target","sourceId","targetId","submissions","result"} and
+             (x["source"],x["target"],x["sourceId"],x["result"])==(A,B,source_id,"INSTALLED_UI") and
+             type(x["targetId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["targetId"]) and x["targetId"]!=source_id
+             and type(x["submissions"]) is int and x["submissions"]==1,"positive UI proof missing")
+    return source_id
+
+def follow(p,d,mode):
+    seen=[];at=0;ident=None;deadline=time.monotonic()+(205 if mode=="signed-A-to-B" else 35)*60
+    terminal="UI_DONE" if mode=="signed-A-to-B" else "HOST_READY"
+    while True:
+        rc=p.poll();out=d/"events"
+        if out.exists():
+            need(out.stat().st_size<=4096,"unexpected guest response size")
+            raw=out.read_bytes();complete=raw[:raw.rfind(b"\n")+1].splitlines()
+            need(len(complete)>=at,"guest event history truncated")
+            for line in complete[at:]:
+                x=ev(line);ident=accepted(x,mode,seen,ident);seen.append(x["phase"]);at+=1
+                print("HC_REHEARSAL "+json.dumps(x,separators=(",",":")),flush=True)
+        if rc is not None:
+            need(rc==0 and seen and seen[-1]==terminal and out.exists() and out.read_bytes().endswith(b"\n"),
+                 "guest exited without final evidence");return
+        need(time.monotonic()<deadline,"guest timed out; no live fallback")
+        time.sleep(2)
+
+def run(intent):
+    guard(os.environ,intent)
+    need(sys.platform=="linux" and os.geteuid()!=0 and os.access("/dev/kvm",os.R_OK|os.W_OK),"unprivileged nested KVM required")
+    tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    need(shutil.disk_usage(tmp).free>=9*1024**3,"need 9 GiB physical free before VM")
+    avail=int(re.search(r"^MemAvailable:\s+([0-9]+)",Path("/proc/meminfo").read_text(),re.M).group(1))*1024
+    need(avail>=6*1024**3,"need 6 GiB available before the guest; no fallback to another host")
+    browser=tmp/"hc-ui-browser.tar.gz"
+    os.umask(0o077)
+    def cancel(*_):raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,cancel)
+    with tempfile.TemporaryDirectory(prefix="hc-ui-positive-",dir=tmp) as name:
+        d=Path(name);n=secrets.token_hex(6)
+        print("HC_REHEARSAL preparing verified disposable media",flush=True)
+        host.image(d);build(d,plan(n,intent),browser)
+        p=subprocess.Popen(command(d,n),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:follow(p,d,intent)
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try:p.wait(timeout=10)
+                except subprocess.TimeoutExpired:p.kill();p.wait(timeout=10)
+    print("SIGNED_TEST_UI_VERIFIED" if intent=="signed-A-to-B" else "BROWSER_HOST_ONLY_NOT_AN_UPDATE",flush=True)
+
+if __name__=="__main__":
+    try:
+        need(len(sys.argv)==2,"exactly one intent required");run(sys.argv[1])
+    except (ValueError,OSError,subprocess.SubprocessError,KeyboardInterrupt) as error:
+        # Do not publish console buffers, installer answers, Docker settings or auth material.
+        print("STOP: "+(str(error) if isinstance(error,ValueError) else type(error).__name__),file=sys.stderr);sys.exit(1)

@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Signed TEST rehearsal guest. Runs only inside the designated disposable KVM."""
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+A = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9'
+B = '79af2f59f99102e0f010549311fd93d67426b4cc'
+PUBLIC = '9f76b4b71fed2af1cb4ba562511b145e604424cf'
+REVIEW = '27868b50ac4c9694a22744b16d03ce5d6f15e016'
+TREES = ('ae8dd797f713ea592d581f9ff169583cb7c88bc9', 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb')
+PIN = {
+    'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
+    'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
+    'browser.cjs': '1e5ed7d436fa588e7fd9986879e399fa8919236de9a4cdc7202645198dc0e8f4',
+    'host-probe.py': 'fc827e42a0fbe0cf5f354297c6ec6268a6adcad9d8995e7e2de436612fb92564',
+}
+REF = '/var/lib/hc-rehearsal/reference'
+BASE = Path('/var/lib/hc-rehearsal')
+TOOL = Path('/mnt/hc-tools')
+USER = 'hcbrowser'
+ORIGIN = 'https://127.0.0.1:8443'
+PROBE = '/usr/local/libexec/homecloud-ui-update-status'
+REPORT = '/dev/virtio-ports/hc.status'
+STAGE = 'GUARD'
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def validate_plan(p):
+    require(set(p) == {'id', 'host', 'mode', 'source', 'target', 'disks', 'ssd'}, 'plan schema')
+    require(type(p['id']) is str and re.fullmatch(r'[0-9a-f]{12}', p['id'])
+            and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
+    require(p['mode'] in ('host-only', 'signed-ui') and type(p['ssd']) is bool, 'mode')
+    require((p['source'], p['target']) == (A, B), 'wrong pair')
+    disks = p['disks']
+    require(set(disks) == {'db', 'storage', 'upload'} and len(set(disks.values())) == 3, 'disk plan')
+    require(all(str(uuid.UUID(v, version=4)) == v for v in disks.values()), 'not unique v4 disks')
+
+
+def assert_vm(p, virt, name, serial):
+    validate_plan(p)
+    require(virt in ('kvm', 'qemu') and name == p['host'] and serial == 'hc-' + p['id'],
+            'not the disposable KVM guest')
+
+
+def cmd(*args, **kw):
+    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, timeout=kw.pop('timeout',180), **kw).stdout
+
+
+def txt(*args, **kw):
+    return cmd(*args, **kw).decode().strip()
+
+
+def emit(phase, **data):
+    with open(REPORT, 'w') as stream:
+        print(json.dumps({'phase': phase, **data}, separators=(',', ':')), file=stream, flush=True)
+
+
+def device_serial(p, k):
+    return 'HC' + p['id'] + {'db': 'D', 'storage': 'H', 'upload': 'S'}[k]
+
+
+def mountpoint(k):
+    return '/mnt/hc-' + k
+
+
+def mount_private_disk(p, k):
+    # The host formats only freshly created regular images, never a guest block device.
+    raw = Path('/dev/disk/by-uuid') / p['disks'][k]
+    dev = str(raw.resolve(strict=True))
+    require(stat.S_ISBLK(os.stat(dev).st_mode), 'not a guest block disk')
+    row, = json.loads(cmd('lsblk', '-dJ', '-o', 'TYPE,SERIAL,FSTYPE,UUID,MOUNTPOINTS', dev))['blockdevices']
+    require((row['type'], row['serial'], row['fstype'], row['uuid'])
+            == ('disk', device_serial(p, k), 'ext4', p['disks'][k])
+            and not any(row['mountpoints']), 'nonfixture or mounted disk')
+    path = Path(mountpoint(k))
+    path.mkdir(exist_ok=False)
+    cmd('mount', '-o', 'nodev,nosuid', dev, str(path))
+    require(txt('findmnt', '-n', '-o', 'UUID', '-M', str(path)) == p['disks'][k], 'mount identity')
+
+
+def answers(p, images):
+    root = '/opt/' + p['host']
+    d = p['disks']
+    return {
+        'project_name': p['host'], 'project_root': root + '/repo', 'install_root': root,
+        'public_host': '127.0.0.1', 'public_bind_ip': '127.0.0.1', 'https_port': 8443, 'http_port': 8080,
+        'update_channel': 'test', 'backend_image': images['backend'], 'frontend_image': images['frontend'],
+        'postgres_uid': 70, 'postgres_gid': 70, 'backend_uid': 1001, 'backend_gid': 65533,
+        'tls_cert_dir': root + '/.runtime/tls', 'acme_webroot_dir': root + '/.runtime/acme',
+        'ingress_subnet': '172.29.0.0/24', 'ingress_proxy_ip': '172.29.0.10',
+        'backend_proxy_subnet': '172.30.0.0/24', 'frontend_proxy_ip': '172.30.0.10',
+        'layout': {'mode': 'two-disk', 'db_dir': mountpoint('db') + '/postgres',
+                   'db_mount': mountpoint('db'), 'db_uuid': d['db'], 'db_serial': device_serial(p,'db'),
+                   'storage_dir': mountpoint('storage') + '/files', 'storage_mount': mountpoint('storage'),
+                   'storage_uuid': d['storage'], 'storage_serial': device_serial(p,'storage')},
+    }
+
+
+def digest(value):
+    return type(value) is str and re.fullmatch(r'[a-f0-9]{64}', value)
+
+
+def source_id(info, lock):
+    require(info['tag'] == lock['tag'] == 'test-' + A and lock['commit'] == A and lock['channel'] == 'test'
+            and digest(lock['manifest_sha256']), 'official bootstrap did not fetch A')
+    return lock['manifest_sha256']
+
+
+def installed_source(proof, ident):
+    lock = proof['installed']
+    require(lock['format'] == 'homecloud-test-bundle-v1' and lock['repository'] == 'sv3t0v1k/homecloud'
+            and lock['channel'] == 'test' and lock['commit'] == A and lock['tag'] == 'test-' + A
+            and lock['manifest_sha256'] == ident, 'source changed')
+
+
+def receipt(proof, ident, now):
+    installed_source(proof, ident)
+    candidate = proof.get('candidate')
+    if not candidate:
+        return None
+    require(candidate['format'] == 'homecloud-release-candidate-v1' and candidate['channel'] == 'test'
+            and candidate['installedManifestSha256'] == ident, 'wrong discovery receipt')
+    if type(candidate.get('expiresAt')) is not int or not now < candidate['expiresAt'] <= now + 305:
+        return None
+    return candidate
+
+
+def read_offer(proof, ident, now):
+    x = receipt(proof, ident, now)
+    if not x or x['status'] != 'available':
+        return None
+    offer = x['available']
+    require(offer['version'] == 'test-' + B and offer['gitSha'] == B
+            and digest(offer['manifestSha256']) and offer['manifestSha256'] != ident, 'unapproved genuine offer')
+    return offer['manifestSha256']
+
+
+def read_current(proof, ident, now):
+    x = receipt(proof, ident, now)
+    require(not x or x['status'] != 'available', 'candidate offered before baseline gate')
+    return bool(x and x['status'] == 'current' and x['available'] is None and proof['receipt'] is None)
+
+
+def browser_cmd(args, *, pem=None, chrome=True, **kw):
+    extra = []
+    if pem:
+        extra += ['NODE_EXTRA_CA_CERTS=' + str(pem)]
+    if chrome:
+        extra += ['HOMECLOUD_CHROMIUM_BIN=' + (BASE/'chromium-path').read_text().strip()]
+    return cmd(
+        'runuser', '-u', USER, '--', 'env', '-i', 'HOME=/home/' + USER, 'PATH=/usr/bin:/bin',
+        'PLAYWRIGHT_BROWSERS_PATH=/opt/hc-browser/browsers',
+        'HOMECLOUD_PLAYWRIGHT_MODULE=/opt/hc-browser/node_modules/playwright', *extra, *args, **kw,
+    )
+
+
+def setup_browser():
+    app = Path('/opt/hc-browser')
+    app.mkdir()
+    cmd('tar', '-xzf', str(TOOL/'browser.tar.gz'), '-C', str(app), '--no-same-owner')
+    cmd('useradd', '--create-home', '--shell', '/usr/sbin/nologin', USER)
+    exe = browser_cmd([app/'node','-p',
+                       'require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE).chromium.executablePath()'],
+                      chrome=False).decode().strip()
+    binary = Path(exe).resolve(strict=True)
+    require((app/'browsers') in binary.parents and binary.stat().st_uid == 0
+            and not binary.stat().st_mode & 0o022, 'untrusted browser path')
+    (BASE/'chromium-path').write_text(str(binary))
+    # Ubuntu Noble may require a userns grant for this exact Chromium executable.
+    restriction = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
+    if restriction.exists() and restriction.read_text().strip() == '1':
+        require(re.fullmatch(r'[/a-zA-Z0-9._-]+', str(binary)), 'unsafe AppArmor path')
+        profile = Path('/etc/apparmor.d/hc-disposable-chromium')
+        require(not profile.exists(), 'profile already exists')
+        profile.write_text('abi <abi/4.0>,\ninclude <tunables/global>\nprofile hc-disposable-chromium '
+                           + str(binary) + ' flags=(unconfined) {\n  userns,\n}\n')
+        cmd('apparmor_parser', '-a', str(profile))
+    nss = '/home/' + USER + '/.pki/nssdb'
+    Path(nss).mkdir(parents=True, mode=0o700)
+    cmd('chown', '-R', USER+':'+USER, '/home/'+USER+'/.pki')
+    browser_cmd(['certutil','-N','--empty-password','-d','sql:'+nss])
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Type','text/plain')
+            self.end_headers()
+            self.wfile.write(b'private fixture')
+
+    with tempfile.TemporaryDirectory(dir='/run') as private:
+        pem = BASE/'host-preflight.crt'
+        key = Path(private)/'key'
+        cmd('openssl','req','-x509','-newkey','rsa:2048','-sha256','-nodes','-days','1',
+            '-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1',
+            '-keyout',str(key),'-out',str(pem))
+        server = http.server.HTTPServer(('127.0.0.1',0),Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(pem),str(key))
+        server.socket = ctx.wrap_socket(server.socket,server_side=True)
+        worker = threading.Thread(target=server.serve_forever,daemon=True)
+        worker.start()
+        browser_cmd(['certutil','-A','-t','P,,','-n','fixture-preflight','-i',str(pem),'-d','sql:'+nss])
+        try:
+            browser_cmd([app/'node','-e',
+                """const {chromium}=require(process.env.HOMECLOUD_PLAYWRIGHT_MODULE);
+                (async()=>{const b=await chromium.launch({executablePath:process.env.HOMECLOUD_CHROMIUM_BIN,
+                chromiumSandbox:true});try{const p=await b.newPage();
+                await p.route('**/*',async r=>r.fulfill({response:await r.fetch({maxRedirects:0})}));
+                const x=await p.goto(process.argv[1]);
+                if(x.status()!==200||(await x.text())!=='private fixture')throw Error('wrong response');
+                }finally{await b.close()}})().catch(()=>process.exit(1));""",
+                'https://127.0.0.1:'+str(server.server_port)],pem=pem,timeout=60)
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+            browser_cmd(['certutil','-D','-n','fixture-preflight','-d','sql:'+nss])
+            pem.unlink()
+
+
+def verify_tools():
+    for key, expected in PIN.items():
+        require(hashlib.sha256((TOOL/key).read_bytes()).hexdigest() == expected, 'wrong trusted fixture tool')
+
+
+def official_entry():
+    # Same immutable bootstrap and embedded TEST trust as the actual installer; no alternate URL or key.
+    code = """import json,runpy,sys
+m=runpy.run_path(sys.argv[1])
+print(json.dumps(m['catalogue_entry'](channel='test', test_public_der=m['trusted_test_public_key']())))"""
+    x = json.loads(cmd('/usr/bin/python3','-I','-B','-c',code,str(TOOL/'bootstrap.py'),timeout=60))
+    require(re.fullmatch(r'test-[a-f0-9]{40}',x['tag']) and digest(x['manifestSha256']),
+            'invalid official entry')
+    return x
+
+
+def await_source_publication():
+    initial = official_entry()
+    require(initial['tag'] not in ('test-'+A, 'test-'+B), 'publication already advanced before A window')
+    emit('A_WINDOW')
+    until = time.monotonic() + 55 * 60
+    while time.monotonic() < until:
+        try:
+            value = official_entry()
+        except (ValueError, KeyError, sp.SubprocessError):
+            time.sleep(15)
+            continue
+        require(value['tag'] != 'test-'+B, 'B published before A installation')
+        if value['tag'] == 'test-'+A:
+            return value['manifestSha256']
+        time.sleep(15)
+    raise ValueError('official A unavailable')
+
+
+def install_source(p, expected):
+    from pexpect import EOF, spawn
+    root = Path('/opt')/p['host']
+    root.mkdir(mode=0o755)
+    repo = root/'repo'
+    def bootstrap(*args):
+        return json.loads(cmd('/usr/bin/python3','-I','-B',str(TOOL/'bootstrap.py'),*args,timeout=420))
+    info = bootstrap('fetch','--latest-test','--dest',str(repo))
+    require(info == bootstrap('verify-local','--channel','test','--repo-dir',str(repo)),
+            'source not verifiable')
+    lock = json.loads((repo/'.homecloud-release/release-lock.json').read_bytes())
+    ident = source_id(info,lock)
+    require(ident == expected,'official A changed between discovery and fetch')
+    cfg = BASE/'answers.json'
+    cfg.touch(mode=0o600,exist_ok=False)
+    cfg.write_text(json.dumps(answers(p,info['images'])))
+    args = [str(repo/'deploy/user/install.sh'),'--root',str(root),'--name',p['host'],
+            '--channel','test','--defaults','--answers',str(cfg)]
+    if p['ssd']:
+        args += ['--enable-upload-ssd',mountpoint('upload'),p['disks']['upload'],
+                 device_serial(p,'upload'),str(10*1024**3),'10000']
+    pwd = 'Hc1!' + secrets.token_urlsafe(27)
+    terminal = spawn('/bin/sh',args,encoding='utf-8',timeout=1200,echo=False,
+                     env={'HOME':'/root','PATH':'/usr/sbin:/usr/bin:/sbin:/bin','TERM':'dumb','LANG':'C.UTF-8'})
+    terminal.logfile = None
+    try:
+        for prompt, answer in [('Email администратора:',p['host']+'@example.test'),
+                               ('Имя администратора [Administrator]:','Fixture'),
+                               ('New administrator password:',pwd),('Repeat administrator password:',pwd)]:
+            terminal.expect_exact(prompt)
+            terminal.sendline(answer)
+        terminal.expect(EOF)
+        terminal.close()
+        require(terminal.exitstatus == 0,'stock installer failed')
+    finally:
+        if terminal.isalive():
+            terminal.close(force=True)
+    for unit in ('homecloud-user-update.path','homecloud-user-update-archive.timer'):
+        require(txt('systemctl','is-active',unit) == 'active','worker not armed')
+    return ident, pwd
+
+
+def run_browser(plan, script, pwd, timeout):
+    out = BASE/(script+'.json')
+    out.write_text(json.dumps(plan))
+    out.chmod(0o644)
+    return json.loads(browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
+                                 input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout))
+
+
+def observe(p, ident, pwd):
+    global STAGE
+    root = Path('/opt')/p['host']
+    db = '/home/'+USER+'/.pki/nssdb'
+    cmd('install','-m','0644',str(root/'.runtime/tls/current/fullchain.pem'),str(BASE/'fixture.crt'))
+    browser_cmd(['certutil','-A','-t','P,,','-n','HomeCloud fixture',
+                 '-i',str(BASE/'fixture.crt'),'-d','sql:'+db])
+    marker = Path('/run/homecloud-ui-update-acceptance.json')
+    marker.write_text(json.dumps({'format':'homecloud-ui-update-disposable-v1','fixtureId':p['id'],
+                      'bootId':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'origin':ORIGIN}))
+    marker.chmod(0o444)
+    cmd('install','-D','-m','0755',str(TOOL/'host-probe.py'),PROBE)
+    rule = Path('/etc/sudoers.d/hc-disposable-probe')
+    rule.write_text(USER+' ALL=(root) NOPASSWD: '+PROBE+' ""\n')
+    rule.chmod(0o440)
+    cmd('visudo','-c','-f',str(rule))
+    proof = lambda: json.loads(browser_cmd(['/usr/bin/sudo','-n',PROBE]))
+    until = time.monotonic()+360
+    ready = False
+    while time.monotonic() < until and not ready:
+        ready = read_current(proof(),ident,time.time())
+        if not ready:
+            time.sleep(10)
+    require(ready,'A discovery never became current')
+    source = {'version':'test-'+A,'commit':A,'manifestSha256':ident}
+    readonly = {'origin':ORIGIN,'fixtureId':p['id'],'channel':'test','baseline':source}
+    check = run_browser(readonly,'observe-source.cjs',pwd,120)
+    require(check == {'result':'SOURCE_UI_VERIFIED','source':A,'submissions':0}
+            and read_current(proof(),ident,time.time()),'A source UI and host did not agree')
+    emit('A_READY',source=A,sourceId=ident)
+    STAGE = 'SIGNED_DISCOVERY_OR_UI'
+    deadline = time.monotonic()+70*60
+    dest = None
+    while time.monotonic() < deadline and dest is None:
+        dest = read_offer(proof(),ident,time.time())
+        if not dest:
+            time.sleep(15)
+    require(dest is not None,'official B unavailable')
+    built = official_entry()
+    require(built['tag'] == 'test-'+B and built['manifestSha256'] == dest,
+            'B receipt and live signed catalogue disagree')
+    plan = {**readonly,'mode':'install','timeoutSeconds':900,
+            'target':{'version':'test-'+B,'commit':B,'manifestSha256':dest},
+            'sourceProof':{'format':'homecloud-ui-update-source-proof-v1','repository':REF,
+                           'reviewedTargetCommit':REVIEW,'reviewedTargetTree':TREES[1]}}
+    report = run_browser(plan,'browser.cjs',pwd,1020)
+    require(report.get('result') == 'INSTALLED_UI' and report.get('submissions') == 1
+            and report.get('baseline') == A and report.get('target') == B
+            and report.get('manifestSha256') == dest,'UI proof incomplete')
+    emit('UI_DONE',source=A,target=B,sourceId=ident,targetId=dest,submissions=1,result='INSTALLED_UI')
+
+
+def reference_checkout():
+    cmd('git','init','-q',REF)
+    for rev,tree in ((PUBLIC,TREES[0]),(A,TREES[0]),(REVIEW,TREES[1]),(B,TREES[1])):
+        cmd('git','-C',REF,'fetch','--quiet','--depth=1','https://github.com/sv3t0v1k/homecloud.git',rev,timeout=200)
+        require(txt('git','-C',REF,'rev-parse',rev+'^{tree}') == tree,'wrong reference tree')
+    cmd('chown','-R',USER+':'+USER,REF)
+    cmd('mount','--bind',REF,REF)
+    cmd('mount','-o','remount,bind,ro,nodev,nosuid,noexec',REF)
+    require('ro' in txt('findmnt','-n','-o','OPTIONS','-M',REF).split(','),'reference not readonly')
+    require(browser_cmd(['git','-C',REF,'rev-parse',A+'^{tree}']).decode().strip() == TREES[0],
+            'browser cannot verify source tree')
+
+
+def main():
+    global STAGE
+    p = json.loads(Path('/etc/hc-fixture.json').read_bytes())
+    assert_vm(p,txt('systemd-detect-virt','--vm'),socket.gethostname(),
+              Path('/sys/class/dmi/id/product_serial').read_text().strip())
+    require(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd','fresh rootful systemd required')
+    require(not any(os.path.lexists(s) for s in ('/etc/homecloud','/opt/'+p['host'],'/var/lib/homecloud-update',
+        REF,PROBE,'/run/homecloud-ui-update-acceptance.json','/etc/sudoers.d/hc-disposable-probe')),'nonempty guest')
+    os.umask(0o022)
+    BASE.mkdir(mode=0o755)
+    STAGE = 'SYSTEMD_DOCKER'
+    cmd('systemctl','start','docker')
+    require(not txt('docker','--host','unix:///var/run/docker.sock','ps','-aq'),'existing containers')
+    require('rootless' not in txt('docker','--host','unix:///var/run/docker.sock','info',
+                                 '--format','{{json .SecurityOptions}}'),'rootless docker')
+    cmd('docker','compose','version')
+    for key in ('db','storage') + (('upload',) if p['ssd'] else ()):
+        mount_private_disk(p,key)
+    STAGE = 'BROWSER_SETUP'
+    setup_browser()
+    if p['mode'] == 'signed-ui':
+        STAGE = 'REFERENCE_CHECKOUT'
+        verify_tools()
+        reference_checkout()
+    emit('HOST_READY')
+    if p['mode'] == 'signed-ui':
+        STAGE = 'WAIT_SIGNED_A'
+        expected = await_source_publication()
+        STAGE = 'INSTALL_A'
+        ident, pwd = install_source(p,expected)
+        STAGE = 'SOURCE_UI'
+        observe(p,ident,pwd)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        # pexpect, subprocess and browser exceptions can contain credentials. Never print their buffers.
+        try:
+            emit('STOP',stage=STAGE)
+        finally:
+            sys.exit(1)
