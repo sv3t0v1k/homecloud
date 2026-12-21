@@ -90,10 +90,14 @@ interface Job {
   busy: boolean
   creationUncertain?: boolean
   hashVerifiedFile?: File
+  retryTimer?: number
+  autoRetries?: number
 }
 
 const CONCURRENT_FILES = 2
 const WAIT_BUDGET_MS = 300_000
+const MAX_DEFERRED_RETRIES = 4
+const MAX_DEFERRED_WAIT_MS = 60_000
 const STORAGE_VERSION = 1
 const REQUEST_TIMEOUT_MS = 120_000
 const SAMPLE_SIZE = 64 * 1024
@@ -144,6 +148,7 @@ export class UploadQueue {
   private readonly cancellationRequests = new UploadSlots(1)
   private readonly finalizers = new UploadSlots(2)
   private readonly ssdTransfers = new UploadSlots(1)
+  private ssdBackoffUntil = 0
   private disposed = false
   private storage: Storage | null
   private storageKey: string
@@ -205,6 +210,7 @@ export class UploadQueue {
   pause(id: string) {
     const job = this.jobs.get(id)
     if (!job || terminal(job) || job.cancellationPending || job.view.state === 'completing') return
+    this.clearDeferredRetry(job)
     job.pauseRequested = true
     job.control?.abort() // Interrupts waits only: in-flight HTTP requests settle normally.
     job.view.state = job.busy ? 'pausing' : 'paused'
@@ -228,6 +234,8 @@ export class UploadQueue {
       return
     }
     if (!Number.isSafeInteger(job.file.size) || job.file.size <= 0) return
+    this.clearDeferredRetry(job)
+    job.autoRetries = 0
     job.pauseRequested = false
     job.view.error = undefined
     job.view.state = 'queued'
@@ -241,6 +249,7 @@ export class UploadQueue {
   cancel(id: string) {
     const job = this.jobs.get(id)
     if (!job || this.disposed || terminal(job) || job.cancelling) return
+    this.clearDeferredRetry(job)
     job.cancellationPending = true
     job.pauseRequested = false
     job.view.error = undefined
@@ -310,6 +319,7 @@ export class UploadQueue {
   dispose() {
     this.disposed = true
     for (const job of this.jobs.values()) {
+      this.clearDeferredRetry(job)
       if (terminal(job) || job.cancellationPending) continue
       job.pauseRequested = true
       job.control?.abort()
@@ -378,7 +388,15 @@ export class UploadQueue {
       if (!this.transport && job.storageMode !== 'legacy') {
         job.view.state = 'queued'
         this.publish()
-        await this.ssdTransfers.run(transfer, job.control?.signal)
+        await this.ssdTransfers.run(async () => {
+          await this.waitForSsdBackoff(job.control?.signal)
+          try { await transfer() }
+          catch (error) {
+            // Publish the backoff barrier before admitting an already-waiting sibling.
+            this.noteSsdBackoff(job, error)
+            throw error
+          }
+        }, job.control?.signal)
       } else {
         await transfer()
       }
@@ -394,12 +412,69 @@ export class UploadQueue {
       if (job.cancellationPending) return
       if (job.pauseRequested || this.disposed) {
         job.view.state = job.file ? 'paused' : 'needs-file'
+      } else if (this.scheduleDeferredRetry(job, error)) {
+        return
       } else {
         job.view.state = job.file ? 'error' : 'needs-file'
         job.view.error = `${job.view.completedFile ? 'Файл сохранён на HDD, но сервер не подтвердил завершение финализации. ' : ''}${this.transport?.errorMessage?.(error) ?? errorMessage(error)}${job.view.uploadId && !(error instanceof ApiError && /session.*expired|сесси.*истек/i.test(error.message)) ? ' Прогресс сохранён. Нажмите «Продолжить» или отмените загрузку.' : ''}`
       }
       this.publish()
     }
+  }
+
+  private noteSsdBackoff(job: Job, error: unknown) {
+    if (this.transport || job.storageMode === 'legacy' || !this.canDelay(error)) return
+    const delay = Math.min(8000, 1000 * 2 ** (job.autoRetries ?? 0))
+    const until = Math.max(Date.now() + delay, job.budget.notBefore ?? 0)
+    if (until - Date.now() <= MAX_DEFERRED_WAIT_MS) this.ssdBackoffUntil = Math.max(this.ssdBackoffUntil, until)
+  }
+
+  private canDelay(error: unknown): boolean {
+    return error instanceof ApiError && !isUploadCapacityError(error) &&
+      (error.kind === 'network' || error.kind === 'busy' || error.kind === 'rate-limit' || error.status === 502 || error.status === 504)
+  }
+
+  private async waitForSsdBackoff(signal?: AbortSignal) {
+    while (this.ssdBackoffUntil > Date.now()) {
+      signal?.throwIfAborted()
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          window.clearTimeout(timer)
+          reject(signal?.reason)
+        }
+        const timer = window.setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }, this.ssdBackoffUntil - Date.now())
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+  }
+
+  private clearDeferredRetry(job: Job) {
+    if (job.retryTimer !== undefined) window.clearTimeout(job.retryTimer)
+    job.retryTimer = undefined
+  }
+
+  private scheduleDeferredRetry(job: Job, error: unknown): boolean {
+    if (this.transport || job.storageMode === 'legacy' || !job.file || job.creationUncertain ||
+      (!job.view.uploadId && job.storageMode !== 'ssd') || !this.canDelay(error) ||
+      (job.autoRetries ?? 0) >= MAX_DEFERRED_RETRIES) return false
+    const now = Date.now()
+    const until = Math.max(this.ssdBackoffUntil, job.budget.notBefore ?? 0, now + 1000)
+    if (until - now > MAX_DEFERRED_WAIT_MS) return false
+    job.autoRetries = (job.autoRetries ?? 0) + 1
+    job.view.state = 'retrying'
+    job.view.error = undefined
+    job.retryTimer = window.setTimeout(() => {
+      job.retryTimer = undefined
+      if (this.disposed || job.pauseRequested || job.cancellationPending || terminal(job)) return
+      job.view.state = 'queued'
+      this.publish()
+      this.pump()
+    }, until - now)
+    this.publish()
+    return true
   }
 
   private async transfer(job: Job, file: File, chunkSize?: number) {

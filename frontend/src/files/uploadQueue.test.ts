@@ -90,6 +90,16 @@ function fixture(large = false) {
 }
 function queue(storage: Storage | null = null) { const result = new UploadQueue(42, storage); queues.push(result); return result }
 function file(name = 'artifact.bin', size = 10) { return new File([Uint8Array.from({ length: size }, (_, index) => index)], name, { type: 'application/octet-stream', lastModified: 1234 }) }
+function ssdFile(name: string, size = 3) {
+  const input = file(name, size)
+  const slice = input.slice.bind(input)
+  vi.spyOn(input, 'slice').mockImplementation((...args) => {
+    const blob = slice(...args)
+    if (typeof blob.arrayBuffer !== 'function') Object.defineProperty(blob, 'arrayBuffer', { value: () => read(blob) })
+    return blob
+  })
+  return input
+}
 function deferred() { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done }); return { promise, resolve } }
 function read(blob: Blob) { return new Promise<ArrayBuffer>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result as ArrayBuffer); reader.readAsArrayBuffer(blob) }) }
 // Deterministic digest double: these tests verify identity/reconciliation decisions, not WebCrypto itself.
@@ -125,16 +135,6 @@ describe('UploadQueue', () => {
           return await original(config)
         } finally { active = false }
       })
-      function ssdFile(name: string) {
-        const input = file(name, 3)
-        const slice = input.slice.bind(input)
-        vi.spyOn(input, 'slice').mockImplementation((...args) => {
-          const blob = slice(...args)
-          if (typeof blob.arrayBuffer !== 'function') Object.defineProperty(blob, 'arrayBuffer', { value: () => read(blob) })
-          return blob
-        })
-        return input
-      }
       const q = queue()
       q.enqueue(submitTogether ? [ssdFile('one'), ssdFile('two')] : [ssdFile('one')])
       try {
@@ -149,6 +149,24 @@ describe('UploadQueue', () => {
       expect(conflicts).toBe(0)
     }, 5000)
   }
+
+  it('automatically reconciles an SSD file after short network retry exhaustion without resending accepted chunks', async () => {
+    const server = fixture()
+    const original = request.getMockImplementation()!
+    request.mockImplementation(async (config) => {
+      if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd' }
+      return original(config)
+    })
+    let outages = 0
+    server.onChunk = async (_session, index) => {
+      if (index === 1 && outages++ < 3) throw new ApiError('offline', 'network')
+    }
+    const q = queue()
+    const [id] = q.enqueue([ssdFile('offline-and-resume', 6)])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'), { timeout: 3500 })
+    expect(server.creates()).toBe(1)
+    expect(server.chunkIndexes()).toEqual([0, 1, 1, 1, 1])
+  }, 4500)
 
   it('overlaps two finalizations with transfers while bounding both network calls and staged files', async () => {
     const server = fixture(true)
