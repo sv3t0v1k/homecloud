@@ -8,16 +8,17 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='deb4c7d683263965a15caab1287d7bebb862eb9b119db8bce956463e1d6f5ff5'
+GUEST_PIN='b831675bae581c6fedb8d0f544e746846e3b6242a98042c0da61e1b61428ea91'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='945f6550c7953be165e88962f7c0ebd49c6fe64ac0aff0a58681e8ba56160a47'
+MERGE_PIN='594f6bf7e92901de60bf825ae6fbc82df56c1c0c949ad29b66820f620fed2fde'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","13d67c2fc59892e790774cd300e39bb2f6de1e0b394226091fa69bfc20397b24"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","13d5ae71ce69d169389418a544159efefa2752f5b660a9fde24b2d8e8fd8e63e"),
+ "signed-update-file-canary.cjs":("scripts/tests/signed-update-file-canary.cjs","76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f"),
  "host-probe.py":("scripts/tests/signed-update-host-probe.py","aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949"),
  "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a"),
 }
@@ -25,7 +26,7 @@ GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-c
 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
-STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","FIXTURE_ORIGIN","REFERENCE_CHECKOUT","WAIT_SIGNED_A","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
+STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","FIXTURE_ORIGIN","REFERENCE_CHECKOUT","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI"}
 MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui"}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
@@ -58,7 +59,7 @@ def private_regular(p,limit,pin=None):
 
 def plan(n,mode,source=None):
     need(re.fullmatch(r"[a-f0-9]{12}",n) and mode in MODES,"invalid plan")
-    need(source is None if mode=="guest-preflight" else merge.actual_sha(source),"expected actual source merge")
+    need(source is None if mode=="guest-preflight" else source==merge.PUBLISHED_A,"expected exact published A merge")
     return {"id":n,"host":"hc-ui-update-"+n,"mode":MODES[mode],"ssd":True,"source":source,"target":merge.B_HEAD,
             "disks":{r:str(uuid.uuid4()) for r in host.ROLES}}
 
@@ -132,7 +133,7 @@ def phases(mode):
     need(mode in MODES,"invalid evidence mode")
     if mode=="guest-preflight":return ["HOST_READY"]
     if mode=="guest-install-a":return ["HOST_READY","A_INSTALL_VERIFIED"]
-    return ["HOST_READY","A_WINDOW","A_READY","B_MERGED","UI_DONE"]
+    return ["HOST_READY","A_READY","B_MERGED","UI_DONE"]
 
 
 def ok_marker(mode):
@@ -141,10 +142,19 @@ def ok_marker(mode):
             "signed-A-to-B":"SIGNED_TEST_UI_VERIFIED"}[mode]
 
 
+FILE_CANARY_PASS="STOCK_FILE_CONTINUITY_VERIFIED"
+FILE_FAILURES={"FILE_CANARY_SOURCE_FAILED":0,"FILE_CANARY_TARGET_FAILED":1}
+
 def accepted(x,mode,seen,source_id):
     order=phases(mode)
     name=x.get("phase")
     if name=="STOP":
+        if set(x)=={"phase","stage","fileCheck","submissions"} and x.get("stage")=="SIGNED_DISCOVERY_OR_UI":
+            kind,count=x["fileCheck"],x["submissions"]
+            need(mode=="signed-A-to-B" and [row["phase"] for row in seen]==order[:-1]
+                 and type(kind) is str and kind in FILE_FAILURES and type(count) is int
+                 and count==FILE_FAILURES[kind],"malformed refusal")
+            raise ValueError(f"guest stopped at {kind}; update submissions {count}")
         if set(x)=={"phase","stage","browserPhase","kind"} and x.get("stage")=="BROWSER_SETUP":
             phase,kind=x["browserPhase"],x["kind"]
             need(type(phase) is str and type(kind) is str and phase in BROWSER_PHASES
@@ -155,7 +165,7 @@ def accepted(x,mode,seen,source_id):
             stage,kind=x["installPhase"],x["kind"]
             need(mode!="guest-preflight" and diagnostics.accept(stage,kind),"malformed refusal")
             if diagnostics.needs_runtime(diagnostics.InstallFailure(stage,kind)):
-                earlier=["HOST_READY"]+(["A_WINDOW"] if mode=="signed-A-to-B" else [])
+                earlier=["HOST_READY"]
                 mandatory=fields|{"compose"}
                 need([row["phase"] for row in seen]==earlier and
                      mandatory<=x.keys()<=mandatory|{"runtime","startup"} and
@@ -175,28 +185,21 @@ def accepted(x,mode,seen,source_id):
     need(len(seen)<len(order) and name==order[len(seen)],"out-of-order guest evidence")
     if name=="HOST_READY":
         need(set(x)=={"phase"},"nonminimal readiness")
-    elif name=="A_INSTALL_VERIFIED":
-        need(set(x)=={"phase","source","sourceId"} and merge.actual_sha(x["source"])
-             and type(x["sourceId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["sourceId"]),
-             "installed A evidence missing")
-        source_id=x["sourceId"]
-    elif name=="A_WINDOW":
-        need(set(x)=={"phase","source"} and merge.actual_sha(x["source"]),"missing actual A merge")
-    elif name=="A_READY":
-        need(set(x)=={"phase","source","sourceId"} and x["source"]==seen[1]["source"]
-             and type(x["sourceId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["sourceId"]),
-             "baseline identity missing")
+    elif name in ("A_INSTALL_VERIFIED","A_READY"):
+        need(set(x)=={"phase","source","sourceId"} and x["source"]==merge.PUBLISHED_A
+             and x["sourceId"]==merge.PUBLISHED_A_MANIFEST,"exact installed A evidence missing")
         source_id=x["sourceId"]
     elif name=="B_MERGED":
         need(set(x)=={"phase","source","target","sourceId","tree"} and x["source"]==seen[1]["source"]
              and x["sourceId"]==source_id and merge.actual_sha(x["target"])
              and x["target"]!=x["source"] and x["tree"]==merge.B_TREE,"B merge binding missing")
     else:
-        need(set(x)=={"phase","source","target","sourceId","targetId","submissions","result"} and
+        need(set(x)=={"phase","source","target","sourceId","targetId","submissions","result","files"} and
              (x["source"],x["target"],x["sourceId"],x["result"])==
-             (seen[1]["source"],seen[3]["target"],source_id,"INSTALLED_UI") and
+             (seen[1]["source"],seen[2]["target"],source_id,"INSTALLED_UI") and
              type(x["targetId"]) is str and re.fullmatch(r"[a-f0-9]{64}",x["targetId"]) and x["targetId"]!=source_id
-             and type(x["submissions"]) is int and x["submissions"]==1,"positive UI proof missing")
+             and type(x["submissions"]) is int and x["submissions"]==1 and x["files"]==FILE_CANARY_PASS,
+             "positive UI proof missing")
     return source_id
 
 def live_binding(repo,source,x):
@@ -263,6 +266,7 @@ def host_available_memory(meminfo, cgroup, root):
 
 def run(intent):
     guard(os.environ,intent)
+    if intent=="signed-A-to-B":merge.approved_pull("B")
     need(sys.platform=="linux" and os.geteuid()!=0 and os.access("/dev/kvm",os.R_OK|os.W_OK),"unprivileged nested KVM required")
     tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     need(shutil.disk_usage(tmp).free>=9*1024**3,"need 9 GiB physical free before VM")
@@ -280,8 +284,9 @@ def run(intent):
             repo=d/"verified-github-commits"
             merge.new_repo(repo)
             try:
-                source=merge.admit(repo,"A")
-                need(merge.pull("B") is None,"approved B already merged before A")
+                source=merge.admit(repo,"A",exact=merge.PUBLISHED_A)
+                if intent=="signed-A-to-B":
+                    need(merge.pull("B") is None,"approved B already merged before A")
             except merge.Pending:
                 raise ValueError("approved merged A or open B evidence unavailable before guest launch") from None
         print("HC_REHEARSAL preparing verified disposable media",flush=True)

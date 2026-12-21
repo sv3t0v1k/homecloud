@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Offline signed-guest transport contracts: these tests never create application receipts or connect to a server."""
-import importlib.util, json, os, tempfile, unittest, uuid
+import importlib.util, json, os, subprocess, tempfile, unittest, uuid
 from pathlib import Path
+from shutil import copyfile
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parent
 def mod(k,f):
     s=importlib.util.spec_from_file_location(k,ROOT/f);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 o=mod("o","signed-guest-host.py");b=mod("b","managed-signed-job.py");g=mod("g","guest.py")
-MODE="signed-A-to-B";SID="1"*64;TID="2"*64
+MODE="signed-A-to-B";SID="44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1";TID="2"*64
 ENV={"GITHUB_ACTIONS":"true","CI_RUNNER_KIND":"github-hosted","RUNNER_OS":"Linux","RUNNER_ARCH":"X64","GITHUB_REPOSITORY":"sv3t0v1k/homecloud","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_ACTOR":"sv3t0v1k","GITHUB_TRIGGERING_ACTOR":"sv3t0v1k","GITHUB_REF":"refs/heads/main","GITHUB_REF_PROTECTED":"true","HC_GUEST_INTENT":MODE}
-A='a1'*20;B='b2'*20
-PH=[{"phase":"HOST_READY"},{"phase":"A_WINDOW","source":A},
-    {"phase":"A_READY","source":A,"sourceId":SID},
+A='f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';B='b2'*20
+PH=[{"phase":"HOST_READY"},{"phase":"A_READY","source":A,"sourceId":SID},
     {"phase":"B_MERGED","source":A,"sourceId":SID,"target":B,"tree":o.merge.B_TREE},
-    {"phase":"UI_DONE","source":A,"sourceId":SID,"target":B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI"}]
+    {"phase":"UI_DONE","source":A,"sourceId":SID,"target":B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI","files":"STOCK_FILE_CONTINUITY_VERIFIED"}]
 class Contracts(unittest.TestCase):
  def test_dispatch(self):o.guard(ENV,MODE)
  def test_manual_guard(self):
@@ -34,13 +34,14 @@ class Contracts(unittest.TestCase):
    i=o.accepted(e,MODE,seen,i);seen.append(e)
   self.assertEqual(i,SID)
  def test_no_partial_success(self):
-  for wrong,seen,i in ((PH[2],[],None),(PH[4],PH[:3],SID),
+  for wrong,seen,i in ((PH[1],[],None),(PH[3],PH[:2],SID),
+                       ({"phase":"A_WINDOW","source":A},PH[:1],None),
                        (dict(PH[1],source=o.merge.A_HEAD),PH[:1],None),
-                       (dict(PH[2],source=B),PH[:2],None),
-                       (dict(PH[3],sourceId=TID),PH[:3],SID),(dict(PH[3],target=o.merge.B_HEAD),PH[:3],SID),
-                       (dict(PH[3],tree=o.merge.A_TREE),PH[:3],SID),(dict(PH[3],target=A),PH[:3],SID),
-                       (dict(PH[4],target='b3'*20),PH[:4],SID),(dict(PH[4],submissions=True),PH[:4],SID),
-                       (dict(PH[4],targetId=SID),PH[:4],SID),(dict(PH[4],result="INSTALLED"),PH[:4],SID),
+                       (dict(PH[1],sourceId=TID),PH[:1],None),
+                       (dict(PH[2],sourceId=TID),PH[:2],SID),(dict(PH[2],target=o.merge.B_HEAD),PH[:2],SID),
+                       (dict(PH[2],tree=o.merge.A_TREE),PH[:2],SID),(dict(PH[2],target=A),PH[:2],SID),
+                       (dict(PH[3],target='b3'*20),PH[:3],SID),(dict(PH[3],submissions=True),PH[:3],SID),
+                       (dict(PH[3],targetId=SID),PH[:3],SID),(dict(PH[3],result="INSTALLED"),PH[:3],SID),
                        (dict(PH[0],pwd="fake"),[],None)):
    with self.subTest(wrong=wrong),self.assertRaises(ValueError):o.accepted(wrong,MODE,seen,i)
  def test_noninstall_mode_cannot_accept_update(self):
@@ -70,7 +71,7 @@ class Contracts(unittest.TestCase):
  def test_publish_gate_must_still_be_current(self):
   with tempfile.TemporaryDirectory() as t:
    d=Path(t);(d/"exit").write_text("0");(d/"out").write_text("".join("HC_REHEARSAL "+json.dumps(e)+"\n" for e in PH)+"SIGNED_TEST_UI_VERIFIED\n")
-   for gate in ("A_WINDOW","A_READY","B_MERGED"):
+   for gate in ("A_READY","B_MERGED"):
     with self.assertRaisesRegex(ValueError,"no longer current"):b.wait(d,MODE,gate)
  def test_cleanup_never_signals_a_reused_numeric_pid(self):
   with tempfile.TemporaryDirectory() as t:
@@ -92,25 +93,73 @@ class Contracts(unittest.TestCase):
   o.private_regular(ROOT/"guest.py",128*1024,o.GUEST_PIN)
   o.private_regular(ROOT/"merge-evidence.py",64*1024,o.MERGE_PIN)
   for name,(relative,checksum) in o.TOOL_PINS.items():o.private_regular(ROOT.parents[2]/relative,4*1024**2,checksum)
+ def test_copied_host_tools_also_pass_the_actual_guest_verifier(self):
+  self.assertEqual(set(o.TOOL_PINS),set(g.PIN))
+  with tempfile.TemporaryDirectory() as t:
+   media=Path(t)
+   for name,(relative,_) in o.TOOL_PINS.items():copyfile(ROOT.parents[2]/relative,media/name)
+   with patch.object(g,"TOOL",media):g.verify_tools()
+ def test_valid_ui_update_receipt_without_file_continuity_is_not_final_success(self):
+  without_files={k:v for k,v in PH[3].items() if k!="files"}
+  with self.assertRaisesRegex(ValueError,"positive UI proof missing"):
+   o.accepted(without_files,MODE,PH[:3],SID)
+  with self.assertRaisesRegex(ValueError,"positive UI proof missing"):
+   o.accepted(dict(PH[3],files="UNVERIFIED"),MODE,PH[:3],SID)
+ def test_only_real_stage_failures_can_name_the_safe_file_diagnostic(self):
+  for kind,count in (("FILE_CANARY_SOURCE_FAILED",0),("FILE_CANARY_TARGET_FAILED",1)):
+   row={"phase":"STOP","stage":"SIGNED_DISCOVERY_OR_UI","fileCheck":kind,"submissions":count}
+   with self.assertRaisesRegex(ValueError,kind+"; update submissions "+str(count)):
+    o.accepted(row,MODE,PH[:3],SID)
+   for bogus in (dict(row,submissions=bool(count)),dict(row,fileCheck="raw error"),dict(row,submissions=1-count)):
+    with self.assertRaisesRegex(ValueError,"malformed refusal"):
+     o.accepted(bogus,MODE,PH[:3],SID)
+   with self.assertRaisesRegex(ValueError,"malformed refusal"):
+    o.accepted(row,MODE,PH[:2],SID)
+ def test_guest_maps_closed_file_result_without_exposing_process_output(self):
+  problem={"result":"FAILED","mode":"install","channel":"test","error":"FILE_CANARY_TARGET_FAILED","submissions":1}
+  with tempfile.TemporaryDirectory() as t:
+   for body,expected in ((problem,g.FileCheckFailure),(dict(problem,submissions=True),subprocess.CalledProcessError),
+                         (dict(problem,error="unexpected error"),subprocess.CalledProcessError)):
+    error=subprocess.CalledProcessError(1,["isolated runner"],output=json.dumps(body).encode(),stderr=b"not reported")
+    with patch.object(g,"BASE",Path(t)),patch.object(g,"browser_cmd",side_effect=error),self.assertRaises(expected) as ctx:
+     g.run_browser({},"browser.cjs","fixture-dummy-password",30)
+    if expected is g.FileCheckFailure:
+     self.assertEqual((ctx.exception.kind,ctx.exception.submissions),("FILE_CANARY_TARGET_FAILED",1))
  def test_host_independently_admits_current_b(self):
   repo=Path("/fixture")
   with patch.object(o.merge,"admit",return_value=B) as admitted:
-   o.live_binding(repo,A,PH[3])
+   o.live_binding(repo,A,PH[2])
    admitted.assert_called_once_with(repo,"B",source=A,exact=B)
   with patch.object(o.merge,"admit") as admitted,self.assertRaises(ValueError):
-   o.live_binding(repo,'a2'*20,PH[3])
+   o.live_binding(repo,'a2'*20,PH[2])
   admitted.assert_not_called()
   with patch.object(o.merge,"test_tip",return_value=B),self.assertRaises(ValueError):
    o.live_binding(repo,A,PH[1])
- def test_official_a_initial_and_final_tag_are_required(self):
-  approved={"tag":"test-"+o.merge.PRE_TEST,"manifestSha256":TID}
-  valid={"tag":"test-"+A,"manifestSha256":SID}
-  with patch.object(g,"official_entry",side_effect=[approved,valid]),patch.object(g.MERGE,"test_tip",return_value=A),patch.object(g.MERGE,"pull",return_value=None),patch.object(g,"emit") as ev:
-   self.assertEqual(g.await_source_publication({"source":A}),SID)
-   ev.assert_called_once_with("A_WINDOW",source=A)
-  with patch.object(g,"official_entry",return_value=valid),patch.object(g,"emit") as ev,self.assertRaises(ValueError):
-   g.await_source_publication({"source":A})
-  ev.assert_not_called()
+ def test_pair_refuses_old_feed_wrong_manifest_moved_test_or_early_b(self):
+  exact={"tag":"test-"+A,"manifestSha256":SID}
+  for entry,tip,b in ((dict(exact,tag="test-"+o.merge.PRE_TEST),A,None),
+                       (dict(exact,manifestSha256=TID),A,None),(exact,B,None),(exact,A,B)):
+   with self.subTest(entry=entry,tip=tip,b=b),patch.object(g,"official_entry",return_value=entry),patch.object(g.MERGE,"test_tip",return_value=tip),patch.object(g.MERGE,"pull",return_value=b),self.assertRaises(ValueError):
+    g.already_published_source({"mode":"signed-ui","source":A})
+ def test_existing_authentic_a_is_accepted_for_same_guest_ui_continuation(self):
+  source="f153b5680e8be2b7f2ac13a3df7ed41c16e21f48"
+  manifest="44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1"
+  entry={"tag":"test-"+source,"manifestSha256":manifest}
+  with patch.object(g,"official_entry",return_value=entry),patch.object(g.MERGE,"test_tip",return_value=source),patch.object(g.MERGE,"pull",return_value=None),patch.object(g,"emit") as emit:
+   self.assertEqual(g.already_published_source({"mode":"signed-ui","source":source}),manifest)
+   emit.assert_not_called()
+ def test_no_a_publication_window_exists_after_authentic_a_is_published(self):
+  self.assertEqual(o.phases(MODE),["HOST_READY","A_READY","B_MERGED","UI_DONE"])
+ def test_unassigned_integrated_b_refuses_before_workflow_or_pr_access(self):
+  branch,head=o.merge.PULLS["B"][1:]
+  with patch.dict(o.merge.PULLS,{"B":(None,branch,head)}):
+   with patch.object(o.merge,"build_opener") as open_url:
+    with self.assertRaisesRegex(ValueError,"integrated B.*not pinned"):
+     o.merge.pull("B")
+    open_url.assert_not_called()
+   with patch.dict(os.environ,ENV,clear=True),patch.object(o.host,"image") as provision,self.assertRaisesRegex(ValueError,"integrated B.*not pinned"):
+    o.run(MODE)
+   provision.assert_not_called()
  def test_worker_still_requires_signed_test_lane_fresh_manifest_and_target(self):
   lock={"format":"homecloud-test-bundle-v1","repository":"sv3t0v1k/homecloud",
         "channel":"test","commit":A,"tag":"test-"+A,"manifest_sha256":SID}

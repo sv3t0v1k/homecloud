@@ -25,7 +25,8 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '13d67c2fc59892e790774cd300e39bb2f6de1e0b394226091fa69bfc20397b24',
+    'browser.cjs': '13d5ae71ce69d169389418a544159efefa2752f5b660a9fde24b2d8e8fd8e63e',
+    'signed-update-file-canary.cjs': '76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
     'host-probe.py': 'aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949',
 }
@@ -42,6 +43,14 @@ FIXTURE_HOSTS_FILE = Path('/etc/hosts')
 PROBE = '/usr/local/libexec/homecloud-ui-update-status'
 REPORT = '/dev/virtio-ports/hc.status'
 STAGE = 'GUARD'
+FILE_CANARY_PASS = 'STOCK_FILE_CONTINUITY_VERIFIED'
+FILE_FAILURES = {'FILE_CANARY_SOURCE_FAILED': 0, 'FILE_CANARY_TARGET_FAILED': 1}
+
+
+class FileCheckFailure(Exception):
+    def __init__(self, kind, submissions):
+        super().__init__('stock file continuity refused')
+        self.kind, self.submissions = kind, submissions
 
 
 def require(ok, message):
@@ -55,7 +64,7 @@ def validate_plan(p):
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
     require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only') and type(p['ssd']) is bool, 'mode')
     require(p['target'] == MERGE.B_HEAD and
-            (p['source'] is None if p['mode'] == 'host-only' else MERGE.actual_sha(p['source'])),
+            (p['source'] is None if p['mode'] == 'host-only' else p['source'] == MERGE.PUBLISHED_A),
             'wrong fixed PR pair or actual source merge')
     disks = p['disks']
     require(set(disks) == {'db', 'storage', 'upload'} and len(set(disks.values())) == 3, 'disk plan')
@@ -556,29 +565,6 @@ print(json.dumps(m['catalogue_entry'](channel='test', test_public_der=m['trusted
     return x
 
 
-def await_source_publication(p):
-    source = p['source']
-    initial = official_entry()
-    require(initial['tag'] == 'test-' + MERGE.PRE_TEST, 'signed TEST feed advanced before A window')
-    require(MERGE.test_tip(Path(REF_A)) == source and MERGE.pull('B') is None,
-            'canonical TEST moved before A publication window')
-    emit('A_WINDOW', source=source)
-    until = time.monotonic() + 55 * 60
-    while time.monotonic() < until:
-        try:
-            value = official_entry()
-        except (ValueError, KeyError, sp.SubprocessError):
-            time.sleep(15)
-            continue
-        require(value['tag'] in ('test-' + MERGE.PRE_TEST, 'test-' + source),
-                'unapproved signed TEST appeared before A installation')
-        if value['tag'] == 'test-' + source:
-            require(MERGE.test_tip(Path(REF_A)) == source, 'canonical TEST moved before fetching A')
-            return value['manifestSha256']
-        time.sleep(15)
-    raise ValueError('official A unavailable')
-
-
 def checked_guest_memory(raw):
     wanted = {'MemTotal':7*1024**3, 'MemAvailable':2*1024**3}
     seen = {}
@@ -593,11 +579,15 @@ def checked_guest_memory(raw):
 
 
 def already_published_source(p):
-    require(p['mode']=='install-a-only','already-published A is not a publication window')
+    require(p['mode'] in ('install-a-only','signed-ui') and p['source'] == MERGE.PUBLISHED_A,
+            'exact published A required')
     e = official_entry()
-    require(e['tag']=='test-'+p['source'] and MERGE.test_tip(Path(REF_A))==p['source']
-            and MERGE.pull('B') is None,
+    require(e['tag'] == 'test-' + MERGE.PUBLISHED_A
+            and e['manifestSha256'] == MERGE.PUBLISHED_A_MANIFEST
+            and MERGE.test_tip(Path(REF_A)) == MERGE.PUBLISHED_A,
             'exact published A or current protected TEST is unavailable')
+    if p['mode'] == 'signed-ui':
+        require(MERGE.pull('B') is None, 'approved B merged before A installation')
     return e['manifestSha256']
 
 
@@ -681,8 +671,23 @@ def run_browser(plan, script, pwd, timeout):
     out = BASE/(script+'.json')
     out.write_text(json.dumps(plan))
     out.chmod(0o644)
-    return json.loads(browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
-                                 input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout))
+    try:
+        return json.loads(browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
+                                     input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout))
+    except sp.CalledProcessError as error:
+        # Never pass raw stdout/stderr. Sample only the two enumerated signed TEST failures.
+        if script == 'browser.cjs' and error.returncode == 1 and isinstance(error.output, bytes) and 0 < len(error.output) <= 4096:
+            try:
+                report = json.loads(error.output)
+            except (ValueError, RecursionError):
+                report = None
+            if type(report) is dict:
+                kind, submissions = report.get('error'), report.get('submissions')
+                if ((report.get('result'), report.get('channel'), report.get('mode')) == ('FAILED','test','install')
+                        and type(kind) is str and kind in FILE_FAILURES and type(submissions) is int
+                        and submissions == FILE_FAILURES[kind]):
+                    raise FileCheckFailure(kind, submissions) from None
+        raise
 
 
 def observe(p, ident, pwd):
@@ -715,8 +720,9 @@ def observe(p, ident, pwd):
     check = run_browser({**readonly,'sourceProof':source_proof(REF_A)},'observe-source.cjs',pwd,120)
     require(check == {'result':'SOURCE_UI_VERIFIED','source':a,'submissions':0}
             and read_current(proof(),ident,time.time(),a),'A source UI and host did not agree')
-    require(MERGE.test_tip(Path(REF_A)) == a and MERGE.pull('B') is None,
-            'B merged or canonical TEST moved before A_READY')
+    require(MERGE.test_tip(Path(REF_A)) == a, 'canonical TEST moved before A_READY')
+    if p['mode'] == 'signed-ui':
+        require(MERGE.pull('B') is None, 'approved B merged before A_READY')
     if p['mode'] == 'install-a-only':
         emit('A_INSTALL_VERIFIED',source=a,sourceId=ident)
         return
@@ -738,11 +744,13 @@ def observe(p, ident, pwd):
     plan = {**readonly,'mode':'install','timeoutSeconds':900,
             'target':{'version':'test-'+b,'commit':b,'manifestSha256':dest},
             'sourceProof':source_proof(REF)}
-    report = run_browser(plan,'browser.cjs',pwd,1020)
+    report = run_browser(plan,'browser.cjs',pwd,1140)
     require(report.get('result') == 'INSTALLED_UI' and report.get('submissions') == 1
             and report.get('baseline') == a and report.get('target') == b
-            and report.get('manifestSha256') == dest,'UI proof incomplete')
-    emit('UI_DONE',source=a,target=b,sourceId=ident,targetId=dest,submissions=1,result='INSTALLED_UI')
+            and report.get('manifestSha256') == dest and report.get('files') == FILE_CANARY_PASS,
+            'UI or stock file continuity proof incomplete')
+    emit('UI_DONE',source=a,target=b,sourceId=ident,targetId=dest,submissions=1,
+         result='INSTALLED_UI',files=FILE_CANARY_PASS)
 
 
 def source_proof(path):
@@ -760,17 +768,20 @@ def freeze_reference(path, a):
 
 
 def fetch_reviewed_refs(repo):
-    for rev,tree in ((MERGE.PUBLIC,MERGE.A_TREE),(MERGE.A_HEAD,MERGE.A_TREE),
-                     (MERGE.REVIEW,MERGE.B_TREE),(MERGE.B_HEAD,MERGE.B_TREE)):
+    for rev,tree in {MERGE.PUBLIC:MERGE.A_TREE, MERGE.A_HEAD:MERGE.A_TREE,
+                     MERGE.REVIEW:MERGE.B_TREE, MERGE.B_HEAD:MERGE.B_TREE}.items():
         MERGE.fetch_tree(repo,rev,tree)
 
 
-def prepare_source(a):
+def prepare_source(a, *, paired):
     repo = Path(REF_A)
     MERGE.new_repo(repo)
-    require(MERGE.pull('B') is None, 'B is not an open fixed PR')
     MERGE.admit(repo,'A',exact=a)
-    fetch_reviewed_refs(repo)
+    if paired:
+        require(MERGE.pull('B') is None, 'B is not an open fixed PR')
+        fetch_reviewed_refs(repo)
+    else:
+        MERGE.fetch_tree(repo,MERGE.PUBLIC,MERGE.A_TREE)
     freeze_reference(REF_A,a)
 
 
@@ -848,15 +859,11 @@ def main():
         configure_fixture_origin(p)
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
-        prepare_source(p['source'])
+        prepare_source(p['source'], paired=p['mode'] == 'signed-ui')
     emit('HOST_READY')
     if p['mode'] != 'host-only':
-        if p['mode'] == 'install-a-only':
-            STAGE = 'PUBLISHED_A'
-            expected = already_published_source(p)
-        else:
-            STAGE = 'WAIT_SIGNED_A'
-            expected = await_source_publication(p)
+        STAGE = 'PUBLISHED_A'
+        expected = already_published_source(p)
         STAGE = 'INSTALL_A'
         try:
             ident, pwd = install_source(p,expected)
@@ -873,6 +880,11 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except FileCheckFailure as error:
+        try:
+            emit('STOP', stage='SIGNED_DISCOVERY_OR_UI', fileCheck=error.kind, submissions=error.submissions)
+        finally:
+            sys.exit(1)
     except BrowserFailure as error:
         try:
             emit('STOP', **browser_event(error))

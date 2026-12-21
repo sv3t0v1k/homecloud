@@ -2,6 +2,7 @@
 
 // Browser acceptance only. Never provisions a host, fabricates a receipt,
 // changes catalogue/key configuration or invokes an update API directly.
+const { createTestFileCanary } = require('./signed-update-file-canary.cjs');
 const fs = require('node:fs');
 const dns = require('node:dns/promises');
 const os = require('node:os');
@@ -12,11 +13,13 @@ const { setTimeout: delay } = require('node:timers/promises');
 const BASE_COMMIT = '9f76b4b71fed2af1cb4ba562511b145e604424cf';
 const BASE_RELEASE = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe';
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
-const REVIEWED_TARGET_COMMIT = '27868b50ac4c9694a22744b16d03ce5d6f15e016';
-const REVIEWED_TARGET_TREE = 'c4a6e44001694316c2ebb0dfbdb72426f040c5bb';
+const TEST_BASELINE_COMMIT = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
+const TEST_BASELINE_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
+const REVIEWED_TARGET_COMMIT = '3530e38eaadaef812005796941c78c12722c6ca5';
+const REVIEWED_TARGET_TREE = '1a2ead487b62f1bbad45b3a40a4048f521c9479b';
 const TEST_PREVIOUS = 'b62f0832842c321249acf19d96471aee3cab6dbe';
 const A_HEAD = '4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9';
-const B_HEAD = '79af2f59f99102e0f010549311fd93d67426b4cc';
+const B_HEAD = 'd1e8eea03ce470026561966df70d4e52f243c149';
 const MERGE_PROOF = 'homecloud-ui-update-merge-proof-v1';
 const REFERENCE_A = '/var/lib/hc-rehearsal/reference-a';
 const REFERENCE_PAIR = '/var/lib/hc-rehearsal/reference';
@@ -83,7 +86,8 @@ function validatePlan(raw) {
   requireCheck(identity(baseline) &&
     (channel === 'release'
       ? baseline.commit === BASE_COMMIT && baseline.version === 'v1.0.6' && baseline.manifestSha256 === BASE_RELEASE
-      : baseline.version === `test-${baseline.commit}` && baseline.manifestSha256 !== BASE_RELEASE), 'INVALID_BASELINE');
+      : baseline.commit === TEST_BASELINE_COMMIT && baseline.version === `test-${TEST_BASELINE_COMMIT}` &&
+        baseline.manifestSha256 === TEST_BASELINE_MANIFEST), 'INVALID_BASELINE');
   if (target !== null || mode === 'install') {
     requireCheck(identity(target) && target.commit !== baseline.commit && target.manifestSha256 !== baseline.manifestSha256 &&
       target.manifestSha256 !== BASE_RELEASE && (channel === 'test' ? target.version === `test-${target.commit}` :
@@ -151,7 +155,8 @@ function verifySourceProof(plan, resolve = gitCommitObject) {
   }
   const proof = plan.sourceProof;
   assertProofShape(proof, proofRepository(plan.mode, plan.target));
-  requireCheck(plan.channel === 'test' && SHA.test(plan.baseline?.commit ?? '') &&
+  requireCheck(plan.channel === 'test' && plan.baseline?.commit === TEST_BASELINE_COMMIT &&
+    plan.baseline.manifestSha256 === TEST_BASELINE_MANIFEST &&
     (plan.target ? SHA.test(plan.target.commit ?? '') : plan.mode === 'observe'), 'INVALID_SOURCE_PROOF');
   const read = commit => resolve(proof.repository, commit);
   const a = read(plan.baseline.commit);
@@ -332,10 +337,14 @@ async function openUpdates(browser, plan, password, gate, report) {
   requireCheck(new URL(page.url()).origin === plan.origin, 'WRONG_ORIGIN');
   await page.getByLabel('Электронная почта', { exact: true }).fill(`hc-ui-update-${plan.fixtureId}@example.test`);
   await page.getByLabel('Пароль', { exact: true }).fill(password);
-  await Promise.all([
+  const fileProof = plan.mode === 'install' && plan.channel === 'test';
+  const [login] = await Promise.all([
+    fileProof ? page.waitForResponse(response => response.url() === `${plan.origin}${API}/auth/login` &&
+      response.request().method() === 'POST' && response.status() === 200) : null,
     page.waitForURL(`${plan.origin}/files`, { waitUntil: 'domcontentloaded' }),
     page.getByRole('button', { name: 'Войти', exact: true }).click(),
   ]);
+  const token = login ? (await envelope(login, 200)).accessToken : null;
   report.phase = 'open_updates';
   await page.getByRole('button', { name: /^Открыть аккаунт:/ }).click();
   const settings = page.getByRole('dialog', { name: 'Настройки HomeCloud' });
@@ -347,7 +356,7 @@ async function openUpdates(browser, plan, password, gate, report) {
   ]);
   const result = await envelope(check, 200);
   await waitForValue(() => observed.job, 15000, 'JOB_UNAVAILABLE');
-  return { context, page, section, result, observed };
+  return { context, page, section, result, observed, token };
 }
 
 async function verifyLabel(ui, plan, identity) {
@@ -403,6 +412,13 @@ async function main() {
 
     report.phase = 'candidate_and_queue';
     assertReady(plan, ui.result, ui.observed.job, hostState());
+    let original;
+    if (plan.channel === 'test') {
+      report.phase = 'file_canary_source';
+      original = await createTestFileCanary(plan, ui.token).seedOriginal();
+    }
+    report.phase = 'candidate_and_queue';
+    assertReady(plan, ui.result, ui.observed.job, hostState());
     await ui.section.getByRole('button', { name: `Установить ${plan.target.version}`, exact: true }).click();
     const confirmation = ui.section.getByRole('group', { name: 'Подтверждение установки', exact: true });
     await confirmation.waitFor();
@@ -439,13 +455,20 @@ async function main() {
     const updated = await openUpdates(browser, plan, password, readOnly, report);
     await verifyLabel(updated, plan, plan.target);
     requireCheck(readOnly.violations === 0 && matchesLock(hostState().installed, plan.target, plan.channel), 'WRONG_HOST_TARGET');
+    if (plan.channel === 'test') {
+      report.phase = 'file_canary_target';
+      report.files = await createTestFileCanary(plan, updated.token).verifyAfterUpdate(original);
+      requireCheck(readOnly.violations === 0 && matchesLock(hostState().installed, plan.target, plan.channel), 'WRONG_HOST_TARGET');
+    }
     report.phase = 'complete';
     report.result = 'INSTALLED_UI';
     report.target = plan.target.commit;
     report.manifestSha256 = plan.target.manifestSha256;
   } catch (error) {
     // Browser errors may include form contents. Never output them or a trace.
-    report.error = error instanceof AcceptanceError ? error.code : 'RUNNER_ERROR';
+    report.error = report.phase === 'file_canary_source' ? 'FILE_CANARY_SOURCE_FAILED'
+      : report.phase === 'file_canary_target' ? 'FILE_CANARY_TARGET_FAILED'
+      : error instanceof AcceptanceError ? error.code : 'RUNNER_ERROR';
     if (report.error === 'NO_VERIFIED_CANDIDATE') {
       report.result = 'NOT_RUN';
       process.exitCode = 77;

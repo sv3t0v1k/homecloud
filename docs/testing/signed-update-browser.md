@@ -8,10 +8,10 @@
 | --- | --- |
 | `PRECHECK_ONLY`, exit 77 | Реальный браузер вошёл нужным администратором и прочитал экран «Обновления». Запрос установки не отправлялся. |
 | `NOT_RUN`, exit 77 | Ни одной установки: штатное обнаружение не дало проверенного кандидата. |
-| `INSTALLED_UI`, exit 0 | Один POST штатной кнопки с точным `manifestSha256`, HTTP 202/`QUEUED`; свежая квитанция хоста `INSTALLED/COMPLETE`, совпадающий установленный lock и новый установленный SHA после повторного входа. |
+| `INSTALLED_UI`, exit 0 | Один POST штатной кнопки с точным `manifestSha256`, HTTP 202/`QUEUED`; свежая квитанция хоста `INSTALLED/COMPLETE`, совпадающий установленный lock и новый установленный SHA после повторного входа. Для hosted TEST также `STOCK_FILE_CONTINUITY_VERIFIED`. |
 | `FAILED`, exit 1 | Условия или доказательства не соблюдены. Если `submissions` не равен нулю, проверить состояние хоста. Не отправлять заявку повторно. |
 
-Проверка не квалифицирует восстановление, физические диски или сохранность пользовательских данных. Снимки, canary-файлы, проверку очереди после архивации и аварийные сценарии выполняют отдельно по [эксплуатационной процедуре](ssd-signed-update.md). Прогон `observe` не считается приёмкой обновления.
+Проверка не квалифицирует восстановление, физические диски, подключённые внешние библиотеки или сохранность реальных пользовательских данных. Снимки, дополнительные проверки сохранности, проверку очереди после архивации и аварийные сценарии выполняют отдельно по [эксплуатационной процедуре](ssd-signed-update.md). Прогон `observe` не считается приёмкой обновления.
 
 ## Подготовка одноразового стенда
 
@@ -30,6 +30,8 @@ sudo sh deploy/user/bootstrap.sh --local-bootstrap --tag v1.0.6 \
 4. TEST использует независимый штатный TEST-якорь и официальные подписанные TEST-поставки. Для этой пары допустимы только фактические merge SHA закреплённых PR в защищённую `test`, с точными упорядоченными родителями и целыми reviewed Git-деревьями. Порядок merge и публикации: [репетиция TEST](../../scripts/tests/update-rehearsal/SIGNED-TEST.md). Не использовать неподписанный `--ref`, не смешивать RELEASE и TEST. Эквивалентность Git-деревьев не означает тождество OCI-поставок; TEST не засчитывается как публичное RELEASE-обновление.
    Hosted TEST сам связывает `hc-ui-update-<fixtureId>.example.test` с `127.0.0.1` только в одноразовом госте.
    Канонический HTTPS origin и сертификат используют это имя, не IP. Числовой loopback в примерах ручного RELEASE — старый транспорт для локального наблюдения, не рецепт запуска штатного production v1.0.6: его валидатор такой `FRONTEND_URL` отвергает. Этот TEST-патч не квалифицирует и не расширяет RELEASE.
+
+Перед заявкой на hosted TEST runner подтверждает точную учётку только что созданного владельца (квота и использование 0), штатным API назначает **только ей 64 КиБ**, затем записывает и скачивает маленький синтетический файл A. После подтверждённых `INSTALLED/COMPLETE`, смены lock и нового входа на точный B он сверяет тот же ID владельца и сохранённую квоту, прежний ID, метаданные и каждый байт файла, проверяет 404 на несуществующем файле и записывает и скачивает другой маленький файл. Оба upload используют штатный SSD ON и SHA-256, один chunk и один `complete` без повторов. Учётка, аутентификация и адрес взяты только из уже проверенного гостя. Отправка запроса обновления остаётся исключительно через кнопку UI. `guest-install-a`, `observe` и отдельный сценарий RELEASE не выполняют этих записей. Файловый отказ после постановки обновления в очередь не разрешает повторную заявку.
 
 ### Привязка runner к стенду
 
@@ -68,21 +70,21 @@ sudo install -o root -g root -m 0444 /path/to/lab-marker.json /run/homecloud-ui-
 
 Для `install` поставить `"mode": "install"`, заменить `target` объектом из точно проверенных `version`, `commit`, `manifestSha256` официального кандидата. Для TEST `version` для базы и цели имеет формат `test-<полный commit>`, `manifestSha256` берётся из соответствующего подписанного TEST-бандла. Пара должна принадлежать **одному каналу**, заранее устанавливается только исходная сборка; указывайте только доступную пару, не выдумывайте целевой manifest для PR. Задать `timeoutSeconds` (30–900) только при необходимости.
 
-Для TEST `baseline.commit` и `target.commit` — фактические merge SHA, подтверждённые в [репетиции TEST](../../scripts/tests/update-rehearsal/SIGNED-TEST.md); approved heads #175 и #181, preview GitHub и неподписанные коммиты указывать нельзя. `manifestSha256` берётся только из штатной подписанной поставки. Для финального install обязательны:
+Для TEST `baseline.commit` и `target.commit` — фактические merge SHA, подтверждённые в [репетиции TEST](../../scripts/tests/update-rehearsal/SIGNED-TEST.md); head PR, GitHub preview и неподписанные коммиты указывать нельзя. Старый #181 не подходит. `manifestSha256` берётся только из штатной подписанной поставки. Для финального install обязательны:
 
 ```json
 "sourceProof": {
   "format": "homecloud-ui-update-merge-proof-v1",
   "repository": "/var/lib/hc-rehearsal/reference",
-  "reviewedTargetCommit": "27868b50ac4c9694a22744b16d03ce5d6f15e016",
-  "reviewedTargetTree": "c4a6e44001694316c2ebb0dfbdb72426f040c5bb"
+  "reviewedTargetCommit": "3530e38eaadaef812005796941c78c12722c6ca5",
+  "reviewedTargetTree": "1a2ead487b62f1bbad45b3a40a4048f521c9479b"
 }
 ```
 
 Отдельный readonly observer для A использует такой же proof с `/var/lib/hc-rehearsal/reference-a`, без target. Эти root-owned bare Git снимки отделены от установленного приложения и проверяются runner по полным tree и raw упорядоченным родителям. Proof не доступен для RELEASE и не заменяет штатную подпись, worker и каталог.
 
 ```sh
-node --test scripts/tests/signed-update-browser.test.cjs
+node --test scripts/tests/signed-update-browser.test.cjs scripts/tests/signed-update-file-canary.test.cjs
 # Bash, пароль только одноразового администратора; не включать set -x.
 read -rs -p 'Fixture password: ' fixture_password; printf '\n'
 printf '%s\n' "$fixture_password" | HOMECLOUD_PLAYWRIGHT_MODULE="$work/node_modules/playwright" \

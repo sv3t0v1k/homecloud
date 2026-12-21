@@ -78,7 +78,7 @@ class RuntimeObservation(unittest.TestCase):
             query.assert_not_called()
         error, _ = self.event(UP+'\n')
         error = guest.INSTALL.InstallFailure('PROMPT_PASSWORD', 'INSTALLER_BACKEND_UP')
-        p = outer.plan('abcdef123456', 'guest-install-a', 'aa'*20)
+        p = outer.plan('abcdef123456', 'guest-install-a', 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48')
         with patch.object(guest, 'txt', return_value='none'), patch.object(guest.INSTALL, 'collect_runtime') as query:
             self.assertIsNone(guest.install_runtime(error, p))
             query.assert_not_called()
