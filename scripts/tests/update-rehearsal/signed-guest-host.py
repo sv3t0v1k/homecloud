@@ -8,11 +8,11 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='1fd5930ad7b24bbbb262eca4d692b7f93529613900b4be3ac16752af8639fff0'
+GUEST_PIN='8619267becb177a18036247c3738f6d62df36563dea784c10746acc846d667d4'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
-DIAGNOSTICS_PIN='160d4b86e718dc5858276ebfabe20ac69b7651383a4aa821b5359e70d0bb3d1c'
+DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
 MERGE_PIN='945f6550c7953be165e88962f7c0ebd49c6fe64ac0aff0a58681e8ba56160a47'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
@@ -156,12 +156,16 @@ def accepted(x,mode,seen,source_id):
             need(mode!="guest-preflight" and diagnostics.accept(stage,kind),"malformed refusal")
             if diagnostics.needs_runtime(diagnostics.InstallFailure(stage,kind)):
                 earlier=["HOST_READY"]+(["A_WINDOW"] if mode=="signed-A-to-B" else [])
+                mandatory=fields|{"compose"}
                 need([row["phase"] for row in seen]==earlier and
-                     set(x) in (fields|{"compose"},fields|{"compose","runtime"}) and
+                     mandatory<=x.keys()<=mandatory|{"runtime","startup"} and
                      ("runtime" not in x or type(x["runtime"]) is dict),"malformed refusal")
-                try:summary=diagnostics.runtime_summary(x["compose"],x.get("runtime"))
+                try:
+                    summary=diagnostics.runtime_summary(x["compose"],x.get("runtime"))
+                    suffix=" "+diagnostics.startup_summary(x["startup"]) if "startup" in x else ""
                 except ValueError:raise ValueError("malformed refusal") from None
-                reason=f"guest stopped at INSTALL_A {stage}: {kind.removeprefix('INSTALLER_')}; {summary}"
+                prefix="INSTALL_A" if suffix else "guest stopped at INSTALL_A"
+                reason=f"{prefix} {stage}: {kind.removeprefix('INSTALLER_')}; {summary}{suffix}"
                 need(len(reason)<=120,"malformed refusal")
                 raise ValueError(reason)
             need(set(x)==fields,"malformed refusal")

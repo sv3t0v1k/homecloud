@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Closed diagnostics for signed disposable A installation. Never relay child output."""
 from contextlib import contextmanager
+from calendar import timegm
+import datetime
 import os
 import re
 import selectors
@@ -78,7 +80,22 @@ _COMPOSE_PREFIXES = (
     ('Error response from daemon:', 'D'),
 )
 _RUNTIME_KINDS = frozenset({'INSTALLER_BACKEND_UP', 'INSTALLER_BACKEND_STOP'})
-_COMPOSE_CODES = frozenset(code for _, code in _COMPOSE_PREFIXES) | {'-'}
+_COMPOSE_OUTCOMES = (
+    (rb'container [a-z0-9._-]{1,128} exited \([0-9]{1,3}\)', 'E'),
+    (rb'container [a-z0-9._-]{1,128} is unhealthy', 'U'),
+    (rb'container [a-z0-9._-]{1,128} has no healthcheck configured', 'S'),
+    (rb'context canceled', 'K'),
+    (rb'context deadline exceeded', 'T'),
+    (rb'hc-ui-update-[0-9a-f]{12} is missing dependency (?:db|backend|preview-worker)', 'L'),
+    (rb'(?:application not healthy after [0-9hms.]{1,24}|timeout waiting for dependencies)', 'W'),
+)
+_COMPOSE_CODES = (frozenset(c for _, c in _COMPOSE_PREFIXES + _COMPOSE_OUTCOMES) | {'-'})
+# Strip only the whitelisted CSI decoration used by the progress painter.
+_CSI = re.compile(rb'\x1b\[[0-9;?]{0,20}[A-HJKSTfhlmsu]')
+_FRAME_CAP = 1024
+_COMPOSE_PRECEDENCE = {'-':0,'K':1,'T':1,'D':1,'W':2,'H':2,
+                       'A':3,'N':3,'M':3,'O':3,'E':3,'L':3,'U':3,'S':3}
+
 
 _BUDGET = 2 * 1024 * 1024
 _CHUNK = 4096
@@ -103,6 +120,9 @@ class InstallFailure(Exception):
             raise ValueError('invalid installation diagnostic')
         super().__init__(stage, kind)
         self.compose = '-'
+        self.stock_exit = None
+        self.started_at = None
+        self.startup = None
 
     @property
     def stage(self):
@@ -117,7 +137,7 @@ def needs_runtime(error):
     return type(error) is InstallFailure and error.stage == 'PROMPT_PASSWORD' and error.kind in _RUNTIME_KINDS
 
 
-def event(error, runtime=None):
+def event(error, runtime=None, startup=None):
     if type(error) is not InstallFailure or len(error.args) != 2 or not accept(*error.args):
         raise ValueError('invalid installation diagnostic')
     result = {'stage': 'INSTALL_A', 'installPhase': error.stage, 'kind': error.kind}
@@ -127,7 +147,10 @@ def event(error, runtime=None):
         result['compose'] = error.compose
         if runtime is not None:
             result['runtime'] = runtime
-    elif runtime is not None:
+        if startup is not None:
+            startup_summary(startup)
+            result['startup'] = startup
+    elif runtime is not None or startup is not None:
         raise ValueError('invalid installation diagnostic')
     return result
 
@@ -190,13 +213,70 @@ class _ExactLines:
         return next((kind for _, kind in lines if kind in self._hits), None)
 
 
+class _TerminalOutcome:
+    """One bounded private in-flight frame only; retains no completed input."""
+    def __init__(self):
+        self._partial = bytearray()
+        self._overlong = False
+        self._left = _BUDGET
+        self.code = '-'
+
+    def write(self, data):
+        if type(data) not in (str, bytes) or not self._left:
+            return
+        for start in range(0, min(len(data), self._left), _CHUNK):
+            if not self._left:
+                break
+            block = data[start:start+_CHUNK]
+            if type(block) is str:
+                block = block.encode('utf-8', 'surrogatepass')
+            block = block[:self._left]
+            self._left -= len(block)
+            for i, part in enumerate(block.replace(b'\r', b'\n').split(b'\n')):
+                if i:
+                    if not self._overlong and self._partial:
+                        self._classify()
+                    self._partial.clear()
+                    self._overlong = False
+                if len(self._partial)+len(part) > _FRAME_CAP:
+                    self._partial.clear()
+                    self._overlong = True
+                if not self._overlong:
+                    self._partial.extend(part)
+
+    def _classify(self):
+        line = _CSI.sub(b'', self._partial).strip()
+        if b'\x1b' in line:
+            return
+        line = line.removeprefix(b'Error: ')
+        for form, code in _COMPOSE_OUTCOMES:
+            if re.fullmatch(form, line):
+                if _COMPOSE_PRECEDENCE[code] >= _COMPOSE_PRECEDENCE[self.code]:
+                    self.code = code
+                return
+        for text, code in _COMPOSE_PREFIXES:
+            if line.startswith(text.encode('ascii')):
+                if _COMPOSE_PRECEDENCE[code] >= _COMPOSE_PRECEDENCE[self.code]:
+                    self.code = code
+                return
+
+    def discard(self):
+        self._partial.clear()
+
+
 class Capture(_ExactLines):
     """Supply only as pexpect logfile_read, never logfile or logfile_send."""
     def __init__(self):
-        super().__init__(_ALL_TERMINAL_LINES, _COMPOSE_PREFIXES)
+        super().__init__(_ALL_TERMINAL_LINES)
+        self._outcome = _TerminalOutcome()
+
+    def write(self, data):
+        super().write(data)
+        self._outcome.write(data)
 
     def compose_reason(self):
-        return self._pick(_COMPOSE_PREFIXES) or '-'
+        self._outcome.discard()
+        return self._outcome.code
 
 
 def _classify(stage, error, capture):
@@ -333,7 +413,18 @@ def _docker_read(args, limit, *, merge_stderr=False):
 def _log_hint(role, output):
     matches = _ExactLines(_LOG_LINES[role])
     matches.write(output)
-    return matches._pick(_LOG_LINES[role]) or '-'
+    known = matches._pick(_LOG_LINES[role]) or '-'
+    if role == 'backend' and known != 'G' and type(output) is bytes:
+        # Keep only category, never an address, errno detail, SQL or a line.
+        for raw in output.splitlines():
+            if len(raw) > _FRAME_CAP:
+                continue
+            line = _CSI.sub(b'', raw.strip())
+            if re.fullmatch(rb'(?:Error: )?connect ECONNREFUSED (?:[0-9.]{3,15}|\[[a-fA-F0-9:]{2,45}\]):5432', line):
+                return 'T'
+            if re.fullmatch(rb'(?:Error: )?getaddrinfo (?:ENOTFOUND|EAI_AGAIN) db', line):
+                return 'N'
+    return known
 
 
 def _observe(project, role):
@@ -385,6 +476,8 @@ def runtime_summary(compose, runtime):
             raise ValueError(msg)
         state, health, code, error, marker = row
         hints = frozenset(c for _, c in _LOG_LINES[role]) | {'-'}
+        if role == 'backend':
+            hints |= {'T','N'}
         if tuple(row) not in (_MISSING, _UNKNOWN) and not (
             type(state) is str and state in _STATES.values()
             and type(health) is str and health in _HEALTH.values()
@@ -395,3 +488,115 @@ def runtime_summary(compose, runtime):
             raise ValueError(msg)
         fields.append(name+':'+'.'.join(str(part) for part in row))
     return ' '.join(fields)
+
+
+# Only projections from the local rootful daemon are queried. No health log
+# Output, inspect error text, image/argv/env dumps, IDs in receipts, or wall
+# clock timestamps are printed. Historical labels are scoped to this guest.
+_EVENT_FMT = (
+    '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "com.docker.compose.project"}} '
+    '{{index .Actor.Attributes "com.docker.compose.service"}} '
+    '{{if index .Actor.Attributes "exitCode"}}{{index .Actor.Attributes "exitCode"}}{{else}}-{{end}}'
+)
+_META_FMT = (
+    '{{index .Config.Labels "com.docker.compose.project"}} '
+    '{{index .Config.Labels "com.docker.compose.service"}} {{.RestartCount}} '
+    '{{if .State.Health}}{{range .State.Health.Log}}{{.ExitCode}},{{end}}{{end}}'
+)
+_EVENT_LIMIT = 65536
+_PG_COMPLETE = re.compile(
+    rb'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})'
+    rb'(?:\.([0-9]{1,9}))?Z PostgreSQL init process complete; ready for start up\.'
+)
+
+
+def _startup_trace(project, trace, pg):
+    if (type(project) is not str or not _PROJECT.fullmatch(project) or
+        type(trace) is not bytes or len(trace) > _EVENT_LIMIT):
+        return None
+    envelope = re.compile(
+        rb'([0-9]{16,20}) (start|die|oom|health_status: (?:starting|healthy|unhealthy)) '
+        + re.escape(project.encode('ascii')) + rb' backend (-|[0-9]{1,3})'
+    )
+    starts, exits, oom = [], [], False
+    for line in trace.splitlines():
+        m = envelope.fullmatch(line)
+        if not m:
+            continue
+        stamp = int(m[1])
+        if m[2] == b'start':
+            starts.append(stamp)
+        elif m[2] == b'die' and m[3] != b'-' and int(m[3]) <= 255:
+            exits.append((stamp,int(m[3])))
+        elif m[2] == b'oom':
+            oom = True
+    order = '-'
+    if starts and type(pg) is bytes and len(pg) <= _EVENT_LIMIT:
+        complete = []
+        for line in pg.splitlines():
+            m = _PG_COMPLETE.fullmatch(line)
+            if not m:
+                continue
+            try:
+                instant = datetime.datetime.strptime(m[1].decode('ascii'), '%Y-%m-%dT%H:%M:%S')
+                complete.append(timegm(instant.utctimetuple())*10**9 + int((m[2] or b'0').ljust(9,b'0')))
+            except (ValueError, OverflowError):
+                continue
+        if len(complete) == 1:
+            order = 'B' if min(starts) < complete[0] else 'A' if min(starts) > complete[0] else '='
+    return min(len(starts),99), max(exits)[1] if exits else None, order, oom
+
+
+def _role_id(project, role):
+    ids = _docker_read(('ps', '--all', '--quiet', '--no-trunc', '--filter',
+                       'label=com.docker.compose.project='+project, '--filter',
+                       'label=com.docker.compose.service='+role, '--filter',
+                       'label=com.docker.compose.oneoff=False'), 1024)
+    if ids and re.fullmatch(rb'[a-f0-9]{64}\n?', ids):
+        return ids.decode('ascii').strip()
+    return None
+
+
+def startup_observation(project, started_at, stock_exit):
+    if type(project) is not str or not _PROJECT.fullmatch(project):
+        raise ValueError('invalid installation diagnostic')
+    if stock_exit is not None and (type(stock_exit) is not int or not 0 <= stock_exit <= 255):
+        stock_exit = None
+    event_start, last_die, restarts, health_exit, order, oom = None,None,None,None,'-',False
+    now = time.time()
+    if type(started_at) is int and 0 <= now-started_at <= 1500:
+        data = _docker_read(('events','--since',str(started_at),'--until',f'{now:.6f}',
+            '--filter','type=container','--filter','label=com.docker.compose.project='+project,
+            '--filter','label=com.docker.compose.service=backend','--filter','event=start',
+            '--filter','event=die','--filter','event=oom','--filter','event=health_status',
+            '--format',_EVENT_FMT),_EVENT_LIMIT)
+        db = _role_id(project,'db')
+        logs = (_docker_read(('logs','--tail','48','--timestamps','--since',str(started_at),db),
+                             _EVENT_LIMIT,merge_stderr=True) if db else None)
+        parsed = _startup_trace(project,data,logs)
+        if parsed is not None:
+            event_start,last_die,order,oom = parsed
+    backend = _role_id(project,'backend')
+    if backend:
+        data = _docker_read(('inspect','--type','container','--format',_META_FMT,backend),1024)
+        match = re.fullmatch(re.escape((project+' backend ').encode('ascii'))+
+                             rb'([0-9]{1,10}) ((?:-?[0-9]{1,3},){0,5})\n?',data or b'')
+        if match:
+            restarts = min(99,int(match[1]))
+            exits = match[2].rstrip(b',').split(b',')
+            if exits[-1] and 0 <= int(exits[-1]) <= 255:
+                health_exit = int(exits[-1])
+    return [stock_exit,event_start,last_die,restarts,health_exit,order,oom]
+
+
+def startup_summary(row):
+    if (type(row) is not list or len(row) != 7
+        or any(x is not None and (type(x) is not int or not 0 <= x <= maximum)
+               for x, maximum in zip(row[:5],(255,99,255,99,255),strict=True))
+        or type(row[5]) is not str or row[5] not in ('A','B','-','=')
+        or type(row[6]) is not bool):
+        raise ValueError('invalid installation diagnostic')
+    def item(x):
+        return '-' if x is None else str(x)
+    order = 'S' if row[5] == '=' else row[5]
+    return 'Q:'+item(row[0])+' K:'+'.'.join([*(item(x) for x in row[1:5]),order,'O' if row[6] else '-'])
