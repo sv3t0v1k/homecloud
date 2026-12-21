@@ -17,9 +17,9 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SOURCE = "444a9ad93d7a338ab286728081d2e39ba47cbbeb"
+SOURCE = "050a9a025d100b1512bdc1c9a3a5e4e193e43716"
 DIAG = runpy.run_path(str(HERE/"fixture-diagnostic.py"))
-TREE = "420d258bb53fa143be4730dbbd6d02211e880c6c"
+TREE = "cb1a938d672b97e085d231e5a5379618a70afbfa"
 PINS = {
     "build-browser.py": "aca3c8aba99d5cdb814547643e5e604d603709b645e9024a5444c5f1df6d7645",
     "host-only.py": "57a1bc784df3b789d53ae6ad6eb89ec364663b534574e9a9f8c256129330cdd3",
@@ -81,15 +81,15 @@ def checked_receipt(line):
     evidence=json.loads(line)
     need(isinstance(evidence,dict), "invalid proof")
     if evidence.get("phase")=="STOP":
-        if set(evidence)=={"phase","stage","step","browser","exit","oom","api","relay","bootstrap","apiExit","proof","upstream"}:
+        if set(evidence)=={"phase","stage","step","browser","exit","oom","api","relay","bootstrap","apiExit","proof","upstream","timing"}:
             need(evidence["stage"]=="fixture" and evidence["step"] in DIAG["SHELL_STEPS"]
                  and evidence["browser"] in DIAG["STAGES"]|{"unavailable"}
                  and type(evidence["exit"]) is int and 1<=evidence["exit"]<=255
                  and (evidence["oom"] is None or type(evidence["oom"]) is bool)
                  and evidence["api"] in DIAG["API_STEPS"] and evidence["relay"] in DIAG["RELAY_STEPS"]
-                 and DIAG["valid_bootstrap"](evidence["bootstrap"]) and DIAG["valid_proof"](evidence["proof"]) and DIAG["valid_upstream"](evidence["upstream"])
+                 and DIAG["valid_bootstrap"](evidence["bootstrap"]) and DIAG["valid_proof"](evidence["proof"]) and DIAG["valid_upstream"](evidence["upstream"]) and DIAG["valid_timing"](evidence["timing"])
                  and (evidence["apiExit"] is None or (type(evidence["apiExit"]) is int and 0<=evidence["apiExit"]<=255)), "invalid fixture diagnostic")
-            raise ValueError(f'guest step={evidence["step"]}; browser={evidence["browser"]}; exit={evidence["exit"]}; oom={evidence["oom"]}; api={evidence["api"]}; relay={evidence["relay"]}; bootstrap={evidence["bootstrap"]}; apiExit={evidence["apiExit"]}; proof={evidence["proof"]}; upstream={evidence["upstream"]}')
+            raise ValueError(f'guest step={evidence["step"]}; browser={evidence["browser"]}; exit={evidence["exit"]}; oom={evidence["oom"]}; api={evidence["api"]}; relay={evidence["relay"]}; bootstrap={evidence["bootstrap"]}; apiExit={evidence["apiExit"]}; proof={evidence["proof"]}; upstream={evidence["upstream"]}; timing={evidence["timing"]}')
         need(set(evidence)=={"phase","stage"} and evidence["stage"] in STAGES, "invalid stop")
         raise ValueError("guest stopped at "+evidence["stage"])
     need(set(evidence)==RECEIPT and evidence["phase"]=="PASS" and evidence["source"]==SOURCE

@@ -36,6 +36,12 @@ def valid_upstream(value):
     return value is None or (type(value) is dict and set(value)=={"route","status"}
         and isinstance(value["route"],str) and value["route"] in UPSTREAM_ROUTES
         and (value["status"] is None or (type(value["status"]) is int and 100<=value["status"]<=599)))
+def valid_timing(value):
+    return value is None or (type(value) is dict and set(value)=={"elapsedSec","quietSec","stop","chunks"}
+         and isinstance(value["stop"],str) and value["stop"] in {"none","deadline","no-progress"}
+         and type(value["chunks"]) is int and 0<=value["chunks"]<=1000
+         and type(value["elapsedSec"]) is int and 0<=value["elapsedSec"]<=1000
+         and type(value["quietSec"]) is int and 0<=value["quietSec"]<=value["elapsedSec"])
 def valid_proof(value):
     return value is None or (type(value) is dict and set(value)=={"reason","files","sessions","acks"}
          and isinstance(value["reason"],str) and value["reason"] in PROOF_REASONS
@@ -57,7 +63,7 @@ def regular(path, cap):
     except OSError:
         return b""
 def classify(root, code, before, after):
-    phase, stage, proof, upstream="unknown","unavailable",None,None
+    phase, stage, proof, upstream, timing="unknown","unavailable",None,None,None
     raw=regular(root/"fixture-stages.receipt",2048)
     if raw.endswith(b"\n"):
         names=raw.decode("ascii",errors="replace").splitlines()
@@ -71,6 +77,7 @@ def classify(root, code, before, after):
                 stage=report["stage"]
                 if valid_proof(report.get("proof")): proof=report.get("proof")
                 if valid_upstream(report.get("upstream")): upstream=report.get("upstream")
+                if valid_timing(report.get("timing")): timing=report.get("timing")
         except (ValueError,TypeError):
             pass
     return {"phase":"STOP","stage":"fixture","step":phase,"browser":stage,"exit":code,
@@ -78,6 +85,6 @@ def classify(root, code, before, after):
             "api":enum_receipt(root/"run/api-verdict",API_STEPS),
             "relay":enum_receipt(root/"run/relay-verdict",RELAY_STEPS),
             "bootstrap":bootstrap_receipt(root/"run/api-bootstrap-verdict"),
-            "apiExit":api_exit_receipt(root/"run/api-exit"),"proof":proof,"upstream":upstream}
+            "apiExit":api_exit_receipt(root/"run/api-exit"),"proof":proof,"upstream":upstream,"timing":timing}
 if __name__=="__main__":
     print(json.dumps(classify(Path("/home/fixture-owner"),*(int(x) for x in sys.argv[1:])),separators=(",",":")))
