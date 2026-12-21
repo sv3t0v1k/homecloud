@@ -17,9 +17,9 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SOURCE = "91d76441603d1c2d4ac3c7500f8972a840b67ad0"
+SOURCE = "c5be7cee4212a8e0dc87e969013dedc21953ae6b"
 DIAG = runpy.run_path(str(HERE/"fixture-diagnostic.py"))
-TREE = "bd873183ad9d8f717c892f3e79cbd4931d3de9ee"
+TREE = "d0226c7adffd10f889c2d20df84c1a570e130b7e"
 PINS = {
     "build-browser.py": "aca3c8aba99d5cdb814547643e5e604d603709b645e9024a5444c5f1df6d7645",
     "host-only.py": "57a1bc784df3b789d53ae6ad6eb89ec364663b534574e9a9f8c256129330cdd3",
@@ -66,7 +66,7 @@ def pack_source(checkout, directory, output):
         need(git("rev-parse","HEAD","HEAD^{tree}").decode().splitlines() == [SOURCE,TREE], "source commit/tree mismatch")
         need(not git("status","--porcelain") and not git("remote"), "unexpected source mutation or remotes")
         need(digest(directory/"backend/test/frontend-ssd-browser/run-folder-browser-on-guest.sh") ==
-             "46cbea8edd71911f444b6260f65aefa43d97f32d67881b8ac3235a58ce0ff407", "fixture diagnostic no longer matches exact runner")
+             "68658751b244ca3775074926a94401ce3372c7767f55eb3d56d2c91a3841b923", "fixture diagnostic no longer matches exact runner")
         # Heads alone pin content; no remote, runner config, auth, hooks or external credential files are copied.
         run("tar","-czf",str(output),"--exclude=.git/hooks","--exclude=.git/FETCH_HEAD","-C",str(directory),".")
 
