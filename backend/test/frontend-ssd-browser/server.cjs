@@ -113,7 +113,8 @@ async function boot(){
         'SELECT count(*)::int count FROM files WHERE "userId"=$1 AND NOT "isDeleted" AND NOT "isFolder"',
         [ownerId],
       ))[0].count;
-      return res.json({sessions, files:count, devices:folderDevices});
+      const usage = (await query('SELECT "storageUsed"::text AS "storageUsed" FROM users WHERE id=$1', [ownerId]))[0];
+      return res.json({sessions, files:count, storageUsed:usage.storageUsed, devices:folderDevices});
     }
     if (dualFolder && req.path === '/__fixture/folder-proof' && req.method === 'POST') {
       const {ownerId, dirs, files} = req.body ?? {};
@@ -135,8 +136,20 @@ async function boot(){
       const {proveFolder} = require('./folder-hdd-proof.cjs');
       const {LEGACY_STORAGE_ID} = require('/app/dist/storage/storage-placement');
       const {SSD_UPLOAD_WORKSPACE_ID} = require('/app/dist/entities/upload-workspace.entity');
-      const proof = await proveFolder({folders,files:rows}, {
-        ownerId, dirs, files, root:'/storage', hddId:LEGACY_STORAGE_ID, ssdId:SSD_UPLOAD_WORKSPACE_ID,
+      const usage = (await query('SELECT "storageUsed"::text AS "storageUsed" FROM users WHERE id=$1', [ownerId]))[0];
+      const transfers = await query(
+        `SELECT "tempPath",status FROM upload_sessions WHERE "userId"=$1`, [ownerId],
+      );
+      let pending = 0;
+      for (const transfer of transfers) {
+        assert.match(transfer.tempPath, /^\/ssd\/(?:[A-Za-z0-9_.-]+\/)*[a-f0-9-]{36}$/);
+        assert.ok(!transfer.tempPath.split('/').includes('..'));
+        if (transfer.status !== 'completed') pending++;
+        try { await require('node:fs/promises').lstat(transfer.tempPath); pending++; }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      const proof = await proveFolder({folders,files:rows,storageUsed:usage.storageUsed,pending}, {
+        ownerId, dirs, files, initialStorageUsed:'0', root:'/storage', hddId:LEGACY_STORAGE_ID, ssdId:SSD_UPLOAD_WORKSPACE_ID,
       });
       return res.json({...proof, sessionReceipts:files.length, folderReceipts:dirs.length, devices:folderDevices});
     }

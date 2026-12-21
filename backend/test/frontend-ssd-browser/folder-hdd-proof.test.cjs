@@ -5,7 +5,7 @@ const { mkdir, mkdtemp, rm, symlink, writeFile } = require("node:fs/promises");
 const { createHash } = require("node:crypto");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
-const { inspectMountLayout, proveFolder } = require("./folder-hdd-proof.cjs");
+const { inspectMountLayout, proveFolder, allowBrowserRequest } = require("./folder-hdd-proof.cjs");
 const mount = (num, root) => `29 22 254:${num} / ${root} rw,relatime - ext4 /dev/vd${num} rw`;
 const sha256 = value => createHash("sha256").update(value).digest("hex");
 
@@ -27,17 +27,45 @@ test("checks folder/receipt/content, rejects duplicate or substituted paths", as
     const files = [{id:3, parentId:2, name:"file.txt", size:4, storagePath, objectKey:"10/final",
       uploadId:"first", ownerId:10, storageLocationId:"hdd", workspaceId:"ssd", sessionStatus:"completed",
       operationState:"committed", cleanupState:"cleaned"}];
-    const expect = { ownerId:10, hddId:"hdd", ssdId:"ssd", root,
+    const expect = { ownerId:10, initialStorageUsed:"0", hddId:"hdd", ssdId:"ssd", root,
       dirs:["hc-qa-folder", "hc-qa-folder/group"],
       files:[{path:"hc-qa-folder/group/file.txt", size:4, digest:sha256(bytes)}] };
-    const summary = await proveFolder({folders, files}, expect);
+    const snapshot = {folders, files, storageUsed:"4", pending:0};
+    const summary = await proveFolder(snapshot, {...expect, initialStorageUsed:"0"});
     assert.deepEqual(summary, {folders:2, files:1, bytes:4});
     await assert.rejects(() => proveFolder({folders, files:[...files, {...files[0], id:4}]}, expect), /inventory|duplicate/);
     await assert.rejects(() => proveFolder({folders, files:[{...files[0], cleanupState:"pending"}]}, expect), /durable/);
+    const orphan = path.join(root,"10","orphan");
+    await writeFile(orphan, bytes);
+    await assert.rejects(() => proveFolder(snapshot, expect), /orphan/i);
+    await rm(orphan);
+    await assert.rejects(() => proveFolder({...snapshot, storageUsed:"5"}, expect), /quota/i);
+    await assert.rejects(() => proveFolder({...snapshot, pending:1}, expect), /pending/i);
     await writeFile(storagePath, Buffer.from("evil"));
-    await assert.rejects(() => proveFolder({folders, files}, expect), /digest/);
+    await assert.rejects(() => proveFolder(snapshot, expect), /digest/);
     await rm(storagePath);
     await symlink(path.join(root, "outside"), storagePath);
-    await assert.rejects(() => proveFolder({folders, files}, expect));
+    await assert.rejects(() => proveFolder(snapshot, expect));
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test("only permitted fixture origin, assets, read and synthetic writes can reach network", () => {
+  const origin = "http://127.0.0.1:3000", id = "550e8400-e29b-41d4-a716-446655440000";
+  const request = (method, url, data, resource="xhr") => allowBrowserRequest({
+    origin, method, url:new URL(url,origin).href, resource, data,
+    allowedNames:new Set(["hc-qa-demo","group-00","inner"]), allowedFiles:new Set(["sample.txt"]),
+    credential:{email:"synthetic@example.test",password:"synthetic"},
+  });
+  assert.equal(request("GET","/login",null,"document"),true);
+  assert.equal(request("GET","/assets/index-A0b.js",null,"script"),true);
+  assert.equal(request("GET","/api/v1/files?parentId=7"),true);
+  assert.equal(request("POST","/api/v1/files/folders",{name:"inner",requestKey:"1797522742000."+id}),true);
+  assert.equal(request("POST","/api/v1/uploads/session",{filename:"sample.txt",requestKey:"1797522742000."+id}),true);
+  assert.equal(request("POST","/api/v1/uploads/session/"+id+"/chunk"),true);
+  for (const [method,url,data] of [
+    ["GET","https://example.test/"], ["GET","/__fixture/state"], ["GET","/api/v1/unknown"],
+    ["DELETE","/api/v1/uploads/session/"+id], ["POST","/api/v1/files/folders",{name:"outside",requestKey:"1797522742000."+id}],
+    ["POST","/api/v1/uploads/session",{filename:"outside",requestKey:"1797522742000."+id}], ["POST","/api/v1/uploads/session",{filename:"sample.txt",requestKey:id}], ["POST","/api/v1/admin"],
+    ["POST","/api/v1/auth/login",{email:"other@example.test",password:"synthetic"}],
+  ]) assert.equal(request(method,url,data),false,url);
 });

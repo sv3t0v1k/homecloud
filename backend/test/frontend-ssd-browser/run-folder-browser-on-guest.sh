@@ -17,10 +17,11 @@ test -z "$(git status --porcelain --untracked-files=normal)"
 [[ "$HOMECLOUD_BROWSER_WORKDIR" = /* && ! -e "$HOMECLOUD_BROWSER_WORKDIR" ]]
 WORK_PARENT=$(realpath -e "$(dirname -- "$HOMECLOUD_BROWSER_WORKDIR")")
 [[ "$WORK_PARENT" != "$REPO" && "$WORK_PARENT/" != "$REPO/"* ]]
-mkdir -m 700 -- "$HOMECLOUD_BROWSER_WORKDIR"
-WORK=$(realpath -e "$HOMECLOUD_BROWSER_WORKDIR")
-[[ "$WORK/" != "$REPO/"* ]]
-export HOMECLOUD_BROWSER_WORKDIR="$WORK"
+[[ ! -v DOCKER_HOST && ! -v DOCKER_CONTEXT ]]
+DOCKER_BIN=$(type -P docker)
+[[ "$DOCKER_BIN" = /* && -S /var/run/docker.sock ]]
+docker() { "$DOCKER_BIN" --host unix:///var/run/docker.sock "$@"; }
+docker info --format '{{json .SecurityOptions}}' | grep -v '"name=rootless"' >/dev/null
 
 # Three roots prepared and labelled by the guest provisioner, not user-supplied arbitrary mounts.
 MOUNTS="/mnt/hc-folder-qa-$HOMECLOUD_FOLDER_GUEST_MARK"
@@ -29,15 +30,20 @@ DEVICE_LIST=()
 for role in hdd ssd postgres; do
   mount="$MOUNTS/$role"
   [[ $(realpath -e "$mount") = "$mount" ]]
+  [[ -f "$mount/hc-fixture-owned" && ! -L "$mount/hc-fixture-owned" ]]
   [[ $(cat "$mount/hc-fixture-owned") = "homecloud-folder-qa:$HOMECLOUD_FOLDER_GUEST_MARK:$role" ]]
   read -r type device < <(findmnt -rn -M "$mount" -o FSTYPE,MAJ:MIN)
   [[ "$type" = ext4 || "$type" = xfs ]]
   [[ "$device" =~ ^[0-9]+:[0-9]+$ ]]
   DEVICE_LIST+=("$device")
-  [[ ! -e "$mount/data" ]]
-  mkdir -m 700 -- "$mount/data"
+  [[ ! -e "$mount/data" && ! -L "$mount/data" ]]
 done
 test "$(printf '%s\n' "${DEVICE_LIST[@]}" | sort -u | wc -l)" -eq 3
+mkdir -m 700 -- "$HOMECLOUD_BROWSER_WORKDIR"
+WORK=$(realpath -e "$HOMECLOUD_BROWSER_WORKDIR")
+[[ "$WORK/" != "$REPO/"* ]]
+export HOMECLOUD_BROWSER_WORKDIR="$WORK"
+for role in hdd ssd postgres; do mkdir -m 700 -- "$MOUNTS/$role/data"; done
 
 PG_IMAGE=$(awk '$1 == "image:" && $2 ~ /^ghcr.io\/sv3t0v1k\/homecloud-sec02c-postgres@sha256:/ {print $2; exit}' docker-compose.production.yml)
 [[ "$PG_IMAGE" =~ ^ghcr[.]io/sv3t0v1k/homecloud-sec02c-postgres@sha256:[0-9a-f]{64}$ ]]

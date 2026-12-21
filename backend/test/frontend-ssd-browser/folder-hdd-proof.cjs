@@ -101,6 +101,44 @@ async function proveFolder(snapshot, expected) {
     assert.equal(await provenDigest(root, rootStat.dev, fullPath, want.size), want.digest, "HDD content digest mismatch");
     bytes += want.size;
   }
+  const walked = [];
+  const ownerRoot = path.join(root, String(expected.ownerId));
+  const ownerStat = await fsp.lstat(ownerRoot, {bigint:true});
+  assert.ok(ownerStat.isDirectory() && ownerStat.dev === rootStat.dev, "Owner HDD namespace left the target device");
+  // Native managed SSD writes <owner>/<journal UUID>.ssd-finalized. No
+  // bookkeeping path is allowed inside this isolated owner namespace.
+  for (const entry of await fsp.readdir(ownerRoot, {withFileTypes:true})) {
+    const objectKey = String(expected.ownerId) + "/" + entry.name;
+    assert.ok(entry.isFile() && objects.has(objectKey), "Orphan or unexpected item in owner HDD namespace");
+    walked.push(objectKey);
+  }
+  assert.equal(walked.length, objects.size, "Incomplete owner HDD inventory");
+  assert.match(String(expected.initialStorageUsed), /^\d+$/, "Invalid origin quota sample");
+  assert.match(String(snapshot.storageUsed), /^\d+$/, "Invalid final quota sample");
+  assert.equal(BigInt(snapshot.storageUsed) - BigInt(expected.initialStorageUsed), BigInt(bytes), "Owner quota delta differs from committed bytes");
+  assert.equal(snapshot.pending, 0, "Owner has pending transfer artifacts");
   return {folders: folders.size, files: paths.size, bytes};
 }
-module.exports = {inspectMountLayout, proveFolder};
+const UUID = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+const key = new RegExp("^\\d{13}\\." + UUID + "$");
+const session = new RegExp("^/api/v1/uploads/session/" + UUID + "(/chunk|/complete)?$");
+const listRead = new Set(["/api/v1/users/me","/api/v1/files","/api/v1/files/folders","/api/v1/files/storage-info","/api/v1/uploads/sessions","/api/v1/external-libraries"]);
+const staticRead = new Set(["/favicon.svg","/icon-192.png","/icon-512.png","/apple-touch-icon.png","/manifest.webmanifest"]);
+function allowBrowserRequest({origin,url,method,resource,data,allowedNames,allowedFiles,credential}) {
+  const request = new URL(url);
+  if (request.origin !== origin || request.username || request.password) return false;
+  const route = request.pathname;
+  if (method === "GET") {
+    if (resource === "document") return !request.search && ["/","/login","/files"].includes(route);
+    return listRead.has(route) || /^\/api\/v1\/files\/folders\/\d+$/.test(route) ||
+      Boolean(session.test(route) && !session.exec(route)[1]) ||
+      !request.search && (staticRead.has(route) || /^\/assets\/[A-Za-z0-9_.-]+$/.test(route));
+  }
+  if (method !== "POST" || request.search) return false;
+  if (route === "/api/v1/auth/login") return data?.email === credential.email && data?.password === credential.password;
+  if (route === "/api/v1/auth/refresh") return typeof data?.refreshToken === "string" && data.refreshToken.length > 0;
+  if (route === "/api/v1/files/folders") return allowedNames.has(data?.name) && key.test(data?.requestKey);
+  if (route === "/api/v1/uploads/session") return allowedFiles.has(data?.filename) && key.test(data?.requestKey);
+  return Boolean(session.exec(route)?.[1]);
+}
+module.exports = {inspectMountLayout, proveFolder, allowBrowserRequest};

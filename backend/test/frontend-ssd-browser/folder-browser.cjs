@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const { randomBytes, createHash } = require("node:crypto");
+const { allowBrowserRequest } = require("./folder-hdd-proof.cjs");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const work = fs.realpathSync(process.env.HOMECLOUD_BROWSER_WORKDIR ?? ".");
@@ -162,6 +163,7 @@ async function run() {
   const state = () => ctl("folder-state", undefined, `?ownerId=${account.id}`);
   const initial = await state();
   assert.equal(initial.files,0);
+  assert.equal(initial.storageUsed,"0");
   assert.equal(initial.sessions.length,0);
   assert.equal(new Set(initial.devices).size,3);
   const executablePath = process.env.HOMECLOUD_CHROMIUM_BINARY;
@@ -169,8 +171,20 @@ async function run() {
   const context = await chromiumBrowser.newContext({serviceWorkers:"block"});
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
-  await context.route(`${base.origin}/api/v1/**`, async route => {
-    try { await simulate(route); }
+  const allowedNames = new Set(manifest.dirs.map(name => name.split("/").at(-1)));
+  const allowedFiles = new Set(manifest.files.map(file => file.path.split("/").at(-1)));
+  await context.route("**/*", async route => {
+    try {
+      const request = route.request(), url = new URL(request.url());
+      const type = (request.headers()["content-type"] ?? "").toLowerCase();
+      const data = type.startsWith("application/json") ? request.postDataJSON() : undefined;
+      if (!allowBrowserRequest({origin:base.origin,url:request.url(),method:request.method(),
+          resource:request.resourceType(),data,allowedNames,allowedFiles,credential:{email,password}})) {
+        throw Error("Blocked unapproved fixture browser request");
+      }
+      if (!url.pathname.startsWith("/api/v1/")) return route.continue();
+      await simulate(route);
+    }
     catch (error) { faultError ??= error; await route.abort().catch(() => {}); }
   });
   context.on("response", response => {
@@ -233,8 +247,8 @@ async function run() {
   const dock = page.getByRole("button",{name:"Пульт загрузок",exact:true});
   await dock.waitFor();
   if (await dock.getAttribute("aria-expanded") === "false") await dock.click();
-  const row = page.getByRole("listitem").filter({hasText:primaryFilename});
-  await row.getByText("Файл загружен",{exact:true}).waitFor();
+  const row = page.locator(`li[data-upload-state="completed"][aria-label="Загрузка: ${primaryFilename}"]`);
+  await row.getByText("Готово",{exact:true}).waitFor();
   check("large-nested-browser-folder-reloaded-and-finalized-on-hdd",{
     folders:proof.folders, files:proof.files, bytes:proof.bytes, distinctDevices:3,
     retryAfterMs:seen.retry[1]-seen.retry[0], nativeCompleteResponses:seen.complete.length,

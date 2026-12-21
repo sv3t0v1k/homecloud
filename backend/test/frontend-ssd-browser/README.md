@@ -74,3 +74,13 @@ The runner uses the old dedicated Nest/HTTP static fixture, never the older Mac 
 - One synthetic 429 proves `Retry-After` timing; successful SSD completion response is deliberately lost and bounded same-session replay must occur. The exact owner tree/receipt/session inventory must match, every registered object must have completed+cleaned its native finalization, and every byte must match the generated digest when read from the actual separate HDD. No extra owner sessions, copies or file names accepted.
 - Exit 0 plus JSON `ok:true`, three devices, all branch checks and native HDD hash inventory required. Save only `folder-browser-result.json` and sanitized gate statuses. Never export private bootstrap manifest, DB data, profile, route URLs/keys or browser network logs. Guest provisioner owns teardown.
 - `node --test folder-hdd-proof.test.cjs` exercises hard failure on non-ext4 or duplicate devices, false receipts/symlink/substituted file bytes and extra files. Passing this is a fixture unit receipt, not a browser run. Separate TCG HTTP qualification on fresh actual ext4 devices proved small stock uploads and native HDD commit, but is not a pass of this browser gate.
+
+The folder runner refuses ambient Docker endpoint settings and verifies all
+three marker-owned mounts before creating any fixture directory. The explicit
+rootful guest Unix socket is used for setup and cleanup. The browser intercepts
+all request origins, allows only the documented local routes and synthetic
+folder/file names, and never opens fixture control routes. Run Chromium inside
+the disposable guest, with no route to real HomeCloud services. The final HDD
+walk checks the entire synthetic owner's namespace (no exclusions), and owner
+quota delta must equal the exact payload byte count; SSD session workspaces
+must be absent after completed finalization.
