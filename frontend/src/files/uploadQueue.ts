@@ -17,6 +17,12 @@ export const uploadStateLabels: Record<UploadQueueState, string> = {
   cancelled: 'Загрузка отменена.', 'needs-file': 'Для докачки выберите исходный файл',
 }
 
+export interface TreeRecoveryOffer {
+  label: string
+  message: string
+  run(): Promise<void>
+}
+
 export interface UploadQueueItem {
   id: string
   name: string
@@ -153,6 +159,9 @@ export class UploadQueue {
   private readonly cancellationRequests = new UploadSlots(1)
   private readonly finalizers = new UploadSlots(2)
   private readonly treeMemory = new Map<string, string>()
+  private treeSweep = 0
+  private treeRecovery: TreeRecoveryOffer | null = null
+  private treeDurability: string | null = null
   private readonly ssdTransfers = new UploadSlots(1)
   private ssdBackoffUntil = 0
   private disposed = false
@@ -205,10 +214,49 @@ export class UploadQueue {
     return ids
   }
 
+  getTreeRecovery = () => this.treeRecovery
+  getTreeDurability = () => this.treeDurability
+
+  offerTreeRecovery(offer: TreeRecoveryOffer | null) {
+    this.treeRecovery = offer
+    this.publish()
+  }
+
+  warnTreeDurability(message: string | null) {
+    if (this.treeDurability === message) return
+    this.treeDurability = message
+    this.publish()
+  }
+
+  private compactTreeLedgers(prefix: string) {
+    const storage = this.storage
+    if (!storage) return
+    try {
+      // Cap the work per opening. Keep the small tombstone rather than
+      // forgetting a batch and silently recreating an already written folder.
+      const size = storage.length
+      if (size === 0) return
+      for (let scanned = 0; scanned < Math.min(size, 16); scanned++) {
+        const name = storage.key((this.treeSweep++) % size)
+        if (!name?.startsWith(prefix)) continue
+        const original = storage.getItem(name)
+        if (!original) continue
+        try {
+          const value = JSON.parse(original) as { keys?: unknown[] }
+          if (Array.isArray(value.keys) && value.keys.some(key =>
+            validOwnerAdmissionKey(key) && Number(key.slice(0, 13)) + OWNER_TREE_REPLAY_MS <= Date.now()) &&
+            storage.getItem(name) === original) storage.setItem(name, '{"expired":true}')
+        } catch { /* Corrupt batches retain explicit abandonment, not silent restart. */ }
+      }
+    } catch { /* In-memory fallback is announced before any folder changes. */ }
+  }
+
   async ownerTreeLedger() {
     if (this.transport || typeof crypto.randomUUID !== 'function' || !crypto.subtle) return null
     if (!(await getUploadLimits()).ownerAdmissionReplay) return null
-    const key = (digest: string) => `${this.storageKey}.tree.${digest}`
+    const prefix = `${this.storageKey}.tree.`
+    this.compactTreeLedgers(prefix)
+    const key = (digest: string) => `${prefix}${digest}`
     return {
       get: (digest: string) => {
         if (this.treeMemory.has(digest)) return this.treeMemory.get(digest)
@@ -219,14 +267,17 @@ export class UploadQueue {
           if (this.storage) {
             this.storage.setItem(key(digest), value)
             this.treeMemory.delete(digest)
-            return
+            return true
           }
         } catch { /* same-page recovery still works */ }
         this.treeMemory.set(digest, value)
+        return false
       },
       remove: (digest: string) => {
         this.treeMemory.delete(digest)
-        try { this.storage?.removeItem(key(digest)) } catch { /* same-page recovery still works */ }
+        try { this.storage?.removeItem(key(digest)) } catch {
+          this.warnTreeDurability('Браузер не смог очистить запись загрузки. Уже сохранённые файлы не затронуты.')
+        }
       },
     }
   }
@@ -380,6 +431,8 @@ export class UploadQueue {
   /** Logout/unmount retains safe metadata and sessions; it never means Cancel. */
   dispose() {
     this.disposed = true
+    this.treeRecovery = null
+    this.treeDurability = null
     for (const job of this.jobs.values()) {
       this.clearDeferredRetry(job)
       if (terminal(job) || job.cancellationPending) continue
@@ -846,6 +899,8 @@ export class UploadQueue {
       cancellationPending: Boolean(saved.cancellationPending), cancelling: false, verifyCommitted: true, busy: false }
   }
 }
+
+export const OWNER_TREE_REPLAY_MS = 23 * 60 * 60_000
 
 export function validOwnerAdmissionKey(value: unknown): value is string {
   return typeof value === 'string' && /^\d{13}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
