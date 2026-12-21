@@ -144,12 +144,26 @@ CLEAN_API=1
 unset PASSWORD
 # Internal Docker bridges need no published ports. Use the exact private API endpoint.
 API_ID=$(docker inspect -f '{{.Id}}' "$API")
+# Record only bounded health status; never inspect container environment or logs.
+api_state() {
+  local state
+  state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$API")
+  case "$state" in
+    "running 0 false") return 0 ;;
+    "exited "*" true"|"dead "*" true") printf '%s\n' oom > "$WORK/api-verdict" ;;
+    "exited "*" false"|"dead "*" false") printf '%s\n' exited > "$WORK/api-verdict" ;;
+    *) printf '%s\n' unavailable > "$WORK/api-verdict" ;;
+  esac
+  return 1
+}
+api_state
 docker network inspect -f '{"Name":{{json .Name}},"Id":{{json .Id}},"Driver":{{json .Driver}},"Internal":{{json .Internal}},"IPAM":{{json .IPAM}},"Containers":{{json .Containers}}}' "$NET" > "$WORK/relay-network.json"
 docker inspect -f '{"Id":{{json .Id}},"Ports":{{json .HostConfig.PortBindings}},"Networks":{{json .NetworkSettings.Networks}}}' "$API" > "$WORK/relay-container.json"
-node backend/test/frontend-ssd-browser/folder-private-relay.cjs "$WORK/relay-network.json" "$WORK/relay-container.json" "$API_ID" "$NET" "$WORK/relay-port" &
+node backend/test/frontend-ssd-browser/folder-private-relay.cjs "$WORK/relay-network.json" "$WORK/relay-container.json" "$API_ID" "$NET" "$WORK/relay-port" "$WORK/relay-verdict" &
 RELAY_PID=$!
 for attempt in {1..30}; do
   [[ ! -s "$WORK/relay-port" ]] || break
+  api_state
   kill -0 "$RELAY_PID"
   sleep 0.1
 done
@@ -157,6 +171,7 @@ PORT_LINE=$(cat "$WORK/relay-port")
 [[ "$PORT_LINE" =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
 URL="http://$PORT_LINE"
 for attempt in {1..120}; do
+  api_state
   if curl --noproxy '*' --proto '=http' -fsS --max-time 2 "$URL/login" >/dev/null 2>&1; then break; fi
   sleep 1
 done
