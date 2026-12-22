@@ -4,6 +4,8 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import fcntl
+import gzip
+import hashlib
 import importlib.util
 import json
 import os
@@ -446,9 +448,13 @@ def validate_backend(snapshot, state):
     return backend
 
 
-def begin(snapshot, state, lock, operation_fd, token):
+def begin(snapshot, state, lock, operation_fd, token, *, drain_handoff=None):
     require(valid_token(token), "Invalid restore token")
-    require(checked_ordinary_restore_binding() is None,
+    ordinary = checked_ordinary_restore_binding()
+    require((ordinary is None and drain_handoff is None)
+            or (ordinary is not None and callable(drain_handoff)
+                and snapshot.get("project") == ordinary["project"]
+                and not storage.test_channel(snapshot.get("project"))),
             "Ordinary restore requires its own signed writer drain")
 
     hold_operation(lock, operation_fd, acquire=True)
@@ -497,6 +503,12 @@ def begin(snapshot, state, lock, operation_fd, token):
         "Retained storage artifacts require operator review",
     )
 
+    if ordinary is not None:
+        drain_handoff("before-intent")
+        storage.assert_no_release_foreign_transaction()
+        require(missing(state / RECEIPT) and missing(state / storage.MAINTENANCE_MARKER)
+                and not list(state.glob("restore-migration.*")),
+                "Ordinary restore maintenance ownership changed")
     create_inhibit(state)
 
     receipt = {
@@ -508,13 +520,16 @@ def begin(snapshot, state, lock, operation_fd, token):
         "services": services,
     }
 
+    if ordinary is not None:
+        receipt["ordinary"] = ordinary
     write_receipt(state, receipt, first=True)
 
-    storage.verify_backup_inhibitor(snapshot, backend)
-
+    storage.verify_backup_inhibitor(snapshot, backend, expected_identity=receipt["marker_identity"])
+    if ordinary is not None:
+        drain_handoff("before-stop")
     storage.release_compose(
-        "stop", "--timeout", "60",
-        "ingress", "frontend", "backend",
+        "stop", "--timeout", "60","ingress","frontend","backend",
+        *(["preview-worker"] if ordinary is not None and snapshot.get("preview_worker") else []),
     )
 
     storage.checked_storage(snapshot)
@@ -544,6 +559,34 @@ def acquire_root(
     receipt["phase"] = "ROOT_FENCED"
     write_receipt(state, receipt)
 
+    return receipt
+
+
+def verify_ordinary_restore_inhibition(snapshot,state,lock,operation_fd,token,approved):
+    """Own only the restore's stopped writers; never accept a backup checkpoint."""
+    binding = checked_ordinary_restore_binding()
+    require(binding is not None and binding["project"] == snapshot.get("project")
+            and binding["policy_sha256"] == approved.get("policy_sha256")
+            and binding["generation"] == approved["intent"].get("generation"),
+            "Missing exact ordinary restore inhibition scope")
+    hold_operation(lock,operation_fd)
+    receipt = read_receipt(state,snapshot,token)
+    require(receipt["phase"] in ("ROOT_FENCED","STORAGE_STAGED","DB_IN_FLIGHT","DB_RESTORED",
+                                 "STORAGE_SWITCHED","SCHEMA_VERIFIED","RECONCILED")
+            and not list(state.glob("restore-migration.*")),
+            "Ordinary restore not in an owned stopped-writers phase")
+    storage.checked_storage(snapshot)
+    services = storage.release_service_inventory(snapshot,require_ready=False)
+    require(storage.release_service_identities(services)
+            == storage.release_service_identities(receipt["services"]),
+            "Ordinary restore service inventory changed")
+    plan = approved["plan"]
+    upload = Path(storage.clean_path(plan["upload_mount"])) / "homecloud-upload"
+    external = tuple(Path(storage.clean_path(path)) for path in plan["manual_external_paths"])
+    backend = storage.verify_backup_writers(snapshot,upload_root=upload,external_roots=external)
+    storage.verify_backup_inhibitor(snapshot,backend,expected_identity=receipt["marker_identity"])
+    require(read_receipt(state,snapshot,token) == receipt,
+            "Ordinary restore receipt changed during inhibition proof")
     return receipt
 
 
@@ -825,6 +868,80 @@ def acquire_after_migration(
 
     return receipt
 
+
+
+def stream_ordinary_replay_transaction(dump_fd, target, *, expected_sha256,
+                                       expected_size, max_sql_bytes, verify_dump,
+                                       pulse, confirm_commit):
+    """Send only a previously authenticated pg_dump in a commit-gated transaction.
+
+    The caller must own DB_IN_FLIGHT with the exact stopped writers and must
+    disconnect the psql stdin on failure. Never accept arbitrary SQL from an
+    untrusted archive. An uncertain reply after COMMIT remains DB_IN_FLIGHT.
+    """
+    require(type(expected_sha256) is str and bool(re.fullmatch(r"[a-f0-9]{64}",expected_sha256))
+            and type(expected_size) is int and expected_size > 0
+            and type(max_sql_bytes) is int and 0 < max_sql_bytes <= 32*1024**4
+            and all(callable(func) for func in (verify_dump,pulse,confirm_commit)),
+            "Invalid ordinary replay stream authority")
+    opened = os.fstat(dump_fd)
+
+    def signature(info):
+        return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+                info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+    require(stat.S_ISREG(opened.st_mode) and opened.st_uid == os.geteuid()
+            and opened.st_nlink == 1 and opened.st_size == expected_size
+            and stat.S_IMODE(opened.st_mode) in (0o400,0o600),"Unsafe ordinary replay dump")
+    original = signature(opened)
+
+    def check():
+        pulse()
+        verify_dump(dump_fd)
+        require(signature(os.fstat(dump_fd)) == original,"Ordinary replay dump changed")
+
+    def send(data):
+        pending = memoryview(data)
+        while pending:
+            count = target.write(pending)
+            require(type(count) is int and 0 < count <= len(pending),"Ordinary database pipe write failed")
+            pending = pending[count:]
+
+    digest = hashlib.sha256()
+    compressed = 0
+
+    class Input:
+        def read(self, size):
+            nonlocal compressed
+            require(type(size) is int and size >= 0,"Invalid ordinary replay compression read")
+            check()
+            chunk = os.read(dump_fd,min(size,1024*1024))
+            compressed += len(chunk)
+            require(compressed <= expected_size,"Ordinary replay dump grew")
+            digest.update(chunk)
+            return chunk
+
+    offset = os.lseek(dump_fd,0,os.SEEK_CUR)
+    try:
+        check()
+        os.lseek(dump_fd,0,os.SEEK_SET)
+        send(b"BEGIN;\nDROP SCHEMA public CASCADE;\nCREATE SCHEMA public;\n")
+        total = 0
+        with gzip.GzipFile(filename="",fileobj=Input(),mode="rb") as decoded:
+            while chunk := decoded.read(1024*1024):
+                total += len(chunk)
+                require(total <= max_sql_bytes,"Ordinary decoded SQL exceeds its bound")
+                check()
+                send(chunk)
+        require(total > 0 and compressed == expected_size and digest.hexdigest() == expected_sha256,
+                "Ordinary database replay did not consume the exact authenticated dump")
+        check()
+        confirm_commit()
+        check()
+        send(b"\nCOMMIT;\n")
+        target.flush()
+    finally:
+        os.lseek(dump_fd,offset,os.SEEK_SET)
 
 
 def database_replay_checkpoint(snapshot, state, lock, operation_fd, root_fd, token, *, phase):

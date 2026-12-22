@@ -82,4 +82,67 @@ class OrdinaryRestoreAuthorityTests(unittest.TestCase):
             with self.assertRaises(host.StorageError): restore.checked_ordinary_restore_binding()
 
 
+    def exercise_signed_begin(self, *, reject=None):
+        data=self.state/'data'
+        data.mkdir(mode=0o700)
+        info=data.stat()
+        snapshot={'project':'homecloud','source':str(data),'type':'bind','target':'/storage',
+                  'bind_identity':[info.st_dev,info.st_ino],'preview_worker':True}
+        lock=self.state/'operation.lock'
+        marker=self.state/host.MAINTENANCE_MARKER
+        marker.unlink()
+        observed=[]
+        def drain(phase):
+            observed.append(phase)
+            self.assertEqual(marker.exists(),phase=='before-stop')
+            if phase==reject: raise host.StorageError('drain not transferred')
+        def create(root):
+            observed.append('marker')
+            self.assertEqual(root,self.state)
+            marker.write_bytes(host.MAINTENANCE_PAYLOAD)
+            marker.chmod(0o600)
+        def stop(*args):
+            observed.append(('stop',args))
+        with self.authority() as binding,self.enterContext(patch.object(host,'test_channel',return_value=False)):
+            for owner,name,change in (
+                (host,'assert_no_release_foreign_transaction',{}),
+                (host,'release_service_inventory',{'return_value':{'backend':{'Id':'b','Image':'b'},'preview-worker':{'Id':'p','Image':'p'}}}),
+                (host,'verify_backup_inhibitor',{}),(host,'checked_storage',{}),(host,'verify_backup_writers',{}),
+                (host,'release_compose',{'side_effect':stop}),
+                (restore,'hold_operation',{}),(restore,'validate_backend',{'return_value':{}}),
+                (restore,'create_inhibit',{'side_effect':create}),
+                (restore.restore,'reject_nested_mounts',{}),
+                (restore.restore,'RESTORE_UID',{'new':os.geteuid()}),(restore.restore,'RESTORE_GID',{'new':os.getegid()}),
+            ):
+                self.enterContext(patch.object(owner,name,**change))
+            with self.assertRaises(host.StorageError):
+                restore.begin(snapshot,self.state,lock,11,self.token)
+            self.assertEqual(observed,[])
+            if reject:
+                with self.assertRaisesRegex(host.StorageError,'not transferred'):
+                    restore.begin(snapshot,self.state,lock,11,self.token,drain_handoff=drain)
+                if reject=='before-intent':
+                    self.assertFalse(marker.exists())
+                    self.assertFalse((self.state/restore.RECEIPT).exists())
+                else:
+                    self.assertTrue(marker.exists())
+                    self.assertEqual(restore.read_receipt(self.state,snapshot,self.token)['phase'],'INHIBITED')
+                self.assertFalse(any(isinstance(event,tuple) for event in observed))
+            else:
+                result=restore.begin(snapshot,self.state,lock,11,self.token,drain_handoff=drain)
+                self.assertEqual(result['ordinary'],binding)
+                self.assertEqual(result['phase'],'WRITERS_STOPPED')
+                self.assertEqual(observed,['before-intent','marker','before-stop',
+                    ('stop',('stop','--timeout','60','ingress','frontend','backend','preview-worker'))])
+
+    def test_signed_begin_orders_writer_drain_and_all_active_writer_roles(self):
+        self.exercise_signed_begin()
+
+    def test_refused_before_intent_has_no_writer_or_journal_mutation(self):
+        self.exercise_signed_begin(reject='before-intent')
+
+    def test_refused_handoff_never_stops_and_keeps_own_marker(self):
+        self.exercise_signed_begin(reject='before-stop')
+
+
 if __name__=='__main__': unittest.main()
