@@ -31,6 +31,43 @@ PROOF = {'format':'homecloud-replacement-mixed-v1','fixture_id':DATA['fixture_id
           'marker':[1,2],'stage_mount_id':349}
 
 
+def fixture_capture():
+    control = b'fixed synthetic authority'
+    digest = hashlib.sha256(control).hexdigest()
+    uuid_plan = {key:f'44000000-0000-4000-8000-{index:012d}'
+                 for index,key in enumerate(('oldsource','newsource','wrongsource','journal','offsite','snapshot'),1)}
+    first_boot = {**DATA,
+        'format':'homecloud-replacement-first-boot-v1',
+        'old_uuid':uuid_plan['oldsource'],
+        'registry_uuid':uuid_plan['journal'],'offsite_uuid':uuid_plan['offsite'],
+        'snapshot_uuid':uuid_plan['snapshot'],'old_profile_sha256':digest,
+        'old_overlay_sha256':digest,'source_receipt_sha256':digest,'app_receipt_sha256':digest,
+        'app_generation':'hc_20261222T043210Z_1123456789abcdef',
+        'external_files':{'fixture.bin':digest},'registry_markers':{'r-fixture':digest,'u-fixture':digest},
+        'internal_canary':{'name':'app.bin','id':1,'sha256':digest,'size':1}}
+    return uuid_plan, first_boot, control
+
+
+def fixture_path(*parts):
+    path = Path(*parts)
+    if path == COLD['BOOT']:
+        return mock.Mock(**{'read_text.return_value':SECOND+'\n'})
+    if path == Path('/dev/virtio-ports/hc.status'):
+        return mock.Mock(**{'stat.return_value':SimpleNamespace(st_mode=stat.S_IFCHR)})
+    return path
+
+
+def fixture_read_root(uuid_plan, first_boot, control):
+    def read_root(path, mode, limit, **_):
+        if path == COLD['second']['PROOF']:
+            return F.canonical_record(first_boot)
+        if path == COLD['second']['DISKS']:
+            return F.canonical_record(uuid_plan)
+        assert mode == 0o600
+        return control
+    return read_root
+
+
 class ClosedColdContract(unittest.TestCase):
     def test_exact_systemd_order_points_to_real_generated_unit_name(self):
         stage,final=COLD['boot_paths']('archive')
@@ -46,35 +83,7 @@ class ClosedColdContract(unittest.TestCase):
         second = COLD['second']
         main = second['main']
         marker = Path('/etc/hc-fixture-replacement-mixed.json')
-        boot_id = Path('/proc/sys/kernel/random/boot_id')
-        control = b'fixed synthetic authority'
-        digest = hashlib.sha256(control).hexdigest()
-        uuid_plan = {key:f'44000000-0000-4000-8000-{index:012d}'
-                     for index,key in enumerate(('oldsource','newsource','wrongsource','journal','offsite','snapshot'),1)}
-        first_boot = {**DATA,
-            'format':'homecloud-replacement-first-boot-v1',
-            'old_uuid':uuid_plan['oldsource'],
-            'registry_uuid':uuid_plan['journal'],'offsite_uuid':uuid_plan['offsite'],
-            'snapshot_uuid':uuid_plan['snapshot'],'old_profile_sha256':digest,
-            'old_overlay_sha256':digest,'source_receipt_sha256':digest,'app_receipt_sha256':digest,
-            'app_generation':'hc_20261222T043210Z_1123456789abcdef',
-            'external_files':{'fixture.bin':digest},'registry_markers':{'r-fixture':digest,'u-fixture':digest},
-            'internal_canary':{'name':'app.bin','id':1,'sha256':digest,'size':1}}
-        def guest_path(*parts):
-            path = Path(*parts)
-            if path == boot_id:
-                return mock.Mock(**{'read_text.return_value':SECOND+'\n'})
-            if path == Path('/dev/virtio-ports/hc.status'):
-                return mock.Mock(**{'stat.return_value':SimpleNamespace(st_mode=stat.S_IFCHR)})
-            return path
-
-        def read_root(path, mode, limit, **_):
-            if path == second['PROOF']:
-                return F.canonical_record(first_boot)
-            if path == second['DISKS']:
-                return F.canonical_record(uuid_plan)
-            self.assertEqual(mode,0o600)
-            return control
+        uuid_plan, first_boot, control = fixture_capture()
 
         class ReachedReplacementBoundary(Exception):
             pass
@@ -86,13 +95,14 @@ class ClosedColdContract(unittest.TestCase):
                 resume = mock.Mock()
                 verify = mock.Mock()
                 with (
-                    mock.patch.dict(main.__globals__,{'Path':guest_path,
+                    mock.patch.dict(main.__globals__,{'Path':fixture_path,
                         'os':SimpleNamespace(path=SimpleNamespace(lexists=exists)),
                         'require_signed_install':verify,'exact_product_binding':mock.Mock(),
                         'block_devices':mock.Mock(return_value={}), 'observed_mount':mock.Mock(),
                         'sha_tree_files':mock.Mock(),'wait_database':mock.Mock(),
                         'private_boundaries':replace,'complete_after_cold':resume}),
-                    mock.patch.multiple(F,_root_file=read_root,_root_directory=mock.Mock(),
+                    mock.patch.multiple(F,_root_file=fixture_read_root(uuid_plan,first_boot,control),
+                                        _root_directory=mock.Mock(),
                                         _guest_disposable_guard=mock.Mock()),
                 ):
                     if continued:
@@ -108,6 +118,116 @@ class ClosedColdContract(unittest.TestCase):
                 exists.assert_called_once_with(marker)
                 self.assertEqual(verify.call_count,1)
         self.assertEqual(COLD['MIXED'],marker)
+
+    def test_second_boot_accepts_recycled_ids_but_only_moves_the_same_live_target(self):
+        second = COLD['second']
+        main = second['main']
+        stage,final = COLD['boot_paths'](DATA['source_key'])
+        devices = {'target':'/dev/fixture-target','wrong':'/dev/fixture-wrong'}
+        for case, expected in (
+                ('recycled',None),('wrong_uuid','fixture mount identity differs'),
+                ('retained_mount','disposable extent still mounted after umount'),
+                ('wrong_device','wrong replacement extent shares the target device'),
+                ('changed_root','replacement target root differs or is not empty'),
+                ('nonempty','replacement target root differs or is not empty'),
+                ('moved_again','mixed publication mount differs from the native MOVE')):
+            with self.subTest(case=case):
+                uuid_plan, first_boot, control = fixture_capture()
+                mounts = []
+                state = {'stage':None,'final':None}
+                witness = []
+
+                class Extent(type(Path())):
+                    def mkdir(self, **kw):
+                        self_outer.assertEqual(kw,{'mode':0o700,'exist_ok':True})
+
+                    def iterdir(self):
+                        if self == stage and case == 'nonempty' and len(mounts) == 3:
+                            return iter((self/'unexpected.bin',))
+                        return iter(())
+
+                    def lstat(self):
+                        self_outer.assertEqual(self,stage)
+                        record = state['stage']
+                        return SimpleNamespace(
+                            st_uid=1001,st_gid=65533,st_mode=stat.S_IFDIR|0o700,
+                            st_dev=41 if record['kind']=='target' or case=='wrong_device' else 42,
+                            st_ino=3 if case=='changed_root' and len(mounts)==3 else 2)
+
+                self_outer = self
+                def guest_path(*parts):
+                    path = fixture_path(*parts)
+                    return Extent(path) if path in (stage.parent,final.parent) else path
+
+                def command(*argv, timeout=180, check=True):
+                    if argv[0] == '/usr/bin/findmnt':
+                        dest = Path(argv[argv.index('--mountpoint')+1])
+                        by_path = {stage:state['stage'],final:state['final'],second['REGISTRY']:{
+                            'uuid':uuid_plan['journal'],'id':200}}
+                        row = by_path[dest]
+                        if '--json' not in argv:
+                            return subprocess.CompletedProcess(argv,0 if row else 1)
+                        self.assertIsNotNone(row)
+                        return subprocess.CompletedProcess(argv,0,F.canonical_record({'filesystems':[{
+                            'id':row['id'],'uuid':row['uuid'],'target':str(dest),'fstype':'ext4',
+                            'options':'rw,nosuid,nodev','fsroot':'/'}]}))
+                    if argv[0] == '/usr/bin/mount':
+                        self.assertEqual(argv[1:3],('-o','rw'))
+                        self.assertEqual(argv[-1],str(stage))
+                        self.assertIsNone(state['stage'])
+                        kind, = [name for name, dev in devices.items() if dev == argv[-2]]
+                        mounts.append(kind)
+                        right_uuid = uuid_plan['newsource' if kind=='target' else 'wrongsource']
+                        if case=='wrong_uuid' and len(mounts)==3:
+                            right_uuid = uuid_plan['wrongsource']
+                        # Real Linux/legacy findmnt can recycle a mount ID after umount.
+                        state['stage'] = {'kind':kind,'uuid':right_uuid,'id':174}
+                    elif argv[0] == '/usr/bin/umount':
+                        self.assertEqual(argv[1:],(str(stage),))
+                        self.assertIsNotNone(state['stage'])
+                        if case != 'retained_mount':
+                            state['stage'] = None
+                    else:
+                        self.assertEqual(argv,(second['WORKER'],'recovery-replace',
+                                               first_boot['generation'],first_boot['source_key']))
+                        self.assertEqual(state['stage']['kind'],'wrong')
+                        witness.append('wrong-signed-refusal')
+                        return subprocess.CompletedProcess(argv,1)
+                    return subprocess.CompletedProcess(argv,0)
+
+                def interrupt(worker, data, approval):
+                    self.assertEqual(mounts,['target','wrong','target'])
+                    self.assertEqual(witness,['wrong-signed-refusal'])
+                    self.assertIsNone(state['final'])
+                    state['final'],state['stage'] = state['stage'],None
+                    if case == 'moved_again':
+                        state['final']['id'] = 175
+                    return [1,2]
+
+                persist = mock.Mock()
+                emit = mock.Mock()
+                with (
+                    mock.patch.dict(main.__globals__,{'Path':guest_path,'command':command,
+                        'require_signed_install':mock.Mock(),'exact_product_binding':mock.Mock(),
+                        'block_devices':mock.Mock(return_value=devices),'sha_tree_files':mock.Mock(),
+                        'wait_database':mock.Mock(),'private_boundaries':mock.Mock(),
+                        'install_fstab':mock.Mock(),'load_cold_fixture':mock.Mock(),
+                        'prepare_fresh_extent':mock.Mock(),'interrupt_at_mixed_pair':interrupt,
+                        'persist_mixed_fixture':persist,'emit':emit}),
+                    mock.patch.multiple(F,_root_file=fixture_read_root(uuid_plan,first_boot,control),
+                                        _root_directory=mock.Mock(),_guest_disposable_guard=mock.Mock(),
+                                        write_guest_replacement_request=mock.Mock(return_value=Path('/synthetic-proof'))),
+                    mock.patch('os.path.lexists',return_value=False),
+                ):
+                    if expected:
+                        with self.assertRaisesRegex(ValueError,expected):
+                            main()
+                        persist.assert_not_called()
+                        emit.assert_not_called()
+                    else:
+                        main()
+                        self.assertEqual(persist.call_args.args[1:],(control,[1,2],174))
+                        self.assertEqual(emit.call_args.args[0]['phase'],'REPLACEMENT_MIXED_FENCED')
 
     def test_mixed_marker_is_exclusive_private_and_consumable_by_cold_verifier(self):
         write = COLD['second']['persist_mixed_fixture']

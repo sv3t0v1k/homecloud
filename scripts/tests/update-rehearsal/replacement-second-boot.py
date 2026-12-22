@@ -120,6 +120,12 @@ def observed_mount(path, uuid, filesystem=None):
     return int(info['id'])
 
 
+def unmount_fixture_extent(path):
+    command('/usr/bin/umount',str(path))
+    fixture.need(command('/usr/bin/findmnt','--mountpoint',str(path),check=False).returncode == 1,
+                 'disposable extent still mounted after umount')
+
+
 def install_fstab(data):
     fields = fixture.persistent_mount_fields(data['source_key'],data['target_uuid'],data['filesystem'])
     path = Path('/etc/fstab')
@@ -447,7 +453,7 @@ def main():
     load_cold_fixture().install_private_boot_order(stage,target)
     PHASE = 'ARM'
     command('/usr/bin/mount','-o','rw',disks['target'],str(stage))
-    initial_id = observed_mount(stage,data['target_uuid'],data['filesystem'])
+    observed_mount(stage,data['target_uuid'],data['filesystem'])
     prepare_fresh_extent(stage,data['target_uuid'])
     temporary = stage.lstat()
     fixture.need((temporary.st_uid,temporary.st_gid,stat.S_IMODE(temporary.st_mode)) ==
@@ -456,10 +462,12 @@ def main():
     approval = fixture.write_guest_replacement_request(binding,signed_channel=data['channel'],
                                                         signed_manifest=data['manifest'],absent_old_extent=True)
     approved_bytes = fixture._root_file(approval,0o600,16384)
-    command('/usr/bin/umount',str(stage))
+    unmount_fixture_extent(stage)
     PHASE = 'WRONG_EXTENT'
     command('/usr/bin/mount','-o','rw',disks['wrong'],str(stage))
     wrong_id = observed_mount(stage,data['wrong_uuid'],data['filesystem'])
+    fixture.need(stage.lstat().st_dev != temporary.st_dev,
+                 'wrong replacement extent shares the target device')
     prepare_fresh_extent(stage,data['wrong_uuid'])
     fixture.need(not any(stage.iterdir()),'negative fixture extent not empty')
     rejected = command(*worker,timeout=900,check=False)
@@ -470,12 +478,14 @@ def main():
                              for item in ('maintenance.inhibit','replacement.pending.json')),
                  'wrong replacement extent did not fail before writes')
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
-    command('/usr/bin/umount',str(stage))
+    unmount_fixture_extent(stage)
     PHASE = 'REPLACE'
     command('/usr/bin/mount','-o','rw',disks['target'],str(stage))
     staged_id = observed_mount(stage,data['target_uuid'],data['filesystem'])
-    fixture.need(staged_id != wrong_id and initial_id != wrong_id and not any(stage.iterdir()),
-                 'replacement target or independent mount has changed')
+    # A legacy findmnt ID can be recycled after umount. Recheck the
+    # physical root across mounts; retain staged_id for the same live MOVE.
+    fixture.need(os.path.samestat(temporary,stage.lstat()) and not any(stage.iterdir()),
+                 'replacement target root differs or is not empty')
     PHASE = 'INTERRUPT'
     marker = interrupt_at_mixed_pair(worker,data,approved_bytes)
     fixture.need(observed_mount(target,data['target_uuid'],data['filesystem']) == staged_id,
