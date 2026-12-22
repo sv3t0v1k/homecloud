@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Explicit recovery configuration; never executes env-file contents."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -387,7 +388,7 @@ def read_manual_ssd_recovery_intent(environment, *, action=None, generation=None
 
 
 def require_legacy_recovery_intake(environment):
-    if MANUAL_SSD_INTENT in environment:
+    if MANUAL_SSD_INTENT in environment or ORDINARY_VALIDATION_STAGE_FD in environment:
         raise ConfigError('manual SSD recovery requires the ordinary coordinator')
 
 
@@ -934,6 +935,135 @@ def load_ordinary_ssd_recovery_config(environment, *, action, generation):
         if isinstance(error, ConfigError):
             raise
         raise ConfigError('ordinary SSD recovery policy or offsite authority refused') from None
+
+
+
+ORDINARY_VALIDATION_STAGE_FD = 'HOMECLOUD_ORDINARY_VALIDATION_STAGE_FD'
+ORDINARY_VALIDATION_STAGE_FORMAT = 'homecloud-ordinary-validation-stage-v1'
+_ORDINARY_STAGE_NAME = 'homecloud-ordinary-application-stage'
+
+
+def ordinary_validation_stage_identity(path, approved):
+    """Prove the selected application stage stays in the admitted private workspace."""
+    import recovery_storage as storage
+    from restore_storage import external_mount_id
+    local = Path(approved['configuration']['BACKUP_PRODUCTION_DIR'])
+    if (path.parent.parent != local or path.name != 'plain'
+            or path.resolve(strict=True) != path
+            or not re.fullmatch(r'\.ordinary-validate-[A-Za-z0-9_]{8,48}',path.parent.name)):
+        raise ConfigError('invalid ordinary validation stage directory')
+    for candidate in (local,path.parent,path):
+        storage.qualified_state_path(candidate)
+        fd = os.open(candidate,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                    or storage.inode_identity(candidate.lstat()) != storage.inode_identity(info)):
+                raise ConfigError('ordinary validation stage directory is not private')
+            observed = [info.st_dev,info.st_ino,external_mount_id(fd)]
+            safe = approved['offsite']['local_identity']
+            if (candidate == local and observed != safe
+                    or candidate != local and (observed[0],observed[2]) != (safe[0],safe[2])):
+                raise ConfigError('ordinary validation stage escaped the approved workspace')
+        finally:
+            os.close(fd)
+    return observed
+
+
+def _ordinary_validation_stage_record(approved, path, generation):
+    if (approved['intent']['action'],approved['intent']['generation']) != ('validate',generation):
+        raise ConfigError('ordinary validation stage action differs')
+    if not _MANUAL_GENERATION.fullmatch(generation) or not _MANUAL_HASH.fullmatch(approved['policy_sha256']):
+        raise ConfigError('ordinary validation stage identity differs')
+    intent = json.dumps(approved['intent'],sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    plan = json.dumps(approved['plan'],sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    return {
+        'format':ORDINARY_VALIDATION_STAGE_FORMAT,'action':'validate','generation':generation,
+        'stage':str(path),'stage_identity':ordinary_validation_stage_identity(path,approved),
+        'policy_sha256':approved['policy_sha256'],'intent_sha256':hashlib.sha256(intent).hexdigest(),
+        'plan_sha256':hashlib.sha256(plan).hexdigest(),
+    }
+
+
+def _ordinary_stage_seals(fcntl):
+    if sys.platform != 'linux' or not all(hasattr(fcntl,name) for name in (
+            'F_ADD_SEALS','F_GET_SEALS','F_SEAL_SEAL','F_SEAL_SHRINK','F_SEAL_GROW','F_SEAL_WRITE',
+            'F_DUPFD_CLOEXEC')):
+        raise ConfigError('ordinary validation requires Linux sealed descriptors')
+    return fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+
+
+@contextmanager
+def seal_ordinary_validation_stage(environment, approved, path, *, generation):
+    """Pass an already provisionally verified app stage to the SQL validator.
+
+    The lease is validation-only and never authorizes backup, restore, a
+    writer fence, or any of the legacy/update-checkpoint config routes.
+    """
+    import fcntl
+
+    original = fd = None
+    try:
+        if ORDINARY_VALIDATION_STAGE_FD in environment or 'BACKUP_DIR' in environment:
+            raise ConfigError('ordinary validation stage already selected')
+        if not hasattr(os,'memfd_create') or load_ordinary_ssd_recovery_config(
+                environment,action='validate',generation=generation) != approved:
+            raise ConfigError('ordinary validation stage authority changed')
+        record = _ordinary_validation_stage_record(approved,Path(path),generation)
+        blob = json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+        if not 0 < len(blob) <= 4096:
+            raise ConfigError('ordinary validation stage record is too large')
+        seals = _ordinary_stage_seals(fcntl)
+        original = os.memfd_create(_ORDINARY_STAGE_NAME,os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        os.fchmod(original,0o400)
+        if os.write(original,blob) != len(blob):
+            raise ConfigError('ordinary validation stage record write incomplete')
+        fcntl.fcntl(original,fcntl.F_ADD_SEALS,seals)
+        fd = fcntl.fcntl(original,fcntl.F_DUPFD_CLOEXEC,10)
+        values = {**environment,ORDINARY_VALIDATION_STAGE_FD:str(fd),'BACKUP_DIR':str(path)}
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        if fd is not None: os.close(fd)
+        if original is not None: os.close(original)
+        if isinstance(error, ConfigError): raise
+        raise ConfigError('ordinary validation stage creation refused') from None
+    os.close(original)
+    try:
+        yield values,fd
+    finally:
+        os.close(fd)
+
+
+def read_ordinary_validation_stage(environment, *, generation):
+    """Revalidate the kernel-sealed lease under the same signed worker locks."""
+    import fcntl
+    import recovery_storage as storage
+
+    raw = environment.get(ORDINARY_VALIDATION_STAGE_FD)
+    if (type(generation) is not str or not _MANUAL_GENERATION.fullmatch(generation)
+            or type(raw) is not str or not re.fullmatch(r'[1-9][0-9]{1,8}',raw)):
+        raise ConfigError('invalid ordinary validation stage authority')
+    fd = int(raw)
+    try:
+        if fd in storage.verify_user_recovery_locks(environment):
+            raise ConfigError('ordinary stage aliases a worker lock')
+        seals = _ordinary_stage_seals(fcntl)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 0 or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o400 or not 1 <= info.st_size <= 4096
+                or os.readlink(f'/proc/self/fd/{fd}') != f'/memfd:{_ORDINARY_STAGE_NAME} (deleted)'
+                or fcntl.fcntl(fd,fcntl.F_GET_SEALS) != seals):
+            raise ConfigError('ordinary validation stage descriptor is unsafe')
+        data = os.pread(fd,info.st_size+1,0)
+        approved = load_ordinary_ssd_recovery_config(environment,action='validate',generation=generation)
+        path = Path(environment['BACKUP_DIR'])
+        expected = _ordinary_validation_stage_record(approved,path,generation)
+        if data != json.dumps(expected,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii'):
+            raise ConfigError('ordinary validation stage differs from sealed authority')
+        return {**approved,'configuration':{**approved['configuration'],'BACKUP_DIR':str(path)}}
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        if isinstance(error, ConfigError): raise
+        raise ConfigError('ordinary validation stage receipt refused') from None
 
 
 def load_user_backup_config(environment):
