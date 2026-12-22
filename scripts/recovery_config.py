@@ -1048,16 +1048,34 @@ def ordinary_validation_stage_identity(path, approved):
     return observed
 
 
-def _ordinary_validation_stage_record(approved, path, generation):
-    if (approved['intent']['action'],approved['intent']['generation']) != ('validate',generation):
+def _ordinary_validation_stage_record(approved, path, generation, *, action='validate', receipt_sha256=None,
+                                     stage_directory_fd=None):
+    if (action not in ('validate','restore')
+            or (action == 'validate' and (receipt_sha256 is not None or stage_directory_fd is not None))
+            or (action == 'restore' and (type(receipt_sha256) is not str
+                                        or not _MANUAL_HASH.fullmatch(receipt_sha256)
+                                        or type(stage_directory_fd) is not int or stage_directory_fd < 3))):
+        raise ConfigError('explicit read-only validation stage authority required')
+    if (approved['intent']['action'],approved['intent']['generation']) != (action,generation):
         raise ConfigError('ordinary validation stage action differs')
     if not _MANUAL_GENERATION.fullmatch(generation) or not _MANUAL_HASH.fullmatch(approved['policy_sha256']):
         raise ConfigError('ordinary validation stage identity differs')
     intent = json.dumps(approved['intent'],sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
     plan = json.dumps(approved['plan'],sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    stage_identity = ordinary_validation_stage_identity(path,approved)
+    if action == 'restore':
+        from restore_storage import external_mount_id
+        info = os.fstat(stage_directory_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or [info.st_dev,info.st_ino,external_mount_id(stage_directory_fd)] != stage_identity):
+            raise ConfigError('ordinary restore stage descriptor differs from approved workspace')
     return {
-        'format':ORDINARY_VALIDATION_STAGE_FORMAT,'action':'validate','generation':generation,
-        'stage':str(path),'stage_identity':ordinary_validation_stage_identity(path,approved),
+        'format':ORDINARY_VALIDATION_STAGE_FORMAT,'action':action,'generation':generation,
+        **({'purpose':'isolated-sql-preflight','receipt_sha256':receipt_sha256,
+            'stage_directory_fd':stage_directory_fd}
+           if action == 'restore' else {}),
+        'stage':str(path),'stage_identity':stage_identity,
         'policy_sha256':approved['policy_sha256'],'intent_sha256':hashlib.sha256(intent).hexdigest(),
         'plan_sha256':hashlib.sha256(plan).hexdigest(),
     }
@@ -1072,7 +1090,8 @@ def _ordinary_stage_seals(fcntl):
 
 
 @contextmanager
-def seal_ordinary_validation_stage(environment, approved, path, *, generation):
+def seal_ordinary_validation_stage(environment, approved, path, *, generation, action='validate', receipt_sha256=None,
+                                     stage_directory_fd=None):
     """Pass an already provisionally verified app stage to the SQL validator.
 
     The lease is validation-only and never authorizes backup, restore, a
@@ -1085,9 +1104,10 @@ def seal_ordinary_validation_stage(environment, approved, path, *, generation):
         if ORDINARY_VALIDATION_STAGE_FD in environment or 'BACKUP_DIR' in environment:
             raise ConfigError('ordinary validation stage already selected')
         if not hasattr(os,'memfd_create') or load_ordinary_ssd_recovery_config(
-                environment,action='validate',generation=generation) != approved:
+                environment,action=action,generation=generation) != approved:
             raise ConfigError('ordinary validation stage authority changed')
-        record = _ordinary_validation_stage_record(approved,Path(path),generation)
+        record = _ordinary_validation_stage_record(approved,Path(path),generation,action=action,
+                                                   receipt_sha256=receipt_sha256,stage_directory_fd=stage_directory_fd)
         blob = json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
         if not 0 < len(blob) <= 4096:
             raise ConfigError('ordinary validation stage record is too large')
@@ -1111,7 +1131,8 @@ def seal_ordinary_validation_stage(environment, approved, path, *, generation):
         os.close(fd)
 
 
-def read_ordinary_validation_stage(environment, *, generation):
+def read_ordinary_validation_stage(environment, *, generation, action='validate', receipt_sha256=None,
+                                     stage_directory_fd=None):
     """Revalidate the kernel-sealed lease under the same signed worker locks."""
     import fcntl
     import recovery_storage as storage
@@ -1122,7 +1143,8 @@ def read_ordinary_validation_stage(environment, *, generation):
         raise ConfigError('invalid ordinary validation stage authority')
     fd = int(raw)
     try:
-        if fd in storage.verify_user_recovery_locks(environment):
+        locks=storage.verify_user_recovery_locks(environment)
+        if fd in locks or (stage_directory_fd is not None and stage_directory_fd in (*locks,fd)):
             raise ConfigError('ordinary stage aliases a worker lock')
         seals = _ordinary_stage_seals(fcntl)
         info = os.fstat(fd)
@@ -1132,9 +1154,10 @@ def read_ordinary_validation_stage(environment, *, generation):
                 or fcntl.fcntl(fd,fcntl.F_GET_SEALS) != seals):
             raise ConfigError('ordinary validation stage descriptor is unsafe')
         data = os.pread(fd,info.st_size+1,0)
-        approved = load_ordinary_ssd_recovery_config(environment,action='validate',generation=generation)
+        approved = load_ordinary_ssd_recovery_config(environment,action=action,generation=generation)
         path = Path(environment['BACKUP_DIR'])
-        expected = _ordinary_validation_stage_record(approved,path,generation)
+        expected = _ordinary_validation_stage_record(approved,path,generation,action=action,
+                                                     receipt_sha256=receipt_sha256,stage_directory_fd=stage_directory_fd)
         if data != json.dumps(expected,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii'):
             raise ConfigError('ordinary validation stage differs from sealed authority')
         return {**approved,'configuration':{**approved['configuration'],'BACKUP_DIR':str(path)}}

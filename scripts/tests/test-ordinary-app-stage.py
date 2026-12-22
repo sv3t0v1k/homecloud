@@ -123,6 +123,30 @@ def validate_ordinary(docker, db_ref, path, check_history, *, database_bytes, gu
                 self.assertEqual(lease.call_count,2)
                 self.assertEqual([x.args[0][-2:] for x in query.call_args_list],
                                  [['--format','json'],['-q','backend'],['inspect',backend_id],['inspect',backend_image]])
+                # Exact restore receipt is bound on both sides of isolated replay.
+                directory_fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                self.addCleanup(os.close,directory_fd)
+                verification={'capture_manifest_sha256':MANIFEST}
+                digest=hashlib.sha256(json.dumps(verification,sort_keys=True,separators=(',',':'),
+                                                 ensure_ascii=True).encode('ascii')+b'\n').hexdigest()
+                query.side_effect=[declared,backend_id,[backend],[image]]
+                with patch.dict(native.__globals__,{'load_ordinary_verification_receipt':lambda *_,**kw:
+                                verification if kw['action']=='restore' else self.fail('rewrote restore action')}):
+                    result=native({'fixture':'sealed'},generation,action='restore',receipt_sha256=digest,stage_directory_fd=directory_fd)
+                    self.assertEqual(result['action'],'restore')
+                    self.assertEqual(result['purpose'],'isolated-sql-preflight')
+                    self.assertEqual(result['receipt_sha256'],digest)
+                    self.assertEqual(lease.call_args.kwargs,{'generation':generation,'action':'restore',
+                                                             'receipt_sha256':digest,'stage_directory_fd':directory_fd})
+                    with self.assertRaisesRegex(ValueError,'receipt differs'):
+                        native({'fixture':'sealed'},generation,action='restore',receipt_sha256='0'*64,stage_directory_fd=directory_fd)
+                query.side_effect=[declared,backend_id,[backend],[image]]
+                from unittest.mock import Mock
+                selected=Mock(side_effect=[verification,{'capture_manifest_sha256':'b'*64}])
+                with patch.dict(native.__globals__,{'load_ordinary_verification_receipt':selected}):
+                    with self.assertRaisesRegex(ValueError,'receipt differs'):
+                        native({'fixture':'sealed'},generation,action='restore',receipt_sha256=digest,stage_directory_fd=directory_fd)
+                    self.assertEqual(selected.call_count,2)
                 lease.side_effect=[staged,{**staged,'plan':{}}]
                 query.side_effect=[declared,backend_id,[backend],[image]]
                 with self.assertRaisesRegex(ValueError,'stage changed'):

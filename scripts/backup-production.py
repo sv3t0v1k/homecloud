@@ -1429,7 +1429,8 @@ def open_ordinary_inspection_key(stack, key_path):
 
 
 
-def native_ordinary_sql_stage(environment, generation):
+def native_ordinary_sql_stage(environment, generation, *, action='validate', receipt_sha256=None,
+                              stage_directory_fd=None):
     """Replay only the verified ordinary app dump in the owned disposable database."""
     from contextlib import ExitStack
     import gzip
@@ -1437,13 +1438,29 @@ def native_ordinary_sql_stage(environment, generation):
                                  signed_recovery_source, user_docker_command)
     import recovery_storage as storage
 
-    staged = read_ordinary_validation_stage(environment,generation=generation)
+    if (action not in ('validate','restore')
+            or (action == 'validate' and (receipt_sha256 is not None or stage_directory_fd is not None))
+            or (action == 'restore' and (type(receipt_sha256) is not str
+                                        or not re.fullmatch(r'[0-9a-f]{64}',receipt_sha256)
+                                        or type(stage_directory_fd) is not int or stage_directory_fd < 3))):
+        raise ValueError('explicit ordinary SQL preflight authority required')
+    authority = {'generation':generation,'action':action,'receipt_sha256':receipt_sha256,
+                 'stage_directory_fd':stage_directory_fd}
+    staged = read_ordinary_validation_stage(environment,**authority)
     runtime, manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
     root = storage.user_recovery_runtime_root(environment)
-    receipt = load_ordinary_verification_receipt(
-        environment,action='validate',generation=generation,
-        expected_source_authorities=ordinary_inspection_authorities(staged,root,manifest),
-    )
+    def current_receipt():
+        result = load_ordinary_verification_receipt(
+            environment,action=action,generation=generation,
+            expected_source_authorities=ordinary_inspection_authorities(staged,root,manifest),
+        )
+        if action == 'restore' and hashlib.sha256(
+                json.dumps(result,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n'
+                ).hexdigest() != receipt_sha256:
+            raise ValueError('ordinary restore preflight receipt differs')
+        return result
+
+    receipt = current_receipt()
     path = Path(staged['configuration']['BACKUP_DIR'])
     after_signed = None
 
@@ -1454,7 +1471,8 @@ def native_ordinary_sql_stage(environment, generation):
         return module
 
     with ExitStack() as stack:
-        stage_fd = os.open(path,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stage_fd = (os.dup(stage_directory_fd) if action == 'restore' else
+                    os.open(path,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC))
         stack.callback(os.close,stage_fd)
         stage_guard = root_stage_identity_guard(stage_fd,path)
         metadata = verify_ordinary_application_stage(
@@ -1513,13 +1531,17 @@ def native_ordinary_sql_stage(environment, generation):
             external_profile=staged['intent']['external'] is not None,
         )
         dump_check()
-        if read_ordinary_validation_stage(environment,generation=generation) != staged:
+        if read_ordinary_validation_stage(environment,**authority) != staged:
             raise ValueError('ordinary validation stage changed after database replay')
+        if action == 'restore' and current_receipt() != receipt:
+            raise ValueError('ordinary restore preflight receipt changed after SQL replay')
         after_signed = storage.verify_user_recovery_identity(environment,include_manifest=True)
     if after_signed != (runtime,manifest):
         raise ValueError('ordinary validation runtime changed after database replay')
     return {'format':'homecloud-ordinary-native-sql-replay-v1','generation':generation,
-            'manifest_sha256':manifest['manifest_sha256'],'isolated_sql_replayed':True}
+            'manifest_sha256':manifest['manifest_sha256'],'isolated_sql_replayed':True,
+            **({'action':'restore','purpose':'isolated-sql-preflight','receipt_sha256':receipt_sha256}
+               if action == 'restore' else {})}
 
 
 def root_stage_identity_guard(fd, path):
@@ -1553,22 +1575,33 @@ def ordinary_inspection_authorities(approved, root, manifest):
 
 
 
-def run_native_ordinary_sql_stage(environment, approved, plain, generation, signed_root, manifest_sha256):
+def run_native_ordinary_sql_stage(environment, approved, plain, generation, signed_root, manifest_sha256, *,
+                                  action='validate', receipt_sha256=None, stage_directory_fd=None):
     from recovery_config import seal_ordinary_validation_stage
     from recovery_storage import verify_user_recovery_locks
 
-    with seal_ordinary_validation_stage(environment,approved,plain,generation=generation) as (child_env,stage_fd):
+    with seal_ordinary_validation_stage(environment,approved,plain,generation=generation,action=action,
+                                        receipt_sha256=receipt_sha256,stage_directory_fd=stage_directory_fd) as (child_env,stage_fd):
+        args = (['validate-ordinary-restore-stage',generation,receipt_sha256,str(stage_directory_fd)] if action == 'restore'
+                else ['validate-ordinary-stage',generation])
         locks = verify_user_recovery_locks(environment)
+        inherited = (*locks,stage_fd)
+        if action == 'restore':
+            if stage_directory_fd in inherited:
+                raise ValueError('ordinary restore preflight aliases worker descriptors')
+            inherited = (*inherited,stage_directory_fd)
         outcome = subprocess.run(
             ['/usr/bin/python3','-B','-E','-s','-S',
-             str(signed_root/'scripts/backup-production.py'),'validate-ordinary-stage',generation],
-            env=child_env,cwd=str(signed_root),pass_fds=(*locks,stage_fd),
+             str(signed_root/'scripts/backup-production.py'),*args],
+            env=child_env,cwd=str(signed_root),pass_fds=inherited,
             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=24*3600,check=False,
         )
     if outcome.returncode or not 1 <= len(outcome.stdout) <= 4096:
         raise ValueError('ordinary isolated SQL validation refused')
     verified = {'format':'homecloud-ordinary-native-sql-replay-v1','generation':generation,
-                'manifest_sha256':manifest_sha256,'isolated_sql_replayed':True}
+                'manifest_sha256':manifest_sha256,'isolated_sql_replayed':True,
+                **({'action':'restore','purpose':'isolated-sql-preflight','receipt_sha256':receipt_sha256}
+                   if action == 'restore' else {})}
     if (json.loads(outcome.stdout) != verified
             or outcome.stdout != (json.dumps(verified,sort_keys=True)+'\n').encode()):
         raise ValueError('ordinary isolated SQL validation receipt differs')
@@ -1712,11 +1745,16 @@ def store_ordinary_record(directory,generation,data,*,verify_before_commit=None)
 
 
 
-def publish_ordinary_application_generation(application_fd,offsite_fd,workspace_fd, *,
-                                            reference,channel,capture_manifest_sha256,
-                                            recipients,identity_file,revalidate_application,
-                                            revalidate_offsite,revalidate_stage,limits):
-    """Encrypt the fenced app capture, and verify it by reading offsite ciphertext back."""
+def lease_ordinary_application_generation(lease_stack,application_fd,offsite_fd,workspace_fd, *,
+                                          reference,channel,capture_manifest_sha256,
+                                          recipients,identity_file,revalidate_application,
+                                          revalidate_offsite,revalidate_stage,limits):
+    """Publish and retain the actual verified readback FD through caller's receipt append.
+
+    The caller owns lease_stack for the complete verification/receipt scope.
+    Only the read-only, unchanged offsite ciphertext lease survives here;
+    the owned writer and short-lived plaintext readback stage close normally.
+    """
     from contextlib import ExitStack
     application_reference_bytes(reference)
     generation = reference['generation']
@@ -1777,6 +1815,7 @@ def publish_ordinary_application_generation(application_fd,offsite_fd,workspace_
         os.fsync(cipher)
         os.fsync(output_dir)
         sha,size = _external_age_file_hash(cipher,verify_cipher,ORDINARY_APP_CIPHER_MAX)
+        written_signature = external_payload_fd_signature(os.fstat(cipher))
         record = {'format':ORDINARY_VERIFICATION_FORMAT,'channel':channel,
                   'capture_manifest_sha256':capture_manifest_sha256,'application_cipher':{'sha256':sha,'size':size},
                   'reference':reference}
@@ -1790,21 +1829,57 @@ def publish_ordinary_application_generation(application_fd,offsite_fd,workspace_
             stage,stage_pin = open_ordinary_archive_file(
                 readback,workspace_fd,(temp.name,),revalidate_root=revalidate_stage,terminal_directory=True,
             )
+            # Keep the actual read-only FD opened for age readback on the
+            # caller's stack. Never reopen an artifact after proving its bytes.
             verified,verified_pin = open_ordinary_archive_file(
-                readback,offsite_fd,(generation,'backup.age'),revalidate_root=revalidate_offsite,
+                lease_stack,offsite_fd,(generation,'backup.age'),revalidate_root=revalidate_offsite,
             )
+            readback_signature = external_payload_fd_signature(os.fstat(verified))
+            if readback_signature != written_signature:
+                raise ValueError('ordinary application readback differs from owned ciphertext')
+
+            def pin_application(observed):
+                verified_pin(observed)
+                if (observed != verified or
+                        external_payload_fd_signature(os.fstat(verified)) != readback_signature):
+                    raise ValueError('ordinary application ciphertext changed after publication')
+
+            pin_application(verified)
             decrypt_ordinary_application_archive(
                 verified,stage,approved_receipt=approved,identity_file=identity_file,
-                revalidate_cipher=verified_pin,revalidate_stage=stage_pin,
+                revalidate_cipher=pin_application,revalidate_stage=stage_pin,
             )
             if verify_ordinary_application_stage(
                     stage,capture_manifest_sha256=capture_manifest_sha256,revalidate_stage=stage_pin) != metadata:
                 raise ValueError('ordinary application offsite readback differs')
-            verified_pin(verified)
+            pin_application(verified)
         verify_cipher()
         local()
         os.fsync(offsite_fd)
-    return approved
+        pin_application(verified)
+
+    def check_application():
+        pin_application(verified)
+
+    check_application()
+    return approved,check_application
+
+
+def publish_ordinary_application_generation(application_fd,offsite_fd,workspace_fd, *,
+                                            reference,channel,capture_manifest_sha256,
+                                            recipients,identity_file,revalidate_application,
+                                            revalidate_offsite,revalidate_stage,limits):
+    """Compatibility: verify publication for this call only, without a receipt."""
+    from contextlib import ExitStack
+    with ExitStack() as lease:
+        approved,check = lease_ordinary_application_generation(
+            lease,application_fd,offsite_fd,workspace_fd,reference=reference,channel=channel,
+            capture_manifest_sha256=capture_manifest_sha256,recipients=recipients,
+            identity_file=identity_file,revalidate_application=revalidate_application,
+            revalidate_offsite=revalidate_offsite,revalidate_stage=revalidate_stage,limits=limits,
+        )
+        check()
+        return approved
 
 
 def prepare_ordinary_replacement_bytes(offsite_fd, workspace_fd, target_fd, *,
@@ -2231,24 +2306,28 @@ def run_ordinary_application_backup(environment):
         # The app is restored to its former healthy service set before age
         # and potentially lengthy offsite readback. Both host locks remain held.
         check_sources()
-        verified = publish_ordinary_application_generation(
-            app_fd,remote_fd,stage_fd,reference=ref,channel=runtime['UPDATE_CHANNEL'],
+        verified,check_application = lease_ordinary_application_generation(
+            stack,app_fd,remote_fd,stage_fd,reference=ref,channel=runtime['UPDATE_CHANNEL'],
             capture_manifest_sha256=manifest['manifest_sha256'],recipients=recipients,
             identity_file=identity,revalidate_application=app_pin,revalidate_offsite=verify_remote,
             revalidate_stage=stage_pin,limits=EXTERNAL_BYTES_LIMITS,
         )
+        def check_publication():
+            check_sources()
+            check_application()
+
         verify_remote(remote_fd)
         stage_pin(stage_fd)
-        check_sources()
+        check_publication()
         if (load_ordinary_ssd_recovery_config(environment,action='backup',generation=None) != approved
                 or storage.verify_user_recovery_identity(environment,include_manifest=True) != (runtime,manifest)
                 or load_ordinary_capture_references(environment,approved,root,manifest,runtime['UPDATE_CHANNEL']) != links):
             raise ValueError('ordinary app backup authority changed')
-        check_sources()
+        check_publication()
         store_ordinary_record(
             receipt_directory,generation,
             json.dumps(verified,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n',
-            verify_before_commit=check_sources,
+            verify_before_commit=check_publication,
         )
     return {'format':'homecloud-ordinary-archive-backup-v1','channel':runtime['UPDATE_CHANNEL'],
             'manifest_sha256':manifest['manifest_sha256'],'generation':generation,
@@ -2395,6 +2474,10 @@ if __name__=='__main__':
         elif sys.argv[1:2] == ['validate-ordinary-stage'] and len(sys.argv) == 3:
             os.umask(0o077)
             print(json.dumps(native_ordinary_sql_stage(os.environ,sys.argv[2]),sort_keys=True))
+        elif sys.argv[1:2] == ['validate-ordinary-restore-stage'] and len(sys.argv) == 5:
+            os.umask(0o077)
+            print(json.dumps(native_ordinary_sql_stage(os.environ,sys.argv[2],action='restore',
+                                                       receipt_sha256=sys.argv[3],stage_directory_fd=int(sys.argv[4])),sort_keys=True))
         elif sys.argv[1:2] in (['inspect-ordinary-archive'],['validate-ordinary-archive']) and len(sys.argv) == 3:
             os.umask(0o077)
             print(json.dumps(inspect_ordinary_archive(

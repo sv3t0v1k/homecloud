@@ -313,7 +313,7 @@ class EncryptedCrossReference(unittest.TestCase):
         def publish(*args,**kwargs):
             app_output.write_bytes(b'preserve unapproved output')
             artifact.unlink()
-            return self.approved_record()
+            return self.approved_record(),lambda:None
         transport=b'from contextlib import nullcontext\ndef receive_ssd_drain_channel(*args,**kwargs): return nullcontext({})\n'
         with ExitStack() as mocks:
             for module,name,options in (
@@ -328,7 +328,7 @@ class EncryptedCrossReference(unittest.TestCase):
                 (backup,'open_ordinary_inspection_root',{'side_effect':open_root}),
                 (backup,'open_ordinary_inspection_key',{'side_effect':open_key}),
                 (backup,'capture_ordinary_application_products',{'return_value':None}),
-                (backup,'publish_ordinary_application_generation',{'side_effect':publish}),
+                (backup,'lease_ordinary_application_generation',{'side_effect':publish}),
             ):
                 mocks.enter_context(patch.object(module,name,**options))
             receipt=mocks.enter_context(patch.object(backup,'store_ordinary_record'))
@@ -401,6 +401,138 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(list(stage.iterdir()),[])
 
 
+
+    def capture_fixture_application(self,app_fd,stage_pin):
+        sql=io.BytesIO(gzip.compress(b'CREATE TABLE fixture (id int);'))
+        filetar=io.BytesIO()
+        with tarfile.open(fileobj=filetar,mode='w:gz') as archive:
+            inner=tarfile.TarInfo('verified-file')
+            inner.size=3
+            archive.addfile(inner,io.BytesIO(b'abc'))
+        filetar.seek(0)
+        return backup.capture_ordinary_application_stage(
+            app_fd,capture_manifest_sha256='5'*64,share_policy={'version':1,'configuration':{}},
+            postgres_version='16.11',migration_count=4,pg_dump_source=sql,storage_tar_source=filetar,
+            confirm_fence=lambda:None,revalidate_stage=stage_pin,
+        )
+
+    def test_application_cipher_lease_preserves_verified_fd_and_rejects_late_changes(self):
+        app=private_dir(self.recovery,'app-lease-capture')
+        workspace=private_dir(self.recovery,'app-lease-workspace')
+        with pinned(app,True) as (app_fd,app_pin):
+            self.capture_fixture_application(app_fd,app_pin)
+        for index,change in enumerate(('delete','replace','same-size'),1):
+            generation='hc_20261222T123456Z_'+f'{index:016x}'
+            reference={**self.expected_reference,'generation':generation}
+            artifact=self.offsite/generation/'backup.age'
+            with self.subTest(change=change),ExitStack() as lease, \
+                 pinned(app,True) as (app_fd,app_pin),pinned(self.offsite,True) as (remote,remote_pin), \
+                 pinned(workspace,True) as (ws,ws_pin):
+                observed=[]
+                actual_readback=backup.decrypt_ordinary_application_archive
+                def remember(fd,*args,**kwargs):
+                    observed.append(fd)
+                    return actual_readback(fd,*args,**kwargs)
+                with patch.object(backup,'decrypt_ordinary_application_archive',side_effect=remember):
+                    record,check=backup.lease_ordinary_application_generation(
+                        lease,app_fd,remote,ws,reference=reference,channel='test',
+                        capture_manifest_sha256='5'*64,recipients=self.recipients,identity_file=self.identity,
+                        revalidate_application=app_pin,revalidate_offsite=remote_pin,
+                        revalidate_stage=ws_pin,limits=LIMITS,
+                    )
+                self.assertEqual(len(observed),1)
+                import fcntl
+                descriptor=observed[0]
+                self.assertEqual(fcntl.fcntl(descriptor,fcntl.F_GETFL)&os.O_ACCMODE,os.O_RDONLY)
+                self.assertEqual(os.fstat(descriptor).st_ino,artifact.stat().st_ino)
+                original=artifact.read_bytes()
+                self.assertEqual(record['application_cipher']['sha256'],hashlib.sha256(original).hexdigest())
+                with patch.object(backup,'_external_age_file_hash',side_effect=AssertionError('no repeat hash')), \
+                     patch.object(backup,'decrypt_ordinary_application_archive',side_effect=AssertionError('no repeat age')):
+                    check()
+                if change=='delete':
+                    artifact.unlink()
+                elif change=='replace':
+                    artifact.rename(artifact.parent/'retained')
+                    artifact.write_bytes(original)
+                    artifact.chmod(0o600)
+                else:
+                    before=artifact.stat()
+                    artifact.write_bytes(original[:-1]+bytes([original[-1]^1]))
+                    os.utime(artifact,ns=(before.st_atime_ns,before.st_mtime_ns))
+                    self.assertEqual(artifact.stat().st_size,before.st_size)
+                with self.assertRaises(FAILURES):check()
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+            self.assertTrue(artifact.parent.is_dir())
+            if change=='replace':
+                self.assertEqual((artifact.parent/'retained').read_bytes(),original)
+
+    def test_actual_app_readback_lease_refuses_receipt_when_app_changes_at_commit(self):
+        # Actual source and app age verification; only native DB capture and
+        # root authority setup are synthesized. A late same-size change leaves
+        # the unapproved generation for operator review, never a receipt.
+        import recovery_config as config
+        from contextlib import nullcontext
+        source=self.selected_source_artifact()
+        stage=private_dir(self.recovery,'app-lease-coordinator-workspace')
+        receipt_directory=private_dir(self.root,'recovery-verified')
+        retained=receipt_directory/'preserve'
+        retained.write_bytes(b'owner receipt unaffected')
+        paths={'BACKUP_OFFSITE_DIR':str(self.offsite),'BACKUP_PRODUCTION_DIR':str(stage),
+               'BACKUP_AGE_RECIPIENTS_FILE':str(self.recipients),'BACKUP_AGE_IDENTITY_FILE':str(self.identity)}
+        approved={'configuration':paths,'offsite':{'offsite_identity':None,'local_identity':None},
+                  'plan':{'manual_external_entries':[],'manual_live_sources':{}}}
+        runtime={'UPDATE_CHANNEL':'test','COMPOSE_PROJECT_NAME':PROJECT}
+        manifest={'manifest_sha256':'5'*64}
+        def open_root(stack,path,identity):
+            return stack.enter_context(pinned(Path(path),True))
+        def open_key(stack,path):
+            fd,check=stack.enter_context(pinned(Path(path),False))
+            return fd,lambda:check(fd)
+        def capture(app_fd,scope,**kwargs):
+            return self.capture_fixture_application(app_fd,kwargs['revalidate_stage'])
+        committed=[]
+        real_store=backup.store_ordinary_record
+        def store(directory,generation,data,*,verify_before_commit=None):
+            def late():
+                artifact=self.offsite/generation/'backup.age'
+                raw=artifact.read_bytes()
+                before=artifact.stat()
+                changed=raw[:-1]+bytes([raw[-1]^1])
+                artifact.write_bytes(changed)
+                os.utime(artifact,ns=(before.st_atime_ns,before.st_mtime_ns))
+                self.assertEqual(artifact.stat().st_size,before.st_size)
+                committed.append((artifact,changed))
+                verify_before_commit()
+            return real_store(directory,generation,data,verify_before_commit=late)
+        transport=b'from contextlib import nullcontext\ndef receive_ssd_drain_channel(*args,**kwargs): return nullcontext({})\n'
+        with ExitStack() as mocks:
+            for module,name,options in (
+                (config,'load_ordinary_ssd_recovery_config',{'return_value':approved}),
+                (config,'signed_recovery_source',{'return_value':transport}),
+                (recovery_storage,'verify_user_recovery_identity',{'return_value':(runtime,manifest)}),
+                (recovery_storage,'user_recovery_runtime_root',{'return_value':self.root}),
+                (recovery_storage,'qualified_state_path',{'return_value':None}),
+                (recovery_storage,'verify_user_recovery_locks',{'return_value':()}),
+                (recovery_storage,'ordinary_backup_window',{'return_value':nullcontext({})}),
+                (backup,'load_ordinary_capture_references',{'return_value':self.expected_reference['sources']}),
+                (backup,'open_ordinary_inspection_root',{'side_effect':open_root}),
+                (backup,'open_ordinary_inspection_key',{'side_effect':open_key}),
+                (backup,'capture_ordinary_application_products',{'side_effect':capture}),
+                (backup,'store_ordinary_record',{'side_effect':store}),
+            ):
+                mocks.enter_context(patch.object(module,name,**options))
+            mocks.enter_context(patch.object(recovery_storage,'RELEASE_MAINTENANCE_ROOT',self.root/'maintenance'))
+            mocks.enter_context(patch.dict(os.environ,{},clear=False))
+            with self.assertRaises(FAILURES):
+                backup.run_ordinary_application_backup({'HOMECLOUD_ORDINARY_DRAIN_FD':'fixture'})
+        self.assertEqual(len(committed),1)
+        artifact,changed=committed[0]
+        self.assertEqual(artifact.read_bytes(),changed)
+        self.assertEqual(sha(source),self.expected_reference['sources'][0]['sha256'])
+        self.assertEqual(list(receipt_directory.iterdir()),[retained])
+        self.assertEqual(retained.read_bytes(),b'owner receipt unaffected')
 
     def test_application_capture_publishes_streamed_encrypted_app_without_overwrite(self):
         app=private_dir(self.recovery,'captured-app')

@@ -53,6 +53,32 @@ class OrdinaryValidationStage(unittest.TestCase):
     def read(self, env, generation=None):
         return config.read_ordinary_validation_stage(env,generation=generation or self.generation)
 
+    def test_restore_bound_stage_is_explicit_read_only_and_cannot_rebind(self):
+        self.approved['intent']['action']='restore'
+        digest='c'*64
+        directory_fd=os.open(self.stage,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        self.addCleanup(os.close,directory_fd)
+        with config.seal_ordinary_validation_stage(
+                self.environment,self.approved,self.stage,generation=self.generation,
+                action='restore',receipt_sha256=digest,stage_directory_fd=directory_fd) as (env,fd):
+            self.assertEqual(env[config.MANUAL_SSD_INTENT],self.environment[config.MANUAL_SSD_INTENT])
+            staged=config.read_ordinary_validation_stage(env,generation=self.generation,
+                                                          action='restore',receipt_sha256=digest,stage_directory_fd=directory_fd)
+            self.assertEqual(staged['intent']['action'],'restore')
+            self.assertEqual(staged['configuration']['BACKUP_DIR'],str(self.stage))
+            with self.assertRaises(PermissionError): os.pwrite(fd,b'change',0)
+            for args in ({}, {'action':'restore'}, {'action':'restore','receipt_sha256':'d'*64,'stage_directory_fd':directory_fd},
+                         {'action':'restore','receipt_sha256':digest,'stage_directory_fd':49},
+                         {'action':'backup','receipt_sha256':digest}):
+                with self.subTest(args=args), self.assertRaises(config.ConfigError):
+                    config.read_ordinary_validation_stage(env,generation=self.generation,**args)
+            with patch.dict(os.environ,env,clear=True):
+                with self.assertRaises(config.ConfigError): config.load_config()
+            self.approved['intent']['action']='validate'
+            with self.assertRaises(config.ConfigError):
+                config.read_ordinary_validation_stage(env,generation=self.generation,
+                                                        action='restore',receipt_sha256=digest,stage_directory_fd=directory_fd)
+
     def test_exact_immutable_kernel_lease_blocks_writes_and_wrong_generation(self):
         with self.sealed() as (env,fd):
             self.assertGreaterEqual(fd,10)
