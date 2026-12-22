@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -28,28 +30,39 @@ class Contract(unittest.TestCase):
         return (json.dumps({**row, **fields}, sort_keys=True)+'\n').encode()
 
     @contextlib.contextmanager
-    def exit_observation(self, work, transitions):
+    def exit_observation(self, work, transitions, *, diagnostic=b''):
         events = work/'events'
         child = mock.Mock()
         transitions = iter(transitions)
         status = None
-        def poll():
-            nonlocal status
-            transition = next(transitions, None)
-            if transition is not None:
-                status, raw = transition
-                if raw is not None:
-                    events.write_bytes(raw)
-            return status
-        child.poll.side_effect = poll
-        with (
-            mock.patch.dict(host['fixture'], {'qemu_args':lambda *_:['private-fixture']}),
-            mock.patch('subprocess.Popen', return_value=child) as started,
-            mock.patch('time.sleep'),
-            contextlib.redirect_stdout(io.StringIO()) as output,
-        ):
-            yield output
-        started.assert_called_once()
+        reader, writer = os.pipe()
+        with os.fdopen(reader,'rb',buffering=0) as source, os.fdopen(writer,'wb',buffering=0) as sink:
+            child.stderr = source
+            def poll():
+                nonlocal status
+                transition = next(transitions, None)
+                if transition is not None:
+                    status, raw = transition
+                    if raw is not None:
+                        events.write_bytes(raw)
+                    if status is not None:
+                        sink.close()
+                return status
+            child.poll.side_effect = poll
+            def start(_argv, *, stdin, stdout, stderr, **kwargs):
+                self.assertEqual(stderr,subprocess.PIPE)
+                if diagnostic:
+                    sink.write(diagnostic)
+                return child
+            with (
+                mock.patch.dict(host['fixture'], {'qemu_args':lambda *_:['private-fixture']}),
+                mock.patch('subprocess.Popen', side_effect=start) as started,
+                mock.patch('time.sleep'),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                yield output
+            started.assert_called_once()
+            self.assertTrue(source.closed)
 
     def test_final_receipt_written_with_clean_exit_is_not_lost(self):
         raw = self.replacement_receipt()
@@ -74,9 +87,9 @@ class Contract(unittest.TestCase):
     def test_nonzero_and_clean_missing_receipt_are_distinct_closed_refusals(self):
         raw = self.replacement_receipt()
         for status, receipt, error in (
-            (7,None,'replace: QEMU_NONZERO_EXIT 7$'),
-            (7,raw,'replace: QEMU_NONZERO_EXIT 7$'),
-            (-9,raw,'replace: QEMU_NONZERO_EXIT -9$'),
+            (7,None,'replace: QEMU_NONZERO_EXIT 7 NO_STDERR$'),
+            (7,raw,'replace: QEMU_NONZERO_EXIT 7 NO_STDERR$'),
+            (-9,raw,'replace: QEMU_NONZERO_EXIT -9 NO_STDERR$'),
             (0,None,'replace: CLEAN_EXIT_NO_RECEIPT$'),
             (0,b'','replace: CLEAN_EXIT_NO_RECEIPT$'),
             (0,raw[:-1],'replace: CLEAN_EXIT_NO_RECEIPT$'),
@@ -88,6 +101,77 @@ class Contract(unittest.TestCase):
                         host['boot'](work,nonce,candidate,'replace')
                 self.assertEqual(output.getvalue(),'')
                 self.assertFalse((work/'evidence-replace.json').exists())
+
+    def test_qemu_failure_shows_only_closed_category(self):
+        prefix=b'qemu-system-x86_64: '
+        private=b'/private/test-credential-marker'
+        for line, reason in (
+            (prefix+b'-drive file='+private+b': Failed to get "write" lock', 'LOCK'),
+            (prefix+b'-drive file='+private+b': Failed to get shared "write" lock', 'LOCK'),
+            (prefix+b'-drive: Could not open '+private+b': No such file or directory', 'FILE_MISSING'),
+            (prefix+b'-drive: Could not open '+private+b': Permission denied', 'PERMISSION_DENIED'),
+            (prefix+b'-drive file='+private+b': No space left on device', 'NO_SPACE'),
+            (prefix+b'-device synthetic: Device or resource busy', 'RESOURCE_UNAVAILABLE'),
+            (prefix+b'-device synthetic: Resource temporarily unavailable', 'RESOURCE_UNAVAILABLE'),
+            (prefix+b"cannot set up guest memory 'pc.ram': Cannot allocate memory", 'MEMORY'),
+            (prefix+b'failed to initialize kvm: No such file or directory', 'KVM_INIT'),
+            (prefix+b'invalid accelerator kvm', 'KVM_INIT'),
+            (prefix+b'-netdev user,id=out,restrict=bad: Invalid parameter', 'NETWORK_INIT'),
+            (prefix+b'-drive file='+private+b': unrecognised disk failure', 'BLOCK_INIT'),
+            (prefix+b'-device unknown: blocked', 'DEVICE_INIT'),
+            (b'untrusted input '+private+b': Permission denied', 'UNKNOWN'),
+            (prefix+b'unknown decision '+private, 'UNKNOWN'),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as name:
+                work = Path(name)
+                with self.exit_observation(work, [(1,None)], diagnostic=line+b'\n') as output:
+                    with self.assertRaises(ValueError) as failure:
+                        host['boot'](work,nonce,candidate,'replace')
+                self.assertEqual(str(failure.exception),
+                                 f'disposable guest exited at replace: QEMU_NONZERO_EXIT 1 {reason}')
+                self.assertNotIn(private.decode(),str(failure.exception)+output.getvalue())
+                self.assertEqual(output.getvalue(),'')
+                self.assertEqual(set(work.iterdir()),set())
+
+    def test_qemu_classifier_ignores_partial_prefix_and_uses_closed_categories(self):
+        lock=b'qemu-system-x86_64: -drive: Failed to get "write" lock\n'
+        missing=b'qemu-system-x86_64: -drive: Could not open ignored: No such file or directory\n'
+        classifier=host['qemu_exit_category']
+        self.assertEqual(classifier(lock,truncated=False), 'LOCK')
+        self.assertEqual(classifier(lock+b'unclassified\n',truncated=True), 'UNKNOWN')
+        self.assertEqual(classifier(lock+missing,truncated=True), 'FILE_MISSING')
+        self.assertEqual(classifier(b'',truncated=False), 'NO_STDERR')
+
+    def test_real_child_flood_keeps_only_last_8_kib_and_never_leaks(self):
+        code = (
+            'import os,signal,sys\nsignal.alarm(5)\n'
+            'os.write(2,b\'qemu-system-x86_64: -drive: Failed to get "write" lock\\n\')\n'
+            'for _ in range(512): os.write(2,b"X"*8192)\n'
+            'os.write(2,b"\\nqemu-system-x86_64: -drive: Could not open test-secret-marker: Permission denied\\n")\n'
+            'sys.exit(1)\n'
+        )
+        observed = []
+        classifier = host['qemu_exit_category']
+        def classify(tail, *, truncated=False):
+            self.assertIsInstance(tail,bytes)
+            self.assertEqual(len(tail),8192)
+            self.assertTrue(truncated)
+            observed.append(len(tail))
+            return classifier(tail,truncated=truncated)
+        boot=host['boot']
+        with tempfile.TemporaryDirectory() as name:
+            work=Path(name)
+            with (
+                mock.patch.dict(host['fixture'],{'qemu_args':lambda *_:[sys.executable,'-IB','-c',code]}),
+                mock.patch.dict(boot.__globals__,{'qemu_exit_category':classify}),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                with self.assertRaisesRegex(ValueError,'^disposable guest exited at replace: QEMU_NONZERO_EXIT 1 PERMISSION_DENIED$'):
+                    boot(work,nonce,candidate,'replace')
+            self.assertEqual(observed,[8192])
+            self.assertEqual(stdout.getvalue()+stderr.getvalue(),'')
+            self.assertEqual(set(work.iterdir()),set())
 
     def test_closed_guest_stop_at_exit_keeps_its_stage(self):
         raw = b'{"phase":"STOP","stage":"INTERRUPT","worker_phase":"VERIFIED_BYTES"}\n'

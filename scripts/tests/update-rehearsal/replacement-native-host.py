@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import selectors
 import shutil
 import signal
 import stat
@@ -174,35 +175,114 @@ def accept(line, nonce, target, phase):
     return event
 
 
+QEMU_STDERR_LIMIT = 8192
+
+
+class QemuStderrTail:
+    """Drain a nonblocking pipe without retaining unbounded QEMU output."""
+    def __init__(self, fd):
+        self.fd = fd
+        self.data = b''
+        self.truncated = False
+        self.eof = False
+        os.set_blocking(fd, False)
+
+    def drain_ready(self):
+        if self.eof:
+            return
+        # Bound each drain so continuous stderr cannot prevent receipt/time checks.
+        for _ in range(32):
+            try:
+                chunk = os.read(self.fd, QEMU_STDERR_LIMIT)
+            except BlockingIOError:
+                return
+            if not chunk:
+                self.eof = True
+                return
+            overflow = len(self.data)+len(chunk)-QEMU_STDERR_LIMIT
+            if overflow > 0:
+                self.truncated = True
+                self.data = self.data[overflow:]
+            self.data += chunk
+
+
+def qemu_exit_category(tail, *, truncated=False):
+    """Report one fixed matching category without forwarding QEMU text."""
+    if not tail:
+        return 'NO_STDERR'
+    if truncated:
+        tail = tail.partition(b'\n')[2]  # Omit an untrusted, possibly partial line.
+    prefix = b'qemu-system-x86_64: '
+    for line in reversed(tail.splitlines()):
+        if not line.startswith(prefix):
+            continue
+        detail = line[len(prefix):]
+        if detail.startswith((b'failed to initialize kvm', b'invalid accelerator kvm')):
+            return 'KVM_INIT'
+        if detail.startswith(b'-netdev '):
+            return 'NETWORK_INIT'
+        if detail.endswith((b'Failed to get "write" lock', b'Failed to get shared "write" lock')):
+            return 'LOCK'
+        for suffix, category in (
+            (b'No such file or directory', 'FILE_MISSING'),
+            (b'Permission denied', 'PERMISSION_DENIED'),
+            (b'No space left on device', 'NO_SPACE'),
+            (b'Resource temporarily unavailable', 'RESOURCE_UNAVAILABLE'),
+            (b'Device or resource busy', 'RESOURCE_UNAVAILABLE'),
+            (b'Cannot allocate memory', 'MEMORY'),
+        ):
+            if detail == suffix or detail.endswith(b': '+suffix):
+                return category
+        if detail.startswith(b'-drive '):
+            return 'BLOCK_INIT'
+        if detail.startswith(b'-device '):
+            return 'DEVICE_INIT'
+    return 'UNKNOWN'
+
+
 def boot(work, nonce, target, phase):
     event_file = work/'events'
     need(not os.path.lexists(event_file),'stale private KVM port receipt')
     command = fixture['qemu_args'](work,nonce,phase)
     command += ['-drive',f'if=none,id=tools,format=raw,file={work}/tools.iso,readonly=on',
                 '-device','scsi-cd,bus=scsi.0,drive=tools']
-    task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    # Do not log guest serial or QEMU stderr. Drain the latter locally into
+    # a bounded in-memory tail while preserving the original exit/receipt gate.
+    task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE,bufsize=0)
     try:
-        until=time.monotonic()+(100*60 if phase=='capture' else 50*60)
-        while True:
-            # After observing exit, inspect the final serial bytes, not a
-            # snapshot from before QEMU finished writing the receipt.
-            status = task.poll()
-            result = None
-            if event_file.is_file():
-                raw = event_file.read_bytes()
-                need(len(raw) <= 4096,'oversized disposable replacement receipt')
-                if raw.endswith(b'\n'):
-                    lines = raw.splitlines()
-                    need(len(lines) == 1,'duplicate disposable replacement receipt')
-                    result = accept(lines[0],nonce,target,phase)
-            if status is not None:
-                need(status == 0,f'disposable guest exited at {phase}: QEMU_NONZERO_EXIT {status}')
-                need(result is not None,f'disposable guest exited at {phase}: CLEAN_EXIT_NO_RECEIPT')
-                os.replace(event_file,work/('evidence-'+phase+'.json'))
-                print('HC_NATIVE_REPLACEMENT '+json.dumps(result,sort_keys=True),flush=True)
-                return
-            need(time.monotonic()<until,'disposable replacement timed out; no live fallback')
-            time.sleep(2)
+        with task.stderr, selectors.DefaultSelector() as ready:
+            diagnostics = QemuStderrTail(task.stderr.fileno())
+            ready.register(diagnostics.fd,selectors.EVENT_READ)
+            until=time.monotonic()+(100*60 if phase=='capture' else 50*60)
+            while True:
+                # After observing exit, inspect the final serial bytes, not a
+                # snapshot from before QEMU finished writing the receipt.
+                status = task.poll()
+                diagnostics.drain_ready()
+                result = None
+                if event_file.is_file():
+                    raw = event_file.read_bytes()
+                    need(len(raw) <= 4096,'oversized disposable replacement receipt')
+                    if raw.endswith(b'\n'):
+                        lines = raw.splitlines()
+                        need(len(lines) == 1,'duplicate disposable replacement receipt')
+                        result = accept(lines[0],nonce,target,phase)
+                if status is not None:
+                    if status != 0:
+                        category = (qemu_exit_category(diagnostics.data,truncated=diagnostics.truncated)
+                                    if diagnostics.eof else 'UNKNOWN')
+                        raise ValueError(f'disposable guest exited at {phase}: QEMU_NONZERO_EXIT {status} {category}')
+                    need(result is not None,f'disposable guest exited at {phase}: CLEAN_EXIT_NO_RECEIPT')
+                    os.replace(event_file,work/('evidence-'+phase+'.json'))
+                    print('HC_NATIVE_REPLACEMENT '+json.dumps(result,sort_keys=True),flush=True)
+                    return
+                remaining = until-time.monotonic()
+                need(remaining>0,'disposable replacement timed out; no live fallback')
+                if diagnostics.eof:
+                    time.sleep(min(2,remaining))
+                else:
+                    ready.select(min(2,remaining))
     finally:
         if task.poll() is None:
             task.terminate()
