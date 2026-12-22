@@ -13,6 +13,7 @@ on:
           - guest-observe-b
           - guest-install-b
           - guest-release-ui
+          - guest-next-test-ui
           - signed-A-to-B
 permissions:
   contents: read
@@ -23,7 +24,7 @@ jobs:
       github.triggering_actor == 'sv3t0v1k' && github.repository == 'sv3t0v1k/homecloud' &&
       github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.intent == 'guest-install-a' || inputs.intent == 'guest-observe-b') && 100 || ((inputs.intent == 'guest-install-b' || inputs.intent == 'guest-release-ui') && 165 || 270) }}
+    timeout-minutes: ${{ (inputs.intent == 'guest-install-a' || inputs.intent == 'guest-observe-b') && 100 || ((inputs.intent == 'guest-install-b' || inputs.intent == 'guest-release-ui' || inputs.intent == 'guest-next-test-ui') && 165 || 270) }}
     concurrency:
       group: hc-single-disposable-signed-update
       cancel-in-progress: false
@@ -46,6 +47,9 @@ jobs:
           if [ "$HC_GUEST_INTENT" = guest-release-ui ]; then
             python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_release_target"]()'
           fi
+          if [ "$HC_GUEST_INTENT" = guest-next-test-ui ]; then
+            python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_next_test_target"]()'
+          fi
           test -c /dev/kvm
           python3 -IB scripts/tests/update-rehearsal/test_host_only.py
           python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
@@ -53,6 +57,7 @@ jobs:
           python3 -IB scripts/tests/update-rehearsal/test_historical_observe.py
           python3 -IB scripts/tests/update-rehearsal/test_historical_install.py
           python3 -IB scripts/tests/update-rehearsal/test_release_ui.py
+          python3 -IB scripts/tests/update-rehearsal/test_next_test_ui.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_install_runtime_observation.py
           python3 -IB scripts/tests/update-rehearsal/test_start_outcomes.py
@@ -113,6 +118,9 @@ jobs:
       - name: RELEASE_UI_DONE (one official RELEASE UI install and stock file continuity)
         if: inputs.intent == 'guest-release-ui'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" RELEASE_UI_DONE
+      - name: NEXT_TEST_UI_DONE (exact signed TEST and stock file continuity)
+        if: inputs.intent == 'guest-next-test-ui'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" NEXT_TEST_UI_DONE
       - name: A_READY (official installation and owner UI)
         if: inputs.intent == 'signed-A-to-B'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_READY
