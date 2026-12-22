@@ -28,6 +28,34 @@ class Tests(unittest.TestCase):
         return s.qualify([self.finding(line,sha,rule)],42,raw_report_sha256=REPORT_SHA,read_line=lambda finding:line,
                          verify_upstream=lambda url,sha:verified,verify_local=lambda sha,ancestor:verified,check_context=lambda *args:True)
 
+    def test_reviewed_synthetic_fixture_requires_exact_blob_and_scanner_binding(self):
+        blob = "const mock = 'synthetic input';\n"
+        path = "tests/exact.spec.ts"
+        commit = "b" * 40
+        row = (path, 1, 2, len(blob), hashlib.sha256(blob.encode()).hexdigest(),
+               hashlib.sha256(blob.rstrip("\n").encode()).hexdigest(), (commit,))
+        finding = dict(RuleID="generic-api-key", Commit=commit, File=path,
+                       StartLine=1, EndLine=1, StartColumn=2, EndColumn=len(blob),
+                       Secret="REDACTED", Fingerprint=f"{commit}:{path}:generic-api-key:1")
+
+        def qualified(value):
+            return s.qualify([value], 42, raw_report_sha256=REPORT_SHA)
+
+        with patch.object(s, "_FIXTURE_ROWS", (row,)), patch.object(s, "git", return_value=blob) as read:
+            result = qualified(finding)
+            self.assertEqual(result["status"], "PASS")
+            self.assertEqual(result["verified_synthetic_test_fixtures"], 1)
+            self.assertNotIn("synthetic input", json.dumps(result))
+            read.assert_called_once_with("show", f"{commit}:{path}")
+            for changes in (dict(Commit="c"*40), dict(File="tests/other.spec.ts"),
+                            dict(Fingerprint="different"), dict(StartColumn=3)):
+                self.assertEqual(qualified({**finding, **changes})["status"], "BLOCKED")
+            read.return_value = blob.replace("synthetic", "other")
+            self.assertEqual(qualified(finding)["status"], "BLOCKED")
+            read.return_value = blob
+            with patch.object(s, "_FIXTURE_ROWS", ((*row[:5], "0"*64, row[-1]),)):
+                self.assertEqual(qualified(finding)["status"], "BLOCKED")
+
     def test_exact_upstream_and_local_object(self):
         upstream_line='  "url": "'+URL+'",'
         result=self.check(upstream_line)
