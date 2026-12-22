@@ -1582,6 +1582,92 @@ END $ssd_backup$;
 """
 
 
+
+def verify_upload_workspace_flock(fd, root, *, mount_id=None):
+    """Prove the existing OFD still owns the fence; never acquire a new lock."""
+    contender = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        backup_require(inode_identity(os.fstat(contender)) == inode_identity(os.fstat(fd)),
+                       'SSD workspace changed during lock verification')
+        if mount_id is not None:
+            from restore_storage import external_mount_id
+            backup_require(external_mount_id(contender) == external_mount_id(fd) == mount_id,
+                           'SSD workspace mount changed during lock verification')
+        try:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+        else:
+            raise StorageError('SSD workspace fence lock lost')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(contender)
+
+
+@contextmanager
+def ordinary_ssd_writer_fence(environment, expected, operation_fd, *,
+                              action, generation, verify_writer_inhibition):
+    """Guard the exact empty SSD workspace in an already inhibited operation.
+
+    The caller must own the ordinary maintenance receipt and durable writer
+    inhibition, validate that scope in verify_writer_inhibition, and keep it
+    retained on failure. This helper never drains, stops or starts a service
+    and cannot be reached through legacy/validate/checkpoint authority.
+    """
+    from recovery_config import load_ordinary_ssd_recovery_config
+    from restore_storage import external_mount_id
+
+    try:
+        backup_require(action in ('backup', 'restore') and callable(verify_writer_inhibition)
+                       and type(expected) is dict, 'explicit ordinary writer action required')
+        approved = json.loads(json.dumps(expected))
+        intent = approved['intent']
+        backup_require((intent['action'], intent['generation']) == (action, generation)
+                       and intent['upload_contract']['mode'] == 'on',
+                       'ordinary SSD writer fence scope differs')
+
+        def requalify():
+            backup_require(verify_user_recovery_locks(environment)[0] == operation_fd
+                           and load_ordinary_ssd_recovery_config(environment, action=action,
+                                                                  generation=generation) == approved,
+                           'ordinary SSD writer authority changed')
+
+        requalify()
+        plan = approved['plan']
+        root = Path(clean_path(plan['upload_mount'])) / 'homecloud-upload'
+        physical = plan['upload_physical']
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            mount_id = external_mount_id(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            initial = upload_empty_inventory(fd, root, physical)
+            active = True
+
+            def confirm():
+                backup_require(active, 'ordinary SSD workspace fence inactive')
+                verify_upload_workspace_flock(fd, root, mount_id=mount_id)
+                requalify()
+                verify_writer_inhibition()
+                backup_require(upload_empty_inventory(fd, root, physical) == initial,
+                               'ordinary SSD workspace inventory changed')
+                verify_upload_workspace_flock(fd, root, mount_id=mount_id)
+                return initial
+
+            try:
+                confirm()
+                yield confirm
+                confirm()
+            finally:
+                active = False
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        if isinstance(error, StorageError):
+            raise
+        raise StorageError('ordinary SSD workspace fence refused') from None
+
+
 @contextmanager
 def _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity):
     """Hold the SSD writer fence through a caller's capture/publication.
@@ -1667,20 +1753,7 @@ def _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity):
                 backup_require(active, 'SSD writer fence is no longer active')
                 # Independently prove the exclusive lock still belongs to this
                 # open-file description. Never silently reacquire a lost lock.
-                contender = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                try:
-                    backup_require(inode_identity(os.fstat(contender)) == inode_identity(os.fstat(fd)),
-                                   'SSD workspace changed during lock verification')
-                    try:
-                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError as error:
-                        if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            raise
-                    else:
-                        raise StorageError('SSD writer fence lock lost')
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                finally:
-                    os.close(contender)
+                verify_upload_workspace_flock(fd, root)
                 recheck()
                 pending_check()
                 recheck()

@@ -1390,6 +1390,108 @@ class OrdinaryOffsitePhysicalTests(unittest.TestCase):
         self.assertEqual(self.qualify(writable=False)['offsite_identity'],[22,314,900])
 
 
+
+class OrdinarySSDWriterFenceTests(unittest.TestCase):
+    def setUp(self):
+        import fcntl
+        import recovery_config as config
+        import recovery_storage as storage
+        self.fcntl, self.storage = fcntl, storage
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.mount=Path(tmp.name).resolve()
+        self.root=self.mount/'homecloud-upload'
+        self.root.mkdir(mode=0o700)
+        marker=self.root/'.homecloud-storage-identity'
+        marker.touch()
+        ws, mi=self.root.stat(), marker.stat()
+        self.intent={'action':'backup','generation':None,'upload_contract':{'mode':'on'}}
+        self.plan={'upload_mount':str(self.mount),'upload_physical':
+                   {'workspace_identity':[ws.st_dev,ws.st_ino], 'marker_identity':[mi.st_dev,mi.st_ino]}}
+        self.approved={'intent':self.intent,'plan':self.plan,'policy_sha256':'5'*64}
+        self.environment={'fixture':'not application env'}
+        self.generation=None
+        self.action='backup'
+        for owner,name,opts in (
+            (config,'load_ordinary_ssd_recovery_config',{'return_value':self.approved}),
+            (storage,'verify_user_recovery_locks',{'return_value':(11,12)}),
+        ):
+            guard=patch.object(owner,name,**opts)
+            setattr(self,name,guard.start())
+            self.addCleanup(guard.stop)
+        self.verify_writers=Mock()
+
+    def fence(self, action=None):
+        return self.storage.ordinary_ssd_writer_fence(
+            self.environment, self.approved, 11, action=action or self.action,
+            generation=self.generation, verify_writer_inhibition=self.verify_writers)
+
+    def contender(self):
+        fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            self.fcntl.flock(fd,self.fcntl.LOCK_EX|self.fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_pins_real_workspace_inherited_authority_and_writer_check(self):
+        with self.fence() as confirm:
+            with self.assertRaises(BlockingIOError): self.contender()
+            self.assertRegex(confirm(),r'^[a-f0-9]{64}$')
+            self.verify_writers.assert_called_with()
+            self.assertGreaterEqual(self.verify_writers.call_count,2)
+            self.load_ordinary_ssd_recovery_config.assert_called_with(self.environment,action='backup',generation=None)
+        self.contender()
+        with self.assertRaisesRegex(self.storage.StorageError,'inactive'):
+            confirm()
+
+    def test_conflicting_workspace_lock_and_missing_writer_proof_fail_closed(self):
+        fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            self.fcntl.flock(fd,self.fcntl.LOCK_EX|self.fcntl.LOCK_NB)
+            with self.assertRaises(self.storage.StorageError),self.fence():
+                self.fail('unexpected data writer admission while lock occupied')
+            self.verify_writers.assert_not_called()
+        finally:
+            os.close(fd)
+        self.verify_writers.side_effect=self.storage.StorageError('writer still running')
+        with self.assertRaisesRegex(self.storage.StorageError,'writer still running'),self.fence():
+            self.fail('unexpected data writer admission without owned inhibition')
+
+    def test_mutation_or_swapped_authority_disallows_successful_exit(self):
+        payload=self.root/'unfinished.bin'
+        with self.assertRaises(self.storage.StorageError):
+            with self.fence():
+                payload.write_bytes(b'fixture')
+        payload.unlink()
+        with self.assertRaisesRegex(self.storage.StorageError,'authority changed'):
+            with self.fence():
+                self.load_ordinary_ssd_recovery_config.return_value={**self.approved,'policy_sha256':'a'*64}
+        self.contender()
+
+    def test_restore_separate_explicit_intent_and_no_validate_or_backup_downgrade(self):
+        with self.assertRaises(self.storage.StorageError),self.fence('validate'):
+            self.fail('validate may not acquire a mutating fence')
+        with self.assertRaises(self.storage.StorageError),self.fence('restore'):
+            self.fail('backup input cannot acquire restore fence')
+        selected='hc_20261222T123456Z_'+'a'*16
+        self.intent.update(action='restore',generation=selected)
+        self.action,self.generation='restore',selected
+        with self.fence() as confirm:
+            self.assertRegex(confirm(),r'^[a-f0-9]{64}$')
+        self.load_ordinary_ssd_recovery_config.assert_called_with(self.environment,action='restore',generation=selected)
+
+    def test_does_not_reacquire_lost_own_open_description(self):
+        with self.assertRaisesRegex(self.storage.StorageError,'workspace fence lock lost'):
+            with self.fence() as confirm:
+                for child in Path('/proc/self/fd').iterdir():
+                    if child.is_symlink() and child.readlink() == self.root:
+                        self.fcntl.flock(int(child.name),self.fcntl.LOCK_UN)
+                        break
+                else:
+                    self.fail('the real workspace lock is missing')
+                confirm()
+
+
 class BytesFixture:
     def __init__(self, runtime, manifest):
         self.runtime,self.manifest=runtime,manifest
