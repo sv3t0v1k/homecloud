@@ -11664,5 +11664,70 @@ class OrdinaryArtifactInspectionTests(unittest.TestCase):
                 if on: self.assertEqual(native.call_args.args[1],self.generation)
 
 
+
+class OrdinarySSDWriterDrainTests(unittest.TestCase):
+    def prepare(self, *, post_failure=False):
+        events=[]
+        class Session:
+            def try_acquire(self,deadline):
+                events.append('pg-acquired'); return True
+            def confirm(self,deadline):
+                events.append('pg-still-held')
+            def writer_state(self,deadline):
+                events.append('pg-idle'); return 'idle'
+            def close(self):
+                events.append('pg-closed')
+        def open_session(deadline):
+            events.append('pg-open'); return Session()
+        def verify_runtime():
+            if 'owned-stopped' in events:
+                self.fail('running backend was queried after writer shutdown')
+            events.append('runtime')
+        def verify(phase):
+            events.append(phase)
+            if post_failure and phase=='owned-stopped':
+                raise worker.Refusal('owned writer fence changed')
+        return events,open_session,verify_runtime,verify
+
+    def run_scope(self,*args,**kwargs):
+        return worker.ordinary_ssd_writer_drain(*args,action='backup',generation=None,**kwargs)
+
+    def test_drain_starts_lazily_and_transfers_only_after_owned_stopped_fence(self):
+        events,opener,runtime,verify=self.prepare()
+        with self.run_scope(opener,runtime,verify) as phase:
+            self.assertEqual(events,[])
+            phase('before-intent')
+            self.assertIn('pg-acquired',events)
+            self.assertNotIn('owned-pre-stop',events)
+            phase('before-stop')
+            self.assertIn('owned-pre-stop',events)
+            self.assertNotIn('pg-closed',events)
+            phase('writers-fenced')
+            self.assertEqual(events[-5:],['owned-stopped','pg-still-held','pg-idle','owned-stopped','pg-closed'])
+        self.assertEqual(events.count('pg-closed'),1)
+        with self.assertRaises(worker.Refusal): phase('writers-fenced')
+
+    def test_early_return_or_invalid_phase_refuses_and_drops_only_own_session(self):
+        for rejected in ('early','out-of-order','duplicate'):
+            events,opener,runtime,verify=self.prepare()
+            with self.subTest(rejected=rejected),self.assertRaises(worker.Refusal):
+                with self.run_scope(opener,runtime,verify) as phase:
+                    if rejected!='out-of-order': phase('before-intent')
+                    if rejected=='out-of-order': phase('before-stop')
+                    elif rejected=='duplicate': phase('before-intent')
+            self.assertEqual(events.count('pg-closed'),int(rejected!='out-of-order'))
+            self.assertNotIn('owned-stopped',events)
+
+    def test_lost_owned_writer_fence_does_not_authorize_capture(self):
+        events,opener,runtime,verify=self.prepare(post_failure=True)
+        with self.assertRaisesRegex(worker.Refusal,'owned writer fence changed'):
+            with self.run_scope(opener,runtime,verify) as phase:
+                phase('before-intent')
+                phase('before-stop')
+                phase('writers-fenced')
+                self.fail('capture survived owned writer fence failure')
+        self.assertEqual(events[-2:],['owned-stopped','pg-closed'])
+
+
 if __name__ == '__main__':
     unittest.main()

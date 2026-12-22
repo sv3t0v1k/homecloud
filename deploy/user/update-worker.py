@@ -8312,6 +8312,71 @@ def ssd_update_drain(open_session, confirm_runtime, *, timeout=60, interval=1,
         session.close()
 
 
+
+@contextmanager
+def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase, *,
+                             action, generation):
+    """Transfer the same PG admission lock to an independently owned writer fence.
+
+    The native caller supplies exact local receipt/lock/physical observations
+    for each phase. Neither a phase name nor this context grants permission
+    to stop or mutate a service. Start draining only after archive work is done
+    and the coordinator asks to create its own durable maintenance state.
+    """
+    require(action in ('backup','restore') and (generation is None if action == 'backup' else
+            type(generation) is str and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',generation))
+            and all(callable(func) for func in (open_session,confirm_runtime,verify_owned_phase)),
+            'invalid ordinary SSD writer drain authority')
+    phases = ('before-intent','before-stop','writers-fenced')
+    with ExitStack() as stack:
+        index = 0
+        active = True
+        live_session = None
+        confirm_idle = None
+        stop_deadline = None
+
+        def open_original(deadline):
+            nonlocal live_session
+            live_session = open_session(deadline)
+            return live_session
+
+        def handoff(phase):
+            nonlocal index,confirm_idle,stop_deadline
+            require(active and index < len(phases) and phase == phases[index],
+                    'unexpected ordinary SSD drain phase')
+            if phase == 'before-intent':
+                verify_owned_phase('before-intent')
+                confirm_idle = stack.enter_context(ssd_update_drain(open_original,confirm_runtime))
+                confirm_idle()
+                verify_owned_phase('before-intent')
+            elif phase == 'before-stop':
+                verify_owned_phase('owned-pre-stop')
+                confirm_idle()
+                stop_deadline = time.monotonic() + 120
+            else:
+                require(live_session is not None and stop_deadline is not None,
+                        'ordinary SSD drain lease missing')
+                verify_owned_phase('owned-stopped')
+                # The backend is no longer live. Prove the same PostgreSQL
+                # session and idle state without attempting the running app
+                # checks used before the stop. This is bounded and not a
+                # different lease or an update-checkpoint handoff.
+                require(time.monotonic() < stop_deadline,
+                        'ordinary SSD writer shutdown exceeded drain lease')
+                live_session.confirm(stop_deadline)
+                require(live_session.writer_state(stop_deadline) == 'idle',
+                        'ordinary SSD writer state changed before transfer')
+                verify_owned_phase('owned-stopped')
+                stack.close()
+            index += 1
+
+        try:
+            yield handoff
+            require(index == len(phases),'ordinary SSD drain handoff incomplete')
+        finally:
+            active = False
+
+
 def capture_and_activate(config, deps, descriptors, installed, deployment, key, candidate, staged, refs, *, ssd_forward=False):
     require(
         not staged.get('share_policy_discovery_only'),
