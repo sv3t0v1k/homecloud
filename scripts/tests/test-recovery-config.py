@@ -1078,4 +1078,91 @@ class ManualSSDIntentTests(unittest.TestCase):
         self.locks.assert_called_once()
 
 
+class ManualSSDInstalledIdentityTests(unittest.TestCase):
+    def contract(self, channel):
+        import hashlib
+        import json
+        import recovery_storage as storage
+        def encode(value):
+            return json.dumps(value,sort_keys=True,separators=(',',':')).encode('ascii')
+        root = Path(__file__).resolve().parents[2]
+        runtime = {name:'fixture' for name in storage.USER_RECOVERY_RUNTIME_KEYS}
+        runtime.update(COMPOSE_PROJECT_NAME='hc-recovery', UPDATE_CHANNEL=channel)
+        lock = {'format':'homecloud-test-bundle-v1' if channel=='test' else 'homecloud-ci-candidate-v1',
+                'platform':'linux/amd64','images':{}}
+        if channel=='test':lock['channel']='test'
+        for role in ('backend','frontend'):
+            image={'repository':'ghcr.io/sv3t0v1k/homecloud/'+role, 'digest':'sha256:'+'5'*64,
+                   'platform':'linux/amd64'}
+            lock['images'][role]=image
+            runtime['RELEASE_'+role.upper()+'_IMAGE']=image['repository']+'@'+image['digest']
+        source=('\n'.join(f'{key}={value}' for key,value in sorted(runtime.items()))+'\n').encode()
+        lock['manifest_sha256']=hashlib.sha256(encode(lock)).hexdigest()
+        environment = {'HOMECLOUD_CONFIG_MODE':'user-recovery-v1',
+                       'HOMECLOUD_RECOVERY_ROOT':str(root), 'HOMECLOUD_RECOVERY_RUNTIME_ENV':'/etc/homecloud/runtime.env',
+                       'HOMECLOUD_RECOVERY_PROJECT':runtime['COMPOSE_PROJECT_NAME'],
+                       'HOMECLOUD_RECOVERY_RUNTIME_SHA256':hashlib.sha256(source).hexdigest(),
+                       'HOMECLOUD_RECOVERY_MANIFEST_SHA256':lock['manifest_sha256']}
+        intent = {'format':'homecloud-manual-ssd-recovery-v1','generation':None,'action':'admission',
+                  'channel':channel,'project':runtime['COMPOSE_PROJECT_NAME'],
+                  'runtime_sha256':environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+                  'manifest_sha256':lock['manifest_sha256'],'external':None,
+                  'upload_contract':{'mode':'on','inventory_sha256':'3'*64,
+                                     'override':'/etc/homecloud/upload-ssd.compose.json',
+                                     'override_sha256':'4'*64,'gate_sha256':'6'*64}}
+        environment['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'] = encode(intent).decode('ascii')
+        probe=BytesFixture(source,encode(lock))
+        return storage,environment,intent,lock,probe
+
+    def test_signed_installed_test_is_admitted_only_by_matching_manual_or_update_authority(self):
+        for channel in ('release','test'):
+            with self.subTest(channel=channel):
+                storage,env,intent,lock,data=self.contract(channel)
+                with patch.object(storage,'verify_user_recovery_locks',return_value=(11,12)), \
+                     patch.object(storage,'qualified_state_path'), \
+                     patch.object(storage,'read_user_recovery_file',side_effect=data) as read:
+                    actual,installed=storage.verify_user_recovery_identity(env,include_manifest=True)
+                    self.assertEqual((actual['UPDATE_CHANNEL'],installed),(channel,lock))
+                    self.assertEqual([x.args[0].name for x in read.call_args_list],['runtime.env','installed-lock.json'])
+                    raw=env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']
+                    env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']=raw.replace(
+                        '"channel":"'+channel+'"', '"channel":"'+('release' if channel=='test' else 'test')+'"')
+                    with self.assertRaisesRegex(storage.StorageError,'channel'):
+                        storage.verify_user_recovery_identity(env)
+                    del env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']
+                    if channel=='test':
+                        with self.assertRaisesRegex(storage.StorageError,'RELEASE channel'):
+                            storage.verify_user_recovery_identity(env)
+                    else:
+                        self.assertEqual(storage.verify_user_recovery_identity(env)['UPDATE_CHANNEL'],'release')
+
+    def test_ordinary_admission_probe_requires_exact_action_and_physical_evidence(self):
+        import recovery_config as config
+        spec=importlib.util.spec_from_file_location('backup_production_manual_probe', SOURCE/'backup-production.py')
+        coordinator=importlib.util.module_from_spec(spec); spec.loader.exec_module(coordinator)
+        storage,env,intent,lock,_=self.contract('test')
+        result={'format':'homecloud-manual-ssd-admission-v1','channel':'test',
+                'manifest_sha256':lock['manifest_sha256'],'external_profile':False}
+        with patch.object(storage,'verify_user_recovery_locks',return_value=(11,12)), \
+             patch.object(config,'qualify_user_upload_recovery_config',
+                          return_value={'manual_ssd_intent':intent,'upload_physical':{'bound':True}}) as plan:
+            self.assertEqual(coordinator.probe_manual_ssd_admission(env),result)
+            plan.assert_called_once_with(env,verify_physical=True)
+            plan.return_value['upload_physical']=None
+            with self.assertRaises(ConfigError):
+                coordinator.probe_manual_ssd_admission(env)
+            env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']=env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'].replace(
+                '"action":"admission"','"action":"backup"')
+            with self.assertRaises(ConfigError):
+                coordinator.probe_manual_ssd_admission(env)
+
+
+class BytesFixture:
+    def __init__(self, runtime, manifest):
+        self.runtime,self.manifest=runtime,manifest
+
+    def __call__(self, path, *_):
+        return {'runtime.env':self.runtime,'installed-lock.json':self.manifest}[path.name]
+
+
 if __name__=='__main__': unittest.main()

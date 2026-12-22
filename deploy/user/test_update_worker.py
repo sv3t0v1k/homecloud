@@ -11439,5 +11439,105 @@ for line in sys.stdin:
         self.assertIsNotNone(session.process.poll())
 
 
+class ManualSSDAdmissionTests(unittest.TestCase):
+    def exercise(self, channel='release', external=True, *, queued=False, late=False, browser_mode=False,
+                 digest_changed=False, installed_changed=False, probe_bad=False):
+        from contextlib import ExitStack, nullcontext
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            root = Path(work).resolve()
+            inbox = root/'inbox'; inbox.mkdir()
+            if queued:
+                (inbox/'request.json').touch()
+            config = {'channel':channel,'compose_project_dir':str(root), 'runtime_env':'/etc/homecloud/runtime.env'}
+            lock = {'commit':'1'*40,'manifest_sha256':'2'*64}
+            upload = {'mode':'on','inventory_sha256':'3'*64,'override':'/etc/homecloud/upload-ssd.compose.json',
+                      'override_sha256':'4'*64,'gate_sha256':'5'*64}
+            approved = {'path':'/etc/homecloud/external-libraries.compose.json',
+                        'authority_sha256':'6'*64,'sha256':'7'*64,'ssd':upload} if external else None
+            expected = {'format':'homecloud-manual-ssd-admission-v1','channel':channel,
+                        'manifest_sha256':lock['manifest_sha256'],'external_profile':external}
+            descriptors = (8,9)
+            inherited = (11,12)
+            probe_response = dict(expected,channel='foreign') if probe_bad else expected
+            mocks = {}
+            def fake(name, **kwargs):
+                mocks[name] = stack.enter_context(mock.patch.object(worker,name,**kwargs))
+                return mocks[name]
+            stack.enter_context(mock.patch.object(worker.sys,'platform','linux'))
+            stack.enter_context(mock.patch.object(worker.os,'geteuid',return_value=0))
+            stack.enter_context(mock.patch.object(worker,'BASE_DIR',root))
+            stack.enter_context(mock.patch.object(worker,'__homecloud_ssd_launcher_protocol__',
+                                                  worker.SSD_LAUNCHER_PROTOCOL if not browser_mode else 'missing',create=True))
+            for key, value in {
+                'acquire_operation_locks':descriptors, 'release_operation_locks':None,
+                'verify_ssd_rollback_locks':None, 'assert_no_foreign_operation':None,
+                'journal_exists':False, 'load_config':config, 'load_public_key':b'verified-key',
+                'verify_local_deployment':(lock,b'signed'), 'read_installed_lock':
+                    (lock,b'other' if installed_changed else b'signed'),
+                'require_bound_runtime_launcher':None, 'active_channel':channel,
+                'read_upload_lifecycle_contract':upload,
+                'qualified_external_compose':approved,
+                'qualify_upload_runtime':{'runtime':'exact'},
+                'load_signed_module':{'read':'actual'},
+                'check_applied_history':None, 'recovery_handoff_descriptors':nullcontext(inherited),
+            }.items():
+                fake(key,return_value=value)
+            fake('verify_recovery_runtime',side_effect=[
+                ('hc-recovery','a'*64),('hc-recovery','b'*64 if digest_changed else 'a'*64)])
+            if late:
+                mocks['qualified_external_compose'].side_effect=[approved,dict(approved,sha256='8'*64)]
+            probe = fake('run_manual_ssd_recovery_admission_probe',return_value=probe_response,create=True)
+            deps=object()
+            if queued or browser_mode or digest_changed or installed_changed or probe_bad or late:
+                with self.assertRaises(worker.Refusal):
+                    worker.manual_ssd_recovery_admission(deps)
+                if queued or browser_mode or installed_changed:
+                    probe.assert_not_called()
+            else:
+                result=worker.manual_ssd_recovery_admission(deps)
+                self.assertEqual(result['channel'],channel)
+                self.assertEqual(result['ssd_mode'],'on')
+                self.assertEqual(result['external_profile'],external)
+                mocks['verify_recovery_runtime'].assert_called_with(config,b'verified-key',signed_updates=True)
+                probe.assert_called_once()
+                arguments=probe.call_args.args
+                self.assertEqual(arguments[1],inherited)
+                environment = arguments[0]
+                self.assertNotIn('HOMECLOUD_UPDATE_CHECKPOINT_DIR',environment)
+                self.assertNotIn('HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',environment)
+                intent=json.loads(environment['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'])
+                self.assertEqual((intent['action'],intent['generation'],intent['channel']),('admission',None,channel))
+                self.assertEqual(intent['upload_contract'],upload)
+                self.assertEqual(intent['external'],
+                                 {'overlay_sha256':approved['sha256'],'authority_sha256':approved['authority_sha256']}
+                                 if approved else None)
+                self.assertEqual(mocks['qualify_upload_runtime'].call_count,2)
+                mocks['check_applied_history'].assert_called_once_with(config,deps,{'read':'actual'},lock,upload_receipt=upload)
+            if browser_mode:
+                mocks['acquire_operation_locks'].assert_not_called()
+            else:
+                mocks['release_operation_locks'].assert_called_once_with(descriptors)
+
+    def test_signed_release_and_test_same_fenced_read_only_paths(self):
+        for channel in ('release','test'):
+            for external in (True,False):
+                with self.subTest(channel=channel,external=external):
+                    self.exercise(channel,external)
+
+    def test_busy_unsigned_and_stale_physical_runtime_fail_closed(self):
+        for failure in ('queued','browser_mode','digest_changed','installed_changed','probe_bad','late'):
+            with self.subTest(failure=failure):
+                self.exercise(**{failure:True})
+
+    def test_stock_route_changes_only_for_verified_signed_ssd_runtime(self):
+        deps=object()
+        with mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='release'), \
+             mock.patch.object(worker,'manual_ssd_recovery_admission',return_value={'sentinel':1},create=True) as manual, \
+             mock.patch.object(worker,'recovery_operation_window') as legacy:
+            self.assertEqual(worker.recovery_admission(deps),{'sentinel':1})
+            manual.assert_called_once_with(deps)
+            legacy.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -25,6 +25,7 @@ from recovery_config import (
     compose_command,
     docker_command,
     load_config,
+    read_manual_ssd_recovery_intent,
     share_policy_values,
     validate_share_policy,
     validate_share_policy_snapshot,
@@ -1093,6 +1094,7 @@ def verify_user_recovery_identity(environment, *, include_manifest=False):
     replacement for the host worker's signature admission.
     """
     verify_user_recovery_locks(environment)
+    manual = read_manual_ssd_recovery_intent(environment)
 
     root = user_recovery_runtime_root(environment)
 
@@ -1178,9 +1180,13 @@ def verify_user_recovery_identity(environment, *, include_manifest=False):
     )
     validate_share_policy(values)
 
+    if manual is not None:
+        backup_require(values["UPDATE_CHANNEL"] == manual["channel"],
+                       "Manual SSD recovery channel differs from the verified runtime")
+    signed_test_window = manual is not None or "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment
     backup_require(
         values["UPDATE_CHANNEL"] == "release" or
-        (values["UPDATE_CHANNEL"] == "test" and "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment),
+        (values["UPDATE_CHANNEL"] == "test" and signed_test_window),
         "User recovery requires RELEASE channel",
     )
 
@@ -1234,8 +1240,7 @@ def verify_user_recovery_identity(environment, *, include_manifest=False):
         and (
             not is_test
             or (
-                "HOMECLOUD_UPDATE_CHECKPOINT_DIR" in environment
-                and lock.get("channel") == "test"
+                signed_test_window and lock.get("channel") == "test"
                 and lock.get("platform") == "linux/amd64"
             )
         ),

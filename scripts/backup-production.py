@@ -239,6 +239,21 @@ def probe_user_backup(environment):
     }
 
 
+def probe_manual_ssd_admission(environment):
+    """Return closed evidence for the signed worker's no-write probe."""
+    from recovery_config import (ConfigError, qualify_user_upload_recovery_config,
+                                 read_manual_ssd_recovery_intent)
+
+    intent = read_manual_ssd_recovery_intent(environment, action='admission')
+    plan = qualify_user_upload_recovery_config(environment, verify_physical=True)
+    physical = plan.get('upload_physical')
+    if (plan.get('manual_ssd_intent') != intent or type(physical) is not dict or not physical
+            or ('external_override' in plan) != (intent['external'] is not None)):
+        raise ConfigError('manual SSD physical recovery authority refused')
+    return {'format': 'homecloud-manual-ssd-admission-v1', 'channel': intent['channel'],
+            'manifest_sha256': intent['manifest_sha256'], 'external_profile': intent['external'] is not None}
+
+
 def main():
     global stage
     os.umask(0o077)
@@ -260,6 +275,8 @@ if __name__=='__main__':
                 probe_user_backup(os.environ),
                 sort_keys=True,
             ))
+        elif sys.argv[1:] == ['probe-manual-ssd-admission']:
+            print(json.dumps(probe_manual_ssd_admission(os.environ),sort_keys=True))
         else:
             main()
     except Exception:
