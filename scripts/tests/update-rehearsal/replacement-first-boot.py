@@ -138,8 +138,17 @@ def worker(*args):
 
 
 def admission(p,channel,manifest,external):
-    row=json.loads(worker('recovery-admission'))
-    need(row['channel']==channel and row['manifest_sha256']==manifest and row['ssd_mode']=='on' and row['external_profile'] is external and row['deployment_commit']==row['installed_commit']==p['source'] and re.fullmatch(r'[a-z0-9][a-z0-9_-]+',row['project']),'signed runtime admission')
+    lines=worker('recovery-admission').splitlines()
+    need(len(lines)==2 and lines[1]=='RECOVERY_IDENTITY_PREFLIGHT_PASS','signed runtime admission framing')
+    row=json.loads(lines[0])
+    # Match the stock worker serializer; this also rejects duplicate JSON keys.
+    need(type(row) is dict and lines[0]==json.dumps(row,sort_keys=True)
+         and set(row)=={'channel','manifest_sha256','ssd_mode','external_profile',
+                       'deployment_commit','installed_commit','project'}
+         and row['channel']==channel and row['manifest_sha256']==manifest and row['ssd_mode']=='on'
+         and row['external_profile'] is external and row['deployment_commit']==row['installed_commit']==p['source']
+         and type(row['project']) is str and re.fullmatch(r'[a-z0-9][a-z0-9_-]+',row['project']),
+         'signed runtime admission identity')
     return row
 
 
@@ -197,26 +206,32 @@ def upload_internal(api, name, data):
     return dict(id=fid,name=name,sha256=sha(data),size=len(data))
 
 
-def seed_api(p,pwd):
+def seed_api(p,pwd,progress):
+    progress('CAPTURE_API_LOGIN')
     a=Api(p); a.token=a.call('POST','/auth/login',dict(email=p['host']+'@example.test',password=pwd))['accessToken']
     admin=a.call('GET','/users/me')['id']; need(type(admin) is int and admin>0,'admin identity')
     data=b'internal replacement continuity '+p['id'].encode()+b'\n'
+    progress('CAPTURE_API_INTERNAL')
     internal=upload_internal(a,'internal-canary.txt',data)
+    progress('CAPTURE_API_LIBRARY')
     root='/external-libraries'; need(a.call('GET',root+'/admin')['sources']==[dict(key='archive',available=True,registered=False)],'enrolled source available')
     lib=a.call('POST',root+'/admin',dict(name='Fixture Archive',sourceKey='archive'))['id']
     need(a.call('POST',root+f'/admin/{lib}/scan')=={'indexed':True},'library index')
     entries=a.call('GET',root+f'/admin/{lib}/folders')['entries']; folder,=[e for e in entries if e['path']==[]]
     fidr=folder['id']; need(a.call('PUT',root+f'/admin/{lib}/folders/{fidr}/policy',dict(expectedIdentity=folder['identity'],readMode='all',readUsers=None,uploadUsers=[admin],publishUsers=[admin]))=={'saved':True},'guest grants')
+    progress('CAPTURE_API_LINKS')
     def link():
         l=a.call('POST',root+f'/{lib}/folders/{fidr}/links',dict(read=True,deposit=True,days=2,password=None))
         m=re.fullmatch(r'/library-share/([0-9a-f]{64})',l['path']); need(m is not None,'guest token'); return l['id'],m[1]
     _,active=link(); rid,revoked=link(); need(a.call('DELETE',root+'/links/'+rid)=={'revoked':True},'guest revocation')
+    progress('CAPTURE_API_GUEST_READ')
     guest='/external-library-guest/'; g=guest+active
     need(a.call('GET',g,guest=True)=={'read':True,'deposit':True},'active guest link')
     a.call('GET',guest+revoked,guest=True,status=404)
     old=MOUNTS['oldsource']; before=inventory(old)
     e,=[e for e in a.call('GET',g+'/entries',guest=True)['entries'] if e['name']=='initial.txt']
     need(sha(a.call('GET',g+'/files/'+e['id'],guest=True,raw=True))==before['initial.txt'],'guest original read')
+    progress('CAPTURE_API_GUEST_DEPOSIT')
     req=str(uuid.uuid4()); payload=b'guest completed deposit '+p['id'].encode()+b'\n'
     need(a.call('POST',g+'/upload',payload,guest=True,headers={'Content-Type':'application/octet-stream','X-Upload-Request':req,'X-Upload-Name':'fixture-deposit.bin'})=={'received':True},'completed guest deposit')
     after=inventory(old); names=set(after)-set(before); need(len(names)==1 and all(after[k]==v for k,v in before.items()),'deposit file inventory')
@@ -226,9 +241,10 @@ def seed_api(p,pwd):
 
 
 def verify_same_source_restore(p, password, *, channel, manifest, app_generation, source_key,
-                               previous_files, registry_markers, canary, secrets):
+                               previous_files, registry_markers, canary, secrets, progress):
     # Both original and separately approved offsite extents are still mounted.
     # The extra file is synthetic, intentionally newer than the app/byte cut.
+    progress('CAPTURE_POST_BACKUP_FILES')
     source=MOUNTS['oldsource']; registry=MOUNTS['journal']
     new=source/'after-app-backup.txt'
     data=b'newer external bytes must not rewind\n'
@@ -241,18 +257,21 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
     later=upload_internal(api,'internal-after-app-backup.txt',b'post-backup synthetic app file\n')
     need(later['id']!=canary['id'],'app rollback proof must use a separate later file')
     captures=[
-        ('recovery-inspect','homecloud-ordinary-archive-inspection-v1',False),
-        ('recovery-validate','homecloud-ordinary-archive-validation-v1',True),
+        ('CAPTURE_INSPECT','recovery-inspect','homecloud-ordinary-archive-inspection-v1',False),
+        ('CAPTURE_VALIDATE','recovery-validate','homecloud-ordinary-archive-validation-v1',True),
     ]
-    for action, fmt, sql in captures:
+    for stage, action, fmt, sql in captures:
+        progress(stage)
         result=json.loads(worker(action,app_generation))
         need(result==dict(format=fmt,channel=channel,manifest_sha256=manifest,generation=app_generation,
                           sql_validated=sql,application_members=4,verified_sources=1),
              'ordinary encrypted application validation receipt')
+    progress('CAPTURE_RESTORE')
     result=json.loads(worker('recovery-restore',app_generation))
     need(result==dict(format='homecloud-ordinary-archive-restore-v1',channel=channel,manifest_sha256=manifest,
                       generation=app_generation,restored=True,guest_registry_rewritten=False,
                       external_reindex_required=True,verified_sources=1),'ordinary same-source native restore')
+    progress('CAPTURE_RESTORE_CONTINUITY')
     need(inventory(source)==checked and inventory(registry)==registry_markers,
          'same-source restore preserved newer bytes and independent guest registry')
     api=Api(p)
@@ -272,6 +291,7 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
          'fixture newer file identity changed')
     new.unlink()
     syncdir(source)
+    progress('CAPTURE_RESTORE_REINDEX')
     lib=secrets['library_id']
     root='/external-libraries'
     need(api.call('POST',root+f'/admin/{lib}/scan')=={'indexed':True},'ordinary restore fresh reindex')
@@ -280,6 +300,7 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
     need(api.call('PUT',root+f"/admin/{lib}/folders/{entry['id']}/policy",
          dict(expectedIdentity=entry['identity'],readMode='all',readUsers=None,uploadUsers=[admin],
               publishUsers=[admin]))=={'saved':True},'ordinary restore explicit regrant')
+    progress('CAPTURE_RESTORE_REPLAY')
     need(api.call('GET',active,guest=True)=={'read':True,'deposit':False},'restored link has native deposit hold')
     api.call('GET',revoked,guest=True,status=404)
     api.call('POST',active+'/upload',(source/secrets['deposit_name']).read_bytes(),guest=True,status=404,
@@ -289,30 +310,39 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
          'ordinary restore replay did not mutate the source or registry')
 
 
-def prepare_first_boot(p, *, signed_channel, signed_manifest, admin_password, disk_uuids, source_key='archive'):
+def prepare_first_boot(p, *, signed_channel, signed_manifest, admin_password, disk_uuids, progress, source_key='archive'):
+    progress('CAPTURE_GUARD')
     devices=guard(p,disk_uuids,source_key)
     need(signed_channel in ('test','release') and re.fullmatch(HEX,signed_manifest),'signed manifest')
+    progress('CAPTURE_INITIAL_ADMISSION')
     app=admission(p,signed_channel,signed_manifest,False); project=app['project']
+    progress('CAPTURE_MOUNTS')
     for key,path in MOUNTS.items(): mount_fresh(key,devices[key],disk_uuids[key])
     old=MOUNTS['oldsource']; snapshot=MOUNTS['snapshot']; journal=MOUNTS['journal']; offsite=MOUNTS['offsite']
+    progress('CAPTURE_SOURCE_PROFILE')
     seed=old/'initial.txt'; write(seed,b'external original fixture '+p['id'].encode()+b'\n'); os.chown(seed,1001,65533)
     source=dict(key=source_key,**identify(old,disk_uuids['oldsource'])); registry=identify(journal,disk_uuids['journal'])
     approved=enc(dict(version=1,sources=[source],writers=[source_key],guestRegistry=registry))+b'\n'
     pending=CFG/'external-libraries.pending.json'; write(pending,approved)
+    progress('CAPTURE_ACTIVATE')
     stop_project(project)
     marker='EXTERNAL_LIBRARIES_TEST_COMPOSE_READY' if signed_channel=='test' else 'EXTERNAL_LIBRARIES_COMPOSE_READY'
     need(worker('activate-external-libraries'+('-test' if signed_channel=='test' else '')).splitlines()[-1]==marker,'signed external activation')
+    progress('CAPTURE_PROFILE_READBACK')
     profile=CFG/'external-libraries.json'; overlay=CFG/'external-libraries.compose.json'
     need(private(profile)==private(pending)==approved,'exact published source profile')
     overlay_sha=sha(private(overlay)); pending.unlink(); syncdir(CFG)
+    progress('CAPTURE_ENROLLED_ADMISSION')
     need(admission(p,signed_channel,signed_manifest,True)['project']==project,'activated signed admission')
-    internal,files,markers,secrets=seed_api(p,admin_password)
+    internal,files,markers,secrets=seed_api(p,admin_password,progress)
+    progress('CAPTURE_SNAPSHOT')
     for name in files:
         dest=snapshot/name; write(dest,(old/name).read_bytes()); os.chown(dest,1001,65533)
     need(inventory(snapshot)==files and inventory(old)==files,'independent snapshot bytes')
     syncdir(snapshot); run('sync','-f',str(snapshot)); run('umount',str(snapshot)); run('blockdev','--setro',devices['snapshot'])
     run('mount','-o','ro,noload,nodev,nosuid',devices['snapshot'],str(snapshot))
     need(txt('blockdev','--getro',devices['snapshot'])=='1' and 'ro' in txt('findmnt','-n','-o','OPTIONS','-M',str(snapshot)).split(',') and inventory(snapshot)==files,'read-only snapshot')
+    progress('CAPTURE_BACKUP_POLICY')
     authority=sha(enc(source)); extent=CFG/'recovery-extents'; mkdir_private(extent)
     write(extent/'archive.source.json',enc(dict(version=1,role='source',path=str(snapshot),source_key=source_key,source_authority=authority,identity=identify(snapshot,disk_uuids['snapshot'])))+b'\n')
     local=BASE/'recovery-local'; keys=BASE/'recovery-keys'; remote=offsite/'archives'
@@ -321,19 +351,24 @@ def prepare_first_boot(p, *, signed_channel, signed_manifest, admin_password, di
     run('age-keygen','-o',str(identity)); private(identity); write(recipients,run('age-keygen','-y',str(identity)))
     policy=dict(BACKUP_PRODUCTION_DIR=local,BACKUP_OFFSITE_DIR=remote,BACKUP_OFFSITE_MOUNT=offsite,BACKUP_OFFSITE_FILESYSTEM_UUID=disk_uuids['offsite'],BACKUP_OFFSITE_CONFIRMED=1,BACKUP_WRITE_BARRIER_CONFIRMED=1,BACKUP_AGE_RECIPIENTS_FILE=recipients,BACKUP_AGE_IDENTITY_FILE=identity)
     write(CFG/'recovery-policy.env',''.join(f'{k}={v}\n' for k,v in policy.items()).encode())
+    progress('CAPTURE_EXPORT_SOURCE')
     source_result=json.loads(worker('recovery-export-source',source_key)); gen=source_result['generation']; need(re.fullmatch(GEN,gen) and source_result==dict(format='homecloud-ordinary-source-export-v1',channel=signed_channel,manifest_sha256=signed_manifest,source_key=source_key,generation=gen,offsite_verified=True),'source export receipt')
+    progress('CAPTURE_VERIFY_SOURCE')
     raw=private(CFG/'recovery-verified/sources/archive'/f'{gen}.json'); record=json.loads(raw); ref=record['ref']
     need(raw==enc(record)+b'\n' and record['format']=='homecloud-ordinary-source-verification-v1' and (record['channel'],record['project'],record['capture_manifest_sha256'])==(signed_channel,project,signed_manifest) and ref['source_key']==source_key and ref['source_authority']==authority and ref['generation']==gen,'verified source selection')
     cipher=remote/'external-v1/archive'/gen/'source.age'; need(cipher.stat().st_size==ref['size'] and sha(cipher.read_bytes())==ref['sha256'],'source cipher readback')
     write(CFG/'recovery-source-selection.json',enc(dict(format='homecloud-ordinary-source-selection-v1',channel=signed_channel,project=project,source_generations={source_key:gen}))+b'\n')
+    progress('CAPTURE_BACKUP_APP')
     result=json.loads(worker('recovery-backup')); agen=result['generation']
     need(re.fullmatch(GEN,agen) and result==dict(format='homecloud-ordinary-archive-backup-v1',channel=signed_channel,manifest_sha256=signed_manifest,generation=agen,verified_sources=1,source_cut_verified=True,offsite_verified=True),'combined app backup receipt')
+    progress('CAPTURE_VERIFY_BACKUP')
     araw=private(CFG/'recovery-verified'/f'{agen}.json'); ar=json.loads(araw); ac=remote/agen/'backup.age'
     need(araw==enc(ar)+b'\n' and ar['reference']['sources']==[ref] and ar['reference']['generation']==agen and ar['reference']['project']==project and ar['application_cipher']==dict(sha256=sha(ac.read_bytes()),size=ac.stat().st_size),'combined ciphertext readback')
     need(inventory(old)==files and inventory(journal)==markers,'retained bytes and registry after backup')
     verify_same_source_restore(p,admin_password,channel=signed_channel,manifest=signed_manifest,
                                app_generation=agen,source_key=source_key,previous_files=files,
-                               registry_markers=markers,canary=internal,secrets=secrets)
+                               registry_markers=markers,canary=internal,secrets=secrets,progress=progress)
+    progress('CAPTURE_PERSIST')
     # Persist only retained disks. Original/snapshot are intentionally absent on the second boot.
     fstab=Path('/etc/fstab'); expected=fstab.read_bytes(); need(all(str(MOUNTS[k]).encode() not in expected for k in MOUNTS),'fixture fstab fresh')
     with fstab.open('ab') as stream:
