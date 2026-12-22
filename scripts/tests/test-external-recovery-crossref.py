@@ -148,6 +148,7 @@ class EncryptedCrossReference(unittest.TestCase):
                           'sha256':sha(generation/'backup.age'),'size':(generation/'backup.age').stat().st_size}
         (generation/'manifest.json').write_text(json.dumps(self.app_receipt,sort_keys=True))
         backup.publish(generation,self.offsite,APP_GENERATION)
+        (self.offsite/APP_GENERATION).chmod(0o700)
         self.assertEqual(backup.verify(self.offsite/APP_GENERATION),self.app_receipt)
 
         # Only ciphertext, independent receipt/keys, and empty fresh roots
@@ -158,6 +159,44 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.offsite.iterdir()),[APP_GENERATION,'sidecar.age'])
         self.assertFalse(any(p.exists() for p in (self.original,self.plain,self.local)))
 
+
+    def test_signed_style_library_generation_checks_app_then_approved_sidecar(self):
+        external_root=private_dir(self.offsite,'external-v1')
+        source_root=private_dir(external_root,SOURCE_KEY)
+        approved=private_dir(source_root,EXTERNAL_GENERATION)
+        shutil.copy2(self.sidecar,approved/'source.age')
+        stage=private_dir(self.recovery,'pinned-artifact-stage')
+        record=self.approved_record()
+        def verify():
+            with pinned(self.offsite,True) as (offsite_fd,offsite_pin), \
+                 pinned(stage,True) as (stage_fd,stage_pin),pinned(self.identity,False) as (key_fd,key_pin):
+                def checked_offsite(fd):
+                    offsite_pin(fd)
+                    key_pin(key_fd)
+                return backup.inspect_ordinary_ciphertexts(
+                    offsite_fd,stage_fd, approved_receipt=record,identity_file=key_fd,
+                    revalidate_offsite=checked_offsite,revalidate_stage=stage_pin,limits=LIMITS)
+        actual=verify()
+        self.assertEqual(actual,{'application_members':4,'verified_sources':1})
+        self.assertEqual(list(stage.iterdir()),[])
+        aliased=source_root/'unexpected'
+        approved.rename(aliased)
+        approved.symlink_to(aliased,target_is_directory=True)
+        with self.assertRaises(FAILURES): verify()
+        self.assertEqual(list(stage.iterdir()),[])
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+    def approved_record(self,expected=None):
+        expected=self.expected_reference if expected is None else expected
+        receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',
+                      'capture_manifest_sha256':'5'*64,
+                      'application_cipher':{key:self.app_receipt[key] for key in ('sha256','size')},
+                      'reference':expected}
+        return backup.parse_ordinary_verification_receipt(
+            json.dumps(receipt_data,sort_keys=True,separators=(',',':')).encode()+b'\n',
+            channel='test',project=PROJECT,generation=APP_GENERATION,
+            expected_source_authorities={SOURCE_KEY:SOURCE_AUTHORITY})
+
     def recover(self,reference=None,*,target_override=None):
         expected=self.expected_reference if reference is None else reference
         with tempfile.TemporaryDirectory(prefix='validate-',dir=self.recovery) as tmp:
@@ -166,14 +205,7 @@ class EncryptedCrossReference(unittest.TestCase):
             application=private_dir(workspace,'application')
             # The root-held receipt and cipher FD must agree before the
             # application verifier runs, independent of offsite manifest.json.
-            receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',
-                          'capture_manifest_sha256':'5'*64,
-                          'application_cipher':{key:self.app_receipt[key] for key in ('sha256','size')},
-                          'reference':expected}
-            receipt=backup.parse_ordinary_verification_receipt(
-                json.dumps(receipt_data,sort_keys=True,separators=(',',':')).encode()+b'\n',
-                channel='test',project=PROJECT,generation=APP_GENERATION,
-                expected_source_authorities={SOURCE_KEY:SOURCE_AUTHORITY})
+            receipt=self.approved_record(expected)
             with pinned(self.offsite/APP_GENERATION/'backup.age',False) as (app_fd,app_pin), \
                  pinned(application,True) as (app_stage_fd,app_stage_pin):
                 self.assertEqual(backup.decrypt_ordinary_application_archive(app_fd,app_stage_fd,

@@ -11572,5 +11572,73 @@ class ManualSSDAdmissionTests(unittest.TestCase):
             legacy.assert_not_called()
 
 
+
+class OrdinaryArtifactInspectionTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.generation='hc_20261222T123456Z_'+'a'*16
+        self.identity={'channel':'test','manifest_sha256':'5'*64}
+        self.environment={'HOMECLOUD_RECOVERY_ROOT':'/opt/homecloud','marker':'fixture'}
+        self.receipt={'format':'homecloud-ordinary-archive-inspection-v1','channel':'test',
+                      'manifest_sha256':'5'*64,'generation':self.generation,
+                      'application_members':4,'verified_sources':2,'sql_validated':False}
+        self.events=[]
+        self.refuse_at=None
+
+        @contextmanager
+        def admitted(deps, *, action, generation):
+            self.assertEqual((action,generation),('validate',self.generation))
+            self.events.append('acquire')
+            def readiness():
+                self.events.append('readiness')
+                if self.events.count('readiness')==self.refuse_at: raise worker.Refusal('drift')
+            try:
+                yield worker.ManualSSDRecoveryWindow(self.identity,True,self.environment,(11,12),readiness)
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def inspect(self):
+        def probe(*args):
+            self.assertEqual(args,(self.environment,(11,12),self.generation))
+            self.events.append('probe')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_archive_inspection_probe',side_effect=probe,create=True):
+            return worker.ordinary_archive_inspection(object(),self.generation)
+
+    def test_exact_signed_artifact_only_receipt_and_readiness_with_locks(self):
+        self.assertEqual(self.inspect(),self.receipt)
+        self.assertEqual(self.events,['acquire','readiness','probe','readiness','release'])
+
+    def test_foreign_or_claimed_sql_ready_receipt_and_drift_never_pass(self):
+        original=self.receipt.copy()
+        for key,value in [('generation','hc_20261222T123456Z_'+'b'*16),
+                          ('channel','release'),('manifest_sha256','8'*64),('sql_validated',True),
+                          ('application_members',3),('verified_sources',0),('verified_sources',True)]:
+            self.receipt={**original,key:value}
+            self.events.clear()
+            with self.subTest(key=key,value=value),self.assertRaises(worker.Refusal): self.inspect()
+            self.assertEqual(self.events[-1],'release')
+        self.receipt=original
+        self.events.clear()
+        self.refuse_at=1
+        with self.assertRaises(worker.Refusal): self.inspect()
+        self.assertEqual(self.events,['acquire','readiness','release'])
+        self.events.clear()
+        self.refuse_at=2
+        with self.assertRaises(worker.Refusal): self.inspect()
+        self.assertEqual(self.events,['acquire','readiness','probe','readiness','release'])
+
+    def test_new_mode_does_not_dispatch_legacy_validate_restore_or_backup(self):
+        with mock.patch.object(worker,'ordinary_archive_inspection',return_value=self.receipt,create=True) as inspect, \
+             mock.patch.object(worker,'run_user_recovery') as mutation, mock.patch('builtins.print') as output:
+            worker.main(['recovery-inspect',self.generation],deps=object())
+            inspect.assert_called_once()
+            self.assertEqual(inspect.call_args.args[1],self.generation)
+            mutation.assert_not_called()
+            self.assertEqual(json.loads(output.call_args.args[0]),self.receipt)
+
+
 if __name__ == '__main__':
     unittest.main()

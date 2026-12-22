@@ -10642,6 +10642,50 @@ def manual_ssd_recovery_admission(deps):
         return {**window.identity, 'ssd_mode': 'on', 'external_profile': window.external_profile}
 
 
+
+def run_ordinary_archive_inspection_probe(environment, descriptors, generation):
+    root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
+    outcome = subprocess.run(
+        ['/usr/bin/python3', '-B', '-E', '-s', '-S',
+         str(root / 'scripts/backup-production.py'), 'inspect-ordinary-archive', generation],
+        cwd=str(root), env=environment, pass_fds=tuple(descriptors),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=24 * 3600, check=False,
+    )
+    require(outcome.returncode == 0 and 0 < len(outcome.stdout) <= 4096,
+            'ordinary encrypted archive inspection refused')
+    try:
+        return json.loads(outcome.stdout,object_pairs_hook=unique_upload_json)
+    except (ValueError, UnicodeError, RecursionError):
+        raise Refusal('invalid ordinary archive inspection receipt') from None
+
+
+def ordinary_archive_inspection(deps, generation):
+    """Review independently approved ciphertexts only; this cannot restore."""
+    with manual_ssd_recovery_window(deps,action='validate',generation=generation) as window:
+        window.verify_readiness()
+        result = run_ordinary_archive_inspection_probe(
+            window.environment,window.descriptors,generation,
+        )
+        expected = {
+            'format':'homecloud-ordinary-archive-inspection-v1',
+            'channel':window.identity['channel'],
+            'manifest_sha256':window.identity['manifest_sha256'],
+            'generation':generation,
+            'application_members':4,'sql_validated':False,
+        }
+        require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
+                and type(result.get('application_members')) is int
+                and all(result.get(key) == value for key,value in expected.items())
+                and result.get('sql_validated') is False
+                and type(result['verified_sources']) is int
+                and 0 <= result['verified_sources'] <= 16
+                and bool(result['verified_sources']) == window.external_profile,
+                'ordinary archive inspection identity mismatch')
+        window.verify_readiness()
+        return result
+
+
 def recovery_admission(deps):
     """Read-only preflight; does not authorize a later operation."""
     if signed_ssd_lifecycle_channel() is not None:
@@ -10752,7 +10796,7 @@ def main(argv=None, deps=None):
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
-                                        'recovery-admission', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
+                                        'recovery-admission', 'recovery-inspect', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
 
@@ -10767,6 +10811,10 @@ def main(argv=None, deps=None):
     if args.mode == 'migrate':
         require(args.generation is not None, 'migration requires a verified bundle directory')
         migrate_legacy_bundle(deps, args.generation)
+        return
+
+    if args.mode == 'recovery-inspect':
+        print(json.dumps(ordinary_archive_inspection(deps,args.generation),sort_keys=True))
         return
 
     if args.mode in (

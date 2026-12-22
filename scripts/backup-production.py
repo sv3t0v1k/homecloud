@@ -575,6 +575,17 @@ def encrypt_external_generation(source_fd, output_dir_fd, output_name, *, source
         os.close(fd)
 
 
+
+def external_age_identity_argument(identity_file):
+    if type(identity_file) is not int:
+        return os.fspath(identity_file), ()
+    info = os.fstat(identity_file)
+    external_payload_require(identity_file > 2 and stat.S_ISREG(info.st_mode)
+                             and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                             and stat.S_IMODE(info.st_mode) in (0o400,0o600))
+    return f'/proc/self/fd/{identity_file}', (identity_file,)
+
+
 def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, identity_file,
                                 revalidate_cipher, revalidate_stage, limits):
     """Verify pinned offsite ciphertext and stream into an exclusive private stage.
@@ -614,9 +625,10 @@ def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, ide
     try:
         os.lseek(cipher_fd,0,os.SEEK_SET)
         check()
-        process = subprocess.Popen(['age','-d','-i',os.fspath(identity_file)],stdin=cipher_fd,
+        key,key_fds = external_age_identity_argument(identity_file)
+        process = subprocess.Popen(['age','-d','-i',key],stdin=cipher_fd,
                                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
-                                   start_new_session=True)
+                                   pass_fds=key_fds,start_new_session=True)
         try:
             def complete():
                 _external_age_finish(process)
@@ -799,9 +811,10 @@ def decrypt_ordinary_application_archive(cipher_fd, app_stage_fd, *, approved_re
         with tempfile.TemporaryFile(dir=stage_path) as bundle:
             os.lseek(cipher_fd,0,os.SEEK_SET)
             check()
-            process = subprocess.Popen(['age','-d','-i',os.fspath(identity_file)],stdin=cipher_fd,
+            key,key_fds = external_age_identity_argument(identity_file)
+            process = subprocess.Popen(['age','-d','-i',key],stdin=cipher_fd,
                                        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
-                                       start_new_session=True)
+                                       pass_fds=key_fds,start_new_session=True)
             try:
                 read = _ExternalAgePipe(process.stdout,check).read
                 size = 0
@@ -821,6 +834,210 @@ def decrypt_ordinary_application_archive(cipher_fd, app_stage_fd, *, approved_re
         return 4
     finally:
         os.lseek(cipher_fd,offset,os.SEEK_SET)
+
+
+
+def open_ordinary_archive_file(stack, root_fd, parts, *, revalidate_root):
+    """Open permitted offsite constituents under the admitted mount, not paths from a tar."""
+    from restore_storage import external_mount_id
+    if (type(parts) is not tuple or not 1 <= len(parts) <= 4 or any(
+            type(name) is not str or name in ('.','..')
+            or not re.fullmatch(r'[A-Za-z0-9._-]{1,120}',name) for name in parts)):
+        raise ValueError('invalid ordinary archive constituent')
+    check_root = external_payload_stage_guard(root_fd,revalidate_root)
+    root = os.fstat(root_fd)
+    mount_id = external_mount_id(root_fd)
+    nodes = []
+    parent = root_fd
+    for index,name in enumerate(parts):
+        check_root()
+        directory = index < len(parts)-1
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | (
+            os.O_DIRECTORY if directory else os.O_NONBLOCK)
+        fd = os.open(name,flags,dir_fd=parent)
+        stack.callback(os.close,fd)
+        first = os.fstat(fd)
+        if (first.st_dev != root.st_dev or first.st_uid != root.st_uid
+                or external_mount_id(fd) != mount_id
+                or (directory and not (stat.S_ISDIR(first.st_mode) and stat.S_IMODE(first.st_mode) == 0o700))
+                or (not directory and not (stat.S_ISREG(first.st_mode) and first.st_nlink == 1
+                                           and stat.S_IMODE(first.st_mode) in (0o400,0o600)))):
+            raise ValueError('ordinary archive constituent differs from admitted offsite device')
+        nodes.append((parent,name,fd,first))
+        parent = fd
+
+    def metadata(info):
+        return info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid
+
+    def revalidate(observed):
+        check_root()
+        if observed != fd:
+            raise ValueError('ordinary archive descriptor differs')
+        for owner,name,node,first in nodes:
+            if (metadata(os.fstat(node)) != metadata(first)
+                    or metadata(os.stat(name,dir_fd=owner,follow_symlinks=False)) != metadata(first)
+                    or external_mount_id(node) != mount_id):
+                raise ValueError('ordinary archive path or mount changed')
+
+    revalidate(fd)
+    return fd,revalidate
+
+
+def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, identity_file,
+                                 revalidate_offsite, revalidate_stage, limits):
+    """Verify offsite-only ciphertexts in a disposable local stage.
+
+    This is archive verification only, never an app schema or restore result.
+    The local trusted receipt is independent of the selected offsite media.
+    """
+    from contextlib import ExitStack
+    from restore_storage import external_mount_id
+    if type(approved_receipt) is not dict or approved_receipt.get('format') != ORDINARY_VERIFICATION_FORMAT:
+        raise ValueError('independent ordinary verification receipt required')
+    expected = approved_receipt['reference']
+    application_reference_bytes(expected)
+    if not ORDINARY_GENERATION.fullmatch(expected['generation']):
+        raise ValueError('noncanonical ordinary application generation')
+    refs = [validate_external_age_ref(row,limits=limits) for row in expected['sources']]
+    if any(not ORDINARY_GENERATION.fullmatch(row['generation']) for row in refs):
+        raise ValueError('noncanonical ordinary external generation')
+    offsite = external_payload_stage_guard(offsite_fd,revalidate_offsite)
+    workspace = external_payload_stage_guard(workspace_fd,revalidate_stage)
+    a,b = os.fstat(offsite_fd),os.fstat(workspace_fd)
+    if (a.st_dev,a.st_ino) == (b.st_dev,b.st_ino):
+        raise ValueError('ordinary verification workspace aliases offsite media')
+    workspace_root = Path('/proc/self/fd') / str(workspace_fd)
+    stage_mount = external_mount_id(workspace_fd)
+
+    def verify(path, fn):
+        offsite()
+        workspace()
+        with ExitStack() as stack:
+            source_fd,source_pin = open_ordinary_archive_file(
+                stack,offsite_fd,path,revalidate_root=revalidate_offsite)
+            temp = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                dir=workspace_root,prefix='.verify_')))
+            flat = os.open(temp,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close,flat)
+            identity = os.fstat(flat)
+
+            def stage_pin(fd):
+                workspace()
+                if fd != flat or external_mount_id(fd) != stage_mount:
+                    raise ValueError('ordinary verification staging differs')
+                visible,temp_identity = os.stat(temp,follow_symlinks=False),os.fstat(fd)
+                if (visible.st_dev,visible.st_ino) != (temp_identity.st_dev,temp_identity.st_ino) or (
+                        identity.st_dev,identity.st_ino) != (temp_identity.st_dev,temp_identity.st_ino):
+                    raise ValueError('ordinary verification stage was replaced')
+
+            result = fn(source_fd,flat,source_pin,stage_pin)
+            source_pin(source_fd)
+            stage_pin(flat)
+        offsite()
+        workspace()
+        return result
+
+    application_members = verify((expected['generation'],'backup.age'),
+        lambda source,stage,source_pin,stage_pin:decrypt_ordinary_application_archive(
+            source,stage,approved_receipt=approved_receipt,identity_file=identity_file,
+            revalidate_cipher=source_pin,revalidate_stage=stage_pin,
+        ))
+    for row in refs:
+        verify(('external-v1',row['source_key'],row['generation'],'source.age'),
+            lambda source,stage,source_pin,stage_pin:decrypt_external_generation(
+                source,stage,expected_ref=row,identity_file=identity_file,
+                revalidate_cipher=source_pin,revalidate_stage=stage_pin,limits=limits,
+            ))
+    return {'application_members':application_members,'verified_sources':len(refs)}
+
+
+
+def open_ordinary_inspection_root(stack, path, expected):
+    from recovery_storage import ordinary_offsite_location
+    from restore_storage import external_mount_id
+    location = Path(path)
+    fd = os.open(location,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    stack.callback(os.close,fd)
+
+    def verify(observed):
+        info = os.fstat(fd)
+        if observed != fd or (info.st_dev,info.st_ino,external_mount_id(fd)) != tuple(expected) or (
+                list(ordinary_offsite_location(location,private=True)) != expected):
+            raise ValueError('ordinary archive root changed after physical qualification')
+
+    verify(fd)
+    return fd,verify
+
+
+def open_ordinary_inspection_key(stack, key_path):
+    import recovery_storage as storage
+    path = Path(key_path)
+    storage.qualified_state_path(path.parent)
+    fd = os.open(path,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    stack.callback(os.close,fd)
+    initial = os.fstat(fd)
+
+    def verify():
+        if (not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1
+                or initial.st_uid != 0 or initial.st_gid != 0
+                or stat.S_IMODE(initial.st_mode) not in (0o400,0o600)
+                or not 1 <= initial.st_size <= 16*1024
+                or external_payload_fd_signature(os.fstat(fd)) != external_payload_fd_signature(initial)
+                or external_payload_fd_signature(path.lstat()) != external_payload_fd_signature(initial)
+                or any(name in ('system.posix_acl_access','system.posix_acl_default')
+                       for name in os.listxattr(fd))):
+            raise ValueError('ordinary archive identity key changed or is unsafe')
+
+    verify()
+    return fd,verify
+
+
+def inspect_ordinary_archive(environment, generation):
+    """Signed read-only artifact inspection, with ephemeral private work only."""
+    from contextlib import ExitStack
+    from recovery_config import load_ordinary_ssd_recovery_config, load_signed_recovery_preflight
+    import recovery_storage as storage
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    if shutil.which('age') is None:
+        raise ValueError('ordinary recovery age dependency unavailable')
+    approved = load_ordinary_ssd_recovery_config(environment,action='validate',generation=generation)
+    _runtime, manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root = storage.user_recovery_runtime_root(environment)
+    preflight = load_signed_recovery_preflight(storage,root,manifest)
+    entries = approved['plan']['manual_external_entries']
+    authorities = {entry['key']:ordinary_external_source_authority(
+        entry,qualify_identity=preflight.get('_ext_identity')) for entry in entries}
+    if len(authorities) != len(entries) or bool(authorities) != (approved['intent']['external'] is not None):
+        raise ValueError('ordinary inspection differs from enrolled sources')
+    receipt = load_ordinary_verification_receipt(environment,action='validate',generation=generation,
+                                                 expected_source_authorities=authorities)
+    paths = approved['configuration']
+    offsite = approved['offsite']
+    with ExitStack() as stack:
+        remote_fd,remote_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_OFFSITE_DIR'],offsite['offsite_identity'])
+        stage_fd,stage_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_PRODUCTION_DIR'],offsite['local_identity'])
+        key_fd,key_pin = open_ordinary_inspection_key(stack,paths['BACKUP_AGE_IDENTITY_FILE'])
+
+        def verify_remote(fd):
+            remote_pin(fd)
+            key_pin()
+
+        result = inspect_ordinary_ciphertexts(
+            remote_fd,stage_fd,approved_receipt=receipt,identity_file=key_fd,
+            revalidate_offsite=verify_remote,revalidate_stage=stage_pin,limits=EXTERNAL_BYTES_LIMITS,
+        )
+        verify_remote(remote_fd)
+        stage_pin(stage_fd)
+    if (load_ordinary_ssd_recovery_config(environment,action='validate',generation=generation) != approved
+            or load_ordinary_verification_receipt(environment,action='validate',generation=generation,
+                                                   expected_source_authorities=authorities) != receipt):
+        raise ValueError('ordinary archive inspection authority changed')
+    return {'format':'homecloud-ordinary-archive-inspection-v1',
+            'channel':approved['intent']['channel'],'manifest_sha256':manifest['manifest_sha256'],
+            'generation':generation,'sql_validated':False,**result}
 
 
 def recovery_descriptors():
@@ -954,6 +1171,9 @@ if __name__=='__main__':
                 probe_user_backup(os.environ),
                 sort_keys=True,
             ))
+        elif sys.argv[1:2] == ['inspect-ordinary-archive'] and len(sys.argv) == 3:
+            os.umask(0o077)
+            print(json.dumps(inspect_ordinary_archive(os.environ,sys.argv[2]),sort_keys=True))
         elif sys.argv[1:] == ['probe-manual-ssd-admission']:
             print(json.dumps(probe_manual_ssd_admission(os.environ),sort_keys=True))
         else:

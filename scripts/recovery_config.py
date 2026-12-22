@@ -544,6 +544,27 @@ def ordinary_ssd_data_roots(inventory, external):
     return sorted(roots)
 
 
+
+def ordinary_ssd_external_entries(external):
+    if external is None:
+        return []
+    raw = external['backend']['environment']['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES']
+    if type(raw) is not str or not 0 < len(raw) <= 16 * 1024:
+        raise ConfigError('invalid signed ordinary external source inventory')
+    entries = json.loads(raw)
+    if (type(entries) is not list or not 1 <= len(entries) <= 16
+            or any(type(entry) is not dict or set(entry) != {
+                'key','root','source','filesystemType','filesystemRoot','filesystemUuid',
+                'device','inode','birthtimeNs',
+            } or type(entry['key']) is not str or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',entry['key'])
+                or entry['root'] != '/external-libraries/' + entry['key'] for entry in entries)):
+        raise ConfigError('invalid signed ordinary external source inventory')
+    keys = [entry['key'] for entry in entries]
+    if keys != sorted(set(keys)):
+        raise ConfigError('ordinary external source keys are not canonical')
+    return entries
+
+
 def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
     """Read-only plan, not permission to run backup, restore or Compose.
 
@@ -703,6 +724,7 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             plan['manual_ssd_intent'] = manual
             if manual['action'] != 'admission':
                 plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
+                plan['manual_external_entries'] = ordinary_ssd_external_entries(external)
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
         if isinstance(error, ConfigError):
