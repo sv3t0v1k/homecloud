@@ -26,7 +26,7 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '2aab78eea8c9bb20b602a57d8410c240d56979d3c13975382635f48de8124ec2',
+    'browser.cjs': 'e5d19d2f1778985cae231e07e362ec999745087cdbf0388a4c2ea7b0502d88fa',
     'signed-update-file-canary.cjs': '8bbedcbde16440132370ccae62851c20b402b6828a7071ff7c349f1953ff56b9',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
     'host-probe.py': '76b48a7bbc795957ba1dd23f270a6c3c227c036fa5cc9e27a5e8414967aa1e3e',

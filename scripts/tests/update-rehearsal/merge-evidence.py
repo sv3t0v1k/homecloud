@@ -31,17 +31,22 @@ RELEASE_BASELINE_MANIFEST = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d
 RELEASE_TARGET = None
 NEXT_TEST_INTENT = 'guest-next-test-ui'
 NEXT_TEST_MODE = 'next-test-ui'
-NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1'
-NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1'
-NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891'
+PRIOR_NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1'
+NEXT_TEST_COMMIT = 'f05424e927726cdde366f95d5255c167cfa7ddc3'
+PRIOR_NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1'
+NEXT_TEST_TREE = 'da25e5ac5857c237ce3ebb358a52cf44889fbbb1'
+PRIOR_NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891'
+NEXT_TEST_PR_HEAD = '4e1278c796c05a4b1bae7c91ce8e738164da84b6'
 # Fill only by a separately reviewed pin from the completed official signed TEST build.
-NEXT_TEST_MANIFEST = 'a89b7086f85a47c7c172091950f6c0142069378ea0fe4c322e3389ed07c94115'
+PRIOR_NEXT_TEST_MANIFEST = 'a89b7086f85a47c7c172091950f6c0142069378ea0fe4c322e3389ed07c94115'
+NEXT_TEST_MANIFEST = 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468'
 
 
 def approved_next_test_target():
     manifest = NEXT_TEST_MANIFEST
     require(type(manifest) is str and re.fullmatch(r'[a-f0-9]{64}',manifest)
-            and manifest not in ('0'*64,PUBLISHED_A_MANIFEST,PUBLISHED_B_MANIFEST,RELEASE_BASELINE_MANIFEST),
+            and manifest not in ('0'*64,PUBLISHED_A_MANIFEST,PUBLISHED_B_MANIFEST,
+                                 PRIOR_NEXT_TEST_MANIFEST,RELEASE_BASELINE_MANIFEST),
             'next signed TEST target manifest is not pinned')
     return {'tag':'test-'+NEXT_TEST_COMMIT,'commit':NEXT_TEST_COMMIT,'manifest':manifest}
 
@@ -69,12 +74,17 @@ def verify_next_test_target(bootstrap_path):
 def admit_next_test_pair(repo):
     target = approved_next_test_target()
     require(test_tip(repo) == target['commit'], 'next signed TEST target is not canonical')
-    for commit, tree in ((PUBLIC,A_TREE),(PUBLISHED_A,A_TREE),(PUBLISHED_B,B_TREE),(target['commit'],NEXT_TEST_TREE)):
+    for commit, tree in ((PUBLIC,A_TREE),(PUBLISHED_A,A_TREE),(PUBLISHED_B,B_TREE),
+                         (PRIOR_NEXT_TEST_COMMIT,PRIOR_NEXT_TEST_TREE),
+                         (target['commit'],NEXT_TEST_TREE)):
         fetch_tree(repo,commit,tree)
     merge_parents(git(repo,'cat-file','-p',PUBLISHED_A),A_TREE,(PRE_TEST,A_HEAD))
-    # The reviewed real chain is A <- prior published B <- next TEST merge.
+    # Keep the full reviewed A → B → prior TEST → current TEST merge chain.
     merge_parents(git(repo,'cat-file','-p',PUBLISHED_B),B_TREE,(PUBLISHED_A,B_HEAD))
-    merge_parents(git(repo,'cat-file','-p',target['commit']),NEXT_TEST_TREE,(PUBLISHED_B,NEXT_TEST_PR_HEAD))
+    merge_parents(git(repo,'cat-file','-p',PRIOR_NEXT_TEST_COMMIT),PRIOR_NEXT_TEST_TREE,
+                  (PUBLISHED_B,PRIOR_NEXT_TEST_PR_HEAD))
+    merge_parents(git(repo,'cat-file','-p',target['commit']),NEXT_TEST_TREE,
+                  (PRIOR_NEXT_TEST_COMMIT,NEXT_TEST_PR_HEAD))
     require(test_tip(repo) == target['commit'], 'canonical TEST moved during next pair verification')
     return PUBLISHED_A,target['commit']
 

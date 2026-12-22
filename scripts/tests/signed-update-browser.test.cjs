@@ -386,15 +386,16 @@ test('official RELEASE uses the exact guest-only DNS over IPv4 loopback with a b
   assert.equal(gate.submissions,1);
 });
 
-test('next signed TEST proof requires the real A/old B/next chain and exact boot permit', () => {
+test('next signed TEST proof requires A/B/C/D trees and exact manifest and boot permit', () => {
   const b = require('./signed-update-browser.cjs');
   const a = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
   const ai = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
   const old = '0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd';
-  const next = '5988e1caa64cd10fd3fab05d884608e07dfdfef1';
-  const tree = '0841dd669ca4191ccd63995df31ca37cbf609ae1';
+  const previous = '5988e1caa64cd10fd3fab05d884608e07dfdfef1';
+  const next = 'f05424e927726cdde366f95d5255c167cfa7ddc3';
+  const tree = 'da25e5ac5857c237ce3ebb358a52cf44889fbbb1';
   const sourceTree = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
-  const targetId = 'c'.repeat(64);
+  const targetId = 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468';
   const fixtureId = '1'.repeat(12);
   const bootId = '988faa7b-dbbb-4819-badc-627ae9b7cb13';
   const plan = b.validatePlan({mode:'install',channel:'test',fixtureId,origin:'https://hc-ui-update-'+fixtureId+'.example.test:8443',
@@ -411,9 +412,14 @@ test('next signed TEST proof requires the real A/old B/next chain and exact boot
     '9f76b4b71fed2af1cb4ba562511b145e604424cf':{tree:sourceTree,parents:[]},
     [a]:{tree:sourceTree,parents:['b62f0832842c321249acf19d96471aee3cab6dbe','4c82517d0e2e7cb566e57339d7ea39aaf82fe7f9']},
     [old]:{tree:'a98170e9c2c55a455d43001058239685effcd3f9',parents:[a,'b226b2a18114a90fccd3a205ff71ecdb68456f98']},
-    [next]:{tree,parents:[old,'eda9b4b822b54509c859db916bfea8c564223891']},
+    [previous]:{tree:'0841dd669ca4191ccd63995df31ca37cbf609ae1',parents:[old,'eda9b4b822b54509c859db916bfea8c564223891']},
+    [next]:{tree,parents:[previous,'4e1278c796c05a4b1bae7c91ce8e738164da84b6']},
   };
   assert.equal(b.verifySourceProof(plan,(_,commit)=>commits[commit]).retiredBridge,old);
-  commits[next].parents[0]=a;
+  assert.throws(()=>b.validatePlan({...plan,target:{...plan.target,manifestSha256:'c'.repeat(64)}}),/INVALID_TARGET/);
+  commits[next].parents[0]=old;
+  assert.throws(()=>b.verifySourceProof(plan,(_,commit)=>commits[commit]),/SOURCE_PARENTS_MISMATCH/);
+  commits[next].parents[0]=previous;
+  commits[previous].parents[0]=a;
   assert.throws(()=>b.verifySourceProof(plan,(_,commit)=>commits[commit]),/SOURCE_PARENTS_MISMATCH/);
 });
