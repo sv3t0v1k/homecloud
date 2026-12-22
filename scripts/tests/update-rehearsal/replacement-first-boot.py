@@ -72,6 +72,14 @@ def mkdir_private(path):
     need(path.resolve()==path and stat.S_ISDIR(s.st_mode) and s.st_uid==s.st_gid==0 and stat.S_IMODE(s.st_mode)==0o700,'private directory')
 
 
+def prepare_source_archive_root(remote,source_key):
+    # The signed publisher claims a fresh generation below already-approved
+    # directories. Provision each fixed parent explicitly with private mode.
+    need(source_key=='archive','fixture recovery source scope')
+    for path in (remote,remote/'external-v1',remote/'external-v1'/source_key):
+        mkdir_private(path)
+
+
 def private(path):
     s=path.lstat()
     need(path.resolve()==path and stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0 and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o600,'private record')
@@ -378,7 +386,8 @@ def prepare_first_boot(p, *, signed_channel, signed_manifest, admin_password, di
     authority=sha(enc(source)); extent=CFG/'recovery-extents'; mkdir_private(extent)
     write(extent/'archive.source.json',enc(dict(version=1,role='source',path=str(snapshot),source_key=source_key,source_authority=authority,identity=identify(snapshot,disk_uuids['snapshot'])))+b'\n')
     local=BASE/'recovery-local'; keys=BASE/'recovery-keys'; remote=offsite/'archives'
-    for path in (local,keys,remote,CFG/'recovery-verified',CFG/'recovery-verified/sources',CFG/'recovery-verified/sources/archive'): mkdir_private(path)
+    for path in (local,keys,CFG/'recovery-verified',CFG/'recovery-verified/sources',CFG/'recovery-verified/sources/archive'): mkdir_private(path)
+    prepare_source_archive_root(remote,source_key)
     identity=keys/'identity'; recipients=keys/'recipients'
     run('age-keygen','-o',str(identity)); private(identity); write(recipients,run('age-keygen','-y',str(identity)))
     policy=dict(BACKUP_PRODUCTION_DIR=local,BACKUP_OFFSITE_DIR=remote,BACKUP_OFFSITE_MOUNT=offsite,BACKUP_OFFSITE_FILESYSTEM_UUID=disk_uuids['offsite'],BACKUP_OFFSITE_CONFIRMED=1,BACKUP_WRITE_BARRIER_CONFIRMED=1,BACKUP_AGE_RECIPIENTS_FILE=recipients,BACKUP_AGE_IDENTITY_FILE=identity)

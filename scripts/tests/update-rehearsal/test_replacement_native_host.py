@@ -126,6 +126,17 @@ class Contract(unittest.TestCase):
             capture['provision_fresh_fixture_admin'](api,plan)
         self.assertEqual(api.call.call_count,2)
 
+    def test_offsite_fixture_provisions_fixed_private_parents_only(self):
+        capture=runpy.run_path(str(Path(__file__).with_name('replacement-first-boot.py')))
+        remote=Path('/synthetic/offsite/archives')
+        create=mock.Mock()
+        with mock.patch.dict(capture['prepare_source_archive_root'].__globals__,{'mkdir_private':create}):
+            capture['prepare_source_archive_root'](remote,'archive')
+            with self.assertRaises(RuntimeError):
+                capture['prepare_source_archive_root'](remote,'another-source')
+        self.assertEqual(create.call_args_list,[mock.call(remote),mock.call(remote/'external-v1'),
+                                               mock.call(remote/'external-v1'/'archive')])
+
     def test_candidate_pin_absent_never_provisions(self):
         with (mock.patch('subprocess.Popen') as vm,
               mock.patch.dict(host['APPROVED'],{'test':None,'release':None})):
