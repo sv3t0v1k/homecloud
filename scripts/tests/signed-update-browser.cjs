@@ -33,9 +33,13 @@ const PROBE = '/usr/local/libexec/homecloud-ui-update-status';
 const MARKER = '/run/homecloud-ui-update-acceptance.json';
 const HISTORICAL_PERMIT = '/run/homecloud-ui-update-historical-install.json';
 const NEXT_TEST_PERMIT = '/run/homecloud-ui-update-next-test-install.json';
-const NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1';
-const NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1';
-const NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891';
+const PRIOR_NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1';
+const NEXT_TEST_COMMIT = 'f05424e927726cdde366f95d5255c167cfa7ddc3';
+const PRIOR_NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1';
+const NEXT_TEST_TREE = 'da25e5ac5857c237ce3ebb358a52cf44889fbbb1';
+const PRIOR_NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891';
+const NEXT_TEST_PR_HEAD = '4e1278c796c05a4b1bae7c91ce8e738164da84b6';
+const NEXT_TEST_MANIFEST = 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468';
 const NEXT_TEST_PROOF = 'homecloud-ui-update-next-test-proof-v1';
 const RELEASE_PERMIT = '/run/homecloud-ui-update-release-install.json';
 const SHA = /^[a-f0-9]{40}$/;
@@ -121,7 +125,7 @@ function validatePlan(raw) {
         newerStable(target.version)), 'INVALID_TARGET');
   }
   if (historicalInstall) requireCheck(exactPublishedB(target), 'INVALID_TARGET');
-  if (nextTestFixture) requireCheck(target.commit === NEXT_TEST_COMMIT && target.manifestSha256 !== PUBLISHED_B_MANIFEST, 'INVALID_TARGET');
+  if (nextTestFixture) requireCheck(target.commit === NEXT_TEST_COMMIT && target.manifestSha256 === NEXT_TEST_MANIFEST, 'INVALID_TARGET');
   return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof, historicalInstall, releaseFixture, nextTestFixture };
 }
 
@@ -200,10 +204,12 @@ function verifySourceProof(plan, resolve = gitCommitObject) {
   const b = read(plan.target.commit);
   if (plan.nextTestFixture) {
     const bridge = read(PUBLISHED_B);
+    const prior = read(PRIOR_NEXT_TEST_COMMIT);
     requireCheck(plan.target.commit === NEXT_TEST_COMMIT && b.tree === NEXT_TEST_TREE &&
-      bridge.tree === REVIEWED_TARGET_TREE, 'SOURCE_TREE_MISMATCH');
+      bridge.tree === REVIEWED_TARGET_TREE && prior.tree === PRIOR_NEXT_TEST_TREE, 'SOURCE_TREE_MISMATCH');
     requireCheck(exactParents(bridge.parents, [TEST_BASELINE_COMMIT, B_HEAD]) &&
-      exactParents(b.parents, [PUBLISHED_B, NEXT_TEST_PR_HEAD]), 'SOURCE_PARENTS_MISMATCH');
+      exactParents(prior.parents, [PUBLISHED_B, PRIOR_NEXT_TEST_PR_HEAD]) &&
+      exactParents(b.parents, [PRIOR_NEXT_TEST_COMMIT, NEXT_TEST_PR_HEAD]), 'SOURCE_PARENTS_MISMATCH');
     return { ...baselineProof, retiredBridge: PUBLISHED_B, targetCommit: plan.target.commit,
       targetTree: b.tree, targetParents: b.parents };
   }
@@ -347,7 +353,7 @@ function verifyNextTestPermit(plan, permit, bootId) {
     keys(permit, ['format','fixtureId','bootId','source','sourceId','target','targetId']) &&
     permit.format === 'homecloud-ci-next-test-install-v1' && permit.fixtureId === plan.fixtureId &&
     permit.bootId === bootId && permit.source === TEST_BASELINE_COMMIT && permit.sourceId === TEST_BASELINE_MANIFEST &&
-    permit.target === NEXT_TEST_COMMIT && HASH.test(permit.targetId ?? '') &&
+    permit.target === NEXT_TEST_COMMIT && permit.targetId === NEXT_TEST_MANIFEST &&
     plan.baseline?.commit === permit.source && plan.baseline?.manifestSha256 === permit.sourceId &&
     plan.target?.commit === permit.target && plan.target?.manifestSha256 === permit.targetId &&
     plan.target.version === 'test-' + NEXT_TEST_COMMIT, 'NOT_NEXT_TEST_FIXTURE');

@@ -24,7 +24,8 @@ T = {'tag':'test-'+m.NEXT_TEST_COMMIT, 'commit':m.NEXT_TEST_COMMIT, 'manifest':'
 
 class NextTestUi(unittest.TestCase):
     def test_locked_before_image_and_no_fallback_to_old_modes(self):
-        for manifest in (None,m.PUBLISHED_A_MANIFEST,m.PUBLISHED_B_MANIFEST,'0'*64):
+        for manifest in (None,m.PUBLISHED_A_MANIFEST,m.PUBLISHED_B_MANIFEST,
+                         m.PRIOR_NEXT_TEST_MANIFEST,'0'*64):
             with patch.dict(os.environ,ENV,clear=True), patch.object(m,'NEXT_TEST_MANIFEST',manifest), \
                     patch.object(h.host,'image') as provision, self.assertRaisesRegex(ValueError,'not pinned'):
                 h.run(MODE)
@@ -59,7 +60,8 @@ class NextTestUi(unittest.TestCase):
         objects = {
             m.PUBLISHED_A:(m.A_TREE,(m.PRE_TEST,m.A_HEAD)),
             m.PUBLISHED_B:(m.B_TREE,(m.PUBLISHED_A,m.B_HEAD)),
-            m.NEXT_TEST_COMMIT:(m.NEXT_TEST_TREE,(m.PUBLISHED_B,m.NEXT_TEST_PR_HEAD)),
+            m.PRIOR_NEXT_TEST_COMMIT:(m.PRIOR_NEXT_TEST_TREE,(m.PUBLISHED_B,m.PRIOR_NEXT_TEST_PR_HEAD)),
+            m.NEXT_TEST_COMMIT:(m.NEXT_TEST_TREE,(m.PRIOR_NEXT_TEST_COMMIT,m.NEXT_TEST_PR_HEAD)),
         }
         def read(repo,*argv):
             tree,parents = objects[argv[-1]]
@@ -67,9 +69,21 @@ class NextTestUi(unittest.TestCase):
         with patch.object(m,'NEXT_TEST_MANIFEST',T['manifest']), patch.object(m,'git',side_effect=read), \
                 patch.object(m,'fetch_tree') as fetch_tree, patch.object(m,'test_tip',return_value=T['commit']):
             self.assertEqual(m.admit_next_test_pair(Path('/isolated')),(m.PUBLISHED_A,m.NEXT_TEST_COMMIT))
-            self.assertEqual(fetch_tree.call_count,4)
-            objects[m.NEXT_TEST_COMMIT]=(m.NEXT_TEST_TREE,(m.PUBLISHED_A,m.NEXT_TEST_PR_HEAD))
-            with self.assertRaises(ValueError):
+            self.assertEqual(fetch_tree.call_count,5)
+            for commit, invalid in (
+                (m.NEXT_TEST_COMMIT, (m.NEXT_TEST_TREE,(m.PUBLISHED_B,m.NEXT_TEST_PR_HEAD))),
+                (m.NEXT_TEST_COMMIT, (m.PRIOR_NEXT_TEST_TREE,(m.PRIOR_NEXT_TEST_COMMIT,m.NEXT_TEST_PR_HEAD))),
+                (m.PRIOR_NEXT_TEST_COMMIT, (m.PRIOR_NEXT_TEST_TREE,(m.PUBLISHED_A,m.PRIOR_NEXT_TEST_PR_HEAD))),
+            ):
+                old = objects[commit]
+                try:
+                    objects[commit] = invalid
+                    with self.assertRaises(ValueError):
+                        m.admit_next_test_pair(Path('/isolated'))
+                finally:
+                    objects[commit] = old
+            with patch.object(m,'test_tip',side_effect=[T['commit'],m.PRIOR_NEXT_TEST_COMMIT]), \
+                    self.assertRaisesRegex(ValueError,'moved'):
                 m.admit_next_test_pair(Path('/isolated'))
 
     def test_independent_host_receipt_needs_exact_one_queue_and_files(self):
