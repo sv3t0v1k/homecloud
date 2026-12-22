@@ -34,7 +34,20 @@ const MARKER = '/run/homecloud-ui-update-acceptance.json';
 const HISTORICAL_PERMIT = '/run/homecloud-ui-update-historical-install.json';
 const SHA = /^[a-f0-9]{40}$/;
 const HASH = /^[a-f0-9]{64}$/;
-const TERMINAL_FAILURE = new Set(['STOP', 'MANUAL_RECOVERY_REQUIRED', 'VALIDATION_REQUIRED']);
+// VALIDATION_REQUIRED is the worker's first receipt after accepting the request, not a refusal.
+const WORKER_PROGRESS = new Set(['VALIDATION_REQUIRED','RUNNING']);
+const TERMINAL_PHASES = {
+  STOP: new Set(['PREPARATION','ROLLBACK']),
+  MANUAL_RECOVERY_REQUIRED: new Set(['RECOVER','ROLLBACK','STALE_RUN']),
+};
+const TERMINAL_FAILURE = new Set(Object.keys(TERMINAL_PHASES));
+const WORKER_REASONS = new Set([
+  'DISCOVERY_UNAVAILABLE', 'CATALOG_INVALID', 'CANDIDATE_CHANGED',
+  'DEPLOYMENT_INTEGRITY', 'INCOMPATIBLE_DEPLOYMENT', 'INCOMPATIBLE_MIGRATIONS',
+  'BACKUP_FAILED', 'HEALTH_CHECK_FAILED', 'RECOVERY_REQUIRED', 'UPDATE_FAILED',
+  'INSUFFICIENT_DISK_SPACE', 'RESOURCE_CHECK_FAILED', 'RESOURCE_TIME_BUDGET_EXCEEDED',
+  'SSD_UPLOADS_BUSY', 'SSD_DRAIN_UNAVAILABLE',
+]);
 
 class AcceptanceError extends Error {
   constructor(code) { super(code); this.code = code; }
@@ -231,10 +244,22 @@ function historicalOfferObserved(plan, check, job, host, now = Date.now()) {
   assertHistoricalReadiness(host, now);
   return 'PUBLISHED_B_OBSERVED';
 }
+function receiptInAttempt(plan, receipt, startedAt, now) {
+  const date = receipt?.updatedAt;
+  const time = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(date)
+    ? Date.parse(date) : NaN;
+  return receipt?.format === 'homecloud-update-status-v1' && receipt.manifestSha256 === plan.target.manifestSha256 &&
+    time >= startedAt && time <= now + 5000;
+}
+
+function terminalWorkerFailure(plan, receipt, startedAt, now = Date.now()) {
+  if (!receiptInAttempt(plan, receipt, startedAt, now) || !TERMINAL_FAILURE.has(receipt.status)) return null;
+  return { status: receipt.status, phase: TERMINAL_PHASES[receipt.status].has(receipt.phase) ? receipt.phase : 'UNKNOWN',
+    reasonCode: !Object.hasOwn(receipt,'reasonCode') ? 'NONE' : WORKER_REASONS.has(receipt.reasonCode) ? receipt.reasonCode : 'UNKNOWN' };
+}
+
 function matchesTerminal(plan, receipt, installed, startedAt, now = Date.now()) {
-  const time = typeof receipt?.updatedAt === 'string' ? Date.parse(receipt.updatedAt) : NaN;
-  return receipt?.format === 'homecloud-update-status-v1' && receipt?.status === 'INSTALLED' && receipt.phase === 'COMPLETE' &&
-    receipt.manifestSha256 === plan.target.manifestSha256 && time >= startedAt - 1000 && time <= now + 5000 &&
+  return receiptInAttempt(plan, receipt, startedAt, now) && receipt.status === 'INSTALLED' && receipt.phase === 'COMPLETE' &&
     matchesLock(installed, plan.target, plan.channel);
 }
 
@@ -441,7 +466,7 @@ async function main() {
     requireCheck(['available', 'current', 'check_unavailable'].includes(ui.result.status), 'INVALID_API_RESPONSE');
     report.discovery = ui.result.status;
     const jobStatus = ui.observed.job.status;
-    requireCheck(['NO_JOB', 'DISABLED', 'UNKNOWN_REQUIRES_REVIEW', 'QUEUED', 'RUNNING', 'INSTALLED', ...TERMINAL_FAILURE].includes(jobStatus), 'INVALID_API_RESPONSE');
+    requireCheck(['NO_JOB', 'DISABLED', 'UNKNOWN_REQUIRES_REVIEW', 'QUEUED', 'INSTALLED', ...WORKER_PROGRESS, ...TERMINAL_FAILURE].includes(jobStatus), 'INVALID_API_RESPONSE');
     report.initialJob = jobStatus;
     if (ui.result.status === 'check_unavailable') {
       await ui.section.getByText('Проверка сейчас недоступна. Наличие обновления неизвестно.', { exact: true }).waitFor();
@@ -496,15 +521,28 @@ async function main() {
     requireCheck(gate.submissions === 1 && gate.violations === 0, 'UNEXPECTED_SUBMISSION');
     report.phase = 'await_host_terminal';
     let lastProbe = 0;
-    await waitForValue(() => {
-      if (Date.now() - lastProbe < 3000) return false;
-      lastProbe = Date.now();
-      const { receipt, installed } = hostState();
-      if (receipt?.manifestSha256 === plan.target.manifestSha256 && TERMINAL_FAILURE.has(receipt.status)) {
-        throw new AcceptanceError('HOST_REFUSED_UPDATE');
+    let lastWorkerProgress = null;
+    try {
+      await waitForValue(() => {
+        if (Date.now() - lastProbe < 3000) return false;
+        lastProbe = Date.now();
+        const { receipt, installed } = hostState();
+        const failure = terminalWorkerFailure(plan, receipt, startedAt, lastProbe);
+        if (failure) {
+          report.workerFailure = failure;
+          throw new AcceptanceError('HOST_REFUSED_UPDATE');
+        }
+        if (receiptInAttempt(plan, receipt, startedAt, lastProbe) && WORKER_PROGRESS.has(receipt.status)) {
+          lastWorkerProgress = receipt.status;
+        }
+        return matchesTerminal(plan, receipt, installed, startedAt, lastProbe);
+      }, plan.timeoutSeconds * 1000, 'TERMINAL_NOT_PROVEN');
+    } catch (error) {
+      if (error instanceof AcceptanceError && error.code === 'TERMINAL_NOT_PROVEN' && lastWorkerProgress) {
+        throw new AcceptanceError(lastWorkerProgress === 'VALIDATION_REQUIRED' ? 'LAST_WORKER_VALIDATION' : 'LAST_WORKER_RUNNING');
       }
-      return matchesTerminal(plan, receipt, installed, startedAt);
-    }, plan.timeoutSeconds * 1000, 'TERMINAL_NOT_PROVEN');
+      throw error;
+    }
     requireCheck(gate.submissions === 1 && gate.violations === 0, 'UNEXPECTED_SUBMISSION');
     await ui.context.close();
 
@@ -543,5 +581,5 @@ async function main() {
 
 module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
   createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs,
-  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit };
+  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit, terminalWorkerFailure };
 if (require.main === module) void main();

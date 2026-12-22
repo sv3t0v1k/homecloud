@@ -156,5 +156,26 @@ class HistoricalInstall(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'malformed refusal'):
             h.accepted(refusal,'guest-observe-b',[dict(phase='HOST_READY')],None)
 
+    def test_worker_refusal_details_require_closed_matching_acked_failure(self):
+        diagnostic=dict(status='STOP',phase='PREPARATION',reasonCode='INCOMPATIBLE_DEPLOYMENT')
+        row=dict(result='FAILED',channel='test',mode='install',historicalInstall=True,
+                 phase='await_host_terminal',error='HOST_REFUSED_UPDATE',submissions=1,queueAcknowledged=True,
+                 workerFailure=diagnostic)
+        parse=lambda x:g.closed_ui_refusal(sp.CalledProcessError(1,[],output=json.dumps(x).encode()),'install',historical=True)
+        self.assertEqual(parse(row),('await_host_terminal','HOST_REFUSED_UPDATE',1,True,diagnostic))
+        for bad in (dict(row,queueAcknowledged=False),dict(row,phase='login'),dict(row,error='OTHER'),
+                    dict(row,workerFailure=dict(diagnostic,reasonCode='PRIVATE_TOKEN')),
+                    dict(row,workerFailure=dict(diagnostic,status='VALIDATION_REQUIRED')),
+                    dict(row,workerFailure=dict(diagnostic,phase='STALE_RUN')),
+                    dict(row,workerFailure=dict(diagnostic,unknownSecret='never print'))):
+            self.assertIsNone(parse(bad))
+        event=dict(phase='STOP',stage='SIGNED_BROWSER',updatePhase='await_host_terminal',
+                   kind='HOST_REFUSED_UPDATE',submissions=1,queued=True,worker=diagnostic)
+        history=[dict(phase='HOST_READY')]
+        with self.assertRaisesRegex(ValueError,'WORKER STOP PREPARATION INCOMPATIBLE_DEPLOYMENT; admitted 1; queued 1'):
+            h.accepted(event,MODE,history,None)
+        for bad in (dict(event,queued=False),dict(event,worker=dict(diagnostic,reasonCode='PRIVATE_TOKEN'))):
+            with self.assertRaisesRegex(ValueError,'malformed refusal'):h.accepted(bad,MODE,history,None)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

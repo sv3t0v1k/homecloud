@@ -8,18 +8,18 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='bffce47f1134ebee72843aec379bebaa5cccfd95eb49f54d8cd914f4284abaf4'
+GUEST_PIN='31dc4f2f9e7726ff7fb51ad587ca814dd78a7520056735e955249586ded5dacc'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='1a054700869bc4300bc38d95dbb79b115ad8ebc122369e4cfe82f43e07653977'
+MERGE_PIN='0ef62ef6cdc0824410963903f3616fa6734d9cd6800a0f9ff302e4a6aac1ab10'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","6bb18fc4968168bb908a0499ccb54736f1b60732e441bc28eb7186d04d60321c"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","231481ff923f79fd4bc9f58f9e672c6ae949db3a55a98f9111fa9145e3759134"),
  "signed-update-file-canary.cjs":("scripts/tests/signed-update-file-canary.cjs","76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f"),
- "host-probe.py":("scripts/tests/signed-update-host-probe.py","aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949"),
+ "host-probe.py":("scripts/tests/signed-update-host-probe.py","a7aa8b5f2dca79c10e059e4fd5034ff7c6040ce7eb55920ae80933058fafc7bb"),
  "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a"),
 }
 GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-compose-v2 apparmor libnss3-tools
@@ -157,7 +157,8 @@ def accepted(x,mode,seen,source_id):
     order=phases(mode)
     name=x.get("phase")
     if name=="STOP":
-        if set(x)=={"phase","stage","updatePhase","kind","submissions","queued"} and x.get("stage")=="SIGNED_BROWSER":
+        browser_fields={"phase","stage","updatePhase","kind","submissions","queued"}
+        if set(x) in (browser_fields,browser_fields|{"worker"}) and x.get("stage")=="SIGNED_BROWSER":
             phase,kind,count,ack=x["updatePhase"],x["kind"],x["submissions"],x["queued"]
             need(mode in ("signed-A-to-B",*merge.HISTORICAL_INTENTS) and [row["phase"] for row in seen]==order[:-1]
                  and type(phase) is str and phase in merge.UPDATE_UI_PHASES and type(kind) is str and kind in merge.UPDATE_UI_CODES
@@ -166,6 +167,11 @@ def accepted(x,mode,seen,source_id):
                  and ((phase=="post_install_evidence")==(kind in merge.POST_INSTALL_EVIDENCE_CODES))
                  and (phase!="post_install_evidence" or (mode==merge.HISTORICAL_INSTALL_INTENT and count==1 and ack)),
                  "malformed refusal")
+            if "worker" in x:
+                worker=x["worker"]
+                need(mode!=merge.OBSERVE_INTENT and (phase,kind,count,ack)==("await_host_terminal","HOST_REFUSED_UPDATE",1,True)
+                     and merge.worker_refusal(worker),"malformed refusal")
+                raise ValueError(f"WORKER {worker['status']} {worker['phase']} {worker['reasonCode']}; admitted 1; queued 1")
             raise ValueError(f"SIGNED_BROWSER {phase}: {kind}; admitted {count}; queued {int(ack)}")
         if set(x)=={"phase","stage","fileCheck","submissions"} and x.get("stage")=="SIGNED_DISCOVERY_OR_UI":
             kind,count=x["fileCheck"],x["submissions"]

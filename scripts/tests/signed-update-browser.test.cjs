@@ -331,3 +331,31 @@ test('historical boot permit cannot authorize another boot, wrong hashes or a ge
   }
   fails(() => verifyHistoricalPermit({...published,historicalInstall:false},permit,boot),'NOT_HISTORICAL_INSTALL_FIXTURE');
 });
+
+test('stock validation and running receipts are not terminal worker refusals', () => {
+  const { terminalWorkerFailure } = require('./signed-update-browser.cjs');
+  const end = now + 8000;
+  const receipt = (status,phase,overrides={}) => ({format:'homecloud-update-status-v1',
+    status,phase,manifestSha256:target.manifestSha256,updatedAt:new Date(now+1000).toISOString(),...overrides});
+  const progression = [receipt('VALIDATION_REQUIRED',null),receipt('RUNNING','STAGE_DEPLOYMENT'),receipt('INSTALLED','COMPLETE')];
+  assert.deepEqual(progression.map(r=>terminalWorkerFailure(plan,r,now,end)),[null,null,null]);
+  assert.deepEqual(progression.map(r=>matchesTerminal(plan,r,lock(target),now,end)),[false,false,true]);
+  const staleRecovery=receipt('MANUAL_RECOVERY_REQUIRED','STALE_RUN');
+  assert.deepEqual(terminalWorkerFailure(plan,staleRecovery,now,end),
+    {status:'MANUAL_RECOVERY_REQUIRED',phase:'STALE_RUN',reasonCode:'NONE'});
+});
+
+test('native terminal diagnostics are scoped to one fresh exact-manifest receipt and closed codes', () => {
+  const { terminalWorkerFailure } = require('./signed-update-browser.cjs');
+  const stop = {format:'homecloud-update-status-v1',status:'STOP',phase:'PREPARATION',
+    manifestSha256:target.manifestSha256,updatedAt:new Date(now+1000).toISOString(),reasonCode:'INCOMPATIBLE_DEPLOYMENT'};
+  assert.deepEqual(terminalWorkerFailure(plan,stop,now,now+2000),
+    {status:'STOP',phase:'PREPARATION',reasonCode:'INCOMPATIBLE_DEPLOYMENT'});
+  for (const bad of [{...stop,manifestSha256:BASE_RELEASE},{...stop,format:'wrong'},
+    {...stop,updatedAt:new Date(now-1).toISOString()},{...stop,updatedAt:new Date(now+9000).toISOString()},
+    {...stop,updatedAt:'2026-12-20T12:00:01'},{...stop,updatedAt:'invalid'}]) {
+    assert.equal(terminalWorkerFailure(plan,bad,now,now+2000),null);
+  }
+  assert.deepEqual(terminalWorkerFailure(plan,{...stop,phase:'DO NOT LOG',reasonCode:'PRIVATE_TOKEN'},now,now+2000),
+    {status:'STOP',phase:'UNKNOWN',reasonCode:'UNKNOWN'});
+});

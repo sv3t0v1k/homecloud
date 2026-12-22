@@ -26,10 +26,10 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '6bb18fc4968168bb908a0499ccb54736f1b60732e441bc28eb7186d04d60321c',
+    'browser.cjs': '231481ff923f79fd4bc9f58f9e672c6ae949db3a55a98f9111fa9145e3759134',
     'signed-update-file-canary.cjs': '76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
-    'host-probe.py': 'aaf0762e2d70e6101e2f8762c85c41671ac164ab90a749a304368773662bc949',
+    'host-probe.py': 'a7aa8b5f2dca79c10e059e4fd5034ff7c6040ce7eb55920ae80933058fafc7bb',
 }
 REF_A = '/var/lib/hc-rehearsal/reference-a'
 REF = '/var/lib/hc-rehearsal/reference'
@@ -745,7 +745,14 @@ def closed_ui_refusal(error, mode, *, historical=False):
             return None
     elif 'historicalInstall' in report:
         return None
-    return phase, kind if type(kind) is str and kind in MERGE.UPDATE_UI_CODES else 'OTHER', count, ack
+    closed = (phase, kind if type(kind) is str and kind in MERGE.UPDATE_UI_CODES else 'OTHER', count, ack)
+    if 'workerFailure' in report:
+        worker = report['workerFailure']
+        if (mode != 'install' or (phase,kind,count,ack) != ('await_host_terminal','HOST_REFUSED_UPDATE',1,True)
+                or not MERGE.worker_refusal(worker)):
+            return None
+        return (*closed,worker)
+    return closed
 
 
 def run_browser(plan, script, pwd, timeout):
@@ -1108,8 +1115,9 @@ if __name__ == '__main__':
             sys.exit(1)
     except ClosedUiFailure as error:
         try:
-            phase,kind,count,ack = error.details
-            emit('STOP',stage='SIGNED_BROWSER',updatePhase=phase,kind=kind,submissions=count,queued=ack)
+            phase,kind,count,ack,*worker = error.details
+            emit('STOP',stage='SIGNED_BROWSER',updatePhase=phase,kind=kind,submissions=count,queued=ack,
+                 **({'worker':worker[0]} if worker else {}))
         finally:
             sys.exit(1)
     except BrowserFailure as error:

@@ -16,6 +16,14 @@ STATUS = BASE / 'status'
 MARKER = Path('/run/homecloud-ui-update-acceptance.json')
 CONFIG = Path('/etc/homecloud/update-worker.json')
 GID = 65533
+INSTALL_PERMIT = Path('/run/homecloud-ui-update-historical-install.json')
+WORKER_REASON_CODES = frozenset({
+    'DISCOVERY_UNAVAILABLE', 'CATALOG_INVALID', 'CANDIDATE_CHANGED',
+    'DEPLOYMENT_INTEGRITY', 'INCOMPATIBLE_DEPLOYMENT', 'INCOMPATIBLE_MIGRATIONS',
+    'BACKUP_FAILED', 'HEALTH_CHECK_FAILED', 'RECOVERY_REQUIRED', 'UPDATE_FAILED',
+    'INSUFFICIENT_DISK_SPACE', 'RESOURCE_CHECK_FAILED', 'RESOURCE_TIME_BUDGET_EXCEEDED',
+    'SSD_UPLOADS_BUSY', 'SSD_DRAIN_UNAVAILABLE',
+})
 
 
 def require(ok):
@@ -84,13 +92,34 @@ def project_fixture():
     check_fixture_endpoint(fixture_id,origin,config)
     trusted_directory(BASE, 0, 0o750)
     trusted_directory(STATUS, GID, 0o750)
+    return marker, config.get('channel','release')
 
 
 def project(value, *names):
     return None if value is None else {name: value[name] for name in names if name in value}
 
 
-def terminal_receipt(installed_id):
+def project_worker_receipt(receipt):
+    proof = project(receipt,'format','status','phase','manifestSha256','updatedAt')
+    if proof is not None and 'reasonCode' in receipt:
+        reason = receipt['reasonCode']
+        proof['reasonCode'] = reason if type(reason) is str and reason in WORKER_REASON_CODES else 'UNKNOWN'
+    return proof
+
+
+def archive_target(permit, marker, installed_id):
+    if permit is None:
+        return None
+    require(set(permit) == {'format','fixtureId','bootId','source','sourceId','target','targetId'}
+            and permit['format'] == 'homecloud-ci-historical-install-v1'
+            and permit['fixtureId'] == marker['fixtureId'] and permit['bootId'] == marker['bootId']
+            and all(type(permit[k]) is str and re.fullmatch(r'[a-f0-9]{40}',permit[k]) for k in ('source','target'))
+            and all(type(permit[k]) is str and re.fullmatch(r'[a-f0-9]{64}',permit[k]) for k in ('sourceId','targetId'))
+            and permit['source'] != permit['target'] and permit['sourceId'] != permit['targetId'])
+    return permit['targetId'] if installed_id == permit['sourceId'] else None
+
+
+def terminal_receipt(installed_id, target_id=None):
     current = read_json(STATUS / 'current.json', GID, 0o640, 4096, optional=True, links=(1, 2))
     if current is not None:
         return current
@@ -105,24 +134,36 @@ def terminal_receipt(installed_id):
     for path in archive.iterdir():
         count += 1
         require(count <= 1024)
-        if not re.fullmatch(installed_id + r'-[a-f0-9]{16}\.json', path.name):
+        match = re.fullmatch(r'([a-f0-9]{64})-[a-f0-9]{16}\.json',path.name)
+        if match is None or match[1] not in (installed_id,target_id):
             continue
+        identity = match[1]
         receipt = read_json(path, GID, 0o640, 4096, links=(1, 2))
-        require(receipt.get('manifestSha256') == installed_id and type(receipt.get('updatedAt')) is str)
+        require(receipt.get('manifestSha256') == identity and type(receipt.get('updatedAt')) is str)
+        # A stock STOP for B can be archived while A stays installed. Only the
+        # exact boot-bound target may supplement the installed manifest archive.
+        bound_stop = identity != installed_id
+        if bound_stop and (receipt.get('format'),receipt.get('status')) != ('homecloud-update-status-v1','STOP'):
+            continue
         date = datetime.datetime.fromisoformat(receipt['updatedAt'])
         require(date.tzinfo is not None)
-        if latest is None or latest[0] < date:
-            latest = date, receipt
+        rank = (bound_stop,date)
+        if latest is None or latest[0] < rank:
+            latest = rank, receipt
     return None if latest is None else latest[1]
 
 
 def main():
     try:
         require(len(sys.argv) == 1 and os.geteuid() == 0 and sys.platform == 'linux')
-        project_fixture()
+        marker, channel = project_fixture()
         installed = read_json(STATUS / 'installed-lock.json', GID, 0o640, 8 * 1024 * 1024)
+        installed_id = installed.get('manifest_sha256')
+        target = None
+        if channel == 'test':
+            target = archive_target(read_json(INSTALL_PERMIT,0,0o444,1024,optional=True),marker,installed_id)
         candidate = read_json(STATUS / 'release-candidate.json', GID, 0o640, 8192, optional=True)
-        receipt = terminal_receipt(installed.get('manifest_sha256'))
+        receipt = terminal_receipt(installed_id,target)
         if candidate is not None:
             available = candidate.get('available')
             require(available is None or type(available) is dict)
@@ -132,7 +173,7 @@ def main():
             'format': 'homecloud-ui-update-proof-v1',
             'installed': project(installed, 'format', 'repository', 'tag', 'commit', 'manifest_sha256', 'channel'),
             'candidate': candidate,
-            'receipt': project(receipt, 'format', 'status', 'phase', 'manifestSha256', 'updatedAt'),
+            'receipt': project_worker_receipt(receipt),
         }))
         return 0
     except (OSError, ValueError, TypeError, RecursionError):
