@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Explicit recovery configuration; never executes env-file contents."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -425,7 +426,49 @@ def verified_user_recovery_root(environment=None):
     return storage.user_recovery_runtime_root(environment)
 
 
+
+_ORDINARY_COMMANDS = ContextVar('homecloud_ordinary_commands', default=None)
+
+
+@contextmanager
+def ordinary_recovery_commands(environment, expected, *, action, generation):
+    """Expose the signed Compose plan only to the same checked writer process.
+
+    No subprocess inherits this context, and the legacy loader still refuses
+    a manual intent. This is command selection for the trusted coordinator, not
+    a maintenance lock or permission to write.
+    """
+    import recovery_storage as storage
+
+    if (_ORDINARY_COMMANDS.get() is not None or action not in ('backup','restore')
+            or environment.get(MANUAL_SSD_INTENT) != os.environ.get(MANUAL_SSD_INTENT)
+            or load_ordinary_ssd_recovery_config(environment,action=action,generation=generation) != expected):
+        raise ConfigError('ordinary recovery command authority refused')
+    descriptors = storage.verify_user_recovery_locks(environment)
+    scope = (dict(environment),descriptors,tuple(expected['compose_argv']))
+    token = _ORDINARY_COMMANDS.set(scope)
+    try:
+        yield
+    finally:
+        _ORDINARY_COMMANDS.reset(token)
+
+
+def checked_ordinary_command_scope():
+    scope = _ORDINARY_COMMANDS.get()
+    if scope is None:
+        return None
+    import recovery_storage as storage
+
+    environment, descriptors, argv = scope
+    if (environment.get(MANUAL_SSD_INTENT) != os.environ.get(MANUAL_SSD_INTENT)
+            or storage.verify_user_recovery_locks(environment) != descriptors):
+        raise ConfigError('ordinary recovery command scope changed')
+    return argv
+
+
 def docker_command(*args):
+    if checked_ordinary_command_scope() is not None:
+        return user_docker_command(*args)
     require_legacy_recovery_intake(os.environ)
     root = verified_user_recovery_root()
 
@@ -436,6 +479,9 @@ def docker_command(*args):
 
 
 def compose_command():
+    ordinary = checked_ordinary_command_scope()
+    if ordinary is not None:
+        return list(ordinary)
     require_legacy_recovery_intake(os.environ)
     root = verified_user_recovery_root()
 
@@ -531,9 +577,8 @@ def load_signed_recovery_preflight(storage, root, manifest):
     return preflight
 
 
-def ordinary_ssd_data_roots(inventory, external):
-    roots = {inventory[role][key] for role in ('ssd', 'hdd', 'upload')
-             for key in ('mount', 'data')}
+def ordinary_ssd_external_paths(external):
+    roots = set()
     if external is not None:
         volumes = external['backend']['volumes']
         if (type(volumes) is not list or not volumes or any(
@@ -544,6 +589,10 @@ def ordinary_ssd_data_roots(inventory, external):
         roots.update(bind['source'] for bind in volumes)
     return sorted(roots)
 
+def ordinary_ssd_data_roots(inventory, external):
+    roots = {inventory[role][key] for role in ('ssd','hdd','upload') for key in ('mount','data')}
+    roots.update(ordinary_ssd_external_paths(external))
+    return sorted(roots)
 
 
 def ordinary_ssd_external_entries(external):
@@ -725,6 +774,7 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             plan['manual_ssd_intent'] = manual
             if manual['action'] != 'admission':
                 plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
+                plan['manual_external_paths'] = ordinary_ssd_external_paths(external)
                 plan['manual_external_entries'] = ordinary_ssd_external_entries(external)
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:

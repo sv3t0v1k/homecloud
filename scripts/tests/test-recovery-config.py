@@ -1307,6 +1307,37 @@ class OrdinarySSDRecoveryPolicyTests(unittest.TestCase):
             self.config.load_user_update_checkpoint_config(self.env)
 
 
+
+    def test_native_ordinary_commands_are_process_scoped_and_never_legacy_context(self):
+        approved=self.load()
+        with patch.dict(os.environ,self.env,clear=True):
+            with self.assertRaises(ConfigError): self.config.compose_command()
+            with self.config.ordinary_recovery_commands(self.env,approved,action='backup',generation=None):
+                self.assertEqual(self.config.compose_command(),approved['compose_argv'])
+                self.assertEqual(self.config.docker_command('inspect','fixture'),
+                                 self.config.user_docker_command('inspect','fixture'))
+                with self.assertRaises(ConfigError): self.config.load_config()
+                with self.assertRaises(ConfigError),self.config.ordinary_recovery_commands(
+                        self.env,approved,action='backup',generation=None):
+                    self.fail('unexpected nested recovery command authority')
+            with self.assertRaises(ConfigError): self.config.compose_command()
+
+    def test_native_ordinary_commands_reject_scope_drift_after_entry(self):
+        approved=self.load()
+        with patch.dict(os.environ,self.env,clear=True):
+            with self.config.ordinary_recovery_commands(self.env,approved,action='backup',generation=None):
+                self.verify_user_recovery_locks.return_value=(12,13)
+                with self.assertRaises(ConfigError): self.config.compose_command()
+            self.verify_user_recovery_locks.return_value=(11,12)
+            wrong={**approved,'policy_sha256':'5'*64}
+            with self.assertRaises(ConfigError),self.config.ordinary_recovery_commands(
+                    self.env,wrong,action='backup',generation=None):
+                self.fail('unexpected drifted ordinary command authority')
+            with self.assertRaises(ConfigError),self.config.ordinary_recovery_commands(
+                    self.env,approved,action='validate',generation=None):
+                self.fail('validation cannot access ordinary writer commands')
+
+
 class OrdinaryOffsitePhysicalTests(unittest.TestCase):
     def setUp(self):
         import recovery_storage as storage

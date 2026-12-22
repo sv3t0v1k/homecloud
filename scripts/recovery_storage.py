@@ -567,7 +567,7 @@ def verify_backup_inhibitor(
         os.close(directory)
 
 
-def verify_backup_writers(snapshot, *, upload_root=None):
+def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
     backend = only(
         query([
             *docker_command(), "inspect",
@@ -630,6 +630,15 @@ def verify_backup_writers(snapshot, *, upload_root=None):
                             for m in mounts),
                 'SSD backup backend mount mismatch',
             )
+
+    protected_external = {}
+    for allowed in external_roots:
+        path = Path(allowed)
+        backup_require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
+                       'External writer fence root changed')
+        info = path.stat()
+        protected_external[path] = (inode_identity(info),
+            {inode_identity(parent.stat()) for parent in path.parents})
 
     ids = query([
         *docker_command(), "ps", "-q", "--no-trunc",
@@ -723,6 +732,12 @@ def verify_backup_writers(snapshot, *, upload_root=None):
                     or source_id in upload_ancestors
                     or upload_identity in source_ancestors
                     or source_id[0] == upload_identity[0]
+                )
+            for protected, (identity, ancestors) in protected_external.items():
+                overlap = overlap or (
+                    path == protected or protected in path.parents or path in protected.parents
+                    or source_id in ancestors or identity in source_ancestors
+                    or source_id[0] == identity[0]
                 )
             backup_require(
                 not overlap,
@@ -1474,7 +1489,7 @@ def read_test_backup_checkpoint(backup_id, *, capturing=False):
     return marker_identity
 
 
-def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None):
+def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None, external_roots=()):
     """Capture belongs to this maintenance owner, never an existing restore."""
     backup_require(
         isinstance(marker_identity, list) and len(marker_identity) == 2
@@ -1493,8 +1508,10 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_roo
     if test_channel(snapshot["project"]):
         backup_require(read_test_backup_checkpoint(None, capturing=True) == marker_identity,
                        "Capture differs from TEST backup checkpoint")
-    backend = (verify_backup_writers(snapshot) if upload_root is None else
-               verify_backup_writers(snapshot, upload_root=upload_root))
+    options = {} if upload_root is None else {'upload_root':upload_root}
+    if external_roots:
+        options['external_roots'] = external_roots
+    backend = verify_backup_writers(snapshot,**options)
     verify_backup_inhibitor(snapshot, backend, expected_identity=marker_identity)
 
 
@@ -2519,12 +2536,110 @@ def release_backup_operation_lock(environment=None):
         os.close(fd)
 
 
+
+def check_ordinary_backup_pending(snapshot, approved, environment):
+    """Repeat the signed SQL guard on the exact quiesced ordinary app DB."""
+    from recovery_config import signed_recovery_source
+
+    _runtime, manifest = verify_user_recovery_identity(environment, include_manifest=True)
+    root = user_recovery_runtime_root(environment)
+    signed = signed_recovery_source(sys.modules[__name__],root,manifest,'scripts/recovery-pending.sql')
+    external_guard = b''
+    if approved['intent']['external'] is not None:
+        relative = 'deploy/user/update-db-checkpoint.py'
+        verified = signed_recovery_source(sys.modules[__name__],root,manifest,relative)
+        module = {'__name__':'homecloud_signed_ordinary_capture_replay','__file__':str(root/relative)}
+        exec(compile(verified,str(root/relative),'exec'),module)
+        external_guard = module.get('_ORDINARY_EXTERNAL_GUARD')
+        backup_require(type(external_guard) is bytes and 0 < len(external_guard) <= 8192,
+                       'ordinary capture cannot prove external deliveries settled')
+    result = subprocess.run(
+        [*compose_command(),'--project-name',snapshot['project'],'exec','-T','db',
+         'psql','-X','-v','ON_ERROR_STOP=1','-U','homecloud','-d','homecloud'],
+        input=b'BEGIN READ ONLY;\n'+UPLOAD_PENDING_SCHEMA+signed+b'\n'+external_guard+b'COMMIT;\n',
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120,check=False,
+    )
+    backup_require(result.returncode == 0,'ordinary capture pending upload or copy state refused')
+
+
+@contextmanager
+def ordinary_backup_window(environment, approved, *, drain_handoff):
+    """Fence exact writers for an ordinary capture, not an update checkpoint."""
+    from recovery_config import load_ordinary_ssd_recovery_config, ordinary_recovery_commands
+
+    backup_require(callable(drain_handoff) and load_ordinary_ssd_recovery_config(
+        environment,action='backup',generation=None) == approved,
+        'ordinary backup maintenance authority refused')
+    plan = approved['plan']
+    upload = Path(clean_path(plan['upload_mount'])) / 'homecloud-upload'
+    external = tuple(Path(clean_path(path)) for path in plan['manual_external_paths'])
+    with ordinary_recovery_commands(environment,approved,action='backup',generation=None):
+        backup_local_daemon()
+        runtime_root = release_recovery_root()
+        backup_require(runtime_root == Path(__file__).resolve().parent.parent,
+                       'ordinary backup requires the active signed checkout')
+        with release_backup_operation_lock(environment) as operation_fd:
+            assert_no_release_foreign_transaction()
+            snapshot = resolve_storage()
+            root = Path(snapshot['source'])
+            info = root.lstat()
+            backup_require(not test_channel(snapshot['project'])
+                           and (snapshot['project'],snapshot['source'],snapshot['target'],snapshot['type']) == (
+                               approved['intent']['project'],approved['configuration']['HDD_STORAGE_DIR'],
+                               '/storage','bind')
+                           and root.resolve(strict=True) == root and stat.S_ISDIR(info.st_mode)
+                           and info.st_uid == BACKUP_STORAGE_UID and stat.S_IMODE(info.st_mode) == 0o700
+                           and list(inode_identity(info)) == snapshot['bind_identity'],
+                           'ordinary backup storage target differs from signed authority')
+            before = release_service_inventory(snapshot)
+            release_backend_admission(snapshot,before['backend'])
+            drain_handoff('before-intent')
+            assert_no_release_foreign_transaction()
+            create_release_inhibit()
+            marker = RELEASE_MAINTENANCE_ROOT / MAINTENANCE_MARKER
+            marker_id = list(inode_identity(marker.lstat()))
+            verify_backup_inhibitor(snapshot,before['backend'],expected_identity=marker_id)
+            drain_handoff('before-stop')
+            release_compose('stop','--timeout','60','ingress','frontend','backend',
+                            *(['preview-worker'] if snapshot.get('preview_worker') else []))
+
+            def inhibited():
+                checked_storage(snapshot)
+                verify_backup_capture(snapshot,operation_fd,marker_id,upload_root=upload,external_roots=external)
+                check_ordinary_backup_pending(snapshot,approved,environment)
+
+            # Catch an absent/substituted owned writer fence before lending the
+            # application storage descriptor to capture code.
+            inhibited()
+            permanent = os.open(root,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                backup_fence(snapshot,permanent,acquire=True)
+                with ordinary_ssd_writer_fence(environment,approved,operation_fd,action='backup',generation=None,
+                                               verify_writer_inhibition=inhibited) as verify_ssd:
+                    def confirm():
+                        backup_fence(snapshot,permanent,acquire=False)
+                        return verify_ssd()
+                    confirm()
+                    drain_handoff('writers-fenced')
+                    yield {'snapshot':snapshot,'confirm':confirm,'operation_fd':operation_fd}
+                    confirm()
+            finally:
+                os.close(permanent)
+            # Errors leave the exact owned maintenance inhibitor in place. No
+            # cleanup of a foreign restore receipt or restart on partial capture.
+            inhibited()
+            finish_backup_maintenance(snapshot,marker_id)
+            restart_existing_services(snapshot,before)
+
+
 @contextmanager
 def release_backup_window(
     *, restart=True, before_stop=None, checkpoint_operation=None,
     upload_plan=None, drain_handoff=None,
 ):
     """Capture one immutable backup; never clear another operation's marker."""
+    from recovery_config import require_legacy_recovery_intake
+    require_legacy_recovery_intake(os.environ)
     backup_require(
         drain_handoff is None or (not restart and upload_plan is not None
                                    and callable(drain_handoff)),
