@@ -69,6 +69,63 @@ class Contract(unittest.TestCase):
         self.assertEqual(stages,['CAPTURE_GUARD','CAPTURE_INITIAL_ADMISSION'])
         mount.assert_not_called()
 
+    def test_capture_gives_fresh_fixture_owner_quota_before_internal_upload(self):
+        capture=runpy.run_path(str(Path(__file__).with_name('replacement-first-boot.py')))
+        plan={'id':nonce,'host':'hc-ui-update-'+nonce}
+        email=plan['host']+'@example.test'
+        owner=dict(id=7,email=email,role='ADMIN',isActive=True,capabilities={'manageUsers':True},
+                   storageQuota='0',storageUsed='0')
+        calls=[]; stages=[]
+        def stock_api(method,path,body=None):
+            calls.append((method,path))
+            if (method,path)==('POST','/auth/login'):
+                self.assertEqual(body,{'email':email,'password':'synthetic only'})
+                return {'accessToken':'fixture'}
+            if (method,path)==('GET','/users/me'):
+                self.assertEqual(api.token,'fixture')
+                return dict(owner)
+            if (method,path)==('PATCH','/admin/users/7'):
+                self.assertEqual(body,{'storageQuota':'65536'})
+                self.assertEqual(owner['storageQuota'],'0')
+                owner['storageQuota']='65536'
+                return {**owner,'fileCount':0,'folderCount':0}
+            raise AssertionError('unexpected fixture API call')
+        api=mock.Mock()
+        api.call.side_effect=stock_api
+        class FirstUploadReached(Exception): pass
+        def upload(bound_api,name,data):
+            self.assertIs(bound_api,api)
+            self.assertEqual(name,'internal-canary.txt')
+            # Stock SSD admission uses committedBytes + requested <= quota.
+            if len(data)>int(owner['storageQuota']):
+                raise RuntimeError('Storage quota exceeded')
+            raise FirstUploadReached()
+        with mock.patch.dict(capture['seed_api'].__globals__,{'Api':lambda _:api,'upload_internal':upload}):
+            with self.assertRaises(FirstUploadReached):
+                capture['seed_api'](plan,'synthetic only',stages.append)
+        self.assertEqual(calls,[('POST','/auth/login'),('GET','/users/me'),('PATCH','/admin/users/7')])
+        self.assertEqual(stages,['CAPTURE_API_LOGIN','CAPTURE_API_QUOTA','CAPTURE_API_INTERNAL'])
+
+    def test_quota_provisioning_refuses_another_or_used_owner_without_mutation(self):
+        capture=runpy.run_path(str(Path(__file__).with_name('replacement-first-boot.py')))
+        plan={'id':nonce,'host':'hc-ui-update-'+nonce}
+        fresh=dict(id=7,email=plan['host']+'@example.test',role='ADMIN',isActive=True,
+                   capabilities={'manageUsers':True},storageQuota='0',storageUsed='0')
+        for change in ({'email':'different@example.test'}, {'storageQuota':'2048'},
+                       {'storageUsed':'8'}, {'storageUsed':False}, {'isActive':False},
+                       {'role':'USER'}, {'capabilities':{'manageUsers':False}}, {'id':True}):
+            with self.subTest(case=change):
+                api=mock.Mock()
+                api.call.return_value={**fresh,**change}
+                with self.assertRaises(RuntimeError):
+                    capture['provision_fresh_fixture_admin'](api,plan)
+                api.call.assert_called_once_with('GET','/users/me')
+        api=mock.Mock()
+        api.call.side_effect=[fresh,{**fresh,'id':8,'storageQuota':'65536','fileCount':0,'folderCount':0}]
+        with self.assertRaises(RuntimeError):
+            capture['provision_fresh_fixture_admin'](api,plan)
+        self.assertEqual(api.call.call_count,2)
+
     def test_candidate_pin_absent_never_provisions(self):
         with (mock.patch('subprocess.Popen') as vm,
               mock.patch.dict(host['APPROVED'],{'test':None,'release':None})):
