@@ -883,6 +883,116 @@ def open_ordinary_archive_file(stack, root_fd, parts, *, revalidate_root):
     return fd,revalidate
 
 
+def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, revalidate_stage):
+    """Read-only check of the four sealed artifacts; this does not replay SQL."""
+    from contextlib import ExitStack
+    from itertools import islice
+    from recovery_config import validate_share_policy_snapshot
+    from restore_storage import checked_archive_members
+
+    if type(capture_manifest_sha256) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(capture_manifest_sha256):
+        raise ValueError('ordinary capture manifest must be independently approved')
+    guard = external_payload_stage_guard(stage_fd, revalidate_stage)
+
+    def names():
+        guard()
+        with os.scandir(stage_fd) as entries:
+            return {entry.name for entry in islice(entries, 5)}
+
+    entries = names()
+    app_legacy_names(entries, exact_generation=True)
+    metadata_name = next(name for name in entries if name.endswith('.meta'))
+    backup_id = metadata_name[len('homecloud_'):-len('.meta')]
+    sidecar_name = metadata_name + '.sha256'
+    artifacts = {'db_dump': 'homecloud_db_' + backup_id + '.sql.gz',
+                 'storage_archive': 'homecloud_storage_' + backup_id + '.tar.gz'}
+    schema = {'format_version', 'share_policy', 'backup_id', 'timestamp', 'created_at',
+              'db_dump', 'storage_archive', 'db_name', 'storage_path', 'db_dump_size',
+              'storage_archive_size', 'db_dump_sha256', 'storage_archive_sha256',
+              'storage_file_count', 'retention_days', 'app_version', 'migration_count',
+              'postgresql_version', 'recovery_scope'}
+
+    def unique_object(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError('duplicate ordinary application metadata')
+        return result
+
+    with ExitStack() as stack:
+        opened = {}
+
+        def pin_artifact(fd, check_path, signature):
+            check_path(fd)
+            guard(fd)
+            if external_payload_fd_signature(os.fstat(fd)) != signature:
+                raise ValueError('ordinary application artifact changed during validation')
+
+        for name in sorted(entries):
+            fd, pin = open_ordinary_archive_file(
+                stack, stage_fd, (name,), revalidate_root=revalidate_stage)
+            guard(fd)
+            signature = external_payload_fd_signature(os.fstat(fd))
+            opened[name] = fd, lambda fd, pin=pin, signature=signature: pin_artifact(fd, pin, signature)
+
+        def read_small(name, limit):
+            fd, pin = opened[name]
+            pin(fd)
+            size = os.fstat(fd).st_size
+            if not 0 < size <= limit:
+                raise ValueError('invalid ordinary application metadata extent')
+            data = os.pread(fd, size + 1, 0)
+            pin(fd)
+            if len(data) != size:
+                raise ValueError('ordinary application metadata changed')
+            return data
+
+        raw = read_small(metadata_name, 16384)
+        if read_small(sidecar_name, 256) != (hashlib.sha256(raw).hexdigest() + '  ' +
+                                              metadata_name + '\n').encode('ascii'):
+            raise ValueError('ordinary application metadata integrity mismatch')
+        try:
+            meta = json.loads(raw, object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
+            raise ValueError('invalid ordinary application metadata') from None
+        if (type(meta) is not dict or set(meta) != schema or meta['format_version'] != '2'
+                or meta['backup_id'] != backup_id or meta['timestamp'] != backup_id.rsplit('_', 1)[0]
+                or meta['app_version'] != 'manifest:' + capture_manifest_sha256
+                or meta['db_name'] != 'homecloud' or meta['storage_path'] != '/storage'
+                or meta['recovery_scope'] != 'legacy-storage-only; pending SSD uploads/finalization and file copies unsupported'
+                or not all(type(meta[k]) is int and 0 <= meta[k] <= 2**31 - 1
+                           for k in ('storage_file_count', 'migration_count', 'retention_days'))
+                or type(meta['postgresql_version']) is not str or not 1 <= len(meta['postgresql_version']) <= 256
+                or type(meta['created_at']) is not str
+                or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', meta['created_at'])):
+            raise ValueError('ordinary application metadata authority mismatch')
+        dt.datetime.strptime(meta['created_at'], '%Y-%m-%dT%H:%M:%SZ')
+        validate_share_policy_snapshot(meta['share_policy'])
+
+        for role, name in artifacts.items():
+            checksum, size = meta[role + '_sha256'], meta[role + '_size']
+            if (meta[role] != name or type(checksum) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(checksum)
+                    or type(size) is not int or not 0 < size <= ORDINARY_APP_CIPHER_MAX):
+                raise ValueError('ordinary application artifact authority mismatch')
+            fd, pin = opened[name]
+            if _external_age_file_hash(fd, lambda: pin(fd), size) != (checksum, size):
+                raise ValueError('ordinary application artifact integrity mismatch')
+
+        fd, pin = opened[artifacts['storage_archive']]
+        count = 0
+        with os.fdopen(os.dup(fd), 'rb') as stream:
+            with tarfile.open(fileobj=stream, mode='r:gz') as archive:
+                for member, _, _ in checked_archive_members(archive):
+                    pin(fd)
+                    count += member.isfile()
+                    if count > meta['storage_file_count']:
+                        raise ValueError('ordinary application storage file count mismatch')
+        if count != meta['storage_file_count'] or names() != entries:
+            raise ValueError('ordinary application storage inventory mismatch')
+        for fd, pin in opened.values():
+            pin(fd)
+        return meta
+
+
 def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, identity_file,
                                  revalidate_offsite, revalidate_stage, limits):
     """Verify offsite-only ciphertexts in a disposable local stage.
