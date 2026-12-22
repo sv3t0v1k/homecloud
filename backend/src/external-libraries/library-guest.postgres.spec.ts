@@ -375,6 +375,10 @@ postgres("external guest links backed by PostgreSQL", () => {
           "INSERT INTO external_library_links SELECT * FROM rollback_guest_links",
         );
         await manager.query(
+          "UPDATE external_libraries SET generation=NULL WHERE id=$1",
+          [id],
+        );
+        await manager.query(
           `UPDATE external_library_acl SET upload_users='{}',publish_users='{}'
            WHERE library_id=$1 AND path_key=decode($2,'hex')`,
           [id, root],
@@ -396,6 +400,36 @@ postgres("external guest links backed by PostgreSQL", () => {
           [requestId],
         ),
       ).toEqual([]);
+      await expect(
+        service.discover(active.token, undefined),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      const [invalidated] = await db.query<
+        { generation: string | null; revision: string }[]
+      >("SELECT generation,revision FROM external_libraries WHERE id=$1", [id]);
+      expect(invalidated?.generation).toBeNull();
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        revision: String(invalidated!.revision),
+        generation: null,
+      }).publish(id, {
+        sourceIdentity: "example-volume",
+        entries: [
+          { path: ["Document.pdf"], kind: "file", identity: "file", size: 9 },
+          { path: ["Team"], kind: "folder", identity: "team-folder" },
+          { path: ["Hidden"], kind: "folder", identity: "hidden-folder" },
+          {
+            path: ["Hidden", "Other.pdf"],
+            kind: "file",
+            identity: "secret",
+            size: 4,
+          },
+        ],
+      });
+      const [indexed] = await db.query<{ generation: string | null }[]>(
+        "SELECT generation FROM external_libraries WHERE id=$1",
+        [id],
+      );
+      expect(indexed?.generation).toEqual(expect.any(String));
       await expect(
         service.discover(active.token, undefined),
       ).rejects.toBeInstanceOf(NotFoundException);
