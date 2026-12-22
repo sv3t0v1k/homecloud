@@ -184,6 +184,9 @@ def boot(work, nonce, target, phase):
     try:
         until=time.monotonic()+(100*60 if phase=='capture' else 50*60)
         while True:
+            # After observing exit, inspect the final serial bytes, not a
+            # snapshot from before QEMU finished writing the receipt.
+            status = task.poll()
             result = None
             if event_file.is_file():
                 raw = event_file.read_bytes()
@@ -192,9 +195,9 @@ def boot(work, nonce, target, phase):
                     lines = raw.splitlines()
                     need(len(lines) == 1,'duplicate disposable replacement receipt')
                     result = accept(lines[0],nonce,target,phase)
-            status = task.poll()
             if status is not None:
-                need(status == 0 and result is not None,'disposable guest exited without verified evidence')
+                need(status == 0,f'disposable guest exited at {phase}: QEMU_NONZERO_EXIT {status}')
+                need(result is not None,f'disposable guest exited at {phase}: CLEAN_EXIT_NO_RECEIPT')
                 os.replace(event_file,work/('evidence-'+phase+'.json'))
                 print('HC_NATIVE_REPLACEMENT '+json.dumps(result,sort_keys=True),flush=True)
                 return

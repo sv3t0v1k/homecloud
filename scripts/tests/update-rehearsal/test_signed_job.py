@@ -15,6 +15,18 @@ PH=[{"phase":"HOST_READY"},{"phase":"A_READY","source":A,"sourceId":SID},
     {"phase":"B_MERGED","source":A,"sourceId":SID,"target":B,"tree":o.merge.B_TREE},
     {"phase":"UI_DONE","source":A,"sourceId":SID,"target":B,"targetId":TID,"submissions":1,"result":"INSTALLED_UI","files":"STOCK_FILE_CONTINUITY_VERIFIED"}]
 class Contracts(unittest.TestCase):
+ def test_preflight_subprocess_diagnostic_is_closed(self):
+  import subprocess
+  failure=subprocess.CalledProcessError(128,['private command'],output=b'private stdout',stderr=b'private stderr')
+  def fail():raise failure
+  self.assertEqual(o.host_stage('NEXT_TEST_GIT',lambda:'normal'),'normal')
+  with self.assertRaisesRegex(ValueError,r'^HOST_PREFLIGHT NEXT_TEST_GIT EXIT 128$') as error:
+   o.host_stage('NEXT_TEST_GIT',fail)
+  self.assertTrue(error.exception.__suppress_context__)
+  self.assertNotIn('private',str(error.exception))
+  with self.assertRaisesRegex(ValueError,'^invalid closed supervisor stage$'):
+   o.host_stage('unapproved',fail)
+
  def test_dispatch(self):o.guard(ENV,MODE)
  def test_manual_guard(self):
   for k,v in (("HC_GUEST_INTENT","guest-preflight"),("GITHUB_REF","refs/heads/test"),("GITHUB_ACTOR","observer"),("GITHUB_TRIGGERING_ACTOR","observer"),("GITHUB_REF_PROTECTED","false"),("GITHUB_EVENT_NAME","pull_request"),("CI_RUNNER_KIND","self-hosted")):
