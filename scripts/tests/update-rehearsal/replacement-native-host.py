@@ -34,7 +34,8 @@ SIGNED_PRODUCT_FILES = (
     'scripts/restore.sh','scripts/restore_maintenance.py',
 )
 TOOL_PATHS = ('replacement-fixture.py', 'replacement-stock-install.py',
-              'replacement-first-boot.py', 'replacement-second-boot.py', 'replacement-verify-api.py', 'replacement-cold-boot.py')
+              'replacement-first-boot.py', 'replacement-second-boot.py', 'replacement-verify-api.py',
+              'replacement-cold-boot.py', 'test-external-replacement-native-move.py')
 
 
 def pin(channel, *, approved=APPROVED):
@@ -116,7 +117,7 @@ def candidate_media(work, target, nonce):
         {'path':'/etc/hc-replacement-pin.json','permissions':'0600','content':json.dumps(target)},
     ]
     for name, checksum in source.items():
-        path=HERE/name
+        path=(REPO/'deploy/linux' if name=='test-external-replacement-native-move.py' else HERE)/name
         stock['private_regular'](path,256*1024,checksum)
         records.append({'path':'/opt/hc-fixture/'+name,'permissions':'0600','content':path.read_text()})
     config = {'hostname':p['host'],'preserve_hostname':False,'disable_root':True,'ssh_pwauth':False,'users':[],
@@ -145,8 +146,9 @@ def accept(line, nonce, target, phase):
     need((event.get('fixture_id'),event.get('manifest_sha256'),event.get('channel')) ==
          (nonce,target['manifest'],target['channel']), 'disposable replacement evidence differs from signed candidate')
     if phase == 'capture':
-        need(set(event) == shared|{'same_source_restore'} and event['phase'] == 'CAPTURE_VERIFIED'
-             and event['same_source_restore'] is True,'expected native signed capture and same-source restore proof')
+        need(set(event) == shared|{'same_source_restore','native_move_smoke'} and event['phase'] == 'CAPTURE_VERIFIED'
+             and event['same_source_restore'] is True and event['native_move_smoke'] is True,
+             'expected native signed capture, MOVE smoke and same-source restore proof')
     elif phase == 'replace':
         need(set(event)==shared|{'mixed_profile_overlay','inhibitor_retained'}
              and event['phase']=='REPLACEMENT_MIXED_FENCED' and event['mixed_profile_overlay'] is True

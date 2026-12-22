@@ -35,10 +35,12 @@ class Contract(unittest.TestCase):
     def test_proof_bound_both_boots_and_repeat(self):
         import json
         e={'phase':'CAPTURE_VERIFIED','fixture_id':nonce,'manifest_sha256':candidate['manifest'],'channel':'test'}
-        captured={**e,'same_source_restore':True}
+        captured={**e,'same_source_restore':True,'native_move_smoke':True}
         self.assertEqual(host['accept'](json.dumps(captured),nonce,candidate,'capture'),captured)
-        with self.assertRaises(ValueError):
-            host['accept'](json.dumps(e),nonce,candidate,'capture')
+        for incomplete in (e, {**e,'same_source_restore':True},
+                           {**captured,'native_move_smoke':False}, {**captured,'native_move_smoke':1}):
+            with self.assertRaises(ValueError):
+                host['accept'](json.dumps(incomplete),nonce,candidate,'capture')
         interrupted={**e,'phase':'REPLACEMENT_MIXED_FENCED','mixed_profile_overlay':True,'inhibitor_retained':True}
         self.assertEqual(host['accept'](json.dumps(interrupted),nonce,candidate,'replace'),interrupted)
         with self.assertRaises(ValueError):

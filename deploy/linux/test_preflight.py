@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -1250,40 +1249,6 @@ class NativeReplacementMoveTests(unittest.TestCase):
             with self.assertRaises((ValueError,OSError)),reopen():pass
         self.assertEqual((self.final/'owner-data').read_bytes(),b'preserve')
         self.assertTrue(requests)
-
-
-class NativeMoveMountNamespaceTests(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get('HOMECLOUD_TEST_NATIVE_MOVE_NAMESPACE')=='1',
-                         'opt-in discarded user/mount namespace syscall fixture')
-    def test_actual_linux_fd_move_mount_tmpfs_only(self):
-        # This smoke deliberately does not pretend tmpfs is ext4/XFS.
-        # Distinct unshare namespace owns the only mount; no host remount.
-        with tempfile.TemporaryDirectory() as work:
-            root=Path(work)
-            (root/'from').mkdir();(root/'to').mkdir()
-            outer=os.readlink('/proc/self/ns/mnt')
-            code="""import os,runpy,subprocess,sys
-from pathlib import Path
-assert os.readlink('/proc/self/ns/mnt')!=sys.argv[1]
-root=Path(sys.argv[2])
-p=runpy.run_path(sys.argv[3])
-subprocess.run(['/usr/bin/mount','-t','tmpfs','-o','size=1m,mode=0700','tmpfs',str(root/'from')],check=True)
-(root/'from'/'fixture').write_bytes(b'isolated native mount fixture')
-src=os.open(root/'from',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-dst=os.open(root/'to',os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW)
-old=p['_ext_move_mount_id'](src)
-p['_ext_linux_move_mount'](src,dst)
-final=os.open(root/'to',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-assert old==p['_ext_move_mount_id'](src)==p['_ext_move_mount_id'](final)
-assert os.fstat(src).st_ino==os.fstat(final).st_ino
-assert (root/'to'/'fixture').read_bytes()==b'isolated native mount fixture'
-assert not list((root/'from').iterdir())
-"""
-            result=subprocess.run(['/usr/bin/unshare','--user','--map-root-user','--mount',
-                                   '--propagation','private','--fork',sys.executable,'-B','-c',code,
-                                   outer,str(root),str(Path(__file__).with_name('preflight.py').resolve())],
-                                  capture_output=True,text=True,timeout=30)
-            self.assertEqual(result.returncode,0,result.stderr)
 
 
 if __name__=='__main__':

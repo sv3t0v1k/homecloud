@@ -59,6 +59,9 @@ def main():
         guest.mount_private_disk(p,role)
     guest.configure_fixture_origin(p)
     ident,password=guest.install_source(p,target['manifest'],replacement_pin=target)
+    stage='NATIVE_MOVE_SMOKE'
+    native_move=runpy.run_path(str(HERE/'test-external-replacement-native-move.py'))
+    native_move['verify_native_move_namespace'](Path('/opt')/p['host']/'repo/deploy/linux/preflight.py')
     fstab=Path('/etc/fstab')
     old=read(fstab,0o644,65536)
     lines=old.decode('utf-8').splitlines()
@@ -91,7 +94,8 @@ def main():
         stream.flush()
         os.fsync(stream.fileno())
     guest.cmd('systemctl','enable',service.name)
-    guest.emit('CAPTURE_VERIFIED',fixture_id=p['id'],manifest_sha256=ident,channel=target['channel'],same_source_restore=True)
+    guest.emit('CAPTURE_VERIFIED',fixture_id=p['id'],manifest_sha256=ident,channel=target['channel'],
+               same_source_restore=True,native_move_smoke=True)
 
 
 if __name__=='__main__':
