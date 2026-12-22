@@ -180,17 +180,28 @@ class Api:
         finally: con.close()
 
 
+def upload_internal(api, name, data):
+    session=api.call('POST','/uploads/session',dict(filename=name,totalSize=len(data),chunkSize=len(data),
+                                                   expectedSha256=sha(data)))
+    sid=session['uploadId']
+    need(session['totalChunks']==1 and str(uuid.UUID(sid))==sid,'fixture upload session')
+    boundary='HC'+uuid.uuid4().hex
+    multi=(f'--{boundary}\r\nContent-Disposition: form-data; name="chunkIndex"\r\n\r\n0\r\n'
+           f'--{boundary}\r\nContent-Disposition: form-data; name="chunk"; filename="{name}"\r\n'
+           'Content-Type: application/octet-stream\r\n\r\n').encode()+data+f'\r\n--{boundary}--\r\n'.encode()
+    api.call('POST',f'/uploads/session/{sid}/chunk',multi,headers={'Content-Type':'multipart/form-data; boundary='+boundary})
+    completed=api.call('POST',f'/uploads/session/{sid}/complete')
+    fid=completed['id']
+    need(type(fid) is int and fid>0 and api.call('GET',f'/files/{fid}/download',raw=True)==data,
+         'internal synthetic file readback')
+    return dict(id=fid,name=name,sha256=sha(data),size=len(data))
+
+
 def seed_api(p,pwd):
     a=Api(p); a.token=a.call('POST','/auth/login',dict(email=p['host']+'@example.test',password=pwd))['accessToken']
     admin=a.call('GET','/users/me')['id']; need(type(admin) is int and admin>0,'admin identity')
-    data=b'internal replacement continuity '+p['id'].encode()+b'\n'; name='internal-canary.txt'
-    session=a.call('POST','/uploads/session',dict(filename=name,totalSize=len(data),chunkSize=len(data),expectedSha256=sha(data)))
-    sid=session['uploadId']; need(session['totalChunks']==1 and str(uuid.UUID(sid))==sid,'fixture upload session')
-    boundary='HC'+uuid.uuid4().hex; multi=(f'--{boundary}\r\nContent-Disposition: form-data; name="chunkIndex"\r\n\r\n0\r\n--{boundary}\r\nContent-Disposition: form-data; name="chunk"; filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()+data+f'\r\n--{boundary}--\r\n'.encode())
-    a.call('POST',f'/uploads/session/{sid}/chunk',multi,headers={'Content-Type':'multipart/form-data; boundary='+boundary})
-    f=a.call('POST',f'/uploads/session/{sid}/complete'); fid=f['id']
-    need(a.call('GET',f'/files/{fid}/download',raw=True)==data,'internal canary readback')
-    internal=dict(id=fid,name=name,sha256=sha(data),size=len(data))
+    data=b'internal replacement continuity '+p['id'].encode()+b'\n'
+    internal=upload_internal(a,'internal-canary.txt',data)
     root='/external-libraries'; need(a.call('GET',root+'/admin')['sources']==[dict(key='archive',available=True,registered=False)],'enrolled source available')
     lib=a.call('POST',root+'/admin',dict(name='Fixture Archive',sourceKey='archive'))['id']
     need(a.call('POST',root+f'/admin/{lib}/scan')=={'indexed':True},'library index')
@@ -225,6 +236,10 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
     os.chown(new,1001,65533,follow_symlinks=False)
     syncdir(source)
     checked={**previous_files,new.name:sha(data)}
+    api=Api(p)
+    api.token=api.call('POST','/auth/login',dict(email=p['host']+'@example.test',password=password))['accessToken']
+    later=upload_internal(api,'internal-after-app-backup.txt',b'post-backup synthetic app file\n')
+    need(later['id']!=canary['id'],'app rollback proof must use a separate later file')
     captures=[
         ('recovery-inspect','homecloud-ordinary-archive-inspection-v1',False),
         ('recovery-validate','homecloud-ordinary-archive-validation-v1',True),
@@ -244,6 +259,8 @@ def verify_same_source_restore(p, password, *, channel, manifest, app_generation
     api.token=api.call('POST','/auth/login',dict(email=p['host']+'@example.test',password=password))['accessToken']
     before=api.call('GET',f"/files/{canary['id']}/download",raw=True)
     need(len(before)==canary['size'] and sha(before)==canary['sha256'],'ordinary restore internal canary')
+    api.call('GET',f"/files/{later['id']}",status=404)
+    api.call('GET',f"/files/{later['id']}/download",status=404)
     active='/external-library-guest/'+secrets['active_token']
     revoked='/external-library-guest/'+secrets['revoked_token']
     api.call('GET',active,guest=True,status=404)

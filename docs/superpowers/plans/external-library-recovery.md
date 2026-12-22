@@ -121,3 +121,8 @@ Use one disposable signed guest per required starting generation, never a perman
    official candidate lock before provisioning. Candidate pins are independent
    from the workflow inputs, and TEST cannot substitute for RELEASE or UI
    update qualification.
+
+The first boot also performs a real post-backup authenticated upload. Native
+same-source restore must return 404 for that later file and its download while
+the earlier canary still returns the exact bytes; preserving an unchanged
+canary alone is not evidence that the application state actually rolled back.
