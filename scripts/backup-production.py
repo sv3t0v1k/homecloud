@@ -152,6 +152,100 @@ EXTERNAL_PAYLOAD_KEY = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 EXTERNAL_PAYLOAD_HASH = re.compile(r'[a-f0-9]{64}')
 
 
+APP_EXTERNAL_REFERENCE_MEMBER = 'external-sources.json'
+APP_EXTERNAL_REFERENCE_FORMAT = 'homecloud-app-external-references-v1'
+APP_EXTERNAL_REFERENCE_MAX = 128 * 1024
+APP_EXTERNAL_CIPHER_MAX = (1 << 63) - 1
+
+
+def application_reference_bytes(reference):
+    """Canonical evidence only; never derive paths or target authority from it."""
+    if (type(reference) is not dict or set(reference) != {'format', 'generation', 'project', 'sources'}
+            or reference['format'] != APP_EXTERNAL_REFERENCE_FORMAT
+            or type(reference['generation']) is not str or not NAME.fullmatch(reference['generation'])
+            or type(reference['project']) is not str
+            or not re.fullmatch(r'[a-z][a-z0-9-]{1,30}', reference['project'])
+            or type(reference['sources']) is not list or len(reference['sources']) > 256):
+        raise ValueError('invalid application external references')
+    previous = ''
+    for row in reference['sources']:
+        if (type(row) is not dict or set(row) != {
+                'source_key', 'source_authority', 'index_sha256', 'sha256', 'size', 'generation'}
+                or type(row['source_key']) is not str or not EXTERNAL_PAYLOAD_KEY.fullmatch(row['source_key'])
+                or row['source_key'] <= previous
+                or type(row['generation']) is not str or not NAME.fullmatch(row['generation'])
+                or type(row['size']) is not int or not (0 < row['size'] <= APP_EXTERNAL_CIPHER_MAX)
+                or not all(type(row[key]) is str and EXTERNAL_PAYLOAD_HASH.fullmatch(row[key])
+                           for key in ('source_authority', 'index_sha256', 'sha256'))):
+            raise ValueError('invalid application external source evidence')
+        previous = row['source_key']
+    raw = json.dumps(reference, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+    if len(raw) > APP_EXTERNAL_REFERENCE_MAX:
+        raise ValueError('application external references too large')
+    return raw
+
+
+def app_legacy_names(names, *, exact_generation):
+    names = list(names)
+    if len(names) != 4 or len(set(names)) != 4 or not all(MEMBER.fullmatch(n) for n in names):
+        raise ValueError('invalid archive')
+    if exact_generation:
+        meta = next((name for name in names if name.endswith('.meta')), None)
+        if meta is None:
+            raise ValueError('missing application archive metadata')
+        key = meta[len('homecloud_'):-len('.meta')]
+        if set(names) != {meta, meta + '.sha256', 'homecloud_db_' + key + '.sql.gz',
+                          'homecloud_storage_' + key + '.tar.gz'}:
+            raise ValueError('application archive members differ in generation')
+
+
+def write_application_members(archive, paths, *, reference):
+    """The trusted coordinator supplies an independently verified reference."""
+    paths = list(paths)
+    app_legacy_names((path.name for path in paths), exact_generation=reference is not None)
+    if not all(regular(path) for path in paths):
+        raise ValueError('invalid application archive member')
+    raw = application_reference_bytes(reference) if reference is not None else None
+    for path in sorted(paths):
+        archive.add(path, arcname=path.name, recursive=False)
+    if raw is not None:
+        import io
+        member = tarfile.TarInfo(APP_EXTERNAL_REFERENCE_MEMBER)
+        member.size, member.mode = len(raw), 0o600
+        archive.addfile(member, io.BytesIO(raw))
+
+
+def extract_application_members(archive, destination, *, expected):
+    """Validate all effective headers and evidence before materializing any staging bytes.
+
+    Passing None explicitly selects the legacy format, never fallback. For a
+    full archive the caller supplies the independently qualified expected
+    project, application generation and exact sidecar evidence/source set.
+    Destination is a fresh, private coordinator-owned staging directory.
+    """
+    from itertools import islice
+
+    count = 4 if expected is None else 5
+    members = list(islice(archive, count + 1))
+    if len(members) != count or not all(member.isfile() for member in members):
+        raise ValueError('invalid archive')
+    payload = [member for member in members if member.name != APP_EXTERNAL_REFERENCE_MEMBER]
+    app_legacy_names((member.name for member in payload), exact_generation=expected is not None)
+    if expected is not None:
+        if not all(m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not m.issparse() for m in members):
+            raise ValueError('invalid application archive file type')
+        member = next(m for m in members if m.name == APP_EXTERNAL_REFERENCE_MEMBER)
+        raw_expected = application_reference_bytes(expected)
+        if member.size != len(raw_expected):
+            raise ValueError('application external references differ')
+        with archive.extractfile(member) as source:
+            if source.read(APP_EXTERNAL_REFERENCE_MAX + 1) != raw_expected:
+                raise ValueError('application external references differ')
+    for member in payload:
+        with archive.extractfile(member) as source, (destination / member.name).open('xb') as target:
+            shutil.copyfileobj(source, target)
+
+
 def external_payload_require(ok):
     if not ok:
         raise ValueError('external source payload refused')
