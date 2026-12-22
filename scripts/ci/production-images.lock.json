@@ -1,7 +1,7 @@
 {
-  "buildkit": "ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:570c3bf76aefb14ad3a475badf7f68d4b0c9bce053d6bf96e13d52fd53fb8641",
+  "buildkit": "ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:a59cb36b267ed3ef4898da0b1f9028d27dd93279982e28543ff323e3e33f1fc6",
   "format": "homecloud-production-candidates-v1",
-  "ingress": "ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:ba0096a8a2e41fe7205b80ad2978bff1dcb2c07f2d8e4df734a05d9d1a30e3a4",
+  "ingress": "ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:a293144287ad2034ed93a5e0b81f68ff2c6aae913a72dffd5516164db63909c2",
   "platform": "linux/amd64",
-  "postgres": "ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:de0b85b24ab4e04babcfd59660a3ded467a69c574da3c4dadf7f1ced5acd6643"
+  "postgres": "ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:a1a9941e37135c7fd3d0862607713967b1fe83ed7b50d36817935054d2d19b59"
 }

@@ -1,44 +1,44 @@
 {
-  "build_source_commit": "16913ef7113adf9ed001aa45b2d81d90de1a8fe5",
+  "build_source_commit": "8e32a8731666278d4aafe88b75accf680d3beb42",
   "build_workflow": "sv3t0v1k/homecloud/.github/workflows/sec03-oci-provenance.yml",
-  "build_workflow_sha": "16913ef7113adf9ed001aa45b2d81d90de1a8fe5",
+  "build_workflow_sha": "8e32a8731666278d4aafe88b75accf680d3beb42",
   "images": {
     "buildkit": {
-      "build_archive_sha256": "131b3fb48761ebb392066c95b0625dc1b9f20bb3585d833bf834408f3e308a9b",
+      "build_archive_sha256": "eaf32793ddefc23f3ea467329a2f0c61918126eb4cce49c16fd62b00d9b7d8bd",
       "build_run_attempt": "1",
-      "build_run_id": "50007036716",
-      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:570c3bf76aefb14ad3a475badf7f68d4b0c9bce053d6bf96e13d52fd53fb8641"
+      "build_run_id": "50963917577",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:a59cb36b267ed3ef4898da0b1f9028d27dd93279982e28543ff323e3e33f1fc6"
     },
     "compose": {
-      "build_archive_sha256": "087e22ba98d7350ad9e91fc7f56bfd30e5725358252720060df8b2ee9eab113c",
+      "build_archive_sha256": "93bbddaed148a02e2eab55130400d3ef010517cf6d192b64bb86b6067413d127",
       "build_run_attempt": "1",
-      "build_run_id": "50007036716",
-      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:e86f5abb9dc79f8a2073e375049c6aaeecae21159bd1b7ae55e67d5930c4781e"
+      "build_run_id": "50963917577",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:420b682fd976619c13005aa268b36bb531c9e6051c3065d12c615f09d843eaae"
     },
     "gitleaks": {
-      "build_archive_sha256": "4e6181fbf4a134b725568e852ea4cc0053c21215a57ef0c01601bddaf783daa1",
+      "build_archive_sha256": "9d70339ea9ae258b265b19606d4998a7bd0f3db0b2d3fc1cfb52b560c3b484a4",
       "build_run_attempt": "1",
-      "build_run_id": "50007036716",
-      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:2c18fed3f051481f6e1947245c20ac297b1a04302b40fd84eec8083c8fbf6465"
+      "build_run_id": "50963917577",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:6f03f48fba713a152442a4d0d58df26e580a3a518ebe14f41866de23c9ffd636"
     },
     "ingress": {
-      "build_archive_sha256": "b6855b8197e2fca530e9dabc016ed858690c53722d83dd0a4b777c2f1bd5d68a",
+      "build_archive_sha256": "d6f1fc416b76b2cd5c3244dbe52d0743c4f2d7f756e81fb2391ab234b0a29068",
       "build_run_attempt": "1",
-      "build_run_id": "50007036716",
-      "reference": "ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:ba0096a8a2e41fe7205b80ad2978bff1dcb2c07f2d8e4df734a05d9d1a30e3a4"
+      "build_run_id": "50963917577",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:a293144287ad2034ed93a5e0b81f68ff2c6aae913a72dffd5516164db63909c2"
     },
     "postgres": {
-      "build_archive_sha256": "74f7bde82a9d6f5725745f5382702bbecdca4cc9b281e855abad7592090831ca",
+      "build_archive_sha256": "d80c9797dabf033f3a6a85e5aa6a688f84f1446541657db5109da948f2ecac12",
       "build_run_attempt": "1",
-      "build_run_id": "50007036716",
-      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:de0b85b24ab4e04babcfd59660a3ded467a69c574da3c4dadf7f1ced5acd6643"
+      "build_run_id": "50963917577",
+      "reference": "ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:a1a9941e37135c7fd3d0862607713967b1fe83ed7b50d36817935054d2d19b59"
     }
   },
   "recipe_sha256": {
-    "ops/postgres/sec02/Dockerfile": "283d54fe4e66e562f8aa6b1d8f8345f6e09bed0695d7c345d279dc5ae98db76d",
+    "ops/postgres/sec02/Dockerfile": "aea7492c9c7b355a2df6fe00ee04e869c510cfd6bfb003bdec8402db3a5fd5d6",
     "ops/postgres/sec02/build-gosu.sh": "6c4490def68d12c88e9d9c71f95f05a9c0afdb6381cab651e0f678db5d8d1ab1",
     "ops/postgres/sec02/prepare-context.sh": "09d731164244ca62fa18cb0768ac864e7987bb4095f45b4c4c6e22059a8ee81e",
-    "scripts/ci/buildkit/Dockerfile": "db037ed10da895db8b04cf0a01fd016bd854354a2276c189a2811487b81b228a",
+    "scripts/ci/buildkit/Dockerfile": "a557d2d79636f4d794402fb3530798fc77b70b421fd824011747792e9b059ca8",
     "scripts/ci/buildkit/build-runc.sh": "fdb3edf9e1061243d2823751d3fb5fb00d2f9a1516cf78a2eb0b4c7ee63deb3a",
     "scripts/ci/buildkit/build.sh": "cc5332109c2b31d743cee6e199a9eb2ac34cdfcb80cfa21acf154ffaf9bc1a5e",
     "scripts/ci/buildkit/buildkit/go.mod": "a0cb6f29ab57e60354e0209fbedc064a3a61d3ba5310b2db57d42e7f55915fab",
@@ -61,15 +61,15 @@
     "scripts/ci/gitleaks/go.mod": "94b0998b9eafb219a7b90e72c3fbd062450651778ab37a96a9cb53e97cc67160",
     "scripts/ci/gitleaks/go.sum": "e27870f9207a0bf87bbcb3ee1f1fae8368afd9fcdcf56e88cdb6372ea5bd5c04",
     "scripts/ci/gitleaks/source.lock.json": "da49364c7d436e2fef482cb731b90f12f42e06066452abaa050263d66a0c14e6",
-    "scripts/ci/ingress/Dockerfile": "40d645667405619e0deac5c778d5982506a08687942c154d6a3d21e5ded8a3b3"
+    "scripts/ci/ingress/Dockerfile": "81aee9a4ad6c77bfd1001701179cacf95b770a363e4a94ada2b79df1c4aaa822"
   },
   "repository": "sv3t0v1k/homecloud",
   "repository_id": "1361208027",
   "schema": 2,
   "signer_workflow": "sv3t0v1k/homecloud/.github/workflows/sec03-oci-transfer.yml",
-  "signer_workflow_sha": "5becfb3b0ab0d3eff443ebe687f85904f2788fa2",
-  "source_ref": "refs/heads/\u0438\u0441\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435-\u0443\u044f\u0437\u0432\u0438\u043c\u043e\u0441\u0442\u0435\u0439-\u043e\u0431\u0440\u0430\u0437\u043e\u0432",
+  "signer_workflow_sha": "f77a95406a0556b424fcc5494ecbcbb84528014c",
+  "source_ref": "refs/heads/исправление-уязвимостей-образов",
   "transfer_run_attempt": "1",
-  "transfer_run_id": "50067357880",
-  "transfer_source_commit": "5becfb3b0ab0d3eff443ebe687f85904f2788fa2"
+  "transfer_run_id": "50970001057",
+  "transfer_source_commit": "f77a95406a0556b424fcc5494ecbcbb84528014c"
 }
