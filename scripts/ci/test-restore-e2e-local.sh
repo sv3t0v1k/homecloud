@@ -610,6 +610,7 @@ if [ "${HOMECLOUD_E2E_HISTORICAL_SCHEMA:-0}" = 0 ] &&
 
 python3 -B - <<'ADMIN_E2E_PY'
 import errno
+import hashlib
 import json
 import os
 import pty
@@ -678,17 +679,33 @@ require(
     "unexpected maintenance marker",
 )
 
-require(
-    sql("SELECT count(*) FROM public.migrations;") == "46",
-    "fresh installation migration inventory mismatch",
-)
+# Reviewed backend/src/migrations export classes as [timestamp, class name] in
+# application order. JSON framing preserves row boundaries and multiplicity.
+EXPECTED_MIGRATION_COUNT = 47
+EXPECTED_MIGRATION_SHA256 = "0605480f67473e34514d3e676e03872a7f124cbac870c4af442ef932c6f59876"
+
+
+def require_fixture_migrations(message):
+    rows = json.loads(sql(
+        'SELECT COALESCE(json_agg(json_build_array("timestamp"::text, name) '
+        "ORDER BY id), '[]'::json) FROM public.migrations;"
+    ))
+    encoded = json.dumps(rows, separators=(",", ":")).encode("ascii")
+    require(
+        len(rows) == EXPECTED_MIGRATION_COUNT
+        and hashlib.sha256(encoded).hexdigest() == EXPECTED_MIGRATION_SHA256,
+        message,
+    )
+
+
+require_fixture_migrations("fresh installation migration inventory mismatch")
 
 require(
     sql("SELECT count(*) FROM public.users;") == "0",
     "fresh installation unexpectedly contains users",
 )
 
-passed("fresh database, 46 migrations, no automatic administrator")
+passed(f"fresh database, {EXPECTED_MIGRATION_COUNT} exact migrations, no automatic administrator")
 
 email = "bootstrap-admin@example.invalid"
 password = secrets.token_hex(24)
@@ -900,10 +917,7 @@ require(
     "bootstrap retry created another account",
 )
 
-require(
-    sql("SELECT count(*) FROM public.migrations;") == "46",
-    "bootstrap changed migration inventory",
-)
+require_fixture_migrations("bootstrap changed migration inventory")
 
 passed("interactive bootstrap retry preserves entire existing account")
 
