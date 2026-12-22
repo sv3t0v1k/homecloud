@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -105,7 +106,7 @@ class JournalTest(unittest.TestCase):
         self.assertEqual(WORKER.advance_replacement_cutover(store, actions), 'COMPLETE')
         self.assertEqual(actions.copied, 1)
         self.assertFalse(actions.inhibited)
-        self.assertEqual(actions.applied[-3:], ['START_READY', 'ACTIVE', 'COMPLETE'])
+        self.assertEqual(actions.applied[-3:], ['ACTIVATION_AUTHORIZED', 'ACTIVE', 'COMPLETE'])
         before = list(actions.applied)
         self.assertEqual(WORKER.advance_replacement_cutover(store, actions), 'COMPLETE')
         self.assertEqual(actions.applied, before)
@@ -122,6 +123,99 @@ class JournalTest(unittest.TestCase):
         self.assertTrue(actions.inhibited)
         self.assertEqual(store.phase, 'MOVING')
         self.assertNotIn('ACTIVE', actions.applied)
+
+
+class NativeControllerContract(unittest.TestCase):
+    def test_signed_launcher_is_not_optional(self):
+        for args in ((GEN, KEY), (GEN, '../wrong'), ('other', KEY)):
+            with mock.patch.object(WORKER, 'acquire_operation_locks') as locks, self.assertRaises(WORKER.Refusal):
+                WORKER.ordinary_external_replacement(object(), *args)
+            locks.assert_not_called()
+
+    def test_lost_marker_is_not_an_authorization(self):
+        controller = object.__new__(WORKER.SignedExternalReplacement)
+        controller.prove_signed = mock.Mock()
+        controller.verify_binding = mock.Mock()
+        controller.observe_offsite = mock.Mock(return_value={})
+        controller.offsite = {}
+        controller.approval_pair = mock.Mock(return_value=2)
+        controller.marker_proof = mock.Mock(side_effect=WORKER.Refusal('missing marker'))
+        controller.prove_roles = mock.Mock()
+        controller.reference = {'ref': {'index_sha256': '3'*64}}
+        controller.request = APPROVAL
+        proofs = {'FENCED': {'marker': [1, 2]}, 'START_READY': {'backend_id': 'a'*64}}
+        with self.assertRaisesRegex(WORKER.Refusal, 'missing marker'):
+            controller.verify('START_READY', proofs)
+        controller.marker_proof.assert_called_once_with([1, 2], may_clear=False)
+        controller.marker_proof.reset_mock()
+        with self.assertRaisesRegex(WORKER.Refusal, 'durable final'):
+            controller.verify('ACTIVATION_AUTHORIZED', proofs)
+        controller.marker_proof.assert_not_called()
+
+    def test_actual_owned_marker_never_claims_another_inode(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            marker, private = folder/'maintenance.inhibit', folder/'owned'
+            with mock.patch.multiple(WORKER, ROOT_UID=os.geteuid(), ROOT_GID=os.getegid()):
+                marker_id = WORKER.acquire_replacement_marker(marker, private, '1' * 64)
+                self.assertEqual(list(WORKER.replacement_marker_state(marker, private, '1' * 64)[0][1:3]),
+                                 marker_id)
+                self.assertFalse(private.exists())
+                with self.assertRaises(WORKER.Refusal):
+                    WORKER.acquire_replacement_marker(marker, private, '2' * 64)
+                self.assertEqual(WORKER.acquire_replacement_marker(marker, private, '1' * 64), marker_id)
+
+    def test_actual_atomic_journal_and_new_boot_are_bound_exactly_once(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            state = root/'state'
+            state.mkdir(mode=0o711)
+            plan = root/'plan'
+            plan.mkdir(mode=0o700)
+            with mock.patch.multiple(WORKER, ROOT_UID=os.geteuid(), ROOT_GID=os.getegid(),
+                                     verify_deployment_parents=lambda _: None):
+                journal = WORKER.ReplacementJournal(state/'replacement.pending.json', plan/'receipt.json',
+                                                     'f'*64, lambda: None)
+                before = {'device': '11', 'inode': '7', 'mount_id': 410}
+                epoch = {'boot_id': UUID, 'descriptor': before}
+                journal.initialize({'boot_id': UUID, 'target': before})
+                self.assertEqual(journal.read(), ('ARMED', {'ARMED': {}}))
+                with self.assertRaises(WORKER.Refusal):
+                    journal.advance('ARMED', 'VERIFIED_MOUNT', {})
+                new = {'boot_id': '0ac12e1a-0f63-4899-b51c-dadc1132a331',
+                       'descriptor': {**before, 'mount_id': 517}}
+                with self.assertRaises(WORKER.Refusal):
+                    journal.record_mount_epoch('MOVING', epoch, new)
+                with self.assertRaises(WORKER.Refusal):
+                    journal.record_mount_epoch('ARMED', epoch, {**new, 'descriptor': {**before, 'device': '12'}})
+                journal.record_mount_epoch('ARMED', epoch, new)
+                self.assertEqual(journal.load()['mount_epochs'], [epoch, new])
+                with self.assertRaises(WORKER.Refusal):
+                    journal.record_mount_epoch('ARMED', new, {**new, 'descriptor': {**before, 'mount_id': 999}})
+                with self.assertRaises(WORKER.Refusal):
+                    journal.complete()
+                for current, following in zip(WORKER.REPLACEMENT_PHASES, WORKER.REPLACEMENT_PHASES[1:]):
+                    journal.advance(current, following, {'receipt': following})
+                journal.complete()
+                self.assertFalse(journal.path.exists())
+                self.assertEqual(journal.load(journal.archive)['history'][-1]['phase'], 'COMPLETE')
+                self.assertEqual(journal.load(journal.archive)['mount_epochs'], [epoch, new])
+
+    def test_unrelated_daemon_writer_refused(self):
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work)
+            proc=mock.Mock()
+            proc.run.side_effect = [
+                mock.Mock(returncode=0, stdout=('a'*64+'\n'+'b'*64).encode()),
+                mock.Mock(returncode=0, stdout=('\n'.join(map(json.dumps, [
+                    'b'*64,[{'Type':'bind', 'RW':True,'Source':str(root)}], False, [],
+                ]))).encode()),
+            ]
+            with (mock.patch.object(WORKER, 'qualified_external_compose', side_effect=AssertionError('old disk is absent')),
+                  self.assertRaisesRegex(WORKER.Refusal, 'another writable Docker')):
+                WORKER.replacement_no_other_writers({'docker_config':'/etc/homecloud/docker'}, proc,
+                                                     database='a'*64, roots=(root,))
+            self.assertEqual(proc.run.call_count, 2)
 
 
 class FakeStore:
@@ -147,7 +241,7 @@ class FakeActions:
     def verify(self, phase, data):
         if self.refuse_verify:
             raise WORKER.Refusal('replacement authority changed')
-        if phase not in ('ARMED', 'START_READY', 'ACTIVE', 'COMPLETE'):
+        if phase not in ('ARMED', 'ACTIVATION_AUTHORIZED', 'ACTIVE', 'COMPLETE'):
             assert self.inhibited
     def transition(self, current, target, data):
         if target == 'FENCED':
@@ -155,7 +249,7 @@ class FakeActions:
         if target == 'VERIFIED_BYTES' and target not in self.applied:
             self.copied += 1
         if target == 'ACTIVE':
-            assert current == 'START_READY'
+            assert current == 'ACTIVATION_AUTHORIZED'
             self.inhibited = False
         self.applied.append(target)
         if self.fail_after == target:

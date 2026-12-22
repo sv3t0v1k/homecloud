@@ -1989,7 +1989,7 @@ def _reopen_external_replacement_mount(approval,*,recorded_descriptor,recorded_b
     """
     allowed = (("FENCED","COPYING","VERIFIED_BYTES","MOVING") if location == "staging" else
                ("MOVING","VERIFIED_MOUNT","PUBLISHING","VERIFIED_PROFILE","QUARANTINING",
-                "QUARANTINED","PREPARING_START","START_READY","ACTIVE","COMPLETE"))
+                "QUARANTINED","PREPARING_START","START_READY","ACTIVATION_AUTHORIZED","ACTIVE","COMPLETE"))
     if (location not in ("staging","final") or phase not in allowed
             or type(recorded_descriptor) is not dict or set(recorded_descriptor) != {"device","inode","mount_id"}
             or type(recorded_descriptor["device"]) is not str

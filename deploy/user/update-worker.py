@@ -156,7 +156,8 @@ class Deps:
 
     def run(self, args, **kwargs):
         return subprocess.run(args, capture_output=True, timeout=kwargs.get('timeout', 600),
-                              env=kwargs.get('env'), check=False)
+                              env=kwargs.get('env'), check=False,
+                              **({'input': kwargs['input']} if 'input' in kwargs else {}))
 
     def http_get(self, url, headers=None):
         request = urllib.request.Request(url, headers=headers or {})
@@ -11054,8 +11055,15 @@ REPLACEMENT_SOURCE_KEY = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 REPLACEMENT_PHASES = (
     'ARMED', 'FENCED', 'COPYING', 'VERIFIED_BYTES', 'MOVING', 'VERIFIED_MOUNT',
     'PUBLISHING', 'VERIFIED_PROFILE', 'QUARANTINING', 'QUARANTINED',
-    'PREPARING_START', 'START_READY', 'ACTIVE', 'COMPLETE',
+    'PREPARING_START', 'START_READY', 'ACTIVATION_AUTHORIZED', 'ACTIVE', 'COMPLETE',
 )
+
+class ReplacementStopped(Exception):
+    def __init__(self, stage):
+        require(stage in ('ADMISSION', *REPLACEMENT_PHASES), 'invalid replacement stop phase')
+        self.stage = stage
+        super().__init__('replacement operation stopped')
+
 
 
 def replacement_bytes(record):
@@ -11145,6 +11153,43 @@ def advance_replacement_cutover(store, actions):
         store.advance(phase, target, receipt)
 
 
+def replacement_publish_exclusive(path, raw, *, operation=None):
+    """Atomic no-clobber publication with no incomplete named file on crash."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    require(hasattr(os, 'O_TMPFILE') and hasattr(libc, 'linkat')
+            and type(raw) is bytes and 0 < len(raw) <= 65536,
+            'replacement durable exclusive publication unavailable')
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        require(os.path.samestat(os.fstat(parent), path.parent.lstat()),
+                'replacement durable publication directory changed')
+        fd = os.open('.', os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600, dir_fd=parent)
+        try:
+            os.fchown(fd, ROOT_UID, ROOT_GID)
+            os.fchmod(fd, 0o600)
+            if operation is not None:
+                require(type(operation) is str and HASH.fullmatch(operation), 'invalid replacement marker owner')
+                os.setxattr(fd, 'user.homecloud.replacement-operation', operation.encode('ascii'))
+            view = memoryview(raw)
+            while view:
+                length = os.write(fd, view)
+                require(length > 0, 'replacement durable publication could not finish')
+                view = view[length:]
+            os.fsync(fd)
+            if libc.linkat(-100, os.fsencode(f'/proc/self/fd/{fd}'), parent, os.fsencode(path.name), 0x400) != 0:
+                raise Refusal('replacement durable destination is occupied or unavailable')
+            os.fsync(parent)
+            info = os.fstat(fd)
+            require(info.st_nlink == 1 and os.path.samestat(info, path.lstat())
+                    and os.path.samestat(os.fstat(parent), path.parent.lstat())
+                    and os.pread(fd, len(raw) + 1, 0) == raw, 'replacement durable publication proof differs')
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
 def replacement_private_dir(path, mode=0o700):
     verify_deployment_parents(path)
     require(path.is_absolute() and path.resolve(strict=True) == path,
@@ -11186,7 +11231,7 @@ class ReplacementJournal:
             value = json.loads(raw.decode('ascii'), object_pairs_hook=unique_upload_json)
         except (ValueError, UnicodeError, RecursionError):
             raise Refusal('invalid replacement journal') from None
-        require(type(value) is dict and set(value) == {'format', 'request_sha256', 'binding', 'history'}
+        require(type(value) is dict and set(value) == {'format', 'request_sha256', 'binding', 'history', 'mount_epochs'}
                 and value['format'] == 'homecloud-replacement-operation-v1'
                 and value['request_sha256'] == self.request
                 and type(value['binding']) is dict and type(value['history']) is list
@@ -11197,6 +11242,22 @@ class ReplacementJournal:
                     and item['phase'] == REPLACEMENT_PHASES[index] and type(item['proof']) is dict
                     and 0 < len(replacement_bytes(item['proof'])) <= 4096,
                     'invalid replacement journal phase sequence')
+        epochs = value['mount_epochs']
+        require(type(epochs) is list and 1 <= len(epochs) <= 6
+                and epochs[0] == {'boot_id': value['binding']['boot_id'], 'descriptor': value['binding']['target']},
+                'replacement mount epoch history lacks its original scope')
+        seen = set()
+        for epoch in epochs:
+            require(type(epoch) is dict and set(epoch) == {'boot_id', 'descriptor'}
+                    and type(epoch['boot_id']) is str
+                    and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', epoch['boot_id'])
+                    and epoch['boot_id'] not in seen and type(epoch['descriptor']) is dict
+                    and set(epoch['descriptor']) == {'device', 'inode', 'mount_id'}
+                    and all(type(epoch['descriptor'][key]) is str and
+                            epoch['descriptor'][key] == value['binding']['target'][key] for key in ('device', 'inode'))
+                    and type(epoch['descriptor']['mount_id']) is int and epoch['descriptor']['mount_id'] > 0,
+                    'replacement mount epoch differs from the original persistent extent')
+            seen.add(epoch['boot_id'])
         self.guard()
         return value
 
@@ -11205,10 +11266,11 @@ class ReplacementJournal:
                 'replacement attempt has durable evidence already')
         raw = replacement_bytes({'format': 'homecloud-replacement-operation-v1',
                                  'request_sha256': self.request, 'binding': binding,
-                                 'history': [{'phase': 'ARMED', 'proof': {}}]})
+                                 'history': [{'phase': 'ARMED', 'proof': {}}],
+                                 'mount_epochs': [{'boot_id': binding['boot_id'], 'descriptor': binding['target']}]})
         require(len(raw) <= 8192, 'replacement initial journal exceeds budget')
         self.guard()
-        publish_ssd_rollback_file(self.path, raw)
+        replacement_publish_exclusive(self.path, raw)
         require(replacement_bytes(self.load()) == raw, 'replacement command not durably armed')
 
     def read(self):
@@ -11231,13 +11293,32 @@ class ReplacementJournal:
         write_private_file(self.path, raw, gid=ROOT_GID)
         require(replacement_bytes(self.load()) == raw, 'replacement phase was not durable')
 
+    def record_mount_epoch(self, phase, previous, observed):
+        """A new authenticated boot observation may replace only the volatile mount ID."""
+        original = self.load()
+        require(original is not None and original['history'][-1]['phase'] == phase
+                and original['mount_epochs'][-1] == previous
+                and observed['boot_id'] not in {item['boot_id'] for item in original['mount_epochs']}
+                and observed['descriptor']['device'] == previous['descriptor']['device']
+                and observed['descriptor']['inode'] == previous['descriptor']['inode']
+                and len(original['mount_epochs']) < 6,
+                'replacement boot resume does not preserve exact persistent extent')
+        raw = replacement_bytes(original)
+        original['mount_epochs'].append(observed)
+        self.guard()
+        require(read_upload_config_bytes(self.path, 0o600, 65536) == raw,
+                'replacement journal changed before new mount epoch')
+        write_private_file(self.path, replacement_bytes(original), gid=ROOT_GID)
+        require(self.load() == original, 'replacement boot observation was not durable')
+
+
     def complete(self):
         latest = self.load()
         require(latest is not None and latest['history'][-1]['phase'] == 'COMPLETE',
                 'cannot archive incomplete replacement')
         prior = self.load(self.archive)
         if prior is None:
-            publish_ssd_rollback_file(self.archive, replacement_bytes(latest))
+            replacement_publish_exclusive(self.archive, replacement_bytes(latest))
         require(self.load(self.archive) == latest and self.load() == latest,
                 'replacement archive differs from complete transition')
         self.path.unlink()
@@ -11309,8 +11390,29 @@ def replacement_pending_proof(config, deps, lock, upload, database):
     replacement_sql(config, deps, database, b'BEGIN READ ONLY;\n' + upload + raw + b'\n' + guard + b'\nCOMMIT;\n')
 
 
+def replacement_docker_prefix(config):
+    # The stock docker_prefix() calls ordinary Compose qualification, which
+    # requires the dead library. No general Compose fallback is introduced.
+    require(config.get('docker_config') == str(CONFIG_PATH.parent / 'docker'),
+            'replacement requires the fixed signed local Docker config')
+    return ['docker', '--config', config['docker_config'], '--host', 'unix:///var/run/docker.sock']
+
+
+def replacement_applied_history(config, deps, compatibility, lock, upload, database):
+    require(type(database) is str and HASH.fullmatch(database)
+            and read_upload_lifecycle_contract(config, lock) == upload,
+            'replacement exact migration history authority differs')
+    sql = b'SELECT "timestamp", name FROM public.migrations ORDER BY id;\n'
+    outcome = deps.run(replacement_psql(config, database), input=sql, env=compose_env(config), timeout=30)
+    raw = outcome.stdout or b''
+    require(outcome.returncode == 0 and type(raw) is bytes and 0 < len(raw) <= 65536,
+            'replacement migration history unavailable')
+    compatibility['check_applied_migrations'](lock, [line.split('|') for line in raw.decode('ascii').splitlines()])
+    require(read_upload_lifecycle_contract(config, lock) == upload, 'replacement migration authority changed')
+
+
 def replacement_psql(config, database):
-    return docker_prefix(config) + [
+    return replacement_docker_prefix(config) + [
         'exec', '-i', database, '/bin/sh', '-ec',
         'test -n "$POSTGRES_USER"; '
         'case "$POSTGRES_DB" in ""|*=*|*/*) exit 1;; esac; '
@@ -11327,6 +11429,1054 @@ def replacement_sql(config, deps, database, sql):
     require(result.returncode == 0, 'replacement database guard refused')
 
 
+def replacement_runtime_inventory(config, deps, lock, project, upload, old, historical_overlay,
+                                  *, qualified_new=None, backend_transition=False, stopped=False):
+    """Fixed local daemon, exact project labels/images/binds, no old mount approval.
+
+    The retained overlay is accepted only for read-only inspection. Neither
+    Compose start nor write admission can consume the historical config.
+    """
+    assert_runtime_identity(config, lock)
+    compatibility = load_signed_module(config, lock, 'update-compatibility.py')
+    docker = replacement_docker_prefix(config)
+    base = base_compose_command(config, upload_receipt=upload)
+    files = [base[i+1] for i, flag in enumerate(base[:-1]) if flag == '-f']
+    active_files = ','.join((*files, old['path']))
+    historic = [*base, '-f', str(historical_overlay)]
+    baseline = json.loads(check_output(config, deps, base + ['config', '--format', 'json']))
+
+    def render(argv, authority):
+        result = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
+        roles = {'db', 'backend', 'frontend', 'ingress'}
+        require(result.get('name') == project and type(result.get('services')) is dict
+                and set(result['services']) in (roles, roles | {'preview-worker'})
+                and normalize_external_compose(compatibility, result, authority) == baseline,
+                'replacement Compose differs from signed deployment')
+        if 'preview-worker' in result['services']:
+            compatibility['without_preview'](result)
+        return result
+
+    historic_model = render(historic, old)
+    runtime = read_runtime_values(config)
+    roles = tuple(historic_model['services'])
+    new_model, new_command = None, None
+    if qualified_new is not None:
+        new_command = compose_command(config, upload_receipt=upload)
+        new_model = render(new_command, qualified_new)
+        require(set(new_model['services']) == set(roles), 'replacement changed the signed roles')
+
+    existing = check_output(config, deps, docker + [
+        'ps', '--all', '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + project,
+    ]).splitlines()
+    require(len(existing) == len(set(existing)) and all(HASH.fullmatch(item) for item in existing),
+            'replacement project has ambiguous local containers')
+    evidence = {}
+    locked_images = dict(zip(('backend', 'frontend'), lock_image_refs(lock)))
+    locked_images['preview-worker'] = locked_images['backend']
+    for role in roles:
+        cid = check_output(config, deps, historic + ['ps', '--all', '-q', role])
+        if role == 'backend' and backend_transition and not cid:
+            continue
+        require(HASH.fullmatch(cid) and cid in existing and cid not in [row['id'] for row in evidence.values()],
+                'replacement role container differs')
+        lines = check_output(config, deps, docker + [
+            'container', 'inspect', '--format',
+            '{{json .Id}}\n{{json .Config.Labels}}\n{{json .Config.Image}}\n{{json .Image}}\n'
+            '{{json .State}}\n{{json .HostConfig.Privileged}}',
+            cid,
+        ]).splitlines()
+        require(len(lines) == 6, 'replacement role inspection is incomplete')
+        found, labels, ref, image, state, privileged = (
+            json.loads(line, object_pairs_hook=unique_upload_json) for line in lines)
+        require(found == cid and type(labels) is dict and type(state) is dict
+                and labels.get('com.docker.compose.project') == project
+                and labels.get('com.docker.compose.service') == role
+                and labels.get('com.docker.compose.oneoff') == 'False'
+                and labels.get('com.docker.compose.project.working_dir') == config['compose_project_dir']
+                and labels.get('com.docker.compose.project.config_files') == active_files
+                and privileged is False,
+                'replacement role authority differs')
+        actual_hash = labels.get('com.docker.compose.config-hash')
+        expect_hash = check_output(config, deps, historic + ['config', '--hash', role]).split()
+        service = historic_model['services'][role]
+        identity = 'original'
+        if role == 'backend' and new_model is not None:
+            current_hash = check_output(config, deps, new_command + ['config', '--hash', role]).split()
+            if current_hash == [role, actual_hash]:
+                expect_hash = current_hash
+                service = new_model['services'][role]
+                identity = 'replacement'
+        require(type(actual_hash) is str and HASH.fullmatch(actual_hash) and expect_hash == [role, actual_hash]
+                and type(ref) is str and ref == service['image']
+                and re.fullmatch(r'[A-Za-z0-9./:_-]+@sha256:[a-f0-9]{64}', ref)
+                and service.get('platform') == 'linux/amd64'
+                and locked_images.get(role, ref) == ref and type(image) is str
+                and re.fullmatch(r'sha256:[a-f0-9]{64}', image),
+                'replacement role image or config is not signed')
+        require(check_output(config, deps, docker + [
+            'image', 'inspect', '--format', '{{.Id}} {{.Os}}/{{.Architecture}}', ref,
+        ]) == image + ' linux/amd64', 'replacement local image differs')
+        verify_recovery_mounts(config, deps, docker, role, cid, service, runtime)
+        verify_upload_container_env(config, deps, docker, role, cid, service)
+        running = state.get('Status') == 'running' and state.get('Running') is True
+        held = (state.get('Status') in ('created', 'exited') and state.get('Running') is False
+                and type(state.get('Pid')) is int and state['Pid'] == 0)
+        require(state.get('Paused') is False and state.get('Dead') is False
+                and (role != 'db' or (running and (state.get('Health') or {}).get('Status') == 'healthy'
+                                     and state.get('Restarting') is False))
+                and (role == 'db' or not stopped or (held and state.get('Restarting') is False)),
+                'replacement application writers are not stopped or database is unavailable')
+        if role == 'backend' and identity == 'replacement' and stopped:
+            require(verify_ssd_forward_service_state(config, deps, docker, cid, 'backend',
+                                                     allow_prepared_restart=True) in ('created', 'created-armed'),
+                    'replacement backend is not the never-started signed candidate')
+        evidence[role] = {'id': cid, 'image': image, 'hash': actual_hash,
+                          'identity': identity, 'held': held, 'running': running}
+    require(set(existing) == {row['id'] for row in evidence.values()}
+            and check_output(config, deps, docker + [
+                'ps', '--all', '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + project,
+            ]).splitlines() == existing, 'replacement project has unexpected or changed containers')
+    return evidence
+
+
+def replacement_no_other_writers(config, deps, *, database, roots):
+    """Refuse writable external/storage mounts held by any other container."""
+    docker = replacement_docker_prefix(config)
+    command = docker + ['ps', '--quiet', '--no-trunc']
+    ids = check_output(config, deps, command).splitlines()
+    require(database in ids and len(ids) == len(set(ids)) and all(HASH.fullmatch(cid) for cid in ids),
+            'replacement running Docker inventory is ambiguous')
+    protected = {}
+    for path in roots:
+        require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
+                'replacement protected writer root changed')
+        info = path.stat()
+        protected[path] = (info.st_dev, info.st_ino)
+    for cid in ids:
+        if cid == database:
+            continue
+        lines = check_output(config, deps, docker + [
+            'container', 'inspect', '--format',
+            '{{json .Id}}\n{{json .Mounts}}\n{{json .HostConfig.Privileged}}\n{{json .HostConfig.Devices}}',
+            cid,
+        ]).splitlines()
+        require(len(lines) == 4, 'replacement cannot qualify another container')
+        found, mounts, privileged, devices = (json.loads(item) for item in lines)
+        require(found == cid and type(mounts) is list and privileged is False and devices in (None, []),
+                'replacement cannot exclude another container as a writer')
+        for mount in mounts:
+            require(type(mount) is dict and type(mount.get('RW')) is bool,
+                    'replacement daemon container mount access unknown')
+            if not mount['RW'] or mount.get('Type') == 'tmpfs':
+                continue
+            require(mount.get('Type') in ('bind', 'volume') and type(mount.get('Source')) is str
+                    and mount['Source'].startswith('/'), 'replacement unsupported writable Docker mount')
+            path = Path(mount['Source']).resolve(strict=True)
+            selected = path.stat()
+            ancestors = {(info.st_dev, info.st_ino) for item in path.parents for info in (item.stat(),)}
+            require(not any(
+                path == root or path in root.parents or root in path.parents
+                or selected.st_dev == identity[0] or identity in ancestors
+                for root, identity in protected.items()
+            ), 'replacement found another writable Docker mount on protected storage')
+    require(check_output(config, deps, command).splitlines() == ids,
+            'replacement running Docker inventory changed')
+
+
+def replacement_boot_id():
+    value = Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    require(re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value),
+            'replacement Linux boot identity unavailable')
+    return value
+
+
+def replacement_marker_state(marker, claimant, operation):
+    """Authenticate canonical marker inode and owned provisional hardlink."""
+    found = []
+    tag = 'user.homecloud.replacement-operation'
+    for path in (marker, claimant):
+        if not os.path.lexists(path):
+            continue
+        before = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            require(os.path.samestat(info, before) and stat.S_ISREG(info.st_mode)
+                    and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (ROOT_UID, ROOT_GID, 0o600)
+                    and info.st_nlink in (1, 2) and os.listxattr(fd) == [tag]
+                    and os.getxattr(fd, tag) == operation.encode('ascii')
+                    and os.pread(fd, 128, 0) == b'homecloud-maintenance-v1\n'
+                    and os.path.samestat(info, path.lstat()),
+                    'replacement maintenance inode belongs to another operation')
+            found.append((path, info.st_dev, info.st_ino, info.st_nlink))
+        finally:
+            os.close(fd)
+    require(not found or (all(item[1:3] == found[0][1:3] for item in found)
+                          and all(item[3] == len(found) for item in found)),
+            'replacement maintenance marker has an unowned alias')
+    return found
+
+
+def acquire_replacement_marker(marker, claimant, operation):
+    found = replacement_marker_state(marker, claimant, operation)
+    if not found:
+        replacement_publish_exclusive(claimant, b'homecloud-maintenance-v1\n', operation=operation)
+        found = replacement_marker_state(marker, claimant, operation)
+    if marker not in [entry[0] for entry in found]:
+        os.link(claimant, marker, follow_symlinks=False)
+        fsync_dir(marker.parent)
+        found = replacement_marker_state(marker, claimant, operation)
+    if claimant in [entry[0] for entry in found]:
+        claimant.unlink()
+        fsync_dir(claimant.parent)
+    found = replacement_marker_state(marker, claimant, operation)
+    require(len(found) == 1 and found[0][0] == marker, 'replacement maintenance not established')
+    return list(found[0][1:3])
+
+
+def check_replacement_foreign_state(directory):
+    replacement_private_dir(directory, 0o711)
+    require(not any(name in ('restore.pending.json', 'postgres-transition.pending.json')
+                    or name.startswith('restore-migration.') for name in os.listdir(directory))
+            and not journal_exists() and not os.path.lexists(checkpoint_intent())
+            and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json')
+            and not os.path.lexists(BASE_DIR / 'status' / 'archiving.json'),
+            'another maintenance operation prevents replacement')
+    status = BASE_DIR / 'status' / 'current.json'
+    if os.path.lexists(status):
+        receipt = read_json_root(status, 0o640, GID, 4096)
+        require(receipt.get('status') in ('INSTALLED', 'STOP'), 'unfinished update prevents replacement')
+
+
+class SignedExternalReplacement:
+    """Installed signed replacement operation; an archive supplies bytes only."""
+
+    def __init__(self, config, deps, key, installed, signed, project, runtime_hash, locks, modules,
+                 generation, source_key):
+        self.config, self.deps, self.key, self.lock, self.signed = config, deps, key, installed, signed
+        self.project, self.runtime_hash, self.locks = project, runtime_hash, locks
+        self.root, self.state = CONFIG_PATH.parent, CONFIG_PATH.parent / 'maintenance'
+        self.plan_dir = self.root / 'replacement-plans' / source_key
+        self.source_key, self.generation = source_key, generation
+        self.channel = active_channel(config)
+        self.preflight = load_signed_module(config, installed, 'preflight.py', directory='deploy/linux')
+        self.compatibility = load_signed_module(config, installed, 'update-compatibility.py')
+        self.storage, self.restore = modules['recovery_storage'], modules['restore_storage']
+        self.backup, self.reconcile, self.recovery = modules['backup_production'], modules['reconcile'], modules['recovery_config']
+        self.limits = self.restore.EXTERNAL_BYTES_LIMITS
+        require_clean_ssd_baseline(config, installed, self.compatibility)
+        self.plan_anchor = replacement_private_dir(self.plan_dir)
+        self.approved_paths = {
+            'request': self.plan_dir / 'request.json',
+            'old_profile': self.plan_dir / 'previous-profile.json',
+            'old_overlay': self.plan_dir / 'previous-overlay.json',
+            'desired_profile': self.plan_dir / 'desired-profile.json',
+            'source_receipt': self.root / 'recovery-verified' / 'sources' / source_key / (generation + '.json'),
+            'policy': self.root / 'recovery-policy.env',
+            'fstab': Path('/etc/fstab'),
+        }
+        self.approved = {name: self.read_input(name) for name in self.approved_paths}
+        self.request = parse_replacement_request(
+            self.approved['request'], channel=self.channel, project=project,
+            manifest_sha256=installed['manifest_sha256'], runtime_sha256=runtime_hash,
+            generation=generation, source_key=source_key)
+        self.operation = replacement_sha(self.approved['request'])
+        require(all(replacement_sha(self.approved[name]) == self.request[name + '_sha256']
+                    for name in ('old_profile', 'old_overlay', 'desired_profile', 'source_receipt')),
+                'replacement selected input hashes differ')
+        original, _writers, registry = self.preflight['_ext_parse_profile'](self.approved['old_profile'])
+        require(source_key in original, 'replacement old source is not enrolled')
+        self.old_authority = self.backup.ordinary_external_source_authority(
+            original[source_key], qualify_identity=self.preflight['_ext_identity'])
+        self.plan = self.preflight['plan_external_recovery_replacement'](
+            self.approved['old_profile'], self.approved['desired_profile'], key=source_key,
+            expected_old_profile_sha256=self.request['old_profile_sha256'],
+            expected_original_source_sha256=self.old_authority,
+        )
+        self.reference = self.backup.parse_ordinary_source_receipt(
+            self.approved['source_receipt'], channel=self.channel, project=project, source_key=source_key,
+            generation=generation, source_authority=self.old_authority, limits=self.limits)
+        new = self.plan['new_source']
+        verify_replacement_fstab(self.approved['fstab'], source_key, new['filesystemUuid'], new['filesystemType'])
+        self.upload = read_upload_lifecycle_contract(config, installed)
+        require(self.upload['mode'] == 'on', 'replacement requires signed SSD ON')
+        self.inventory = read_upload_lifecycle_inventory()[1]
+        self.historic = replacement_old_binding(self.root, self.request, self.approved['old_overlay'], self.upload)
+        self.policy = self.recovery.parse_user_backup_policy(self.approved['policy'], ordinary_ssd=True)
+        self.stage = REPLACEMENT_STAGE_BASE / source_key
+        self.final = REPLACEMENT_FINAL_BASE / source_key
+        self.extent = {'version': 1, 'role': 'replacement', 'path': str(self.stage),
+                       'source_key': source_key, 'source_authority': self.old_authority, 'identity': new}
+        self.system_paths = tuple(dict.fromkeys((
+            Path(config['compose_project_dir']), self.root, BASE_DIR,
+            *(Path(record[field]) for name in ('ssd', 'hdd', 'upload') for record in [self.inventory[name]]
+              for field in ('mount', 'data') if field in record),
+        )))
+        self.protected = (
+            *self.system_paths, *(REPLACEMENT_FINAL_BASE / name for name in original if name != source_key),
+            *((Path('/mnt/homecloud-guest-registry'),) if registry is not None else ()),
+        )
+        self.protected_uuids = {
+            row['filesystemUuid'] for row in original.values()
+        } | {
+            self.inventory[name]['uuid'].lower() for name in ('ssd', 'hdd', 'upload')
+        } | ({registry['filesystemUuid']} if registry is not None else set())
+        paths = self.policy
+        self.offsite_root = paths['BACKUP_OFFSITE_MOUNT']
+        self.keys = tuple(Path(paths[name]) for name in ('BACKUP_AGE_RECIPIENTS_FILE', 'BACKUP_AGE_IDENTITY_FILE'))
+        local, offsite_mount = Path(paths['BACKUP_PRODUCTION_DIR']), Path(self.offsite_root)
+        def overlaps(left, right):
+            return left == right or left in right.parents or right in left.parents
+        # Exact same policy shape as ordinary SSD backup. Source approval
+        # does not authorize either staging keys or plaintext below app data.
+        require(not overlaps(local, offsite_mount)
+                and not any(overlaps(outer, inner) for outer in (local, offsite_mount) for inner in self.protected
+                            if inner != Path('/'))
+                and self.keys[0] != self.keys[1]
+                and not any(overlaps(path, protected) for path in self.keys
+                            for protected in (local, offsite_mount, Path(config['compose_project_dir']),
+                                              BASE_DIR, *(Path(self.inventory[role]['data']) for role in (
+                                                  'ssd','hdd','upload')))),
+                'replacement local/offsite or key roots overlap protected data')
+        self.offsite_data = (local, offsite_mount, *(key.parent for key in self.keys))
+        self.qualification = self.protected + self.offsite_data
+        for path in (self.stage, self.final, *self.offsite_data, *self.keys):
+            require(path.is_absolute() and path != Path('/') and path.resolve(strict=True) == path,
+                    'replacement physical path is not canonical')
+        self.physical = self.observe_system_disks()
+        self.offsite = self.observe_offsite()
+        self.marker = self.state / 'maintenance.inhibit'
+        self.claimant = self.plan_dir / ('marker-' + self.request['attempt'])
+        self.journal = ReplacementJournal(self.state / REPLACEMENT_PENDING,
+                                          self.plan_dir / ('receipt-' + self.request['attempt'] + '.json'),
+                                          self.operation, self.prove_signed)
+        self.stack = ExitStack()
+        self.payload = None
+        self.binding = None
+        self.expected_new = None
+        self.mount_state = None
+        self.fences = None
+        self.progress = 'ADMISSION'
+
+    def read_input(self, name):
+        path = self.approved_paths[name]
+        verify_deployment_parents(path)
+        return read_upload_config_bytes(path, 0o644 if name == 'fstab' else 0o600, 65536)
+
+    def prove_signed(self):
+        verify_ssd_rollback_locks(self.locks)
+        check_replacement_foreign_state(self.state)
+        require(load_config() == self.config and load_public_key() == self.key
+                and active_channel(self.config) == self.channel
+                and verify_recovery_runtime(self.config, self.key, signed_updates=True)
+                    == (self.project, self.runtime_hash)
+                and verify_local_deployment(self.config, self.deps, self.key) == (self.lock, self.signed)
+                and read_installed_lock() == (self.lock, self.signed)
+                and read_upload_lifecycle_contract(self.config, self.lock) == self.upload
+                and read_upload_lifecycle_inventory()[1] == self.inventory,
+                'replacement signed authority changed')
+        require_bound_runtime_launcher(self.config, self.lock)
+        require(replacement_private_dir(self.plan_dir) == self.plan_anchor
+                and all(self.read_input(name) == raw for name, raw in self.approved.items()),
+                'replacement operator approval changed')
+        require(os.stat('/proc/self/ns/mnt').st_ino == os.stat('/proc/1/ns/mnt').st_ino,
+                'replacement must run in the host mount namespace')
+
+    def observe_system_disks(self):
+        physical = self.storage.qualify_upload_physical(self.inventory, self.preflight)
+        runtime = read_runtime_values(self.config)
+        coupled = {'db': ('ssd', 'SSD_DB_DIR', self.inventory['postgres_uid'], self.inventory['postgres_gid']),
+                   'backend': ('hdd', 'HDD_STORAGE_DIR', 1001, 65533)}
+        result = {}
+        for role, (inventory_name, label, uid, gid) in coupled.items():
+            disk = self.inventory[inventory_name]
+            require(disk['data'] == runtime[label], 'replacement internal bind differs from signed runtime')
+            self.preflight['check_disk'](disk, role)
+            self.preflight['check_data_directory'](disk['data'], disk, uid, gid)
+            self.preflight['check_gate_files'](role, disk, uid, gid, str(self.root),
+                **({'upload_uuid': self.inventory['upload']['uuid']} if role == 'backend' else {}))
+            data = Path(disk['data'])
+            device = self.storage.ordinary_path_device(data)
+            fd = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                require(os.path.samestat(info, data.lstat()) and info.st_dev == device
+                        and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (uid, gid, 0o700),
+                        'replacement protected directory changed')
+                birth = self.preflight['_ext_birthday_ns'](self.preflight['_ext_command'](
+                    ['/usr/bin/stat', '-L', '--format', '%w', '--', f'/proc/self/fd/{fd}'], pass_fds=(fd,)))
+                require(birth > 0 and os.path.samestat(info, data.lstat()),
+                        'replacement protected directory lacks stable identity')
+                result[role] = [device, info.st_ino, birth]
+            finally:
+                os.close(fd)
+        return {**result, 'upload': physical}
+
+    def observe_offsite(self):
+        paths = self.policy
+        return self.storage.qualify_ordinary_offsite(
+            Path(paths['BACKUP_PRODUCTION_DIR']), Path(paths['BACKUP_OFFSITE_DIR']), Path(self.offsite_root),
+            paths['BACKUP_OFFSITE_FILESYSTEM_UUID'], self.protected, self.preflight,
+            data_paths=[Path(self.inventory[role]['data']) for role in ('ssd', 'hdd', 'upload')],
+            key_paths=self.keys, writable=False,
+        )
+
+    def prove_disjoint(self, fd):
+        old = self.plan['old_source']['filesystemUuid']
+        mapping = self.preflight['_ext_uuid_devices']()
+        current = self.plan['new_source']['filesystemUuid']
+        device = os.fstat(fd).st_dev
+        require(not mapping.get(old) and mapping.get(current) == {device}
+                and device not in set().union(*(mapping.get(uuid, set()) for uuid in self.protected_uuids)),
+                'old source is still present or replacement block identity is ambiguous')
+        protected_devices = {self.storage.ordinary_path_device(path) for path in self.qualification}
+        require(device not in protected_devices and self.storage.ordinary_block_roots(device).isdisjoint(
+            set().union(*(self.storage.ordinary_block_roots(value) for value in protected_devices))),
+            'replacement shares a physical backing device with protected data')
+
+    def open_payload(self):
+        paths, off = self.policy, self.offsite
+        require(paths['BACKUP_OFFSITE_FILESYSTEM_UUID'] not in self.protected_uuids,
+                'replacement offsite UUID aliases protected data')
+        remote, remote_pin = self.backup.open_ordinary_inspection_root(
+            self.stack, paths['BACKUP_OFFSITE_DIR'], off['offsite_identity'])
+        workspace, workspace_pin = self.backup.open_ordinary_inspection_root(
+            self.stack, paths['BACKUP_PRODUCTION_DIR'], off['local_identity'])
+        key, key_pin = self.backup.open_ordinary_inspection_key(self.stack, self.keys[1])
+
+        def check_remote(fd):
+            remote_pin(fd)
+            key_pin()
+
+        ref = self.reference['ref']
+        cipher, initial_pin = self.backup.open_ordinary_archive_file(
+            self.stack, remote, ('external-v1', self.source_key, self.generation, 'source.age'),
+            revalidate_root=check_remote,
+        )
+        signature = self.backup.external_payload_fd_signature(os.fstat(cipher))
+
+        def stable_cipher(fd):
+            initial_pin(fd)
+            require(fd == cipher and self.backup.external_payload_fd_signature(os.fstat(cipher)) == signature,
+                    'replacement encrypted source changed')
+        self.payload = {
+            'remote': remote, 'workspace': workspace, 'key': key, 'cipher': cipher, 'cipher_pin': stable_cipher,
+            'remote_pin': check_remote, 'workspace_pin': workspace_pin,
+        }
+
+    def source_manifest(self):
+        a = self.payload
+        return self.backup.verify_external_generation_bytes(
+            a['cipher'], expected_ref=self.reference['ref'], identity_file=a['key'],
+            revalidate_cipher=a['cipher_pin'], limits=self.limits)
+
+    def source_keywords(self):
+        return {'protected_paths': self.qualification, 'protected_uuids': self.protected_uuids}
+
+    def prospective(self, fd, verify):
+        verify(fd)
+        self.prove_disjoint(fd)
+        intended = self.preflight['qualify_external_replacement_prospective'](
+            self.approved_paths['desired_profile'], old_profile=self.approved['old_profile'],
+            desired_profile=self.approved['desired_profile'], old_binding=self.historic, plan=self.plan,
+            expected_original_source_sha256=self.old_authority, approval=self.extent,
+            target_fd=fd, revalidate_target=verify, protected_paths=self.system_paths,
+        )
+        verify(fd)
+        return intended
+
+    def final_binding(self):
+        result = self.preflight['qualify_external_profile'](
+            self.approved_paths['desired_profile'], protected_paths=self.system_paths)
+        raw = replacement_bytes(result)
+        profile = self.request['desired_profile_sha256']
+        digest = replacement_sha(raw)
+        authority = replacement_sha(canonical({'profile_sha256': profile, 'overlay_sha256': digest}).encode())
+        return {'path': self.historic['path'], 'sha256': digest, 'authority_sha256': authority,
+                'backend': result['services']['backend'], 'payload': raw, 'ssd': self.upload}
+
+    def mounted_final(self):
+        current = self.preflight['_ext_mountinfo']()
+        selected = str(self.final)
+        return any(self.preflight['_ext_decode'](line.split(' - ', 1)[0].split()[4]) == selected
+                   for line in current.splitlines())
+
+    def stage_descriptor(self, fd):
+        info = os.fstat(fd)
+        inode = info.st_ino if info.st_ino < 2**63 else info.st_ino - 2**64
+        return {'device': str(info.st_dev), 'inode': str(inode), 'mount_id': self.restore.external_mount_id(fd)}
+
+    @contextmanager
+    def open_target(self, phase, *, initial=False):
+        if initial:
+            require(not self.mounted_final(), 'replacement requires a vacant old canonical mount path')
+            with self.preflight['qualify_external_recovery_extent'](self.extent, **self.source_keywords()) as target:
+                self.prove_disjoint(target[0])
+                # Empty/admission role additionally requires product ownership.
+                self.preflight['_ext_move_backend_root'](target[0])
+                yield (*target, False)
+            return
+        final = self.mounted_final()
+        args = self.binding
+        require(args is not None, 'replacement mounted resume requires a durable plan')
+        helper = ('reopen_external_replacement_final_mount' if final else
+                  'reopen_external_replacement_staging_mount')
+        owned = self.journal.load()
+        epoch = owned['mount_epochs'][-1]
+
+        def approve(observed):
+            self.prove_signed()
+            journal = self.journal.load()
+            require(observed['phase'] == phase and observed['recorded_boot_id'] == epoch['boot_id']
+                    and observed['recorded_descriptor'] == epoch['descriptor']
+                    and observed['approval'] == self.extent
+                    and journal['binding'] == args and journal['history'][-1]['phase'] == phase
+                    and journal['mount_epochs'][-1] == epoch,
+                    'replacement physical reopening lacks exact durable authority')
+            return True
+
+        with self.preflight[helper](
+                self.extent, recorded_descriptor=epoch['descriptor'], recorded_boot_id=epoch['boot_id'],
+                phase=phase, revalidate_resume=approve, **self.source_keywords()) as (fd, prove):
+            self.prove_disjoint(fd)
+            reopened = prove()
+            current = {'boot_id': reopened['boot_id'], 'descriptor': reopened['new_descriptor']}
+            if current == epoch:
+                def check(observed):
+                    require(observed == fd, 'replacement reopened descriptor differs')
+                    prove()
+                check(fd)
+                yield fd, check, final
+                return
+            # The native adapter already independently proved the same UUID,
+            # filesystem root/inode/birthtime/device and actual new kernel boot.
+            # Bind that boot's mount ID before admitting any effect; repeated
+            # remount on this same new boot must not inherit the initial approval.
+            self.journal.record_mount_epoch(phase, epoch, current)
+        with self.open_target(phase) as target:
+            yield target
+
+    def approval_pair(self):
+        active_profile = read_upload_config_bytes(self.root / EXTERNAL_PROFILE_NAME, 0o600, 16384)
+        active_overlay = read_upload_config_bytes(self.root / EXTERNAL_OVERLAY_NAME, 0o600, 32768)
+        pair = replacement_sha(active_profile), replacement_sha(active_overlay)
+        possible = (
+            (self.request['old_profile_sha256'], self.request['old_overlay_sha256']),
+            (self.request['desired_profile_sha256'], self.request['old_overlay_sha256']),
+            (self.request['desired_profile_sha256'], self.binding['new_overlay_sha256']),
+        )
+        require(pair in possible, 'replacement current profile/overlay cannot be reconciled')
+        return possible.index(pair)
+
+    def observe_roles(self, *, new=False, transition=False, stopped=False):
+        return replacement_runtime_inventory(
+            self.config, self.deps, self.lock, self.project, self.upload, self.historic,
+            self.approved_paths['old_overlay'], qualified_new=self.expected_new if new else None,
+            backend_transition=transition, stopped=stopped)
+
+    def initial_binding(self):
+        self.prove_signed()
+        require(not os.path.lexists(self.marker) and not os.path.lexists(self.claimant)
+                and not os.path.lexists(self.root / EXTERNAL_PENDING_NAME),
+                'replacement requires a vacant maintenance area and no ordinary profile enrollment')
+        require(read_upload_config_bytes(self.root / EXTERNAL_PROFILE_NAME, 0o600, 16384) == self.approved['old_profile']
+                and read_upload_config_bytes(self.root / EXTERNAL_OVERLAY_NAME, 0o600, 32768) == self.approved['old_overlay'],
+                'replacement approval is not the active historical profile')
+        with self.open_target('ARMED', initial=True) as (fd, check, _):
+            desired = self.prospective(fd, check)
+            target = self.stage_descriptor(fd)
+            with self.preflight['pin_native_external_replacement_mount_move'](
+                    self.extent, fd, revalidate_target=check, **self.source_keywords(),
+                    revalidate_move_authority=lambda: False):
+                pass
+        roles = self.observe_roles()
+        replacement_applied_history(self.config, self.deps, self.compatibility, self.lock,
+                                    self.upload, roles['db']['id'])
+        replacement_pending_proof(self.config, self.deps, self.lock, self.storage.UPLOAD_PENDING_SCHEMA,
+                                  roles['db']['id'])
+        # Verify the authentic complete ciphertext/index before stopping any service.
+        self.manifest = self.source_manifest()
+        self.prove_signed()
+        return {'boot_id': replacement_boot_id(), 'target': target,
+                'new_overlay_sha256': desired['sha256'], 'new_authority_sha256': desired['authority_sha256'],
+                'disk_sha256': replacement_sha(replacement_bytes(self.physical)),
+                'role_ids': {role: row['id'] for role, row in roles.items()}}
+
+    def verify_binding(self, phase):
+        a = self.binding
+        require(type(a) is dict and set(a) == {'boot_id', 'target', 'new_overlay_sha256', 'new_authority_sha256',
+                                               'disk_sha256', 'role_ids'}
+                and all(type(a[name]) is str and HASH.fullmatch(a[name]) for name in (
+                    'new_overlay_sha256', 'new_authority_sha256', 'disk_sha256'))
+                and type(a['target']) is dict and type(a['role_ids']) is dict
+                and {'db','backend','frontend','ingress'}.issubset(a['role_ids'])
+                and set(a['role_ids']) <= {'db','backend','frontend','ingress','preview-worker'}
+                and all(type(cid) is str and HASH.fullmatch(cid) for cid in a['role_ids'].values())
+                and len(set(a['role_ids'].values())) == len(a['role_ids'])
+                and a['disk_sha256'] == replacement_sha(replacement_bytes(self.observe_system_disks()))
+                and not os.path.lexists(self.root / EXTERNAL_PENDING_NAME),
+                'replacement durable scope or protected disks changed')
+        if phase == 'ARMED':
+            with self.open_target(phase, initial=True) as (fd, check, _):
+                epoch = self.journal.load()['mount_epochs'][-1]
+                observed = {'boot_id': replacement_boot_id(), 'descriptor': self.stage_descriptor(fd)}
+                require(observed['descriptor']['device'] == epoch['descriptor']['device']
+                        and observed['descriptor']['inode'] == epoch['descriptor']['inode']
+                        and (observed['boot_id'] != epoch['boot_id'] or observed == epoch),
+                        'armed replacement must retain the original empty staging extent')
+                desired = self.prospective(fd, check)
+                if observed != epoch:
+                    self.journal.record_mount_epoch(phase, epoch, observed)
+                with self.preflight['pin_native_external_replacement_mount_move'](
+                        self.extent, fd, revalidate_target=check, **self.source_keywords(),
+                        revalidate_move_authority=lambda: False):
+                    # Read-only native readiness: vacant target and private boundaries.
+                    pass
+        else:
+            with self.open_target(phase) as (fd, check, final):
+                desired = self.final_binding() if final else self.prospective(fd, check)
+                check(fd)
+                self.prove_disjoint(fd)
+        require((desired['sha256'], desired['authority_sha256']) == (
+            a['new_overlay_sha256'], a['new_authority_sha256']), 'replacement next signed derived binding changed')
+        self.expected_new = desired
+
+    def marker_proof(self, expected, *, may_clear=False):
+        found = replacement_marker_state(self.marker, self.claimant, self.operation)
+        if not found and may_clear:
+            return False
+        require(len(found) == 1 and found[0][0] == self.marker
+                and list(found[0][1:3]) == expected, 'replacement lost its owned writer inhibitor')
+        return True
+
+    def prove_roles(self, phase, proofs, *, strict_stopped):
+        pair = self.approval_pair()
+        new = pair == 2
+        replacement_backend = REPLACEMENT_PHASES.index(phase) >= REPLACEMENT_PHASES.index('PREPARING_START')
+        roles = self.observe_roles(new=new, transition=replacement_backend, stopped=strict_stopped)
+        wanted = self.binding['role_ids']
+        require(all((role == 'backend' and replacement_backend) or roles.get(role, {}).get('id') == cid
+                    for role, cid in wanted.items()),
+                'replacement signed daemon service identities changed')
+        if replacement_backend:
+            current = roles.get('backend')
+            if current is not None:
+                require(current['id'] == wanted['backend'] or current['identity'] == 'replacement',
+                        'replacement found unauthorized backend incarnation')
+        if 'START_READY' in proofs:
+            require(roles.get('backend', {}).get('id') == proofs['START_READY'].get('backend_id')
+                    and roles['backend']['identity'] == 'replacement',
+                    'replacement prepared backend changed')
+        return roles
+
+    def verify(self, phase, proofs):
+        self.progress = phase
+        self.prove_signed()
+        self.verify_binding(phase)
+        require(self.observe_offsite() == self.offsite, 'replacement offsite authority changed')
+        pair = self.approval_pair()
+        index = REPLACEMENT_PHASES.index(phase)
+        if index < REPLACEMENT_PHASES.index('PUBLISHING'):
+            require(pair == 0, 'replacement profile changed before authorized publication')
+        elif index > REPLACEMENT_PHASES.index('PUBLISHING'):
+            require(pair == 2, 'replacement active profile does not match the final verified source')
+        if phase == 'ARMED':
+            replacement_marker_state(self.marker, self.claimant, self.operation)
+            self.prove_roles(phase, proofs, strict_stopped=False)
+        else:
+            expected = proofs['FENCED'].get('marker')
+            require(type(expected) is list and len(expected) == 2
+                    and all(type(item) is int and item > 0 for item in expected), 'replacement has no durable writer fence')
+            clear = phase in ('ACTIVATION_AUTHORIZED', 'ACTIVE', 'COMPLETE')
+            if clear:
+                require(proofs.get('ACTIVATION_AUTHORIZED') == {
+                    'backend_id': proofs['START_READY']['backend_id'],
+                    'index_sha256': self.reference['ref']['index_sha256'],
+                    'source_receipt_sha256': self.request['source_receipt_sha256'],
+                }, 'replacement lacks durable final byte/startup authorization')
+            owned = self.marker_proof(expected, may_clear=clear)
+            require(phase not in ('ACTIVE', 'COMPLETE') or not owned,
+                    'replacement activation inconsistent with durable inhibitor')
+            self.prove_roles(phase, proofs, strict_stopped=owned)
+
+    def stop_writers(self):
+        phase, proofs = self.journal.read()
+        require(phase == 'ARMED', 'replacement writer stop requested after fencing')
+        self.verify(phase, proofs)
+        known = self.binding['role_ids']
+        database = known['db']
+        factory = lambda deadline: SSDDrainPostgresSession(
+            replacement_psql(self.config, database), compose_env(self.config), deadline, external=True)
+
+        def prove_drain():
+            self.prove_signed()
+            require(self.approval_pair() == 0, 'original authority changed during replacement drain')
+            self.prove_roles(phase, proofs, strict_stopped=False)
+
+        with ssd_update_drain(factory, prove_drain, timeout=120) as confirm_drain:
+            marker = acquire_replacement_marker(self.marker, self.claimant, self.operation)
+            self.marker_proof(marker)
+            # Fixed exact IDs; no Compose actions read from historical approval.
+            for role in ('ingress', 'frontend', 'preview-worker', 'backend'):
+                if role in known:
+                    check_output(self.config, self.deps, replacement_docker_prefix(self.config) + [
+                        'stop', '--time', '20', known[role],
+                    ], timeout=25)
+            self.prove_roles(phase, proofs, strict_stopped=True)
+            confirm_drain()
+            replacement_pending_proof(self.config, self.deps, self.lock, self.storage.UPLOAD_PENDING_SCHEMA, database)
+            self.marker_proof(marker)
+        return {'marker': marker}
+
+    def acquire_fences(self):
+        if self.fences is not None:
+            return
+        physical = self.physical
+        paths = (Path(self.inventory['hdd']['data']), Path(self.inventory['upload']['data']))
+        signatures = (physical['backend'], physical['upload']['workspace_identity'])
+        held = ExitStack()
+        try:
+            proofs = []
+            for root, expected in zip(paths, signatures):
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                held.callback(os.close, fd)
+                info = os.fstat(fd)
+                mount = self.restore.external_mount_id(fd)
+                require([info.st_dev, info.st_ino] == list(expected[:2]), 'replacement writer lock mount differs')
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                proofs.append((root, fd, mount))
+            require(proofs[0][2] != proofs[1][2], 'replacement writer roots alias')
+            self.fences = held, tuple(proofs)
+            self.check_fences()
+        except BaseException:
+            self.fences = None
+            held.close()
+            raise
+
+    def check_fences(self):
+        require(self.fences is not None, 'replacement writer locks are not held')
+        for root, fd, mount in self.fences[1]:
+            self.storage.verify_upload_workspace_flock(fd, root, mount_id=mount)
+        root, fd, _mount = self.fences[1][1]
+        self.storage.upload_empty_inventory(fd, root, self.physical['upload'])
+
+    def release_fences(self):
+        if self.fences is not None:
+            self.fences[0].close()
+            self.fences = None
+
+    def check_cutover(self, phase, proofs):
+        self.prove_signed()
+        self.marker_proof(proofs['FENCED']['marker'])
+        self.prove_roles(phase, proofs, strict_stopped=True)
+        writer_roots = (
+            Path(self.inventory['hdd']['data']), Path(self.inventory['upload']['data']),
+            *(path for path in self.protected if path.parent == REPLACEMENT_FINAL_BASE
+              or path == Path('/mnt/homecloud-guest-registry')),
+            self.final if self.mounted_final() else self.stage,
+        )
+        replacement_no_other_writers(self.config, self.deps, database=self.binding['role_ids']['db'],
+                                     roots=writer_roots)
+        replacement_pending_proof(self.config, self.deps, self.lock, self.storage.UPLOAD_PENDING_SCHEMA,
+                                  self.binding['role_ids']['db'])
+        self.check_fences()
+
+    def compare_contents(self, fd, check):
+        if not hasattr(self, 'manifest'):
+            self.manifest = self.source_manifest()
+        self.restore.verify_external_snapshot_bytes(fd, self.manifest, revalidate_source=check,
+                                                   limits=self.limits, backend_access=True)
+
+    def pulse_target(self, phase, proofs, fd, verify):
+        deadline = 0
+        target = self.final if self.mounted_final() else self.stage
+        initial = self.stage_descriptor(fd)
+
+        def check(observed):
+            nonlocal deadline
+            require(observed == fd and self.stage_descriptor(fd) == initial
+                    and os.path.samestat(target.lstat(), os.fstat(fd)),
+                    'replacement byte target descriptor changed')
+            self.marker_proof(proofs['FENCED']['marker'])
+            self.verify_kernel_fences()
+            if time.monotonic() >= deadline:
+                verify(fd)
+                self.check_cutover(phase, proofs)
+                self.prove_disjoint(fd)
+                deadline = time.monotonic() + 15
+        check(fd)
+        return check
+
+    def verify_kernel_fences(self):
+        require(self.fences is not None, 'replacement writer locks not held')
+        for root, fd, mount in self.fences[1]:
+            self.storage.verify_upload_workspace_flock(fd, root, mount_id=mount)
+
+    def prepare_backend(self, phase, proofs):
+        self.check_cutover(phase, proofs)
+        roles = self.prove_roles(phase, proofs, strict_stopped=True)
+        if roles.get('backend', {}).get('identity') != 'replacement':
+            command = compose_command(self.config, 'up', '--no-start', '--no-deps', '--force-recreate',
+                                      '--no-build', '--pull', 'never', 'backend', upload_receipt=self.upload)
+            check_output(self.config, self.deps, command, timeout=150)
+        verified = self.prove_roles(phase, proofs, strict_stopped=True)
+        require(verified.get('backend', {}).get('identity') == 'replacement'
+                and verified['backend']['id'] != self.binding['role_ids']['backend'],
+                'replacement did not create an exact never-started backend')
+        cid = verified['backend']['id']
+        docker = replacement_docker_prefix(self.config)
+        check_output(self.config, self.deps, docker + ['update', '--restart=no', cid])
+        require(verify_ssd_forward_service_state(self.config, self.deps, docker, cid, 'backend') == 'created',
+                'replacement backend must remain stopped across a daemon restart')
+        return cid
+
+    def post_activation(self, proofs):
+        desired = self.expected_new
+        require(qualified_external_compose(self.config, self.lock) == desired,
+                'replacement active qualified authority changed')
+        observed = qualify_upload_runtime(self.config, self.deps, self.lock, self.project, expected_receipt=self.upload)
+        expected = {**self.binding['role_ids'], 'backend': proofs['START_READY']['backend_id']}
+        require({name: row['container_id'] for name, row in observed['containers'].items()} == expected,
+                'replacement health acknowledgement changed exact services')
+        replacement_applied_history(self.config, self.deps, self.compatibility, self.lock,
+                                    self.upload, expected['db'])
+
+    def verify_before_start(self, phase, proofs):
+        self.acquire_fences()
+        self.check_cutover(phase, proofs)
+        with self.open_target(phase) as (fd, verify, final):
+            require(final, 'replacement source must be in its qualified final mount')
+            self.compare_contents(fd, self.pulse_target(phase, proofs, fd, verify))
+            verify(fd)
+        self.check_cutover(phase, proofs)
+        verify_replacement_fstab(self.read_input('fstab'), self.source_key,
+                                 self.plan['new_source']['filesystemUuid'],
+                                 self.plan['new_source']['filesystemType'])
+        return {'backend_id': proofs['START_READY']['backend_id'],
+                'index_sha256': self.reference['ref']['index_sha256'],
+                'source_receipt_sha256': self.request['source_receipt_sha256']}
+
+    def activate(self, proofs):
+        marker = proofs['FENCED']['marker']
+        cleared_here = self.marker_proof(marker, may_clear=True)
+        if cleared_here:
+            require(self.verify_before_start('ACTIVATION_AUTHORIZED', proofs) == proofs['ACTIVATION_AUTHORIZED'],
+                    'replacement authorized physical activation differs')
+            self.marker_proof(marker)
+            self.marker.unlink()
+            fsync_dir(self.marker.parent)
+        self.release_fences()
+        require(not self.marker_proof(marker, may_clear=True), 'replacement writer inhibitor was not cleared')
+        self.prove_signed()
+        before = self.prove_roles('ACTIVATION_AUTHORIZED', proofs, strict_stopped=False)
+        if not cleared_here and all(role == 'db' or row['held'] for role, row in before.items()):
+            # A prior attempt may have cleared inhibition immediately after
+            # durable authorization, but crashed before a service started.
+            # Re-observe the approved bytes before beginning that startup.
+            with self.open_target('ACTIVATION_AUTHORIZED') as (fd, prove, final):
+                require(final, 'replacement startup requires approved final mount')
+                self.compare_contents(fd, prove)
+                prove(fd)
+            require(self.prove_roles('ACTIVATION_AUTHORIZED', proofs, strict_stopped=False) == before,
+                    'replacement services changed before authorized startup')
+        expected = {**self.binding['role_ids'], 'backend': proofs['START_READY']['backend_id']}
+        docker = replacement_docker_prefix(self.config)
+        for role in ('backend', 'preview-worker', 'frontend', 'ingress'):
+            if role not in expected:
+                continue
+            check_output(self.config, self.deps, docker + ['start', expected[role]], timeout=35)
+            ready = time.monotonic() + 100
+            while check_output(self.config, self.deps, docker + [
+                    'container', 'inspect', '--format', '{{.State.Health.Status}}', expected[role],
+            ], timeout=10) != 'healthy':
+                require(time.monotonic() < ready, 'replacement role did not become healthy in order')
+                time.sleep(2)
+        check_output(self.config, self.deps, docker + ['update', '--restart=unless-stopped', expected['backend']])
+        require(check_output(self.config, self.deps, docker + [
+            'container', 'inspect', '--format', '{{.HostConfig.RestartPolicy.Name}}', expected['backend'],
+        ]) == 'unless-stopped', 'replacement did not restore the signed backend restart policy')
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                self.post_activation(proofs)
+                break
+            except Refusal:
+                require(time.monotonic() < deadline, 'replacement services did not become healthy')
+                time.sleep(2)
+
+    def transition(self, current, target, proofs):
+        self.progress = target
+        if target == 'FENCED':
+            return self.stop_writers()
+        if target == 'ACTIVE':
+            self.activate(proofs)
+            return {'ready': True}
+        if target == 'COMPLETE':
+            self.post_activation(proofs)
+            return {'healthy': True}
+        self.acquire_fences()
+        self.check_cutover(current, proofs)
+        if target in ('COPYING', 'MOVING', 'PUBLISHING', 'QUARANTINING', 'PREPARING_START'):
+            return {'authorized': True}
+        if target == 'VERIFIED_BYTES':
+            with self.open_target(current) as (fd, verify, final):
+                require(not final, 'replacement bytes cannot be initially written at the served path')
+                check = self.pulse_target(current, proofs, fd, verify)
+                with os.scandir(fd) as entries:
+                    empty = next(entries, None) is None
+                if empty:
+                    a = self.payload
+                    self.backup.prepare_ordinary_replacement_bytes(
+                        a['remote'], a['workspace'], fd, approved_source_receipt=self.reference,
+                        identity_file=a['key'], revalidate_offsite=a['remote_pin'],
+                        revalidate_stage=a['workspace_pin'], revalidate_target=check,
+                        limits=self.limits, backend_access=True)
+                # Resume accepts only a fully verified tree. Never erase/retry a partial tree.
+                self.compare_contents(fd, check)
+                return {'source_index_sha256': self.reference['ref']['index_sha256']}
+        if target == 'VERIFIED_MOUNT':
+            with self.open_target(current) as (fd, verify, final):
+                check = self.pulse_target(current, proofs, fd, verify)
+                self.compare_contents(fd, check)
+                if final:
+                    return {'same_root': True}
+                with self.preflight['pin_native_external_replacement_mount_move'](
+                        self.extent, fd, revalidate_target=verify, **self.source_keywords(),
+                        revalidate_move_authority=lambda: self.check_cutover(current, proofs)) as (
+                            retained, move, verify_final):
+                    moved = move()
+                    require(moved == verify_final() or moved == {**verify_final(), 'boot_id': replacement_boot_id()},
+                            'replacement native mount proof changed')
+                    self.prove_disjoint(retained)
+                    def check_final(_fd):
+                        require(_fd == retained, 'replacement final byte proof descriptor changed')
+                        verify_final()
+                    self.compare_contents(retained, self.pulse_target(current, proofs, retained, check_final))
+                    verify_final()
+            return {'same_root': True}
+        if target == 'VERIFIED_PROFILE':
+            with self.open_target(current) as (fd, check, final):
+                require(final, 'replacement publication must use its held final mount')
+                self.compare_contents(fd, self.pulse_target(current, proofs, fd, check))
+                def verify_mount():
+                    check(fd)
+                    self.prove_disjoint(fd)
+                    self.payload['cipher_pin'](self.payload['cipher'])
+                def record(phase, evidence):
+                    path = self.plan_dir / (phase + '-' + self.request['attempt'] + '.json')
+                    raw = replacement_bytes({'operation': self.operation, 'phase': phase, 'evidence': evidence})
+                    if not os.path.lexists(path):
+                        replacement_publish_exclusive(path, raw)
+                    require(read_upload_config_bytes(path, 0o600, 4096) == raw,
+                            'replacement publication evidence differs')
+                binding = self.preflight['publish_external_replacement_authority'](
+                    self.root, old_profile=self.approved['old_profile'], desired_profile=self.approved['desired_profile'],
+                    old_binding=self.historic, expected_new_binding=self.expected_new, plan=self.plan,
+                    expected_original_source_sha256=self.old_authority, operation=self.operation,
+                    protected_paths=self.system_paths, verify_owned_cutover=lambda: self.check_cutover(current, proofs),
+                    verify_final_mount=verify_mount, record_publication=record)
+                require(binding == qualified_external_compose(self.config, self.lock) == self.expected_new,
+                        'replacement live binding differs from the signed observed authority')
+            return {'authority_sha256': binding['authority_sha256']}
+        if target in ('QUARANTINED', 'START_READY'):
+            with self.open_target(current) as (fd, verify, final):
+                require(final, 'replacement database and container changes require the held final mount')
+                verify(fd)
+                self.prove_disjoint(fd)
+                if target == 'START_READY':
+                    evidence = {'backend_id': self.prepare_backend(current, proofs)}
+                else:
+                    database = self.binding['role_ids']['db']
+                    replacement_applied_history(self.config, self.deps, self.compatibility, self.lock, self.upload, database)
+                    sql = self.reconcile.ordinary_replacement_quarantine_sql(
+                        self.source_key, self.request['attempt'], old_source=self.plan['old_source'])
+                    replacement_sql(self.config, self.deps, database, b'BEGIN;\n' + sql.encode('ascii') + b'\nCOMMIT;\n')
+                    evidence = {'old_access_disabled': True, 'guest_registry_rewritten': False}
+                verify(fd)
+                self.prove_disjoint(fd)
+                self.check_cutover(current, proofs)
+                return evidence
+        if target == 'ACTIVATION_AUTHORIZED':
+            return self.verify_before_start(current, proofs)
+        raise Refusal('unknown replacement transition')
+
+    def run(self):
+        with self.stack:
+            self.prove_signed()
+            history = self.journal.load()
+            if history is None:
+                completed = self.journal.load(self.journal.archive)
+                if completed is not None:
+                    require(completed['history'][-1]['phase'] == 'COMPLETE'
+                            and not replacement_marker_state(self.marker, self.claimant, self.operation)
+                            and replacement_sha(read_upload_config_bytes(
+                                self.root / EXTERNAL_PROFILE_NAME, 0o600, 16384)) == self.request['desired_profile_sha256'],
+                            'replacement attempt retained incomplete or no longer active evidence')
+                    self.binding = completed['binding']
+                    self.expected_new = qualified_external_compose(self.config, self.lock)
+                    require(self.expected_new is not None and (self.expected_new['sha256'],
+                            self.expected_new['authority_sha256']) == (self.binding['new_overlay_sha256'],
+                                                                     self.binding['new_authority_sha256']),
+                            'completed replacement no longer names active qualified authority')
+                    proofs = {item['phase']: item['proof'] for item in completed['history']}
+                    self.post_activation(proofs)
+                    return self.result()
+                self.open_payload()
+                self.journal.initialize(self.initial_binding())
+                history = self.journal.load()
+            else:
+                self.open_payload()
+                if history['history'][-1]['phase'] not in ('ACTIVE', 'COMPLETE'):
+                    self.manifest = self.source_manifest()
+            self.binding = history['binding']
+            try:
+                require(advance_replacement_cutover(self.journal, self) == 'COMPLETE',
+                        'replacement completion evidence unavailable')
+                self.journal.complete()
+            finally:
+                self.release_fences()
+        return self.result()
+
+    def result(self):
+        return {'format': 'homecloud-external-replacement-v1', 'channel': self.channel,
+                'project': self.project, 'manifest_sha256': self.lock['manifest_sha256'],
+                'generation': self.generation, 'source_key': self.source_key, 'replaced': True,
+                'external_reindex_required': True, 'guest_registry_rewritten': False}
+
+
+def ordinary_external_replacement(deps, generation, source_key):
+    require(type(generation) is str and REPLACEMENT_GENERATION.fullmatch(generation)
+            and type(source_key) is str and REPLACEMENT_SOURCE_KEY.fullmatch(source_key),
+            'replacement requires a selected verified source generation and source key')
+    require(sys.platform == 'linux' and os.geteuid() == 0
+            and globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
+            'replacement requires the permanent signed root launcher')
+    caps = re.findall(r'^CapEff:\s*([0-9a-fA-F]+)$', Path('/proc/self/status').read_text(), re.MULTILINE)
+    require(os.uname().machine == 'x86_64' and len(caps) == 1 and int(caps[0], 16) & (1 << 21),
+            'replacement requires native Linux amd64 mount authority')
+    locks, controller = None, None
+    try:
+        locks = acquire_operation_locks()
+        verify_ssd_rollback_locks(locks)
+        config = load_config()
+        key = load_public_key()
+        project, runtime_hash = verify_recovery_runtime(config, key, signed_updates=True)
+        lock, signed = verify_local_deployment(config, deps, key)
+        require((lock, signed) == read_installed_lock(), 'replacement must use the exact installed signed generation')
+        require_bound_runtime_launcher(config, lock)
+        with signed_replacement_modules(config, lock) as modules:
+            controller = SignedExternalReplacement(
+                config, deps, key, lock, signed, project, runtime_hash, locks, modules, generation, source_key)
+            return controller.run()
+    except Exception:
+        # Keep release keys, container output, file names and paths out of the
+        # result. The operator gets the closed last attempted journal phase.
+        raise ReplacementStopped('ADMISSION' if controller is None else controller.progress) from None
+    finally:
+        if locks is not None:
+            release_operation_locks(locks)
+
+
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -11340,7 +12490,10 @@ def main(argv=None, deps=None):
     args = parser.parse_args(argv)
 
     if args.mode == 'recovery-replace':
-        print(json.dumps(ordinary_external_replacement(deps, args.generation, args.source_key), sort_keys=True))
+        try:
+            print(json.dumps(ordinary_external_replacement(deps, args.generation, args.source_key), sort_keys=True))
+        except ReplacementStopped as error:
+            sys.exit('STOP: replacement ' + error.stage)
         return
     require(args.source_key is None, 'unexpected additional operation selector')
 

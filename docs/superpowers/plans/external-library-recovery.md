@@ -62,3 +62,35 @@ Use one disposable signed guest per required starting generation, never a perman
 4. Fresh-source cutover remains blocked until there is signed replacement-specific writer inhibition that does not require the dead original mount, and a native proof of transferring the same prepopulated mount into its vacant final approved location. The read-only before/after verifier now retains the original directory description and rejects a reopened alias or a different mount ID. This is not a mount-transfer command and its fixtures simulate the actual MOVE. Do not mount an unknown device in the active profile, treat an old profile as new authority, strip the profile, or silently retry an interrupted journal. Verify exact replacement UID/GID/access as signed deployment dictates, original contents by hash, original guest links denied on the new physical source, and only explicit new enrolment and grants working. If registry custody is lost, old public URLs fail closed.
 5. Interrupt phase boundaries on isolated storage: before DB writes, with DB_IN_FLIGHT, between profile/overlay receipts, and before startup acknowledgement. Assert the exact owned maintenance hold remains after uncertainty, no cross-device writes, and no retry of destructive work or startup on disagreement.
 6. Only after these independent proofs, qualify the normal signed RELEASE UI update from the exact published v1.0.6 baseline and the already-enrolled SSD test path separately. Neither fixture Docker mocks nor the earlier signed TEST default-profile update proves this scenario. Do not advise updating the production installation until the signed release, complete recovery and UI evidence all pass.
+
+## Signed replacement implementation and remaining acceptance
+
+- [x] Add an exact installed-signed root recovery command with independent
+  historical/desired/ciphertext input pins, physical and persistence checks,
+  both operation locks, real SQL drain and an exact owned writer marker.
+- [x] Admit only a detached original and an independently qualified empty
+  replacement. Compare the exact verified byte manifest before and after the
+  descriptor-only native MOVE. Preserve the journal and all unrelated grants.
+- [x] Add forward-only idempotent journal recovery: refuse an unresolved partial
+  byte copy, finish only proven exact publication states, durably authorize
+  activation before releasing the marker, and check signed service health in
+  dependency order. A genuine new boot records its mount ID once; same-boot
+  remount is refused. Pre-MOVE mount at the canonical final path after reboot
+  remains blocked until the same approved extent is returned to staging.
+- [x] Add a protected owner-only hosted workflow that prepares one fresh
+  disposable KVM, captures actual signed fixture backup and registry byte
+  evidence, boots that same guest without old or snapshot disks, tests the
+  wrong empty disk before writes, interrupts the native operation with the
+  product's real PUBLISHING receipt, and repeats the exact approved operation.
+  It requires stock link/authenticated API checks after replacement and hashes
+  the new independently granted guest reads. There is no private KVM fallback,
+  unsigned fixture installer, signature bypass, production connection or
+  alternate catalogue.
+- [ ] Pin the exact independently reviewed signed TEST candidate in
+  `replacement-native-host.py::APPROVED` using its official manifest identity.
+  Run the protected workflow once, retain all closed receipts, then rerun the
+  same product behavior on a separately approved exact signed RELEASE candidate.
+  Neither pin is supplied by the unsigned pull request or dispatch fields.
+- [ ] Execute the ordinary **same-source** app restore and the **replacement**
+  cut as independently proven cases, and verify the standard UI upgrade from
+  official v1.0.6. Disclose absent or interrupted native evidence explicitly.
