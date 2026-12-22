@@ -1,6 +1,10 @@
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 from unittest import mock
 
@@ -15,6 +19,85 @@ env={'GITHUB_ACTIONS':'true','CI_RUNNER_KIND':'github-hosted','RUNNER_OS':'Linux
 
 
 class Contract(unittest.TestCase):
+
+    @staticmethod
+    def replacement_receipt(**fields):
+        row = dict(phase='REPLACEMENT_MIXED_FENCED', fixture_id=nonce,
+                   manifest_sha256=candidate['manifest'], channel='test',
+                   mixed_profile_overlay=True, inhibitor_retained=True)
+        return (json.dumps({**row, **fields}, sort_keys=True)+'\n').encode()
+
+    @contextlib.contextmanager
+    def exit_observation(self, work, transitions):
+        events = work/'events'
+        child = mock.Mock()
+        transitions = iter(transitions)
+        status = None
+        def poll():
+            nonlocal status
+            transition = next(transitions, None)
+            if transition is not None:
+                status, raw = transition
+                if raw is not None:
+                    events.write_bytes(raw)
+            return status
+        child.poll.side_effect = poll
+        with (
+            mock.patch.dict(host['fixture'], {'qemu_args':lambda *_:['private-fixture']}),
+            mock.patch('subprocess.Popen', return_value=child) as started,
+            mock.patch('time.sleep'),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            yield output
+        started.assert_called_once()
+
+    def test_final_receipt_written_with_clean_exit_is_not_lost(self):
+        raw = self.replacement_receipt()
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            with self.exit_observation(work, [(0,raw)]) as output:
+                host['boot'](work,nonce,candidate,'replace')
+            self.assertEqual((work/'evidence-replace.json').read_bytes(),raw)
+            self.assertEqual(output.getvalue(), 'HC_NATIVE_REPLACEMENT '+raw.decode())
+            self.assertFalse((work/'events').exists())
+
+    def test_final_exit_rechecks_receipt_even_if_a_valid_one_was_seen(self):
+        raw = self.replacement_receipt()
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            with self.exit_observation(work, [(None,raw),(0,raw+raw)]) as output:
+                with self.assertRaisesRegex(ValueError,'duplicate disposable replacement receipt'):
+                    host['boot'](work,nonce,candidate,'replace')
+            self.assertEqual(output.getvalue(),'')
+            self.assertFalse((work/'evidence-replace.json').exists())
+
+    def test_nonzero_and_clean_missing_receipt_are_distinct_closed_refusals(self):
+        raw = self.replacement_receipt()
+        for status, receipt, error in (
+            (7,None,'replace: QEMU_NONZERO_EXIT 7$'),
+            (7,raw,'replace: QEMU_NONZERO_EXIT 7$'),
+            (-9,raw,'replace: QEMU_NONZERO_EXIT -9$'),
+            (0,None,'replace: CLEAN_EXIT_NO_RECEIPT$'),
+            (0,b'','replace: CLEAN_EXIT_NO_RECEIPT$'),
+            (0,raw[:-1],'replace: CLEAN_EXIT_NO_RECEIPT$'),
+        ):
+            with self.subTest(status=status, receipt=receipt is not None), tempfile.TemporaryDirectory() as name:
+                work = Path(name)
+                with self.exit_observation(work, [(status,receipt)]) as output:
+                    with self.assertRaisesRegex(ValueError,error):
+                        host['boot'](work,nonce,candidate,'replace')
+                self.assertEqual(output.getvalue(),'')
+                self.assertFalse((work/'evidence-replace.json').exists())
+
+    def test_closed_guest_stop_at_exit_keeps_its_stage(self):
+        raw = b'{"phase":"STOP","stage":"INTERRUPT","worker_phase":"VERIFIED_BYTES"}\n'
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            with self.exit_observation(work, [(1,raw)]) as output:
+                with self.assertRaisesRegex(ValueError,'replace: INTERRUPT VERIFIED_BYTES$'):
+                    host['boot'](work,nonce,candidate,'replace')
+            self.assertEqual(output.getvalue(),'')
+            self.assertFalse((work/'evidence-replace.json').exists())
 
     def test_capture_admission_consumes_exact_stock_cli_receipt(self):
         import contextlib
