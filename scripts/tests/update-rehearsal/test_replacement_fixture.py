@@ -47,5 +47,18 @@ class ReplacementFixtureTests(unittest.TestCase):
                          ['/usr/local/sbin/homecloud-user-update','recovery-replace',
                           'hc_20261222T010203Z_1234567890abcdef','source-1'])
 
+    def test_persistent_target_is_exact_and_second_boot_is_sealed(self):
+        uuid = '11223344-2233-4455-6677-8899aabbccdd'
+        row = ' '.join(fixture.persistent_mount_fields('source-1',uuid,'ext4'))
+        fixture.require_persistent_mount(row + '\n','source-1',uuid,'ext4')
+        for wrong in (row + '\n' + row, row.replace(' rw ', ' rw,bind '),
+                      row.replace(' ext4 ', ' xfs '), row.replace('/source-1','/wrong')):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                fixture.require_persistent_mount(wrong,'source-1',uuid,'ext4')
+        self.assertIn('ConditionPathExists=/etc/hc-fixture-replacement-second-boot.json',
+                      fixture.SECOND_BOOT_UNIT)
+        self.assertIn('ExecStart=/usr/bin/python3 -IB /opt/hc-fixture/replacement-second-boot.py',
+                      fixture.SECOND_BOOT_UNIT)
+
 if __name__ == '__main__':
     unittest.main()

@@ -95,3 +95,191 @@ def qemu_args(workspace, nonce, phase):
             '-device', f'scsi-hd,bus=scsi.0,drive={role},rotation_rate=1,serial=HC{nonce}{ROLES[role]}',
         ])
     return argv
+
+SECOND_BOOT_UNIT = """[Unit]
+Description=HomeCloud disposable replacement rehearsal only
+After=local-fs.target docker.service
+Requires=docker.service
+ConditionPathExists=/etc/hc-fixture-replacement-second-boot.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /opt/hc-fixture/replacement-second-boot.py
+TimeoutStartSec=24h
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def canonical_record(value):
+    import json
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n').encode('ascii')
+
+
+def _root_file(path, mode, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), 'rb') as handle:
+        initial = os.fstat(handle.fileno())
+        need(stat.S_ISREG(initial.st_mode) and initial.st_uid == initial.st_gid == 0
+             and initial.st_nlink == 1 and stat.S_IMODE(initial.st_mode) == mode
+             and 0 < initial.st_size <= limit, 'unsafe replacement fixture authority file')
+        data = handle.read(limit + 1)
+        need(len(data) == initial.st_size and os.path.samestat(initial, path.lstat()),
+             'replacement fixture authority file changed')
+        return data
+
+
+def _root_directory(path):
+    for item in (path, *path.parents):
+        info = item.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+             'unsafe replacement fixture directory')
+
+
+def _closed_json(raw):
+    import json
+
+    def unique(items):
+        result = dict(items)
+        need(len(items) == len(result), 'duplicate replacement fixture metadata')
+        return result
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _guest_disposable_guard(binding):
+    import subprocess
+    need(os.geteuid() == 0, 'replacement fixture requires disposable guest root')
+    plan = _closed_json(_root_file(Path('/etc/hc-fixture.json'), 0o600, 16384))
+    host = 'hc-ui-update-' + binding.fixture_id
+    need(plan.get('id') == binding.fixture_id and plan.get('host') == host
+         and plan.get('ssd') is True
+         and Path('/proc/sys/kernel/hostname').read_text().strip() == host
+         and Path('/sys/class/dmi/id/product_serial').read_text().strip() == 'hc-' + binding.fixture_id
+         and subprocess.check_output(['/usr/bin/systemd-detect-virt', '--vm'], text=True).strip() in ('kvm', 'qemu'),
+         'not the disposable signed replacement guest')
+
+
+def _staged_mount_identity(key, nonce):
+    import datetime
+    import subprocess
+    staging = Path('/mnt/homecloud-replacement') / key
+    target = Path('/mnt/homecloud-external') / key
+    _root_directory(staging.parent)
+    _root_directory(target)
+    need(not any(target.iterdir()), 'replacement fixture target must be vacant')
+    info = staging.lstat()
+    need(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) ==
+         (1001, 65533, 0o700) and not any(staging.iterdir()), 'replacement fixture staging root not empty/private')
+    raw = subprocess.check_output(['/usr/bin/findmnt', '--json', '--mountpoint', str(staging),
+                                   '--output', 'TARGET,SOURCE,FSTYPE,FSROOT,UUID,OPTIONS'])
+    mounted, = _closed_json(raw)['filesystems']
+    need(mounted['target'] == str(staging) and mounted['fsroot'] == '/'
+         and mounted['fstype'] in ('ext4', 'xfs') and 'rw' in mounted['options'].split(',')
+         and _matches(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', mounted['uuid'])
+         and _matches(r'/dev/[A-Za-z0-9_-]+', mounted['source']),
+         'replacement fixture requires a full local rw filesystem')
+    block, = _closed_json(subprocess.check_output(
+        ['/usr/bin/lsblk', '-dJ', '-o', 'TYPE,SERIAL,UUID', mounted['source']]))['blockdevices']
+    need((block['type'], block['serial'], block['uuid']) ==
+         ('disk', 'HC' + nonce + 'N', mounted['uuid']),
+         'replacement fixture staged disk has an unexpected serial')
+    birth = subprocess.check_output(['/usr/bin/stat', '-c', '%w', '--', str(staging)], text=True).strip()
+    match = re.fullmatch(r'(.{19})\.([0-9]{9}) ([+-][0-9]{4})', birth)
+    need(match is not None, 'replacement fixture lacks nanosecond directory birth time')
+    base = datetime.datetime.strptime(match[1] + ' ' + match[3], '%Y-%m-%d %H:%M:%S %z')
+    inode = info.st_ino if info.st_ino < 2**63 else info.st_ino - 2**64
+    need(os.path.samestat(info, staging.lstat()), 'replacement fixture mount was replaced')
+    return {'filesystemUuid':mounted['uuid'], 'filesystemType':mounted['fstype'], 'filesystemRoot':'/',
+            'inode':str(inode),'birthtimeNs':str(int(base.timestamp()) * 10**9 + int(match[2]))}
+
+
+def persistent_mount_fields(key, uuid, filesystem):
+    need(_matches(r'[a-z0-9][a-z0-9-]{0,62}', key)
+         and _matches(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', uuid)
+         and filesystem in ('ext4','xfs'), 'invalid persistent replacement identity')
+    return ('UUID=' + uuid, '/mnt/homecloud-external/' + key, filesystem, 'rw', '0', '0')
+
+
+def require_persistent_mount(raw, key, uuid, filesystem):
+    """Prove the target's unique ordinary rw fstab row; never mount or edit it."""
+    expected = persistent_mount_fields(key, uuid, filesystem)
+    rows = [line.partition('#')[0].split() for line in raw.splitlines()]
+    matching = [r for r in rows if len(r) >= 2 and (r[0] == expected[0] or r[1] == expected[1])]
+    need(len(matching) == 1 and len(matching[0]) == 6 and tuple(matching[0][:3]) == expected[:3]
+         and set(matching[0][3].split(',')) in ({'rw'}, {'rw','defaults'})
+         and all(_matches(r'[0-9]', field) for field in matching[0][4:]),
+         'replacement fixture persistent mount differs or is ambiguous')
+
+
+def write_guest_replacement_request(binding, *, signed_channel, signed_manifest, absent_old_extent):
+    """Prepare actual private stock request after verified guest admission.
+
+    Does not mount, invoke the worker, enable systemd or overwrite an approval.
+    The existing signed guest harness supplies independently verified identity
+    and physical absence proof; product performs its own independent checks.
+    """
+    import hashlib
+    import secrets
+
+    replacement_argv(binding, fixture_id=binding.fixture_id, signed_channel=signed_channel,
+                     signed_manifest=signed_manifest, absent_old_extent=absent_old_extent)
+    _guest_disposable_guard(binding)
+    etc = Path('/etc/homecloud')
+    _root_directory(etc)
+    runtime = _root_file(etc/'runtime.env', 0o600, 65536)
+    project_rows = [line.split(b'=', 1)[1] for line in runtime.splitlines()
+                    if line.startswith(b'COMPOSE_PROJECT_NAME=')]
+    need(len(project_rows) == 1, 'replacement fixture runtime project unavailable')
+    project = project_rows[0].decode('ascii')
+    need(_matches(r'[a-z][a-z0-9-]{1,30}', project)
+         and [line for line in runtime.splitlines() if line.startswith(b'UPDATE_CHANNEL=')] ==
+             [('UPDATE_CHANNEL=' + binding.channel).encode('ascii')],
+         'replacement fixture runtime identity differs')
+    old = _root_file(etc/'external-libraries.json', 0o600, 16384)
+    overlay = _root_file(etc/'external-libraries.compose.json', 0o600, 32768)
+    receipt_path = etc/'recovery-verified'/'sources'/binding.source_key/(binding.generation + '.json')
+    _root_directory(receipt_path.parent)
+    source_receipt = _root_file(receipt_path, 0o600, 16384)
+    desired = _closed_json(old)
+    selected, = [row for row in desired['sources'] if row.get('key') == binding.source_key]
+    replacement = _staged_mount_identity(binding.source_key, binding.fixture_id)
+    need(set(selected) == set(replacement) | {'key'}
+         and selected['filesystemUuid'] != replacement['filesystemUuid'],
+         'replacement fixture attempted to reuse source identity')
+    fstab = _root_file(Path('/etc/fstab'), 0o644, 65536).decode('utf-8')
+    require_persistent_mount(fstab,binding.source_key,replacement['filesystemUuid'],replacement['filesystemType'])
+    selected.update(replacement)
+    desired_bytes = canonical_record(desired)
+    sha = lambda data: hashlib.sha256(data).hexdigest()
+    request = canonical_record({
+        'format':'homecloud-replacement-request-v1', 'attempt':secrets.token_hex(16),
+        'channel':binding.channel,'project':project,'manifest_sha256':binding.manifest,
+        'runtime_sha256':sha(runtime),'generation':binding.generation,'source_key':binding.source_key,
+        'old_profile_sha256':sha(old),'old_overlay_sha256':sha(overlay),
+        'desired_profile_sha256':sha(desired_bytes),'source_receipt_sha256':sha(source_receipt),
+    })
+    plans = etc/'replacement-plans'
+    plans.mkdir(mode=0o700,exist_ok=True)
+    _root_directory(plans)
+    destination = plans/binding.source_key
+    destination.mkdir(mode=0o700)
+    for name,payload in (('previous-profile.json',old),('previous-overlay.json',overlay),
+                         ('desired-profile.json',desired_bytes),('request.json',request)):
+        fd = os.open(destination/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        with os.fdopen(fd,'wb') as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+    for directory in (destination,plans,etc):
+        fd = os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return destination/'request.json'
