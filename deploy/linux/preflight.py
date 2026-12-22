@@ -1278,6 +1278,181 @@ def qualify_external_recovery_extent(approval, *, protected_paths, protected_uui
         os.close(fd)
 
 
+_EXT_REPLACEMENT_UID = 1001
+_EXT_REPLACEMENT_GID = 65533
+_EXT_PLACEHOLDER_UID = 0
+
+
+def _ext_move_no_posix_acl(fd):
+    return not {"system.posix_acl_access","system.posix_acl_default"}.intersection(os.listxattr(fd))
+
+
+def _ext_move_backend_root(fd):
+    info = os.fstat(fd)
+    if ((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))
+            != (_EXT_REPLACEMENT_UID,_EXT_REPLACEMENT_GID,0o700)
+            or not stat.S_ISDIR(info.st_mode) or not _ext_move_no_posix_acl(fd)):
+        raise ValueError("Replacement root lacks explicit backend ownership/access")
+
+
+def _ext_move_vacant(path,mountinfo,device):
+    """Observe an existing, canonical, empty unmounted host placeholder."""
+    for line in mountinfo.splitlines():
+        fields = line.split(" - ",1)[0].split()
+        mounted = Path(_ext_decode(fields[4]))
+        if mounted == path or path in mounted.parents:
+            raise ValueError("Replacement move placeholder still has a mount")
+    anchor = _ext_open(path)
+    try:
+        fd = os.open(".",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=anchor)
+    finally:
+        os.close(anchor)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != _EXT_PLACEHOLDER_UID
+                or info.st_mode & 0o022 or info.st_dev == device or not _ext_move_no_posix_acl(fd)):
+            raise ValueError("Replacement move placeholder is not independently safe")
+        with os.scandir(fd) as entries:
+            if next(entries,None) is not None:
+                raise ValueError("Replacement move placeholder must be empty")
+        visible = _ext_open(path)
+        try:
+            def identity(stat_info):
+                return stat_info.st_dev,stat_info.st_ino,stat_info.st_uid,stat_info.st_gid,stat_info.st_mode
+            if identity(os.fstat(visible)) != identity(info) or identity(os.fstat(fd)) != identity(info):
+                raise ValueError("Replacement move placeholder was replaced")
+        finally:
+            os.close(visible)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def pin_external_replacement_mount_move(approval,target_fd,*,revalidate_target,
+                                         protected_paths,protected_uuids):
+    """Read-only proof of an independently authorized same-mount MOVE.
+
+    Enter while the already qualified replacement still occupies its separate
+    staging mount and its original guard is valid. Keep this duplicate FD and
+    its context through the caller's separately admitted operation. The old
+    extent context must finish while its staging pathname is still valid. This
+    helper never mounts, moves, remounts, prepares or enrolls a filesystem.
+
+    verify_final() accepts only the fixed canonical source-key enrollment path,
+    actual same retained FD/mount ID/device/inode/birthtime and explicit backend
+    access on the root. Both placeholders must be proven vacant in the respective
+    before/after state. The caller must fence other writers, prove the complete
+    copied tree's exact bytes/access, authenticate the approval and independently
+    qualify all retained roles and registry; this is not physical custody proof
+    across other mount namespaces or backing devices.
+    """
+    import fcntl
+
+    staging,identity = _ext_recovery_approval(approval)
+    if (approval["role"] != "replacement" or type(target_fd) is not int or target_fd < 3
+            or not callable(revalidate_target)
+            or not isinstance(protected_paths,(tuple,list,set,frozenset)) or not protected_paths
+            or not isinstance(protected_uuids,(tuple,list,set,frozenset)) or not protected_uuids
+            or not all(type(uuid) is str and _EXT_UUID.fullmatch(uuid) and uuid == uuid.lower()
+                       for uuid in protected_uuids)):
+        raise ValueError("Missing replacement mount-move authority")
+    flags = fcntl.fcntl(target_fd,fcntl.F_GETFL)
+    if flags & os.O_PATH or flags & os.O_ACCMODE != os.O_RDONLY:
+        raise ValueError("Replacement move requires an already opened readable directory FD")
+    key = approval["source_key"]
+    final = _EXT_BASE / key
+    protected = tuple(_ext_canonical_path(str(path),root=True) for path in protected_paths) + (_EXT_REGISTRY,)
+    protected += tuple(path.resolve() for path in protected)
+    for candidate in (staging,final):
+        for other in protected:
+            if other != Path("/") and (candidate == other or candidate in other.parents or other in candidate.parents):
+                raise ValueError("Replacement move overlaps a retained role")
+    if (staging == _EXT_BASE or staging in _EXT_BASE.parents or _EXT_BASE in staging.parents
+            or staging == final or staging in final.parents or final in staging.parents):
+        raise ValueError("Replacement staging path is not a distinct extent")
+    protected_uuids = frozenset(protected_uuids)
+    uuid = identity["filesystemUuid"]
+    if uuid in protected_uuids:
+        raise ValueError("Replacement UUID is protected")
+    # Include the parent device of the fixed enrollment namespace even
+    # though its one exact final child is the intended destination.
+    protected_devices = protected + (_EXT_BASE,)
+    if revalidate_target(target_fd) is False:
+        raise ValueError("Replacement staging authority changed")
+    before = _ext_mountinfo()
+    mount = _ext_recovery_mount(staging,before,readonly=False)
+    device = mount[1]
+    if mount[3] != identity["filesystemType"]:
+        raise ValueError("Replacement mount filesystem differs from approval")
+    known = (device,int(identity["inode"]),int(identity["birthtimeNs"]))
+
+    def physical(path,current_mount):
+        mapping = _ext_uuid_devices()
+        if (device in _ext_protected_devices(protected_devices)
+                or mapping.get(uuid) != {device}
+                or any(device in mapping.get(other,()) for other in protected_uuids)
+                or _ext_recovery_block_readonly(device)
+                or _ext_observe(path,current_mount) != known):
+            raise ValueError("Replacement move persistent physical identity differs")
+
+    physical(staging,mount)
+    expected = _ext_recovery_fd_state(target_fd,mount)
+    if expected[:2] != known[:2] or _ext_recovery_vfs_readonly(target_fd):
+        raise ValueError("Replacement staging descriptor differs")
+    _ext_move_backend_root(target_fd)
+    _ext_move_vacant(final,before,device)
+    if revalidate_target(target_fd) is False:
+        raise ValueError("Replacement staging authority changed")
+    retained = os.dup(target_fd)
+    closed = False
+    try:
+        if _ext_recovery_fd_state(retained,mount) != expected:
+            raise ValueError("Retained replacement staging descriptor differs")
+        _ext_move_backend_root(retained)
+        current = _ext_mountinfo()
+        if _ext_recovery_mount(staging,current,readonly=False) != mount:
+            raise ValueError("Replacement staging mount changed before retention")
+        _ext_move_vacant(final,current,device)
+        physical(staging,mount)
+
+        def verify_final():
+            if closed:
+                raise ValueError("Replacement move proof is closed")
+            current = _ext_mountinfo()
+            # _ext_recovery_mount refuses alternate same-device aliases,
+            # subtree/bind roots and nested mounts in the host namespace.
+            final_mount = _ext_recovery_mount(final,current,readonly=False)
+            if final_mount != mount:
+                raise ValueError("Replacement does not retain the exact approved mount")
+            _ext_move_vacant(staging,current,device)
+            physical(final,final_mount)
+            if (_ext_recovery_fd_state(retained,final_mount) != expected
+                    or _ext_recovery_vfs_readonly(retained)):
+                raise ValueError("Retained replacement descriptor differs at final mount")
+            _ext_move_backend_root(retained)
+            visible = _ext_open(final)
+            try:
+                if _ext_recovery_fd_state(visible,final_mount) != expected:
+                    raise ValueError("Visible final replacement root differs from retained descriptor")
+            finally:
+                os.close(visible)
+            latest = _ext_mountinfo()
+            if _ext_recovery_mount(final,latest,readonly=False) != mount:
+                raise ValueError("Replacement final mount changed during proof")
+            _ext_move_vacant(staging,latest,device)
+            physical(final,mount)
+            if _ext_recovery_fd_state(retained,mount) != expected or _ext_recovery_vfs_readonly(retained):
+                raise ValueError("Retained replacement descriptor changed during proof")
+            _ext_move_backend_root(retained)
+            return {"path":str(final),"source_key":key,"identity":identity.copy(),
+                    "new_descriptor":{"device":str(device),"inode":str(known[1]),"mount_id":mount[0]}}
+
+        yield retained,verify_final
+    finally:
+        closed = True
+        os.close(retained)
+
+
 def external_profile_cli():
     parser = argparse.ArgumentParser(description="Qualify HomeCloud external library disks without changing them.")
     mode = parser.add_mutually_exclusive_group(required=True)
