@@ -378,6 +378,27 @@ def host_available_memory(meminfo, cgroup, root):
     return available
 
 
+# Host-only subprocess receipts: never include a command, URL, output, or exception text.
+_HOST_STAGES = frozenset({
+    "REFERENCE_INIT", "NEXT_TEST_CATALOGUE", "NEXT_TEST_GIT", "RELEASE_CATALOGUE",
+    "HISTORICAL_GIT", "SOURCE_GIT", "OPEN_PAIR", "HOST_IMAGE", "HOST_MEDIA", "QEMU_START",
+})
+
+
+def host_stage(stage, action, *args, **kwargs):
+    if stage not in _HOST_STAGES:
+        raise ValueError("invalid closed supervisor stage")
+    try:
+        return action(*args, **kwargs)
+    except subprocess.CalledProcessError as error:
+        status = error.returncode
+        code = str(status) if type(status) is int and -255 <= status <= 255 else "UNKNOWN"
+        raise ValueError(f"HOST_PREFLIGHT {stage} EXIT {code}") from None
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"HOST_PREFLIGHT {stage} TIMEOUT") from None
+
+
+
 def run(intent):
     guard(os.environ,intent)
     if intent in ("signed-A-to-B",*merge.HISTORICAL_INTENTS):merge.approved_pull("B")
@@ -397,24 +418,25 @@ def run(intent):
     with tempfile.TemporaryDirectory(prefix="hc-ui-positive-",dir=tmp) as name:
         d=Path(name);n=secrets.token_hex(6);repo=None;source=None
         if intent==merge.RELEASE_INTENT:
-            official_release_target()
+            host_stage("RELEASE_CATALOGUE",official_release_target)
             source=merge.PUBLIC
         elif intent!="guest-preflight":
             repo=d/"verified-github-commits"
-            merge.new_repo(repo)
+            host_stage("REFERENCE_INIT",merge.new_repo,repo)
             if intent==merge.NEXT_TEST_INTENT:
-                next_target=official_next_test_target()
-                source,git_target=merge.admit_next_test_pair(repo)
+                next_target=host_stage("NEXT_TEST_CATALOGUE",official_next_test_target)
+                source,git_target=host_stage("NEXT_TEST_GIT",merge.admit_next_test_pair,repo)
                 need(git_target==next_target["commit"],"next signed TEST and Git disagree")
             elif intent in merge.HISTORICAL_INTENTS:
-                source,_=merge.admit_published_pair(repo,prelaunch=True)
+                source,_=host_stage("HISTORICAL_GIT",merge.admit_published_pair,repo,prelaunch=True)
             else:
-                source=merge.admit(repo,"A",exact=merge.PUBLISHED_A,prelaunch=True)
+                source=host_stage("SOURCE_GIT",merge.admit,repo,"A",exact=merge.PUBLISHED_A,prelaunch=True)
             if intent=="signed-A-to-B":
-                need(merge.pull_before_guest("B",merged=False) is None,"approved B already merged before A")
+                need(host_stage("OPEN_PAIR",merge.pull_before_guest,"B",merged=False) is None,"approved B already merged before A")
         print("HC_REHEARSAL preparing verified disposable media",flush=True)
-        host.image(d);build(d,plan(n,intent,source),browser)
-        p=subprocess.Popen(command(d,n,intent),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        host_stage("HOST_IMAGE",host.image,d)
+        host_stage("HOST_MEDIA",build,d,plan(n,intent,source),browser)
+        p=host_stage("QEMU_START",subprocess.Popen,command(d,n,intent),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         try:follow(p,d,intent,repo,source)
         finally:
             if p.poll() is None:
