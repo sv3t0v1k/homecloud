@@ -962,7 +962,15 @@ def validate_external_bytes(stage_fd, manifest, *, revalidate_stage, limits):
     check()
 
 
-def verify_external_snapshot_bytes(source_fd, manifest, *, revalidate_source, limits):
+def _ext_verify_backend_access(fd, *, directory):
+    info = os.fstat(fd)
+    require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))
+            == (RESTORE_UID,RESTORE_GID,0o700 if directory else 0o600)
+            and not {"system.posix_acl_access","system.posix_acl_default"}.intersection(os.listxattr(fd)),
+            "External replacement backend ownership or mode differs")
+
+
+def verify_external_snapshot_bytes(source_fd, manifest, *, revalidate_source, limits, backend_access=False):
     """Match the exact path/type/size/bytes of a pinned source without writes.
 
     A cooperative writer fence must hold across the whole application cut;
@@ -972,9 +980,12 @@ def verify_external_snapshot_bytes(source_fd, manifest, *, revalidate_source, li
     limits = _ext_limits(limits)
     entries = validate_external_bytes_manifest(manifest, limits=limits)
     source = _ext_root(source_fd, revalidate_source)
+    require(type(backend_access) is bool,"Invalid external replacement access choice")
 
     def check():
         _ext_guard(source_fd, source, revalidate_source)
+        if backend_access:
+            _ext_verify_backend_access(source_fd,directory=True)
 
     seen = 0
 
@@ -984,6 +995,8 @@ def verify_external_snapshot_bytes(source_fd, manifest, *, revalidate_source, li
         expected_path, row = entries[index-1]
         require(tuple(path) == expected_path and directory == (row["kind"] == "directory"),
                 "External source inventory differs")
+        if backend_access:
+            _ext_verify_backend_access(fd,directory=directory)
         if not directory:
             require(size == row["size"]
                     and _ext_copy(fd, size, None, source, check) == row["sha256"],
@@ -996,7 +1009,7 @@ def verify_external_snapshot_bytes(source_fd, manifest, *, revalidate_source, li
 
 
 def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
-                           revalidate_target, limits):
+                           revalidate_target, limits, backend_access=False):
     """Append-only replay to an approved empty replacement; never unlink target.
 
     On failure after first write, retain partial files for explicit operator
@@ -1007,10 +1020,24 @@ def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
     stage = _ext_root(stage_fd, revalidate_stage)
     target = _ext_root(target_fd, revalidate_target)
     require(stage[0] != target[0], "External stage/target overlap")
+    require(type(backend_access) is bool,"Invalid external replacement access choice")
 
     def check():
         _ext_guard(stage_fd, stage, revalidate_stage)
         _ext_guard(target_fd, target, revalidate_target)
+
+    def set_created_access(fd, *, directory):
+        if backend_access:
+            # The signed deployment fixes the backend identity. Archive names
+            # and bytes cannot supply filesystem privileges or ACL entries.
+            os.fchown(fd,RESTORE_UID,RESTORE_GID)
+            os.fchmod(fd,0o700 if directory else 0o600)
+            _ext_verify_backend_access(fd,directory=directory)
+
+    if backend_access:
+        # Prepare root ownership explicitly before authorizing a fresh disk.
+        # This copier never chowns the mount root or any pre-existing entry.
+        _ext_verify_backend_access(target_fd,directory=True)
 
     _ext_empty(target_fd)
     validate_external_bytes(stage_fd, manifest, revalidate_stage=revalidate_stage,
@@ -1041,6 +1068,7 @@ def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
                 try:
                     created_dirs[path] = identity(_ext_child(output, target, True))
                     _ext_empty(output)
+                    set_created_access(output,directory=True)
                     os.fsync(output)
                     _ext_visible(parent, name, output)
                 finally:
@@ -1050,6 +1078,7 @@ def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
                 try:
                     _ext_child(output, target, False)
                     _ext_blob(stage_fd, stage, row, check, output)
+                    set_created_access(output,directory=False)
                     os.fsync(output)
                     _ext_visible(parent, name, output)
                 finally:
@@ -1058,8 +1087,8 @@ def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
         finally:
             os.close(parent)
     os.fsync(target_fd)
-    verify_external_snapshot_bytes(target_fd, manifest,
-                                   revalidate_source=lambda _fd: check(), limits=limits)
+    verify_external_snapshot_bytes(target_fd,manifest,revalidate_source=lambda _fd:check(),
+                                   limits=limits,backend_access=backend_access)
     check()
 
 

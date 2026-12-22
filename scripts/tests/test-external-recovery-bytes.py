@@ -81,6 +81,30 @@ class ExternalBytesTests(unittest.TestCase):
                     (self.root/'former').rename(self.source)
                 original.write_bytes(b'old')
         verify()
+    def test_explicit_replacement_backend_access_and_fail_closed_readback(self):
+        (self.source/'inside').mkdir()
+        (self.source/'inside'/'item').write_bytes(b'copy')
+        manifest=self.capture()
+        def restore_for_backend():
+            return r.restore_external_bytes(
+                self.b,self.t,manifest,revalidate_stage=self.guard,revalidate_target=self.guard,
+                limits=self.limits,backend_access=True)
+        with patch.object(r,'RESTORE_UID',os.geteuid()+1):
+            with self.assertRaises(r.storage.StorageError): restore_for_backend()
+        self.assertEqual(list(self.target.iterdir()),[])
+        with patch.object(r,'RESTORE_UID',os.geteuid()),patch.object(r,'RESTORE_GID',os.getegid()):
+            with patch.object(r.os,'fchown',wraps=os.fchown) as owned:
+                restore_for_backend()
+                self.assertEqual(owned.call_count,2)
+                for call in owned.call_args_list:
+                    self.assertEqual(call.args[1:],(os.geteuid(),os.getegid()))
+            written=self.target/'inside'/'item'
+            self.assertEqual(written.read_bytes(),b'copy')
+            self.assertEqual(written.stat().st_mode & 0o777,0o600)
+            written.chmod(0o644)
+            with self.assertRaises(r.storage.StorageError):
+                r.verify_external_snapshot_bytes(self.t,manifest,revalidate_source=self.guard,
+                                                 limits=self.limits,backend_access=True)
     def test_capture_refuses_symlink_hardlink_special_reserved_and_budget(self):
         for kind in ('symlink','hardlink','fifo','reserved','too-large'):
             with self.subTest(kind=kind):

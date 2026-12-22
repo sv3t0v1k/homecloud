@@ -2058,24 +2058,26 @@ def publish_ordinary_application_generation(application_fd,offsite_fd,workspace_
 
 def prepare_ordinary_replacement_bytes(offsite_fd, workspace_fd, target_fd, *,
                                        approved_source_receipt, identity_file, revalidate_offsite,
-                                       revalidate_stage,revalidate_target,limits):
+                                       revalidate_stage,revalidate_target,limits,backend_access=False):
     """Populate only an independently approved empty replacement; never enroll."""
     from contextlib import ExitStack
-    from restore_storage import external_mount_id, restore_external_bytes
+    from restore_storage import RESTORE_UID, _ext_verify_backend_access, external_mount_id, restore_external_bytes
 
     ordinary_source_receipt_bytes(approved_source_receipt,limits=limits)
     ref = approved_source_receipt['ref']
     offsite = external_payload_stage_guard(offsite_fd,revalidate_offsite)
     local = external_payload_stage_guard(workspace_fd,revalidate_stage)
-    if not callable(revalidate_target):
+    if not callable(revalidate_target) or type(backend_access) is not bool:
         raise ValueError('ordinary replacement authority required')
     revalidate_target(target_fd)
     target = os.fstat(target_fd)
     mount = external_mount_id(target_fd)
     roots = [(os.fstat(fd).st_dev,os.fstat(fd).st_ino) for fd in (offsite_fd,workspace_fd,target_fd)]
     if (len(set(roots)) != 3 or not stat.S_ISDIR(target.st_mode)
-            or target.st_uid != os.geteuid() or target.st_mode & 0o022):
+            or target.st_uid != (RESTORE_UID if backend_access else os.geteuid()) or target.st_mode & 0o022):
         raise ValueError('ordinary replacement overlaps a protected extent')
+    if backend_access:
+        _ext_verify_backend_access(target_fd,directory=True)
 
     def check_target(fd):
         revalidate_target(fd)
@@ -2125,11 +2127,13 @@ def prepare_ordinary_replacement_bytes(offsite_fd, workspace_fd, target_fd, *,
             cipher_pin(cipher)
 
         restore_external_bytes(stage_fd,target_fd,manifest,
-                               revalidate_stage=stage_pin,revalidate_target=guard,limits=limits)
+                               revalidate_stage=stage_pin,revalidate_target=guard,limits=limits,
+                               backend_access=backend_access)
         guard(target_fd)
     check_target(target_fd)
     return {'enrolled':False,'source_generation':ref['generation'],
-            'restored_file_count':sum(row['kind'] == 'file' for row in manifest['entries'])}
+            'restored_file_count':sum(row['kind'] == 'file' for row in manifest['entries']),
+            **({'backend_access_prepared':True} if backend_access else {})}
 
 
 def export_ordinary_source_snapshot(environment, source_key):
