@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Explicit recovery configuration; never executes env-file contents."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -163,6 +165,7 @@ def load_config():
     env = os.environ.copy()
     path = env.get('HOMECLOUD_ENV_FILE')
     mode = env.get('HOMECLOUD_CONFIG_MODE', 'file')
+    require_legacy_recovery_intake(env)
     if mode == 'user-recovery-v1':
         if path:
             raise ConfigError('conflicting recovery configuration')
@@ -284,6 +287,112 @@ USER_DOCKER_CONFIG = '/etc/homecloud/docker'
 USER_DOCKER_SOCKET = 'unix:///var/run/docker.sock'
 
 
+MANUAL_SSD_INTENT = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
+MANUAL_SSD_FORMAT = 'homecloud-manual-ssd-recovery-v1'
+_MANUAL_ACTIONS = frozenset(('admission', 'backup', 'validate', 'restore'))
+_MANUAL_CHECKPOINT_KEYS = frozenset((
+    'HOMECLOUD_UPDATE_CHECKPOINT_DIR',
+    'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT',
+    'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
+    'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256',
+    'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256',
+    'HOMECLOUD_ENV_FILE',
+))
+_MANUAL_HASH = re.compile(r'[a-f0-9]{64}')
+_MANUAL_GENERATION = re.compile(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}')
+
+
+def read_manual_ssd_recovery_intent(environment, *, action=None, generation=None):
+    """Read an action-bound worker handoff, not permission to stop or write.
+
+    After this admission the caller still must bind channel/runtime/manifest
+    against the signed installed deployment, the current physical SSD and
+    external authority, and the operation-specific maintenance fence.
+    """
+    if MANUAL_SSD_INTENT not in environment:
+        if action is not None or generation is not None:
+            raise ConfigError('manual SSD recovery intent required')
+        return None
+
+    raw = environment[MANUAL_SSD_INTENT]
+    if (environment.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1'
+            or any(key in environment for key in _MANUAL_CHECKPOINT_KEYS)
+            or type(raw) is not str or not (0 < len(raw) <= 4096) or not raw.isascii()):
+        raise ConfigError('invalid manual SSD recovery authority')
+
+    def object_pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ConfigError('duplicate manual SSD intent field')
+            result[key] = value
+        return result
+
+    try:
+        intent = json.loads(raw, object_pairs_hook=object_pairs)
+    except (ValueError, RecursionError):
+        raise ConfigError('invalid manual SSD recovery intent') from None
+
+    def digest(value):
+        return type(value) is str and _MANUAL_HASH.fullmatch(value) is not None
+
+    if (type(intent) is not dict or set(intent) != {
+            'format', 'action', 'generation', 'channel', 'project',
+            'runtime_sha256', 'manifest_sha256', 'upload_contract', 'external',
+            } or intent['format'] != MANUAL_SSD_FORMAT
+            or type(intent['action']) is not str or intent['action'] not in _MANUAL_ACTIONS
+            or intent['channel'] not in ('release', 'test')
+            or type(intent['project']) is not str
+            or re.fullmatch(r'[a-z][a-z0-9-]{1,30}', intent['project']) is None
+            or intent['project'] in ('homecloud-preview', 'homecloud', 'docker', 'test')
+            or not digest(intent['runtime_sha256']) or not digest(intent['manifest_sha256'])
+            or raw != json.dumps(intent, sort_keys=True, separators=(',', ':'), ensure_ascii=True)):
+        raise ConfigError('invalid manual SSD recovery intent')
+
+    requested_generation = intent['generation']
+    if intent['action'] in ('admission', 'backup'):
+        valid_generation = requested_generation is None
+    else:
+        valid_generation = (type(requested_generation) is str
+                            and _MANUAL_GENERATION.fullmatch(requested_generation) is not None)
+    if (not valid_generation or (action is None and generation is not None)
+            or (action is not None and (intent['action'], requested_generation) != (action, generation))):
+        raise ConfigError('manual SSD recovery action or generation differs')
+
+    if ((intent['project'], intent['runtime_sha256'], intent['manifest_sha256']) != (
+            environment.get('HOMECLOUD_RECOVERY_PROJECT'),
+            environment.get('HOMECLOUD_RECOVERY_RUNTIME_SHA256'),
+            environment.get('HOMECLOUD_RECOVERY_MANIFEST_SHA256'))):
+        raise ConfigError('manual SSD recovery identity differs')
+
+    upload = intent['upload_contract']
+    if (type(upload) is not dict or set(upload) != {
+            'mode', 'inventory_sha256', 'override', 'override_sha256', 'gate_sha256',
+            } or upload['mode'] != 'on'
+            or upload['override'] != str(Path(USER_RUNTIME_ENV).parent / 'upload-ssd.compose.json')
+            or not all(digest(upload[key]) for key in ('inventory_sha256', 'override_sha256', 'gate_sha256'))):
+        raise ConfigError('manual recovery requires the exact SSD ON contract')
+
+    external = intent['external']
+    if (external is not None and (type(external) is not dict or set(external) != {
+            'overlay_sha256', 'authority_sha256',
+            } or not all(digest(value) for value in external.values()))):
+        raise ConfigError('invalid manual external recovery authority')
+
+    import recovery_storage as storage
+    try:
+        storage.verify_user_recovery_locks(environment)
+    except (OSError, ValueError, TypeError):
+        raise ConfigError('manual SSD recovery lock authority refused') from None
+
+    return intent
+
+
+def require_legacy_recovery_intake(environment):
+    if MANUAL_SSD_INTENT in environment or ORDINARY_VALIDATION_STAGE_FD in environment:
+        raise ConfigError('manual SSD recovery requires the ordinary coordinator')
+
+
 def verified_user_recovery_root(environment=None):
     """Select user authority only after verifying the handoff."""
     if environment is None:
@@ -317,7 +426,50 @@ def verified_user_recovery_root(environment=None):
     return storage.user_recovery_runtime_root(environment)
 
 
+
+_ORDINARY_COMMANDS = ContextVar('homecloud_ordinary_commands', default=None)
+
+
+@contextmanager
+def ordinary_recovery_commands(environment, expected, *, action, generation):
+    """Expose the signed Compose plan only to the same checked writer process.
+
+    No subprocess inherits this context, and the legacy loader still refuses
+    a manual intent. This is command selection for the trusted coordinator, not
+    a maintenance lock or permission to write.
+    """
+    import recovery_storage as storage
+
+    if (_ORDINARY_COMMANDS.get() is not None or action not in ('backup','restore')
+            or environment.get(MANUAL_SSD_INTENT) != os.environ.get(MANUAL_SSD_INTENT)
+            or load_ordinary_ssd_recovery_config(environment,action=action,generation=generation) != expected):
+        raise ConfigError('ordinary recovery command authority refused')
+    descriptors = storage.verify_user_recovery_locks(environment)
+    scope = (dict(environment),descriptors,tuple(expected['compose_argv']))
+    token = _ORDINARY_COMMANDS.set(scope)
+    try:
+        yield
+    finally:
+        _ORDINARY_COMMANDS.reset(token)
+
+
+def checked_ordinary_command_scope():
+    scope = _ORDINARY_COMMANDS.get()
+    if scope is None:
+        return None
+    import recovery_storage as storage
+
+    environment, descriptors, argv = scope
+    if (environment.get(MANUAL_SSD_INTENT) != os.environ.get(MANUAL_SSD_INTENT)
+            or storage.verify_user_recovery_locks(environment) != descriptors):
+        raise ConfigError('ordinary recovery command scope changed')
+    return argv
+
+
 def docker_command(*args):
+    if checked_ordinary_command_scope() is not None:
+        return user_docker_command(*args)
+    require_legacy_recovery_intake(os.environ)
     root = verified_user_recovery_root()
 
     if root is not None:
@@ -327,6 +479,10 @@ def docker_command(*args):
 
 
 def compose_command():
+    ordinary = checked_ordinary_command_scope()
+    if ordinary is not None:
+        return list(ordinary)
+    require_legacy_recovery_intake(os.environ)
     root = verified_user_recovery_root()
 
     if root is not None:
@@ -406,6 +562,85 @@ def signed_recovery_source(storage, root, manifest, relative):
     return raw
 
 
+
+def load_signed_recovery_preflight(storage, root, manifest):
+    relative = 'deploy/linux/preflight.py'
+    raw = signed_recovery_source(storage, root, manifest, relative)
+    preflight = {'__name__': 'homecloud_signed_recovery_preflight',
+                 '__file__': str(root / relative)}
+    exec(compile(raw, str(root / relative), 'exec'), preflight)
+    if (not callable(preflight.get('check_prepared_upload'))
+            or not isinstance(preflight.get('Refusal'), type)
+            or not issubclass(preflight['Refusal'], Exception)):
+        raise ConfigError('signed preflight lacks physical SSD qualification')
+    preflight['command'] = storage.upload_host_probe
+    return preflight
+
+
+def ordinary_ssd_external_paths(external):
+    roots = set()
+    if external is not None:
+        volumes = external['backend']['volumes']
+        if (type(volumes) is not list or not volumes or any(
+                type(bind) is not dict or bind.get('type') != 'bind'
+                or bind.get('bind') != {'create_host_path': False}
+                or type(bind.get('source')) is not str for bind in volumes)):
+            raise ConfigError('ordinary recovery requires qualified external mount sources')
+        roots.update(bind['source'] for bind in volumes)
+    return sorted(roots)
+
+def ordinary_ssd_data_roots(inventory, external):
+    roots = {inventory[role][key] for role in ('ssd','hdd','upload') for key in ('mount','data')}
+    roots.update(ordinary_ssd_external_paths(external))
+    return sorted(roots)
+
+
+def ordinary_ssd_external_entries(external):
+    if external is None:
+        return []
+    raw = external['backend']['environment']['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES']
+    if type(raw) is not str or not 0 < len(raw) <= 16 * 1024:
+        raise ConfigError('invalid signed ordinary external source inventory')
+    entries = json.loads(raw)
+    if (type(entries) is not list or not 1 <= len(entries) <= 16
+            or any(type(entry) is not dict or set(entry) != {
+                'key','root','source','filesystemType','filesystemRoot','filesystemUuid',
+                'device','inode','birthtimeNs',
+            } or type(entry['key']) is not str or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',entry['key'])
+                or entry['root'] != '/external-libraries/' + entry['key'] for entry in entries)):
+        raise ConfigError('invalid signed ordinary external source inventory')
+    keys = [entry['key'] for entry in entries]
+    if keys != sorted(set(keys)):
+        raise ConfigError('ordinary external source keys are not canonical')
+    return entries
+
+
+def ordinary_ssd_live_sources(external, entries):
+    """Use only the qualified, readonly browse bind for each enrolled source."""
+    import recovery_storage as storage
+
+    targets = {entry['root']:entry['key'] for entry in entries}
+    paths = {}
+    if external is not None:
+        ordinary_ssd_external_paths(external)
+        for bind in external['backend']['volumes']:
+            target = bind.get('target')
+            if target not in targets:
+                continue
+            key = targets[target]
+            try:
+                source = storage.clean_path(bind['source'])
+            except (KeyError,storage.StorageError):
+                raise ConfigError('invalid ordinary external live source path') from None
+            if (key in paths or source in paths.values() or source.startswith('//')
+                    or bind.get('read_only') is not True):
+                raise ConfigError('ordinary external live source is not the unique readonly bind')
+            paths[key] = source
+    if len(targets) != len(entries) or set(paths) != set(targets.values()):
+        raise ConfigError('ordinary external live source inventory differs')
+    return paths
+
+
 def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
     """Read-only plan, not permission to run backup, restore or Compose.
 
@@ -416,9 +651,14 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
     import recovery_storage as storage
 
     try:
+        manual = read_manual_ssd_recovery_intent(environment)
         runtime, manifest = storage.verify_user_recovery_identity(
             environment, include_manifest=True,
         )
+        if manual is not None and (runtime.get('UPDATE_CHANNEL'), runtime.get('COMPOSE_PROJECT_NAME'),
+                                   manifest.get('manifest_sha256')) != (
+                manual['channel'], manual['project'], manual['manifest_sha256']):
+            raise ConfigError('manual SSD recovery differs from the signed installed identity')
         root = storage.user_recovery_runtime_root(environment)
         config_dir = storage.RELEASE_MAINTENANCE_ROOT.parent
         if str(config_dir / 'runtime.env') != USER_RUNTIME_ENV:
@@ -453,6 +693,9 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 or inventory['hdd']['data'] != runtime['HDD_STORAGE_DIR']):
             raise ConfigError('SSD recovery inventory/runtime mismatch')
 
+        if manual is not None and contract != manual['upload_contract']:
+            raise ConfigError('manual SSD recovery differs from the qualified upload receipt')
+
         if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment:
             handoff = environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT']
             raw_dir = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_DIR', '')
@@ -485,16 +728,7 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             upload_mount = inventory['upload']['mount']
             argv.extend(('-f', contract['override']))
             if verify_physical:
-                relative = 'deploy/linux/preflight.py'
-                raw = signed_recovery_source(storage, root, manifest, relative)
-                preflight = {'__name__': 'homecloud_signed_recovery_preflight',
-                             '__file__': str(root / relative)}
-                exec(compile(raw, str(root / relative), 'exec'), preflight)
-                if (not callable(preflight.get('check_prepared_upload'))
-                        or not isinstance(preflight.get('Refusal'), type)
-                        or not issubclass(preflight['Refusal'], Exception)):
-                    raise ConfigError('signed preflight lacks physical SSD qualification')
-                preflight['command'] = storage.upload_host_probe
+                preflight = load_signed_recovery_preflight(storage, root, manifest)
                 try:
                     physical = storage.qualify_upload_physical(inventory, preflight)
                 except (preflight['Refusal'], storage.StorageError):
@@ -506,8 +740,12 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
         external_key = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
         authority_key = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
         fixed_path = config_dir / 'external-libraries.compose.json'
-        if (external_key in environment or authority_key in environment or os.path.lexists(fixed_path)
-                or os.path.lexists(config_dir / 'external-libraries.json')):
+        expected_external = manual['external'] if manual is not None else None
+        profile_present = (os.path.lexists(fixed_path) or os.path.lexists(config_dir / 'external-libraries.json'))
+        if manual is not None and profile_present and expected_external is None:
+            raise ConfigError('manual SSD recovery omits the locally enrolled external library')
+        if (expected_external is not None or external_key in environment or authority_key in environment
+                or profile_present):
             qualify_external = worker.get('qualified_external_compose')
             if not callable(qualify_external) or contract['mode'] != 'on':
                 raise ConfigError('signed recovery lacks external library support')
@@ -515,11 +753,16 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 external = qualify_external(config, manifest)
             except worker['Refusal']:
                 raise ConfigError('external library recovery mount qualification refused') from None
+            expected_overlay = (expected_external['overlay_sha256'] if manual is not None
+                                else environment.get(external_key))
+            expected_authority = (expected_external['authority_sha256'] if manual is not None
+                                  else environment.get(authority_key))
             if (external is None or external['path'] != str(fixed_path)
-                    or external['sha256'] != environment.get(external_key)
-                    or external.get('authority_sha256') != environment.get(authority_key)
+                    or external['sha256'] != expected_overlay
+                    or external.get('authority_sha256') != expected_authority
                     or external['ssd'] != contract):
-                raise ConfigError('external library checkpoint handoff differs from signed authority')
+                raise ConfigError('external library handoff differs from signed authority' if manual is not None
+                                  else 'external library checkpoint handoff differs from signed authority')
             argv.extend(('-f', str(fixed_path)))
 
         # Re-read local authority after the signed Compose files and the plan
@@ -551,6 +794,15 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 plan['external_authority_sha256'] = external['authority_sha256']
         if verify_physical:
             plan['upload_physical'] = physical
+        if manual is not None:
+            if read_manual_ssd_recovery_intent(environment) != manual:
+                raise ConfigError('manual SSD recovery handoff changed during qualification')
+            plan['manual_ssd_intent'] = manual
+            if manual['action'] != 'admission':
+                plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
+                plan['manual_external_paths'] = ordinary_ssd_external_paths(external)
+                plan['manual_external_entries'] = ordinary_ssd_external_entries(external)
+                plan['manual_live_sources'] = ordinary_ssd_live_sources(external,plan['manual_external_entries'])
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
         if isinstance(error, ConfigError):
@@ -580,7 +832,7 @@ USER_BACKUP_POLICY_PATH_KEYS = frozenset((
 ))
 
 
-def parse_user_backup_policy(raw):
+def parse_user_backup_policy(raw, *, ordinary_ssd=False):
     """Accept only backup policy keys; never interpret shell syntax."""
     if not raw.endswith(bytes((10,))):
         raise ConfigError('invalid backup policy format')
@@ -596,6 +848,9 @@ def parse_user_backup_policy(raw):
         USER_BACKUP_POLICY_REQUIRED
         | USER_BACKUP_POLICY_OPTIONAL
     )
+
+    if ordinary_ssd:
+        allowed |= _ORDINARY_POLICY_REQUIRED
 
     values = {}
 
@@ -615,7 +870,7 @@ def parse_user_backup_policy(raw):
                 'invalid or duplicate backup policy key'
             )
 
-        if key in USER_BACKUP_POLICY_PATH_KEYS:
+        if key in USER_BACKUP_POLICY_PATH_KEYS or key == 'BACKUP_OFFSITE_MOUNT':
             path = Path(value)
 
             if (
@@ -639,6 +894,10 @@ def parse_user_backup_policy(raw):
                     'backup policy confirmation required'
                 )
 
+        elif key == 'BACKUP_OFFSITE_FILESYSTEM_UUID':
+            if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
+                raise ConfigError('invalid ordinary offsite filesystem UUID')
+
         elif not re.fullmatch(r'[0-9]{1,9}', value):
             raise ConfigError(
                 'invalid backup retention value'
@@ -649,6 +908,9 @@ def parse_user_backup_policy(raw):
     if not USER_BACKUP_POLICY_REQUIRED.issubset(values):
         raise ConfigError('incomplete backup policy')
 
+    if ordinary_ssd and not _ORDINARY_POLICY_REQUIRED.issubset(values):
+        raise ConfigError('ordinary SSD backup policy requires independent mounted offsite authority and verification identity')
+
     values.setdefault('BACKUP_RETAIN_COUNT', '7')
     values.setdefault('BACKUP_RETENTION_DAYS', '30')
 
@@ -656,6 +918,600 @@ def parse_user_backup_policy(raw):
         raise ConfigError('invalid backup retention count')
 
     return values
+
+
+
+_ORDINARY_POLICY_REQUIRED = frozenset((
+    'BACKUP_OFFSITE_MOUNT', 'BACKUP_OFFSITE_FILESYSTEM_UUID',
+    'BACKUP_AGE_IDENTITY_FILE',
+))
+
+
+def load_ordinary_ssd_recovery_config(environment, *, action, generation):
+    """Qualify local ordinary-only policy, without creating files or starting tools.
+
+    This context is not a writer fence. Only the matching caller's explicit
+    action may use it; a generic legacy/checkpoint intake still refuses it.
+    """
+    import recovery_storage as storage
+
+    if action not in ('backup', 'validate', 'restore'):
+        raise ConfigError('explicit ordinary backup, validate or restore action required')
+    intent = read_manual_ssd_recovery_intent(environment, action=action, generation=generation)
+    try:
+        plan = qualify_user_upload_recovery_config(environment, verify_physical=True)
+        if (plan.get('manual_ssd_intent') != intent or not plan.get('upload_physical')
+                or plan.get('manifest_sha256') != intent['manifest_sha256']
+                or plan.get('runtime_sha256') != intent['runtime_sha256']
+                or ('external_override' in plan) != (intent['external'] is not None)
+                or not plan.get('manual_data_roots')):
+            raise ConfigError('ordinary SSD recovery physical scope refused')
+        runtime, manifest = storage.verify_user_recovery_identity(environment, include_manifest=True)
+        root = storage.user_recovery_runtime_root(environment)
+        if (manifest.get('manifest_sha256'), runtime.get('COMPOSE_PROJECT_NAME'),
+                runtime.get('UPDATE_CHANNEL')) != (intent['manifest_sha256'], intent['project'], intent['channel']):
+            raise ConfigError('ordinary SSD recovery signed identity changed')
+        policy_path = storage.RELEASE_MAINTENANCE_ROOT.parent / 'recovery-policy.env'
+
+        def read_policy():
+            return storage.read_user_recovery_file(policy_path, 0o600, storage.BACKUP_STATE_GID, 16384)
+
+        raw = read_policy()
+        policy = parse_user_backup_policy(raw, ordinary_ssd=True)
+
+        def canonical_path(value):
+            if type(value) is not str or os.path.normpath(value) != value:
+                raise ConfigError('noncanonical ordinary recovery path')
+            path = Path(value)
+            if (not path.is_absolute() or path == Path('/') or '..' in path.parts
+                    or path.resolve(strict=False) != path):
+                raise ConfigError('noncanonical ordinary recovery path')
+            return path
+
+        def overlaps(left, right):
+            return left == right or left in right.parents or right in left.parents
+
+        local = canonical_path(policy['BACKUP_PRODUCTION_DIR'])
+        remote = canonical_path(policy['BACKUP_OFFSITE_DIR'])
+        mount = canonical_path(policy['BACKUP_OFFSITE_MOUNT'])
+        data = tuple(canonical_path(path) for path in plan['manual_data_roots'])
+        if any(canonical_path(runtime[key]) not in data for key in ('SSD_DB_DIR','HDD_STORAGE_DIR')):
+            raise ConfigError('ordinary recovery data roots differ from signed runtime')
+        protected = (root, storage.RELEASE_MAINTENANCE_ROOT.parent,
+                     storage.RELEASE_UPDATER_ROOT, *data)
+        if ((remote != mount and mount not in remote.parents) or overlaps(local, mount)
+                or any(overlaps(destination, hidden) for destination in (local, mount)
+                       for hidden in protected)):
+            raise ConfigError('ordinary recovery backup root overlaps protected data')
+        key_paths = tuple(canonical_path(policy[key]) for key in (
+            'BACKUP_AGE_RECIPIENTS_FILE', 'BACKUP_AGE_IDENTITY_FILE'))
+        if (key_paths[0] == key_paths[1]
+                or any(overlaps(key, hidden) for key in key_paths
+                       for hidden in (local, mount, root, storage.RELEASE_UPDATER_ROOT, *data))):
+            raise ConfigError('ordinary recovery keys overlap protected data')
+
+        preflight = load_signed_recovery_preflight(storage, root, manifest)
+        offsite = storage.qualify_ordinary_offsite(
+            local, remote, mount, policy['BACKUP_OFFSITE_FILESYSTEM_UUID'], protected, preflight,
+            data_paths=data, key_paths=key_paths, writable=action == 'backup',
+        )
+        if read_policy() != raw:
+            raise ConfigError('ordinary SSD recovery policy changed')
+        if (storage.verify_user_recovery_identity(environment, include_manifest=True) != (runtime, manifest)
+                or read_manual_ssd_recovery_intent(environment, action=action, generation=generation) != intent):
+            raise ConfigError('ordinary SSD recovery handoff changed')
+        configuration = user_recovery_runtime_config(runtime, root)
+        configuration['COMPOSE_FILE'] += ':' + intent['upload_contract']['override']
+        if 'external_override' in plan:
+            configuration['COMPOSE_FILE'] += ':' + plan['external_override']
+        configuration.update(policy)
+        return {'intent':intent, 'configuration':configuration, 'plan':plan,
+                'compose_argv':plan['compose_argv'], 'offsite':offsite,
+                'policy_sha256':hashlib.sha256(raw).hexdigest()}
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
+        if isinstance(error, ConfigError):
+            raise
+        raise ConfigError('ordinary SSD recovery policy or offsite authority refused') from None
+
+
+
+ORDINARY_VALIDATION_STAGE_FD = 'HOMECLOUD_ORDINARY_VALIDATION_STAGE_FD'
+ORDINARY_VALIDATION_STAGE_FORMAT = 'homecloud-ordinary-validation-stage-v1'
+_ORDINARY_STAGE_NAME = 'homecloud-ordinary-application-stage'
+
+
+def ordinary_validation_stage_identity(path, approved):
+    """Prove the selected application stage stays in the admitted private workspace."""
+    import recovery_storage as storage
+    from restore_storage import external_mount_id
+    local = Path(approved['configuration']['BACKUP_PRODUCTION_DIR'])
+    if (path.parent.parent != local or path.name != 'plain'
+            or path.resolve(strict=True) != path
+            or not re.fullmatch(r'\.ordinary-validate-[A-Za-z0-9_]{8,48}',path.parent.name)):
+        raise ConfigError('invalid ordinary validation stage directory')
+    for candidate in (local,path.parent,path):
+        storage.qualified_state_path(candidate)
+        fd = os.open(candidate,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                    or storage.inode_identity(candidate.lstat()) != storage.inode_identity(info)):
+                raise ConfigError('ordinary validation stage directory is not private')
+            observed = [info.st_dev,info.st_ino,external_mount_id(fd)]
+            safe = approved['offsite']['local_identity']
+            if (candidate == local and observed != safe
+                    or candidate != local and (observed[0],observed[2]) != (safe[0],safe[2])):
+                raise ConfigError('ordinary validation stage escaped the approved workspace')
+        finally:
+            os.close(fd)
+    return observed
+
+
+def _ordinary_validation_stage_record(approved, path, generation, *, action='validate', receipt_sha256=None,
+                                     stage_directory_fd=None):
+    if (action not in ('validate','restore')
+            or (action == 'validate' and (receipt_sha256 is not None or stage_directory_fd is not None))
+            or (action == 'restore' and (type(receipt_sha256) is not str
+                                        or not _MANUAL_HASH.fullmatch(receipt_sha256)
+                                        or type(stage_directory_fd) is not int or stage_directory_fd < 3))):
+        raise ConfigError('explicit read-only validation stage authority required')
+    if (approved['intent']['action'],approved['intent']['generation']) != (action,generation):
+        raise ConfigError('ordinary validation stage action differs')
+    if not _MANUAL_GENERATION.fullmatch(generation) or not _MANUAL_HASH.fullmatch(approved['policy_sha256']):
+        raise ConfigError('ordinary validation stage identity differs')
+    intent = json.dumps(approved['intent'],sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    plan = json.dumps(approved['plan'],sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    stage_identity = ordinary_validation_stage_identity(path,approved)
+    if action == 'restore':
+        from restore_storage import external_mount_id
+        info = os.fstat(stage_directory_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or [info.st_dev,info.st_ino,external_mount_id(stage_directory_fd)] != stage_identity):
+            raise ConfigError('ordinary restore stage descriptor differs from approved workspace')
+    return {
+        'format':ORDINARY_VALIDATION_STAGE_FORMAT,'action':action,'generation':generation,
+        **({'purpose':'isolated-sql-preflight','receipt_sha256':receipt_sha256,
+            'stage_directory_fd':stage_directory_fd}
+           if action == 'restore' else {}),
+        'stage':str(path),'stage_identity':stage_identity,
+        'policy_sha256':approved['policy_sha256'],'intent_sha256':hashlib.sha256(intent).hexdigest(),
+        'plan_sha256':hashlib.sha256(plan).hexdigest(),
+    }
+
+
+def _ordinary_stage_seals(fcntl):
+    if sys.platform != 'linux' or not all(hasattr(fcntl,name) for name in (
+            'F_ADD_SEALS','F_GET_SEALS','F_SEAL_SEAL','F_SEAL_SHRINK','F_SEAL_GROW','F_SEAL_WRITE',
+            'F_DUPFD_CLOEXEC')):
+        raise ConfigError('ordinary validation requires Linux sealed descriptors')
+    return fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+
+
+@contextmanager
+def seal_ordinary_validation_stage(environment, approved, path, *, generation, action='validate', receipt_sha256=None,
+                                     stage_directory_fd=None):
+    """Pass an already provisionally verified app stage to the SQL validator.
+
+    The lease is validation-only and never authorizes backup, restore, a
+    writer fence, or any of the legacy/update-checkpoint config routes.
+    """
+    import fcntl
+
+    original = fd = None
+    try:
+        if ORDINARY_VALIDATION_STAGE_FD in environment or 'BACKUP_DIR' in environment:
+            raise ConfigError('ordinary validation stage already selected')
+        if not hasattr(os,'memfd_create') or load_ordinary_ssd_recovery_config(
+                environment,action=action,generation=generation) != approved:
+            raise ConfigError('ordinary validation stage authority changed')
+        record = _ordinary_validation_stage_record(approved,Path(path),generation,action=action,
+                                                   receipt_sha256=receipt_sha256,stage_directory_fd=stage_directory_fd)
+        blob = json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+        if not 0 < len(blob) <= 4096:
+            raise ConfigError('ordinary validation stage record is too large')
+        seals = _ordinary_stage_seals(fcntl)
+        original = os.memfd_create(_ORDINARY_STAGE_NAME,os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        os.fchmod(original,0o400)
+        if os.write(original,blob) != len(blob):
+            raise ConfigError('ordinary validation stage record write incomplete')
+        fcntl.fcntl(original,fcntl.F_ADD_SEALS,seals)
+        fd = fcntl.fcntl(original,fcntl.F_DUPFD_CLOEXEC,10)
+        values = {**environment,ORDINARY_VALIDATION_STAGE_FD:str(fd),'BACKUP_DIR':str(path)}
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        if fd is not None: os.close(fd)
+        if original is not None: os.close(original)
+        if isinstance(error, ConfigError): raise
+        raise ConfigError('ordinary validation stage creation refused') from None
+    os.close(original)
+    try:
+        yield values,fd
+    finally:
+        os.close(fd)
+
+
+def read_ordinary_validation_stage(environment, *, generation, action='validate', receipt_sha256=None,
+                                     stage_directory_fd=None):
+    """Revalidate the kernel-sealed lease under the same signed worker locks."""
+    import fcntl
+    import recovery_storage as storage
+
+    raw = environment.get(ORDINARY_VALIDATION_STAGE_FD)
+    if (type(generation) is not str or not _MANUAL_GENERATION.fullmatch(generation)
+            or type(raw) is not str or not re.fullmatch(r'[1-9][0-9]{1,8}',raw)):
+        raise ConfigError('invalid ordinary validation stage authority')
+    fd = int(raw)
+    try:
+        locks=storage.verify_user_recovery_locks(environment)
+        if fd in locks or (stage_directory_fd is not None and stage_directory_fd in (*locks,fd)):
+            raise ConfigError('ordinary stage aliases a worker lock')
+        seals = _ordinary_stage_seals(fcntl)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 0 or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o400 or not 1 <= info.st_size <= 4096
+                or os.readlink(f'/proc/self/fd/{fd}') != f'/memfd:{_ORDINARY_STAGE_NAME} (deleted)'
+                or fcntl.fcntl(fd,fcntl.F_GET_SEALS) != seals):
+            raise ConfigError('ordinary validation stage descriptor is unsafe')
+        data = os.pread(fd,info.st_size+1,0)
+        approved = load_ordinary_ssd_recovery_config(environment,action=action,generation=generation)
+        path = Path(environment['BACKUP_DIR'])
+        expected = _ordinary_validation_stage_record(approved,path,generation,action=action,
+                                                     receipt_sha256=receipt_sha256,stage_directory_fd=stage_directory_fd)
+        if data != json.dumps(expected,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii'):
+            raise ConfigError('ordinary validation stage differs from sealed authority')
+        return {**approved,'configuration':{**approved['configuration'],'BACKUP_DIR':str(path)}}
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        if isinstance(error, ConfigError): raise
+        raise ConfigError('ordinary validation stage receipt refused') from None
+
+
+REPLACEMENT_CUTOVER_APPROVAL_FORMAT = 'homecloud-replacement-cutover-approval-v1'
+REPLACEMENT_CUTOVER_JOURNAL_FORMAT = 'homecloud-replacement-cutover-journal-v1'
+REPLACEMENT_CUTOVER_PHASES = (
+    'PREPARED','COPIED_VERIFIED','PROFILE_PUBLISHED','OVERLAY_VERIFIED','RECONCILED',
+)
+_REPLACEMENT_SOURCE_FIELDS = {'filesystemUuid','filesystemRoot','filesystemType','inode','birthtimeNs'}
+_REPLACEMENT_JOURNAL_MAX = 16384
+
+
+def _replacement_canonical(record):
+    return json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n'
+
+
+def _replacement_hash(value):
+    return type(value) is str and _MANUAL_HASH.fullmatch(value) is not None
+
+
+def _replacement_integer(value, *, low, high, signed=False):
+    return (type(value) is str and re.fullmatch(r'-?[1-9][0-9]{0,19}' if signed else r'[1-9][0-9]{0,19}',value)
+            is not None and low <= int(value) <= high)
+
+
+def _replacement_stable_source(record, *, replacement):
+    if (type(record) is not dict or set(record) != _REPLACEMENT_SOURCE_FIELDS
+            or type(record['filesystemUuid']) is not str
+            or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',record['filesystemUuid']) is None
+            or record['filesystemType'] not in ('ext4','xfs')
+            or type(record['filesystemRoot']) is not str):
+        raise ConfigError('invalid replacement stable source identity')
+    root = record['filesystemRoot']
+    if (not root.startswith('/') or root.startswith('//') or os.path.normpath(root) != root
+            or len(root) > 255 or any(ord(char) < 32 or ord(char) > 126 or char == '\\' for char in root)
+            or (replacement and root != '/')
+            or not _replacement_integer(record['inode'],low=-2**63,high=2**63-1,signed=True)
+            or not _replacement_integer(record['birthtimeNs'],low=1,high=2**63-1)):
+        raise ConfigError('unsafe replacement filesystem identity')
+
+
+def replacement_cutover_approval(scope):
+    """Closed immutable approval shape; caller authenticates root-local provenance."""
+    hashes = {'runtime_sha256','manifest_sha256','offsite_reference_sha256',
+              'old_profile_sha256','desired_profile_sha256','old_overlay_sha256','desired_overlay_sha256'}
+    if (type(scope) is not dict or set(scope) != hashes | {
+            'format','attempt','channel','project','generation','source_key','old_source','new_source','new_descriptor'}
+            or scope['format'] != REPLACEMENT_CUTOVER_APPROVAL_FORMAT
+            or type(scope['attempt']) is not str or re.fullmatch(r'[a-f0-9]{32}',scope['attempt']) is None
+            or scope['channel'] not in ('release','test')
+            or type(scope['project']) is not str or re.fullmatch(r'[a-z][a-z0-9-]{1,30}',scope['project']) is None
+            or scope['project'] in ('homecloud-preview','homecloud','docker','test')
+            or type(scope['generation']) is not str or _MANUAL_GENERATION.fullmatch(scope['generation']) is None
+            or type(scope['source_key']) is not str or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',scope['source_key']) is None
+            or not all(_replacement_hash(scope[key]) for key in hashes)
+            or scope['old_profile_sha256'] == scope['desired_profile_sha256']
+            or scope['old_overlay_sha256'] == scope['desired_overlay_sha256']):
+        raise ConfigError('invalid replacement cutover approval')
+    _replacement_stable_source(scope['old_source'],replacement=False)
+    _replacement_stable_source(scope['new_source'],replacement=True)
+    descriptor = scope['new_descriptor']
+    if (scope['old_source']['filesystemUuid'] == scope['new_source']['filesystemUuid']
+            or type(descriptor) is not dict or set(descriptor) != {'device','inode','mount_id'}
+            or not _replacement_integer(descriptor['device'],low=1,high=2**64-1)
+            or descriptor['inode'] != scope['new_source']['inode']
+            or type(descriptor['mount_id']) is not int or not 1 <= descriptor['mount_id'] <= 2**63-1):
+        raise ConfigError('replacement must use distinct approved physical identity')
+    raw = _replacement_canonical(scope)
+    if len(raw) >= _REPLACEMENT_JOURNAL_MAX:
+        raise ConfigError('replacement approval exceeds journal bound')
+    return json.loads(raw)
+
+
+def _replacement_evidence(scope,phase,evidence):
+    if phase not in REPLACEMENT_CUTOVER_PHASES:
+        raise ConfigError('unknown replacement journal phase')
+    fields = {'profile_sha256','overlay_sha256'}
+    if phase != 'PREPARED':
+        fields.add('receipt_sha256')
+    profile = 'old_profile_sha256' if phase in ('PREPARED','COPIED_VERIFIED') else 'desired_profile_sha256'
+    overlay = 'desired_overlay_sha256' if phase in ('OVERLAY_VERIFIED','RECONCILED') else 'old_overlay_sha256'
+    if (type(evidence) is not dict or set(evidence) != fields
+            or not all(_replacement_hash(value) for value in evidence.values())
+            or (evidence['profile_sha256'],evidence['overlay_sha256']) != (scope[profile],scope[overlay])):
+        raise ConfigError('replacement phase evidence differs from approved observation')
+    return dict(evidence)
+
+
+def _replacement_journal_file(phase):
+    return f'{REPLACEMENT_CUTOVER_PHASES.index(phase)+1:02d}-{phase}.json'
+
+
+@contextmanager
+def replacement_cutover_journal(environment,directory,scope,*,target_fd,
+                                 revalidate_target,revalidate_approval,observe_current):
+    """Inert, one-attempt journal under both inherited signed recovery OFDs.
+
+    A future admitted caller must independently verify the separately root-
+    approved old/desired profile, overlay, offsite reference and new extent.
+    The observer returns current independently checked profile/overlay digests;
+    later phase receipt digests bind completed effects, not permission to act.
+    Callbacks must revalidate/raise, never infer authority from archive metadata.
+
+    Only this live context that successfully creates PREPARED can advance.
+    Reopening historical/foreign/partial receipts permits forensic read only,
+    never resume, inference of an interrupted effect, retry, or publication.
+    RECONCILED attests the safe pinned cut after old grant invalidation, never
+    automatic old guest URL/ACL resurrection. This helper writes no profile,
+    overlay, source data, database or service state.
+    """
+    import recovery_storage as storage
+    from restore_storage import external_mount_id
+    from uuid import uuid4
+
+    approved = replacement_cutover_approval(scope)
+    scope_raw = _replacement_canonical(approved)
+    env = dict(environment)
+    if (env.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1'
+            or any(key in env for key in _MANUAL_CHECKPOINT_KEYS)
+            or (env.get('HOMECLOUD_RECOVERY_PROJECT'),env.get('HOMECLOUD_RECOVERY_RUNTIME_SHA256'),
+                env.get('HOMECLOUD_RECOVERY_MANIFEST_SHA256')) != (
+                    approved['project'],approved['runtime_sha256'],approved['manifest_sha256'])
+            or type(target_fd) is not int or target_fd < 3
+            or not all(callable(fn) for fn in (revalidate_target,revalidate_approval,observe_current))):
+        raise ConfigError('invalid replacement journal signed authority')
+    inherited = tuple(storage.verify_user_recovery_locks(env))
+    if len(inherited) != 2 or inherited[0] == inherited[1] or target_fd in inherited:
+        raise ConfigError('replacement journal requires distinct inherited locks and extent FD')
+    runtime,manifest = storage.verify_user_recovery_identity(env,include_manifest=True)
+    if (runtime['UPDATE_CHANNEL'],runtime['COMPOSE_PROJECT_NAME'],manifest['manifest_sha256']) != (
+            approved['channel'],approved['project'],approved['manifest_sha256']):
+        raise ConfigError('replacement journal differs from signed deployment')
+    signed = _replacement_canonical([runtime,manifest])
+    directory = Path(directory)
+    expected_directory = (storage.RELEASE_MAINTENANCE_ROOT.parent/'replacement-cutover'/
+                          approved['channel']/approved['project']/approved['source_key'])
+    if directory != expected_directory:
+        raise ConfigError('replacement journal directory differs from fixed source scope')
+    storage.qualified_state_path(directory)
+    owner = os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    closed = False
+    owned = None
+
+    def acl_safe(fd):
+        return not any(name in ('system.posix_acl_access','system.posix_acl_default')
+                       for name in os.listxattr(fd))
+
+    def fingerprint(info):
+        return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+                info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+    try:
+        initial = os.fstat(owner)
+        mount = external_mount_id(owner)
+        if (owner in inherited or owner == target_fd or not stat.S_ISDIR(initial.st_mode)
+                or initial.st_uid != storage.BACKUP_STATE_UID or initial.st_gid != storage.BACKUP_STATE_GID
+                or stat.S_IMODE(initial.st_mode) != 0o700 or not acl_safe(owner)):
+            raise ConfigError('replacement journal directory not private')
+
+        def root_identity(info):
+            return info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid
+
+        def check():
+            if closed:
+                raise ConfigError('replacement journal context is closed')
+            storage.qualified_state_path(directory)
+            if (root_identity(os.fstat(owner)) != root_identity(initial)
+                    or root_identity(directory.lstat()) != root_identity(initial)
+                    or external_mount_id(owner) != mount or not acl_safe(owner)):
+                raise ConfigError('replacement journal root identity changed')
+            if (tuple(storage.verify_user_recovery_locks(env)) != inherited
+                    or _replacement_canonical(storage.verify_user_recovery_identity(env,include_manifest=True)) != signed):
+                raise ConfigError('replacement journal signed authority changed')
+            if revalidate_approval(json.loads(scope_raw)) is False or revalidate_target(target_fd) is False:
+                raise ConfigError('replacement journal approved scope changed')
+            actual = os.fstat(target_fd)
+            inode = actual.st_ino if actual.st_ino < 2**63 else actual.st_ino-2**64
+            descriptor = {'device':str(actual.st_dev),'inode':str(inode),'mount_id':external_mount_id(target_fd)}
+            if (not stat.S_ISDIR(actual.st_mode) or descriptor != approved['new_descriptor']
+                    or (actual.st_dev,actual.st_ino)==(initial.st_dev,initial.st_ino)):
+                raise ConfigError('replacement journal new descriptor identity differs')
+
+        def read_file(name):
+            fd = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=owner)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != storage.BACKUP_STATE_UID
+                        or info.st_gid != storage.BACKUP_STATE_GID or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= _REPLACEMENT_JOURNAL_MAX
+                        or info.st_dev != initial.st_dev or external_mount_id(fd) != mount or not acl_safe(fd)):
+                    raise ConfigError('unsafe replacement journal member')
+                raw = os.pread(fd,info.st_size+1,0)
+                signature = fingerprint(info)
+                if (len(raw) != info.st_size or fingerprint(os.fstat(fd)) != signature
+                        or fingerprint(os.stat(name,dir_fd=owner,follow_symlinks=False)) != signature):
+                    raise ConfigError('replacement journal member changed')
+                return raw,signature
+            finally:
+                os.close(fd)
+
+        def strict_object(items):
+            result = dict(items)
+            if len(result) != len(items):
+                raise ConfigError('duplicate replacement journal field')
+            return result
+
+        filenames = [_replacement_journal_file(phase) for phase in REPLACEMENT_CUTOVER_PHASES]
+
+        def read_chain(own_pending=None):
+            check()
+            directory_before = fingerprint(os.fstat(owner))
+            names = set()
+            with os.scandir(owner) as directory_entries:
+                for entry in directory_entries:
+                    if entry.name == own_pending:
+                        continue
+                    if entry.name not in filenames or len(names) >= len(filenames):
+                        raise ConfigError('foreign or interrupted replacement journal entry')
+                    names.add(entry.name)
+            if names != set(filenames[:len(names)]):
+                raise ConfigError('replacement journal phase chain has a gap')
+            chain,proofs = [],set()
+            previous = None
+            for index,name in enumerate(filenames[:len(names)]):
+                raw,signature = read_file(name)
+                try:
+                    record = json.loads(raw.decode('ascii'),object_pairs_hook=strict_object)
+                except (ValueError,UnicodeError,RecursionError):
+                    raise ConfigError('invalid replacement journal encoding') from None
+                phase = REPLACEMENT_CUTOVER_PHASES[index]
+                if (type(record) is not dict or set(record) != {
+                        'format','scope','sequence','phase','previous_sha256','evidence'}
+                        or record['format'] != REPLACEMENT_CUTOVER_JOURNAL_FORMAT
+                        or _replacement_canonical(record['scope']) != scope_raw
+                        or type(record['sequence']) is not int or record['sequence'] != index+1
+                        or record['phase'] != phase or record['previous_sha256'] != previous
+                        or raw != _replacement_canonical(record)):
+                    raise ConfigError('foreign or altered replacement journal chain')
+                evidence = _replacement_evidence(approved,phase,record['evidence'])
+                if phase != 'PREPARED':
+                    proof = evidence['receipt_sha256']
+                    if proof in proofs:
+                        raise ConfigError('historical replacement transition receipt reused')
+                    proofs.add(proof)
+                previous = hashlib.sha256(raw).hexdigest()
+                chain.append((raw,signature))
+            check()
+            if fingerprint(os.fstat(owner)) != directory_before:
+                raise ConfigError('replacement journal directory inventory changed during read')
+            return chain
+
+        def observation(expected):
+            current = observe_current()
+            if (type(current) is not dict or set(current) != {'profile_sha256','overlay_sha256'}
+                    or current != {key:expected[key] for key in ('profile_sha256','overlay_sha256')}):
+                raise ConfigError('replacement current profile/overlay observation differs')
+
+        def append(chain,phase,evidence):
+            check()
+            evidence = _replacement_evidence(approved,phase,evidence)
+            observation(evidence)
+            if phase != 'PREPARED' and any(json.loads(raw)['evidence'].get('receipt_sha256') ==
+                                          evidence['receipt_sha256'] for raw,_ in chain):
+                raise ConfigError('historical replacement transition receipt reused')
+            record = {'format':REPLACEMENT_CUTOVER_JOURNAL_FORMAT,'scope':approved,'sequence':len(chain)+1,
+                      'phase':phase,'previous_sha256':hashlib.sha256(chain[-1][0]).hexdigest() if chain else None,
+                      'evidence':evidence}
+            raw = _replacement_canonical(record)
+            if len(raw) > _REPLACEMENT_JOURNAL_MAX:
+                raise ConfigError('replacement journal member exceeds bound')
+            pending = '.pending-' + uuid4().hex
+            final = _replacement_journal_file(phase)
+            fd = os.open(pending,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                         0o600,dir_fd=owner)
+            try:
+                view = memoryview(raw)
+                while view:
+                    written = os.write(fd,view)
+                    if written <= 0:
+                        raise ConfigError('incomplete replacement journal write')
+                    view = view[written:]
+                os.fsync(fd)
+                os.fsync(owner)
+                before = os.fstat(fd)
+                if (before.st_uid != storage.BACKUP_STATE_UID or before.st_gid != storage.BACKUP_STATE_GID
+                        or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1
+                        or before.st_dev != initial.st_dev or external_mount_id(fd) != mount or not acl_safe(fd)
+                        or before.st_size != len(raw) or os.pread(fd,len(raw)+1,0) != raw
+                        or fingerprint(os.fstat(fd)) != fingerprint(before)
+                        or fingerprint(os.stat(pending,dir_fd=owner,follow_symlinks=False)) != fingerprint(before)
+                        or read_chain(own_pending=pending) != chain):
+                    raise ConfigError('replacement journal compare-and-advance refused')
+                check()
+                observation(evidence)
+                os.link(pending,final,src_dir_fd=owner,dst_dir_fd=owner,follow_symlinks=False)
+                os.fsync(owner)
+                check()
+                observation(evidence)
+                linked = os.fstat(fd)
+                if (linked.st_nlink != 2 or root_identity(linked) != root_identity(before)
+                        or any(fingerprint(os.stat(name,dir_fd=owner,follow_symlinks=False)) != fingerprint(linked)
+                               for name in (pending,final))):
+                    raise ConfigError('replacement journal append identity changed')
+                os.unlink(pending,dir_fd=owner)
+                os.fsync(owner)
+            finally:
+                # Any interrupted append leaves its own pending evidence (and
+                # any already-linked phase) inert. Never clean foreign phases.
+                os.close(fd)
+            result = read_chain()
+            if result[:-1] != chain or not result or result[-1][0] != raw:
+                raise ConfigError('replacement journal append readback differs')
+            observation(evidence)
+            return result
+
+        class Journal:
+            def read(self):
+                chain = read_chain()
+                if owned is not None and chain != owned:
+                    raise ConfigError('owned replacement journal changed')
+                return json.loads(chain[-1][0]) if chain else None
+
+            def prepare(self):
+                nonlocal owned
+                if owned is not None or read_chain():
+                    raise ConfigError('historical replacement journal is inert')
+                evidence = {'profile_sha256':approved['old_profile_sha256'],
+                            'overlay_sha256':approved['old_overlay_sha256']}
+                owned = append([], 'PREPARED',evidence)
+                return json.loads(owned[-1][0])
+
+            def advance(self,expected_record,next_phase,*,evidence):
+                nonlocal owned
+                if owned is None:
+                    raise ConfigError('historical replacement attempt cannot advance')
+                chain = read_chain()
+                if (chain != owned or not chain or type(expected_record) is not dict
+                        or _replacement_canonical(expected_record) != chain[-1][0]
+                        or len(chain) >= len(REPLACEMENT_CUTOVER_PHASES)
+                        or next_phase != REPLACEMENT_CUTOVER_PHASES[len(chain)]):
+                    raise ConfigError('replacement journal compare-and-advance refused')
+                owned = append(chain,next_phase,evidence)
+                return json.loads(owned[-1][0])
+
+        check()
+        yield Journal()
+    finally:
+        closed = True
+        os.close(owner)
 
 
 def load_user_backup_config(environment):
@@ -666,6 +1522,7 @@ def load_user_backup_config(environment):
     """
     import recovery_storage as storage
 
+    require_legacy_recovery_intake(environment)
     runtime = storage.verify_user_recovery_identity(
         environment
     )
@@ -780,6 +1637,7 @@ def load_user_update_checkpoint_config(environment):
     """Resolve local capture only under both verified worker locks."""
     import recovery_storage as storage
 
+    require_legacy_recovery_intake(environment)
     runtime = storage.verify_user_recovery_identity(environment)
     root = storage.user_recovery_runtime_root(environment)
     user_compose_command(root)

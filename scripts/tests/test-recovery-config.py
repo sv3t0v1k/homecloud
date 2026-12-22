@@ -666,6 +666,84 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
                 self.physical_plan()
 
 
+    def _manual_handoff(self, channel='release', external=True):
+        import json
+        self.set_mode(True)
+        self.runtime.update(UPDATE_CHANNEL=channel, COMPOSE_PROJECT_NAME='hc-recovery')
+        self.env.update(HOMECLOUD_CONFIG_MODE='user-recovery-v1',
+                        HOMECLOUD_RECOVERY_PROJECT='hc-recovery',
+                        HOMECLOUD_RECOVERY_MANIFEST_SHA256=self.manifest['manifest_sha256'])
+        binding = {
+            'path': str(self.directory/'external-libraries.compose.json'),
+            'ssd': self.receipt.return_value, 'sha256': '1' * 64, 'authority_sha256': '2' * 64,
+        } if external else None
+        self.worker['qualified_external_compose'] = Mock(return_value=binding)
+        manual = {
+            'format': 'homecloud-manual-ssd-recovery-v1', 'action': 'admission',
+            'channel': channel, 'generation': None, 'project': self.runtime['COMPOSE_PROJECT_NAME'],
+            'runtime_sha256': self.env['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+            'manifest_sha256': self.manifest['manifest_sha256'],
+            'upload_contract': self.receipt.return_value.copy(),
+            'external': {'overlay_sha256':binding['sha256'], 'authority_sha256':binding['authority_sha256']}
+                        if external else None,
+        }
+        def put(value):
+            self.env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'] = json.dumps(value,sort_keys=True,separators=(',',':'))
+        put(manual)
+        return manual, binding, put
+
+    def test_manual_plan_binds_real_signed_channel_ssd_and_external_authority_without_checkpoint(self):
+        for channel in ('release','test'):
+            with self.subTest(channel=channel):
+                manual, binding, _ = self._manual_handoff(channel)
+                plan = self.plan()
+                self.assertEqual(plan['manual_ssd_intent'],manual)
+                self.assertEqual(plan['external_authority_sha256'],binding['authority_sha256'])
+                self.assertEqual(plan['compose_argv'][-4:],
+                                 ['-f',self.receipt.return_value['override'],'-f',binding['path']])
+                self.assertNotIn('HOMECLOUD_UPDATE_CHECKPOINT_DIR',self.env)
+        self.install_preflight_fixture()
+        with patch.object(self.storage,'qualify_upload_physical',return_value={'identity':'exact'}) as physical:
+            self.assertEqual(self.physical_plan()['upload_physical'],{'identity':'exact'})
+            physical.assert_called_once()
+
+    def test_manual_plan_refuses_claimed_extra_stale_missing_or_changed_authority(self):
+        manual, binding, put = self._manual_handoff()
+        for changed in (
+            dict(manual, channel='test'),
+            dict(manual, upload_contract=dict(manual['upload_contract'],gate_sha256='a'*64)),
+            dict(manual, external=dict(manual['external'],authority_sha256='a'*64)),
+            dict(manual, external=dict(manual['external'],overlay_sha256='a'*64)),
+        ):
+            put(changed)
+            with self.subTest(changed=changed), self.assertRaises(ConfigError):
+                self.plan()
+        put(manual)
+        self.worker['qualified_external_compose'].return_value=None
+        with self.assertRaises(ConfigError):
+            self.plan()
+        self.worker['qualified_external_compose'].side_effect=[binding,dict(binding,authority_sha256='f'*64)]
+        with self.assertRaises(ConfigError):
+            self.plan()
+        manual, _, put=self._manual_handoff(external=False)
+        self.worker['qualified_external_compose'].return_value=binding
+        with patch.object(self.config.os.path,'lexists',return_value=True),self.assertRaises(ConfigError):
+            self.plan()
+
+    def test_manual_plan_without_external_still_requires_on_and_has_no_legacy_execution_fallback(self):
+        manual, _, _=self._manual_handoff(external=False)
+        plan=self.plan()
+        self.assertEqual(plan['manual_ssd_intent'],manual)
+        self.assertNotIn('external_override',plan)
+        with patch.dict(os.environ,self.env,clear=True):
+            with self.assertRaisesRegex(ConfigError,'manual SSD .* coordinator'):
+                self.config.load_config()
+            with self.assertRaisesRegex(ConfigError,'manual SSD .* coordinator'):
+                self.config.compose_command()
+        self.set_mode(False)
+        with self.assertRaises(ConfigError):
+            self.plan()
+
     def _checkpoint_handoff(self):
         import json
         self.set_mode(True)
@@ -888,6 +966,569 @@ class UploadPhysicalIdentityTests(unittest.TestCase):
             with self.assertRaises(self.storage.StorageError):
                 self.storage.upload_host_probe('docker', 'run')
             run.assert_called_once()
+
+
+class ManualSSDIntentTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        import recovery_config as config
+        import recovery_storage as storage
+        self.dumps = lambda doc: json.dumps(doc, sort_keys=True, separators=(',', ':'))
+        self.config = config
+        self.key = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
+        self.env = {
+            'HOMECLOUD_CONFIG_MODE': 'user-recovery-v1',
+            'HOMECLOUD_RECOVERY_PROJECT': 'hc-ssd-recovery',
+            'HOMECLOUD_RECOVERY_RUNTIME_SHA256': 'a' * 64,
+            'HOMECLOUD_RECOVERY_MANIFEST_SHA256': 'b' * 64,
+        }
+        self.intent = {
+            'format': 'homecloud-manual-ssd-recovery-v1',
+            'action': 'restore',
+            'generation': 'hc_20261222T123456Z_' + 'e' * 16,
+            'channel': 'release',
+            'project': self.env['HOMECLOUD_RECOVERY_PROJECT'],
+            'runtime_sha256': self.env['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+            'manifest_sha256': self.env['HOMECLOUD_RECOVERY_MANIFEST_SHA256'],
+            'upload_contract': {
+                'mode': 'on', 'inventory_sha256': 'c' * 64,
+                'override': '/etc/homecloud/upload-ssd.compose.json',
+                'override_sha256': 'd' * 64, 'gate_sha256': 'f' * 64,
+            },
+            'external': {'overlay_sha256': '1' * 64, 'authority_sha256': '2' * 64},
+        }
+        lock_patch = patch.object(storage, 'verify_user_recovery_locks', return_value=(11,12))
+        self.locks = lock_patch.start()
+        self.addCleanup(lock_patch.stop)
+
+    def decode(self, doc=None, *, env=None, action=None, generation=None):
+        data = self.env if env is None else env
+        doc = self.intent if doc is None else doc
+        return self.config.read_manual_ssd_recovery_intent(
+            dict(data, **{self.key: self.dumps(doc)}),
+            action=action, generation=generation,
+        )
+
+    def test_exact_intent_binds_lock_authority_operation_and_generation(self):
+        result = self.decode(action='restore', generation=self.intent['generation'])
+        self.assertEqual(result, self.intent)
+        self.assertEqual(self.locks.call_args.args[0][self.key], self.dumps(self.intent))
+        for action, generation in (
+            ('validate', self.intent['generation']), ('restore', 'hc_20261222T123456Z_' + 'f' * 16),
+            ('restore', None), (None, self.intent['generation']),
+        ):
+            with self.subTest(action=action, generation=generation), self.assertRaises(ConfigError):
+                self.decode(action=action, generation=generation)
+
+    def test_legacy_absence_does_not_create_authority_but_missing_intent_cannot_admit_operation(self):
+        self.assertIsNone(self.config.read_manual_ssd_recovery_intent(self.env))
+        with self.assertRaises(ConfigError):
+            self.config.read_manual_ssd_recovery_intent(self.env, action='backup')
+        self.locks.assert_not_called()
+
+    def test_checkpoint_and_manual_do_not_share_any_authority(self):
+        for key in ('HOMECLOUD_UPDATE_CHECKPOINT_DIR','HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT',
+                    'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT','HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256',
+                    'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256','HOMECLOUD_ENV_FILE'):
+            with self.subTest(key=key),self.assertRaises(ConfigError):
+                self.decode(env=dict(self.env, **{key: ''}))
+        self.locks.assert_not_called()
+
+    def test_different_environment_project_runtime_or_manifest_are_refused(self):
+        for key in ('HOMECLOUD_RECOVERY_PROJECT','HOMECLOUD_RECOVERY_RUNTIME_SHA256',
+                    'HOMECLOUD_RECOVERY_MANIFEST_SHA256','HOMECLOUD_CONFIG_MODE'):
+            with self.subTest(key=key), self.assertRaises(ConfigError):
+                self.decode(env=dict(self.env, **{key:'wrong'}))
+
+    def test_each_record_shape_is_exact_and_ssd_must_be_on(self):
+        bad = (
+            dict(self.intent, channel='local'), dict(self.intent, portable=True),
+            dict(self.intent, generation='../../foreign'), dict(self.intent, action='backup'),
+            dict(self.intent, action='admission'), dict(self.intent, generation=None),
+            dict(self.intent, project='Docker'),
+            dict(self.intent, external={'authority_sha256':'2' * 64}),
+            dict(self.intent, external=dict(self.intent['external'], path='/foreign')),
+            *(dict(self.intent, upload_contract=dict(self.intent['upload_contract'], **{key:value}))
+              for key,value in (('mode','off'), ('override','/foreign/upload-ssd.compose.json'),
+                                ('override_sha256',False), ('gate_sha256','G' * 64), ('unexpected','other'))),
+        )
+        for doc in bad:
+            with self.subTest(fields=tuple(doc)),self.assertRaises(ConfigError):
+                self.decode(doc)
+        for channel in ('release','test'):
+            for action,generation in (('backup',None),('admission',None),
+                                      ('validate',self.intent['generation']),('restore',self.intent['generation'])):
+                doc=dict(self.intent, channel=channel, action=action, generation=generation, external=None)
+                with self.subTest(channel=channel, action=action):
+                    self.assertEqual(self.decode(doc,action=action,generation=generation),doc)
+
+    def test_rejects_noncanonical_unicode_duplicate_and_oversized_input(self):
+        valid=self.dumps(self.intent)
+        for raw in (' '+valid, valid+' ', valid[:-1]+',"action":"restore"}',
+                    valid.replace('"mode":"on"','"mode":"on","mode":"on"'),
+                    valid[:-1]+',"note":"é"}', ' ' * 4097, True, None, '[{}]'):
+            with self.subTest(raw_type=type(raw).__name__),self.assertRaises(ConfigError):
+                self.config.read_manual_ssd_recovery_intent(dict(self.env,**{self.key:raw}))
+
+    def test_json_is_never_permission_without_both_exact_inherited_locks(self):
+        import recovery_storage as storage
+        self.locks.side_effect=storage.StorageError('closed guard')
+        with self.assertRaisesRegex(ConfigError,'lock authority'):
+            self.decode()
+        self.locks.assert_called_once()
+
+
+class ManualSSDInstalledIdentityTests(unittest.TestCase):
+    def contract(self, channel):
+        import hashlib
+        import json
+        import recovery_storage as storage
+        def encode(value):
+            return json.dumps(value,sort_keys=True,separators=(',',':')).encode('ascii')
+        root = Path(__file__).resolve().parents[2]
+        runtime = {name:'fixture' for name in storage.USER_RECOVERY_RUNTIME_KEYS}
+        runtime.update(COMPOSE_PROJECT_NAME='hc-recovery', UPDATE_CHANNEL=channel)
+        lock = {'format':'homecloud-test-bundle-v1' if channel=='test' else 'homecloud-ci-candidate-v1',
+                'platform':'linux/amd64','images':{}}
+        if channel=='test':lock['channel']='test'
+        for role in ('backend','frontend'):
+            image={'repository':'ghcr.io/sv3t0v1k/homecloud/'+role, 'digest':'sha256:'+'5'*64,
+                   'platform':'linux/amd64'}
+            lock['images'][role]=image
+            runtime['RELEASE_'+role.upper()+'_IMAGE']=image['repository']+'@'+image['digest']
+        source=('\n'.join(f'{key}={value}' for key,value in sorted(runtime.items()))+'\n').encode()
+        lock['manifest_sha256']=hashlib.sha256(encode(lock)).hexdigest()
+        environment = {'HOMECLOUD_CONFIG_MODE':'user-recovery-v1',
+                       'HOMECLOUD_RECOVERY_ROOT':str(root), 'HOMECLOUD_RECOVERY_RUNTIME_ENV':'/etc/homecloud/runtime.env',
+                       'HOMECLOUD_RECOVERY_PROJECT':runtime['COMPOSE_PROJECT_NAME'],
+                       'HOMECLOUD_RECOVERY_RUNTIME_SHA256':hashlib.sha256(source).hexdigest(),
+                       'HOMECLOUD_RECOVERY_MANIFEST_SHA256':lock['manifest_sha256']}
+        intent = {'format':'homecloud-manual-ssd-recovery-v1','generation':None,'action':'admission',
+                  'channel':channel,'project':runtime['COMPOSE_PROJECT_NAME'],
+                  'runtime_sha256':environment['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+                  'manifest_sha256':lock['manifest_sha256'],'external':None,
+                  'upload_contract':{'mode':'on','inventory_sha256':'3'*64,
+                                     'override':'/etc/homecloud/upload-ssd.compose.json',
+                                     'override_sha256':'4'*64,'gate_sha256':'6'*64}}
+        environment['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'] = encode(intent).decode('ascii')
+        probe=BytesFixture(source,encode(lock))
+        return storage,environment,intent,lock,probe
+
+    def test_signed_installed_test_is_admitted_only_by_matching_manual_or_update_authority(self):
+        for channel in ('release','test'):
+            with self.subTest(channel=channel):
+                storage,env,intent,lock,data=self.contract(channel)
+                with patch.object(storage,'verify_user_recovery_locks',return_value=(11,12)), \
+                     patch.object(storage,'qualified_state_path'), \
+                     patch.object(storage,'read_user_recovery_file',side_effect=data) as read:
+                    actual,installed=storage.verify_user_recovery_identity(env,include_manifest=True)
+                    self.assertEqual((actual['UPDATE_CHANNEL'],installed),(channel,lock))
+                    self.assertEqual([x.args[0].name for x in read.call_args_list],['runtime.env','installed-lock.json'])
+                    raw=env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']
+                    env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']=raw.replace(
+                        '"channel":"'+channel+'"', '"channel":"'+('release' if channel=='test' else 'test')+'"')
+                    with self.assertRaisesRegex(storage.StorageError,'channel'):
+                        storage.verify_user_recovery_identity(env)
+                    del env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']
+                    if channel=='test':
+                        with self.assertRaisesRegex(storage.StorageError,'RELEASE channel'):
+                            storage.verify_user_recovery_identity(env)
+                    else:
+                        self.assertEqual(storage.verify_user_recovery_identity(env)['UPDATE_CHANNEL'],'release')
+
+    def test_ordinary_admission_probe_requires_exact_action_and_physical_evidence(self):
+        import recovery_config as config
+        spec=importlib.util.spec_from_file_location('backup_production_manual_probe', SOURCE/'backup-production.py')
+        coordinator=importlib.util.module_from_spec(spec); spec.loader.exec_module(coordinator)
+        storage,env,intent,lock,_=self.contract('test')
+        result={'format':'homecloud-manual-ssd-admission-v1','channel':'test',
+                'manifest_sha256':lock['manifest_sha256'],'external_profile':False}
+        with patch.object(storage,'verify_user_recovery_locks',return_value=(11,12)), \
+             patch.object(config,'qualify_user_upload_recovery_config',
+                          return_value={'manual_ssd_intent':intent,'upload_physical':{'bound':True}}) as plan:
+            self.assertEqual(coordinator.probe_manual_ssd_admission(env),result)
+            plan.assert_called_once_with(env,verify_physical=True)
+            plan.return_value['upload_physical']=None
+            with self.assertRaises(ConfigError):
+                coordinator.probe_manual_ssd_admission(env)
+            env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT']=env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'].replace(
+                '"action":"admission"','"action":"backup"')
+            with self.assertRaises(ConfigError):
+                coordinator.probe_manual_ssd_admission(env)
+
+
+
+class OrdinarySSDRecoveryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        import recovery_config as config
+        import recovery_storage as storage
+        self.config, self.storage = config, storage
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.paths = {name:base/name for name in ('release', 'backup', 'offsite', 'keys', 'ssd', 'hdd', 'upload', 'library', 'registry')}
+        for path in self.paths.values(): path.mkdir(mode=0o700)
+        self.remote = self.paths['offsite'] / 'archives'
+        self.remote.mkdir(mode=0o700)
+        self.policy = {
+            'BACKUP_PRODUCTION_DIR':str(self.paths['backup']),
+            'BACKUP_OFFSITE_DIR':str(self.remote),
+            'BACKUP_OFFSITE_CONFIRMED':'1',
+            'BACKUP_WRITE_BARRIER_CONFIRMED':'1',
+            'BACKUP_AGE_RECIPIENTS_FILE':str(self.paths['keys'] / 'recipients'),
+            'BACKUP_AGE_IDENTITY_FILE':str(self.paths['keys'] / 'identity'),
+            'BACKUP_OFFSITE_MOUNT':str(self.paths['offsite']),
+            'BACKUP_OFFSITE_FILESYSTEM_UUID':'49a01dae-55af-4ac4-8135-f35a08ee9a78',
+        }
+        self.runtime = {
+            'UPDATE_CHANNEL':'test', 'COMPOSE_PROJECT_NAME':'hc-ordinary',
+            'SSD_DB_DIR':str(self.paths['ssd']), 'HDD_STORAGE_DIR':str(self.paths['hdd']),
+            'DB_PASSWORD':'fixture-not-logged', 'RELEASE_BACKEND_IMAGE':'fixture-backend',
+            'RELEASE_FRONTEND_IMAGE':'fixture-frontend', 'RELEASE_POSTGRES_IMAGE':'fixture-pg',
+            'RELEASE_INGRESS_IMAGE':'fixture-ingress', 'PUBLIC_BASE_URL':'https://test.example.invalid',
+        }
+        self.manifest = {'manifest_sha256':'b'*64}
+        self.env = {
+            'HOMECLOUD_CONFIG_MODE':'user-recovery-v1',
+            'HOMECLOUD_RECOVERY_PROJECT':'hc-ordinary',
+            'HOMECLOUD_RECOVERY_RUNTIME_SHA256':'a'*64,
+            'HOMECLOUD_RECOVERY_MANIFEST_SHA256':'b'*64,
+            'BACKUP_OFFSITE_DIR':'/untrusted-ambient-destination',
+        }
+        self.intent = {
+            'format':'homecloud-manual-ssd-recovery-v1', 'channel':'test',
+            'action':'backup', 'generation':None, 'project':'hc-ordinary',
+            'manifest_sha256':'b'*64, 'runtime_sha256':'a'*64,
+            'upload_contract':{'mode':'on', 'inventory_sha256':'c'*64,
+                               'override':'/etc/homecloud/upload-ssd.compose.json',
+                               'override_sha256':'d'*64, 'gate_sha256':'e'*64},
+            'external':{'overlay_sha256':'1'*64, 'authority_sha256':'2'*64},
+        }
+        self.manual = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
+        self.update_intent = lambda: self.env.update({self.manual:json.dumps(self.intent,sort_keys=True,separators=(',',':'))})
+        self.update_intent()
+        self.plan = {
+            'manual_ssd_intent':self.intent,
+            'upload_contract':self.intent['upload_contract'],
+            'upload_physical':{'bound':True},
+            'manifest_sha256':self.manifest['manifest_sha256'],
+            'runtime_sha256':'a'*64,
+            'external_override':'/etc/homecloud/external-libraries.compose.json',
+            'compose_argv':['fixed-compose','-f','base.yml','-f','prod.yml','-f','signed-update.yml','-f',
+                            '/etc/homecloud/upload-ssd.compose.json','-f','/etc/homecloud/external-libraries.compose.json'],
+            'manual_data_roots':[str(self.paths[name]) for name in ('ssd','hdd','upload','library','registry')],
+        }
+        for owner, name, options in [
+            (storage, 'verify_user_recovery_locks', {'return_value':(11,12)}),
+            (storage, 'verify_user_recovery_identity', {'return_value':(self.runtime,self.manifest)}),
+            (storage, 'user_recovery_runtime_root', {'return_value':self.paths['release']}),
+            (storage, 'read_user_recovery_file', {'side_effect':lambda *_:self.raw()}),
+            (storage, 'qualified_state_path', {}),
+            (config, 'qualify_user_upload_recovery_config', {'return_value':self.plan}),
+            (config, 'load_signed_recovery_preflight', {'create':True,'return_value':{'verified':True}}),
+            (storage, 'qualify_ordinary_offsite', {'create':True,'return_value':{'mount_id':90}}),
+        ]:
+            guard = patch.object(owner, name, **options)
+            setattr(self, name, guard.start())
+            self.addCleanup(guard.stop)
+
+    def raw(self):
+        return ''.join(f'{key}={value}\n' for key,value in self.policy.items()).encode()
+
+    def load(self, action='backup', generation=None):
+        return self.config.load_ordinary_ssd_recovery_config(self.env, action=action, generation=generation)
+
+    def test_signed_operation_uses_fixed_policy_and_exact_compose_not_the_environment(self):
+        result = self.load()
+        self.assertEqual(result['compose_argv'],self.plan['compose_argv'])
+        self.assertEqual(result['configuration']['BACKUP_OFFSITE_DIR'],str(self.remote))
+        self.assertEqual(result['configuration']['COMPOSE_FILE'].split(':')[-2:],
+                         ['/etc/homecloud/upload-ssd.compose.json','/etc/homecloud/external-libraries.compose.json'])
+        self.assertEqual(result['offsite'],{'mount_id':90})
+        self.qualify_user_upload_recovery_config.assert_called_once_with(self.env,verify_physical=True)
+        args = self.qualify_ordinary_offsite.call_args.args
+        self.assertEqual(args[:4],(self.paths['backup'],self.remote,self.paths['offsite'],self.policy['BACKUP_OFFSITE_FILESYSTEM_UUID']))
+        self.assertTrue(set(self.paths[name] for name in ('ssd','hdd','upload','library','registry')).issubset(args[4]))
+        self.assertEqual(args[5],{'verified':True})
+        self.assertTrue(all(call.args[0].name == 'recovery-policy.env' for call in self.read_user_recovery_file.call_args_list))
+        self.assertNotIn('HOMECLOUD_UPDATE_CHECKPOINT_DIR',result['configuration'])
+
+    def test_action_and_generation_hard_stop_before_host_reads(self):
+        for action,generation in ((None,None),('admission',None),('restore',None),('backup','hc_20261222T123456Z_'+'a'*16)):
+            with self.subTest(action=action),self.assertRaises(ConfigError):
+                self.load(action,generation)
+        self.qualify_user_upload_recovery_config.assert_not_called()
+        self.read_user_recovery_file.assert_not_called()
+
+    def test_policy_rejects_missing_witness_key_or_aliased_content(self):
+        for field,value in [
+            ('BACKUP_OFFSITE_FILESYSTEM_UUID',None),
+            ('BACKUP_OFFSITE_FILESYSTEM_UUID','49A01DAE-55AF-4AC4-8135-F35A08EE9A78'),
+            ('BACKUP_OFFSITE_MOUNT',str(self.paths['keys'])),
+            ('BACKUP_OFFSITE_DIR',str(self.paths['library'])),
+            ('BACKUP_PRODUCTION_DIR',str(self.paths['registry'])),
+            ('BACKUP_PRODUCTION_DIR',str(self.paths['hdd'])),
+            ('BACKUP_AGE_RECIPIENTS_FILE',str(self.remote/'recipients')),
+            ('BACKUP_AGE_IDENTITY_FILE',str(self.paths['upload']/'identity')),
+            ('BACKUP_AGE_IDENTITY_FILE',None),
+        ]:
+            with self.subTest(field=field,value=value):
+                original=self.policy.copy()
+                if value is None: self.policy.pop(field)
+                else: self.policy[field]=value
+                with self.assertRaises(ConfigError): self.load()
+                self.policy=original
+        self.qualify_ordinary_offsite.assert_not_called()
+
+    def test_backup_cannot_use_unsafe_offsite_or_changed_policy(self):
+        self.qualify_ordinary_offsite.side_effect=self.storage.StorageError('fixture-surprising-path')
+        with self.assertRaises(ConfigError) as error: self.load()
+        self.assertNotIn('fixture-surprising-path',str(error.exception))
+        self.qualify_ordinary_offsite.side_effect=None
+        raw=self.raw()
+        self.read_user_recovery_file.side_effect=[raw,raw+b'# changed\n']
+        with self.assertRaisesRegex(ConfigError,'policy changed'):
+            self.load()
+
+    def test_restore_and_validate_require_exact_selected_generation(self):
+        for action in ('validate','restore'):
+            self.intent.update(action=action,generation='hc_20261222T123456Z_'+'c'*16)
+            self.update_intent()
+            self.assertEqual(self.load(action,self.intent['generation'])['intent'], self.intent)
+            with self.assertRaises(ConfigError): self.load(action,'hc_20261222T123456Z_'+'a'*16)
+
+    def test_existing_backup_policy_intake_still_rejects_new_authority(self):
+        with self.assertRaises(ConfigError):
+            self.config.parse_user_backup_policy(self.raw())
+        with self.assertRaisesRegex(ConfigError,'ordinary coordinator'):
+            self.config.load_user_backup_config(self.env)
+        with self.assertRaisesRegex(ConfigError,'ordinary coordinator'):
+            self.config.load_user_update_checkpoint_config(self.env)
+
+
+
+    def test_native_ordinary_commands_are_process_scoped_and_never_legacy_context(self):
+        approved=self.load()
+        with patch.dict(os.environ,self.env,clear=True):
+            with self.assertRaises(ConfigError): self.config.compose_command()
+            with self.config.ordinary_recovery_commands(self.env,approved,action='backup',generation=None):
+                self.assertEqual(self.config.compose_command(),approved['compose_argv'])
+                self.assertEqual(self.config.docker_command('inspect','fixture'),
+                                 self.config.user_docker_command('inspect','fixture'))
+                with self.assertRaises(ConfigError): self.config.load_config()
+                with self.assertRaises(ConfigError),self.config.ordinary_recovery_commands(
+                        self.env,approved,action='backup',generation=None):
+                    self.fail('unexpected nested recovery command authority')
+            with self.assertRaises(ConfigError): self.config.compose_command()
+
+    def test_native_ordinary_commands_reject_scope_drift_after_entry(self):
+        approved=self.load()
+        with patch.dict(os.environ,self.env,clear=True):
+            with self.config.ordinary_recovery_commands(self.env,approved,action='backup',generation=None):
+                self.verify_user_recovery_locks.return_value=(12,13)
+                with self.assertRaises(ConfigError): self.config.compose_command()
+            self.verify_user_recovery_locks.return_value=(11,12)
+            wrong={**approved,'policy_sha256':'5'*64}
+            with self.assertRaises(ConfigError),self.config.ordinary_recovery_commands(
+                    self.env,wrong,action='backup',generation=None):
+                self.fail('unexpected drifted ordinary command authority')
+            with self.assertRaises(ConfigError),self.config.ordinary_recovery_commands(
+                    self.env,approved,action='validate',generation=None):
+                self.fail('validation cannot access ordinary writer commands')
+
+
+class OrdinaryOffsitePhysicalTests(unittest.TestCase):
+    def setUp(self):
+        import recovery_storage as storage
+        self.storage = storage
+        self.local = Path('/srv/private-local')
+        self.mount = Path('/mnt/archive-mounted')
+        self.remote = self.mount / 'archive-private'
+        self.uuid = '49a01dae-55af-4ac4-8135-f35a08ee9a78'
+        self.data = (Path('/mnt/upload/work'), Path('/mnt/hdd/data'), Path('/mnt/ext/journal'))
+        self.roots = (Path('/etc/homecloud'), *self.data)
+        self.keys = (Path('/etc/homecloud/keys/recipient'), Path('/etc/homecloud/keys/identity'))
+        self.meta = {self.local:(3,11,101),self.mount:(22,2,900),self.remote:(22,314,900)}
+        self.device = {**{root:11+i for i,root in enumerate(self.roots)},
+                       self.local:3,Path('/'):3,**{path.parent:3 for path in self.keys}}
+        self.mount_record = (900,22,'/','ext4','/dev/sdc1',False)
+        self.preflight = {
+            '_ext_mountinfo':Mock(return_value='synthetic pinned mountinfo'),
+            '_ext_mount':Mock(return_value=self.mount_record),
+            '_ext_uuid_devices':Mock(return_value={self.uuid:{22}}),
+        }
+        def paths(path):
+            return self.device[path]
+        for name,options in (
+            ('ordinary_offsite_location',{'create':True,'side_effect':lambda path, **_:self.meta[path]}),
+            ('ordinary_path_device',{'create':True,'side_effect':paths}),
+            ('ordinary_block_roots',{'create':True,'side_effect':lambda device:{device}}),
+            ('qualified_state_path',{}),
+        ):
+            guard=patch.object(storage,name,**options)
+            setattr(self,name,guard.start())
+            self.addCleanup(guard.stop)
+        for obj,name,opts in (
+            (storage.os,'geteuid',{'return_value':0}),
+            (storage.sys,'platform',{'new':'linux'}),
+        ):
+            guard=patch.object(obj,name,**opts); guard.start(); self.addCleanup(guard.stop)
+
+    def qualify(self, writable=True):
+        return self.storage.qualify_ordinary_offsite(
+            self.local,self.remote,self.mount,self.uuid,self.roots,self.preflight,
+            data_paths=self.data,key_paths=self.keys,writable=writable)
+
+    def test_exact_fd_mount_uuid_roots_are_qualified_and_rechecked(self):
+        actual=self.qualify()
+        self.assertEqual(actual,{'uuid':self.uuid, 'filesystem_type':'ext4',
+                                 'offsite_identity':[22,314,900], 'local_identity':[3,11,101],
+                                 'mount_identity':[22,2,900]})
+        self.assertEqual(self.preflight['_ext_mount'].call_count,2)
+        self.assertEqual(self.preflight['_ext_uuid_devices'].call_count,2)
+
+    def test_refuses_unmounted_duplicated_uuid_changed_remount_and_alias(self):
+        cases=[
+            ('fallback to parent disk', lambda: self.meta.update({self.remote:(3,314,101)})),
+            ('root is a bind',lambda: setattr(self.preflight['_ext_mount'],'return_value',
+                           (900,22,'/subdirectory','ext4','/dev/sdc1',False))),
+            ('duplicate uuid',lambda: setattr(self.preflight['_ext_uuid_devices'],'return_value',{self.uuid:{22,23}})),
+            ('same device as live data',lambda: self.device.update({self.data[2]:22})),
+            ('uses same physical disk as data',lambda: setattr(self.ordinary_block_roots,'side_effect',
+                                        lambda device:{22} if device in (22,self.device[self.data[0]]) else {device})),
+            ('shares key filesystem',lambda: self.device.update({self.keys[0].parent:22})),
+            ('local plaintext shares a data filesystem',lambda: self.device.update({self.data[0]:3})),
+            ('changes between checks',lambda: setattr(self.preflight['_ext_mount'],'side_effect',
+                                        [self.mount_record,(901,*self.mount_record[1:])])),
+        ]
+        for description, mutate in cases:
+            with self.subTest(description=description):
+                original_meta=self.meta.copy()
+                original_devices=self.device.copy()
+                mutate()
+                with self.assertRaises(self.storage.StorageError): self.qualify()
+                self.meta=original_meta
+                self.device=original_devices
+                self.preflight['_ext_mount'].return_value=self.mount_record
+                self.preflight['_ext_mount'].side_effect=None
+                self.preflight['_ext_uuid_devices'].return_value={self.uuid:{22}}
+                self.ordinary_block_roots.side_effect=lambda device:{device}
+
+    def test_readonly_offsite_may_validate_restore_but_never_publish(self):
+        self.preflight['_ext_mount'].return_value=(*self.mount_record[:5],True)
+        with self.assertRaises(self.storage.StorageError): self.qualify()
+        self.assertEqual(self.qualify(writable=False)['offsite_identity'],[22,314,900])
+
+
+
+class OrdinarySSDWriterFenceTests(unittest.TestCase):
+    def setUp(self):
+        import fcntl
+        import recovery_config as config
+        import recovery_storage as storage
+        self.fcntl, self.storage = fcntl, storage
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.mount=Path(tmp.name).resolve()
+        self.root=self.mount/'homecloud-upload'
+        self.root.mkdir(mode=0o700)
+        marker=self.root/'.homecloud-storage-identity'
+        marker.touch()
+        ws, mi=self.root.stat(), marker.stat()
+        self.intent={'action':'backup','generation':None,'upload_contract':{'mode':'on'}}
+        self.plan={'upload_mount':str(self.mount),'upload_physical':
+                   {'workspace_identity':[ws.st_dev,ws.st_ino], 'marker_identity':[mi.st_dev,mi.st_ino]}}
+        self.approved={'intent':self.intent,'plan':self.plan,'policy_sha256':'5'*64}
+        self.environment={'fixture':'not application env'}
+        self.generation=None
+        self.action='backup'
+        for owner,name,opts in (
+            (config,'load_ordinary_ssd_recovery_config',{'return_value':self.approved}),
+            (storage,'verify_user_recovery_locks',{'return_value':(11,12)}),
+        ):
+            guard=patch.object(owner,name,**opts)
+            setattr(self,name,guard.start())
+            self.addCleanup(guard.stop)
+        self.verify_writers=Mock()
+
+    def fence(self, action=None):
+        return self.storage.ordinary_ssd_writer_fence(
+            self.environment, self.approved, 11, action=action or self.action,
+            generation=self.generation, verify_writer_inhibition=self.verify_writers)
+
+    def contender(self):
+        fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            self.fcntl.flock(fd,self.fcntl.LOCK_EX|self.fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_pins_real_workspace_inherited_authority_and_writer_check(self):
+        with self.fence() as confirm:
+            with self.assertRaises(BlockingIOError): self.contender()
+            self.assertRegex(confirm(),r'^[a-f0-9]{64}$')
+            self.verify_writers.assert_called_with()
+            self.assertGreaterEqual(self.verify_writers.call_count,2)
+            self.load_ordinary_ssd_recovery_config.assert_called_with(self.environment,action='backup',generation=None)
+        self.contender()
+        with self.assertRaisesRegex(self.storage.StorageError,'inactive'):
+            confirm()
+
+    def test_conflicting_workspace_lock_and_missing_writer_proof_fail_closed(self):
+        fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            self.fcntl.flock(fd,self.fcntl.LOCK_EX|self.fcntl.LOCK_NB)
+            with self.assertRaises(self.storage.StorageError),self.fence():
+                self.fail('unexpected data writer admission while lock occupied')
+            self.verify_writers.assert_not_called()
+        finally:
+            os.close(fd)
+        self.verify_writers.side_effect=self.storage.StorageError('writer still running')
+        with self.assertRaisesRegex(self.storage.StorageError,'writer still running'),self.fence():
+            self.fail('unexpected data writer admission without owned inhibition')
+
+    def test_mutation_or_swapped_authority_disallows_successful_exit(self):
+        payload=self.root/'unfinished.bin'
+        with self.assertRaises(self.storage.StorageError):
+            with self.fence():
+                payload.write_bytes(b'fixture')
+        payload.unlink()
+        with self.assertRaisesRegex(self.storage.StorageError,'authority changed'):
+            with self.fence():
+                self.load_ordinary_ssd_recovery_config.return_value={**self.approved,'policy_sha256':'a'*64}
+        self.contender()
+
+    def test_restore_separate_explicit_intent_and_no_validate_or_backup_downgrade(self):
+        with self.assertRaises(self.storage.StorageError),self.fence('validate'):
+            self.fail('validate may not acquire a mutating fence')
+        with self.assertRaises(self.storage.StorageError),self.fence('restore'):
+            self.fail('backup input cannot acquire restore fence')
+        selected='hc_20261222T123456Z_'+'a'*16
+        self.intent.update(action='restore',generation=selected)
+        self.action,self.generation='restore',selected
+        with self.fence() as confirm:
+            self.assertRegex(confirm(),r'^[a-f0-9]{64}$')
+        self.load_ordinary_ssd_recovery_config.assert_called_with(self.environment,action='restore',generation=selected)
+
+    def test_does_not_reacquire_lost_own_open_description(self):
+        with self.assertRaisesRegex(self.storage.StorageError,'workspace fence lock lost'):
+            with self.fence() as confirm:
+                for child in Path('/proc/self/fd').iterdir():
+                    if child.is_symlink() and child.readlink() == self.root:
+                        self.fcntl.flock(int(child.name),self.fcntl.LOCK_UN)
+                        break
+                else:
+                    self.fail('the real workspace lock is missing')
+                confirm()
+
+
+class BytesFixture:
+    def __init__(self, runtime, manifest):
+        self.runtime,self.manifest=runtime,manifest
+
+    def __call__(self, path, *_):
+        return {'runtime.env':self.runtime,'installed-lock.json':self.manifest}[path.name]
 
 
 if __name__=='__main__': unittest.main()

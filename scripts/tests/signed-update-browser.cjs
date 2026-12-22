@@ -32,6 +32,11 @@ const CHECK = `${API}/updates`;
 const PROBE = '/usr/local/libexec/homecloud-ui-update-status';
 const MARKER = '/run/homecloud-ui-update-acceptance.json';
 const HISTORICAL_PERMIT = '/run/homecloud-ui-update-historical-install.json';
+const NEXT_TEST_PERMIT = '/run/homecloud-ui-update-next-test-install.json';
+const NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1';
+const NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1';
+const NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891';
+const NEXT_TEST_PROOF = 'homecloud-ui-update-next-test-proof-v1';
 const RELEASE_PERMIT = '/run/homecloud-ui-update-release-install.json';
 const SHA = /^[a-f0-9]{40}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -88,20 +93,22 @@ async function fixtureBrowserArgs(plan, lookup = dns.lookup) {
 }
 
 function validatePlan(raw) {
-  requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof', 'historicalInstall', 'releaseFixture']), 'INVALID_PLAN');
-  const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null, historicalInstall = false, releaseFixture = false } = raw;
+  requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof', 'historicalInstall', 'releaseFixture', 'nextTestFixture']), 'INVALID_PLAN');
+  const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null, historicalInstall = false, releaseFixture = false, nextTestFixture = false } = raw;
   requireCheck(['observe', 'install'].includes(mode) && typeof fixtureId === 'string' && /^[a-f0-9]{12}$/.test(fixtureId) &&
     ['release', 'test'].includes(channel) && Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 900,
   'INVALID_PLAN');
   requireCheck(typeof historicalInstall === 'boolean' && (!historicalInstall || (mode === 'install' && channel === 'test')), 'INVALID_PLAN');
   requireCheck(typeof releaseFixture === 'boolean' && (!releaseFixture ||
     (mode === 'install' && channel === 'release' && raw.origin === 'https://' + fixtureDns(fixtureId) + ':8443')), 'INVALID_PLAN');
+  requireCheck(typeof nextTestFixture === 'boolean' && (!nextTestFixture ||
+    (mode === 'install' && channel === 'test' && !historicalInstall && !releaseFixture)), 'INVALID_PLAN');
   const origin = parseOrigin(raw.origin,mode,channel,fixtureId,releaseFixture).origin;
   const identity = value => keys(value, ['version', 'commit', 'manifestSha256']) &&
     typeof value.commit === 'string' && SHA.test(value.commit) &&
     typeof value.manifestSha256 === 'string' && HASH.test(value.manifestSha256) &&
     typeof value.version === 'string';
-  if (channel === 'test') assertProofShape(sourceProof, proofRepository(mode, target));
+  if (channel === 'test') assertProofShape(sourceProof, proofRepository(mode, target), nextTestFixture);
   else requireCheck(sourceProof === null, 'INVALID_SOURCE_PROOF');
   requireCheck(identity(baseline) &&
     (channel === 'release'
@@ -114,17 +121,19 @@ function validatePlan(raw) {
         newerStable(target.version)), 'INVALID_TARGET');
   }
   if (historicalInstall) requireCheck(exactPublishedB(target), 'INVALID_TARGET');
-  return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof, historicalInstall, releaseFixture };
+  if (nextTestFixture) requireCheck(target.commit === NEXT_TEST_COMMIT && target.manifestSha256 !== PUBLISHED_B_MANIFEST, 'INVALID_TARGET');
+  return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof, historicalInstall, releaseFixture, nextTestFixture };
 }
 
 function proofRepository(mode, target) {
   return mode === 'observe' && target === null ? REFERENCE_A : REFERENCE_PAIR;
 }
 
-function assertProofShape(proof, expectedRepository) {
+function assertProofShape(proof, expectedRepository, nextTest = false) {
   requireCheck(keys(proof, ['format', 'repository', 'reviewedTargetCommit', 'reviewedTargetTree']) &&
-    proof.format === MERGE_PROOF && proof.repository === expectedRepository &&
-    proof.reviewedTargetCommit === REVIEWED_TARGET_COMMIT && proof.reviewedTargetTree === REVIEWED_TARGET_TREE,
+    proof.format === (nextTest ? NEXT_TEST_PROOF : MERGE_PROOF) && proof.repository === expectedRepository &&
+    proof.reviewedTargetCommit === (nextTest ? NEXT_TEST_COMMIT : REVIEWED_TARGET_COMMIT) &&
+    proof.reviewedTargetTree === (nextTest ? NEXT_TEST_TREE : REVIEWED_TARGET_TREE),
   'INVALID_SOURCE_PROOF');
 }
 
@@ -175,7 +184,7 @@ function verifySourceProof(plan, resolve = gitCommitObject) {
     return null;
   }
   const proof = plan.sourceProof;
-  assertProofShape(proof, proofRepository(plan.mode, plan.target));
+  assertProofShape(proof, proofRepository(plan.mode, plan.target), plan.nextTestFixture);
   requireCheck(plan.channel === 'test' && plan.baseline?.commit === TEST_BASELINE_COMMIT &&
     plan.baseline.manifestSha256 === TEST_BASELINE_MANIFEST &&
     (plan.target ? SHA.test(plan.target.commit ?? '') : plan.mode === 'observe'), 'INVALID_SOURCE_PROOF');
@@ -189,6 +198,15 @@ function verifySourceProof(plan, resolve = gitCommitObject) {
     baselineCommit: plan.baseline.commit, baselineTree: a.tree, baselineParents: a.parents };
   if (!plan.target) return baselineProof;
   const b = read(plan.target.commit);
+  if (plan.nextTestFixture) {
+    const bridge = read(PUBLISHED_B);
+    requireCheck(plan.target.commit === NEXT_TEST_COMMIT && b.tree === NEXT_TEST_TREE &&
+      bridge.tree === REVIEWED_TARGET_TREE, 'SOURCE_TREE_MISMATCH');
+    requireCheck(exactParents(bridge.parents, [TEST_BASELINE_COMMIT, B_HEAD]) &&
+      exactParents(b.parents, [PUBLISHED_B, NEXT_TEST_PR_HEAD]), 'SOURCE_PARENTS_MISMATCH');
+    return { ...baselineProof, retiredBridge: PUBLISHED_B, targetCommit: plan.target.commit,
+      targetTree: b.tree, targetParents: b.parents };
+  }
   requireCheck(read(REVIEWED_TARGET_COMMIT).tree === REVIEWED_TARGET_TREE && b.tree === REVIEWED_TARGET_TREE,
     'SOURCE_TREE_MISMATCH');
   requireCheck(exactParents(b.parents, [plan.baseline.commit, B_HEAD]), 'SOURCE_PARENTS_MISMATCH');
@@ -240,7 +258,7 @@ function assertReady(plan, check, job, host, now = Date.now()) {
     requireCheck(plan.mode === 'install' && plan.channel === 'test' && exactPublishedB(plan.target), 'INVALID_TARGET');
     assertHistoricalReadiness(host, now);
   }
-  if (plan.releaseFixture) assertHistoricalReadiness(host, now);
+  if (plan.releaseFixture || plan.nextTestFixture) assertHistoricalReadiness(host, now);
 }
 function historicalOfferObserved(plan, check, job, host, now = Date.now()) {
   requireCheck(plan.mode === 'observe' && plan.channel === 'test' && exactPublishedB(plan.target), 'INVALID_TARGET');
@@ -324,6 +342,17 @@ function verifyReleasePermit(plan, permit, bootId) {
     plan.target?.version === permit.targetTag && newerStable(permit.targetTag), 'NOT_RELEASE_INSTALL_FIXTURE');
 }
 
+function verifyNextTestPermit(plan, permit, bootId) {
+  requireCheck(plan.nextTestFixture === true && plan.mode === 'install' && plan.channel === 'test' &&
+    keys(permit, ['format','fixtureId','bootId','source','sourceId','target','targetId']) &&
+    permit.format === 'homecloud-ci-next-test-install-v1' && permit.fixtureId === plan.fixtureId &&
+    permit.bootId === bootId && permit.source === TEST_BASELINE_COMMIT && permit.sourceId === TEST_BASELINE_MANIFEST &&
+    permit.target === NEXT_TEST_COMMIT && HASH.test(permit.targetId ?? '') &&
+    plan.baseline?.commit === permit.source && plan.baseline?.manifestSha256 === permit.sourceId &&
+    plan.target?.commit === permit.target && plan.target?.manifestSha256 === permit.targetId &&
+    plan.target.version === 'test-' + NEXT_TEST_COMMIT, 'NOT_NEXT_TEST_FIXTURE');
+}
+
 function requireLabHost(plan) {
   requireCheck(process.platform === 'linux' && process.getuid() !== 0 &&
     os.hostname() === 'hc-ui-update-' + plan.fixtureId, 'NOT_LAB_HOST');
@@ -344,6 +373,12 @@ function requireLabHost(plan) {
     try { permit = readFixtureMarker(RELEASE_PERMIT); }
     catch { throw new AcceptanceError('NOT_RELEASE_INSTALL_FIXTURE'); }
     verifyReleasePermit(plan, permit, bootId);
+  }
+  if (plan.nextTestFixture || (plan.mode === 'install' && fs.existsSync(NEXT_TEST_PERMIT))) {
+    let permit;
+    try { permit = readFixtureMarker(NEXT_TEST_PERMIT); }
+    catch { throw new AcceptanceError('NOT_NEXT_TEST_FIXTURE'); }
+    verifyNextTestPermit(plan, permit, bootId);
   }
   const probe = fs.lstatSync(PROBE);
   requireCheck(probe.isFile() && !probe.isSymbolicLink() && probe.uid === 0 && probe.gid === 0 &&
@@ -474,6 +509,7 @@ async function main() {
     report.mode = plan.mode;
     if (plan.historicalInstall) report.historicalInstall = true;
     if (plan.releaseFixture) report.releaseFixture = true;
+    if (plan.nextTestFixture) report.nextTestFixture = true;
     const proof = verifySourceProof(plan);
     if (proof) report.verifiedSourceTrees = proof;
     if (plan.mode === 'install' || plan.channel === 'test') assertLabSource(plan);
@@ -608,5 +644,5 @@ async function main() {
 
 module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
   createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs,
-  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit, verifyReleasePermit, terminalWorkerFailure };
+  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit, verifyReleasePermit, verifyNextTestPermit, terminalWorkerFailure };
 if (require.main === module) void main();

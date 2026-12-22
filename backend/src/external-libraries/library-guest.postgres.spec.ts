@@ -6,7 +6,11 @@ import { parseExternalSources } from "./library-catalog";
 import { libraryDescriptorIdentity } from "./library-scan";
 import { GuestLinkRegistry } from "./library-guest-registry";
 import { ConfigService } from "@nestjs/config";
-import { NotFoundException, UnauthorizedException } from "@nestjs/common";
+import {
+  ConflictException,
+  NotFoundException,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { DataSource } from "typeorm";
 import {
   createLibraryTables,
@@ -297,6 +301,183 @@ postgres("external guest links backed by PostgreSQL", () => {
       read: true,
       deposit: true,
     });
+  });
+
+  it("preserves independent guest reservations and revocations across a PostgreSQL rollback copy", async () => {
+    const active = await create(true, true);
+    const revoked = await create(true, true);
+    const linkIds = [active.id, revoked.id];
+    const requestId = randomUUID();
+    let nextRequest = requestId;
+    let captures = 0;
+    type Upload = ExternalLibraryUploadsService["upload"];
+    const service = new ExternalLibraryGuestService(
+      db,
+      {
+        checkSource: () => undefined,
+        writerEnabled: () => true,
+      } as unknown as ExternalLibrariesService,
+      {
+        upload(
+          _request: Parameters<Upload>[0],
+          authorize: Parameters<Upload>[1],
+        ) {
+          // Only the stream publisher is stubbed. Real guest authorization and
+          // its independent filesystem reservation run before the DB result.
+          return db.transaction(async (manager) => {
+            const admitted = await authorize(manager);
+            await admitted.beforeNewCapture!(nextRequest);
+            await manager.query(
+              `INSERT INTO external_library_uploads
+               (library_id,request_id,principal,folder_key,folder_identity,original_name,output_name,bytes,state)
+               VALUES ($1,$2,$3,decode($4,'hex'),'example-volume','first.txt','result.txt',3,'done')`,
+              [id, nextRequest, admitted.principal, root],
+            );
+            captures++;
+          });
+        },
+      } as unknown as ExternalLibraryUploadsService,
+      proofs,
+      new GuestLinkRegistry(registry),
+    );
+    const attempt = (token: string) =>
+      service.upload(token, undefined, {} as Parameters<Upload>[0]);
+    try {
+      // Snapshot old PostgreSQL rows before the reservation and revocation.
+      // Later replay only this SQL copy, never touching the filesystem registry.
+      await db.query(
+        `CREATE TABLE rollback_guest_links AS SELECT * FROM external_library_links
+         WHERE id=ANY($1::uuid[])`,
+        [linkIds],
+      );
+      await db.query(
+        `CREATE TABLE rollback_guest_uploads AS SELECT * FROM external_library_uploads
+         WHERE library_id=$1 AND principal=$2`,
+        [id, `g:${active.id}`],
+      );
+      await attempt(active.token);
+      expect(captures).toBe(1);
+      await guest.revoke(actor, revoked.id);
+
+      await db.transaction(async (manager) => {
+        await manager.query(
+          "DELETE FROM external_library_uploads WHERE library_id=$1 AND principal=$2",
+          [id, `g:${active.id}`],
+        );
+        await manager.query(
+          "INSERT INTO external_library_uploads SELECT * FROM rollback_guest_uploads",
+        );
+        await manager.query(
+          "DELETE FROM external_library_links WHERE id=ANY($1::uuid[])",
+          [linkIds],
+        );
+        await manager.query(
+          "INSERT INTO external_library_links SELECT * FROM rollback_guest_links",
+        );
+        await manager.query(
+          "UPDATE external_libraries SET generation=NULL WHERE id=$1",
+          [id],
+        );
+        await manager.query(
+          `UPDATE external_library_acl SET upload_users='{}',publish_users='{}'
+           WHERE library_id=$1 AND path_key=decode($2,'hex')`,
+          [id, root],
+        );
+        await manager.query(
+          `UPDATE external_library_links SET deposit_resume_at=clock_timestamp()+interval '24 hours'
+           WHERE id=ANY($1::uuid[])`,
+          [linkIds],
+        );
+      });
+      const [oldRow] = await db.query<{ revoked_at: Date | null }[]>(
+        "SELECT revoked_at FROM external_library_links WHERE id=$1",
+        [revoked.id],
+      );
+      expect(oldRow?.revoked_at).toBeNull();
+      expect(
+        await db.query(
+          "SELECT request_id FROM external_library_uploads WHERE request_id=$1",
+          [requestId],
+        ),
+      ).toEqual([]);
+      await expect(
+        service.discover(active.token, undefined),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      const [invalidated] = await db.query<
+        { generation: string | null; revision: string }[]
+      >("SELECT generation,revision FROM external_libraries WHERE id=$1", [id]);
+      expect(invalidated?.generation).toBeNull();
+      await new SqlLibrarySnapshotStore(db, {
+        id,
+        revision: String(invalidated!.revision),
+        generation: null,
+      }).publish(id, {
+        sourceIdentity: "example-volume",
+        entries: [
+          { path: ["Document.pdf"], kind: "file", identity: "file", size: 9 },
+          { path: ["Team"], kind: "folder", identity: "team-folder" },
+          { path: ["Hidden"], kind: "folder", identity: "hidden-folder" },
+          {
+            path: ["Hidden", "Other.pdf"],
+            kind: "file",
+            identity: "secret",
+            size: 4,
+          },
+        ],
+      });
+      const [indexed] = await db.query<{ generation: string | null }[]>(
+        "SELECT generation FROM external_libraries WHERE id=$1",
+        [id],
+      );
+      expect(indexed?.generation).toEqual(expect.any(String));
+      await expect(
+        service.discover(active.token, undefined),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await db.query(
+        `UPDATE external_library_acl SET upload_users=ARRAY[1],publish_users=ARRAY[1]
+         WHERE library_id=$1 AND path_key=decode($2,'hex')`,
+        [id, root],
+      );
+      await expect(service.discover(active.token, undefined)).resolves.toEqual({
+        read: true,
+        deposit: false,
+      });
+      await expect(attempt(active.token)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      await db.query(
+        `UPDATE external_library_links SET deposit_resume_at=clock_timestamp()-interval '1 second'
+         WHERE id=ANY($1::uuid[])`,
+        [linkIds],
+      );
+      await expect(service.discover(active.token, undefined)).resolves.toEqual({
+        read: true,
+        deposit: true,
+      });
+      await expect(attempt(active.token)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(captures).toBe(1);
+      nextRequest = randomUUID();
+      await attempt(active.token);
+      expect(captures).toBe(2);
+      await expect(
+        service.discover(revoked.token, undefined),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt(revoked.token)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(captures).toBe(2);
+    } finally {
+      await db.query(
+        `UPDATE external_library_acl SET upload_users=ARRAY[1],publish_users=ARRAY[1]
+         WHERE library_id=$1 AND path_key=decode($2,'hex')`,
+        [id, root],
+      );
+      await db.query(
+        "DROP TABLE IF EXISTS rollback_guest_uploads, rollback_guest_links",
+      );
+    }
   });
 
   it("withdraws a live link when its creator loses publication permission or explicitly revokes it", async () => {

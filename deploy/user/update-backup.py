@@ -296,12 +296,14 @@ def open_ssd_drain_channel(notify):
         yield left, right, notify
 
 
-def check_ssd_drain_peer(endpoint, notify, deadline):
-    for expected, phase in SSD_DRAIN_PHASES:
+def check_ssd_drain_peer(endpoint, notify, deadline, *, prepare_timeout=120):
+    require(type(prepare_timeout) is int and 0 < prepare_timeout <= MAX_WORK_SECONDS,
+            'invalid SSD drain helper preparation budget')
+    for index,(expected,phase) in enumerate(SSD_DRAIN_PHASES):
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError('SSD drain helper deadline expired')
-        endpoint.settimeout(min(120, left))
+        endpoint.settimeout(min(prepare_timeout if index == 0 else 120,left))
         require(endpoint.recv(1) == expected, 'invalid SSD drain checkpoint phase')
         notify(phase)
         left = deadline - time.monotonic()
@@ -312,9 +314,10 @@ def check_ssd_drain_peer(endpoint, notify, deadline):
 
 
 @contextmanager
-def receive_ssd_drain_channel(raw, inherited_fds):
+def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15):
     require(isinstance(raw, str) and re.fullmatch(r'[0-9]{1,9}', raw),
             'invalid SSD drain descriptor')
+    require(type(ack_timeout) is int and 1 <= ack_timeout <= 120,'invalid SSD drain acknowledgement budget')
     fd = int(raw)
     require(fd > 2 and fd not in inherited_fds
             and stat.S_ISSOCK(os.fstat(fd).st_mode),
@@ -328,14 +331,14 @@ def receive_ssd_drain_channel(raw, inherited_fds):
         def request(phase):
             token, expected = next(phases, (None, None))
             require(token is not None and phase == expected, 'unexpected SSD drain phase')
-            peer.settimeout(15)
+            peer.settimeout(ack_timeout)
             peer.sendall(token)
             require(peer.recv(1) == token, 'SSD drain permission withheld')
 
         yield request
 
 
-def run_helper_process(args, *, timeout, drain_channel=None, **kwargs):
+def run_helper_process(args, *, timeout, drain_channel=None, drain_prepare_timeout=120, **kwargs):
     """Bound the helper and its host-side subprocess group."""
 
     process = subprocess.Popen(
@@ -353,7 +356,7 @@ def run_helper_process(args, *, timeout, drain_channel=None, **kwargs):
             parent, child, notify = drain_channel
             child.close()
             deadline = time.monotonic() + timeout
-            check_ssd_drain_peer(parent, notify, deadline)
+            check_ssd_drain_peer(parent,notify,deadline,prepare_timeout=drain_prepare_timeout)
             parent.close()
             timeout = max(0, deadline - time.monotonic())
         output, errors = process.communicate(timeout=timeout)

@@ -1,5 +1,6 @@
 """Validate a local SQL checkpoint on the qualified candidate PostgreSQL image."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,11 +29,12 @@ class ValidationError(Exception):
     """The isolated validation could not prove recovery of the SQL dump."""
 
 
-def command(docker, *args, timeout=30, stdin=subprocess.DEVNULL):
+def command(docker, *args, timeout=30, stdin=subprocess.DEVNULL, input_data=None):
     try:
+        feed = {'stdin':stdin} if input_data is None else {'input':input_data}
         return subprocess.run(
-            [*docker, *args], env=ENV, stdin=stdin, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+            [*docker, *args], env=ENV, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, check=False, **feed,
         )
     except subprocess.TimeoutExpired:
         raise ValidationError(
@@ -162,6 +164,56 @@ def validate(docker, db_ref, dump_path, check_history, *,
     The HomeCloud user installer fixes the database and role to ``homecloud``.
     The checkpoint already passed the worker's content-hash verification.
     """
+    return _validate(docker,db_ref,dump_path,check_history,database_bytes=database_bytes,
+                     restore_timeout=restore_timeout,ordinary_sql=None)
+
+
+
+_ORDINARY_SCHEMA_GUARD = b"""DO $ordinary_schema$
+BEGIN
+ IF to_regclass('public.users') IS NULL OR to_regclass('public.files') IS NULL OR
+    to_regclass('public.folders') IS NULL OR to_regclass('public.migrations') IS NULL OR
+    to_regclass('public.upload_workspaces') IS NULL OR to_regclass('public.upload_chunks') IS NULL OR
+    to_regclass('public.upload_sessions') IS NULL OR to_regclass('public.ssd_finalization_operations') IS NULL THEN
+  RAISE EXCEPTION 'Missing ordinary recovery schema';
+ END IF;
+END $ordinary_schema$;
+"""
+_ORDINARY_EXTERNAL_GUARD = b"""DO $ordinary_external$
+BEGIN
+ IF to_regclass('public.external_library_uploads') IS NULL OR
+    to_regclass('public.external_library_links') IS NULL THEN
+  RAISE EXCEPTION 'Missing external library delivery schema';
+ END IF;
+ IF EXISTS (SELECT 1 FROM public.external_library_uploads
+            WHERE state IS NULL OR state NOT IN ('done','failed')) THEN
+  RAISE EXCEPTION 'External library delivery requires reconciliation';
+ END IF;
+END $ordinary_external$;
+"""
+
+
+def validate_ordinary(docker, db_ref, dump_path, check_history, *,
+                      database_bytes, guard, guard_sha256, external_profile,
+                      restore_timeout=None):
+    """Run the signed ordinary SQL check only against its disposable PG.
+
+    guard and its expected fingerprint are from the independently verified
+    signed installed source, not from the application archive or operator environment.
+    """
+    if (type(external_profile) is not bool or type(guard) is not bytes
+            or not 1 <= len(guard) <= 64 * 1024 or type(guard_sha256) is not str
+            or hashlib.sha256(guard).hexdigest() != guard_sha256):
+        raise ValidationError('invalid signed ordinary restore validation guard')
+    sql = (b'BEGIN READ ONLY;\nSET LOCAL statement_timeout = 45000;\n'
+           + _ORDINARY_SCHEMA_GUARD + guard + b'\n'
+           + (_ORDINARY_EXTERNAL_GUARD if external_profile else b'') + b'COMMIT;\n')
+    return _validate(docker,db_ref,dump_path,check_history,database_bytes=database_bytes,
+                     restore_timeout=restore_timeout,ordinary_sql=sql)
+
+
+def _validate(docker, db_ref, dump_path, check_history, *,
+              database_bytes, restore_timeout, ordinary_sql):
     if not isinstance(db_ref, str) or not PIN.fullmatch(db_ref):
         raise ValidationError('unpinned PostgreSQL image')
     if (len(docker) != 5 or tuple(docker[:2]) != ('docker', '--config')
@@ -181,12 +233,42 @@ def validate(docker, db_ref, dump_path, check_history, *,
         validate_isolated(
             docker, db_ref, dump, check_history,
             database_bytes=database_bytes,
-            restore_timeout=restore_timeout,
+            restore_timeout=restore_timeout,ordinary_sql=ordinary_sql,
         )
 
 
+
+def recover_owned_ordinary_helper(docker, name, image, volume_root):
+    """Retire an ambiguous create only when the exact owned helper is proved."""
+    result = command(docker,'inspect',name)
+    if result.returncode or not 1 <= len(result.stdout) <= 256 * 1024:
+        return False
+    try:
+        records = json.loads(result.stdout)
+        if type(records) is not list or len(records) != 1:
+            return False
+        view = records[0]
+        identity = view['Id']
+        settings = view['HostConfig']
+        mounts = view['Mounts']
+        if (type(identity) is not str or not re.fullmatch(r'[a-f0-9]{64}',identity)
+                or view['Image'] != image or view['Config']['Labels']['homecloud.restore.validation'] != name
+                or settings['NetworkMode'] != 'none' or settings['ReadonlyRootfs'] is not True
+                or type(mounts) is not list or len(mounts) != 1
+                or mounts[0]['Type'] != 'volume' or mounts[0]['Driver'] != 'local'
+                or mounts[0]['Destination'] != PGDATA
+                or mounts[0].get('RW') is not True):
+            return False
+        source = Path(mounts[0]['Source']).resolve(strict=True)
+        if volume_root not in source.parents or source.stat().st_dev != volume_root.stat().st_dev:
+            return False
+        return command(docker,'rm','-f','-v',identity).returncode == 0
+    except (OSError,ValueError,TypeError,KeyError,ValidationError):
+        return False
+
+
 def validate_isolated(docker, ref, dump, check_history, *,
-                      database_bytes, restore_timeout=None):
+                      database_bytes, restore_timeout=None, ordinary_sql=None):
     image = image_id(docker, ref)
     dump_bytes = os.fstat(dump.fileno()).st_size
 
@@ -206,6 +288,7 @@ def validate_isolated(docker, ref, dump, check_history, *,
         mounts += ['--tmpfs', f'{path}:rw,noexec,nosuid,size={limit}']
     created = command(
         docker, 'create', '--name', name, '--pull=never', '--platform=linux/amd64',
+        *(['--label','homecloud.restore.validation=' + name] if ordinary_sql is not None else []),
         '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
         '--memory', '512m', '--memory-swap', '512m', '--cpus', '1', '--pids-limit', '128',
         *mounts, '-e', 'PGDATA=' + PGDATA, '-e', 'POSTGRES_USER=homecloud',
@@ -214,6 +297,17 @@ def validate_isolated(docker, ref, dump, check_history, *,
     )
     if created.returncode:
         raise ValidationError('isolated PostgreSQL container creation refused')
+
+    if ordinary_sql is not None:
+        try:
+            created_id = created.stdout.decode('ascii').strip()
+        except UnicodeError:
+            created_id = ''
+        if not re.fullmatch(r'[a-f0-9]{64}',created_id):
+            cleaned = recover_owned_ordinary_helper(docker,name,image,volume_root)
+            raise ValidationError('isolated ordinary recovery database identity unavailable'
+                                  + ('' if cleaned else '; isolated resources may require review'))
+        name = created_id
 
     try:
         check_actual_volume(
@@ -238,6 +332,11 @@ def validate_isolated(docker, ref, dump, check_history, *,
         if applied.returncode or len(applied.stdout) > 1024 * 1024:
             raise ValidationError('isolated PostgreSQL migration history unavailable')
         check_history([line.split('|') for line in applied.stdout.decode('utf-8').splitlines()])
+        if ordinary_sql is not None and command(
+                docker, 'exec', '-i', name, *PSQL,
+                timeout=60, input_data=ordinary_sql,
+        ).returncode:
+            raise ValidationError('isolated ordinary recovery pending-state guard refused')
     finally:
         if command(docker, 'rm', '-f', '-v', name).returncode:
             raise ValidationError('isolated PostgreSQL cleanup failed')
