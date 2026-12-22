@@ -1048,6 +1048,10 @@ def qualify_external_profile(profile, *, protected_paths=()):
     raw = _ext_read_profile(profile)
     if raw is None:
         return None
+    return _ext_qualify_external_profile(profile,raw,protected_paths)
+
+
+def _ext_qualify_external_profile(profile, raw, protected_paths, *, staged_target=None):
     sources, writers, registry = _ext_parse_profile(raw)
     protected = tuple(_ext_canonical_path(str(path), root=True) for path in protected_paths)
     protected += tuple(path.resolve() for path in protected) + (profile,)
@@ -1077,7 +1081,8 @@ def qualify_external_profile(profile, *, protected_paths=()):
     for key, identity in sorted(sources.items()):
         host = _EXT_BASE / key
         root = "/external-libraries/" + key
-        (device, inode, birth), source = qualify(host, identity, writable=key in writers)
+        observed_path = staged_target[1] if staged_target is not None and key == staged_target[0] else host
+        (device, inode, birth), source = qualify(observed_path, identity, writable=key in writers)
         entries.append(dict(key=key, root=root, source=source,
                             filesystemRoot=identity["filesystemRoot"],
                             filesystemType=identity["filesystemType"],
@@ -1111,6 +1116,323 @@ def qualify_external_profile(profile, *, protected_paths=()):
     if _ext_read_profile(profile) != raw:
         raise ValueError("External library approval changed during qualification")
     return {"services": {"backend": {"environment": environment, "volumes": mounts}}}
+
+
+
+
+def qualify_external_replacement_prospective(desired_path, *, old_profile, desired_profile, old_binding,
+        plan, expected_original_source_sha256, approval, target_fd, revalidate_target, protected_paths):
+    """Read-only prospective override. Never a published or active runtime binding.
+
+    Observe the selected freshly approved filesystem at its pinned separate
+    staging mount only; every other enrolled source and the independent registry
+    is fully requalified by the same signed ordinary profile implementation.
+    The returned bind paths remain the canonical final paths.
+    """
+    canonical = lambda obj: json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+    digest = lambda raw: hashlib.sha256(raw).hexdigest()
+    try:
+        key = plan["source_key"]
+        desired_path = _ext_canonical_path(str(desired_path))
+        if (desired_path != _EXT_REPLACEMENT_CONFIG/"replacement-plans"/key/"desired-profile.json"
+                or plan_external_recovery_replacement(old_profile,desired_profile,key=key,
+                    expected_old_profile_sha256=plan["old_profile_sha256"],
+                    expected_original_source_sha256=expected_original_source_sha256) != plan
+                or not callable(revalidate_target) or type(target_fd) is not int or target_fd < 3):
+            raise ValueError("Invalid prospective replacement scope")
+        old_overlay = old_binding["payload"]
+        old = json.loads(old_overlay,object_pairs_hook=_ext_json_object)
+        if (old_overlay != canonical(old)+b"\n"
+                or old_binding["path"] != str(_EXT_REPLACEMENT_CONFIG/"external-libraries.compose.json")
+                or old_binding["sha256"] != digest(old_overlay)
+                or old_binding["authority_sha256"] != digest(canonical({
+                    "profile_sha256":digest(old_profile),"overlay_sha256":digest(old_overlay)}))
+                or old_binding["backend"] != old["services"]["backend"]
+                or old_binding["ssd"]["mode"] != "on"):
+            raise ValueError("Prospective historical worker authority differs")
+        staging,identity = _ext_recovery_approval(approval)
+        if (approval["role"] != "replacement" or approval["source_key"] != key
+                or approval["source_authority"] != expected_original_source_sha256 or identity != plan["new_source"]
+                or staging == _EXT_BASE or staging in _EXT_BASE.parents or _EXT_BASE in staging.parents):
+            raise ValueError("Prospective replacement extent differs")
+        if _ext_read_profile(desired_path) != desired_profile:
+            raise ValueError("Prospective desired approval changed")
+        if revalidate_target(target_fd) is False:
+            raise ValueError("Prospective replacement descriptor changed")
+        mount = _ext_recovery_mount(staging,_ext_mountinfo(),readonly=False)
+        fd_state = _ext_recovery_fd_state(target_fd,mount)
+        known = (mount[1],int(identity["inode"]),int(identity["birthtimeNs"]))
+        if (fd_state[:2] != known[:2] or _ext_recovery_vfs_readonly(target_fd)
+                or _ext_observe(staging,mount) != known):
+            raise ValueError("Prospective replacement physical identity differs")
+        new = _ext_qualify_external_profile(desired_path,desired_profile,protected_paths,
+                                            staged_target=(key,staging))
+        if revalidate_target(target_fd) is False:
+            raise ValueError("Prospective replacement descriptor changed")
+        if (_ext_recovery_mount(staging,_ext_mountinfo(),readonly=False) != mount
+                or _ext_recovery_fd_state(target_fd,mount) != fd_state
+                or _ext_observe(staging,mount) != known
+                or _ext_read_profile(desired_path) != desired_profile):
+            raise ValueError("Prospective replacement mount changed during qualification")
+        # No unrelated overlay drift: all sibling identities, registry, writer
+        # privileges and fixed bind mount paths must exactly match old authority.
+        def without_selected(rendered):
+            backend = rendered["services"]["backend"]
+            env = dict(backend["environment"])
+            raw = json.loads(env.pop("HOMECLOUD_EXTERNAL_LIBRARY_SOURCES"),object_pairs_hook=_ext_json_object)
+            entries = {entry["key"]:entry for entry in raw}
+            if len(entries) != len(raw) or key not in entries:
+                raise ValueError("Prospective replacement lacks selected source")
+            selected = entries.pop(key)
+            return {"backend":{**backend,"environment":env},"siblings":entries},selected
+        old_rest,old_selected = without_selected(old)
+        new_rest,new_selected = without_selected(new)
+        if old_rest != new_rest or old_selected == new_selected:
+            raise ValueError("Prospective replacement changed retained authority")
+        payload = canonical(new)+b"\n"
+        if not 0 < len(payload) <= 32768:
+            raise ValueError("Prospective signed overlay too large")
+        return {"path":old_binding["path"],"sha256":digest(payload),"authority_sha256":digest(canonical({
+                    "profile_sha256":digest(desired_profile),"overlay_sha256":digest(payload)})),
+                "backend":new["services"]["backend"],"payload":payload,"ssd":old_binding["ssd"]}
+    except (OSError,ValueError,TypeError,KeyError,AttributeError) as error:
+        raise ValueError("Prospective external replacement authority refused") from None
+
+
+# Dedicated replacement publication, reached only by an already admitted
+# signed worker/controller. Ordinary enrolment and update paths never call it.
+_EXT_REPLACEMENT_CONFIG = Path("/etc/homecloud")
+_EXT_REPLACEMENT_OWNER = (0,0)
+
+
+@contextmanager
+def _ext_replacement_directory(path):
+    anchor = _ext_open(path)
+    try:
+        fd = os.open(".",os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,dir_fd=anchor)
+        try:
+            def verify():
+                info = os.fstat(fd)
+                visible = _ext_open(path)
+                try:
+                    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                            or (info.st_uid,info.st_gid) != _EXT_REPLACEMENT_OWNER
+                            or os.listxattr(fd)
+                            or not os.path.samestat(info,os.fstat(visible))):
+                        raise ValueError("Unsafe replacement authority directory")
+                finally:
+                    os.close(visible)
+            verify()
+            yield fd,verify
+        finally:
+            os.close(fd)
+    finally:
+        os.close(anchor)
+
+
+def _ext_replacement_read(directory_fd, name, limit, *, optional=False):
+    try:
+        fd = os.open(name,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,dir_fd=directory_fd)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    try:
+        def identity(info):
+            return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+                    info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or (info.st_uid,info.st_gid) != _EXT_REPLACEMENT_OWNER or info.st_nlink != 1
+                or not 1 <= info.st_size <= limit or os.listxattr(fd)):
+            raise ValueError("Unsafe replacement authority file")
+        with os.fdopen(os.dup(fd),"rb") as stream:
+            raw = stream.read(limit+1)
+        if (len(raw) != info.st_size or identity(info) != identity(os.fstat(fd))
+                or identity(info) != identity(os.stat(name,dir_fd=directory_fd,follow_symlinks=False))):
+            raise ValueError("Replacement authority file changed")
+        return raw,(info.st_dev,info.st_ino)
+    finally:
+        os.close(fd)
+
+
+def _ext_replacement_exchange(directory_fd, active, staged, old, new, limit, verify):
+    """Atomic exchange preserving the exact old file until independently rechecked.
+
+    A linked O_TMPFILE is either completely durable or absent even if the
+    process dies during writing. The operation-specific exchange name may
+    hold only the exact old or new payload depending on the committed state.
+    """
+    import ctypes
+    libc = ctypes.CDLL(None,use_errno=True)
+    if not hasattr(os,"O_TMPFILE") or not hasattr(libc,"renameat2") or not hasattr(libc,"linkat"):
+        raise ValueError("Atomic replacement authority exchange unavailable")
+    verify()
+    selected = _ext_replacement_read(directory_fd,active,limit)
+    prepared = _ext_replacement_read(directory_fd,staged,limit,optional=True)
+    if selected[0] == new:
+        if prepared is not None and prepared[0] != old:
+            raise ValueError("Unexpected retained replacement exchange file")
+        return
+    if selected[0] != old or (prepared is not None and prepared[0] != new):
+        raise ValueError("Unknown replacement authority state")
+    if prepared is None:
+        fd = os.open(".",os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC,0o600,dir_fd=directory_fd)
+        try:
+            os.fchown(fd,*_EXT_REPLACEMENT_OWNER)
+            os.fchmod(fd,0o600)
+            with os.fdopen(os.dup(fd),"wb") as stream:
+                stream.write(new)
+                stream.flush()
+                os.fsync(stream.fileno())
+            verify()
+            # No clobber: linkat fails if the operation-specific name exists.
+            if libc.linkat(-100,os.fsencode(f"/proc/self/fd/{fd}"),
+                           directory_fd,os.fsencode(staged),0x400) != 0:
+                raise ValueError("Cannot durably prepare replacement authority exchange")
+            os.fsync(directory_fd)
+        finally:
+            os.close(fd)
+        prepared = _ext_replacement_read(directory_fd,staged,limit)
+    verify()
+    if (_ext_replacement_read(directory_fd,active,limit) != selected
+            or _ext_replacement_read(directory_fd,staged,limit) != prepared):
+        raise ValueError("Replacement authority changed before exchange")
+    # Both locked exact files must exist. Never rename over a missing target.
+    if libc.renameat2(directory_fd,os.fsencode(staged),directory_fd,os.fsencode(active),2) != 0:
+        raise ValueError("Atomic replacement authority exchange refused")
+    os.fsync(directory_fd)
+    if (_ext_replacement_read(directory_fd,active,limit) != prepared
+            or _ext_replacement_read(directory_fd,staged,limit) != selected):
+        raise ValueError("Replacement authority differs after exchange")
+    verify()
+
+
+def publish_external_replacement_authority(directory, *, old_profile, desired_profile, old_binding,
+        plan, expected_original_source_sha256, operation, expected_new_binding, protected_paths,
+        verify_owned_cutover, verify_final_mount, record_publication):
+    """Publish only an exact qualified replacement, never trust offsite/journal alone.
+
+    The signed caller must retain both operation locks, independently authorize
+    the selected backup and exact old binding before MOVE, persist its operation
+    identity, inhibit all writers, and re-establish custody and verified bytes
+    after a crash. Callbacks *must* reprove those facts, not return cached
+    assertions. No Docker action, mount, reindex or grant is performed here.
+    """
+    if (sys.platform != "linux" or Path(directory) != _EXT_REPLACEMENT_CONFIG
+            or os.geteuid() != _EXT_REPLACEMENT_OWNER[0]
+            or type(operation) is not str or not re.fullmatch(r"[a-f0-9]{64}",operation)
+            or not all(callable(proof) for proof in (verify_owned_cutover,verify_final_mount,record_publication))
+            or type(plan) is not dict or type(old_binding) is not dict or type(expected_new_binding) is not dict
+            or not isinstance(protected_paths,(tuple,list,set,frozenset)) or not protected_paths):
+        raise ValueError("Missing signed replacement publication scope")
+    root = Path(directory)
+    canonical = lambda obj: json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+    digest = lambda raw: hashlib.sha256(raw).hexdigest()
+    def binding(profile,overlay,backend):
+        authority = {"profile_sha256":digest(profile),"overlay_sha256":digest(overlay)}
+        return {"path":str(root/"external-libraries.compose.json"),"sha256":authority["overlay_sha256"],
+                "authority_sha256":digest(canonical(authority)),"backend":backend,"payload":overlay,
+                "ssd":old_binding["ssd"]}
+    try:
+        key = plan["source_key"]
+        if plan_external_recovery_replacement(old_profile,desired_profile,key=key,
+                expected_old_profile_sha256=plan["old_profile_sha256"],
+                expected_original_source_sha256=expected_original_source_sha256) != plan:
+            raise ValueError("Replacement publication plan changed")
+        desired = canonical(json.loads(desired_profile,object_pairs_hook=_ext_json_object))
+        if desired_profile not in (desired,desired+b"\n"):
+            raise ValueError("Replacement desired profile is not canonical")
+        old_overlay = old_binding["payload"]
+        old_render = json.loads(old_overlay,object_pairs_hook=_ext_json_object)
+        if (type(old_overlay) is not bytes or not 0 < len(old_overlay) <= 32768
+                or old_overlay != canonical(old_render)+b"\n"
+                or set(old_render) != {"services"} or set(old_render["services"]) != {"backend"}
+                or old_binding["ssd"]["mode"] != "on"
+                or old_binding != binding(old_profile,old_overlay,old_render["services"]["backend"])):
+            raise ValueError("Replacement old overlay differs from saved worker authority")
+        plan_path = root/"replacement-plans"/key
+        with _ext_replacement_directory(root) as (active_fd,check_active), \
+                _ext_replacement_directory(plan_path) as (plan_fd,check_plan):
+            def proof():
+                if verify_owned_cutover() is False or verify_final_mount() is False:
+                    raise ValueError("Replacement publication ownership or mount proof refused")
+                check_active()
+                check_plan()
+                for name,expected,limit in (("previous-profile.json",old_profile,16384),
+                       ("previous-overlay.json",old_overlay,32768),("desired-profile.json",desired_profile,16384)):
+                    if _ext_replacement_read(plan_fd,name,limit)[0] != expected:
+                        raise ValueError("Replacement rooted approval bytes changed")
+            proof()
+            def derive():
+                rendered = qualify_external_profile(plan_path/"desired-profile.json",protected_paths=protected_paths)
+                if (type(rendered) is not dict or set(rendered) != {"services"}
+                        or set(rendered["services"]) != {"backend"}
+                        or type(rendered["services"]["backend"]) is not dict):
+                    raise ValueError("Replacement final signed overlay unavailable")
+                payload = canonical(rendered)+b"\n"
+                if not 0 < len(payload) <= 32768:
+                    raise ValueError("Replacement signed overlay too large")
+                return binding(desired_profile,payload,rendered["services"]["backend"])
+            wanted = derive()
+            if wanted != expected_new_binding:
+                raise ValueError("Replacement final signed authority differs from pinned prospective binding")
+            new_overlay = wanted["payload"]
+            if new_overlay == old_overlay:
+                raise ValueError("Replacement final overlay did not change")
+            names = ("external-libraries.json","external-libraries.compose.json")
+            stale = (old_profile,old_overlay)
+            fresh = (desired_profile,new_overlay)
+            limits = (16384,32768)
+            staged = tuple(f".external-replacement-{operation}-{role}.exchange" for role in ("profile","overlay"))
+            def check_pair():
+                proof()
+                if derive() != wanted or expected_new_binding != wanted:
+                    raise ValueError("Replacement final signed physical authority changed")
+                proof()
+                pair = tuple(_ext_replacement_read(active_fd,name,limit)[0] for name,limit in zip(names,limits))
+                if pair not in (stale,(fresh[0],stale[1]),fresh):
+                    raise ValueError("Unknown replacement authority pair")
+                # A retained exchange file must match this operation's exact state.
+                for i,(name,limit) in enumerate(zip(staged,limits)):
+                    item = _ext_replacement_read(active_fd,name,limit,optional=True)
+                    if item is not None and item[0] != (fresh[i] if pair[i] == stale[i] else stale[i]):
+                        raise ValueError("Unexpected replacement exchange artifact")
+                return pair
+            def record(phase,pair):
+                if check_pair() != pair:
+                    raise ValueError("Replacement publication changed before journal")
+                evidence = {"profile_sha256":digest(pair[0]),"overlay_sha256":digest(pair[1])}
+                record_publication(phase,evidence)
+                if check_pair() != pair:
+                    raise ValueError("Replacement publication changed after journal")
+            pair = check_pair()
+            if pair[0] == stale[0]:
+                _ext_replacement_exchange(active_fd,names[0],staged[0],stale[0],fresh[0],limits[0],check_pair)
+                pair = check_pair()
+            # Idempotent receipt reconciliation covers death after exchange and
+            # before its marker; caller enforces monotonic journal phase.
+            if pair != fresh:
+                record("PROFILE_PUBLISHED",(fresh[0],stale[1]))
+                _ext_replacement_exchange(active_fd,names[1],staged[1],stale[1],fresh[1],limits[1],check_pair)
+            record("OVERLAY_VERIFIED",fresh)
+            for i,(name,limit) in enumerate(zip(staged,limits)):
+                check_pair()
+                item = _ext_replacement_read(active_fd,name,limit,optional=True)
+                if item is not None:
+                    if item[0] != stale[i] or _ext_replacement_read(active_fd,name,limit) != item:
+                        raise ValueError("Replacement retained exchange identity changed")
+                    os.unlink(name,dir_fd=active_fd)
+                    os.fsync(active_fd)
+            if check_pair() != fresh:
+                raise ValueError("Replacement completed authority changed")
+            if qualify_external_profile(root/names[0],protected_paths=protected_paths) != {
+                    "services":{"backend":wanted["backend"]}}:
+                raise ValueError("Replacement active signed authority differs")
+            proof()
+            return wanted
+    except (OSError,KeyError,TypeError,AttributeError) as error:
+        raise ValueError("Replacement authority publication refused") from None
 
 
 def _ext_recovery_approval(record):
