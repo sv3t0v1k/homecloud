@@ -144,7 +144,7 @@ def accept(line, nonce, target, phase):
     event = stock['ev'](line)
     if event.get('phase') == 'STOP':
         reason=event.get('stage')
-        need(set(event) in ({'phase','stage'},{'phase','stage','worker_phase'}) and type(reason) is str
+        need(set(event) in ({'phase','stage'},{'phase','stage','worker_phase'},{'phase','stage','resume_failure'}) and type(reason) is str
              and re.fullmatch('[A-Z_]{1,32}',reason), 'invalid disposable refusal receipt')
         if phase=='capture':
             need(reason in fixture['CAPTURE_STOP_STAGES'], 'invalid disposable capture refusal stage')
@@ -153,7 +153,15 @@ def accept(line, nonce, target, phase):
             need(phase in ('replace','resume') and reason in ('INTERRUPT','ROLL_FORWARD','REPEAT')
                  and type(worker) is str and re.fullmatch('[A-Z_]{1,32}',worker),
                  'invalid native worker refusal phase')
-        raise ValueError(f'disposable replacement stopped at {phase}: {reason}'+(' '+worker if worker else ''))
+        suffix = ' '+worker if worker else ''
+        if 'resume_failure' in event:
+            closed = event['resume_failure']
+            need(phase == 'resume' and fixture['valid_resume_failure'](reason,closed),
+                 'invalid disposable resume refusal details')
+            suffix = f" {closed['check']} {closed['reason']}"
+            if 'exit' in closed:
+                suffix += f" {closed['exit']}"
+        raise ValueError(f'disposable replacement stopped at {phase}: {reason}'+suffix)
     shared = {'phase','fixture_id','manifest_sha256','channel'}
     need((event.get('fixture_id'),event.get('manifest_sha256'),event.get('channel')) ==
          (nonce,target['manifest'],target['channel']), 'disposable replacement evidence differs from signed candidate')

@@ -69,6 +69,26 @@ def fixture_read_root(uuid_plan, first_boot, control):
 
 
 class ClosedColdContract(unittest.TestCase):
+    def test_cold_driver_keeps_exact_failed_check_without_raw_exception(self):
+        second = COLD['second']
+        driver = second['complete_after_cold']
+        verifier = COLD['verify_cold_boot']
+        target = COLD['boot_paths'](DATA['source_key'])[1]
+        with (
+            mock.patch.dict(driver.__globals__,{'PHASE':'GUARD','RESUME_CHECK':None,
+                'load_cold_fixture':lambda:SimpleNamespace(verify_cold_boot=verifier)}),
+            mock.patch.dict(verifier.__globals__,{'BOOT':mock.Mock(**{'read_text.return_value':THIRD+'\n'})}),
+            mock.patch.dict(second,{'require_signed_install':mock.Mock()}),
+            mock.patch.multiple(F,_guest_disposable_guard=mock.Mock(),
+                               _root_file=mock.Mock(side_effect=PermissionError(13,'synthetic-private'))),
+        ):
+            with self.assertRaises(PermissionError) as failed:
+                driver(DATA,DATA,REQUEST,[],target)
+            self.assertEqual(driver.__globals__['PHASE'],'COLD_GUARD')
+            detail = F.resume_failure(driver.__globals__['RESUME_CHECK'],failed.exception)
+            self.assertEqual(detail,{'check':'COLD_PRIOR_MIXED','reason':'OS_EACCES'})
+            self.assertTrue(F.valid_resume_failure('COLD_GUARD',detail))
+
     def test_exact_systemd_order_points_to_real_generated_unit_name(self):
         stage,final=COLD['boot_paths']('archive')
         unit=subprocess.check_output(['/usr/bin/systemd-escape','--path','--suffix=mount',str(final)]).decode().strip()

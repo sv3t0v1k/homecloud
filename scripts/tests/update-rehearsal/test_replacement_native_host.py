@@ -382,6 +382,45 @@ class Contract(unittest.TestCase):
             with self.subTest(case=stdout), self.assertRaises((ValueError,RuntimeError)):
                 parse(stdout)
 
+    def test_exact_cold_stop_details_are_closed_and_bound_to_resume(self):
+        stop = {'phase':'STOP','stage':'COLD_GUARD'}
+        detail = {'check':'COLD_BOOT_UNIT_STATE','reason':'COMMAND_SYSTEMCTL_ACTIVE','exit':3}
+        row = {**stop,'resume_failure':detail}
+        with self.assertRaisesRegex(ValueError,
+                r'^disposable replacement stopped at resume: COLD_GUARD COLD_BOOT_UNIT_STATE COMMAND_SYSTEMCTL_ACTIVE 3$'):
+            host['accept'](json.dumps(row),nonce,candidate,'resume')
+        for bad in ({**detail,'check':'TEST_SECRET'}, {**detail,'reason':'TEST_SECRET'},
+                    {**detail,'exit':True}, {**detail,'exit':0}, {**detail,'exit':999},
+                    {**detail,'raw':'TEST_SECRET'}, {**detail,'check':'REPEAT_WORKER'},
+                    {'check':'COLD_WRITER_FENCE','reason':'OS_EACCES','exit':13}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError,'^invalid disposable resume refusal details$'):
+                host['accept'](json.dumps({**stop,'resume_failure':bad}),nonce,candidate,'resume')
+        with self.assertRaisesRegex(ValueError,'^invalid disposable resume refusal details$'):
+            host['accept'](json.dumps(row),nonce,candidate,'replace')
+
+    def test_resume_failure_never_exports_data_from_exception(self):
+        diagnostic = host['fixture']['resume_failure']
+        docker = ('/usr/bin/docker','--config','/etc/homecloud/docker','--host',
+                  'unix:///var/run/docker.sock','container','inspect','synthetic-private')
+        cases=(
+            (ValueError('cold boot did not retain the actual mixed configuration'),
+             {'check':'COLD_MIXED_PAIR','reason':'MIXED_PAIR_MISMATCH'}),
+            (ValueError('synthetic-private'),{'check':'COLD_MIXED_PAIR','reason':'VALUE_ERROR'}),
+            (subprocess.CalledProcessError(3,docker,output=b'synthetic-private',stderr=b'synthetic-private'),
+             {'check':'COLD_MIXED_PAIR','reason':'COMMAND_DOCKER_INSPECT','exit':3}),
+            (subprocess.CalledProcessError(999,docker,stderr=b'synthetic-private'),
+             {'check':'COLD_MIXED_PAIR','reason':'COMMAND_EXIT_UNKNOWN'}),
+            (subprocess.TimeoutExpired(docker,100,stderr=b'synthetic-private'),
+             {'check':'COLD_MIXED_PAIR','reason':'TIMEOUT_DOCKER_INSPECT'}),
+            (PermissionError(errno.EACCES,'synthetic-private','/private/fixture'),
+             {'check':'COLD_MIXED_PAIR','reason':'OS_EACCES'}),
+            (OSError(9876,'synthetic-private'),{'check':'COLD_MIXED_PAIR','reason':'OS_UNKNOWN'}),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(diagnostic('COLD_MIXED_PAIR',error),expected)
+                self.assertNotIn('synthetic-private',json.dumps(expected))
+
     def test_capture_stop_rejects_unregistered_stage_text(self):
         import json
         with self.assertRaisesRegex(ValueError,'capture: CAPTURE_BACKUP_APP$'):
