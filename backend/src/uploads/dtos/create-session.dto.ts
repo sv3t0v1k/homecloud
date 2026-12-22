@@ -1,3 +1,4 @@
+import { OWNER_UPLOAD_KEY_PATTERN } from "../owner-admission-replay";
 import {
   IsString,
   IsNumber,
@@ -31,4 +32,9 @@ export class CreateSessionDto {
   @IsOptional()
   @IsNumber()
   parentId?: number;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @Matches(OWNER_UPLOAD_KEY_PATTERN)
+  requestKey?: string;
 }

@@ -92,6 +92,7 @@ run_tests deploy/linux/test_upload_ssd.py
 run_tests deploy/linux/test-external-libraries-plan.py
 run_tests scripts/tests/test-external-library-nginx.py
 run_tests scripts/ci/test-release.py
+run_tests scripts/ci/test-qualify-channel-payload.py
 run_tests scripts/ci/test-release-sign.py
 run_tests scripts/ci/test-sign-update-catalog.py
 

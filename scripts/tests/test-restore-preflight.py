@@ -20,7 +20,7 @@ CORE = 'users files folders share_links upload_sessions refresh_tokens migration
 COPY_CURRENT = CORE + ' upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations'
 PREVIEW = COPY_CURRENT + ' user_deletion_operations'
 VIEWER = PREVIEW + ' viewer_capabilities'
-CURRENT = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads'
+CURRENT = VIEWER + ' public_share_appearance public_folder_showcase external_libraries external_library_nodes external_library_acl external_library_links external_library_uploads owner_admission_receipts'
 MIGRATIONS = []
 for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     timestamp = path.name.split('-', 1)[0]
@@ -28,12 +28,13 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 46 or MIGRATIONS[-5:] != [
+if len(MIGRATIONS) != 47 or MIGRATIONS[-6:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
     "1792832700000:CreateExternalLibraries1792832700000",
     "1792832800000:ExternalLibraryDeliveries1792832800000",
+    "1792832900000:OwnerAdmissionReceipts1792832900000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -172,6 +173,7 @@ docker() {
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
+        *"Exact owner admission receipt catalog"*) printf '1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78\n' ;;
         *"Exact external library delivery catalog"*) printf 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a\n' ;;
         *"Exact external library catalog"*) printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n' ;;
         *"Exact public folder showcase catalog"*) printf 't\n' ;;

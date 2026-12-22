@@ -1,3 +1,4 @@
+import { OWNER_UPLOAD_KEY_PATTERN } from "../uploads/owner-admission-replay";
 import {
   Controller,
   Get,
@@ -19,7 +20,7 @@ import { Request as ExpressRequest, Response } from "express";
 import * as fs from "fs";
 import { EntityManager } from "typeorm";
 import { FileEntity } from "../entities/file.entity";
-import { IsInt, IsOptional, IsString, MaxLength, Min } from "class-validator";
+import { IsInt, IsOptional, IsString, MaxLength, Min, Matches, ValidateIf } from "class-validator";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { attachmentContentDisposition } from "../common/content-disposition";
 import { FilesService } from "./files.service";
@@ -84,6 +85,11 @@ class CreateFolderDto {
   @IsInt()
   @Min(1)
   parentId?: number;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @Matches(OWNER_UPLOAD_KEY_PATTERN)
+  requestKey?: string;
 }
 
 class UpdateFileDto {
@@ -283,7 +289,8 @@ export class FilesController {
     @Body() dto: CreateFolderDto,
   ) {
     const userId = req.user.userId;
-    return this.filesService.createFolder(userId, dto.name, dto.parentId);
+    return this.filesService.createFolder(userId, dto.name, dto.parentId,
+      ...(dto.requestKey === undefined ? [] as const : [dto.requestKey] as const));
   }
 
   @Get(":id/download")
