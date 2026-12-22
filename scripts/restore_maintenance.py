@@ -759,21 +759,44 @@ def acquire_after_migration(
 
 
 
+def database_replay_checkpoint(snapshot, state, lock, operation_fd, root_fd, token, *, phase):
+    """Match the exact owned storage, service identities and inhibitor."""
+    hold_operation(lock, operation_fd)
+    receipt = read_receipt(state, snapshot, token)
+    require(receipt["phase"] == phase, "Unexpected database restore phase")
+    require(not list(state.glob("restore-migration.*")), "Unexpected restore migration permit")
+    storage.backup_fence(snapshot, root_fd, acquire=False)
+    restore.assert_root(snapshot, root_fd)
+    restore.verify_staged_storage(snapshot, root_fd, receipt.get("staged_storage"))
+    services = storage.release_service_inventory(snapshot, require_ready=False)
+    require(
+        storage.release_service_identities(services)
+        == storage.release_service_identities(receipt["services"]),
+        "Restore service identity changed at database replay boundary",
+    )
+    backend = storage.verify_backup_writers(snapshot)
+    storage.verify_backup_inhibitor(snapshot, backend, expected_identity=receipt["marker_identity"])
+    require(read_receipt(state, snapshot, token) == receipt,
+            "Restore checkpoint changed at database replay boundary")
+    return receipt
+
+
+def mark_database_replay_started(snapshot, state, lock, operation_fd, root_fd, token):
+    """Persist uncertainty before submitting destructive SQL; never retry it."""
+    receipt = database_replay_checkpoint(
+        snapshot,state,lock,operation_fd,root_fd,token,phase="STORAGE_STAGED",
+    )
+    receipt["phase"] = "DB_IN_FLIGHT"
+    write_receipt(state,receipt)
+    require(read_receipt(state,snapshot,token) == receipt,"Database replay admission receipt changed")
+
+
 def mark_database_restored(
     snapshot, state, lock, operation_fd, root_fd, token
 ):
-    hold_operation(lock, operation_fd)
-
-    receipt = read_receipt(state, snapshot, token)
-
-    require(
-        receipt["phase"] == "STORAGE_STAGED",
-        "Unexpected database restore phase",
+    receipt = database_replay_checkpoint(
+        snapshot,state,lock,operation_fd,root_fd,token,phase="DB_IN_FLIGHT",
     )
-
-    restore.assert_root(snapshot, root_fd)
-    restore.verify_staged_storage(snapshot, root_fd, receipt.get("staged_storage"))
-
     receipt["phase"] = "DB_RESTORED"
     write_receipt(state, receipt)
 
@@ -1103,6 +1126,10 @@ def main():
         elif action == "check-root" and len(sys.argv) == 3:
             check_root(snapshot, state, lock, 8, 9, sys.argv[2])
             print("RESTORE_ROOT_VERIFIED")
+
+        elif action == "db-apply-begin" and len(sys.argv) == 3:
+            mark_database_replay_started(snapshot, state, lock, 8, 9, sys.argv[2])
+            print("RESTORE_DATABASE_IN_FLIGHT")
 
         elif action == "db-restored" and len(sys.argv) == 3:
             mark_database_restored(

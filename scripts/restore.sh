@@ -1675,6 +1675,10 @@ python3 -B "$RESTORE_MAINTENANCE" stage \
 python3 -B "$RESTORE_MAINTENANCE" verify-staged "$RESTORE_TOKEN" \
   || die "Prepared storage changed before SQL mutation"
 
+# Journal the uncertainty before the database sees any destructive command.
+python3 -B "$RESTORE_MAINTENANCE" db-apply-begin "$RESTORE_TOKEN" \
+  || die "PostgreSQL replay admission refused; maintenance retained"
+
 # Reset and replay in one PostgreSQL transaction.
 if ! gunzip -c "$PG_DUMP_FILE" | docker compose exec -T db psql \
     -X -v ON_ERROR_STOP=1 --single-transaction \
