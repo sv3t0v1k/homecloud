@@ -325,7 +325,8 @@ def external_payload_copy(input_stream, output, size, expected, guard):
     while left:
         guard()
         blob = external_payload_read(input_stream, min(left, EXTERNAL_PAYLOAD_CHUNK))
-        external_payload_write(output, blob)
+        if output is not None:
+            external_payload_write(output, blob)
         sha.update(blob)
         left -= len(blob)
     external_payload_require(sha.hexdigest() == expected)
@@ -366,17 +367,11 @@ def write_external_source_payload(output, stage_fd, source_key, source_authority
     return hashlib.sha256(raw).hexdigest()
 
 
-def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, *,
-                                 expected_source_key, expected_source_authority, revalidate_stage, limits,
-                                 verify_complete=None):
-    """Check trusted origin and the bounded index before writing private blobs."""
-    from restore_storage import validate_external_bytes
-
+def read_external_source_index(input_stream, expected_index_sha256, *,
+                               expected_source_key, expected_source_authority, limits):
+    """Parse the same canonical bounded frame for verification and staging."""
     external_payload_require(type(expected_index_sha256) is str
                              and EXTERNAL_PAYLOAD_HASH.fullmatch(expected_index_sha256))
-    check = external_payload_stage_guard(stage_fd,revalidate_stage)
-    with os.scandir(stage_fd) as contents:
-        external_payload_require(next(contents,None) is None)
     external_payload_require(external_payload_read(input_stream,len(EXTERNAL_PAYLOAD_MAGIC))
                              == EXTERNAL_PAYLOAD_MAGIC)
     count = int.from_bytes(external_payload_read(input_stream,8),'big')
@@ -402,6 +397,23 @@ def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, 
         expected_source_key,expected_source_authority,index['manifest'],limits=limits,
     )
     external_payload_require(raw == wanted)
+
+    return manifest,files
+
+
+def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, *,
+                                 expected_source_key, expected_source_authority, revalidate_stage, limits,
+                                 verify_complete=None):
+    """Check trusted origin and the bounded index before writing private blobs."""
+    from restore_storage import validate_external_bytes
+
+    check = external_payload_stage_guard(stage_fd,revalidate_stage)
+    with os.scandir(stage_fd) as contents:
+        external_payload_require(next(contents,None) is None)
+    manifest,files = read_external_source_index(
+        input_stream,expected_index_sha256,expected_source_key=expected_source_key,
+        expected_source_authority=expected_source_authority,limits=limits,
+    )
 
     owned = {}
     try:
@@ -432,6 +444,24 @@ def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, 
             os.unlink(name,dir_fd=stage_fd)
         os.fsync(stage_fd)
         raise
+
+
+def verify_external_source_payload(input_stream, expected_index_sha256, *,
+                                   expected_source_key, expected_source_authority,
+                                   check, verify_complete, limits):
+    """Hash and discard every exact payload byte; never open a stage or output."""
+    external_payload_require(callable(check) and callable(verify_complete))
+    check()
+    manifest,files = read_external_source_index(
+        input_stream,expected_index_sha256,expected_source_key=expected_source_key,
+        expected_source_authority=expected_source_authority,limits=limits,
+    )
+    for row in files:
+        external_payload_copy(input_stream,None,row['size'],row['sha256'],check)
+    external_payload_require(input_stream.read(1) == b'')
+    verify_complete()
+    check()
+    return manifest
 
 
 EXTERNAL_AGE_REF_FIELDS = {'source_key','source_authority','generation','index_sha256','sha256','size'}
@@ -587,15 +617,9 @@ def external_age_identity_argument(identity_file):
     return f'/proc/self/fd/{identity_file}', (identity_file,)
 
 
-def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, identity_file,
-                                revalidate_cipher, revalidate_stage, limits):
-    """Verify pinned offsite ciphertext and stream into an exclusive private stage.
-
-    The caller must independently authenticate the expected ref and verify the
-    selected generation, identity key and exclusively held root extents. No
-    plaintext output is trusted until complete age process success. On failure,
-    the payload reader removes only its owned staging blobs.
-    """
+def _read_external_age_generation(cipher_fd, *, expected_ref, identity_file,
+                                  revalidate_cipher, limits, read_payload, check_output=None):
+    """Pin/authenticate ciphertext once, and share the native age transport."""
     ref = validate_external_age_ref(expected_ref,limits=limits)
     external_payload_require(callable(revalidate_cipher))
     revalidate_cipher(cipher_fd)
@@ -611,13 +635,11 @@ def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, ide
         external_payload_require(external_payload_fd_signature(os.fstat(cipher_fd)) == signature
                                  and external_mount_id(cipher_fd) == mount)
 
-    stage_check = external_payload_stage_guard(target_stage_fd,revalidate_stage)
     def check():
         check_cipher()
-        stage_check()
+        if check_output is not None:
+            check_output()
 
-    with os.scandir(target_stage_fd) as contents:
-        external_payload_require(next(contents,None) is None)
     sha,size = _external_age_file_hash(cipher_fd,check,external_age_max_size(limits))
     external_payload_require((sha,size)==(ref['sha256'],ref['size']))
     # stdin consumes this pinned open file description, not a path. Preserve
@@ -634,15 +656,62 @@ def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, ide
             def complete():
                 _external_age_finish(process)
                 check()
-            return read_external_source_payload(
-                _ExternalAgePipe(process.stdout,check),target_stage_fd,ref['index_sha256'],
-                expected_source_key=ref['source_key'],expected_source_authority=ref['source_authority'],
-                revalidate_stage=revalidate_stage,limits=limits,verify_complete=complete,
-            )
+            return read_payload(_ExternalAgePipe(process.stdout,check),ref,check,complete)
         finally:
             _external_age_close(process)
     finally:
         os.lseek(cipher_fd,offset,os.SEEK_SET)
+
+
+
+def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, identity_file,
+                                revalidate_cipher, revalidate_stage, limits):
+    """Verify pinned offsite ciphertext and stream into an exclusive private stage.
+
+    The caller must independently authenticate the expected ref and verify the
+    selected generation, identity key and exclusively held root extents. No
+    plaintext output is trusted until complete age process success. On failure,
+    the payload reader removes only its owned staging blobs.
+    """
+    stage_check = external_payload_stage_guard(target_stage_fd,revalidate_stage)
+    with os.scandir(target_stage_fd) as contents:
+        external_payload_require(next(contents,None) is None)
+
+    def read_payload(stream,ref,check,complete):
+        return read_external_source_payload(
+            stream,target_stage_fd,ref['index_sha256'],
+            expected_source_key=ref['source_key'],expected_source_authority=ref['source_authority'],
+            revalidate_stage=revalidate_stage,limits=limits,verify_complete=complete,
+        )
+
+    return _read_external_age_generation(
+        cipher_fd,expected_ref=expected_ref,identity_file=identity_file,
+        revalidate_cipher=revalidate_cipher,limits=limits,read_payload=read_payload,
+        check_output=stage_check,
+    )
+
+
+def verify_external_generation_bytes(cipher_fd, *, expected_ref, identity_file,
+                                     revalidate_cipher, limits):
+    """Read back authenticated external ciphertext without plaintext staging.
+
+    The caller independently authenticates the expected ref and qualifies the
+    pinned ciphertext and identity key. This verifies the exact canonical index,
+    every individual file digest and length, exact frame EOF, and successful
+    native age completion, returning only the bounded manifest. No destination,
+    plaintext package, or output authority is accepted by this entry point.
+    """
+    def read_payload(stream,ref,check,complete):
+        return verify_external_source_payload(
+            stream,ref['index_sha256'],expected_source_key=ref['source_key'],
+            expected_source_authority=ref['source_authority'],check=check,
+            verify_complete=complete,limits=limits,
+        )
+
+    return _read_external_age_generation(
+        cipher_fd,expected_ref=expected_ref,identity_file=identity_file,
+        revalidate_cipher=revalidate_cipher,limits=limits,read_payload=read_payload,
+    )
 
 
 
@@ -1298,12 +1367,12 @@ def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, 
         return result
 
     def verify_sources():
-        for row in refs:
-            verify(('external-v1',row['source_key'],row['generation'],'source.age'),
-                lambda source,stage,source_pin,stage_pin:decrypt_external_generation(
-                    source,stage,expected_ref=row,identity_file=identity_file,
-                    revalidate_cipher=source_pin,revalidate_stage=stage_pin,limits=limits,
-                ))
+        verify_selected_ordinary_source_artifacts(
+            offsite_fd,refs,identity=identity_file,
+            revalidate_offsite=revalidate_offsite,limits=limits,
+        )
+        offsite()
+        workspace()
     if validated_stage is not None:
         verify_sources()
     application_members = verify((expected['generation'],'backup.age'),
@@ -1590,12 +1659,18 @@ def parse_ordinary_source_receipt(raw, *, channel, project, source_key, generati
 
 def store_ordinary_source_receipt(directory, record):
     """Append trusted receipts only after offsite readback, not in the archive."""
-    from recovery_storage import qualified_state_path
     from restore_storage import EXTERNAL_BYTES_LIMITS
-
     data = ordinary_source_receipt_bytes(record,limits=EXTERNAL_BYTES_LIMITS)
     if len(data) > 4096:
         raise ValueError('ordinary source receipt budget exceeded')
+    store_ordinary_record(directory,record['ref']['generation'],data)
+
+
+def store_ordinary_record(directory,generation,data):
+    from recovery_storage import qualified_state_path
+    if (type(generation) is not str or not ORDINARY_GENERATION.fullmatch(generation)
+            or type(data) is not bytes or not 1 <= len(data) <= ORDINARY_VERIFICATION_MAX):
+        raise ValueError('invalid ordinary archive receipt selection')
     qualified_state_path(directory)
     owner = os.open(directory,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     check = None
@@ -1606,7 +1681,7 @@ def store_ordinary_source_receipt(directory, record):
         info = os.fstat(owner)
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError('ordinary source receipt directory is not private')
-        result = record['ref']['generation'] + '.json'
+        result = generation + '.json'
         fd = os.open(temporary,os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600,dir_fd=owner)
         created = True
@@ -1629,6 +1704,102 @@ def store_ordinary_source_receipt(directory, record):
         finally:
             os.close(owner)
 
+
+
+
+def publish_ordinary_application_generation(application_fd,offsite_fd,workspace_fd, *,
+                                            reference,channel,capture_manifest_sha256,
+                                            recipients,identity_file,revalidate_application,
+                                            revalidate_offsite,revalidate_stage,limits):
+    """Encrypt the fenced app capture, and verify it by reading offsite ciphertext back."""
+    from contextlib import ExitStack
+    application_reference_bytes(reference)
+    generation = reference['generation']
+    if (channel not in ('release','test') or not ORDINARY_GENERATION.fullmatch(generation)
+            or type(capture_manifest_sha256) is not str
+            or not EXTERNAL_PAYLOAD_HASH.fullmatch(capture_manifest_sha256)):
+        raise ValueError('ordinary application publication scope refused')
+    refs = {row['source_key']:row['source_authority'] for row in reference['sources']}
+    for row in reference['sources']:
+        validate_external_age_ref(row,limits=limits)
+    metadata = verify_ordinary_application_stage(
+        application_fd,capture_manifest_sha256=capture_manifest_sha256,revalidate_stage=revalidate_application)
+    local = external_payload_stage_guard(workspace_fd,revalidate_stage)
+    original = external_payload_stage_guard(application_fd,revalidate_application)
+    remote = external_payload_stage_guard(offsite_fd,revalidate_offsite)
+    roots = [(os.fstat(fd).st_dev,os.fstat(fd).st_ino) for fd in (application_fd,offsite_fd,workspace_fd)]
+    if len(set(roots)) != 3:
+        raise ValueError('ordinary application capture/staging/offsite roots overlap')
+    workspace_root = Path('/proc/self/fd') / str(workspace_fd)
+    app = Path('/proc/self/fd') / str(application_fd)
+    with os.scandir(application_fd) as contents:
+        names = [entry.name for entry in contents]
+    app_legacy_names(names,exact_generation=True)
+    remote()
+    os.mkdir(generation,mode=0o700,dir_fd=offsite_fd)
+    os.fsync(offsite_fd)
+    with ExitStack() as stack:
+        output_dir,output_pin = open_ordinary_archive_file(
+            stack,offsite_fd,(generation,),revalidate_root=revalidate_offsite,terminal_directory=True,
+        )
+        output_guard = external_payload_stage_guard(output_dir,output_pin)
+        cipher = os.open('backup.age',os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                         0o600,dir_fd=output_dir)
+        stack.callback(os.close,cipher)
+        owned = os.fstat(cipher)
+
+        def verify_cipher():
+            remote()
+            original()
+            output_guard(cipher)
+            visible = os.stat('backup.age',dir_fd=output_dir,follow_symlinks=False)
+            if (owned.st_dev,owned.st_ino) != (visible.st_dev,visible.st_ino):
+                raise ValueError('ordinary application ciphertext destination changed')
+
+        recipient,key_fds = external_age_identity_argument(recipients)
+        verify_cipher()
+        process = subprocess.Popen(['age','-R',recipient],stdin=subprocess.PIPE,stdout=cipher,
+                                   stderr=subprocess.DEVNULL,bufsize=0,pass_fds=key_fds,start_new_session=True)
+        try:
+            with tarfile.open(fileobj=_ExternalAgePipe(process.stdin,verify_cipher),
+                              mode='w|',bufsize=EXTERNAL_PAYLOAD_CHUNK) as archive:
+                write_application_members(archive,[app/name for name in names],reference=reference)
+            process.stdin.close()
+            _external_age_finish(process)
+        finally:
+            _external_age_close(process)
+        verify_cipher()
+        os.fsync(cipher)
+        os.fsync(output_dir)
+        sha,size = _external_age_file_hash(cipher,verify_cipher,ORDINARY_APP_CIPHER_MAX)
+        record = {'format':ORDINARY_VERIFICATION_FORMAT,'channel':channel,
+                  'capture_manifest_sha256':capture_manifest_sha256,'application_cipher':{'sha256':sha,'size':size},
+                  'reference':reference}
+        approved = parse_ordinary_verification_receipt(
+            json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n',
+            channel=channel,project=reference['project'],generation=generation,expected_source_authorities=refs,
+        )
+        with ExitStack() as readback:
+            temp = Path(readback.enter_context(tempfile.TemporaryDirectory(
+                dir=workspace_root,prefix='.ordinary-app-readback-')))
+            stage,stage_pin = open_ordinary_archive_file(
+                readback,workspace_fd,(temp.name,),revalidate_root=revalidate_stage,terminal_directory=True,
+            )
+            verified,verified_pin = open_ordinary_archive_file(
+                readback,offsite_fd,(generation,'backup.age'),revalidate_root=revalidate_offsite,
+            )
+            decrypt_ordinary_application_archive(
+                verified,stage,approved_receipt=approved,identity_file=identity_file,
+                revalidate_cipher=verified_pin,revalidate_stage=stage_pin,
+            )
+            if verify_ordinary_application_stage(
+                    stage,capture_manifest_sha256=capture_manifest_sha256,revalidate_stage=stage_pin) != metadata:
+                raise ValueError('ordinary application offsite readback differs')
+            verified_pin(verified)
+        verify_cipher()
+        local()
+        os.fsync(offsite_fd)
+    return approved
 
 
 def prepare_ordinary_replacement_bytes(offsite_fd, workspace_fd, target_fd, *,
@@ -1794,6 +1965,251 @@ def export_ordinary_source_snapshot(environment, source_key):
             'source_key':source_key,'generation':generation,'offsite_verified':True}
 
 
+
+def load_ordinary_capture_references(environment, approved, root, manifest, channel):
+    """Select operator-held receipts for the exactly enrolled original sources."""
+    import recovery_storage as storage
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    authorities = ordinary_inspection_authorities(approved,root,manifest)
+    if not authorities:
+        return []
+    project = approved['intent']['project']
+    base = storage.RELEASE_MAINTENANCE_ROOT.parent
+    policy_path = base / 'recovery-source-selection.json'
+
+    def read_selection():
+        return storage.read_user_recovery_file(policy_path,0o600,storage.BACKUP_STATE_GID,16384)
+
+    raw = read_selection()
+    chosen = json.loads(raw)
+    if (type(chosen) is not dict or set(chosen) != {'format','channel','project','source_generations'}
+            or chosen['format'] != 'homecloud-ordinary-source-selection-v1'
+            or (chosen['channel'],chosen['project']) != (channel,project)
+            or type(chosen['source_generations']) is not dict
+            or set(chosen['source_generations']) != set(authorities)
+            or json.dumps(chosen,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n' != raw):
+        raise ValueError('ordinary application backup requires exact independent source selections')
+    refs = []
+    for key in sorted(authorities):
+        generation = chosen['source_generations'][key]
+        if type(generation) is not str or not ORDINARY_GENERATION.fullmatch(generation):
+            raise ValueError('ordinary source generation selection is not canonical')
+        receipt_path = base/'recovery-verified'/'sources'/key/(generation+'.json')
+        source = storage.read_user_recovery_file(receipt_path,0o600,storage.BACKUP_STATE_GID,4096)
+        result = parse_ordinary_source_receipt(
+            source,channel=channel,project=project,source_key=key,generation=generation,
+            source_authority=authorities[key],limits=EXTERNAL_BYTES_LIMITS,
+        )
+        refs.append(result['ref'])
+    if read_selection() != raw:
+        raise ValueError('ordinary application backup source selection changed')
+    return refs
+
+
+def verify_selected_ordinary_source_artifacts(offsite_fd,refs,*,identity,
+                                               revalidate_offsite,limits):
+    """Authenticate selected ciphertexts, keeping only their closed manifests."""
+    from contextlib import ExitStack
+
+    manifests = {}
+    for ref in refs:
+        validated = validate_external_age_ref(ref,limits=limits)
+        key,generation = validated['source_key'],validated['generation']
+        if key in manifests or not ORDINARY_GENERATION.fullmatch(generation):
+            raise ValueError('ordinary backup source selection differs')
+        with ExitStack() as stack:
+            cipher,cipher_pin = open_ordinary_archive_file(
+                stack,offsite_fd,('external-v1',key,generation,'source.age'),
+                revalidate_root=revalidate_offsite,
+            )
+            manifests[key] = verify_external_generation_bytes(
+                cipher,expected_ref=validated,identity_file=identity,
+                revalidate_cipher=cipher_pin,limits=limits,
+            )
+            cipher_pin(cipher)
+    return manifests
+
+
+def verify_ordinary_live_source_cut(entries, paths, manifests, capture, *, limits):
+    """Compare independently authenticated bytes under the *same* owned app fence."""
+    from restore_storage import external_mount_id, verify_external_snapshot_bytes
+
+    keys = [entry['key'] for entry in entries]
+    if keys != sorted(set(keys)) or set(keys) != set(paths) or set(keys) != set(manifests):
+        raise ValueError('ordinary backup source cut inventory differs')
+    confirm,pulse = capture['confirm'],capture['pulse']
+    confirm()
+    for entry in entries:
+        key = entry['key']
+        path = Path(paths[key])
+        want = (int(entry['device']),int(entry['inode']))
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+        def identify(fd):
+            info = os.fstat(fd)
+            linux_inode = info.st_ino if info.st_ino < 2**63 else info.st_ino - 2**64
+            return info.st_dev,linux_inode,external_mount_id(fd)
+
+        # The path is from the exact current signed read-only overlay. The
+        # sidecar never chooses a live path or an authority. The held fence
+        # excludes every cooperating application writer and active container
+        # bind; operator must keep non-container writers out of the cut.
+        fd = os.open(path,flags)
+        try:
+            expected = identify(fd)
+            if expected[:2] != want:
+                raise ValueError('ordinary backup live source differs from signed identity')
+
+            def pin(observed):
+                pulse()
+                visible = os.open(path,flags)
+                try:
+                    if observed != fd or identify(observed) != expected or identify(visible) != expected:
+                        raise ValueError('ordinary backup live source changed during capture')
+                finally:
+                    os.close(visible)
+
+            verify_external_snapshot_bytes(fd,manifests[key],revalidate_source=pin,limits=limits)
+            confirm()
+            pin(fd)
+        finally:
+            os.close(fd)
+
+
+def capture_ordinary_application_products(stage_fd, capture, *, manifest_sha256,revalidate_stage,
+                                          source_entries,source_paths,source_manifests,limits):
+    """Read the exact protected DB and readonly bind through fixed signed pipes."""
+    from contextlib import ExitStack
+    from recovery_config import compose_command
+    import recovery_storage as storage
+
+    snapshot,confirm = capture['snapshot'],capture['confirm']
+    verify_ordinary_live_source_cut(source_entries,source_paths,source_manifests,capture,limits=limits)
+    confirm()
+    db = [*compose_command(),'--project-name',snapshot['project'],'exec','-T','db']
+    postgres = storage.query([*db,'psql','-X','-v','ON_ERROR_STOP=1','-qAt',
+                              '-U','homecloud','-d','homecloud','-c','SHOW server_version'])
+    count = storage.query([*db,'psql','-X','-v','ON_ERROR_STOP=1','-qAt',
+                           '-U','homecloud','-d','homecloud','-c','SELECT count(*) FROM public.migrations'])
+    if not re.fullmatch(r'[0-9]{1,6}',count):
+        raise ValueError('ordinary capture migration count unavailable')
+    dump = [*db,'pg_dump','-U','homecloud','-d','homecloud','--clean','--if-exists',
+            '--exclude-table-data=public.viewer_capabilities']
+    tar = storage.storage_command(snapshot,'ro',snapshot['image_id'],
+        ['tar','-czf','-','--exclude=./.tmp','--exclude=./.homecloud-storage-identity',
+         '-C',snapshot['target'],'.'])
+    confirm()
+    with ExitStack() as stack:
+        def spawn(arguments,stdin=subprocess.DEVNULL):
+            process = subprocess.Popen(arguments,stdin=stdin,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                       start_new_session=False,bufsize=0)
+
+            def close():
+                if process.stdout is not None:
+                    process.stdout.close()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=30)
+
+            stack.callback(close)
+            return process
+
+        producer = spawn(dump)
+        compressed = spawn(['/usr/bin/gzip','-c'],stdin=producer.stdout)
+        producer.stdout.close()
+        storage_pipe = spawn(tar)
+        captured = capture_ordinary_application_stage(
+            stage_fd,capture_manifest_sha256=manifest_sha256,share_policy=snapshot['share_policy'],
+            postgres_version=postgres,migration_count=int(count),pg_dump_source=compressed.stdout,
+            storage_tar_source=storage_pipe.stdout,confirm_fence=capture['pulse'],revalidate_stage=revalidate_stage,
+        )
+        if any(process.wait(timeout=30) != 0 for process in (compressed,producer,storage_pipe)):
+            raise ValueError('ordinary application backup producer did not complete successfully')
+    confirm()
+    return captured
+
+
+def run_ordinary_application_backup(environment):
+    """Capture under owned fences, then publish an ordinary encrypted generation."""
+    from contextlib import ExitStack
+    from recovery_config import load_ordinary_ssd_recovery_config,signed_recovery_source
+    import recovery_storage as storage
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    approved = load_ordinary_ssd_recovery_config(environment,action='backup',generation=None)
+    runtime,manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root = storage.user_recovery_runtime_root(environment)
+    signed_child = 'deploy/user/update-backup.py'
+    raw = signed_recovery_source(storage,root,manifest,signed_child)
+    transport = {'__name__':'homecloud_signed_ordinary_capture_transport',
+                 '__file__':str(root/signed_child)}
+    exec(compile(raw,str(root/signed_child),'exec'),transport)
+    receive = transport['receive_ssd_drain_channel']
+    links = load_ordinary_capture_references(environment,approved,root,manifest,runtime['UPDATE_CHANNEL'])
+    paths,offsite = approved['configuration'],approved['offsite']
+    receipt_directory = storage.RELEASE_MAINTENANCE_ROOT.parent/'recovery-verified'
+    storage.qualified_state_path(receipt_directory)
+    generation = 'hc_' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:16]
+    ref = {'format':APP_EXTERNAL_REFERENCE_FORMAT,'generation':generation,
+           'project':runtime['COMPOSE_PROJECT_NAME'],'sources':links}
+    application_reference_bytes(ref)
+    with ExitStack() as stack:
+        remote_fd,remote_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_OFFSITE_DIR'],offsite['offsite_identity'])
+        stage_fd,stage_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_PRODUCTION_DIR'],offsite['local_identity'])
+        recipients,recipient_pin = open_ordinary_inspection_key(stack,paths['BACKUP_AGE_RECIPIENTS_FILE'])
+        identity,identity_pin = open_ordinary_inspection_key(stack,paths['BACKUP_AGE_IDENTITY_FILE'])
+
+        def verify_remote(fd):
+            remote_pin(fd)
+            recipient_pin()
+            identity_pin()
+
+        sources = verify_selected_ordinary_source_artifacts(
+            remote_fd,links,identity=identity,
+            revalidate_offsite=verify_remote,limits=EXTERNAL_BYTES_LIMITS,
+        )
+        workspace = Path('/proc/self/fd') / str(stage_fd)
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=workspace,prefix='.app-capture-')))
+        app_fd,app_pin = open_ordinary_archive_file(
+            stack,stage_fd,(temp.name,),revalidate_root=stage_pin,terminal_directory=True)
+        descriptors = storage.verify_user_recovery_locks(environment)
+        # Native command selection remains process-local; none of these
+        # transient values can enable legacy shell or checkpoint intake.
+        os.environ.update(paths)
+        with receive(environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120) as handoff:
+            with storage.ordinary_backup_window(environment,approved,drain_handoff=handoff) as capture:
+                capture_ordinary_application_products(
+                    app_fd,capture,manifest_sha256=manifest['manifest_sha256'],revalidate_stage=app_pin,
+                    source_entries=approved['plan']['manual_external_entries'],
+                    source_paths=approved['plan']['manual_live_sources'],source_manifests=sources,
+                    limits=EXTERNAL_BYTES_LIMITS,
+                )
+        # The app is restored to its former healthy service set before age
+        # and potentially lengthy offsite readback. Both host locks remain held.
+        verified = publish_ordinary_application_generation(
+            app_fd,remote_fd,stage_fd,reference=ref,channel=runtime['UPDATE_CHANNEL'],
+            capture_manifest_sha256=manifest['manifest_sha256'],recipients=recipients,
+            identity_file=identity,revalidate_application=app_pin,revalidate_offsite=verify_remote,
+            revalidate_stage=stage_pin,limits=EXTERNAL_BYTES_LIMITS,
+        )
+        verify_remote(remote_fd)
+        stage_pin(stage_fd)
+    if (load_ordinary_ssd_recovery_config(environment,action='backup',generation=None) != approved
+            or storage.verify_user_recovery_identity(environment,include_manifest=True) != (runtime,manifest)
+            or load_ordinary_capture_references(environment,approved,root,manifest,runtime['UPDATE_CHANNEL']) != links):
+        raise ValueError('ordinary app backup authority changed')
+    store_ordinary_record(
+        receipt_directory,generation,
+        json.dumps(verified,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n',
+    )
+    return {'format':'homecloud-ordinary-archive-backup-v1','channel':runtime['UPDATE_CHANNEL'],
+            'manifest_sha256':manifest['manifest_sha256'],'generation':generation,
+            'verified_sources':len(links),'source_cut_verified':True,'offsite_verified':True}
+
+
 def recovery_descriptors():
     if os.environ.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1':
         return ()
@@ -1925,6 +2341,9 @@ if __name__=='__main__':
                 probe_user_backup(os.environ),
                 sort_keys=True,
             ))
+        elif sys.argv[1:] == ['backup-ordinary-application']:
+            os.umask(0o077)
+            print(json.dumps(run_ordinary_application_backup(os.environ),sort_keys=True))
         elif sys.argv[1:2] == ['export-ordinary-source'] and len(sys.argv) == 3:
             os.umask(0o077)
             print(json.dumps(export_ordinary_source_snapshot(os.environ,sys.argv[2]),sort_keys=True))

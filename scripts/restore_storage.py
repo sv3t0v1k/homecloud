@@ -944,6 +944,39 @@ def validate_external_bytes(stage_fd, manifest, *, revalidate_stage, limits):
     check()
 
 
+def verify_external_snapshot_bytes(source_fd, manifest, *, revalidate_source, limits):
+    """Match the exact path/type/size/bytes of a pinned source without writes.
+
+    A cooperative writer fence must hold across the whole application cut;
+    checking identity and individual files does not freeze unrelated writers.
+    Never accept a cached index as evidence of actual file bytes.
+    """
+    limits = _ext_limits(limits)
+    entries = validate_external_bytes_manifest(manifest, limits=limits)
+    source = _ext_root(source_fd, revalidate_source)
+
+    def check():
+        _ext_guard(source_fd, source, revalidate_source)
+
+    seen = 0
+
+    def compare(path, fd, directory, size, index):
+        nonlocal seen
+        require(index <= len(entries), "External source has unexpected entries")
+        expected_path, row = entries[index-1]
+        require(tuple(path) == expected_path and directory == (row["kind"] == "directory"),
+                "External source inventory differs")
+        if not directory:
+            require(size == row["size"]
+                    and _ext_copy(fd, size, None, source, check) == row["sha256"],
+                    "External source bytes differ")
+        seen = index
+
+    _ext_walk(source_fd, source, check, limits, compare)
+    require(seen == len(entries), "External source entries missing")
+    check()
+
+
 def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
                            revalidate_target, limits):
     """Append-only replay to an approved empty replacement; never unlink target.
@@ -1007,18 +1040,8 @@ def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
         finally:
             os.close(parent)
     os.fsync(target_fd)
-    observed = []
-
-    def readback(path, fd, directory, size, index):
-        if directory:
-            observed.append({"path": path, "kind": "directory"})
-        else:
-            observed.append({"path": path, "kind": "file", "size": size,
-                             "sha256": _ext_copy(fd, size, None, target, check),
-                             "blob": "blob-" + format(index, "08d")})
-
-    _ext_walk(target_fd, target, check, limits, readback)
-    require(observed == manifest["entries"], "External replacement readback mismatch")
+    verify_external_snapshot_bytes(target_fd, manifest,
+                                   revalidate_source=lambda _fd: check(), limits=limits)
     check()
 
 

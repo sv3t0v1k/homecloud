@@ -11779,5 +11779,66 @@ class OrdinarySourceExportTests(unittest.TestCase):
             self.assertEqual(self.events[-1],'release')
 
 
+
+class OrdinaryApplicationBackupTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.environment={'fixture':'signed child environment'}
+        self.receipt={'format':'homecloud-ordinary-archive-backup-v1','channel':'test',
+                      'manifest_sha256':'5'*64,'generation':'hc_20261222T123456Z_'+'a'*16,
+                      'verified_sources':1,'source_cut_verified':True,'offsite_verified':True}
+        self.events=[]
+        self.refuse_post=False
+        @contextmanager
+        def admitted(deps, *, action, generation=None):
+            self.assertEqual((action,generation),('backup',None))
+            def readiness():
+                self.events.append('ready')
+                if self.events.count('ready')==2 and self.refuse_post:
+                    raise worker.Refusal('late signed backup drift')
+            try:
+                yield worker.ManualSSDRecoveryWindow({'channel':'test','manifest_sha256':'5'*64},
+                    True,self.environment,(11,12),readiness)
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def execute(self):
+        def produced(window,deps):
+            self.assertEqual(window.descriptors,(11,12))
+            self.events.append('producer')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_backup_producer',side_effect=produced):
+            return worker.ordinary_application_backup(object())
+
+    def test_signed_app_backup_offsite_evidence_is_not_source_export_or_partial_ack(self):
+        self.assertEqual(self.execute(),self.receipt)
+        self.assertEqual(self.events,['ready','producer','ready','release'])
+        good=self.receipt
+        for changes in ({'format':'homecloud-ordinary-source-export-v1'},{'offsite_verified':False},
+                        {'generation':'../outside'},{'verified_sources':0},{'verified_sources':True},
+                        {'source_cut_verified':False},{'source_cut_verified':1},
+                        {'channel':'release'},{'manifest_sha256':'6'*64}):
+            self.receipt={**good,**changes}
+            with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.execute()
+            self.assertEqual(self.events[-1],'release')
+        self.receipt=good
+        self.events.clear()
+        self.refuse_post=True
+        with self.assertRaisesRegex(worker.Refusal,'late signed backup drift'): self.execute()
+
+    def test_signed_ssd_on_routes_only_backup_and_never_legacy_mutation(self):
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_application_backup',return_value=self.receipt) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy, mock.patch('builtins.print'):
+                worker.main(['recovery-backup'],deps=object())
+                self.assertEqual(native.call_count,int(on))
+                self.assertEqual(legacy.call_count,int(not on))
+                if on: self.assertIsNone(native.call_args.args[1])
+
+
 if __name__ == '__main__':
     unittest.main()

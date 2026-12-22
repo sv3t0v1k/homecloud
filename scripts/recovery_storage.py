@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from recovery_config import (
     SHARE_POLICY_KEYS,
     SHARE_POLICY_LABEL,
@@ -1661,9 +1662,11 @@ def ordinary_ssd_writer_fence(environment, expected, operation_fd, *,
             initial = upload_empty_inventory(fd, root, physical)
             active = True
 
-            def confirm():
+            def confirm(*, full=True):
                 backup_require(active, 'ordinary SSD workspace fence inactive')
                 verify_upload_workspace_flock(fd, root, mount_id=mount_id)
+                if not full:
+                    return None
                 requalify()
                 verify_writer_inhibition()
                 backup_require(upload_empty_inventory(fd, root, physical) == initial,
@@ -2562,10 +2565,30 @@ def check_ordinary_backup_pending(snapshot, approved, environment):
     backup_require(result.returncode == 0,'ordinary capture pending upload or copy state refused')
 
 
+def ordinary_backup_stream_proof(confirm, verify_pins, *, clock=time.monotonic):
+    """Refresh costly signed/daemon/SQL proof without doing it per chunk.
+
+    Every bounded read still proves currently visible pins/owned fences. The
+    caller separately runs unpaced full checks at phase boundaries and
+    before admitting any product or leaving the inhibited window.
+    """
+    next_check = None
+
+    def pulse():
+        nonlocal next_check
+        verify_pins()
+        if next_check is None or clock() >= next_check:
+            confirm()
+            next_check = clock() + 15.0
+
+    return pulse
+
+
 @contextmanager
 def ordinary_backup_window(environment, approved, *, drain_handoff):
     """Fence exact writers for an ordinary capture, not an update checkpoint."""
     from recovery_config import load_ordinary_ssd_recovery_config, ordinary_recovery_commands
+    from restore_storage import external_mount_id
 
     backup_require(callable(drain_handoff) and load_ordinary_ssd_recovery_config(
         environment,action='backup',generation=None) == approved,
@@ -2616,12 +2639,32 @@ def ordinary_backup_window(environment, approved, *, drain_handoff):
                 backup_fence(snapshot,permanent,acquire=True)
                 with ordinary_ssd_writer_fence(environment,approved,operation_fd,action='backup',generation=None,
                                                verify_writer_inhibition=inhibited) as verify_ssd:
+                    permanent_mount = external_mount_id(permanent)
+
+                    def marker_signature():
+                        info = marker.lstat()
+                        return (info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode,
+                                info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+                    owned_marker = marker_signature()
+                    backup_require(list(owned_marker[:2]) == marker_id,
+                                   'ordinary backup maintenance marker changed')
+
+                    def verify_pins():
+                        backup_require(marker_signature() == owned_marker,
+                                       'ordinary backup maintenance marker changed')
+                        verify_upload_workspace_flock(permanent,root,mount_id=permanent_mount)
+                        verify_ssd(full=False)
+
                     def confirm():
+                        verify_pins()
                         backup_fence(snapshot,permanent,acquire=False)
                         return verify_ssd()
+
                     confirm()
                     drain_handoff('writers-fenced')
-                    yield {'snapshot':snapshot,'confirm':confirm,'operation_fd':operation_fd}
+                    yield {'snapshot':snapshot,'confirm':confirm,'operation_fd':operation_fd,
+                           'pulse':ordinary_backup_stream_proof(confirm,verify_pins)}
                     confirm()
             finally:
                 os.close(permanent)

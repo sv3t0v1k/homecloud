@@ -279,6 +279,43 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(list(stage.iterdir()),[])
 
 
+
+    def test_application_capture_publishes_streamed_encrypted_app_without_overwrite(self):
+        app=private_dir(self.recovery,'captured-app')
+        scratch=private_dir(self.recovery,'capture-readback')
+        selected='hc_20261222T123456Z_'+'9'*16
+        reference={**self.expected_reference,'generation':selected}
+        sql=io.BytesIO(gzip.compress(b'CREATE TABLE fixture (id int);'))
+        filetar=io.BytesIO()
+        with tarfile.open(fileobj=filetar,mode='w:gz') as archive:
+            inner=tarfile.TarInfo('verified-file')
+            inner.size=3
+            archive.addfile(inner,io.BytesIO(b'abc'))
+        filetar.seek(0)
+        with pinned(app,True) as (app_fd,app_check):
+            backup.capture_ordinary_application_stage(
+                app_fd,capture_manifest_sha256='5'*64,share_policy={'version':1,'configuration':{}},
+                postgres_version='16.11',migration_count=4,pg_dump_source=sql,storage_tar_source=filetar,
+                confirm_fence=lambda:None,revalidate_stage=app_check,
+            )
+
+        def publish():
+            with pinned(app,True) as (application,app_check),pinned(self.offsite,True) as (offsite,offsite_check), \
+                 pinned(scratch,True) as (workspace,ws_check):
+                return backup.publish_ordinary_application_generation(
+                    application,offsite,workspace,reference=reference,channel='test',capture_manifest_sha256='5'*64,
+                    recipients=self.recipients,identity_file=self.identity,revalidate_application=app_check,
+                    revalidate_offsite=offsite_check,revalidate_stage=ws_check,limits=LIMITS,
+                )
+        result=publish()
+        path=self.offsite/selected/'backup.age'
+        self.assertEqual(result['reference'],reference)
+        self.assertEqual(result['application_cipher'],{'sha256':sha(path),'size':path.stat().st_size})
+        self.assertFalse(any(scratch.iterdir()))
+        with self.assertRaises(FileExistsError): publish()
+        self.assertEqual(sha(path),result['application_cipher']['sha256'])
+
+
     def approved_record(self,expected=None):
         expected=self.expected_reference if expected is None else expected
         receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',

@@ -47,6 +47,40 @@ class ExternalBytesTests(unittest.TestCase):
         self.assertEqual((self.target/'zero').read_bytes(),b'')
         self.assertEqual((self.source/'текст'/'файл').read_bytes(),b'abc')
         self.assertEqual((self.target/'текст'/'файл').stat().st_mode & 0o777, 0o600)
+    def test_readonly_source_cut_proves_exact_paths_types_and_bytes(self):
+        (self.source/'empty').mkdir()
+        (self.source/'original').write_bytes(b'old')
+        manifest=self.capture()
+
+        def verify():
+            return r.verify_external_snapshot_bytes(
+                self.s,manifest,revalidate_source=self.guard,limits=self.limits)
+        verify()
+        self.assertEqual(list(self.target.iterdir()),[])
+        for change in ('same-size-byte','extra-path','missing-path','other-type','substituted-root'):
+            with self.subTest(change=change):
+                original=self.source/'original'
+                if change=='same-size-byte':
+                    original.write_bytes(b'new')
+                elif change=='extra-path':
+                    (self.source/'z').touch()
+                elif change=='missing-path':
+                    original.unlink()
+                elif change=='other-type':
+                    original.unlink()
+                    original.mkdir()
+                else:
+                    self.source.rename(self.root/'former')
+                    self.source.mkdir()
+                with self.assertRaises((r.storage.StorageError,OSError)): verify()
+                self.assertEqual(list(self.target.iterdir()),[])
+                if change=='extra-path': (self.source/'z').unlink()
+                if change=='other-type': original.rmdir()
+                if change=='substituted-root':
+                    self.source.rmdir()
+                    (self.root/'former').rename(self.source)
+                original.write_bytes(b'old')
+        verify()
     def test_capture_refuses_symlink_hardlink_special_reserved_and_budget(self):
         for kind in ('symlink','hardlink','fifo','reserved','too-large'):
             with self.subTest(kind=kind):

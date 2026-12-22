@@ -615,6 +615,32 @@ def ordinary_ssd_external_entries(external):
     return entries
 
 
+def ordinary_ssd_live_sources(external, entries):
+    """Use only the qualified, readonly browse bind for each enrolled source."""
+    import recovery_storage as storage
+
+    targets = {entry['root']:entry['key'] for entry in entries}
+    paths = {}
+    if external is not None:
+        ordinary_ssd_external_paths(external)
+        for bind in external['backend']['volumes']:
+            target = bind.get('target')
+            if target not in targets:
+                continue
+            key = targets[target]
+            try:
+                source = storage.clean_path(bind['source'])
+            except (KeyError,storage.StorageError):
+                raise ConfigError('invalid ordinary external live source path') from None
+            if (key in paths or source in paths.values() or source.startswith('//')
+                    or bind.get('read_only') is not True):
+                raise ConfigError('ordinary external live source is not the unique readonly bind')
+            paths[key] = source
+    if len(targets) != len(entries) or set(paths) != set(targets.values()):
+        raise ConfigError('ordinary external live source inventory differs')
+    return paths
+
+
 def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
     """Read-only plan, not permission to run backup, restore or Compose.
 
@@ -776,6 +802,7 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
                 plan['manual_external_paths'] = ordinary_ssd_external_paths(external)
                 plan['manual_external_entries'] = ordinary_ssd_external_entries(external)
+                plan['manual_live_sources'] = ordinary_ssd_live_sources(external,plan['manual_external_entries'])
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
         if isinstance(error, ConfigError):

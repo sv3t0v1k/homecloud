@@ -151,6 +151,93 @@ if os.environ.get('FIXTURE_AGE_FAIL')==sys.argv[1]:
                         limits=LIMITS)
             self.assertEqual(list(self.target.iterdir()),[])
 
+    def verify_only(self,ref):
+        with pinned(self.cipher,False) as (cipher,cipher_check):
+            os.lseek(cipher,3,os.SEEK_SET)
+            try:
+                return payload.verify_external_generation_bytes(cipher,expected_ref=ref,
+                    identity_file=self.identity,revalidate_cipher=cipher_check,limits=LIMITS)
+            finally:
+                self.assertEqual(os.lseek(cipher,0,os.SEEK_CUR),3)
+
+    def test_verify_only_no_stage_and_no_plaintext_writes(self):
+        (self.target/'keep').write_bytes(b'untouched')
+        with self.fake_age():
+            ref=self.encrypt()
+            with patch.object(payload,'external_payload_stage_guard',side_effect=AssertionError('no stage')), \
+                 patch.object(payload,'external_payload_write',side_effect=AssertionError('no output')):
+                self.assertEqual(self.verify_only(ref),self.manifest)
+        self.assertEqual(list(self.target.iterdir()),[self.target/'keep'])
+        self.assertEqual((self.target/'keep').read_bytes(),b'untouched')
+
+    def test_verify_only_fails_closed_after_valid_stdout_nonzero_age(self):
+        with self.fake_age():
+            ref=self.encrypt()
+            with patch.dict(os.environ,{'FIXTURE_AGE_FAIL':'-d'}):
+                with self.assertRaises((RuntimeError,ValueError,OSError)):self.verify_only(ref)
+        self.assertEqual(list(self.target.iterdir()),[])
+
+    def test_verify_only_ref_and_authority_are_mandatory(self):
+        with self.fake_age():
+            ref=self.encrypt()
+            for bad in (dict(ref,source_key='wrong'),dict(ref,source_authority='b'*64),
+                        dict(ref,index_sha256='b'*64),dict(ref,sha256='b'*64),
+                        dict(ref,size=ref['size']+1)):
+                with self.assertRaises((ValueError,OSError,RuntimeError)):self.verify_only(bad)
+            with pinned(self.cipher,False) as (cipher,_):
+                with self.assertRaises(ValueError):
+                    payload.verify_external_generation_bytes(cipher,expected_ref=ref,
+                        identity_file=self.identity,revalidate_cipher=None,limits=LIMITS)
+        self.assertEqual(list(self.target.iterdir()),[])
+
+    def test_verify_only_cipher_authority_loss_at_completion(self):
+        with self.fake_age():
+            ref=self.encrypt()
+            with pinned(self.cipher,False) as (cipher,cipher_check):
+                completed=False
+                finish=payload._external_age_finish
+                def after(process):
+                    nonlocal completed
+                    finish(process)
+                    completed=True
+                def lost(fd):
+                    cipher_check(fd)
+                    if completed:
+                        raise ValueError('fixture authority lost after age success')
+                with patch.object(payload,'_external_age_finish',side_effect=after),self.assertRaises(ValueError):
+                    payload.verify_external_generation_bytes(cipher,expected_ref=ref,
+                        identity_file=self.identity,revalidate_cipher=lost,limits=LIMITS)
+        self.assertEqual(list(self.target.iterdir()),[])
+
+    @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'),'real age unavailable')
+    def test_real_age_verify_only_rejects_validly_encrypted_bad_frame(self):
+        subprocess.run(['age-keygen','-o',str(self.identity)+'-verify'],check=True,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.identity=Path(str(self.identity)+'-verify')
+        self.recipients.write_bytes(subprocess.check_output(['age-keygen','-y',str(self.identity)]))
+        ref=self.encrypt()
+        self.assertEqual(self.verify_only(ref),self.manifest)
+        with pinned(self.cipher,False) as (cipher,cipher_check):
+            key=os.open(self.identity,os.O_RDONLY|os.O_NOFOLLOW)
+            try:
+                self.assertEqual(payload.verify_external_generation_bytes(cipher,expected_ref=ref,
+                    identity_file=key,revalidate_cipher=cipher_check,limits=LIMITS),self.manifest)
+            finally:
+                os.close(key)
+        framed=subprocess.check_output(['age','-d','-i',str(self.identity),str(self.cipher)],
+                                       stderr=subprocess.DEVNULL)
+        # Re-encrypt malformed synthetic plaintext, independently bind the
+        # new ciphertext digest/size, keep the original expected index. The
+        # inner frame and each individual exact blob digest must still fail.
+        for malformed in (framed[:-1]+bytes([framed[-1]^1]),framed+b'x',framed[:-1]):
+            with self.cipher.open('wb') as out:
+                subprocess.run(['age','-R',str(self.recipients)],input=malformed,
+                               stdout=out,stderr=subprocess.DEVNULL,check=True)
+            false_ref=dict(ref,sha256=hashlib.sha256(self.cipher.read_bytes()).hexdigest(),
+                           size=self.cipher.stat().st_size)
+            with self.assertRaises((ValueError,OSError,RuntimeError)):self.verify_only(false_ref)
+        self.assertEqual(list(self.target.iterdir()),[])
+
     @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'),'real age unavailable')
     def test_real_age_roundtrip_and_authenticated_tamper(self):
         subprocess.run(['age-keygen','-o',str(self.identity)+'-real'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

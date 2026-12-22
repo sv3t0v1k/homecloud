@@ -43,7 +43,10 @@ class OrdinaryBackupWindowTests(unittest.TestCase):
                 self.assertEqual((approved,fd,action,generation),(evidence,11,'backup',None))
                 events.append('ssd-fence-enter')
                 verify_writer_inhibition()
-                yield verify_writer_inhibition
+                def confirm(*,full=True):
+                    if full: verify_writer_inhibition()
+                    else: events.append('ssd-pin')
+                yield confirm
                 verify_writer_inhibition()
                 events.append('ssd-fence-exit')
             context={
@@ -61,6 +64,7 @@ class OrdinaryBackupWindowTests(unittest.TestCase):
                 'checked_storage':{'return_value':snapshot},
                 'verify_backup_capture':{'side_effect':capture},
                 'backup_fence':{'side_effect':lambda *_a,**_k:events.append('permanent-fence')},
+                'verify_upload_workspace_flock':{'side_effect':lambda *_a,**_k:events.append('permanent-pin')},
                 'ordinary_ssd_writer_fence':{'side_effect':fenced},
                 'check_ordinary_backup_pending':{'side_effect':lambda *_:events.append('pending-clean'),'create':True},
                 'finish_backup_maintenance':{'side_effect':lambda *_a,**_k:events.append('clear-marker')},
@@ -78,6 +82,7 @@ class OrdinaryBackupWindowTests(unittest.TestCase):
                 with host.ordinary_backup_window(env,evidence,drain_handoff=drain) as capture_scope:
                     events.append('body')
                     capture_scope['confirm']()
+                    capture_scope['pulse']()
                     if interrupt: raise RuntimeError('capture aborted')
             if interrupt or lost_ownership or early:
                 with self.assertRaises((RuntimeError,host.StorageError)): run()
@@ -102,6 +107,20 @@ class OrdinaryBackupWindowTests(unittest.TestCase):
                 self.assertLess(events.index('writers-fenced'),events.index('body'))
                 self.assertLess(events.index('ssd-fence-exit'),events.index('clear-marker'))
                 self.assertEqual(events[-3:],['pending-clean','clear-marker','start'])
+
+    def test_stream_checks_owned_fences_continuously_and_paces_full_probes(self):
+        from unittest.mock import Mock
+        now=[0.0]
+        full,pin=Mock(),Mock()
+        pulse=host.ordinary_backup_stream_proof(full,pin,clock=lambda:now[0])
+        for tick in (0.0,0.2,0.3,1.0,14.9,15.0,15.01,30.01):
+            now[0]=tick
+            pulse()
+        self.assertEqual(full.call_count,3)
+        self.assertEqual(pin.call_count,8)
+        pin.side_effect=host.StorageError('owned fence lost')
+        with self.assertRaisesRegex(host.StorageError,'fence lost'): pulse()
+        self.assertEqual(full.call_count,3)
 
     def test_orders_drain_both_fences_and_start_only_after_verified_capture(self):
         self.exercise()
