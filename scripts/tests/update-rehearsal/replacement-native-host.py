@@ -25,7 +25,15 @@ fixture = runpy.run_path(str(HERE/'replacement-fixture.py'))
 need = fixture['need']
 # Reviewed exact signed inputs only, enabled in a separate CI-only pin review.
 # A public RELEASE authorization is not inferred from signed TEST.
-APPROVED = {'test': None, 'release': None}
+APPROVED = {
+    'test': {
+        'channel': 'test',
+        'tag': 'test-5988e1caa64cd10fd3fab05d884608e07dfdfef1',
+        'commit': '5988e1caa64cd10fd3fab05d884608e07dfdfef1',
+        'manifest': 'a89b7086f85a47c7c172091950f6c0142069378ea0fe4c322e3389ed07c94115',
+    },
+    'release': None,
+}
 SIGNED_PRODUCT_FILES = (
     'deploy/user/update-worker.py','deploy/linux/preflight.py','deploy/linux/maintenance-inhibit.py',
     'scripts/backup-production.py','scripts/reconcile.py','scripts/recovery_config.py',
