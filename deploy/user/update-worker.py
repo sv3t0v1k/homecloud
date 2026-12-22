@@ -568,6 +568,7 @@ def assert_no_foreign_operation():
     blocked = {
         'maintenance.inhibit',
         'restore.pending.json',
+        'replacement.pending.json',
         'postgres-transition.pending.json',
     }
 
@@ -11044,15 +11045,304 @@ def approve_share_policy_migration(deps, choice):
         release_operation_locks(descriptors)
 
 
+REPLACEMENT_PENDING = 'replacement.pending.json'
+REPLACEMENT_FORMAT = 'homecloud-replacement-request-v1'
+REPLACEMENT_STAGE_BASE = Path('/mnt/homecloud-replacement')
+REPLACEMENT_FINAL_BASE = Path('/mnt/homecloud-external')
+REPLACEMENT_GENERATION = re.compile(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}')
+REPLACEMENT_SOURCE_KEY = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+REPLACEMENT_PHASES = (
+    'ARMED', 'FENCED', 'COPYING', 'VERIFIED_BYTES', 'MOVING', 'VERIFIED_MOUNT',
+    'PUBLISHING', 'VERIFIED_PROFILE', 'QUARANTINING', 'QUARANTINED',
+    'PREPARING_START', 'START_READY', 'ACTIVE', 'COMPLETE',
+)
+
+
+def replacement_bytes(record):
+    return (canonical(record) + '\n').encode('ascii')
+
+
+def replacement_sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def parse_replacement_request(raw, *, channel, project, manifest_sha256, runtime_sha256, generation, source_key):
+    """The root operator selects a generation independently of encrypted input."""
+    hashes = {'manifest_sha256', 'runtime_sha256', 'old_profile_sha256', 'old_overlay_sha256',
+              'desired_profile_sha256', 'source_receipt_sha256'}
+    require(type(raw) is bytes and 0 < len(raw) <= 8192, 'invalid replacement request size')
+    try:
+        record = json.loads(raw.decode('ascii'), object_pairs_hook=unique_upload_json)
+    except (ValueError, UnicodeError, RecursionError):
+        raise Refusal('invalid replacement request encoding') from None
+    require(type(record) is dict and set(record) == hashes | {
+                'format', 'attempt', 'channel', 'project', 'generation', 'source_key'}
+            and record['format'] == REPLACEMENT_FORMAT and replacement_bytes(record) == raw
+            and all(type(record[name]) is str and HASH.fullmatch(record[name]) for name in hashes)
+            and type(record['attempt']) is str and re.fullmatch(r'[a-f0-9]{32}', record['attempt'])
+            and channel in ('test', 'release') and type(project) is str
+            and re.fullmatch(r'[a-z][a-z0-9-]{1,30}', project)
+            and project not in ('homecloud-preview', 'homecloud', 'docker', 'test')
+            and type(generation) is str and REPLACEMENT_GENERATION.fullmatch(generation)
+            and type(source_key) is str and REPLACEMENT_SOURCE_KEY.fullmatch(source_key)
+            and (record['channel'], record['project'], record['manifest_sha256'],
+                 record['runtime_sha256'], record['generation'], record['source_key'])
+                == (channel, project, manifest_sha256, runtime_sha256, generation, source_key)
+            and record['old_profile_sha256'] != record['desired_profile_sha256'],
+            'replacement request differs from the selected signed installation/source')
+    return record
+
+
+def verify_replacement_fstab(raw, source_key, uuid, kind):
+    """Require one independently configured persistent mount, not a second bind."""
+    require(type(raw) is bytes and 0 < len(raw) <= 65536
+            and type(source_key) is str and REPLACEMENT_SOURCE_KEY.fullmatch(source_key)
+            and type(uuid) is str and re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', uuid)
+            and kind in ('ext4', 'xfs'), 'invalid persistent replacement mount request')
+    try:
+        lines = raw.decode('utf-8').splitlines()
+    except UnicodeError:
+        raise Refusal('invalid persistent replacement mount table') from None
+    final = str(REPLACEMENT_FINAL_BASE / source_key)
+    expected = 'UUID=' + uuid
+    found = 0
+    for line in lines:
+        fields = line.partition('#')[0].split()
+        if not fields:
+            continue
+        require(4 <= len(fields) <= 6, 'invalid host mount table entry')
+        device, target, filesystem, options = fields[:4]
+        if target.rstrip('/') != final and uuid.casefold() not in device.casefold():
+            continue
+        requested = options.split(',')
+        require((device, target, filesystem) == (expected, final, kind)
+                and len(set(requested)) == len(requested) and bool(requested)
+                and set(requested) <= {'defaults', 'rw', 'auto', 'nofail', 'nosuid', 'nodev', 'noexec',
+                                       'noatime', 'relatime', 'discard'}
+                and not (set(requested) >= {'noatime', 'relatime'})
+                and len(fields) == 6 and fields[4] in ('0', '1') and fields[5] in ('0', '1', '2'),
+                'replacement persistence must use the exact writable full filesystem')
+        found += 1
+    require(found == 1, 'exactly one persistent replacement mount is required')
+
+
+def advance_replacement_cutover(store, actions):
+    """Monotonic write-ahead protocol. Each effect must re-observe on retry.
+
+    Independent authority is checked both on entry and at each side-effect
+    point by the native adapter. The journal never admits a writer by itself.
+    """
+    while True:
+        phase, proofs = store.read()
+        require(phase in REPLACEMENT_PHASES, 'unknown durable replacement phase')
+        actions.verify(phase, proofs)
+        if phase == 'COMPLETE':
+            return phase
+        target = REPLACEMENT_PHASES[REPLACEMENT_PHASES.index(phase) + 1]
+        receipt = actions.transition(phase, target, proofs)
+        require(type(receipt) is dict and 0 < len(replacement_bytes(receipt)) <= 4096,
+                'replacement effect lacks bounded evidence')
+        store.advance(phase, target, receipt)
+
+
+def replacement_private_dir(path, mode=0o700):
+    verify_deployment_parents(path)
+    require(path.is_absolute() and path.resolve(strict=True) == path,
+            'replacement directory is not canonical')
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode)
+            and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (ROOT_UID, ROOT_GID, mode),
+            'replacement directory is not private')
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        require(os.path.samestat(info, os.fstat(fd))
+                and not {'system.posix_acl_access', 'system.posix_acl_default'}.intersection(os.listxattr(fd)),
+                'replacement directory identity differs')
+    finally:
+        os.close(fd)
+    return info.st_dev, info.st_ino
+
+
+class ReplacementJournal:
+    """One exact pending scope, append-only logical history, no stale replay."""
+    def __init__(self, path, archive, request, prove):
+        self.path, self.archive, self.request, self.prove = path, archive, request, prove
+        self.anchor = (replacement_private_dir(path.parent, 0o711), replacement_private_dir(archive.parent))
+
+    def guard(self):
+        self.prove()
+        require(self.anchor == (replacement_private_dir(self.path.parent, 0o711),
+                                replacement_private_dir(self.archive.parent)),
+                'replacement journal directory changed')
+
+    def load(self, path=None):
+        self.guard()
+        target = self.path if path is None else path
+        require(target in (self.path, self.archive), 'unexpected replacement journal path')
+        if not os.path.lexists(target):
+            return None
+        raw = read_upload_config_bytes(target, 0o600, 65536)
+        try:
+            value = json.loads(raw.decode('ascii'), object_pairs_hook=unique_upload_json)
+        except (ValueError, UnicodeError, RecursionError):
+            raise Refusal('invalid replacement journal') from None
+        require(type(value) is dict and set(value) == {'format', 'request_sha256', 'binding', 'history'}
+                and value['format'] == 'homecloud-replacement-operation-v1'
+                and value['request_sha256'] == self.request
+                and type(value['binding']) is dict and type(value['history']) is list
+                and 0 < len(value['history']) <= len(REPLACEMENT_PHASES)
+                and raw == replacement_bytes(value), 'replacement journal belongs to another operation')
+        for index, item in enumerate(value['history']):
+            require(type(item) is dict and set(item) == {'phase', 'proof'}
+                    and item['phase'] == REPLACEMENT_PHASES[index] and type(item['proof']) is dict
+                    and 0 < len(replacement_bytes(item['proof'])) <= 4096,
+                    'invalid replacement journal phase sequence')
+        self.guard()
+        return value
+
+    def initialize(self, binding):
+        require(self.load() is None and self.load(self.archive) is None,
+                'replacement attempt has durable evidence already')
+        raw = replacement_bytes({'format': 'homecloud-replacement-operation-v1',
+                                 'request_sha256': self.request, 'binding': binding,
+                                 'history': [{'phase': 'ARMED', 'proof': {}}]})
+        require(len(raw) <= 8192, 'replacement initial journal exceeds budget')
+        self.guard()
+        publish_ssd_rollback_file(self.path, raw)
+        require(replacement_bytes(self.load()) == raw, 'replacement command not durably armed')
+
+    def read(self):
+        latest = self.load()
+        require(latest is not None, 'replacement pending journal disappeared')
+        history = {event['phase']: event['proof'] for event in latest['history']}
+        return latest['history'][-1]['phase'], history
+
+    def advance(self, current, expected, proof):
+        prior = self.load()
+        require(prior is not None and prior['history'][-1]['phase'] == current
+                and REPLACEMENT_PHASES[len(prior['history'])] == expected,
+                'replacement journal compare-and-advance refused')
+        raw_prior = replacement_bytes(prior)
+        prior['history'].append({'phase': expected, 'proof': proof})
+        raw = replacement_bytes(prior)
+        self.guard()
+        require(len(raw) <= 65536 and read_upload_config_bytes(self.path, 0o600, 65536) == raw_prior,
+                'replacement journal changed before publication')
+        write_private_file(self.path, raw, gid=ROOT_GID)
+        require(replacement_bytes(self.load()) == raw, 'replacement phase was not durable')
+
+    def complete(self):
+        latest = self.load()
+        require(latest is not None and latest['history'][-1]['phase'] == 'COMPLETE',
+                'cannot archive incomplete replacement')
+        prior = self.load(self.archive)
+        if prior is None:
+            publish_ssd_rollback_file(self.archive, replacement_bytes(latest))
+        require(self.load(self.archive) == latest and self.load() == latest,
+                'replacement archive differs from complete transition')
+        self.path.unlink()
+        fsync_dir(self.path.parent)
+        self.guard()
+
+
+@contextmanager
+def signed_replacement_modules(config, lock):
+    """Import only exact already verified colocated recovery bytes, in-process."""
+    import types
+    files = ('recovery_config', 'recovery_storage', 'restore_storage', 'backup-production', 'reconcile')
+    sources = {}
+    for name in files:
+        relative = 'scripts/' + name + '.py'
+        path = Path(config['compose_project_dir']) / relative
+        raw = read_deployment_file(path, 0o644)
+        require(replacement_sha(raw) == lock['source_files'].get(relative),
+                'replacement recovery module differs from signed deployment')
+        sources[name] = (path, raw)
+    names = {name.replace('-', '_') for name in files}
+    require(not names.intersection(sys.modules), 'ambient recovery module is already loaded')
+    base = dict(os.environ)
+    try:
+        # Age and storage helpers use subprocesses. No operator PYTHONPATH,
+        # Docker context, environment-based command or alternate credentials.
+        os.environ.clear()
+        os.environ.update({**compose_env(config), 'LC_ALL': 'C', 'TZ': 'UTC'})
+        for name, (path, raw) in sources.items():
+            module = types.ModuleType(name.replace('-', '_'))
+            module.__file__ = str(path)
+            sys.modules[module.__name__] = module
+            exec(compile(raw, str(path), 'exec'), module.__dict__)
+        yield {name: sys.modules[name] for name in names}
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+        os.environ.clear()
+        os.environ.update(base)
+
+
+def replacement_old_binding(directory, approved, payload, upload):
+    """Parse historical configuration as provenance, not live write authority."""
+    try:
+        data = json.loads(payload.decode('ascii'), object_pairs_hook=unique_upload_json)
+    except (ValueError, UnicodeError, RecursionError):
+        raise Refusal('invalid retained replacement overlay') from None
+    require(type(data) is dict and set(data) == {'services'} and type(data['services']) is dict
+            and set(data['services']) == {'backend'} and type(data['services']['backend']) is dict
+            and replacement_bytes(data) == payload and replacement_sha(payload) == approved['old_overlay_sha256'],
+            'retained replacement overlay differs from approved history')
+    authority = {'profile_sha256': approved['old_profile_sha256'], 'overlay_sha256': approved['old_overlay_sha256']}
+    return {'path': str(directory / EXTERNAL_OVERLAY_NAME), 'sha256': approved['old_overlay_sha256'],
+            'authority_sha256': replacement_sha(canonical(authority).encode('ascii')),
+            'backend': data['services']['backend'], 'payload': payload, 'ssd': upload}
+
+
+def replacement_pending_proof(config, deps, lock, upload, database):
+    """Check stock pending SQL against the exact, independently inspected live database."""
+    require(type(database) is str and HASH.fullmatch(database), 'invalid replacement database identity')
+    root = Path(config['compose_project_dir'])
+    path = root / 'scripts/recovery-pending.sql'
+    raw = read_deployment_file(path, 0o644)
+    require(replacement_sha(raw) == lock['source_files'].get('scripts/recovery-pending.sql'),
+            'replacement pending SQL guard is not signed')
+    helper = load_signed_module(config, lock, 'update-db-checkpoint.py')
+    guard = helper.get('_ORDINARY_EXTERNAL_GUARD')
+    require(type(guard) is bytes and 0 < len(guard) <= 8192, 'replacement external SQL guard unavailable')
+    replacement_sql(config, deps, database, b'BEGIN READ ONLY;\n' + upload + raw + b'\n' + guard + b'\nCOMMIT;\n')
+
+
+def replacement_psql(config, database):
+    return docker_prefix(config) + [
+        'exec', '-i', database, '/bin/sh', '-ec',
+        'test -n "$POSTGRES_USER"; '
+        'case "$POSTGRES_DB" in ""|*=*|*/*) exit 1;; esac; '
+        'exec env -i PATH=/usr/local/bin:/usr/bin:/bin PGCONNECT_TIMEOUT=3 '
+        'psql -X -Atqw -v ON_ERROR_STOP=1 -h /var/run/postgresql '
+        '-U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+    ]
+
+
+def replacement_sql(config, deps, database, sql):
+    require(type(database) is str and HASH.fullmatch(database) and type(sql) is bytes
+            and 0 < len(sql) <= 65536, 'invalid fixed replacement SQL request')
+    result = deps.run(replacement_psql(config, database), input=sql, env=compose_env(config), timeout=120)
+    require(result.returncode == 0, 'replacement database guard refused')
+
+
 def main(argv=None, deps=None):
     deps = deps or Deps()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
-                                        'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
+                                        'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
+                                        'recovery-replace'))
     parser.add_argument('generation', nargs='?')
+    parser.add_argument('source_key', nargs='?')
     args = parser.parse_args(argv)
+
+    if args.mode == 'recovery-replace':
+        print(json.dumps(ordinary_external_replacement(deps, args.generation, args.source_key), sort_keys=True))
+        return
+    require(args.source_key is None, 'unexpected additional operation selector')
 
     if args.mode == 'repair-launcher':
         repair_bound_runtime_launcher(deps, args.generation)
