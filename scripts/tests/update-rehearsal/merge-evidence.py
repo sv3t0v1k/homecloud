@@ -25,12 +25,17 @@ PUBLISHED_B = '0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd'
 PUBLISHED_B_MANIFEST = '103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'
 OBSERVE_INTENT = 'guest-observe-b'
 OBSERVE_MODE = 'observe-published-b'
+HISTORICAL_INSTALL_INTENT = 'guest-install-b'
+HISTORICAL_INSTALL_MODE = 'install-published-b'
+HISTORICAL_INTENTS = (OBSERVE_INTENT, HISTORICAL_INSTALL_INTENT)
+HISTORICAL_MODES = (OBSERVE_MODE, HISTORICAL_INSTALL_MODE)
 # Closed diagnostic wire values; raw child text is never evidence.
 UPDATE_UI_PHASES = frozenset((
     'validate_plan', 'launch_browser', 'login', 'open_updates', 'source_verified',
     'observe_published_b', 'candidate_and_queue', 'file_canary_source', 'confirm_once',
-    'await_host_terminal', 'fresh_browser_after_update', 'file_canary_target', 'complete',
+    'await_host_terminal', 'fresh_browser_after_update', 'file_canary_target', 'complete', 'post_install_evidence',
 ))
+POST_INSTALL_EVIDENCE_CODES = frozenset(('FINAL_SIGNED_PROBE','FINAL_SIGNED_RECEIPT','FINAL_SIGNED_CATALOGUE'))
 UPDATE_UI_CODES = frozenset((
     'INVALID_PLAN', 'INVALID_ORIGIN', 'INVALID_BASELINE', 'INVALID_TARGET',
     'INVALID_SOURCE_PROOF', 'SOURCE_PROOF_UNAVAILABLE', 'SOURCE_TREE_MISMATCH',
@@ -40,7 +45,8 @@ UPDATE_UI_CODES = frozenset((
     'NO_VERIFIED_CANDIDATE', 'QUEUE_NOT_IDLE', 'JOB_UNAVAILABLE', 'HOST_REFUSED_UPDATE',
     'TERMINAL_NOT_PROVEN', 'REQUEST_NOT_QUEUED', 'UNEXPECTED_SUBMISSION',
     'UNEXPECTED_HTTP_STATUS', 'INVALID_API_RESPONSE', 'RUNNER_ERROR', 'OTHER',
-))
+    'NOT_HISTORICAL_INSTALL_FIXTURE', 'FILE_CANARY_SOURCE_FAILED', 'FILE_CANARY_TARGET_FAILED',
+)) | POST_INSTALL_EVIDENCE_CODES
 PULLS = {
     'A': (175, 'work/ui-rehearsal-v1.0.6', A_HEAD),
     # Owner must pin a new, independently reviewed canonical PR on protected main.
