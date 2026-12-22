@@ -38,6 +38,7 @@ jobs:
           test -c /dev/kvm
           python3 -IB scripts/tests/update-rehearsal/test_replacement_fixture.py
           python3 -IB scripts/tests/update-rehearsal/test_replacement_native_host.py
+          python3 -IB scripts/tests/update-rehearsal/test_replacement_cold_boot.py
           python3 -IB deploy/user/test_replacement_controller.py
           python3 -IB -c 'from runpy import run_path; import os; run_path("scripts/tests/update-rehearsal/replacement-native-host.py")["authorize"](os.environ, os.environ["HC_REPLACEMENT_CHANNEL"])'
           printf 'CI_RUNNER_KIND=github-hosted\n' >> "$GITHUB_ENV"

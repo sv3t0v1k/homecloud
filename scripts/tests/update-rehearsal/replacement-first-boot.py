@@ -214,6 +214,64 @@ def seed_api(p,pwd):
     return internal,after,markers,dict(format='homecloud-replacement-first-boot-secrets-v1',fixture_id=p['id'],admin_password=pwd,active_token=active,revoked_token=revoked,request_id=req,library_id=lib,folder_id=fidr,admin_id=admin,deposit_name=deposit)
 
 
+def verify_same_source_restore(p, password, *, channel, manifest, app_generation, source_key,
+                               previous_files, registry_markers, canary, secrets):
+    # Both original and separately approved offsite extents are still mounted.
+    # The extra file is synthetic, intentionally newer than the app/byte cut.
+    source=MOUNTS['oldsource']; registry=MOUNTS['journal']
+    new=source/'after-app-backup.txt'
+    data=b'newer external bytes must not rewind\n'
+    write(new,data)
+    os.chown(new,1001,65533,follow_symlinks=False)
+    syncdir(source)
+    checked={**previous_files,new.name:sha(data)}
+    captures=[
+        ('recovery-inspect','homecloud-ordinary-archive-inspection-v1',False),
+        ('recovery-validate','homecloud-ordinary-archive-validation-v1',True),
+    ]
+    for action, fmt, sql in captures:
+        result=json.loads(worker(action,app_generation))
+        need(result==dict(format=fmt,channel=channel,manifest_sha256=manifest,generation=app_generation,
+                          sql_validated=sql,application_members=4,verified_sources=1),
+             'ordinary encrypted application validation receipt')
+    result=json.loads(worker('recovery-restore',app_generation))
+    need(result==dict(format='homecloud-ordinary-archive-restore-v1',channel=channel,manifest_sha256=manifest,
+                      generation=app_generation,restored=True,guest_registry_rewritten=False,
+                      external_reindex_required=True,verified_sources=1),'ordinary same-source native restore')
+    need(inventory(source)==checked and inventory(registry)==registry_markers,
+         'same-source restore preserved newer bytes and independent guest registry')
+    api=Api(p)
+    api.token=api.call('POST','/auth/login',dict(email=p['host']+'@example.test',password=password))['accessToken']
+    before=api.call('GET',f"/files/{canary['id']}/download",raw=True)
+    need(len(before)==canary['size'] and sha(before)==canary['sha256'],'ordinary restore internal canary')
+    active='/external-library-guest/'+secrets['active_token']
+    revoked='/external-library-guest/'+secrets['revoked_token']
+    api.call('GET',active,guest=True,status=404)
+    api.call('GET',revoked,guest=True,status=404)
+    # Only the disposable test-created extra is removed so subsequent old
+    # device loss restores the intentionally selected original byte generation.
+    info=new.lstat()
+    need(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and new.read_bytes()==data,
+         'fixture newer file identity changed')
+    new.unlink()
+    syncdir(source)
+    lib=secrets['library_id']
+    root='/external-libraries'
+    need(api.call('POST',root+f'/admin/{lib}/scan')=={'indexed':True},'ordinary restore fresh reindex')
+    entry,=[e for e in api.call('GET',root+f'/admin/{lib}/folders')['entries'] if e['path']==[]]
+    admin=secrets['admin_id']
+    need(api.call('PUT',root+f"/admin/{lib}/folders/{entry['id']}/policy",
+         dict(expectedIdentity=entry['identity'],readMode='all',readUsers=None,uploadUsers=[admin],
+              publishUsers=[admin]))=={'saved':True},'ordinary restore explicit regrant')
+    need(api.call('GET',active,guest=True)=={'read':True,'deposit':False},'restored link has native deposit hold')
+    api.call('GET',revoked,guest=True,status=404)
+    api.call('POST',active+'/upload',(source/secrets['deposit_name']).read_bytes(),guest=True,status=404,
+             headers={'Content-Type':'application/octet-stream','X-Upload-Request':secrets['request_id'],
+                      'X-Upload-Name':'fixture-deposit.bin'})
+    need(inventory(source)==previous_files and inventory(registry)==registry_markers,
+         'ordinary restore replay did not mutate the source or registry')
+
+
 def prepare_first_boot(p, *, signed_channel, signed_manifest, admin_password, disk_uuids, source_key='archive'):
     devices=guard(p,disk_uuids,source_key)
     need(signed_channel in ('test','release') and re.fullmatch(HEX,signed_manifest),'signed manifest')
@@ -256,6 +314,9 @@ def prepare_first_boot(p, *, signed_channel, signed_manifest, admin_password, di
     araw=private(CFG/'recovery-verified'/f'{agen}.json'); ar=json.loads(araw); ac=remote/agen/'backup.age'
     need(araw==enc(ar)+b'\n' and ar['reference']['sources']==[ref] and ar['reference']['generation']==agen and ar['reference']['project']==project and ar['application_cipher']==dict(sha256=sha(ac.read_bytes()),size=ac.stat().st_size),'combined ciphertext readback')
     need(inventory(old)==files and inventory(journal)==markers,'retained bytes and registry after backup')
+    verify_same_source_restore(p,admin_password,channel=signed_channel,manifest=signed_manifest,
+                               app_generation=agen,source_key=source_key,previous_files=files,
+                               registry_markers=markers,canary=internal,secrets=secrets)
     # Persist only retained disks. Original/snapshot are intentionally absent on the second boot.
     fstab=Path('/etc/fstab'); expected=fstab.read_bytes(); need(all(str(MOUNTS[k]).encode() not in expected for k in MOUNTS),'fixture fstab fresh')
     with fstab.open('ab') as stream:

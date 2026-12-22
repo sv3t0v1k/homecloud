@@ -48,6 +48,9 @@ def main():
         import hashlib
         need(hashlib.sha256((guest.TOOL/name).read_bytes()).hexdigest()==guest.PIN[name],
              'pinned stock bootstrap media differs')
+    stage='TRACE_CAPABILITY'
+    guest.cmd('/usr/bin/strace','-qq','-e','trace=renameat2','-e','inject=renameat2:delay_exit=15s:when=1',
+              '-o','/dev/null','--','/usr/bin/true')
     stage='INSTALL'
     guest.cmd('systemctl','start','docker')
     need(not guest.txt('docker','--host','unix:///var/run/docker.sock','ps','-aq'),'existing guest containers')
@@ -88,7 +91,7 @@ def main():
         stream.flush()
         os.fsync(stream.fileno())
     guest.cmd('systemctl','enable',service.name)
-    guest.emit('CAPTURE_VERIFIED',fixture_id=p['id'],manifest_sha256=ident,channel=target['channel'])
+    guest.emit('CAPTURE_VERIFIED',fixture_id=p['id'],manifest_sha256=ident,channel=target['channel'],same_source_restore=True)
 
 
 if __name__=='__main__':

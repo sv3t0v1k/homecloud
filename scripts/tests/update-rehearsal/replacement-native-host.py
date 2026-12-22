@@ -30,9 +30,11 @@ SIGNED_PRODUCT_FILES = (
     'deploy/user/update-worker.py','deploy/linux/preflight.py','deploy/linux/maintenance-inhibit.py',
     'scripts/backup-production.py','scripts/reconcile.py','scripts/recovery_config.py',
     'scripts/recovery_storage.py','scripts/restore_storage.py',
+    'deploy/user/update-backup.py','deploy/user/update-db-checkpoint.py',
+    'scripts/restore.sh','scripts/restore_maintenance.py',
 )
 TOOL_PATHS = ('replacement-fixture.py', 'replacement-stock-install.py',
-              'replacement-first-boot.py', 'replacement-second-boot.py', 'replacement-verify-api.py')
+              'replacement-first-boot.py', 'replacement-second-boot.py', 'replacement-verify-api.py', 'replacement-cold-boot.py')
 
 
 def pin(channel, *, approved=APPROVED):
@@ -119,7 +121,7 @@ def candidate_media(work, target, nonce):
         records.append({'path':'/opt/hc-fixture/'+name,'permissions':'0600','content':path.read_text()})
     config = {'hostname':p['host'],'preserve_hostname':False,'disable_root':True,'ssh_pwauth':False,'users':[],
               'package_update':True,'packages':['ca-certificates','openssl','python3-pexpect','git','sudo',
-                  'docker.io','docker-compose-v2','age','e2fsprogs'],
+                  'docker.io','docker-compose-v2','age','e2fsprogs','strace'],
               'write_files':records,'runcmd':[['/usr/bin/python3','-IB','/opt/hc-fixture/replacement-stock-install.py']],
               'power_state':{'mode':'poweroff','delay':'now','timeout':30,'condition':True}}
     (work/'user-data').write_text('#cloud-config\n'+json.dumps(config))
@@ -135,7 +137,7 @@ def accept(line, nonce, target, phase):
              and re.fullmatch('[A-Z_]{1,32}',reason), 'invalid disposable refusal receipt')
         worker = event.get('worker_phase')
         if worker is not None:
-            need(phase=='replace' and reason in ('INTERRUPT','ROLL_FORWARD','REPEAT')
+            need(phase in ('replace','resume') and reason in ('INTERRUPT','ROLL_FORWARD','REPEAT')
                  and type(worker) is str and re.fullmatch('[A-Z_]{1,32}',worker),
                  'invalid native worker refusal phase')
         raise ValueError(f'disposable replacement stopped at {phase}: {reason}'+(' '+worker if worker else ''))
@@ -143,13 +145,20 @@ def accept(line, nonce, target, phase):
     need((event.get('fixture_id'),event.get('manifest_sha256'),event.get('channel')) ==
          (nonce,target['manifest'],target['channel']), 'disposable replacement evidence differs from signed candidate')
     if phase == 'capture':
-        need(set(event) == shared and event['phase'] == 'CAPTURE_VERIFIED','expected native signed capture proof')
+        need(set(event) == shared|{'same_source_restore'} and event['phase'] == 'CAPTURE_VERIFIED'
+             and event['same_source_restore'] is True,'expected native signed capture and same-source restore proof')
+    elif phase == 'replace':
+        need(set(event)==shared|{'mixed_profile_overlay','inhibitor_retained'}
+             and event['phase']=='REPLACEMENT_MIXED_FENCED' and event['mixed_profile_overlay'] is True
+             and event['inhibitor_retained'] is True,'expected actual mixed publication and durable inhibitor')
     else:
-        need(set(event) == shared|{'files','registry_markers','repeat_terminal','interrupted_roll_forward'}
+        need(phase=='resume' and set(event) == shared|{'files','registry_markers','repeat_terminal',
+                                                       'interrupted_roll_forward','cold_boot_verified'}
              and event['phase'] == 'REPLACEMENT_API_VERIFIED'
              and type(event['files']) is int and 1 <= event['files'] <= 16
              and type(event['registry_markers']) is int and 2 <= event['registry_markers'] <= 16
-             and event['repeat_terminal'] is True and event['interrupted_roll_forward'] is True, 'expected verified native replacement and API receipt')
+             and all(event[key] is True for key in ('repeat_terminal','interrupted_roll_forward','cold_boot_verified')),
+             'expected verified cold native replacement and API receipt')
     return event
 
 
@@ -209,6 +218,7 @@ def main(channel):
         candidate_media(work,target,nonce)
         boot(work,nonce,target,'capture')
         boot(work,nonce,target,'replace')
+        boot(work,nonce,target,'resume')
     print('NATIVE_SIGNED_REPLACEMENT_API_VERIFIED_NOT_UI_UPDATE',flush=True)
 
 

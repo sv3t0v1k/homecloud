@@ -35,13 +35,49 @@ class Contract(unittest.TestCase):
     def test_proof_bound_both_boots_and_repeat(self):
         import json
         e={'phase':'CAPTURE_VERIFIED','fixture_id':nonce,'manifest_sha256':candidate['manifest'],'channel':'test'}
-        self.assertEqual(host['accept'](json.dumps(e),nonce,candidate,'capture'),e)
-        b={**e,'phase':'REPLACEMENT_API_VERIFIED','files':2,'registry_markers':3,'repeat_terminal':True,'interrupted_roll_forward':True}
-        self.assertEqual(host['accept'](json.dumps(b),nonce,candidate,'replace'),b)
+        captured={**e,'same_source_restore':True}
+        self.assertEqual(host['accept'](json.dumps(captured),nonce,candidate,'capture'),captured)
+        with self.assertRaises(ValueError):
+            host['accept'](json.dumps(e),nonce,candidate,'capture')
+        interrupted={**e,'phase':'REPLACEMENT_MIXED_FENCED','mixed_profile_overlay':True,'inhibitor_retained':True}
+        self.assertEqual(host['accept'](json.dumps(interrupted),nonce,candidate,'replace'),interrupted)
+        with self.assertRaises(ValueError):
+            host['accept'](json.dumps({**interrupted,'mixed_profile_overlay':False}),nonce,candidate,'replace')
+        b={**e,'phase':'REPLACEMENT_API_VERIFIED','files':2,'registry_markers':3,'repeat_terminal':True,
+           'interrupted_roll_forward':True,'cold_boot_verified':True}
+        self.assertEqual(host['accept'](json.dumps(b),nonce,candidate,'resume'),b)
         for change in ({'phase':'CAPTURE_VERIFIED'}, {'manifest_sha256':'5'*64}, {'repeat_terminal':False},
                        {'registry_markers':1}, {'password':'never permitted'}):
             with self.assertRaises(ValueError):
-                host['accept'](json.dumps({**b,**change}),nonce,candidate,'replace')
+                host['accept'](json.dumps({**b,**change}),nonce,candidate,'resume')
+
+    def test_all_changed_product_hashes_gate_native_run(self):
+        required={'deploy/user/update-backup.py','deploy/user/update-db-checkpoint.py','scripts/restore.sh',
+                  'scripts/restore_maintenance.py'}
+        self.assertEqual(len(host['SIGNED_PRODUCT_FILES']),12)
+        self.assertTrue(required.issubset(host['SIGNED_PRODUCT_FILES']))
+        # Test only the CLI proof predicate; bootstrap signature checks remain
+        # independently exercised by the stock signed bootstrap test suite.
+        import json
+        with mock.patch('subprocess.run') as child:
+            host['verify_signed_candidate'](candidate)
+        argv=child.call_args.args[0]
+        self.assertEqual(len(argv),10)
+        hashes=json.loads(argv[-1])
+        self.assertEqual(set(hashes),set(host['SIGNED_PRODUCT_FILES']))
+        proof={**candidate,'source_files':hashes,'manifest_sha256':candidate['manifest']}
+        observed={'tag':candidate['tag'],'manifestSha256':candidate['manifest']}
+        trusted={'trusted_test_public_key':lambda:b'synthetic only',
+                 'catalogue_entry':lambda **_:observed,
+                 'CATALOG_BASE':'fixture-only:', 'real_fetch':lambda _:b'local fixture',
+                 'verify_test_lock':lambda *args:(proof,{})}
+        import sys
+        with mock.patch('runpy.run_path',return_value=trusted),mock.patch.object(sys,'argv',argv[3:]):
+            exec(compile(argv[3],'signed-replacement-native-proof','exec'),{})
+            for name in sorted(hashes):
+                proof['source_files']={**hashes,name:'0'*64}
+                with self.subTest(name=name), self.assertRaises(SystemExit):
+                    exec(compile(argv[3],'signed-replacement-native-proof','exec'),{})
 
     def test_dedicated_install_mode_disallows_normal_source_selection(self):
         p={'id':nonce,'host':'hc-ui-update-'+nonce,'mode':guest['REPLACEMENT_MODE'],'ssd':True,

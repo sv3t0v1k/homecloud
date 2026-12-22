@@ -94,3 +94,30 @@ Use one disposable signed guest per required starting generation, never a perman
 - [ ] Execute the ordinary **same-source** app restore and the **replacement**
   cut as independently proven cases, and verify the standard UI upgrade from
   official v1.0.6. Disclose absent or interrupted native evidence explicitly.
+
+### Final fixture ordering before pinning
+
+1. Stock signed install; real source export and application backup, then actual
+   admin inspect, isolated SQL validation and same-source restore against the
+   original approved extent. Confirm newer external bytes survive, the internal
+   file is readable, guest journal stays byte-identical, links do not work
+   before explicit reindex/grant, and the restored old deposit is held.
+2. Power off; next boot physically omits original and snapshot disks. Refuse an
+   independently prepared wrong empty disk before writing; with the correct
+   disk observe same-ID MOVE. On this disposable guest only, use strace's
+   exit-delay for the signed worker's first `renameat2` and kill the own
+   process group **only after independent reads prove new profile + old
+   overlay and the owned maintenance marker**. The product binary and result
+   of the syscall are unmodified. Cleanly power off with the pending operation
+   and mixed pair; this is not abrupt power-loss durability proof.
+3. Boot the identical disposable OS again without the old disks. Prove the
+   real new boot, private mount boundaries created before the persistent
+   exact new UUID mounts, retained journal and inhibitor, no active
+   application writer and still-mixed exact configuration. Resume the same
+   signed request and reverify bytes, API grants, denied old links and registry,
+   and idempotent terminal query. Evidence is valid only if all three
+   distinct boot receipts and clean guest exits occur.
+4. The host checks all twelve reviewed signed runtime source hashes against the
+   official candidate lock before provisioning. Candidate pins are independent
+   from the workflow inputs, and TEST cannot substitute for RELEASE or UI
+   update qualification.
