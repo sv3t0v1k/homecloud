@@ -128,8 +128,9 @@ ext4/XFS в `/mnt/homecloud-replacement/<ключ>` (корень `1001:65533`, 
 bind, `ro` и `noauto`. Worker не форматирует диски.
 
 Перед командой нужны проверенные локальные файлы в защищённом каталоге
-`/etc/homecloud/replacement-plans/<ключ>` (`root:root`, файлы `0600`):
-`previous-profile.json`, `previous-overlay.json`, `desired-profile.json`
+`/etc/homecloud/replacement-plans/<ключ>` (владелец и группа `root:root`,
+права каталога `0700`, без обычных и наследуемых ACL POSIX; файлы
+`root:root`, `0600`): `previous-profile.json`, `previous-overlay.json`, `desired-profile.json`
 и `request.json`. Первые два не изменяются; новый профиль меняет только
 идентичность выбранного устройства. `request.json` — компактный ASCII
 JSON с отсортированными ключами и завершающим LF. В нём:
