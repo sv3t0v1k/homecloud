@@ -1166,6 +1166,354 @@ def read_ordinary_validation_stage(environment, *, generation, action='validate'
         raise ConfigError('ordinary validation stage receipt refused') from None
 
 
+REPLACEMENT_CUTOVER_APPROVAL_FORMAT = 'homecloud-replacement-cutover-approval-v1'
+REPLACEMENT_CUTOVER_JOURNAL_FORMAT = 'homecloud-replacement-cutover-journal-v1'
+REPLACEMENT_CUTOVER_PHASES = (
+    'PREPARED','COPIED_VERIFIED','PROFILE_PUBLISHED','OVERLAY_VERIFIED','RECONCILED',
+)
+_REPLACEMENT_SOURCE_FIELDS = {'filesystemUuid','filesystemRoot','filesystemType','inode','birthtimeNs'}
+_REPLACEMENT_JOURNAL_MAX = 16384
+
+
+def _replacement_canonical(record):
+    return json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n'
+
+
+def _replacement_hash(value):
+    return type(value) is str and _MANUAL_HASH.fullmatch(value) is not None
+
+
+def _replacement_integer(value, *, low, high, signed=False):
+    return (type(value) is str and re.fullmatch(r'-?[1-9][0-9]{0,19}' if signed else r'[1-9][0-9]{0,19}',value)
+            is not None and low <= int(value) <= high)
+
+
+def _replacement_stable_source(record, *, replacement):
+    if (type(record) is not dict or set(record) != _REPLACEMENT_SOURCE_FIELDS
+            or type(record['filesystemUuid']) is not str
+            or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',record['filesystemUuid']) is None
+            or record['filesystemType'] not in ('ext4','xfs')
+            or type(record['filesystemRoot']) is not str):
+        raise ConfigError('invalid replacement stable source identity')
+    root = record['filesystemRoot']
+    if (not root.startswith('/') or root.startswith('//') or os.path.normpath(root) != root
+            or len(root) > 255 or any(ord(char) < 32 or ord(char) > 126 or char == '\\' for char in root)
+            or (replacement and root != '/')
+            or not _replacement_integer(record['inode'],low=-2**63,high=2**63-1,signed=True)
+            or not _replacement_integer(record['birthtimeNs'],low=1,high=2**63-1)):
+        raise ConfigError('unsafe replacement filesystem identity')
+
+
+def replacement_cutover_approval(scope):
+    """Closed immutable approval shape; caller authenticates root-local provenance."""
+    hashes = {'runtime_sha256','manifest_sha256','offsite_reference_sha256',
+              'old_profile_sha256','desired_profile_sha256','old_overlay_sha256','desired_overlay_sha256'}
+    if (type(scope) is not dict or set(scope) != hashes | {
+            'format','attempt','channel','project','generation','source_key','old_source','new_source','new_descriptor'}
+            or scope['format'] != REPLACEMENT_CUTOVER_APPROVAL_FORMAT
+            or type(scope['attempt']) is not str or re.fullmatch(r'[a-f0-9]{32}',scope['attempt']) is None
+            or scope['channel'] not in ('release','test')
+            or type(scope['project']) is not str or re.fullmatch(r'[a-z][a-z0-9-]{1,30}',scope['project']) is None
+            or scope['project'] in ('homecloud-preview','homecloud','docker','test')
+            or type(scope['generation']) is not str or _MANUAL_GENERATION.fullmatch(scope['generation']) is None
+            or type(scope['source_key']) is not str or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',scope['source_key']) is None
+            or not all(_replacement_hash(scope[key]) for key in hashes)
+            or scope['old_profile_sha256'] == scope['desired_profile_sha256']
+            or scope['old_overlay_sha256'] == scope['desired_overlay_sha256']):
+        raise ConfigError('invalid replacement cutover approval')
+    _replacement_stable_source(scope['old_source'],replacement=False)
+    _replacement_stable_source(scope['new_source'],replacement=True)
+    descriptor = scope['new_descriptor']
+    if (scope['old_source']['filesystemUuid'] == scope['new_source']['filesystemUuid']
+            or type(descriptor) is not dict or set(descriptor) != {'device','inode','mount_id'}
+            or not _replacement_integer(descriptor['device'],low=1,high=2**64-1)
+            or descriptor['inode'] != scope['new_source']['inode']
+            or type(descriptor['mount_id']) is not int or not 1 <= descriptor['mount_id'] <= 2**63-1):
+        raise ConfigError('replacement must use distinct approved physical identity')
+    raw = _replacement_canonical(scope)
+    if len(raw) >= _REPLACEMENT_JOURNAL_MAX:
+        raise ConfigError('replacement approval exceeds journal bound')
+    return json.loads(raw)
+
+
+def _replacement_evidence(scope,phase,evidence):
+    if phase not in REPLACEMENT_CUTOVER_PHASES:
+        raise ConfigError('unknown replacement journal phase')
+    fields = {'profile_sha256','overlay_sha256'}
+    if phase != 'PREPARED':
+        fields.add('receipt_sha256')
+    profile = 'old_profile_sha256' if phase in ('PREPARED','COPIED_VERIFIED') else 'desired_profile_sha256'
+    overlay = 'desired_overlay_sha256' if phase in ('OVERLAY_VERIFIED','RECONCILED') else 'old_overlay_sha256'
+    if (type(evidence) is not dict or set(evidence) != fields
+            or not all(_replacement_hash(value) for value in evidence.values())
+            or (evidence['profile_sha256'],evidence['overlay_sha256']) != (scope[profile],scope[overlay])):
+        raise ConfigError('replacement phase evidence differs from approved observation')
+    return dict(evidence)
+
+
+def _replacement_journal_file(phase):
+    return f'{REPLACEMENT_CUTOVER_PHASES.index(phase)+1:02d}-{phase}.json'
+
+
+@contextmanager
+def replacement_cutover_journal(environment,directory,scope,*,target_fd,
+                                 revalidate_target,revalidate_approval,observe_current):
+    """Inert, one-attempt journal under both inherited signed recovery OFDs.
+
+    A future admitted caller must independently verify the separately root-
+    approved old/desired profile, overlay, offsite reference and new extent.
+    The observer returns current independently checked profile/overlay digests;
+    later phase receipt digests bind completed effects, not permission to act.
+    Callbacks must revalidate/raise, never infer authority from archive metadata.
+
+    Only this live context that successfully creates PREPARED can advance.
+    Reopening historical/foreign/partial receipts permits forensic read only,
+    never resume, inference of an interrupted effect, retry, or publication.
+    RECONCILED attests the safe pinned cut after old grant invalidation, never
+    automatic old guest URL/ACL resurrection. This helper writes no profile,
+    overlay, source data, database or service state.
+    """
+    import recovery_storage as storage
+    from restore_storage import external_mount_id
+    from uuid import uuid4
+
+    approved = replacement_cutover_approval(scope)
+    scope_raw = _replacement_canonical(approved)
+    env = dict(environment)
+    if (env.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1'
+            or any(key in env for key in _MANUAL_CHECKPOINT_KEYS)
+            or (env.get('HOMECLOUD_RECOVERY_PROJECT'),env.get('HOMECLOUD_RECOVERY_RUNTIME_SHA256'),
+                env.get('HOMECLOUD_RECOVERY_MANIFEST_SHA256')) != (
+                    approved['project'],approved['runtime_sha256'],approved['manifest_sha256'])
+            or type(target_fd) is not int or target_fd < 3
+            or not all(callable(fn) for fn in (revalidate_target,revalidate_approval,observe_current))):
+        raise ConfigError('invalid replacement journal signed authority')
+    inherited = tuple(storage.verify_user_recovery_locks(env))
+    if len(inherited) != 2 or inherited[0] == inherited[1] or target_fd in inherited:
+        raise ConfigError('replacement journal requires distinct inherited locks and extent FD')
+    runtime,manifest = storage.verify_user_recovery_identity(env,include_manifest=True)
+    if (runtime['UPDATE_CHANNEL'],runtime['COMPOSE_PROJECT_NAME'],manifest['manifest_sha256']) != (
+            approved['channel'],approved['project'],approved['manifest_sha256']):
+        raise ConfigError('replacement journal differs from signed deployment')
+    signed = _replacement_canonical([runtime,manifest])
+    directory = Path(directory)
+    expected_directory = (storage.RELEASE_MAINTENANCE_ROOT.parent/'replacement-cutover'/
+                          approved['channel']/approved['project']/approved['source_key'])
+    if directory != expected_directory:
+        raise ConfigError('replacement journal directory differs from fixed source scope')
+    storage.qualified_state_path(directory)
+    owner = os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    closed = False
+    owned = None
+
+    def acl_safe(fd):
+        return not any(name in ('system.posix_acl_access','system.posix_acl_default')
+                       for name in os.listxattr(fd))
+
+    def fingerprint(info):
+        return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+                info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+    try:
+        initial = os.fstat(owner)
+        mount = external_mount_id(owner)
+        if (owner in inherited or owner == target_fd or not stat.S_ISDIR(initial.st_mode)
+                or initial.st_uid != storage.BACKUP_STATE_UID or initial.st_gid != storage.BACKUP_STATE_GID
+                or stat.S_IMODE(initial.st_mode) != 0o700 or not acl_safe(owner)):
+            raise ConfigError('replacement journal directory not private')
+
+        def root_identity(info):
+            return info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid
+
+        def check():
+            if closed:
+                raise ConfigError('replacement journal context is closed')
+            storage.qualified_state_path(directory)
+            if (root_identity(os.fstat(owner)) != root_identity(initial)
+                    or root_identity(directory.lstat()) != root_identity(initial)
+                    or external_mount_id(owner) != mount or not acl_safe(owner)):
+                raise ConfigError('replacement journal root identity changed')
+            if (tuple(storage.verify_user_recovery_locks(env)) != inherited
+                    or _replacement_canonical(storage.verify_user_recovery_identity(env,include_manifest=True)) != signed):
+                raise ConfigError('replacement journal signed authority changed')
+            if revalidate_approval(json.loads(scope_raw)) is False or revalidate_target(target_fd) is False:
+                raise ConfigError('replacement journal approved scope changed')
+            actual = os.fstat(target_fd)
+            inode = actual.st_ino if actual.st_ino < 2**63 else actual.st_ino-2**64
+            descriptor = {'device':str(actual.st_dev),'inode':str(inode),'mount_id':external_mount_id(target_fd)}
+            if (not stat.S_ISDIR(actual.st_mode) or descriptor != approved['new_descriptor']
+                    or (actual.st_dev,actual.st_ino)==(initial.st_dev,initial.st_ino)):
+                raise ConfigError('replacement journal new descriptor identity differs')
+
+        def read_file(name):
+            fd = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=owner)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != storage.BACKUP_STATE_UID
+                        or info.st_gid != storage.BACKUP_STATE_GID or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= _REPLACEMENT_JOURNAL_MAX
+                        or info.st_dev != initial.st_dev or external_mount_id(fd) != mount or not acl_safe(fd)):
+                    raise ConfigError('unsafe replacement journal member')
+                raw = os.pread(fd,info.st_size+1,0)
+                signature = fingerprint(info)
+                if (len(raw) != info.st_size or fingerprint(os.fstat(fd)) != signature
+                        or fingerprint(os.stat(name,dir_fd=owner,follow_symlinks=False)) != signature):
+                    raise ConfigError('replacement journal member changed')
+                return raw,signature
+            finally:
+                os.close(fd)
+
+        def strict_object(items):
+            result = dict(items)
+            if len(result) != len(items):
+                raise ConfigError('duplicate replacement journal field')
+            return result
+
+        filenames = [_replacement_journal_file(phase) for phase in REPLACEMENT_CUTOVER_PHASES]
+
+        def read_chain(own_pending=None):
+            check()
+            directory_before = fingerprint(os.fstat(owner))
+            names = set()
+            with os.scandir(owner) as directory_entries:
+                for entry in directory_entries:
+                    if entry.name == own_pending:
+                        continue
+                    if entry.name not in filenames or len(names) >= len(filenames):
+                        raise ConfigError('foreign or interrupted replacement journal entry')
+                    names.add(entry.name)
+            if names != set(filenames[:len(names)]):
+                raise ConfigError('replacement journal phase chain has a gap')
+            chain,proofs = [],set()
+            previous = None
+            for index,name in enumerate(filenames[:len(names)]):
+                raw,signature = read_file(name)
+                try:
+                    record = json.loads(raw.decode('ascii'),object_pairs_hook=strict_object)
+                except (ValueError,UnicodeError,RecursionError):
+                    raise ConfigError('invalid replacement journal encoding') from None
+                phase = REPLACEMENT_CUTOVER_PHASES[index]
+                if (type(record) is not dict or set(record) != {
+                        'format','scope','sequence','phase','previous_sha256','evidence'}
+                        or record['format'] != REPLACEMENT_CUTOVER_JOURNAL_FORMAT
+                        or _replacement_canonical(record['scope']) != scope_raw
+                        or type(record['sequence']) is not int or record['sequence'] != index+1
+                        or record['phase'] != phase or record['previous_sha256'] != previous
+                        or raw != _replacement_canonical(record)):
+                    raise ConfigError('foreign or altered replacement journal chain')
+                evidence = _replacement_evidence(approved,phase,record['evidence'])
+                if phase != 'PREPARED':
+                    proof = evidence['receipt_sha256']
+                    if proof in proofs:
+                        raise ConfigError('historical replacement transition receipt reused')
+                    proofs.add(proof)
+                previous = hashlib.sha256(raw).hexdigest()
+                chain.append((raw,signature))
+            check()
+            if fingerprint(os.fstat(owner)) != directory_before:
+                raise ConfigError('replacement journal directory inventory changed during read')
+            return chain
+
+        def observation(expected):
+            current = observe_current()
+            if (type(current) is not dict or set(current) != {'profile_sha256','overlay_sha256'}
+                    or current != {key:expected[key] for key in ('profile_sha256','overlay_sha256')}):
+                raise ConfigError('replacement current profile/overlay observation differs')
+
+        def append(chain,phase,evidence):
+            check()
+            evidence = _replacement_evidence(approved,phase,evidence)
+            observation(evidence)
+            if phase != 'PREPARED' and any(json.loads(raw)['evidence'].get('receipt_sha256') ==
+                                          evidence['receipt_sha256'] for raw,_ in chain):
+                raise ConfigError('historical replacement transition receipt reused')
+            record = {'format':REPLACEMENT_CUTOVER_JOURNAL_FORMAT,'scope':approved,'sequence':len(chain)+1,
+                      'phase':phase,'previous_sha256':hashlib.sha256(chain[-1][0]).hexdigest() if chain else None,
+                      'evidence':evidence}
+            raw = _replacement_canonical(record)
+            if len(raw) > _REPLACEMENT_JOURNAL_MAX:
+                raise ConfigError('replacement journal member exceeds bound')
+            pending = '.pending-' + uuid4().hex
+            final = _replacement_journal_file(phase)
+            fd = os.open(pending,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                         0o600,dir_fd=owner)
+            try:
+                view = memoryview(raw)
+                while view:
+                    written = os.write(fd,view)
+                    if written <= 0:
+                        raise ConfigError('incomplete replacement journal write')
+                    view = view[written:]
+                os.fsync(fd)
+                os.fsync(owner)
+                before = os.fstat(fd)
+                if (before.st_uid != storage.BACKUP_STATE_UID or before.st_gid != storage.BACKUP_STATE_GID
+                        or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1
+                        or before.st_dev != initial.st_dev or external_mount_id(fd) != mount or not acl_safe(fd)
+                        or before.st_size != len(raw) or os.pread(fd,len(raw)+1,0) != raw
+                        or fingerprint(os.fstat(fd)) != fingerprint(before)
+                        or fingerprint(os.stat(pending,dir_fd=owner,follow_symlinks=False)) != fingerprint(before)
+                        or read_chain(own_pending=pending) != chain):
+                    raise ConfigError('replacement journal compare-and-advance refused')
+                check()
+                observation(evidence)
+                os.link(pending,final,src_dir_fd=owner,dst_dir_fd=owner,follow_symlinks=False)
+                os.fsync(owner)
+                check()
+                observation(evidence)
+                linked = os.fstat(fd)
+                if (linked.st_nlink != 2 or root_identity(linked) != root_identity(before)
+                        or any(fingerprint(os.stat(name,dir_fd=owner,follow_symlinks=False)) != fingerprint(linked)
+                               for name in (pending,final))):
+                    raise ConfigError('replacement journal append identity changed')
+                os.unlink(pending,dir_fd=owner)
+                os.fsync(owner)
+            finally:
+                # Any interrupted append leaves its own pending evidence (and
+                # any already-linked phase) inert. Never clean foreign phases.
+                os.close(fd)
+            result = read_chain()
+            if result[:-1] != chain or not result or result[-1][0] != raw:
+                raise ConfigError('replacement journal append readback differs')
+            observation(evidence)
+            return result
+
+        class Journal:
+            def read(self):
+                chain = read_chain()
+                if owned is not None and chain != owned:
+                    raise ConfigError('owned replacement journal changed')
+                return json.loads(chain[-1][0]) if chain else None
+
+            def prepare(self):
+                nonlocal owned
+                if owned is not None or read_chain():
+                    raise ConfigError('historical replacement journal is inert')
+                evidence = {'profile_sha256':approved['old_profile_sha256'],
+                            'overlay_sha256':approved['old_overlay_sha256']}
+                owned = append([], 'PREPARED',evidence)
+                return json.loads(owned[-1][0])
+
+            def advance(self,expected_record,next_phase,*,evidence):
+                nonlocal owned
+                if owned is None:
+                    raise ConfigError('historical replacement attempt cannot advance')
+                chain = read_chain()
+                if (chain != owned or not chain or type(expected_record) is not dict
+                        or _replacement_canonical(expected_record) != chain[-1][0]
+                        or len(chain) >= len(REPLACEMENT_CUTOVER_PHASES)
+                        or next_phase != REPLACEMENT_CUTOVER_PHASES[len(chain)]):
+                    raise ConfigError('replacement journal compare-and-advance refused')
+                owned = append(chain,next_phase,evidence)
+                return json.loads(owned[-1][0])
+
+        check()
+        yield Journal()
+    finally:
+        closed = True
+        os.close(owner)
+
+
 def load_user_backup_config(environment):
     """Resolve an admitted backup configuration, without executing it.
 
