@@ -40,6 +40,7 @@ COMPOSE_SHA256 = '723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895
 COMPOSE_PLUGIN = Path('/usr/local/lib/docker/cli-plugins/docker-compose')
 USER = 'hcbrowser'
 FIXTURE_HTTPS_PORT = 8443
+REPLACEMENT_MODE = 'external-replacement-capture'
 FIXTURE_HOSTS_FILE = Path('/etc/hosts')
 PROBE = '/usr/local/libexec/homecloud-ui-update-status'
 INSTALL_PERMIT = Path('/run/homecloud-ui-update-historical-install.json')
@@ -65,10 +66,13 @@ def validate_plan(p):
     require(set(p) == {'id', 'host', 'mode', 'source', 'target', 'disks', 'ssd'}, 'plan schema')
     require(type(p['id']) is str and re.fullmatch(r'[0-9a-f]{12}', p['id'])
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
-    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only', *MERGE.HISTORICAL_MODES, MERGE.RELEASE_MODE)
+    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only', *MERGE.HISTORICAL_MODES, MERGE.RELEASE_MODE, REPLACEMENT_MODE)
             and type(p['ssd']) is bool, 'mode')
     historical_install = p['mode'] == MERGE.HISTORICAL_INSTALL_MODE
-    if p['mode'] == MERGE.RELEASE_MODE:
+    if p['mode'] == REPLACEMENT_MODE:
+        require(p['ssd'] and type(p['source']) is str and re.fullmatch(r'[a-f0-9]{40}', p['source'])
+                and p['target'] == p['source'], 'replacement exact signed candidate identity required')
+    elif p['mode'] == MERGE.RELEASE_MODE:
         require(p['source'] == MERGE.PUBLIC and p['target'] == MERGE.approved_release_target()['commit'] and p['ssd'],
                 'wrong historical RELEASE pair')
     else:
@@ -148,7 +152,7 @@ def fixture_hosts_append(data, domain):
 def configure_fixture_origin(p):
     if p['mode'] == 'host-only':
         return
-    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE) and os.geteuid() == 0,
+    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,REPLACEMENT_MODE) and os.geteuid() == 0,
             'not a fresh disposable installer')
     domain = fixture_domain(p)
     fd = os.open(FIXTURE_HOSTS_FILE, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -546,7 +550,7 @@ def select_install_compose(p):
     # requires the exact project-qualified normalization of explicit bind flags.
     if p['mode'] == 'host-only':
         return
-    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE),'invalid Compose fixture mode')
+    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,REPLACEMENT_MODE),'invalid Compose fixture mode')
     source = TOOL/'docker-compose.bin'
     require(has_exact_compose(source) and not os.path.lexists(COMPOSE_PLUGIN),
             'missing pinned Compose or nonfresh plugin path')
@@ -658,17 +662,42 @@ def already_published_source(p):
     return e['manifestSha256']
 
 
-def install_source(p, expected):
+def install_source(p, expected, *, replacement_pin=None):
+    require((p['mode']==REPLACEMENT_MODE) == (replacement_pin is not None),
+            'replacement candidate needs the dedicated guarded installer')
+    if replacement_pin is not None:
+        validate_plan(p)
+        # Only the independently guarded disposable replacement launcher uses
+        # this selection. The stock bootstrap remains the only trust authority.
+        require(p['mode'] == REPLACEMENT_MODE and p['ssd']
+                and type(replacement_pin) is dict
+                and set(replacement_pin) == {'channel','tag','commit','manifest'}
+                and replacement_pin['channel'] in ('test','release')
+                and digest(replacement_pin['manifest']) and replacement_pin['manifest'] == expected
+                and re.fullmatch(r'[a-f0-9]{40}',replacement_pin['commit'])
+                and p['source'] == p['target'] == replacement_pin['commit']
+                and (replacement_pin['tag'] == 'test-'+replacement_pin['commit']
+                     if replacement_pin['channel'] == 'test'
+                     else re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',replacement_pin['tag'])),
+                'replacement installer does not have exact signed fixture inputs')
     with INSTALL.phase('GUEST_MEMORY'):
         checked_guest_memory(Path('/proc/meminfo').read_text())
     root = Path('/opt')/p['host']
     repo = root/'repo'
     def bootstrap(*args):
         return json.loads(cmd('/usr/bin/python3','-I','-B',str(TOOL/'bootstrap.py'),*args,timeout=420))
-    channel = 'release' if p['mode'] == MERGE.RELEASE_MODE else 'test'
+    channel = ('release' if p['mode'] == MERGE.RELEASE_MODE else 'test') if replacement_pin is None else replacement_pin['channel']
     with INSTALL.phase('FETCH'):
         root.mkdir(mode=0o755)
-        if channel == 'release':
+        if replacement_pin is not None:
+            code = ("import json,runpy,sys\n"
+                    "b=runpy.run_path(sys.argv[1]); channel,tag,manifest,dest=sys.argv[2:]\n"
+                    "out=b['fetch_signed_test'](tag,dest,b['trusted_test_public_key'](),expected_identity=manifest) if channel=='test' "
+                    "else b['fetch_signed'](tag,dest,expected_identity=manifest,require_upgrade=True)\n"
+                    "print(json.dumps(out))")
+            info = json.loads(cmd('/usr/bin/python3','-I','-B','-c',code,str(TOOL/'bootstrap.py'),
+                                  channel,replacement_pin['tag'],expected,str(repo),timeout=420))
+        elif channel == 'release':
             info = json.loads(cmd(*release_source_command(p),timeout=420))
         elif p['mode'] in MERGE.HISTORICAL_MODES:
             info = json.loads(cmd(*historical_fetch_command(p),timeout=420))
@@ -679,12 +708,21 @@ def install_source(p, expected):
                 'source not verifiable')
     with INSTALL.phase('SIGNATURE_LOCK'):
         lock = json.loads((repo/'.homecloud-release/release-lock.json').read_bytes())
-        ident = source_id(info,lock,p['source'],channel=channel)
-        require(ident == expected,'official A changed between discovery and fetch')
+        if replacement_pin is None:
+            ident = source_id(info,lock,p['source'],channel=channel)
+        else:
+            require((lock['tag'],info['tag'],lock['commit'],lock.get('channel','release')) ==
+                    (replacement_pin['tag'],replacement_pin['tag'],replacement_pin['commit'],channel),
+                    'signed replacement source differs between discovery and exact fetch')
+            ident = lock['manifest_sha256']
+        require(ident == expected,'official source changed between discovery and fetch')
     with INSTALL.phase('ANSWERS'):
         cfg = BASE/'answers.json'
         cfg.touch(mode=0o600,exist_ok=False)
-        cfg.write_text(json.dumps(answers(p,info['images'])))
+        install_answers = answers(p,info['images'])
+        if replacement_pin is not None:
+            install_answers['update_channel'] = channel
+        cfg.write_text(json.dumps(install_answers))
         args = [str(repo/'deploy/user/install.sh'),'--root',str(root),'--name',p['host'],
                 '--channel',channel,'--defaults','--answers',str(cfg)]
         if p['ssd']:
@@ -1179,6 +1217,7 @@ def install_runtime(error, plan):
 def main():
     global STAGE
     p = json.loads(Path('/etc/hc-fixture.json').read_bytes())
+    require(p['mode'] != REPLACEMENT_MODE, 'use only the dedicated signed replacement fixture')
     assert_vm(p,txt('systemd-detect-virt','--vm'),socket.gethostname(),
               Path('/sys/class/dmi/id/product_serial').read_text().strip())
     require(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd','fresh rootful systemd required')

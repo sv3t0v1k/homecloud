@@ -148,7 +148,7 @@ def create_inhibit(root, expected_uid=0):
 def assert_no_recovery_receipts(directory):
     """Root operation admission, including READY without an inhibitor."""
     for name in os.listdir(directory):
-        if name == "restore.pending.json" or name.startswith("restore-migration."):
+        if name in ("restore.pending.json", "replacement.pending.json") or name.startswith("restore-migration."):
             raise MaintenanceInhibited(
                 "Unfinished restore requires operator reconciliation"
             )

@@ -11439,5 +11439,459 @@ for line in sys.stdin:
         self.assertIsNotNone(session.process.poll())
 
 
+class ManualSSDAdmissionTests(unittest.TestCase):
+    def exercise(self, channel='release', external=True, *, queued=False, late=False, browser_mode=False,
+                 digest_changed=False, installed_changed=False, probe_bad=False, action=None, signed_drift=False):
+        from contextlib import ExitStack, nullcontext
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            root = Path(work).resolve()
+            inbox = root/'inbox'; inbox.mkdir()
+            if queued:
+                (inbox/'request.json').touch()
+            config = {'channel':channel,'compose_project_dir':str(root), 'runtime_env':'/etc/homecloud/runtime.env'}
+            lock = {'commit':'1'*40,'manifest_sha256':'2'*64}
+            upload = {'mode':'on','inventory_sha256':'3'*64,'override':'/etc/homecloud/upload-ssd.compose.json',
+                      'override_sha256':'4'*64,'gate_sha256':'5'*64}
+            approved = {'path':'/etc/homecloud/external-libraries.compose.json',
+                        'authority_sha256':'6'*64,'sha256':'7'*64,'ssd':upload} if external else None
+            expected = {'format':'homecloud-manual-ssd-admission-v1','channel':channel,
+                        'manifest_sha256':lock['manifest_sha256'],'external_profile':external}
+            descriptors = (8,9)
+            inherited = (11,12)
+            probe_response = dict(expected,channel='foreign') if probe_bad else expected
+            mocks = {}
+            def fake(name, **kwargs):
+                mocks[name] = stack.enter_context(mock.patch.object(worker,name,**kwargs))
+                return mocks[name]
+            stack.enter_context(mock.patch.object(worker.sys,'platform','linux'))
+            stack.enter_context(mock.patch.object(worker.os,'geteuid',return_value=0))
+            stack.enter_context(mock.patch.object(worker,'BASE_DIR',root))
+            stack.enter_context(mock.patch.object(worker,'__homecloud_ssd_launcher_protocol__',
+                                                  worker.SSD_LAUNCHER_PROTOCOL if not browser_mode else 'missing',create=True))
+            for key, value in {
+                'acquire_operation_locks':descriptors, 'release_operation_locks':None,
+                'verify_ssd_rollback_locks':None, 'assert_no_foreign_operation':None,
+                'journal_exists':False, 'load_config':config, 'load_public_key':b'verified-key',
+                'verify_local_deployment':(lock,b'signed'), 'read_installed_lock':
+                    (lock,b'other' if installed_changed else b'signed'),
+                'require_bound_runtime_launcher':None, 'active_channel':channel,
+                'read_upload_lifecycle_contract':upload,
+                'qualified_external_compose':approved,
+                'qualify_upload_runtime':{'runtime':'exact'},
+                'load_signed_module':{'read':'actual'},
+                'check_applied_history':None, 'recovery_handoff_descriptors':nullcontext(inherited),
+            }.items():
+                fake(key,return_value=value)
+            fake('verify_recovery_runtime',side_effect=[
+                ('hc-recovery','a'*64),('hc-recovery','b'*64 if digest_changed else 'a'*64)])
+            if late:
+                mocks['qualified_external_compose'].side_effect=[approved,dict(approved,sha256='8'*64)]
+            probe = fake('run_manual_ssd_recovery_admission_probe',return_value=probe_response,create=True)
+            deps=object()
+            if action is not None:
+                generation = None if action == 'backup' else 'hc_20261222T010203Z_1234567890abcdef'
+                with worker.manual_ssd_recovery_window(deps, action=action, generation=generation) as window:
+                    intent = json.loads(window.environment['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'])
+                    self.assertEqual((intent['action'], intent['generation']), (action, generation))
+                    self.assertEqual(window.descriptors, inherited)
+                    mocks['release_operation_locks'].assert_not_called()
+                    if signed_drift:
+                        mocks['verify_local_deployment'].return_value = (lock, b'different')
+                        with self.assertRaises(worker.Refusal):
+                            window.verify_readiness()
+                    else:
+                        window.verify_readiness()
+                with self.assertRaises(worker.Refusal):
+                    window.verify_readiness()
+                mocks['release_operation_locks'].assert_called_once_with(descriptors)
+                probe.assert_not_called()
+                return
+            if queued or browser_mode or digest_changed or installed_changed or probe_bad or late:
+                with self.assertRaises(worker.Refusal):
+                    worker.manual_ssd_recovery_admission(deps)
+                if queued or browser_mode or installed_changed:
+                    probe.assert_not_called()
+            else:
+                result=worker.manual_ssd_recovery_admission(deps)
+                self.assertEqual(result['channel'],channel)
+                self.assertEqual(result['ssd_mode'],'on')
+                self.assertEqual(result['external_profile'],external)
+                mocks['verify_recovery_runtime'].assert_called_with(config,b'verified-key',signed_updates=True)
+                probe.assert_called_once()
+                arguments=probe.call_args.args
+                self.assertEqual(arguments[1],inherited)
+                environment = arguments[0]
+                self.assertNotIn('HOMECLOUD_UPDATE_CHECKPOINT_DIR',environment)
+                self.assertNotIn('HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',environment)
+                intent=json.loads(environment['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'])
+                self.assertEqual((intent['action'],intent['generation'],intent['channel']),('admission',None,channel))
+                self.assertEqual(intent['upload_contract'],upload)
+                self.assertEqual(intent['external'],
+                                 {'overlay_sha256':approved['sha256'],'authority_sha256':approved['authority_sha256']}
+                                 if approved else None)
+                self.assertEqual(mocks['qualify_upload_runtime'].call_count,2)
+                mocks['check_applied_history'].assert_called_once_with(config,deps,{'read':'actual'},lock,upload_receipt=upload)
+            if browser_mode:
+                mocks['acquire_operation_locks'].assert_not_called()
+            else:
+                mocks['release_operation_locks'].assert_called_once_with(descriptors)
+
+    def test_typed_window_holds_both_locks_and_detects_signed_drift(self):
+        for action in ('backup', 'validate', 'restore'):
+            for drift in (False, True):
+                with self.subTest(action=action, drift=drift):
+                    self.exercise(action=action, signed_drift=drift)
+
+    def test_typed_window_refuses_stage_or_generation_mismatch_before_locks(self):
+        for action, generation in (('backup', 'hc_20261222T010203Z_1234567890abcdef'),
+                                   ('validate', None), ('restore', '../bad'), ('unknown', None)):
+            with self.subTest(action=action), mock.patch.object(worker, 'acquire_operation_locks') as locks:
+                with self.assertRaises(worker.Refusal):
+                    with worker.manual_ssd_recovery_window(object(), action=action, generation=generation):
+                        self.fail('unexpected admission')
+                locks.assert_not_called()
+
+    def test_signed_release_and_test_same_fenced_read_only_paths(self):
+        for channel in ('release','test'):
+            for external in (True,False):
+                with self.subTest(channel=channel,external=external):
+                    self.exercise(channel,external)
+
+    def test_busy_unsigned_and_stale_physical_runtime_fail_closed(self):
+        for failure in ('queued','browser_mode','digest_changed','installed_changed','probe_bad','late'):
+            with self.subTest(failure=failure):
+                self.exercise(**{failure:True})
+
+    def test_stock_route_changes_only_for_verified_signed_ssd_runtime(self):
+        deps=object()
+        with mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='release'), \
+             mock.patch.object(worker,'manual_ssd_recovery_admission',return_value={'sentinel':1},create=True) as manual, \
+             mock.patch.object(worker,'recovery_operation_window') as legacy:
+            self.assertEqual(worker.recovery_admission(deps),{'sentinel':1})
+            manual.assert_called_once_with(deps)
+            legacy.assert_not_called()
+
+
+
+class OrdinaryArtifactInspectionTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.generation='hc_20261222T123456Z_'+'a'*16
+        self.identity={'channel':'test','manifest_sha256':'5'*64}
+        self.environment={'HOMECLOUD_RECOVERY_ROOT':'/opt/homecloud','marker':'fixture'}
+        self.receipt={'format':'homecloud-ordinary-archive-inspection-v1','channel':'test',
+                      'manifest_sha256':'5'*64,'generation':self.generation,
+                      'application_members':4,'verified_sources':2,'sql_validated':False}
+        self.events=[]
+        self.refuse_at=None
+
+        @contextmanager
+        def admitted(deps, *, action, generation):
+            self.assertEqual((action,generation),('validate',self.generation))
+            self.events.append('acquire')
+            def readiness():
+                self.events.append('readiness')
+                if self.events.count('readiness')==self.refuse_at: raise worker.Refusal('drift')
+            try:
+                yield worker.ManualSSDRecoveryWindow(self.identity,True,self.environment,(11,12),readiness)
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def inspect(self):
+        def probe(*args):
+            self.assertEqual(args,(self.environment,(11,12),self.generation))
+            self.events.append('probe')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_archive_inspection_probe',side_effect=probe,create=True):
+            return worker.ordinary_archive_inspection(object(),self.generation)
+
+    def test_exact_signed_artifact_only_receipt_and_readiness_with_locks(self):
+        self.assertEqual(self.inspect(),self.receipt)
+        self.assertEqual(self.events,['acquire','readiness','probe','readiness','release'])
+
+    def test_foreign_or_claimed_sql_ready_receipt_and_drift_never_pass(self):
+        original=self.receipt.copy()
+        for key,value in [('generation','hc_20261222T123456Z_'+'b'*16),
+                          ('channel','release'),('manifest_sha256','8'*64),('sql_validated',True),
+                          ('application_members',3),('verified_sources',0),('verified_sources',True)]:
+            self.receipt={**original,key:value}
+            self.events.clear()
+            with self.subTest(key=key,value=value),self.assertRaises(worker.Refusal): self.inspect()
+            self.assertEqual(self.events[-1],'release')
+        self.receipt=original
+        self.events.clear()
+        self.refuse_at=1
+        with self.assertRaises(worker.Refusal): self.inspect()
+        self.assertEqual(self.events,['acquire','readiness','release'])
+        self.events.clear()
+        self.refuse_at=2
+        with self.assertRaises(worker.Refusal): self.inspect()
+        self.assertEqual(self.events,['acquire','readiness','probe','readiness','release'])
+
+    def test_new_mode_does_not_dispatch_legacy_validate_restore_or_backup(self):
+        with mock.patch.object(worker,'ordinary_archive_inspection',return_value=self.receipt,create=True) as inspect, \
+             mock.patch.object(worker,'run_user_recovery') as mutation, mock.patch('builtins.print') as output:
+            worker.main(['recovery-inspect',self.generation],deps=object())
+            inspect.assert_called_once()
+            self.assertEqual(inspect.call_args.args[1],self.generation)
+            mutation.assert_not_called()
+            self.assertEqual(json.loads(output.call_args.args[0]),self.receipt)
+
+
+
+    def test_native_validation_cannot_promote_an_archive_only_receipt(self):
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_archive_inspection_probe',return_value=self.receipt):
+            with self.assertRaises(worker.Refusal):
+                worker.ordinary_archive_validation(object(),self.generation)
+        native = {**self.receipt,'format':'homecloud-ordinary-archive-validation-v1','sql_validated':True}
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_archive_inspection_probe',return_value=native) as probe:
+            self.assertEqual(worker.ordinary_archive_validation(object(),self.generation),native)
+            probe.assert_called_once_with(self.environment,(11,12),self.generation,validate_sql=True)
+
+    def test_manual_validate_routes_only_signed_ssd_on_to_isolated_replay(self):
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_archive_validation',return_value=self.receipt,create=True) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy, mock.patch('builtins.print'):
+                worker.main(['recovery-validate',self.generation],deps=object())
+                self.assertEqual(native.call_count,int(on))
+                self.assertEqual(legacy.call_count,int(not on))
+                if on: self.assertEqual(native.call_args.args[1],self.generation)
+
+
+
+class OrdinarySSDWriterDrainTests(unittest.TestCase):
+    def prepare(self, *, post_failure=False):
+        events=[]
+        class Session:
+            def try_acquire(self,deadline):
+                events.append('pg-acquired'); return True
+            def confirm(self,deadline):
+                events.append('pg-still-held')
+            def writer_state(self,deadline):
+                events.append('pg-idle'); return 'idle'
+            def close(self):
+                events.append('pg-closed')
+        def open_session(deadline):
+            events.append('pg-open'); return Session()
+        def verify_runtime():
+            if 'owned-stopped' in events:
+                self.fail('running backend was queried after writer shutdown')
+            events.append('runtime')
+        def verify(phase):
+            events.append(phase)
+            if post_failure and phase=='owned-stopped':
+                raise worker.Refusal('owned writer fence changed')
+        return events,open_session,verify_runtime,verify
+
+    def run_scope(self,*args,**kwargs):
+        return worker.ordinary_ssd_writer_drain(*args,action='backup',generation=None,**kwargs)
+
+    def test_drain_starts_lazily_and_transfers_only_after_owned_stopped_fence(self):
+        events,opener,runtime,verify=self.prepare()
+        with self.run_scope(opener,runtime,verify) as phase:
+            self.assertEqual(events,[])
+            phase('before-intent')
+            self.assertIn('pg-acquired',events)
+            self.assertNotIn('owned-pre-stop',events)
+            phase('before-stop')
+            self.assertIn('owned-pre-stop',events)
+            self.assertNotIn('pg-closed',events)
+            phase('writers-fenced')
+            self.assertEqual(events[-5:],['owned-stopped','pg-still-held','pg-idle','owned-stopped','pg-closed'])
+        self.assertEqual(events.count('pg-closed'),1)
+        with self.assertRaises(worker.Refusal): phase('writers-fenced')
+
+    def test_early_return_or_invalid_phase_refuses_and_drops_only_own_session(self):
+        for rejected in ('early','out-of-order','duplicate'):
+            events,opener,runtime,verify=self.prepare()
+            with self.subTest(rejected=rejected),self.assertRaises(worker.Refusal):
+                with self.run_scope(opener,runtime,verify) as phase:
+                    if rejected!='out-of-order': phase('before-intent')
+                    if rejected=='out-of-order': phase('before-stop')
+                    elif rejected=='duplicate': phase('before-intent')
+            self.assertEqual(events.count('pg-closed'),int(rejected!='out-of-order'))
+            self.assertNotIn('owned-stopped',events)
+
+    def test_lost_owned_writer_fence_does_not_authorize_capture(self):
+        events,opener,runtime,verify=self.prepare(post_failure=True)
+        with self.assertRaisesRegex(worker.Refusal,'owned writer fence changed'):
+            with self.run_scope(opener,runtime,verify) as phase:
+                phase('before-intent')
+                phase('before-stop')
+                phase('writers-fenced')
+                self.fail('capture survived owned writer fence failure')
+        self.assertEqual(events[-2:],['owned-stopped','pg-closed'])
+
+
+
+class OrdinarySourceExportTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.environment={'HOMECLOUD_RECOVERY_ROOT':'/opt/homecloud','fixture':'signed'}
+        self.receipt={'format':'homecloud-ordinary-source-export-v1','channel':'test','manifest_sha256':'5'*64,
+                      'source_key':'photos','generation':'hc_20261222T123456Z_'+'a'*16,'offsite_verified':True}
+        self.events=[]
+        @contextmanager
+        def admitted(deps, *, action, generation=None):
+            self.assertEqual((action,generation),('backup',None))
+            def readiness():
+                self.events.append('ready')
+            try:
+                yield worker.ManualSSDRecoveryWindow({'channel':'test','manifest_sha256':'5'*64},
+                    True,self.environment,(11,12),readiness)
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def export(self, key='photos'):
+        def generated(*args):
+            self.assertEqual(args,(self.environment,(11,12),'photos'))
+            self.events.append('signed child')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_source_export_probe',side_effect=generated,create=True):
+            return worker.ordinary_source_export(object(),key)
+
+    def test_exact_independent_source_export_separate_from_app_backup(self):
+        self.assertEqual(self.export(),self.receipt)
+        self.assertEqual(self.events,['ready','signed child','ready','release'])
+        with mock.patch.object(worker,'ordinary_source_export',return_value=self.receipt) as export, \
+             mock.patch.object(worker,'run_user_recovery') as application, mock.patch('builtins.print'):
+            worker.main(['recovery-export-source','photos'],deps=object())
+            export.assert_called_once()
+            self.assertEqual(export.call_args.args[1],'photos')
+            application.assert_not_called()
+
+    def test_invalid_key_generation_or_unverified_export_refuses(self):
+        with self.assertRaises(worker.Refusal): self.export('../../filesystem')
+        self.assertEqual(self.events,[])
+        good=self.receipt
+        for changes in ({'source_key':'elsewhere'},{'generation':'../outside'},{'channel':'release'},
+                        {'offsite_verified':False},{'offsite_verified':1},{'database_backed_up':True}):
+            self.receipt={**good,**changes}
+            with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.export()
+            self.assertEqual(self.events[-1],'release')
+
+
+
+class OrdinaryApplicationBackupTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.environment={'fixture':'signed child environment'}
+        self.receipt={'format':'homecloud-ordinary-archive-backup-v1','channel':'test',
+                      'manifest_sha256':'5'*64,'generation':'hc_20261222T123456Z_'+'a'*16,
+                      'verified_sources':1,'source_cut_verified':True,'offsite_verified':True}
+        self.events=[]
+        self.refuse_post=False
+        @contextmanager
+        def admitted(deps, *, action, generation=None):
+            self.assertEqual((action,generation),('backup',None))
+            def readiness():
+                self.events.append('ready')
+                if self.events.count('ready')==2 and self.refuse_post:
+                    raise worker.Refusal('late signed backup drift')
+            try:
+                yield worker.ManualSSDRecoveryWindow({'channel':'test','manifest_sha256':'5'*64},
+                    True,self.environment,(11,12),readiness)
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def execute(self):
+        def produced(window,deps):
+            self.assertEqual(window.descriptors,(11,12))
+            self.events.append('producer')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_backup_producer',side_effect=produced):
+            return worker.ordinary_application_backup(object())
+
+    def test_signed_app_backup_offsite_evidence_is_not_source_export_or_partial_ack(self):
+        self.assertEqual(self.execute(),self.receipt)
+        self.assertEqual(self.events,['ready','producer','ready','release'])
+        good=self.receipt
+        for changes in ({'format':'homecloud-ordinary-source-export-v1'},{'offsite_verified':False},
+                        {'generation':'../outside'},{'verified_sources':0},{'verified_sources':True},
+                        {'source_cut_verified':False},{'source_cut_verified':1},
+                        {'channel':'release'},{'manifest_sha256':'6'*64}):
+            self.receipt={**good,**changes}
+            with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.execute()
+            self.assertEqual(self.events[-1],'release')
+        self.receipt=good
+        self.events.clear()
+        self.refuse_post=True
+        with self.assertRaisesRegex(worker.Refusal,'late signed backup drift'): self.execute()
+
+    def test_signed_ssd_on_routes_only_backup_and_never_legacy_mutation(self):
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_application_backup',return_value=self.receipt) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy, mock.patch('builtins.print'):
+                worker.main(['recovery-backup'],deps=object())
+                self.assertEqual(native.call_count,int(on))
+                self.assertEqual(legacy.call_count,int(not on))
+                if on: self.assertIsNone(native.call_args.args[1])
+
+
+class OrdinaryApplicationRestoreTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.generation='hc_20261222T123456Z_'+'a'*16
+        self.events=[]
+        self.receipt={'format':'homecloud-ordinary-archive-restore-v1','channel':'test',
+                      'manifest_sha256':'5'*64,'generation':self.generation,'restored':True,
+                      'verified_sources':1,'guest_registry_rewritten':False,'external_reindex_required':True}
+        @contextmanager
+        def admitted(deps,*,action,generation=None):
+            self.assertEqual((action,generation),('restore',self.generation))
+            try:
+                yield worker.ManualSSDRecoveryWindow({'channel':'test','manifest_sha256':'5'*64},
+                    True,{},(11,12),lambda:self.events.append('ready'))
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def execute(self,generation=None):
+        def restored(window,deps,*,action,generation):
+            self.assertEqual((window.descriptors,action,generation),((11,12),'restore',self.generation))
+            self.events.append('restore')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_writer_producer',side_effect=restored):
+            return worker.ordinary_application_restore(object(),self.generation if generation is None else generation)
+
+    def test_exact_native_receipt_and_fresh_restarted_health_required(self):
+        self.assertEqual(self.execute(),self.receipt)
+        self.assertEqual(self.events,['ready','restore','ready','release'])
+        good=self.receipt
+        for changes in ({'generation':'../outside'},{'restored':False},{'restored':1},
+                        {'guest_registry_rewritten':True},{'guest_registry_rewritten':0},
+                        {'external_reindex_required':False},{'external_reindex_required':1},
+                        {'verified_sources':False},{'channel':'release'},{'manifest_sha256':'a'*64}):
+            self.receipt={**good,**changes}
+            with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.execute()
+            self.assertEqual(self.events[-1],'release')
+
+    def test_unselected_generation_do_not_call_admission_or_legacy_on_ssd_on(self):
+        with mock.patch.object(worker,'manual_ssd_recovery_window') as admit:
+            for gen in (None,'../outside','latest'):
+                with self.assertRaises(worker.Refusal): worker.ordinary_application_restore(object(),gen)
+            admit.assert_not_called()
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_application_restore',return_value=self.receipt) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy,mock.patch('builtins.print'):
+                worker.main(['recovery-restore',self.generation],deps=object())
+                self.assertEqual((native.call_count,legacy.call_count),(int(on),int(not on)))
+
+
 if __name__ == '__main__':
     unittest.main()

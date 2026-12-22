@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Boot only a fresh private KVM, then the same disposable OS without its old source."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+stock = runpy.run_path(str(HERE/'signed-guest-host.py'))
+host = stock['host']
+fixture = runpy.run_path(str(HERE/'replacement-fixture.py'))
+need = fixture['need']
+# Reviewed exact signed inputs only, enabled in a separate CI-only pin review.
+# A public RELEASE authorization is not inferred from signed TEST.
+APPROVED = {'test': None, 'release': None}
+SIGNED_PRODUCT_FILES = (
+    'deploy/user/update-worker.py','deploy/linux/preflight.py','deploy/linux/maintenance-inhibit.py',
+    'scripts/backup-production.py','scripts/reconcile.py','scripts/recovery_config.py',
+    'scripts/recovery_storage.py','scripts/restore_storage.py',
+    'deploy/user/update-backup.py','deploy/user/update-db-checkpoint.py',
+    'scripts/restore.sh','scripts/restore_maintenance.py',
+)
+TOOL_PATHS = ('replacement-fixture.py', 'replacement-stock-install.py',
+              'replacement-first-boot.py', 'replacement-second-boot.py', 'replacement-verify-api.py', 'replacement-cold-boot.py')
+
+
+def pin(channel, *, approved=APPROVED):
+    need(channel in ('test','release'), 'explicit replacement qualification channel required')
+    record = approved.get(channel)
+    need(type(record) is dict and set(record) == {'channel','tag','commit','manifest'}
+         and record['channel'] == channel and type(record['commit']) is str
+         and re.fullmatch(r'[a-f0-9]{40}',record['commit'])
+         and type(record['manifest']) is str and re.fullmatch(r'[a-f0-9]{64}',record['manifest'])
+         and type(record['tag']) is str and (record['tag'] == 'test-'+record['commit'] if channel == 'test'
+             else re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',record['tag'])),
+         'reviewed exact signed replacement candidate not pinned; no guest starts')
+    return dict(record)
+
+
+def authorize(env, channel):
+    host.guard(env)
+    need(env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+         and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'sv3t0v1k'
+         and env.get('HC_REPLACEMENT_CHANNEL') == channel, 'owner-only protected replacement qualification')
+    return pin(channel)
+
+
+def verify_signed_candidate(target):
+    for name in ('bootstrap.py','release-catalog.py'):
+        relative, expected = stock['TOOL_PINS'][name]
+        stock['private_regular'](REPO/relative, 4*1024**2, expected)
+    command = '''
+import json,runpy,sys
+m=runpy.run_path(sys.argv[1])
+channel,tag,commit,expected,files=sys.argv[2:]
+fetch=m['real_fetch']
+if channel=='test':
+    public=m['trusted_test_public_key']()
+    entry=m['catalogue_entry'](channel='test',test_public_der=public)
+    base=m['CATALOG_BASE']+'test/'+commit+'/'
+    lock,_=m['verify_test_lock'](fetch(base+'test-bundle.json'),fetch(base+'test-bundle.json.sig'),public,tag)
+else:
+    entry=m['catalogue_entry'](channel='release')
+    base=m['RELEASES']+tag+'/'
+    lock,_=m['verify_release_lock'](fetch(base+'release-lock.json'),fetch(base+'release-lock.json.sig'),tag)
+if (entry.get('tag'),entry.get('manifestSha256'))!=(tag,expected) or (
+        lock['commit'],lock['manifest_sha256'])!=(commit,expected) or any(
+        lock['source_files'].get(name)!=digest for name,digest in json.loads(files).items()):
+    raise SystemExit(1)
+'''
+    subprocess.run(['/usr/bin/python3','-IB','-c',command,str(REPO/'deploy/user/bootstrap.py'),
+                    target['channel'],target['tag'],target['commit'],target['manifest'],
+                    json.dumps({name:hashlib.sha256((REPO/name).read_bytes()).hexdigest() for name in SIGNED_PRODUCT_FILES})],
+                   stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                   check=True,timeout=140)
+
+
+def candidate_media(work, target, nonce):
+    p = {'id':nonce,'host':'hc-ui-update-'+nonce,'mode':'external-replacement-capture','ssd':True,
+         'source':target['commit'],'target':target['commit'],
+         'disks':{role:str(uuid.uuid4()) for role in host.ROLES}}
+    disk_uuids = {role:str(uuid.uuid4()) for role in fixture['ROLES']}
+    tools = work/'tools'
+    tools.mkdir(mode=0o700)
+    for name in ('bootstrap.py','release-catalog.py'):
+        relative, checksum = stock['TOOL_PINS'][name]
+        stock['private_regular'](REPO/relative,4*1024**2,checksum)
+        shutil.copyfile(REPO/relative,tools/name)
+    compose = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)/'hc-ui-qualified-compose'
+    stock['private_regular'](compose,96*1024**2,stock['COMPOSE_SHA256'])
+    shutil.copyfile(compose,tools/'docker-compose.bin')
+    for role, identity in {**p['disks'],**disk_uuids}.items():
+        path = work/(role+'.raw')
+        with path.open('xb') as stream:
+            stream.truncate((28 if role=='storage' else 16 if role in host.ROLES else 1)*1024**3)
+        host.run('mkfs.ext4','-q','-F','-m','0','-U',identity,str(path))
+    host.run('genisoimage','-quiet','-iso-level','3','-r','-J','-V','HCUITOOLS','-o',str(work/'tools.iso'),str(tools))
+    source = {'guest.py': stock['GUEST_PIN'], 'merge-evidence.py': stock['MERGE_PIN'],
+              'install-a-diagnostics.py': stock['DIAGNOSTICS_PIN'], **dict.fromkeys(TOOL_PATHS)}
+    records = [
+        {'path':'/etc/hc-fixture.json','permissions':'0600','content':json.dumps(p)},
+        {'path':'/etc/hc-replacement-disks.json','permissions':'0600','content':json.dumps(disk_uuids)},
+        {'path':'/etc/hc-replacement-pin.json','permissions':'0600','content':json.dumps(target)},
+    ]
+    for name, checksum in source.items():
+        path=HERE/name
+        stock['private_regular'](path,256*1024,checksum)
+        records.append({'path':'/opt/hc-fixture/'+name,'permissions':'0600','content':path.read_text()})
+    config = {'hostname':p['host'],'preserve_hostname':False,'disable_root':True,'ssh_pwauth':False,'users':[],
+              'package_update':True,'packages':['ca-certificates','openssl','python3-pexpect','git','sudo',
+                  'docker.io','docker-compose-v2','age','e2fsprogs','strace'],
+              'write_files':records,'runcmd':[['/usr/bin/python3','-IB','/opt/hc-fixture/replacement-stock-install.py']],
+              'power_state':{'mode':'poweroff','delay':'now','timeout':30,'condition':True}}
+    (work/'user-data').write_text('#cloud-config\n'+json.dumps(config))
+    (work/'meta-data').write_text(f"instance-id: {p['host']}\nlocal-hostname: {p['host']}\n")
+    host.run('cloud-localds',str(work/'seed.img'),str(work/'user-data'),str(work/'meta-data'))
+
+
+def accept(line, nonce, target, phase):
+    event = stock['ev'](line)
+    if event.get('phase') == 'STOP':
+        reason=event.get('stage')
+        need(set(event) in ({'phase','stage'},{'phase','stage','worker_phase'}) and type(reason) is str
+             and re.fullmatch('[A-Z_]{1,32}',reason), 'invalid disposable refusal receipt')
+        worker = event.get('worker_phase')
+        if worker is not None:
+            need(phase in ('replace','resume') and reason in ('INTERRUPT','ROLL_FORWARD','REPEAT')
+                 and type(worker) is str and re.fullmatch('[A-Z_]{1,32}',worker),
+                 'invalid native worker refusal phase')
+        raise ValueError(f'disposable replacement stopped at {phase}: {reason}'+(' '+worker if worker else ''))
+    shared = {'phase','fixture_id','manifest_sha256','channel'}
+    need((event.get('fixture_id'),event.get('manifest_sha256'),event.get('channel')) ==
+         (nonce,target['manifest'],target['channel']), 'disposable replacement evidence differs from signed candidate')
+    if phase == 'capture':
+        need(set(event) == shared|{'same_source_restore'} and event['phase'] == 'CAPTURE_VERIFIED'
+             and event['same_source_restore'] is True,'expected native signed capture and same-source restore proof')
+    elif phase == 'replace':
+        need(set(event)==shared|{'mixed_profile_overlay','inhibitor_retained'}
+             and event['phase']=='REPLACEMENT_MIXED_FENCED' and event['mixed_profile_overlay'] is True
+             and event['inhibitor_retained'] is True,'expected actual mixed publication and durable inhibitor')
+    else:
+        need(phase=='resume' and set(event) == shared|{'files','registry_markers','repeat_terminal',
+                                                       'interrupted_roll_forward','cold_boot_verified'}
+             and event['phase'] == 'REPLACEMENT_API_VERIFIED'
+             and type(event['files']) is int and 1 <= event['files'] <= 16
+             and type(event['registry_markers']) is int and 2 <= event['registry_markers'] <= 16
+             and all(event[key] is True for key in ('repeat_terminal','interrupted_roll_forward','cold_boot_verified')),
+             'expected verified cold native replacement and API receipt')
+    return event
+
+
+def boot(work, nonce, target, phase):
+    event_file = work/'events'
+    need(not os.path.lexists(event_file),'stale private KVM port receipt')
+    command = fixture['qemu_args'](work,nonce,phase)
+    command += ['-drive',f'if=none,id=tools,format=raw,file={work}/tools.iso,readonly=on',
+                '-device','scsi-cd,bus=scsi.0,drive=tools']
+    task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        until=time.monotonic()+(100*60 if phase=='capture' else 50*60)
+        while True:
+            result = None
+            if event_file.is_file():
+                raw = event_file.read_bytes()
+                need(len(raw) <= 4096,'oversized disposable replacement receipt')
+                if raw.endswith(b'\n'):
+                    lines = raw.splitlines()
+                    need(len(lines) == 1,'duplicate disposable replacement receipt')
+                    result = accept(lines[0],nonce,target,phase)
+            status = task.poll()
+            if status is not None:
+                need(status == 0 and result is not None,'disposable guest exited without verified evidence')
+                os.replace(event_file,work/('evidence-'+phase+'.json'))
+                print('HC_NATIVE_REPLACEMENT '+json.dumps(result,sort_keys=True),flush=True)
+                return
+            need(time.monotonic()<until,'disposable replacement timed out; no live fallback')
+            time.sleep(2)
+    finally:
+        if task.poll() is None:
+            task.terminate()
+            try:
+                task.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                task.kill()
+                task.wait(timeout=10)
+
+
+def main(channel):
+    target=authorize(os.environ,channel)
+    need(sys.platform == 'linux' and os.geteuid()!=0 and os.access('/dev/kvm',os.R_OK|os.W_OK),
+         'requires unprivileged nested KVM; no live fallback')
+    verify_signed_candidate(target)
+    root=Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+    need(shutil.disk_usage(root).free>=11*1024**3,'disposable replacement needs 11 GiB free')
+    need(stock['host_available_memory'](Path('/proc/meminfo').read_text(),Path('/proc/self/cgroup').read_text(),
+                                        Path('/sys/fs/cgroup'))>=10*1024**3,'disposable replacement memory unavailable')
+    def cancel(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,cancel)
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix='hc-native-replacement-',dir=root) as folder:
+        work=Path(folder)
+        nonce=secrets.token_hex(6)
+        host.image(work)
+        candidate_media(work,target,nonce)
+        boot(work,nonce,target,'capture')
+        boot(work,nonce,target,'replace')
+        boot(work,nonce,target,'resume')
+    print('NATIVE_SIGNED_REPLACEMENT_API_VERIFIED_NOT_UI_UPDATE',flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        need(len(sys.argv)==2,'choose one signed qualification channel')
+        main(sys.argv[1])
+    except (ValueError,OSError,subprocess.SubprocessError,KeyboardInterrupt) as error:
+        # Never output child stderr, root credentials, URLs, source paths or manifests.
+        print('STOP: '+(str(error) if isinstance(error,ValueError) else type(error).__name__),file=sys.stderr)
+        sys.exit(1)

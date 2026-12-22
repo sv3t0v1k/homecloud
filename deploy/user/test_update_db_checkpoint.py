@@ -56,7 +56,9 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(args[:len(DOCKER)], DOCKER)
         command = args[len(DOCKER):]
         self.commands.append(command)
-        if command[:2] == ['image', 'inspect']:
+        if command[0] == 'create' and '--label' in command:
+            output = b'7' * 64 + b'\n'
+        elif command[:2] == ['image', 'inspect']:
             output = DIGEST.encode() + b'\n' + self.volumes
         elif command[0] == 'info':
             output = self.directory.name.encode() + bytes([10])
@@ -178,6 +180,96 @@ class ValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(self.module['ValidationError'], 'unpinned PostgreSQL image'):
                 self.validate(DOCKER, 'postgres:latest', self.dump, print, database_bytes=1048576)
         command.assert_not_called()
+
+
+
+    def test_ordinary_replay_guard_runs_only_inside_owned_database(self):
+        import hashlib
+        guard=b'DO $guard$ BEGIN NULL; END $guard$;\n'
+        recorded=[]
+        def docker(args,**kwargs):
+            if 'input' in kwargs:
+                recorded.append((args,kwargs['input']))
+                return subprocess.CompletedProcess(args,0,b'',b'')
+            return self.run_docker(args,**kwargs)
+        with patch.object(subprocess,'run',side_effect=docker):
+            self.module['validate_ordinary'](
+                DOCKER,IMAGE,self.dump,lambda rows:self.assertEqual(rows,HISTORY),
+                database_bytes=1048576,guard=guard,guard_sha256=hashlib.sha256(guard).hexdigest(),
+                external_profile=True,
+            )
+        self.assertEqual(len(recorded),1)
+        args,body=recorded[0]
+        create=next(command for command in self.commands if command[0]=='create')
+        self.assertEqual(create[create.index('--network')+1],'none')
+        container='7'*64
+        self.assertIn('--label',create)
+        self.assertEqual(args[:len(DOCKER)+3],DOCKER+['exec','-i',container])
+        self.assertIn(b'BEGIN READ ONLY;',body)
+        self.assertIn(guard,body)
+        self.assertIn(b'external_library_uploads',body)
+        self.assertTrue(body.endswith(b'COMMIT;\n'))
+        self.assertEqual(self.commands[-1],['rm','-f','-v',container])
+
+    def test_ordinary_guard_refuses_without_docker_and_failure_cleans(self):
+        import hashlib
+        guard=b'SELECT 1;\n'
+        with patch.object(subprocess,'run') as command:
+            with self.assertRaisesRegex(self.module['ValidationError'],'ordinary restore validation guard'):
+                self.module['validate_ordinary'](
+                    DOCKER,IMAGE,self.dump,lambda rows:None,database_bytes=1048576,
+                    guard=guard,guard_sha256='0'*64,external_profile=False,
+                )
+            command.assert_not_called()
+        def docker(args,**kwargs):
+            if 'input' in kwargs:
+                self.assertNotIn(b'external_library_uploads',kwargs['input'])
+                return subprocess.CompletedProcess(args,1,b'',b'private validation error')
+            return self.run_docker(args,**kwargs)
+        with patch.object(subprocess,'run',side_effect=docker):
+            with self.assertRaisesRegex(self.module['ValidationError'],'isolated ordinary recovery pending-state guard refused') as error:
+                self.module['validate_ordinary'](
+                    DOCKER,IMAGE,self.dump,lambda rows:None,database_bytes=1048576,
+                    guard=guard,guard_sha256=hashlib.sha256(guard).hexdigest(),external_profile=False,
+                )
+        self.assertNotIn('private validation error',str(error.exception))
+        self.assertEqual(self.commands[-1][0],'rm')
+
+
+
+    def test_bad_ordinary_create_receipt_cleans_only_verified_owned_identity(self):
+        import hashlib
+        guard=b'SELECT 1;\n'
+        container='8'*64
+        for recognized in (True,False):
+            with self.subTest(recognized=recognized):
+                self.commands.clear()
+                created_name=None
+                def docker(args,**kwargs):
+                    nonlocal created_name
+                    cmd=args[len(DOCKER):]
+                    if cmd[0]=='create':
+                        created_name=cmd[cmd.index('--name')+1]
+                        self.commands.append(cmd)
+                        return subprocess.CompletedProcess(args,0,b'malformed result',b'')
+                    if cmd[0]=='inspect' and cmd[-1]==created_name:
+                        self.commands.append(cmd)
+                        mounts=[{'Type':'volume','Driver':'local','Destination':'/var/lib/postgresql/data',
+                                 'Source':str(self.volume_data),'RW':True}]
+                        label=created_name if recognized else 'foreign-validation'
+                        details={'Id':container,'Image':DIGEST,'Config':{'Labels':{'homecloud.restore.validation':label}},
+                                 'HostConfig':{'NetworkMode':'none','ReadonlyRootfs':True},'Mounts':mounts}
+                        return subprocess.CompletedProcess(args,0,__import__('json').dumps([details]).encode(),b'')
+                    return self.run_docker(args,**kwargs)
+                with patch.object(subprocess,'run',side_effect=docker):
+                    with self.assertRaisesRegex(self.module['ValidationError'],'ordinary recovery database identity unavailable'):
+                        self.module['validate_ordinary'](
+                            DOCKER,IMAGE,self.dump,lambda rows:None,database_bytes=1048576,
+                            guard=guard,guard_sha256=hashlib.sha256(guard).hexdigest(),external_profile=True,
+                        )
+                removed=[command for command in self.commands if command[0]=='rm']
+                self.assertEqual(removed,[['rm','-f','-v',container]] if recognized else [])
+                self.assertFalse(any(command[0] in ('start','exec') for command in self.commands))
 
 
 if __name__ == '__main__':
