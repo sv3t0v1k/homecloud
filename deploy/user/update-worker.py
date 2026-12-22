@@ -10765,14 +10765,20 @@ def ordinary_archive_validation(deps,generation):
 
 
 def run_ordinary_backup_producer(window, deps):
-    """Run the exact signed capture helper held under separate ordinary drain authority."""
+    return run_ordinary_writer_producer(window,deps,action='backup',generation=None)
+
+
+def run_ordinary_writer_producer(window,deps,*,action,generation):
+    """Run the exact signed ordinary coordinator under the original PG drain."""
     config = load_config()
     key = load_public_key()
     installed, signed_payload = read_installed_lock()
     identity = window.identity
     stored = json.loads(window.environment[MANUAL_SSD_INTENT],object_pairs_hook=unique_upload_json)
-    require(stored.get('action') == 'backup' and stored.get('generation') is None,
-            'ordinary backup producer requires its typed worker receipt')
+    require((action == 'backup' and generation is None or action == 'restore'
+             and type(generation) is str and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',generation))
+            and (stored.get('action'),stored.get('generation')) == (action,generation),
+            'ordinary writer producer requires its typed worker receipt')
     upload = stored['upload_contract']
     external = qualified_external_compose(config,installed)
     project = identity['project']
@@ -10786,7 +10792,7 @@ def run_ordinary_backup_producer(window, deps):
     require(transport.get('SSD_DRAIN_HANDOFF_PROTOCOL') == SSD_DRAIN_HANDOFF_PROTOCOL
             and callable(transport.get('open_ssd_drain_channel'))
             and callable(transport.get('run_helper_process')),
-            'signed ordinary backup transport unavailable')
+            'signed ordinary writer transport unavailable')
     factory, confirm_runtime = bind_ssd_drain_session(config,deps,installed,project,upload)
     marker = CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
     captured_marker = None
@@ -10795,7 +10801,7 @@ def run_ordinary_backup_producer(window, deps):
         nonlocal captured_marker
         if phase == 'before-intent':
             window.verify_readiness()
-            require(not os.path.lexists(marker),'ordinary backup requires an unowned maintenance area')
+            require(not os.path.lexists(marker),'ordinary writer requires an unowned maintenance area')
             return
         verify_ssd_rollback_locks(window.descriptors)
         require(not journal_exists() and not os.path.lexists(checkpoint_intent())
@@ -10804,18 +10810,18 @@ def run_ordinary_backup_producer(window, deps):
                 and read_installed_lock() == (installed,signed_payload)
                 and read_upload_lifecycle_contract(config,installed) == upload
                 and qualified_external_compose(config,installed) == external,
-                'ordinary backup signed authority changed under maintenance')
+                'ordinary writer signed authority changed under maintenance')
         payload = read_deployment_file(marker,0o600)
         info = marker.lstat()
         owned = (info.st_dev,info.st_ino)
         require(payload == b'homecloud-maintenance-v1\n' and info.st_gid == ROOT_GID,
-                'ordinary backup maintenance descriptor is invalid')
+                'ordinary writer maintenance descriptor is invalid')
         if phase == 'owned-pre-stop':
-            require(captured_marker is None,'ordinary backup cannot claim another operation marker')
+            require(captured_marker is None,'ordinary writer cannot claim another operation marker')
             captured_marker = owned
             return
         require(phase == 'owned-stopped' and captured_marker == owned,
-                'ordinary backup lost its maintenance marker')
+                'ordinary writer lost its maintenance marker')
         for role, container in service_ids.items():
             current = check_output(config,deps,compose_command(
                 config,'ps','--all','-q',role,upload_receipt=upload))
@@ -10828,26 +10834,28 @@ def run_ordinary_backup_producer(window, deps):
                     and state.get('Paused') is False,'ordinary service writer is still active')
         database = qualify_upload_runtime(config,deps,installed,project,roles=('db',),expected_receipt=upload)
         require(database['containers']['db'] == before['containers']['db'],
-                'ordinary backup database identity changed')
+                'ordinary writer database identity changed')
 
     root = Path(window.environment['HOMECLOUD_RECOVERY_ROOT'])
-    with ordinary_ssd_writer_drain(factory,confirm_runtime,prove_owned,action='backup',generation=None) as handoff:
+    arguments = (['backup-ordinary-application'] if action == 'backup'
+                 else ['restore-ordinary-application',generation])
+    with ordinary_ssd_writer_drain(factory,confirm_runtime,prove_owned,action=action,generation=generation) as handoff:
         with transport['open_ssd_drain_channel'](handoff) as channel:
             parent, child, notify = channel
             environment = {**window.environment,'HOMECLOUD_ORDINARY_DRAIN_FD':str(child.fileno())}
             outcome = transport['run_helper_process'](
                 ['/usr/bin/python3','-B','-E','-s','-S',
-                 str(root/'scripts/backup-production.py'),'backup-ordinary-application'],
+                 str(root/'scripts/backup-production.py'),*arguments],
                 cwd=str(root),env=environment,pass_fds=(*window.descriptors,child.fileno()),
                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                 timeout=24*3600,drain_channel=(parent,child,notify),drain_prepare_timeout=24*3600,
             )
     require(outcome.returncode == 0 and 1 <= len(outcome.stdout) <= 4096,
-            'ordinary backup did not complete; inspect retained maintenance')
+            'ordinary writer operation did not complete; inspect retained maintenance')
     try:
         return json.loads(outcome.stdout,object_pairs_hook=unique_upload_json)
     except (ValueError,UnicodeError,RecursionError):
-        raise Refusal('invalid ordinary application backup receipt') from None
+        raise Refusal('invalid ordinary application writer receipt') from None
 
 
 def ordinary_application_backup(deps, generation=None):
@@ -10868,6 +10876,28 @@ def ordinary_application_backup(deps, generation=None):
                 and 0 <= result['verified_sources'] <= 16
                 and bool(result['verified_sources']) == window.external_profile,
                 'ordinary application backup receipt identity differs')
+        window.verify_readiness()
+        return result
+
+
+def ordinary_application_restore(deps,generation):
+    require(type(generation) is str and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',generation),
+            'ordinary restore requires selecting one verified generation')
+    with manual_ssd_recovery_window(deps,action='restore',generation=generation) as window:
+        window.verify_readiness()
+        result = run_ordinary_writer_producer(window,deps,action='restore',generation=generation)
+        expected = {'format':'homecloud-ordinary-archive-restore-v1','channel':window.identity['channel'],
+                    'manifest_sha256':window.identity['manifest_sha256'],'generation':generation,
+                    'restored':True,'guest_registry_rewritten':False,
+                    'external_reindex_required':window.external_profile}
+        require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
+                and all(result.get(key) == value for key,value in expected.items())
+                and result['restored'] is True and result['guest_registry_rewritten'] is False
+                and result['external_reindex_required'] is window.external_profile
+                and type(result['verified_sources']) is int
+                and 0 <= result['verified_sources'] <= 16
+                and bool(result['verified_sources']) == window.external_profile,
+                'ordinary application restore receipt identity differs')
         window.verify_readiness()
         return result
 
@@ -11051,6 +11081,10 @@ def main(argv=None, deps=None):
 
     if args.mode == 'recovery-validate' and signed_ssd_lifecycle_channel() is not None:
         print(json.dumps(ordinary_archive_validation(deps,args.generation),sort_keys=True))
+        return
+
+    if args.mode == 'recovery-restore' and signed_ssd_lifecycle_channel() is not None:
+        print(json.dumps(ordinary_application_restore(deps,args.generation),sort_keys=True))
         return
 
     if args.mode in (

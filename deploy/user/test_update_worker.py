@@ -11840,5 +11840,58 @@ class OrdinaryApplicationBackupTests(unittest.TestCase):
                 if on: self.assertIsNone(native.call_args.args[1])
 
 
+class OrdinaryApplicationRestoreTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.generation='hc_20261222T123456Z_'+'a'*16
+        self.events=[]
+        self.receipt={'format':'homecloud-ordinary-archive-restore-v1','channel':'test',
+                      'manifest_sha256':'5'*64,'generation':self.generation,'restored':True,
+                      'verified_sources':1,'guest_registry_rewritten':False,'external_reindex_required':True}
+        @contextmanager
+        def admitted(deps,*,action,generation=None):
+            self.assertEqual((action,generation),('restore',self.generation))
+            try:
+                yield worker.ManualSSDRecoveryWindow({'channel':'test','manifest_sha256':'5'*64},
+                    True,{},(11,12),lambda:self.events.append('ready'))
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def execute(self,generation=None):
+        def restored(window,deps,*,action,generation):
+            self.assertEqual((window.descriptors,action,generation),((11,12),'restore',self.generation))
+            self.events.append('restore')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_writer_producer',side_effect=restored):
+            return worker.ordinary_application_restore(object(),self.generation if generation is None else generation)
+
+    def test_exact_native_receipt_and_fresh_restarted_health_required(self):
+        self.assertEqual(self.execute(),self.receipt)
+        self.assertEqual(self.events,['ready','restore','ready','release'])
+        good=self.receipt
+        for changes in ({'generation':'../outside'},{'restored':False},{'restored':1},
+                        {'guest_registry_rewritten':True},{'guest_registry_rewritten':0},
+                        {'external_reindex_required':False},{'external_reindex_required':1},
+                        {'verified_sources':False},{'channel':'release'},{'manifest_sha256':'a'*64}):
+            self.receipt={**good,**changes}
+            with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.execute()
+            self.assertEqual(self.events[-1],'release')
+
+    def test_unselected_generation_do_not_call_admission_or_legacy_on_ssd_on(self):
+        with mock.patch.object(worker,'manual_ssd_recovery_window') as admit:
+            for gen in (None,'../outside','latest'):
+                with self.assertRaises(worker.Refusal): worker.ordinary_application_restore(object(),gen)
+            admit.assert_not_called()
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_application_restore',return_value=self.receipt) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy,mock.patch('builtins.print'):
+                worker.main(['recovery-restore',self.generation],deps=object())
+                self.assertEqual((native.call_count,legacy.call_count),(int(on),int(not on)))
+
+
 if __name__ == '__main__':
     unittest.main()

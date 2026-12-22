@@ -534,6 +534,165 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(list(receipt_directory.iterdir()),[retained])
         self.assertEqual(retained.read_bytes(),b'owner receipt unaffected')
 
+    @contextmanager
+    def restore_preparation_fixture(self,*,sql_effect=None,wrong_profile=False):
+        # Actual source and app ciphertext/metadata, synthetic signed policy
+        # and isolated SQL launcher. No actual PostgreSQL or live restore.
+        import recovery_config as config
+        source=self.selected_source_artifact()
+        app=private_dir(self.recovery,'restore-prep-application')
+        workspace=private_dir(self.recovery,'restore-prep-workspace')
+        generation='hc_20261222T123456Z_'+'9'*16
+        reference={**self.expected_reference,'generation':generation}
+        with pinned(app,True) as (app_fd,app_pin),pinned(self.offsite,True) as (remote,remote_pin), \
+             pinned(workspace,True) as (ws,ws_pin):
+            metadata=self.capture_fixture_application(app_fd,app_pin)
+            receipt=backup.publish_ordinary_application_generation(
+                app_fd,remote,ws,reference=reference,channel='test',capture_manifest_sha256='5'*64,
+                recipients=self.recipients,identity_file=self.identity,revalidate_application=app_pin,
+                revalidate_offsite=remote_pin,revalidate_stage=ws_pin,limits=LIMITS,
+            )
+        shutil.rmtree(app)
+        raw=json.dumps(receipt,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n'
+        paths={'BACKUP_OFFSITE_DIR':str(self.offsite),'BACKUP_PRODUCTION_DIR':str(workspace),
+               'BACKUP_AGE_IDENTITY_FILE':str(self.identity)}
+        intent={'action':'restore','generation':generation,'channel':'test','project':PROJECT,
+                'manifest_sha256':'5'*64,'external':{'authority_sha256':'a'*64}}
+        approved={'configuration':paths,'offsite':{'offsite_identity':None,'local_identity':None},
+                  'plan':{},'intent':intent}
+        runtime={'UPDATE_CHANNEL':'test','COMPOSE_PROJECT_NAME':PROJECT}
+        manifest={'manifest_sha256':'5'*64}
+        authorities={SOURCE_KEY:('c'*64 if wrong_profile else SOURCE_AUTHORITY)}
+        calls=[]
+        def open_root(stack,path,identity):
+            return stack.enter_context(pinned(Path(path),True))
+        def open_key(stack,path):
+            fd,check=stack.enter_context(pinned(Path(path),False))
+            return fd,lambda:check(fd)
+        def sql(environment,actual,plain,generation_arg,root,manifest_sha256,**kwargs):
+            self.assertEqual(actual,approved)
+            self.assertEqual(generation_arg,generation)
+            self.assertEqual(manifest_sha256,'5'*64)
+            self.assertEqual(kwargs['action'],'restore')
+            self.assertEqual(kwargs['receipt_sha256'],hashlib.sha256(raw).hexdigest())
+            fd=kwargs['stage_directory_fd']
+            self.assertEqual(os.fstat(fd).st_ino,Path(plain).stat().st_ino)
+            self.assertEqual(Path(plain).name,'plain')
+            self.assertTrue(Path(plain).parent.name.startswith('.ordinary-validate-'))
+            self.assertEqual(len(os.listdir(fd)),4)
+            calls.append((Path(plain),fd))
+            if sql_effect:
+                sql_effect(Path(plain),source,self.offsite/generation/'backup.age')
+        with ExitStack() as mocks:
+            for module,name,options in (
+                (config,'load_ordinary_ssd_recovery_config',{'return_value':approved}),
+                (config,'read_manual_ssd_recovery_intent',{'return_value':intent}),
+                (recovery_storage,'verify_user_recovery_identity',{'return_value':(runtime,manifest)}),
+                (recovery_storage,'user_recovery_runtime_root',{'return_value':self.root}),
+                (recovery_storage,'qualified_state_path',{'return_value':None}),
+                (recovery_storage,'read_user_recovery_file',{'return_value':raw}),
+                (recovery_storage,'verify_user_recovery_locks',{'return_value':()}),
+                (backup,'ordinary_inspection_authorities',{'return_value':authorities}),
+                (backup,'open_ordinary_inspection_root',{'side_effect':open_root}),
+                (backup,'open_ordinary_inspection_key',{'side_effect':open_key}),
+                (backup,'run_native_ordinary_sql_stage',{'side_effect':sql}),
+            ):
+                mocks.enter_context(patch.object(module,name,**options))
+            yield generation,workspace,metadata,receipt,calls
+
+    def test_restore_preparation_yields_exact_verified_readonly_stage_after_sql(self):
+        with self.restore_preparation_fixture() as (generation,workspace,metadata,receipt,calls):
+            with backup.prepare_ordinary_application_restore({},generation) as prepared:
+                self.assertEqual(len(calls),1)
+                self.assertEqual(prepared['metadata'],metadata)
+                self.assertEqual(prepared['receipt'],receipt)
+                self.assertEqual((prepared['plain'],prepared['stage_directory_fd']),calls[0])
+                import fcntl
+                for role,key in (('db_dump','dump_fd'),('storage_archive','archive_fd')):
+                    fd=prepared[key]
+                    self.assertEqual(fcntl.fcntl(fd,fcntl.F_GETFL)&os.O_ACCMODE,os.O_RDONLY)
+                    self.assertEqual(os.fstat(fd).st_ino,(prepared['plain']/metadata[role]).stat().st_ino)
+                    self.assertEqual(hashlib.sha256(os.pread(fd,metadata[role+'_size'],0)).hexdigest(),
+                                     metadata[role+'_sha256'])
+                    self.assertEqual(os.lseek(fd,0,os.SEEK_CUR),0)
+                prepared['check_dump'](prepared['dump_fd'])
+                prepared['check_archive'](prepared['archive_fd'])
+                with self.assertRaises(FAILURES):
+                    prepared['check_dump'](prepared['archive_fd'])
+                with self.assertRaises(FAILURES):
+                    prepared['check_archive'](prepared['dump_fd'])
+                with patch.object(backup,'_external_age_file_hash',side_effect=AssertionError('no repeat hash')), \
+                     patch.object(backup,'verify_external_generation_bytes',side_effect=AssertionError('no repeat age')):
+                    prepared['check_artifacts']()
+                    prepared['confirm']()
+            self.assertFalse(calls[0][0].exists())
+            self.assertEqual(list(workspace.iterdir()),[])
+
+    def test_restore_preparation_wrong_source_profile_refuses_before_sql(self):
+        with self.restore_preparation_fixture(wrong_profile=True) as (generation,workspace,_,_,calls):
+            with self.assertRaises(FAILURES),backup.prepare_ordinary_application_restore({},generation):
+                self.fail('unexpected prepared restore')
+            self.assertEqual(calls,[])
+            self.assertEqual(list(workspace.iterdir()),[])
+
+    def test_restore_preparation_isolated_sql_failure_never_yields(self):
+        def fail(*args):
+            raise ValueError('synthetic isolated SQL preflight failure')
+        with self.restore_preparation_fixture(sql_effect=fail) as (generation,workspace,_,_,calls):
+            with self.assertRaises(FAILURES),backup.prepare_ordinary_application_restore({},generation):
+                self.fail('unexpected prepared restore')
+            self.assertEqual(len(calls),1)
+            self.assertEqual(list(workspace.iterdir()),[])
+
+    def test_restore_preparation_late_app_loss_never_yields(self):
+        def lose(plain,source,application):
+            application.unlink()
+        with self.restore_preparation_fixture(sql_effect=lose) as (generation,workspace,_,_,calls):
+            with self.assertRaises(FAILURES),backup.prepare_ordinary_application_restore({},generation):
+                self.fail('unexpected prepared restore')
+            self.assertEqual(len(calls),1)
+            self.assertEqual(list(workspace.iterdir()),[])
+
+    def test_restore_preparation_late_artifact_change_refuses_and_retains_stage(self):
+        changed=[]
+        def alter(plain,source,application):
+            dump=next(plain.glob('*.sql.gz'))
+            before=dump.stat()
+            raw=dump.read_bytes()
+            value=raw[:-1]+bytes([raw[-1]^1])
+            dump.write_bytes(value)
+            os.utime(dump,ns=(before.st_atime_ns,before.st_mtime_ns))
+            changed.append((dump,value))
+        with self.restore_preparation_fixture(sql_effect=alter) as (generation,workspace,_,_,calls):
+            with self.assertRaises(FAILURES),backup.prepare_ordinary_application_restore({},generation):
+                self.fail('unexpected prepared restore')
+            self.assertEqual(len(calls),1)
+            self.assertEqual(changed[0][0].read_bytes(),changed[0][1])
+
+    def test_restore_preparation_confirm_rejects_source_loss_after_yield(self):
+        with self.restore_preparation_fixture() as (generation,workspace,_,_,calls):
+            with backup.prepare_ordinary_application_restore({},generation) as prepared:
+                self.assertEqual(len(calls),1)
+                source=self.offsite/'external-v1'/SOURCE_KEY/EXTERNAL_GENERATION/'source.age'
+                source.unlink()
+                with self.assertRaises(FAILURES):
+                    prepared['confirm']()
+            self.assertEqual(list(workspace.iterdir()),[])
+
+    def test_restore_preparation_late_plain_swap_refuses_and_preserves_replacement(self):
+        replaced=[]
+        def swap(plain,source,application):
+            plain.rename(plain.parent/'original')
+            plain.mkdir(mode=0o700)
+            sentinel=plain/'preserve'
+            sentinel.write_bytes(b'unknown owner data')
+            replaced.append(sentinel)
+        with self.restore_preparation_fixture(sql_effect=swap) as (generation,workspace,_,_,calls):
+            with self.assertRaises(FAILURES),backup.prepare_ordinary_application_restore({},generation):
+                self.fail('unexpected prepared restore')
+            self.assertEqual(len(calls),1)
+            self.assertEqual(replaced[0].read_bytes(),b'unknown owner data')
+
     def test_application_capture_publishes_streamed_encrypted_app_without_overwrite(self):
         app=private_dir(self.recovery,'captured-app')
         scratch=private_dir(self.recovery,'capture-readback')

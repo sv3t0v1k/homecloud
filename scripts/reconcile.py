@@ -20,6 +20,7 @@ import argparse
 import subprocess
 import sys
 import os
+import re
 from recovery_config import load_config, compose_command, ConfigError
 from recovery_storage import resolve_storage, checked_storage, storage_command, StorageError
 import json
@@ -160,11 +161,17 @@ def main():
         print('RECONCILE: storage identity validation failed', file=sys.stderr)
         return 1
 
+    return reconcile_snapshot(snapshot,args.db_user,args.db_name,args.backend_image)
+
+
+def reconcile_snapshot(snapshot, db_user, db_name, backend_image, *, query=psql,
+                       enumerate_files=list_storage_files, detailed=True):
+    """Compare the already selected storage and database. Do not repair anything."""
     errors = []   # critical
     warnings = []  # non-critical
 
     # --- 1. Get DB file records ---
-    db_rows = psql(file_records_query(snapshot), args.db_user, args.db_name)
+    db_rows = query(file_records_query(snapshot), db_user, db_name)
     db_files = {}
     if db_rows:
         for line in db_rows.split("\n"):
@@ -192,7 +199,7 @@ def main():
 
     # --- 2. Get physical files with sizes ---
     try:
-        phys_files = list_storage_files(snapshot, args.backend_image)
+        phys_files = enumerate_files(snapshot, backend_image)
     except (StorageError, OSError, subprocess.TimeoutExpired):
         print('RECONCILE: storage enumeration failed', file=sys.stderr)
         return 1
@@ -229,7 +236,7 @@ def main():
         errors.extend(size_mismatch[:10])
 
     # --- 7. storageUsed drift per user (WARNING) ---
-    usage_rows = psql(
+    usage_rows = query(
         """
         SELECT u.id AS user_id,
                COALESCE(SUM(f.size), 0) AS actual_usage,
@@ -240,7 +247,7 @@ def main():
             AND f."isDeleted" = false
         GROUP BY u.id, u."storageUsed"
         """,
-        args.db_user, args.db_name,
+        db_user, db_name,
     )
     drift_count = 0
     if usage_rows:
@@ -263,13 +270,13 @@ def main():
                         )
 
     # --- 8. Broken share links (WARNING) ---
-    broken_shares = psql(
+    broken_shares = query(
         """
         SELECT count(*) FROM share_links s
         LEFT JOIN files f ON f.id = s."fileId"
         WHERE f.id IS NULL
         """,
-        args.db_user, args.db_name,
+        db_user, db_name,
     )
     broken_shares_count = 0
     if broken_shares and broken_shares.strip().isdigit():
@@ -278,12 +285,12 @@ def main():
         warnings.append("  BROKEN_SHARE_LINKS: %d share links reference non-existent files" % broken_shares_count)
 
     # --- 9. Stale upload sessions (WARNING) ---
-    stale_sessions = psql(
+    stale_sessions = query(
         """
         SELECT count(*) FROM upload_sessions
         WHERE status != 'completed'
         """,
-        args.db_user, args.db_name,
+        db_user, db_name,
     )
     stale_count = 0
     if stale_sessions and stale_sessions.strip().isdigit():
@@ -292,12 +299,12 @@ def main():
         warnings.append("  STALE_UPLOAD_SESSIONS: %d incomplete upload session(s) in DB" % stale_count)
 
     # --- 10. Summary statistics ---
-    total_tables = psql(
+    total_tables = query(
         "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'",
-        args.db_user, args.db_name,
+        db_user, db_name,
     )
-    total_users = psql("SELECT count(*) FROM users", args.db_user, args.db_name)
-    total_files_db = psql("SELECT count(*) FROM files WHERE \"isFolder\"=false AND \"isDeleted\"=false", args.db_user, args.db_name)
+    total_users = query("SELECT count(*) FROM users", db_user, db_name)
+    total_files_db = query("SELECT count(*) FROM files WHERE \"isFolder\"=false AND \"isDeleted\"=false", db_user, db_name)
 
     # --- Output report ---
     print("Reconciliation Report")
@@ -314,11 +321,11 @@ def main():
     print("Broken share links:                 %d  [WARNING]" % broken_shares_count)
     print("Stale upload sessions:              %d  [WARNING]" % stale_count)
     print()
-    if errors:
+    if detailed and errors:
         print("Critical issues:")
         for e in errors:
             print(e)
-    if warnings:
+    if detailed and warnings:
         print("Warnings:")
         for w in warnings:
             print(w)
@@ -326,11 +333,153 @@ def main():
     if errors:
         print()
         print("RECONCILE_STATUS: CRITICAL")
-        sys.exit(1)
+        return 1
     else:
         print()
         print("RECONCILE_STATUS: OK")
-        sys.exit(0)
+        return 0
+
+
+ORDINARY_RESTORE_QUARANTINE_SQL = """
+SET LOCAL search_path = pg_catalog;
+LOCK TABLE public.refresh_tokens, public.external_libraries,
+           public.external_library_acl, public.external_library_links IN SHARE ROW EXCLUSIVE MODE;
+DO $quarantine$
+DECLARE
+    selected_at timestamptz := clock_timestamp();
+    resume_at timestamptz := selected_at + interval '24 hours';
+BEGIN
+    -- Physical external bytes are not rolled back with the application DB.
+    -- Invalidate its restored catalogue until an operator explicitly reindexes.
+    UPDATE public.external_libraries
+        SET generation = NULL, revision = revision + 1
+        WHERE generation IS NOT NULL;
+    UPDATE public.refresh_tokens
+        SET "authFamilyId" = NULL WHERE "authFamilyId" IS NOT NULL;
+    UPDATE public.external_library_links
+        SET deposit_resume_at = GREATEST(deposit_resume_at,resume_at)
+        WHERE can_deposit AND revoked_at IS NULL AND expires_at > selected_at;
+    UPDATE public.external_library_acl
+        SET upload_users = CASE WHEN upload_users IS NULL THEN NULL ELSE '{}'::integer[] END,
+            publish_users = CASE WHEN publish_users IS NULL THEN NULL ELSE '{}'::integer[] END
+        WHERE cardinality(upload_users) > 0 OR cardinality(publish_users) > 0;
+    IF EXISTS (SELECT 1 FROM public.external_libraries WHERE generation IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM public.refresh_tokens WHERE "authFamilyId" IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM public.external_library_acl
+                   WHERE cardinality(upload_users)>0 OR cardinality(publish_users)>0)
+        OR EXISTS (SELECT 1 FROM public.external_library_links
+                   WHERE can_deposit AND revoked_at IS NULL AND expires_at > selected_at
+                     AND (deposit_resume_at IS NULL OR deposit_resume_at < resume_at))
+    THEN
+        RAISE EXCEPTION 'Restored delivery quarantine refused';
+    END IF;
+END
+$quarantine$;
+"""
+
+
+def _ordinary_restore_fence(snapshot, *, approved, ordinary_restore_binding,
+                             verify_inhibition, db_container):
+    """Bind operations to the process-local signed scope and exact owned receipt."""
+    from recovery_config import checked_ordinary_command_scope
+    from recovery_storage import checked_storage
+    from restore_maintenance import checked_ordinary_restore_binding
+
+    if (type(approved) is not dict or type(ordinary_restore_binding) is not dict
+            or not callable(verify_inhibition) or type(db_container) is not str
+            or not re.fullmatch(r'[0-9a-f]{64}',db_container)):
+        raise StorageError('ordinary restore reconciliation authority refused')
+    try:
+        # Capture immutable binding; callers may not mutate the supplied dict.
+        binding = json.dumps(ordinary_restore_binding,sort_keys=True,separators=(',',':'))
+        selected = json.dumps(snapshot,sort_keys=True,separators=(',',':'))
+        intent = approved['intent']
+        configuration = approved['configuration']
+        argv = tuple(approved['compose_argv'])
+        if (intent['action'] != 'restore' or tuple(configuration[key] for key in ('DB_USER','DB_NAME'))
+                != ('homecloud','homecloud') or snapshot['project'] != intent['project']
+                or ordinary_restore_binding['policy_sha256'] != approved['policy_sha256']
+                or any(ordinary_restore_binding[key] != intent[key] for key in
+                       ('project','channel','generation','runtime_sha256','manifest_sha256','external'))):
+            raise StorageError('ordinary restore reconciliation authority differs')
+    except (KeyError,TypeError):
+        raise StorageError('ordinary restore reconciliation authority malformed') from None
+
+    def check():
+        try:
+            if (checked_ordinary_restore_binding() != json.loads(binding)
+                    or ordinary_restore_binding != json.loads(binding)
+                    or snapshot != json.loads(selected)
+                    or checked_ordinary_command_scope() != argv
+                    or checked_storage(snapshot) != snapshot
+                    or os.environ.get('SKIP_RECONCILE') == '1'):
+                raise StorageError('ordinary restore reconciliation scope changed')
+            receipt = verify_inhibition()
+            if (receipt['ordinary'] != json.loads(binding) or receipt['snapshot'] != snapshot
+                    or receipt['phase'] not in ('DB_RESTORED','STORAGE_SWITCHED','SCHEMA_VERIFIED','RECONCILED')
+                    or receipt['services']['db']['Id'] != db_container):
+                raise StorageError('ordinary restore reconciliation inhibition differs')
+            return json.dumps(receipt,sort_keys=True,separators=(',',':'))
+        except (KeyError,TypeError,ConfigError):
+            raise StorageError('ordinary restore reconciliation inhibition refused') from None
+
+    initial = check()
+
+    def verify():
+        if check() != initial:
+            raise StorageError('ordinary restore reconciliation receipt changed')
+
+    return verify
+
+
+def _ordinary_restore_psql(db_container, verify, sql, *, write=False):
+    from recovery_config import user_docker_command
+
+    verify()
+    command = [*user_docker_command('exec','-i',db_container,'psql'),
+               '-X','-v','ON_ERROR_STOP=1','-U','homecloud','-d','homecloud','-qAt']
+    if write:
+        command.append('--single-transaction')
+    else:
+        sql = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog,public; " + sql + "; COMMIT;"
+    result = subprocess.run([*command,'-c',sql],capture_output=True,text=True,timeout=120)
+    verify()
+    if result.returncode:
+        raise StorageError('ordinary restore database check refused')
+    return result.stdout.strip()
+
+
+def quarantine_ordinary_restore(snapshot, *, approved, ordinary_restore_binding,
+                                verify_inhibition, db_container):
+    """Fixed SQL only; no external bytes/registry mutation or application restart."""
+    verify = _ordinary_restore_fence(snapshot,approved=approved,
+        ordinary_restore_binding=ordinary_restore_binding,verify_inhibition=verify_inhibition,
+        db_container=db_container)
+    if _ordinary_restore_psql(db_container,verify,ORDINARY_RESTORE_QUARANTINE_SQL,write=True):
+        raise StorageError('ordinary restore quarantine result refused')
+    verify()
+
+
+def reconcile_ordinary_restore(snapshot, *, approved, ordinary_restore_binding,
+                               verify_inhibition, db_container):
+    """Reconcile within the signed restore process; never invoke legacy intake."""
+    verify = _ordinary_restore_fence(snapshot,approved=approved,
+        ordinary_restore_binding=ordinary_restore_binding,verify_inhibition=verify_inhibition,
+        db_container=db_container)
+    def query(sql,_db_user,_db_name):
+        return _ordinary_restore_psql(db_container,verify,sql)
+
+    def enumerate_bound(selected,image):
+        verify()
+        result = list_storage_files(selected,image)
+        verify()
+        return result
+
+    result = reconcile_snapshot(snapshot,'homecloud','homecloud',snapshot['image_id'],
+                                query=query,enumerate_files=enumerate_bound,detailed=False)
+    verify()
+    if result != 0:
+        raise StorageError('ordinary restore reconciliation failed')
 
 
 if __name__ == "__main__":

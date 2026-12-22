@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Encrypted full backup coordinator. Never prints child output or secret values."""
 import datetime as dt
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -1099,9 +1100,8 @@ def capture_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, sha
         return result
 
 
-def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, revalidate_stage):
-    """Read-only check of the four sealed artifacts; this does not replay SQL."""
-    from contextlib import ExitStack
+def lease_ordinary_application_stage(stack,stage_fd, *, capture_manifest_sha256, revalidate_stage):
+    """Verify and hold the exact four read-only artifact FDs in the caller stack."""
     from itertools import islice
     from recovery_config import validate_share_policy_snapshot
     from restore_storage import checked_archive_members
@@ -1134,79 +1134,101 @@ def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, reva
             raise ValueError('duplicate ordinary application metadata')
         return result
 
+    opened = {}
+
+    def pin_artifact(fd, check_path, signature):
+        check_path(fd)
+        guard(fd)
+        if external_payload_fd_signature(os.fstat(fd)) != signature:
+            raise ValueError('ordinary application artifact changed during validation')
+
+    for name in sorted(entries):
+        fd, pin = open_ordinary_archive_file(
+            stack, stage_fd, (name,), revalidate_root=revalidate_stage)
+        guard(fd)
+        signature = external_payload_fd_signature(os.fstat(fd))
+        opened[name] = fd, lambda fd, pin=pin, signature=signature: pin_artifact(fd, pin, signature)
+
+    def read_small(name, limit):
+        fd, pin = opened[name]
+        pin(fd)
+        size = os.fstat(fd).st_size
+        if not 0 < size <= limit:
+            raise ValueError('invalid ordinary application metadata extent')
+        data = os.pread(fd, size + 1, 0)
+        pin(fd)
+        if len(data) != size:
+            raise ValueError('ordinary application metadata changed')
+        return data
+
+    raw = read_small(metadata_name, 16384)
+    if read_small(sidecar_name, 256) != (hashlib.sha256(raw).hexdigest() + '  ' +
+                                          metadata_name + '\n').encode('ascii'):
+        raise ValueError('ordinary application metadata integrity mismatch')
+    try:
+        meta = json.loads(raw, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        raise ValueError('invalid ordinary application metadata') from None
+    if (type(meta) is not dict or set(meta) != schema or meta['format_version'] != '2'
+            or meta['backup_id'] != backup_id or meta['timestamp'] != backup_id.rsplit('_', 1)[0]
+            or meta['app_version'] != 'manifest:' + capture_manifest_sha256
+            or meta['db_name'] != 'homecloud' or meta['storage_path'] != '/storage'
+            or meta['recovery_scope'] != 'legacy-storage-only; pending SSD uploads/finalization and file copies unsupported'
+            or not all(type(meta[k]) is int and 0 <= meta[k] <= 2**31 - 1
+                       for k in ('storage_file_count', 'migration_count', 'retention_days'))
+            or type(meta['postgresql_version']) is not str or not 1 <= len(meta['postgresql_version']) <= 256
+            or type(meta['created_at']) is not str
+            or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', meta['created_at'])):
+        raise ValueError('ordinary application metadata authority mismatch')
+    dt.datetime.strptime(meta['created_at'], '%Y-%m-%dT%H:%M:%SZ')
+    validate_share_policy_snapshot(meta['share_policy'])
+
+    for role, name in artifacts.items():
+        checksum, size = meta[role + '_sha256'], meta[role + '_size']
+        if (meta[role] != name or type(checksum) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(checksum)
+                or type(size) is not int or not 0 < size <= ORDINARY_APP_CIPHER_MAX):
+            raise ValueError('ordinary application artifact authority mismatch')
+        fd, pin = opened[name]
+        if _external_age_file_hash(fd, lambda: pin(fd), size) != (checksum, size):
+            raise ValueError('ordinary application artifact integrity mismatch')
+
+    fd, pin = opened[artifacts['storage_archive']]
+    count = 0
+    with os.fdopen(os.dup(fd), 'rb') as stream:
+        with tarfile.open(fileobj=stream, mode='r:gz') as archive:
+            for member, _, _ in checked_archive_members(archive):
+                pin(fd)
+                count += member.isfile()
+                if count > meta['storage_file_count']:
+                    raise ValueError('ordinary application storage file count mismatch')
+    if count != meta['storage_file_count'] or names() != entries:
+        raise ValueError('ordinary application storage inventory mismatch')
+    # The gzip tar scan used a duplicate sharing the file offset. The returned
+    # artifact FDs must start at zero for caller-owned streaming.
+    for fd,pin in opened.values():
+        pin(fd)
+        os.lseek(fd,0,os.SEEK_SET)
+
+    def check_artifacts():
+        if names() != entries:
+            raise ValueError('ordinary application artifact inventory changed')
+        for fd,pin in opened.values():
+            pin(fd)
+
+    check_artifacts()
+    return meta,opened,check_artifacts
+
+
+def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, revalidate_stage):
+    """Compatibility: read-only verification with no retained file handles."""
+    from contextlib import ExitStack
     with ExitStack() as stack:
-        opened = {}
-
-        def pin_artifact(fd, check_path, signature):
-            check_path(fd)
-            guard(fd)
-            if external_payload_fd_signature(os.fstat(fd)) != signature:
-                raise ValueError('ordinary application artifact changed during validation')
-
-        for name in sorted(entries):
-            fd, pin = open_ordinary_archive_file(
-                stack, stage_fd, (name,), revalidate_root=revalidate_stage)
-            guard(fd)
-            signature = external_payload_fd_signature(os.fstat(fd))
-            opened[name] = fd, lambda fd, pin=pin, signature=signature: pin_artifact(fd, pin, signature)
-
-        def read_small(name, limit):
-            fd, pin = opened[name]
-            pin(fd)
-            size = os.fstat(fd).st_size
-            if not 0 < size <= limit:
-                raise ValueError('invalid ordinary application metadata extent')
-            data = os.pread(fd, size + 1, 0)
-            pin(fd)
-            if len(data) != size:
-                raise ValueError('ordinary application metadata changed')
-            return data
-
-        raw = read_small(metadata_name, 16384)
-        if read_small(sidecar_name, 256) != (hashlib.sha256(raw).hexdigest() + '  ' +
-                                              metadata_name + '\n').encode('ascii'):
-            raise ValueError('ordinary application metadata integrity mismatch')
-        try:
-            meta = json.loads(raw, object_pairs_hook=unique_object)
-        except (ValueError, RecursionError):
-            raise ValueError('invalid ordinary application metadata') from None
-        if (type(meta) is not dict or set(meta) != schema or meta['format_version'] != '2'
-                or meta['backup_id'] != backup_id or meta['timestamp'] != backup_id.rsplit('_', 1)[0]
-                or meta['app_version'] != 'manifest:' + capture_manifest_sha256
-                or meta['db_name'] != 'homecloud' or meta['storage_path'] != '/storage'
-                or meta['recovery_scope'] != 'legacy-storage-only; pending SSD uploads/finalization and file copies unsupported'
-                or not all(type(meta[k]) is int and 0 <= meta[k] <= 2**31 - 1
-                           for k in ('storage_file_count', 'migration_count', 'retention_days'))
-                or type(meta['postgresql_version']) is not str or not 1 <= len(meta['postgresql_version']) <= 256
-                or type(meta['created_at']) is not str
-                or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', meta['created_at'])):
-            raise ValueError('ordinary application metadata authority mismatch')
-        dt.datetime.strptime(meta['created_at'], '%Y-%m-%dT%H:%M:%SZ')
-        validate_share_policy_snapshot(meta['share_policy'])
-
-        for role, name in artifacts.items():
-            checksum, size = meta[role + '_sha256'], meta[role + '_size']
-            if (meta[role] != name or type(checksum) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(checksum)
-                    or type(size) is not int or not 0 < size <= ORDINARY_APP_CIPHER_MAX):
-                raise ValueError('ordinary application artifact authority mismatch')
-            fd, pin = opened[name]
-            if _external_age_file_hash(fd, lambda: pin(fd), size) != (checksum, size):
-                raise ValueError('ordinary application artifact integrity mismatch')
-
-        fd, pin = opened[artifacts['storage_archive']]
-        count = 0
-        with os.fdopen(os.dup(fd), 'rb') as stream:
-            with tarfile.open(fileobj=stream, mode='r:gz') as archive:
-                for member, _, _ in checked_archive_members(archive):
-                    pin(fd)
-                    count += member.isfile()
-                    if count > meta['storage_file_count']:
-                        raise ValueError('ordinary application storage file count mismatch')
-        if count != meta['storage_file_count'] or names() != entries:
-            raise ValueError('ordinary application storage inventory mismatch')
-        for fd, pin in opened.values():
-            pin(fd)
-        return meta
+        metadata,_,check = lease_ordinary_application_stage(
+            stack,stage_fd,capture_manifest_sha256=capture_manifest_sha256,
+            revalidate_stage=revalidate_stage,
+        )
+        check()
+        return metadata
 
 
 
@@ -1660,6 +1682,158 @@ def inspect_ordinary_archive(environment, generation, *, validate_sql=False):
             'channel':approved['intent']['channel'],'manifest_sha256':manifest['manifest_sha256'],
             'generation':generation,'sql_validated':validate_sql,**result}
 
+
+
+@contextmanager
+def prepare_ordinary_application_restore(environment,generation):
+    """Prepare a pinned, independently approved app restore without live writes.
+
+    A successful yield means encrypted sidecars/app and exact staged artifact
+    bytes were verified and the sealed, isolated SQL preflight succeeded on the
+    same plain directory FD. The caller must call confirm at actual maintenance
+    boundaries and use the exact read-only artifact FDs, not paths from metadata.
+    This does not acquire live writer authority or select a live restore target.
+    """
+    from contextlib import ExitStack
+    from recovery_config import load_ordinary_ssd_recovery_config
+    import recovery_storage as storage
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    if shutil.which('age') is None:
+        raise ValueError('ordinary recovery age dependency unavailable')
+    approved = load_ordinary_ssd_recovery_config(environment,action='restore',generation=generation)
+    runtime,manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root = storage.user_recovery_runtime_root(environment)
+    intent = approved['intent']
+    if (intent['action'],intent['generation'],intent['channel'],intent['project'],intent['manifest_sha256']) != (
+            'restore',generation,runtime['UPDATE_CHANNEL'],runtime['COMPOSE_PROJECT_NAME'],manifest['manifest_sha256']):
+        raise ValueError('ordinary restore preparation differs from signed authority')
+    authorities = ordinary_inspection_authorities(approved,root,manifest)
+    receipt = load_ordinary_verification_receipt(
+        environment,action='restore',generation=generation,expected_source_authorities=authorities,
+    )
+
+    def receipt_bytes(record):
+        return json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n'
+
+    raw_receipt = receipt_bytes(receipt)
+    receipt_sha256 = hashlib.sha256(raw_receipt).hexdigest()
+    receipt = parse_ordinary_verification_receipt(
+        raw_receipt,channel=intent['channel'],project=intent['project'],
+        generation=generation,expected_source_authorities=authorities,
+    )
+    paths,offsite = approved['configuration'],approved['offsite']
+    with ExitStack() as stack:
+        remote_fd,remote_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_OFFSITE_DIR'],offsite['offsite_identity'])
+        workspace_fd,workspace_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_PRODUCTION_DIR'],offsite['local_identity'])
+        key_fd,key_pin = open_ordinary_inspection_key(stack,paths['BACKUP_AGE_IDENTITY_FILE'])
+        a,b = os.fstat(remote_fd),os.fstat(workspace_fd)
+        if (a.st_dev,a.st_ino) == (b.st_dev,b.st_ino):
+            raise ValueError('ordinary restore workspace aliases offsite media')
+
+        def verify_remote(fd):
+            remote_pin(fd)
+            key_pin()
+
+        _,check_sources = lease_selected_ordinary_source_artifacts(
+            stack,remote_fd,receipt['reference']['sources'],identity=key_fd,
+            revalidate_offsite=verify_remote,limits=EXTERNAL_BYTES_LIMITS,
+        )
+        app_fd,app_pin = open_ordinary_archive_file(
+            stack,remote_fd,(generation,'backup.age'),revalidate_root=verify_remote,
+        )
+        signature = external_payload_fd_signature(os.fstat(app_fd))
+
+        def pin_application(observed):
+            app_pin(observed)
+            if observed != app_fd or external_payload_fd_signature(os.fstat(app_fd)) != signature:
+                raise ValueError('ordinary restore application ciphertext changed')
+
+        pin_application(app_fd)
+        workspace_pin(workspace_fd)
+        workspace_root = Path('/proc/self/fd') / str(workspace_fd)
+        temp = Path(tempfile.mkdtemp(dir=workspace_root,prefix='.ordinary-validate-'))
+        temp_fd,temp_pin = open_ordinary_archive_file(
+            stack,workspace_fd,(temp.name,),revalidate_root=workspace_pin,terminal_directory=True,
+        )
+        plain_fd = None
+        plain_pin = None
+        check_artifacts = None
+        try:
+            temp_pin(temp_fd)
+            os.mkdir('plain',mode=0o700,dir_fd=temp_fd)
+            plain_fd,visible_pin = open_ordinary_archive_file(
+                stack,workspace_fd,(temp.name,'plain'),revalidate_root=workspace_pin,terminal_directory=True,
+            )
+            plain = Path(paths['BACKUP_PRODUCTION_DIR']) / temp.name / 'plain'
+            canonical_pin = root_stage_identity_guard(plain_fd,plain)
+
+            def plain_pin(observed):
+                visible_pin(observed)
+                canonical_pin(observed)
+
+            decrypt_ordinary_application_archive(
+                app_fd,plain_fd,approved_receipt=receipt,identity_file=key_fd,
+                revalidate_cipher=pin_application,revalidate_stage=plain_pin,
+            )
+            metadata,artifacts,check_artifacts = lease_ordinary_application_stage(
+                stack,plain_fd,capture_manifest_sha256=receipt['capture_manifest_sha256'],
+                revalidate_stage=plain_pin,
+            )
+            dump_fd,dump_pin = artifacts[metadata['db_dump']]
+            archive_fd,archive_pin = artifacts[metadata['storage_archive']]
+
+            def check_dump(observed=None):
+                dump_pin(dump_fd if observed is None else observed)
+
+            def check_archive(observed=None):
+                archive_pin(archive_fd if observed is None else observed)
+
+            def check_leases():
+                check_sources()
+                pin_application(app_fd)
+                plain_pin(plain_fd)
+                check_artifacts()
+
+            def confirm():
+                check_leases()
+                current = load_ordinary_ssd_recovery_config(environment,action='restore',generation=generation)
+                if (current != approved or storage.verify_user_recovery_identity(environment,include_manifest=True)
+                        != (runtime,manifest) or storage.user_recovery_runtime_root(environment) != root
+                        or ordinary_inspection_authorities(current,root,manifest) != authorities):
+                    raise ValueError('ordinary restore preparation authority changed')
+                again = load_ordinary_verification_receipt(
+                    environment,action='restore',generation=generation,expected_source_authorities=authorities,
+                )
+                if receipt_bytes(again) != raw_receipt:
+                    raise ValueError('ordinary restore preparation receipt changed')
+                storage.verify_user_recovery_locks(environment)
+                check_leases()
+
+            confirm()
+            run_native_ordinary_sql_stage(
+                environment,approved,plain,generation,root,manifest['manifest_sha256'],
+                action='restore',receipt_sha256=receipt_sha256,stage_directory_fd=plain_fd,
+            )
+            confirm()
+            yield {'approved':approved,'metadata':metadata,'receipt':receipt,'receipt_sha256':receipt_sha256,
+                   'plain':plain,'stage_directory_fd':plain_fd,'dump_fd':dump_fd,'archive_fd':archive_fd,
+                   'dump_path':Path('/proc/self/fd') / str(dump_fd),
+                   'archive_path':Path('/proc/self/fd') / str(archive_fd),
+                   'check_dump':check_dump,'check_archive':check_archive,
+                   'check_artifacts':check_artifacts,'confirm':confirm}
+        finally:
+            # Remove only the owned private ephemeral stage. If its root or
+            # exact verified inventory has changed, leave it for review rather
+            # than deleting a replacement or unrelated file.
+            temp_pin(temp_fd)
+            if plain_fd is not None and plain_pin is not None:
+                plain_pin(plain_fd)
+                if check_artifacts is not None:
+                    check_artifacts()
+                shutil.rmtree(temp.name,dir_fd=workspace_fd)
 
 
 ORDINARY_SOURCE_VERIFICATION_FORMAT = 'homecloud-ordinary-source-verification-v1'
@@ -2334,6 +2508,87 @@ def run_ordinary_application_backup(environment):
             'verified_sources':len(links),'source_cut_verified':True,'offsite_verified':True}
 
 
+def verify_ordinary_replayed_database(window,environment,approved,container_id):
+    """Prove the live replay has the same current migration set already tested in isolation."""
+    import recovery_storage as storage
+    from recovery_config import signed_recovery_source
+
+    observed = window['confirm']()
+    if (observed['services']['db']['Id'] != container_id
+            or not re.fullmatch(r'[a-f0-9]{64}',container_id)):
+        raise ValueError('ordinary replay database identity changed')
+    _, manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root = storage.user_recovery_runtime_root(environment)
+    relative = 'deploy/user/update-compatibility.py'
+    source = signed_recovery_source(storage,root,manifest,relative)
+    signed = {'__name__':'homecloud_signed_ordinary_live_replay_checks','__file__':str(root/relative)}
+    exec(compile(source,str(root/relative),'exec'),signed)
+    listing = storage.query([*storage.docker_command(),'exec',container_id,'psql',
+                             '-X','-v','ON_ERROR_STOP=1','-w','-qAt','-U','homecloud','-d','homecloud',
+                             '-c','SELECT "timestamp", name FROM public.migrations ORDER BY id'])
+    if len(listing) > 1024*1024:
+        raise ValueError('ordinary live migration history is too large')
+    signed['check_applied_migrations'](manifest,[line.split('|') for line in listing.splitlines()])
+    storage.check_ordinary_backup_pending(window['snapshot'],approved,environment)
+    window['confirm']()
+
+
+def run_ordinary_application_restore(environment,generation):
+    """Restore ordinary app data in place; keep the independently approved libraries and journal."""
+    from recovery_config import signed_recovery_source
+    import recovery_storage as storage
+    import restore_maintenance as maintenance
+
+    with prepare_ordinary_application_restore(environment,generation) as prepared:
+        approved,metadata = prepared['approved'],prepared['metadata']
+        runtime,manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+        root = storage.user_recovery_runtime_root(environment)
+        relative = 'deploy/user/update-backup.py'
+        source = signed_recovery_source(storage,root,manifest,relative)
+        transport = {'__name__':'homecloud_signed_ordinary_restore_transport','__file__':str(root/relative)}
+        exec(compile(source,str(root/relative),'exec'),transport)
+        descriptors = storage.verify_user_recovery_locks(environment)
+        os.environ.update(approved['configuration'])
+        with transport['receive_ssd_drain_channel'](
+            environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120,
+        ) as drain:
+            with maintenance.ordinary_restore_writer_window(
+                environment,approved,generation=generation,
+                archive_sha256=prepared['receipt']['application_cipher']['sha256'],
+                drain_handoff=drain,confirm_archive=prepared['confirm'],
+            ) as window:
+                args = maintenance.ordinary_restore_window_args(window)
+                prepared['check_archive'](prepared['archive_fd'])
+                window['confirm']()
+                maintenance.stage_storage(
+                    *args,None,metadata['storage_archive_sha256'],metadata['storage_file_count'],
+                    archive_descriptor=prepared['archive_fd'],
+                )
+
+                def live_database(cid):
+                    verify_ordinary_replayed_database(window,environment,approved,cid)
+
+                window['confirm']()
+                maintenance.replay_ordinary_restore_database(
+                    window,metadata,prepared['dump_fd'],verify_dump=prepared['check_dump'],
+                    verify_current_database=live_database,max_sql_bytes=ORDINARY_APP_CIPHER_MAX,
+                )
+                prepared['check_archive'](prepared['archive_fd'])
+                window['confirm']()
+                maintenance.switch_storage(
+                    *args,None,metadata['storage_archive_sha256'],metadata['storage_file_count'],
+                )
+                maintenance.finish_ordinary_restore_data(
+                    window,approved,verify_current_database=live_database,
+                )
+        prepared['confirm']()
+        return {'format':'homecloud-ordinary-archive-restore-v1','channel':runtime['UPDATE_CHANNEL'],
+                'manifest_sha256':manifest['manifest_sha256'],'generation':generation,
+                'restored':True,'guest_registry_rewritten':False,
+                'external_reindex_required':bool(prepared['receipt']['reference']['sources']),
+                'verified_sources':len(prepared['receipt']['reference']['sources'])}
+
+
 def recovery_descriptors():
     if os.environ.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1':
         return ()
@@ -2468,6 +2723,9 @@ if __name__=='__main__':
         elif sys.argv[1:] == ['backup-ordinary-application']:
             os.umask(0o077)
             print(json.dumps(run_ordinary_application_backup(os.environ),sort_keys=True))
+        elif sys.argv[1:2] == ['restore-ordinary-application'] and len(sys.argv) == 3:
+            os.umask(0o077)
+            print(json.dumps(run_ordinary_application_restore(os.environ,sys.argv[2]),sort_keys=True))
         elif sys.argv[1:2] == ['export-ordinary-source'] and len(sys.argv) == 3:
             os.umask(0o077)
             print(json.dumps(export_ordinary_source_snapshot(os.environ,sys.argv[2]),sort_keys=True))

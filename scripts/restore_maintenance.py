@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import subprocess
@@ -966,6 +967,58 @@ def database_replay_checkpoint(snapshot, state, lock, operation_fd, root_fd, tok
     return receipt
 
 
+def ordinary_restore_window_args(window):
+    return tuple(window[name] for name in ("snapshot","state","lock","operation_fd","root_fd","token"))
+
+
+def replay_ordinary_restore_database(window,metadata,dump_fd,*,verify_dump,verify_current_database,
+                                     max_sql_bytes):
+    """Replace only the durable receipt's exact signed PostgreSQL service."""
+    require(checked_ordinary_restore_binding() is not None and callable(verify_current_database),
+            "Ordinary database replay requires the active native restore")
+    args = ordinary_restore_window_args(window)
+    confirm,pulse = window["confirm"],window["pulse"]
+    before = confirm()
+    require(before["phase"] == "STORAGE_STAGED","Ordinary database replay has no verified staged storage")
+    verify_dump(dump_fd)
+    cid = before["services"]["db"]["Id"]
+    require(type(cid) is str and bool(re.fullmatch(r"[a-f0-9]{64}",cid)),
+            "Ordinary restore database container identity missing")
+    mark_database_replay_started(*args)
+
+    def commit_guard():
+        current = confirm()
+        require(current["phase"] == "DB_IN_FLIGHT" and current["services"]["db"]["Id"] == cid,
+                "Ordinary PostgreSQL replay authority changed before commit")
+
+    commit_guard()
+    process = subprocess.Popen(
+        [*storage.docker_command(),"exec","-i",cid,"psql","-X","-v","ON_ERROR_STOP=1",
+         "-w","-q","-U","homecloud","-d","homecloud","-f","-"],
+        stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,bufsize=0,
+    )
+    try:
+        stream_ordinary_replay_transaction(
+            dump_fd,process.stdin,expected_sha256=metadata["db_dump_sha256"],
+            expected_size=metadata["db_dump_size"],max_sql_bytes=max_sql_bytes,
+            verify_dump=verify_dump,pulse=pulse,confirm_commit=commit_guard,
+        )
+        process.stdin.close()
+        require(process.wait(timeout=1800) == 0,"Ordinary PostgreSQL commit not acknowledged")
+    finally:
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+    commit_guard()
+    verify_current_database(cid)
+    commit_guard()
+    mark_database_restored(*args)
+
+
 def mark_database_replay_started(snapshot, state, lock, operation_fd, root_fd, token):
     """Persist uncertainty before submitting destructive SQL; never retry it."""
     receipt = database_replay_checkpoint(
@@ -988,13 +1041,17 @@ def mark_database_restored(
 
 def stage_storage(
     snapshot, state, lock, operation_fd, root_fd,
-    token, archive, checksum, count,
+    token, archive, checksum, count, *, archive_descriptor=None,
 ):
     hold_operation(lock, operation_fd)
     receipt = read_receipt(state, snapshot, token)
     require(receipt["phase"] == "ROOT_FENCED", "Unexpected staging phase")
+    ordinary = checked_ordinary_restore_binding()
+    require((ordinary is None and archive_descriptor is None)
+            or (ordinary is not None and archive is None and type(archive_descriptor) is int),
+            "Restore archive authority differs from its operation")
     receipt["staged_storage"] = restore.stage_storage(
-        snapshot, root_fd, archive, checksum, count
+        snapshot, root_fd, archive, checksum, count, archive_descriptor=archive_descriptor,
     )
     receipt["phase"] = "STORAGE_STAGED"
     write_receipt(state, receipt)
@@ -1258,6 +1315,156 @@ def acknowledge_restart(
 
     (state / RECEIPT).unlink()
     sync_directory(state)
+
+
+def finish_ordinary_restore_data(window,approved,*,verify_current_database):
+    """Quarantine restored access and reconcile only the actual new app data."""
+    import reconcile as reconciliation
+
+    snapshot,state,lock,operation_fd,root_fd,token = ordinary_restore_window_args(window)
+    confirm = window["confirm"]
+    binding = checked_ordinary_restore_binding()
+    receipt = confirm()
+    require(binding is not None and receipt["phase"] == "STORAGE_SWITCHED",
+            "Ordinary restore storage must be switched before reconciliation")
+    require(callable(verify_current_database),"Missing signed current database proof")
+    cid = receipt["services"]["db"]["Id"]
+    assert_retained_swap(snapshot,receipt)
+    verify_current_database(cid)
+    reconciliation.quarantine_ordinary_restore(
+        snapshot,approved=approved,ordinary_restore_binding=binding,
+        verify_inhibition=confirm,db_container=cid,
+    )
+    receipt = confirm()
+    require(receipt["phase"] == "STORAGE_SWITCHED","Ordinary restore receipt drift before schema proof")
+    receipt["phase"] = "SCHEMA_VERIFIED"
+    write_receipt(state,receipt)
+
+    reconciliation.reconcile_ordinary_restore(
+        snapshot,approved=approved,ordinary_restore_binding=binding,
+        verify_inhibition=confirm,db_container=cid,
+    )
+    storage.verify_backup_completion_data(snapshot,allow_retained_swap=True)
+    root = restore.assert_root(snapshot,root_fd)
+    complete = confirm()
+    require(complete["phase"] == "SCHEMA_VERIFIED","Ordinary restore receipt drift after reconciliation")
+    assert_retained_swap(snapshot,complete)
+    complete["phase"] = "RECONCILED"
+    write_receipt(state,complete)
+    remove_tree_at(root_fd,restore.SWAP,complete["swap_identity"])
+    require(missing(root / restore.SWAP) and missing(root / restore.STAGE),
+            "Ordinary restore retained artifact cleanup incomplete")
+    restore.assert_root(snapshot,root_fd)
+    confirm()
+
+
+def finish_ordinary_restore_activation(snapshot,state,lock,operation_fd,token,approved,*,confirm_archive):
+    """Restart only the original signed service set after durable reconciliation."""
+    confirm_archive()
+    receipt = verify_ordinary_restore_inhibition(snapshot,state,lock,operation_fd,token,approved)
+    root = Path(snapshot["source"])
+    require(receipt["phase"] == "RECONCILED"
+            and missing(root / restore.STAGE) and missing(root / restore.SWAP),
+            "Ordinary restore reconciliation is not complete")
+    plan = approved["plan"]
+    backend = storage.verify_backup_writers(
+        snapshot,upload_root=Path(storage.clean_path(plan["upload_mount"]))/"homecloud-upload",
+        external_roots=tuple(Path(storage.clean_path(path)) for path in plan["manual_external_paths"]),
+    )
+    receipt["phase"] = "READY"
+    write_receipt(state,receipt)
+    try:
+        storage.verify_backup_inhibitor(snapshot,backend,expected_identity=receipt["marker_identity"],clear=True)
+        restart_restored_services(snapshot,state,lock,operation_fd,token)
+        acknowledge_restart(snapshot,state,lock,operation_fd,token)
+    except BaseException:
+        try:
+            retain_after_failure(snapshot,state,lock,operation_fd,token)
+        finally:
+            # Even a partial restart must not leave application writers on.
+            storage.release_compose("stop","--timeout","60","ingress","frontend","backend",
+                *(["preview-worker"] if snapshot.get("preview_worker") else []))
+        raise
+
+
+@contextmanager
+def ordinary_restore_writer_window(environment,approved,*,generation,archive_sha256,
+                                   drain_handoff,confirm_archive):
+    """Own signed restore admission and both storage fences, not a backup lock.
+
+    The caller must positively reconcile the data and access state under
+    this scope. Returning from a partial operation never enables writers.
+    """
+    from recovery_config import ordinary_recovery_commands
+    from restore_storage import external_mount_id
+
+    require(callable(drain_handoff) and callable(confirm_archive),"Ordinary restore admission incomplete")
+    confirm_archive()
+    with ordinary_recovery_commands(environment,approved,action="restore",generation=generation):
+        with ordinary_restore_authority(environment,approved,generation=generation,archive_sha256=archive_sha256):
+            storage.backup_local_daemon()
+            snapshot = storage.resolve_storage()
+            require((snapshot["source"],snapshot["type"],snapshot["target"],snapshot["project"]) == (
+                approved["configuration"]["HDD_STORAGE_DIR"],"bind","/storage",approved["intent"]["project"]),
+                "Ordinary restore storage differs from signed deployment")
+            state,lock = runtime(snapshot)
+            operation_fd,_installer_fd = storage.verify_user_recovery_locks(environment)
+            hold_operation(lock,operation_fd)
+            token = secrets.token_hex(16)
+
+            def signed_drain(phase):
+                confirm_archive()
+                drain_handoff(phase)
+
+            begin(snapshot,state,lock,operation_fd,token,drain_handoff=signed_drain)
+            root = Path(snapshot["source"])
+            root_fd = os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:
+                acquire_root(snapshot,state,lock,operation_fd,root_fd,token)
+                storage.check_ordinary_backup_pending(snapshot,approved,environment)
+
+                def inhibited():
+                    return verify_ordinary_restore_inhibition(snapshot,state,lock,operation_fd,token,approved)
+
+                marker = state / storage.MAINTENANCE_MARKER
+                permanent_mount = external_mount_id(root_fd)
+
+                def marker_signature():
+                    info = marker.lstat()
+                    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+                            info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+                initial_marker = marker_signature()
+                with storage.ordinary_ssd_writer_fence(
+                    environment,approved,operation_fd,action="restore",generation=generation,
+                    verify_writer_inhibition=inhibited,
+                ) as verify_ssd:
+                    def check_pins():
+                        require(marker_signature() == initial_marker,"Ordinary restore writer marker changed")
+                        storage.verify_upload_workspace_flock(root_fd,root,mount_id=permanent_mount)
+                        verify_ssd(full=False)
+
+                    def confirm():
+                        check_pins()
+                        confirm_archive()
+                        storage.backup_fence(snapshot,root_fd,acquire=False)
+                        verify_ssd()
+                        return inhibited()
+
+                    confirm()
+                    signed_drain("writers-fenced")
+                    yield {"snapshot":snapshot,"state":state,"lock":lock,"operation_fd":operation_fd,
+                           "root_fd":root_fd,"token":token,"confirm":confirm,
+                           "pulse":storage.ordinary_backup_stream_proof(confirm,check_pins)}
+                    require(confirm()["phase"] == "RECONCILED","Ordinary restore incomplete; writers remain inhibited")
+            finally:
+                os.close(root_fd)
+            # Startup acquires storage/SSD locks independently. Release the
+            # old writer locks only after RECONCILED; the durable inhibit and
+            # BOTH inherited operation locks still protect the transition.
+            finish_ordinary_restore_activation(
+                snapshot,state,lock,operation_fd,token,approved,confirm_archive=confirm_archive,
+            )
 
 
 def retain_after_failure(

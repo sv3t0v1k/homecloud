@@ -9,6 +9,8 @@ restore completion. Errors preserve all recovery artifacts.
 
 import hashlib
 import json
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -342,9 +344,37 @@ def extract_archive(stream, stage, expected_count):
             )}
 
 
+@contextmanager
+def open_restore_archive_input(path, descriptor):
+    """Use only the retained readonly ordinary archive, or the legacy path."""
+    if descriptor is None:
+        require(path is not None,"Missing restore archive input")
+        path = Path(path)
+        require(path.is_absolute(),"Restore archive path must be absolute")
+        fd = os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+        with os.fdopen(fd,"rb") as source:
+            yield source
+        return
+
+    require(path is None and type(descriptor) is int and descriptor > 2
+            and fcntl.fcntl(descriptor,fcntl.F_GETFL)&os.O_ACCMODE == os.O_RDONLY,
+            "Ordinary restore requires the exact retained read-only archive")
+    info = os.fstat(descriptor)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) in (0o400,0o600),
+            "Unsafe ordinary storage archive descriptor")
+    offset = os.lseek(descriptor,0,os.SEEK_CUR)
+    try:
+        with os.fdopen(os.dup(descriptor),"rb") as source:
+            source.seek(0)
+            yield source
+    finally:
+        os.lseek(descriptor,offset,os.SEEK_SET)
+
+
 def stage_storage(
     snapshot, root_fd, archive_path,
-    expected_sha, expected_count,
+    expected_sha, expected_count, *, archive_descriptor=None,
 ):
     require(
         snapshot.get("type") == "bind"
@@ -364,8 +394,9 @@ def stage_storage(
 
     root = assert_root(snapshot, root_fd)
 
-    stage = root / STAGE
-    swap = root / SWAP
+    # For ordinary native restore, all extraction starts below the
+    # already-fenced directory descriptor, never a reselected visible root.
+    stage = (Path("/proc/self/fd") / str(root_fd) if archive_descriptor is not None else root) / STAGE
 
     for name in (STAGE, SWAP):
         try:
@@ -381,20 +412,7 @@ def stage_storage(
                 "Retained restore artifacts require operator review"
             )
 
-    archive_path = Path(archive_path)
-
-    require(
-        archive_path.is_absolute(),
-        "Restore archive path must be absolute",
-    )
-
-    archive_fd = os.open(
-        archive_path,
-        os.O_RDONLY | os.O_NOFOLLOW
-        | os.O_NONBLOCK | os.O_CLOEXEC,
-    )
-
-    with os.fdopen(archive_fd, "rb") as stream:
+    with open_restore_archive_input(archive_path,archive_descriptor) as stream:
         original = os.fstat(stream.fileno())
 
         require(
