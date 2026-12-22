@@ -100,7 +100,7 @@ SECOND_BOOT_UNIT = """[Unit]
 Description=HomeCloud disposable replacement rehearsal only
 After=local-fs.target docker.service
 Requires=docker.service
-ConditionPathExists=/etc/hc-fixture-replacement-second-boot.json
+ConditionPathExists=/etc/hc-fixture-replacement-first-boot.json
 
 [Service]
 Type=oneshot
@@ -122,10 +122,10 @@ def canonical_record(value):
     return (json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n').encode('ascii')
 
 
-def _root_file(path, mode, limit):
+def _root_file(path, mode, limit, *, gid=0):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), 'rb') as handle:
         initial = os.fstat(handle.fileno())
-        need(stat.S_ISREG(initial.st_mode) and initial.st_uid == initial.st_gid == 0
+        need(stat.S_ISREG(initial.st_mode) and initial.st_uid == 0 and initial.st_gid == gid
              and initial.st_nlink == 1 and stat.S_IMODE(initial.st_mode) == mode
              and 0 < initial.st_size <= limit, 'unsafe replacement fixture authority file')
         data = handle.read(limit + 1)

@@ -55,7 +55,7 @@ class ReplacementFixtureTests(unittest.TestCase):
                       row.replace(' ext4 ', ' xfs '), row.replace('/source-1','/wrong')):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 fixture.require_persistent_mount(wrong,'source-1',uuid,'ext4')
-        self.assertIn('ConditionPathExists=/etc/hc-fixture-replacement-second-boot.json',
+        self.assertIn('ConditionPathExists=/etc/hc-fixture-replacement-first-boot.json',
                       fixture.SECOND_BOOT_UNIT)
         self.assertIn('ExecStart=/usr/bin/python3 -IB /opt/hc-fixture/replacement-second-boot.py',
                       fixture.SECOND_BOOT_UNIT)
