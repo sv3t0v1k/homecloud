@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Real-age, same-host synthetic app/sidecar cross-reference integration fixture.
+
+Explicit limits: no PostgreSQL, actual block device, physical remount,
+independent physical offsite, stock writer/worker, or operator automation.
+Only private temporary fixture roots and real signed-package age are used.
+"""
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(SCRIPTS))
+spec=importlib.util.spec_from_file_location('external_crossref',SCRIPTS/'backup-production.py')
+backup=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(backup)
+import recovery_storage
+import restore_storage as storage
+
+SOURCE_KEY='archive'
+SOURCE_AUTHORITY=hashlib.sha256(b'synthetic independently selected physical source authority').hexdigest()
+APP_GENERATION='hc_20261222T123456Z_1234567890abcdef'
+EXTERNAL_GENERATION='hc_20261222T123457Z_1234567890abcdef'
+PROJECT='homecloud-fixture'
+LIMITS={'max_entries': 16, 'max_bytes': 3*1024*1024}
+FAILURES=(OSError,ValueError,RuntimeError,recovery_storage.StorageError)
+EXTERNAL_FILES={'Проекты/пример.txt': b'external fixture content\n'*50000,
+                'Проекты/empty': b'', 'root.bin': bytes(range(256))*4}
+EXTERNAL_DIRS={'Проекты','empty-directory'}
+
+
+def private_dir(parent,name):
+    path=parent/name
+    path.mkdir(mode=0o700)
+    return path
+
+
+@contextmanager
+def pinned(path,directory):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|(os.O_DIRECTORY if directory else 0))
+    before=os.fstat(fd)
+    initial_mount=storage.external_mount_id(fd)
+    def revalidate(current):
+        visible=path.stat(follow_symlinks=False)
+        now=os.fstat(current)
+        if current!=fd or (before.st_dev,before.st_ino,before.st_mode)!=(now.st_dev,now.st_ino,now.st_mode) \
+                or (before.st_dev,before.st_ino,before.st_mode)!=(visible.st_dev,visible.st_ino,visible.st_mode) \
+                or storage.external_mount_id(current)!=initial_mount:
+            raise recovery_storage.StorageError('fixture independent identity changed')
+    try:
+        revalidate(fd)
+        yield fd,revalidate
+    finally:
+        os.close(fd)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def age(*args):
+    subprocess.run(['age',*(os.fspath(a) for a in args)],check=True,
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+@unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen') and
+                     Path('/proc/self/fdinfo').is_dir(),
+                     'requires real age, age-keygen and Linux mount identity')
+class EncryptedCrossReference(unittest.TestCase):
+    def setUp(self):
+        temporary=tempfile.TemporaryDirectory(prefix='hc-cross-reference-fixture-')
+        self.addCleanup(temporary.cleanup)
+        self.root=Path(temporary.name)
+        self.keys=private_dir(self.root,'keys')
+        self.identity=self.keys/'identity'
+        self.recipients=self.keys/'recipients'
+        subprocess.run(['age-keygen','-o',str(self.identity)],check=True,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.recipients.write_bytes(subprocess.check_output(['age-keygen','-y',str(self.identity)]))
+        self.recipients.chmod(0o600)
+        self.original=private_dir(self.root,'original')
+        self.local=private_dir(self.root,'local-encrypted')
+        self.plain=private_dir(self.root,'capture-stage')
+        self.offsite=private_dir(self.root,'same-host-offsite-fixture')
+        self.recovery=private_dir(self.root,'fresh-recovery')
+        self.replacement=private_dir(self.root,'replacement')
+        source=private_dir(self.original,'external')
+        for d in EXTERNAL_DIRS:
+            (source/d).mkdir(mode=0o700)
+        for name,value in EXTERNAL_FILES.items():
+            (source/name).write_bytes(value)
+        stage=private_dir(self.plain,'external')
+        with pinned(source,True) as (source_fd,source_pin),pinned(stage,True) as (stage_fd,stage_pin):
+            manifest=storage.capture_external_bytes(source_fd,stage_fd,
+                    revalidate_source=source_pin,revalidate_stage=stage_pin,limits=LIMITS)
+        self.expected_manifest=deepcopy(manifest)
+        with pinned(stage,True) as (stage_fd,stage_pin),pinned(self.local,True) as (out_fd,out_pin):
+            ref=backup.encrypt_external_generation(stage_fd,out_fd,'sidecar.age',
+                    source_key=SOURCE_KEY,source_authority=SOURCE_AUTHORITY,generation=EXTERNAL_GENERATION,
+                    manifest=manifest,recipients=self.recipients,revalidate_source=stage_pin,
+                    revalidate_output=out_pin,limits=LIMITS)
+        self.sidecar=self.offsite/'sidecar.age'
+        shutil.copy2(self.local/'sidecar.age',self.sidecar)
+        self.assertEqual((sha(self.sidecar),self.sidecar.stat().st_size),(ref['sha256'],ref['size']))
+
+        # This retained independent receipt models the operator's prior
+        # selection, not authority inferred from a restored archive.
+        self.expected_reference={'format':backup.APP_EXTERNAL_REFERENCE_FORMAT,
+                        'generation':APP_GENERATION,'project':PROJECT,'sources':[deepcopy(ref)]}
+        internal=private_dir(self.original,'application')
+        timestamp='20261222_123456_1234abcd'
+        db=internal/f'homecloud_db_{timestamp}.sql.gz'
+        db.write_bytes(gzip.compress(b'-- synthetic app fixture only; no PostgreSQL execution\n',mtime=0))
+        filetar=internal/f'homecloud_storage_{timestamp}.tar.gz'
+        with tarfile.open(filetar,'w:gz') as archive:
+            member=tarfile.TarInfo('ordinary-fixture-file')
+            content=b'ordinary app data, distinct from external files'
+            member.size=len(content)
+            archive.addfile(member,io.BytesIO(content))
+        meta=internal/f'homecloud_{timestamp}.meta'
+        meta.write_bytes(b'synthetic metadata fixture')
+        metasha=internal/f'homecloud_{timestamp}.meta.sha256'
+        metasha.write_text(sha(meta)+'  '+meta.name+'\n')
+        members=[db,filetar,meta,metasha]
+        self.expected_application_bytes={p.name:p.read_bytes() for p in members}
+        self.assertEqual(len(set(self.expected_application_bytes.values())),4)
+        bundle=self.plain/'application.tar'
+        with tarfile.open(bundle,'w') as archive:
+            backup.write_application_members(archive,members,reference=self.expected_reference)
+        generation=private_dir(self.local,APP_GENERATION)
+        age('-R',self.recipients,'-o',generation/'backup.age',bundle)
+        self.app_receipt={'format':1,'generation':APP_GENERATION,'created_at':'2026-12-22T12:34:56Z',
+                          'sha256':sha(generation/'backup.age'),'size':(generation/'backup.age').stat().st_size}
+        (generation/'manifest.json').write_text(json.dumps(self.app_receipt,sort_keys=True))
+        backup.publish(generation,self.offsite,APP_GENERATION)
+        self.assertEqual(backup.verify(self.offsite/APP_GENERATION),self.app_receipt)
+
+        # Only ciphertext, independent receipt/keys, and empty fresh roots
+        # survive. Do not recover from the local capture/plain archive.
+        shutil.rmtree(self.original)
+        shutil.rmtree(self.plain)
+        shutil.rmtree(self.local)
+        self.assertEqual(sorted(p.name for p in self.offsite.iterdir()),[APP_GENERATION,'sidecar.age'])
+        self.assertFalse(any(p.exists() for p in (self.original,self.plain,self.local)))
+
+    def recover(self,reference=None,*,target_override=None):
+        expected=self.expected_reference if reference is None else reference
+        with tempfile.TemporaryDirectory(prefix='validate-',dir=self.recovery) as tmp:
+            workspace=Path(tmp)
+            stage=private_dir(workspace,'flat')
+            application=private_dir(workspace,'application')
+            # First verify actual ciphertext and the independently retained
+            # application receipt; stage bounded app members only after age
+            # returns success. A private seekable app package is fixture-only.
+            self.assertEqual(backup.verify(self.offsite/APP_GENERATION),self.app_receipt)
+            bundle=workspace/'application.tar'
+            age('-d','-i',self.identity,'-o',bundle,self.offsite/APP_GENERATION/'backup.age')
+            with tarfile.open(bundle,'r:') as archive:
+                backup.extract_application_members(archive,application,expected=expected)
+            self.assertEqual({p.name:p.read_bytes() for p in application.iterdir()},
+                             self.expected_application_bytes)
+            with tarfile.open(bundle,'r:') as archive:
+                self.assertEqual(set(archive.getnames()),set(self.expected_application_bytes)|{backup.APP_EXTERNAL_REFERENCE_MEMBER})
+            bundle.unlink()
+            self.assertEqual(len(expected['sources']),1)
+            with pinned(self.sidecar,False) as (sidecar_fd,sidecar_pin),pinned(stage,True) as (stage_fd,stage_pin):
+                manifest=backup.decrypt_external_generation(sidecar_fd,stage_fd,
+                    expected_ref=expected['sources'][0],identity_file=self.identity,
+                    revalidate_cipher=sidecar_pin,revalidate_stage=stage_pin,limits=LIMITS)
+                self.assertEqual(manifest,self.expected_manifest)
+                storage.validate_external_bytes(stage_fd,manifest,revalidate_stage=stage_pin,limits=LIMITS)
+                with ExitStack() as stack:
+                    target_fd,target_pin=target_override if target_override is not None else stack.enter_context(pinned(self.replacement,True))
+                    storage.restore_external_bytes(stage_fd,target_fd,manifest,
+                        revalidate_stage=stage_pin,revalidate_target=target_pin,limits=LIMITS)
+
+    def test_offsite_only_five_members_and_exact_external_replacement_bytes(self):
+        self.recover()
+        self.assertEqual({str(p.relative_to(self.replacement)) for p in self.replacement.rglob('*') if p.is_dir()},EXTERNAL_DIRS)
+        files={str(p.relative_to(self.replacement)):p for p in self.replacement.rglob('*') if p.is_file()}
+        self.assertEqual(set(files),set(EXTERNAL_FILES))
+        for name,path in files.items():
+            self.assertEqual(sha(path),hashlib.sha256(EXTERNAL_FILES[name]).hexdigest())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+        self.assertFalse(self.original.exists())
+
+    def test_wrong_or_missing_app_reference_never_reaches_replacement(self):
+        wrong=deepcopy(self.expected_reference)
+        wrong['sources'][0]['index_sha256']='b'*64
+        missing=deepcopy(self.expected_reference)
+        missing['sources']=[]
+        for expected in (wrong,missing):
+            with self.subTest(reference=expected),self.assertRaises(FAILURES):
+                self.recover(expected)
+            self.assertEqual(list(self.replacement.iterdir()),[])
+
+    def test_validly_encrypted_legacy_app_missing_required_fifth_member(self):
+        # This is a new synthetic, validly encrypted application fixture,
+        # not ciphertext modification or a mismatched app receipt. Even
+        # correct ordinary members cannot substitute for the required ref.
+        with tempfile.TemporaryDirectory(prefix='legacy-fixture-',dir=self.recovery) as tmp:
+            workspace=Path(tmp)
+            files=private_dir(workspace,'files')
+            members=[]
+            for name,data in self.expected_application_bytes.items():
+                member=files/name
+                member.write_bytes(data)
+                members.append(member)
+            bundle=workspace/'legacy.tar'
+            with tarfile.open(bundle,'w') as archive:
+                backup.write_application_members(archive,members,reference=None)
+            encrypted=workspace/'legacy.age'
+            age('-R',self.recipients,'-o',encrypted,bundle)
+            destination=self.offsite/APP_GENERATION/'backup.age'
+            encrypted.replace(destination)
+            self.app_receipt.update(sha256=sha(destination),size=destination.stat().st_size)
+            (destination.parent/'manifest.json').write_text(json.dumps(self.app_receipt,sort_keys=True))
+        self.assertEqual(backup.verify(self.offsite/APP_GENERATION),self.app_receipt)
+        with self.assertRaises(ValueError):
+            self.recover()
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+    def test_missing_sidecar_refuses_before_replacement(self):
+        self.sidecar.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.recover()
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+    def test_changed_sidecar_ciphertext_refuses_before_replacement(self):
+        raw=self.sidecar.read_bytes()
+        self.sidecar.write_bytes(raw[:-1]+bytes([raw[-1]^1]))
+        with self.assertRaises(FAILURES):
+            self.recover()
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+    def test_actual_inode_swap_refuses_before_replacement(self):
+        old=self.root/'old-target'
+        with pinned(self.replacement,True) as authority:
+            self.replacement.rename(old)
+            self.replacement.mkdir(mode=0o700)
+            with self.assertRaises(recovery_storage.StorageError):
+                self.recover(target_override=authority)
+        self.assertEqual(list(old.iterdir()),[])
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+    def test_simulated_mount_id_change_refuses_before_replacement(self):
+        # No CAP_SYS_ADMIN/real remount claim: inject the changed mount ID at
+        # the pinned target only, keeping real Linux IDs for all other FDs.
+        with pinned(self.replacement,True) as authority:
+            target_fd,_=authority
+            actual=storage.external_mount_id
+            with patch.object(storage,'external_mount_id',side_effect=lambda fd:actual(fd)+(1 if fd==target_fd else 0)):
+                with self.assertRaises(recovery_storage.StorageError):
+                    self.recover(target_override=authority)
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+
+if __name__=='__main__': unittest.main()
