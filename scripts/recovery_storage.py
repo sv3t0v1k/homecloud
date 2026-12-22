@@ -1002,6 +1002,121 @@ USER_RECOVERY_STATUS_GID = 65533
 USER_RECOVERY_MAX_LOCK = 2 * 1024 * 1024
 
 
+
+def ordinary_path_device(path):
+    if path.resolve(strict=True) != path:
+        raise StorageError('ordinary recovery path is not canonical')
+    info = path.lstat()
+    host = upload_host_path(path).stat()
+    backup_require(stat.S_ISDIR(info.st_mode) and inode_identity(info) == inode_identity(host),
+                   'ordinary recovery path differs from the host')
+    return info.st_dev
+
+
+def ordinary_offsite_location(path, *, private):
+    from restore_storage import external_mount_id
+
+    qualified_state_path(path)
+    backup_require(inode_identity(Path('/proc/self/ns/mnt').stat()) ==
+                   inode_identity(Path('/proc/1/ns/mnt').stat()),
+                   'ordinary recovery requires the host mount namespace')
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        visible = path.lstat()
+        backup_require(stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0
+                       and not info.st_mode & 0o022
+                       and (not private or stat.S_IMODE(info.st_mode) == 0o700)
+                       and inode_identity(info) == inode_identity(visible)
+                       and ordinary_path_device(path) == info.st_dev,
+                       'private ordinary recovery directory refused')
+        return info.st_dev, info.st_ino, external_mount_id(fd)
+    finally:
+        os.close(fd)
+
+
+def ordinary_block_roots(device):
+    """Use kernel topology to exclude aliases and sibling partitions.
+
+    This proves separate host-visible backing disks, not geographic custody
+    or separation of a hypervisor's invisible datastore.
+    """
+    visited = set()
+    sysfs = Path('/sys/dev/block')
+
+    def visit(path, ancestry=()):
+        node = path.resolve(strict=True)
+        if node in ancestry or not node.is_relative_to(Path('/sys/devices')) or len(ancestry) >= 16:
+            raise StorageError('ordinary recovery storage topology refused')
+        visited.add(node)
+        if len(visited) > 128:
+            raise StorageError('ordinary recovery storage topology budget exceeded')
+        ancestry = (*ancestry, node)
+        if (node / 'partition').is_file():
+            return visit(node.parent, ancestry)
+        slaves = sorted((node / 'slaves').iterdir())
+        if slaves:
+            return set().union(*(visit(child, ancestry) for child in slaves))
+        if (re.match(r'(?:loop|ram|zram|md|dm-|nbd)', node.name)
+                or (Path('/sys/block') / node.name).resolve(strict=True) != node):
+            raise StorageError('ordinary recovery requires identifiable backing disks')
+        raw = (node / 'dev').read_text(encoding='ascii').strip()
+        if not re.fullmatch(r'[0-9]+:[0-9]+', raw):
+            raise StorageError('invalid ordinary recovery backing identity')
+        return {os.makedev(*(int(part) for part in raw.split(':')))}
+
+    return visit(sysfs / f'{os.major(device)}:{os.minor(device)}')
+
+
+def qualify_ordinary_offsite(local, remote, mount, uuid, protected, preflight,
+                             *, data_paths, key_paths, writable):
+    """Inspect an existing, separately approved ext4/XFS archive destination."""
+    try:
+        backup_require(sys.platform == 'linux' and os.geteuid() == 0,
+                       'ordinary offsite verification requires a root Linux host')
+        for key in ('_ext_mountinfo', '_ext_mount', '_ext_uuid_devices'):
+            backup_require(callable(preflight.get(key)), 'signed offsite preflight unavailable')
+        qualified_state_path(mount)
+        backup_require(remote == mount or mount in remote.parents,
+                       'ordinary offsite destination is outside its approved mount')
+
+        def observe():
+            mount_id, dev, fsroot, kind, _, readonly = preflight['_ext_mount'](
+                mount, preflight['_ext_mountinfo']())
+            backup_require(fsroot == '/' and kind in ('ext4', 'xfs') and (not writable or not readonly)
+                           and preflight['_ext_uuid_devices']().get(uuid) == {dev},
+                           'independent ordinary offsite filesystem refused')
+            local_id = ordinary_offsite_location(local, private=True)
+            mount_identity = ordinary_offsite_location(mount, private=False)
+            remote_id = ordinary_offsite_location(remote, private=True)
+            backup_require(mount_identity[0] == remote_id[0] == dev
+                           and mount_identity[2] == remote_id[2] == mount_id,
+                           'ordinary offsite directory is not on its approved mount')
+            live_devices = {ordinary_path_device(path) for path in protected}
+            data_devices = {ordinary_path_device(path) for path in data_paths}
+            key_devices = {ordinary_path_device(path.parent) for path in key_paths}
+            local_device = local_id[0]
+            reserved = {ordinary_path_device(Path('/')), local_device,
+                        *live_devices, *key_devices}
+            backup_require(local_device not in data_devices and dev not in reserved,
+                           'ordinary backup filesystem aliases protected data or keys')
+            remote_backing = ordinary_block_roots(dev)
+            live_backing = set().union(*(ordinary_block_roots(value) for value in reserved))
+            backup_require(remote_backing and remote_backing.isdisjoint(live_backing),
+                           'ordinary offsite shares a backing disk')
+            return (kind, local_id, mount_identity, remote_id, live_backing, remote_backing)
+
+        before = observe()
+        backup_require(observe() == before, 'ordinary offsite authority changed')
+        kind, local_id, mount_identity, remote_id, _, _ = before
+        return {'uuid':uuid, 'filesystem_type':kind, 'offsite_identity':list(remote_id),
+                'local_identity':list(local_id), 'mount_identity':list(mount_identity)}
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        if isinstance(error, StorageError):
+            raise
+        raise StorageError('ordinary offsite physical evidence refused') from None
+
+
 def user_recovery_runtime_root(environment):
     """Resolve the installed Compose root from a private staged helper only for a checkpoint."""
     helper_raw = environment.get('HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT')

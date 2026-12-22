@@ -1157,6 +1157,239 @@ class ManualSSDInstalledIdentityTests(unittest.TestCase):
                 coordinator.probe_manual_ssd_admission(env)
 
 
+
+class OrdinarySSDRecoveryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        import recovery_config as config
+        import recovery_storage as storage
+        self.config, self.storage = config, storage
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.paths = {name:base/name for name in ('release', 'backup', 'offsite', 'keys', 'ssd', 'hdd', 'upload', 'library', 'registry')}
+        for path in self.paths.values(): path.mkdir(mode=0o700)
+        self.remote = self.paths['offsite'] / 'archives'
+        self.remote.mkdir(mode=0o700)
+        self.policy = {
+            'BACKUP_PRODUCTION_DIR':str(self.paths['backup']),
+            'BACKUP_OFFSITE_DIR':str(self.remote),
+            'BACKUP_OFFSITE_CONFIRMED':'1',
+            'BACKUP_WRITE_BARRIER_CONFIRMED':'1',
+            'BACKUP_AGE_RECIPIENTS_FILE':str(self.paths['keys'] / 'recipients'),
+            'BACKUP_AGE_IDENTITY_FILE':str(self.paths['keys'] / 'identity'),
+            'BACKUP_OFFSITE_MOUNT':str(self.paths['offsite']),
+            'BACKUP_OFFSITE_FILESYSTEM_UUID':'49a01dae-55af-4ac4-8135-f35a08ee9a78',
+        }
+        self.runtime = {
+            'UPDATE_CHANNEL':'test', 'COMPOSE_PROJECT_NAME':'hc-ordinary',
+            'SSD_DB_DIR':str(self.paths['ssd']), 'HDD_STORAGE_DIR':str(self.paths['hdd']),
+            'DB_PASSWORD':'fixture-not-logged', 'RELEASE_BACKEND_IMAGE':'fixture-backend',
+            'RELEASE_FRONTEND_IMAGE':'fixture-frontend', 'RELEASE_POSTGRES_IMAGE':'fixture-pg',
+            'RELEASE_INGRESS_IMAGE':'fixture-ingress', 'PUBLIC_BASE_URL':'https://test.example.invalid',
+        }
+        self.manifest = {'manifest_sha256':'b'*64}
+        self.env = {
+            'HOMECLOUD_CONFIG_MODE':'user-recovery-v1',
+            'HOMECLOUD_RECOVERY_PROJECT':'hc-ordinary',
+            'HOMECLOUD_RECOVERY_RUNTIME_SHA256':'a'*64,
+            'HOMECLOUD_RECOVERY_MANIFEST_SHA256':'b'*64,
+            'BACKUP_OFFSITE_DIR':'/untrusted-ambient-destination',
+        }
+        self.intent = {
+            'format':'homecloud-manual-ssd-recovery-v1', 'channel':'test',
+            'action':'backup', 'generation':None, 'project':'hc-ordinary',
+            'manifest_sha256':'b'*64, 'runtime_sha256':'a'*64,
+            'upload_contract':{'mode':'on', 'inventory_sha256':'c'*64,
+                               'override':'/etc/homecloud/upload-ssd.compose.json',
+                               'override_sha256':'d'*64, 'gate_sha256':'e'*64},
+            'external':{'overlay_sha256':'1'*64, 'authority_sha256':'2'*64},
+        }
+        self.manual = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
+        self.update_intent = lambda: self.env.update({self.manual:json.dumps(self.intent,sort_keys=True,separators=(',',':'))})
+        self.update_intent()
+        self.plan = {
+            'manual_ssd_intent':self.intent,
+            'upload_contract':self.intent['upload_contract'],
+            'upload_physical':{'bound':True},
+            'manifest_sha256':self.manifest['manifest_sha256'],
+            'runtime_sha256':'a'*64,
+            'external_override':'/etc/homecloud/external-libraries.compose.json',
+            'compose_argv':['fixed-compose','-f','base.yml','-f','prod.yml','-f','signed-update.yml','-f',
+                            '/etc/homecloud/upload-ssd.compose.json','-f','/etc/homecloud/external-libraries.compose.json'],
+            'manual_data_roots':[str(self.paths[name]) for name in ('ssd','hdd','upload','library','registry')],
+        }
+        for owner, name, options in [
+            (storage, 'verify_user_recovery_locks', {'return_value':(11,12)}),
+            (storage, 'verify_user_recovery_identity', {'return_value':(self.runtime,self.manifest)}),
+            (storage, 'user_recovery_runtime_root', {'return_value':self.paths['release']}),
+            (storage, 'read_user_recovery_file', {'side_effect':lambda *_:self.raw()}),
+            (storage, 'qualified_state_path', {}),
+            (config, 'qualify_user_upload_recovery_config', {'return_value':self.plan}),
+            (config, 'load_signed_recovery_preflight', {'create':True,'return_value':{'verified':True}}),
+            (storage, 'qualify_ordinary_offsite', {'create':True,'return_value':{'mount_id':90}}),
+        ]:
+            guard = patch.object(owner, name, **options)
+            setattr(self, name, guard.start())
+            self.addCleanup(guard.stop)
+
+    def raw(self):
+        return ''.join(f'{key}={value}\n' for key,value in self.policy.items()).encode()
+
+    def load(self, action='backup', generation=None):
+        return self.config.load_ordinary_ssd_recovery_config(self.env, action=action, generation=generation)
+
+    def test_signed_operation_uses_fixed_policy_and_exact_compose_not_the_environment(self):
+        result = self.load()
+        self.assertEqual(result['compose_argv'],self.plan['compose_argv'])
+        self.assertEqual(result['configuration']['BACKUP_OFFSITE_DIR'],str(self.remote))
+        self.assertEqual(result['configuration']['COMPOSE_FILE'].split(':')[-2:],
+                         ['/etc/homecloud/upload-ssd.compose.json','/etc/homecloud/external-libraries.compose.json'])
+        self.assertEqual(result['offsite'],{'mount_id':90})
+        self.qualify_user_upload_recovery_config.assert_called_once_with(self.env,verify_physical=True)
+        args = self.qualify_ordinary_offsite.call_args.args
+        self.assertEqual(args[:4],(self.paths['backup'],self.remote,self.paths['offsite'],self.policy['BACKUP_OFFSITE_FILESYSTEM_UUID']))
+        self.assertTrue(set(self.paths[name] for name in ('ssd','hdd','upload','library','registry')).issubset(args[4]))
+        self.assertEqual(args[5],{'verified':True})
+        self.assertTrue(all(call.args[0].name == 'recovery-policy.env' for call in self.read_user_recovery_file.call_args_list))
+        self.assertNotIn('HOMECLOUD_UPDATE_CHECKPOINT_DIR',result['configuration'])
+
+    def test_action_and_generation_hard_stop_before_host_reads(self):
+        for action,generation in ((None,None),('admission',None),('restore',None),('backup','hc_20261222T123456Z_'+'a'*16)):
+            with self.subTest(action=action),self.assertRaises(ConfigError):
+                self.load(action,generation)
+        self.qualify_user_upload_recovery_config.assert_not_called()
+        self.read_user_recovery_file.assert_not_called()
+
+    def test_policy_rejects_missing_witness_key_or_aliased_content(self):
+        for field,value in [
+            ('BACKUP_OFFSITE_FILESYSTEM_UUID',None),
+            ('BACKUP_OFFSITE_FILESYSTEM_UUID','49A01DAE-55AF-4AC4-8135-F35A08EE9A78'),
+            ('BACKUP_OFFSITE_MOUNT',str(self.paths['keys'])),
+            ('BACKUP_OFFSITE_DIR',str(self.paths['library'])),
+            ('BACKUP_PRODUCTION_DIR',str(self.paths['registry'])),
+            ('BACKUP_PRODUCTION_DIR',str(self.paths['hdd'])),
+            ('BACKUP_AGE_RECIPIENTS_FILE',str(self.remote/'recipients')),
+            ('BACKUP_AGE_IDENTITY_FILE',str(self.paths['upload']/'identity')),
+            ('BACKUP_AGE_IDENTITY_FILE',None),
+        ]:
+            with self.subTest(field=field,value=value):
+                original=self.policy.copy()
+                if value is None: self.policy.pop(field)
+                else: self.policy[field]=value
+                with self.assertRaises(ConfigError): self.load()
+                self.policy=original
+        self.qualify_ordinary_offsite.assert_not_called()
+
+    def test_backup_cannot_use_unsafe_offsite_or_changed_policy(self):
+        self.qualify_ordinary_offsite.side_effect=self.storage.StorageError('fixture-surprising-path')
+        with self.assertRaises(ConfigError) as error: self.load()
+        self.assertNotIn('fixture-surprising-path',str(error.exception))
+        self.qualify_ordinary_offsite.side_effect=None
+        raw=self.raw()
+        self.read_user_recovery_file.side_effect=[raw,raw+b'# changed\n']
+        with self.assertRaisesRegex(ConfigError,'policy changed'):
+            self.load()
+
+    def test_restore_and_validate_require_exact_selected_generation(self):
+        for action in ('validate','restore'):
+            self.intent.update(action=action,generation='hc_20261222T123456Z_'+'c'*16)
+            self.update_intent()
+            self.assertEqual(self.load(action,self.intent['generation'])['intent'], self.intent)
+            with self.assertRaises(ConfigError): self.load(action,'hc_20261222T123456Z_'+'a'*16)
+
+    def test_existing_backup_policy_intake_still_rejects_new_authority(self):
+        with self.assertRaises(ConfigError):
+            self.config.parse_user_backup_policy(self.raw())
+        with self.assertRaisesRegex(ConfigError,'ordinary coordinator'):
+            self.config.load_user_backup_config(self.env)
+        with self.assertRaisesRegex(ConfigError,'ordinary coordinator'):
+            self.config.load_user_update_checkpoint_config(self.env)
+
+
+class OrdinaryOffsitePhysicalTests(unittest.TestCase):
+    def setUp(self):
+        import recovery_storage as storage
+        self.storage = storage
+        self.local = Path('/srv/private-local')
+        self.mount = Path('/mnt/archive-mounted')
+        self.remote = self.mount / 'archive-private'
+        self.uuid = '49a01dae-55af-4ac4-8135-f35a08ee9a78'
+        self.data = (Path('/mnt/upload/work'), Path('/mnt/hdd/data'), Path('/mnt/ext/journal'))
+        self.roots = (Path('/etc/homecloud'), *self.data)
+        self.keys = (Path('/etc/homecloud/keys/recipient'), Path('/etc/homecloud/keys/identity'))
+        self.meta = {self.local:(3,11,101),self.mount:(22,2,900),self.remote:(22,314,900)}
+        self.device = {**{root:11+i for i,root in enumerate(self.roots)},
+                       self.local:3,Path('/'):3,**{path.parent:3 for path in self.keys}}
+        self.mount_record = (900,22,'/','ext4','/dev/sdc1',False)
+        self.preflight = {
+            '_ext_mountinfo':Mock(return_value='synthetic pinned mountinfo'),
+            '_ext_mount':Mock(return_value=self.mount_record),
+            '_ext_uuid_devices':Mock(return_value={self.uuid:{22}}),
+        }
+        def paths(path):
+            return self.device[path]
+        for name,options in (
+            ('ordinary_offsite_location',{'create':True,'side_effect':lambda path, **_:self.meta[path]}),
+            ('ordinary_path_device',{'create':True,'side_effect':paths}),
+            ('ordinary_block_roots',{'create':True,'side_effect':lambda device:{device}}),
+            ('qualified_state_path',{}),
+        ):
+            guard=patch.object(storage,name,**options)
+            setattr(self,name,guard.start())
+            self.addCleanup(guard.stop)
+        for obj,name,opts in (
+            (storage.os,'geteuid',{'return_value':0}),
+            (storage.sys,'platform',{'new':'linux'}),
+        ):
+            guard=patch.object(obj,name,**opts); guard.start(); self.addCleanup(guard.stop)
+
+    def qualify(self, writable=True):
+        return self.storage.qualify_ordinary_offsite(
+            self.local,self.remote,self.mount,self.uuid,self.roots,self.preflight,
+            data_paths=self.data,key_paths=self.keys,writable=writable)
+
+    def test_exact_fd_mount_uuid_roots_are_qualified_and_rechecked(self):
+        actual=self.qualify()
+        self.assertEqual(actual,{'uuid':self.uuid, 'filesystem_type':'ext4',
+                                 'offsite_identity':[22,314,900], 'local_identity':[3,11,101],
+                                 'mount_identity':[22,2,900]})
+        self.assertEqual(self.preflight['_ext_mount'].call_count,2)
+        self.assertEqual(self.preflight['_ext_uuid_devices'].call_count,2)
+
+    def test_refuses_unmounted_duplicated_uuid_changed_remount_and_alias(self):
+        cases=[
+            ('fallback to parent disk', lambda: self.meta.update({self.remote:(3,314,101)})),
+            ('root is a bind',lambda: setattr(self.preflight['_ext_mount'],'return_value',
+                           (900,22,'/subdirectory','ext4','/dev/sdc1',False))),
+            ('duplicate uuid',lambda: setattr(self.preflight['_ext_uuid_devices'],'return_value',{self.uuid:{22,23}})),
+            ('same device as live data',lambda: self.device.update({self.data[2]:22})),
+            ('uses same physical disk as data',lambda: setattr(self.ordinary_block_roots,'side_effect',
+                                        lambda device:{22} if device in (22,self.device[self.data[0]]) else {device})),
+            ('shares key filesystem',lambda: self.device.update({self.keys[0].parent:22})),
+            ('local plaintext shares a data filesystem',lambda: self.device.update({self.data[0]:3})),
+            ('changes between checks',lambda: setattr(self.preflight['_ext_mount'],'side_effect',
+                                        [self.mount_record,(901,*self.mount_record[1:])])),
+        ]
+        for description, mutate in cases:
+            with self.subTest(description=description):
+                original_meta=self.meta.copy()
+                original_devices=self.device.copy()
+                mutate()
+                with self.assertRaises(self.storage.StorageError): self.qualify()
+                self.meta=original_meta
+                self.device=original_devices
+                self.preflight['_ext_mount'].return_value=self.mount_record
+                self.preflight['_ext_mount'].side_effect=None
+                self.preflight['_ext_uuid_devices'].return_value={self.uuid:{22}}
+                self.ordinary_block_roots.side_effect=lambda device:{device}
+
+    def test_readonly_offsite_may_validate_restore_but_never_publish(self):
+        self.preflight['_ext_mount'].return_value=(*self.mount_record[:5],True)
+        with self.assertRaises(self.storage.StorageError): self.qualify()
+        self.assertEqual(self.qualify(writable=False)['offsite_identity'],[22,314,900])
+
+
 class BytesFixture:
     def __init__(self, runtime, manifest):
         self.runtime,self.manifest=runtime,manifest

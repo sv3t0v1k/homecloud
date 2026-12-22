@@ -515,6 +515,35 @@ def signed_recovery_source(storage, root, manifest, relative):
     return raw
 
 
+
+def load_signed_recovery_preflight(storage, root, manifest):
+    relative = 'deploy/linux/preflight.py'
+    raw = signed_recovery_source(storage, root, manifest, relative)
+    preflight = {'__name__': 'homecloud_signed_recovery_preflight',
+                 '__file__': str(root / relative)}
+    exec(compile(raw, str(root / relative), 'exec'), preflight)
+    if (not callable(preflight.get('check_prepared_upload'))
+            or not isinstance(preflight.get('Refusal'), type)
+            or not issubclass(preflight['Refusal'], Exception)):
+        raise ConfigError('signed preflight lacks physical SSD qualification')
+    preflight['command'] = storage.upload_host_probe
+    return preflight
+
+
+def ordinary_ssd_data_roots(inventory, external):
+    roots = {inventory[role][key] for role in ('ssd', 'hdd', 'upload')
+             for key in ('mount', 'data')}
+    if external is not None:
+        volumes = external['backend']['volumes']
+        if (type(volumes) is not list or not volumes or any(
+                type(bind) is not dict or bind.get('type') != 'bind'
+                or bind.get('bind') != {'create_host_path': False}
+                or type(bind.get('source')) is not str for bind in volumes)):
+            raise ConfigError('ordinary recovery requires qualified external mount sources')
+        roots.update(bind['source'] for bind in volumes)
+    return sorted(roots)
+
+
 def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
     """Read-only plan, not permission to run backup, restore or Compose.
 
@@ -602,16 +631,7 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             upload_mount = inventory['upload']['mount']
             argv.extend(('-f', contract['override']))
             if verify_physical:
-                relative = 'deploy/linux/preflight.py'
-                raw = signed_recovery_source(storage, root, manifest, relative)
-                preflight = {'__name__': 'homecloud_signed_recovery_preflight',
-                             '__file__': str(root / relative)}
-                exec(compile(raw, str(root / relative), 'exec'), preflight)
-                if (not callable(preflight.get('check_prepared_upload'))
-                        or not isinstance(preflight.get('Refusal'), type)
-                        or not issubclass(preflight['Refusal'], Exception)):
-                    raise ConfigError('signed preflight lacks physical SSD qualification')
-                preflight['command'] = storage.upload_host_probe
+                preflight = load_signed_recovery_preflight(storage, root, manifest)
                 try:
                     physical = storage.qualify_upload_physical(inventory, preflight)
                 except (preflight['Refusal'], storage.StorageError):
@@ -681,6 +701,8 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             if read_manual_ssd_recovery_intent(environment) != manual:
                 raise ConfigError('manual SSD recovery handoff changed during qualification')
             plan['manual_ssd_intent'] = manual
+            if manual['action'] != 'admission':
+                plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
         if isinstance(error, ConfigError):
@@ -710,7 +732,7 @@ USER_BACKUP_POLICY_PATH_KEYS = frozenset((
 ))
 
 
-def parse_user_backup_policy(raw):
+def parse_user_backup_policy(raw, *, ordinary_ssd=False):
     """Accept only backup policy keys; never interpret shell syntax."""
     if not raw.endswith(bytes((10,))):
         raise ConfigError('invalid backup policy format')
@@ -726,6 +748,9 @@ def parse_user_backup_policy(raw):
         USER_BACKUP_POLICY_REQUIRED
         | USER_BACKUP_POLICY_OPTIONAL
     )
+
+    if ordinary_ssd:
+        allowed |= _ORDINARY_POLICY_REQUIRED
 
     values = {}
 
@@ -745,7 +770,7 @@ def parse_user_backup_policy(raw):
                 'invalid or duplicate backup policy key'
             )
 
-        if key in USER_BACKUP_POLICY_PATH_KEYS:
+        if key in USER_BACKUP_POLICY_PATH_KEYS or key == 'BACKUP_OFFSITE_MOUNT':
             path = Path(value)
 
             if (
@@ -769,6 +794,10 @@ def parse_user_backup_policy(raw):
                     'backup policy confirmation required'
                 )
 
+        elif key == 'BACKUP_OFFSITE_FILESYSTEM_UUID':
+            if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
+                raise ConfigError('invalid ordinary offsite filesystem UUID')
+
         elif not re.fullmatch(r'[0-9]{1,9}', value):
             raise ConfigError(
                 'invalid backup retention value'
@@ -779,6 +808,9 @@ def parse_user_backup_policy(raw):
     if not USER_BACKUP_POLICY_REQUIRED.issubset(values):
         raise ConfigError('incomplete backup policy')
 
+    if ordinary_ssd and not _ORDINARY_POLICY_REQUIRED.issubset(values):
+        raise ConfigError('ordinary SSD backup policy requires independent mounted offsite authority and verification identity')
+
     values.setdefault('BACKUP_RETAIN_COUNT', '7')
     values.setdefault('BACKUP_RETENTION_DAYS', '30')
 
@@ -786,6 +818,100 @@ def parse_user_backup_policy(raw):
         raise ConfigError('invalid backup retention count')
 
     return values
+
+
+
+_ORDINARY_POLICY_REQUIRED = frozenset((
+    'BACKUP_OFFSITE_MOUNT', 'BACKUP_OFFSITE_FILESYSTEM_UUID',
+    'BACKUP_AGE_IDENTITY_FILE',
+))
+
+
+def load_ordinary_ssd_recovery_config(environment, *, action, generation):
+    """Qualify local ordinary-only policy, without creating files or starting tools.
+
+    This context is not a writer fence. Only the matching caller's explicit
+    action may use it; a generic legacy/checkpoint intake still refuses it.
+    """
+    import recovery_storage as storage
+
+    if action not in ('backup', 'validate', 'restore'):
+        raise ConfigError('explicit ordinary backup, validate or restore action required')
+    intent = read_manual_ssd_recovery_intent(environment, action=action, generation=generation)
+    try:
+        plan = qualify_user_upload_recovery_config(environment, verify_physical=True)
+        if (plan.get('manual_ssd_intent') != intent or not plan.get('upload_physical')
+                or plan.get('manifest_sha256') != intent['manifest_sha256']
+                or plan.get('runtime_sha256') != intent['runtime_sha256']
+                or ('external_override' in plan) != (intent['external'] is not None)
+                or not plan.get('manual_data_roots')):
+            raise ConfigError('ordinary SSD recovery physical scope refused')
+        runtime, manifest = storage.verify_user_recovery_identity(environment, include_manifest=True)
+        root = storage.user_recovery_runtime_root(environment)
+        if (manifest.get('manifest_sha256'), runtime.get('COMPOSE_PROJECT_NAME'),
+                runtime.get('UPDATE_CHANNEL')) != (intent['manifest_sha256'], intent['project'], intent['channel']):
+            raise ConfigError('ordinary SSD recovery signed identity changed')
+        policy_path = storage.RELEASE_MAINTENANCE_ROOT.parent / 'recovery-policy.env'
+
+        def read_policy():
+            return storage.read_user_recovery_file(policy_path, 0o600, storage.BACKUP_STATE_GID, 16384)
+
+        raw = read_policy()
+        policy = parse_user_backup_policy(raw, ordinary_ssd=True)
+
+        def canonical_path(value):
+            if type(value) is not str or os.path.normpath(value) != value:
+                raise ConfigError('noncanonical ordinary recovery path')
+            path = Path(value)
+            if (not path.is_absolute() or path == Path('/') or '..' in path.parts
+                    or path.resolve(strict=False) != path):
+                raise ConfigError('noncanonical ordinary recovery path')
+            return path
+
+        def overlaps(left, right):
+            return left == right or left in right.parents or right in left.parents
+
+        local = canonical_path(policy['BACKUP_PRODUCTION_DIR'])
+        remote = canonical_path(policy['BACKUP_OFFSITE_DIR'])
+        mount = canonical_path(policy['BACKUP_OFFSITE_MOUNT'])
+        data = tuple(canonical_path(path) for path in plan['manual_data_roots'])
+        if any(canonical_path(runtime[key]) not in data for key in ('SSD_DB_DIR','HDD_STORAGE_DIR')):
+            raise ConfigError('ordinary recovery data roots differ from signed runtime')
+        protected = (root, storage.RELEASE_MAINTENANCE_ROOT.parent,
+                     storage.RELEASE_UPDATER_ROOT, *data)
+        if ((remote != mount and mount not in remote.parents) or overlaps(local, mount)
+                or any(overlaps(destination, hidden) for destination in (local, mount)
+                       for hidden in protected)):
+            raise ConfigError('ordinary recovery backup root overlaps protected data')
+        key_paths = tuple(canonical_path(policy[key]) for key in (
+            'BACKUP_AGE_RECIPIENTS_FILE', 'BACKUP_AGE_IDENTITY_FILE'))
+        if (key_paths[0] == key_paths[1]
+                or any(overlaps(key, hidden) for key in key_paths
+                       for hidden in (local, mount, root, storage.RELEASE_UPDATER_ROOT, *data))):
+            raise ConfigError('ordinary recovery keys overlap protected data')
+
+        preflight = load_signed_recovery_preflight(storage, root, manifest)
+        offsite = storage.qualify_ordinary_offsite(
+            local, remote, mount, policy['BACKUP_OFFSITE_FILESYSTEM_UUID'], protected, preflight,
+            data_paths=data, key_paths=key_paths, writable=action == 'backup',
+        )
+        if read_policy() != raw:
+            raise ConfigError('ordinary SSD recovery policy changed')
+        if (storage.verify_user_recovery_identity(environment, include_manifest=True) != (runtime, manifest)
+                or read_manual_ssd_recovery_intent(environment, action=action, generation=generation) != intent):
+            raise ConfigError('ordinary SSD recovery handoff changed')
+        configuration = user_recovery_runtime_config(runtime, root)
+        configuration['COMPOSE_FILE'] += ':' + intent['upload_contract']['override']
+        if 'external_override' in plan:
+            configuration['COMPOSE_FILE'] += ':' + plan['external_override']
+        configuration.update(policy)
+        return {'intent':intent, 'configuration':configuration, 'plan':plan,
+                'compose_argv':plan['compose_argv'], 'offsite':offsite,
+                'policy_sha256':hashlib.sha256(raw).hexdigest()}
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
+        if isinstance(error, ConfigError):
+            raise
+        raise ConfigError('ordinary SSD recovery policy or offsite authority refused') from None
 
 
 def load_user_backup_config(environment):
