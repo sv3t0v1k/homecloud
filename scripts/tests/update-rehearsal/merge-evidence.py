@@ -30,6 +30,28 @@ HISTORICAL_INSTALL_MODE = 'install-published-b'
 HISTORICAL_INTENTS = (OBSERVE_INTENT, HISTORICAL_INSTALL_INTENT)
 HISTORICAL_MODES = (OBSERVE_MODE, HISTORICAL_INSTALL_MODE)
 # Closed diagnostic wire values; raw child text is never evidence.
+# Receipt vocabulary of the stock v1.0.6 worker. Unknown values never leave the guest.
+WORKER_REASON_CODES = frozenset({
+    'DISCOVERY_UNAVAILABLE', 'CATALOG_INVALID', 'CANDIDATE_CHANGED',
+    'DEPLOYMENT_INTEGRITY', 'INCOMPATIBLE_DEPLOYMENT', 'INCOMPATIBLE_MIGRATIONS',
+    'BACKUP_FAILED', 'HEALTH_CHECK_FAILED', 'RECOVERY_REQUIRED', 'UPDATE_FAILED',
+    'INSUFFICIENT_DISK_SPACE', 'RESOURCE_CHECK_FAILED', 'RESOURCE_TIME_BUDGET_EXCEEDED',
+    'SSD_UPLOADS_BUSY', 'SSD_DRAIN_UNAVAILABLE',
+})
+WORKER_TERMINAL_PHASES = {
+    'STOP': ('PREPARATION','ROLLBACK','UNKNOWN'),
+    'MANUAL_RECOVERY_REQUIRED': ('RECOVER','ROLLBACK','STALE_RUN','UNKNOWN'),
+}
+
+
+def worker_refusal(x):
+    return (type(x) is dict and set(x) == {'status','phase','reasonCode'}
+            and all(type(value) is str for value in x.values())
+            and x['status'] in WORKER_TERMINAL_PHASES
+            and x['phase'] in WORKER_TERMINAL_PHASES[x['status']]
+            and x['reasonCode'] in WORKER_REASON_CODES|{'NONE','UNKNOWN'})
+
+
 UPDATE_UI_PHASES = frozenset((
     'validate_plan', 'launch_browser', 'login', 'open_updates', 'source_verified',
     'observe_published_b', 'candidate_and_queue', 'file_canary_source', 'confirm_once',
@@ -46,6 +68,7 @@ UPDATE_UI_CODES = frozenset((
     'TERMINAL_NOT_PROVEN', 'REQUEST_NOT_QUEUED', 'UNEXPECTED_SUBMISSION',
     'UNEXPECTED_HTTP_STATUS', 'INVALID_API_RESPONSE', 'RUNNER_ERROR', 'OTHER',
     'NOT_HISTORICAL_INSTALL_FIXTURE', 'FILE_CANARY_SOURCE_FAILED', 'FILE_CANARY_TARGET_FAILED',
+    'LAST_WORKER_VALIDATION', 'LAST_WORKER_RUNNING',
 )) | POST_INSTALL_EVIDENCE_CODES
 PULLS = {
     'A': (175, 'work/ui-rehearsal-v1.0.6', A_HEAD),

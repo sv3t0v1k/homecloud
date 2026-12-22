@@ -84,4 +84,45 @@ class FixtureDnsOrigin(unittest.TestCase):
             lookup.assert_not_called()
 
 
+    def test_reason_projection_does_not_export_unregistered_values(self):
+        raw=dict(format='homecloud-update-status-v1',status='STOP',phase='PREPARATION',manifestSha256='1'*64,
+                 updatedAt='2026-12-22T00:00:20+00:00',reasonCode='INCOMPATIBLE_DEPLOYMENT',body='must not escape')
+        fields=dict(raw);fields.pop('body')
+        self.assertEqual(probe.project_worker_receipt(raw),fields)
+        self.assertEqual(probe.project_worker_receipt(dict(raw,reasonCode='PRIVATE_TOKEN'))['reasonCode'],'UNKNOWN')
+        self.assertIsNone(probe.project_worker_receipt(None))
+
+    def test_target_archive_uses_only_exact_bound_target_stop_not_unrelated_or_uninstalled_success(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        a,b,foreign='1'*64,'2'*64,'3'*64
+        old=dict(format='homecloud-update-status-v1',status='INSTALLED',phase='COMPLETE',manifestSha256=a,
+                 updatedAt='2026-12-22T00:00:01+00:00')
+        refusal=dict(format='homecloud-update-status-v1',status='STOP',phase='PREPARATION',manifestSha256=b,
+                     updatedAt='2026-12-22T00:00:20+00:00',reasonCode='INCOMPATIBLE_DEPLOYMENT')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); archive=root/'archive'; archive.mkdir(mode=0o700)
+            for record in (old,refusal,dict(refusal,manifestSha256=foreign)):
+                (archive/(record['manifestSha256']+'-1234567890abcdef.json')).write_text(json.dumps(record))
+            read=lambda p,*_,**kwargs:json.loads(p.read_bytes()) if p.is_file() else None
+            with patch.object(probe,'STATUS',root),patch.object(probe,'trusted_directory'),patch.object(probe,'read_json',side_effect=read):
+                self.assertEqual(probe.terminal_receipt(a),old)
+                self.assertEqual(probe.terminal_receipt(a,b),refusal)
+                path=archive/(b+'-1234567890abcdef.json')
+                path.write_text(json.dumps(dict(refusal,status='INSTALLED')))
+                self.assertEqual(probe.terminal_receipt(a,b),old)
+
+    def test_archive_target_cannot_come_from_another_fixture_or_boot(self):
+        marker=dict(fixtureId='0123456789ab',bootId='12345678-9abc-def0-1234-56789abcdef0')
+        permit=dict(format='homecloud-ci-historical-install-v1',**marker,source='1'*40,sourceId='2'*64,
+                    target='3'*40,targetId='4'*64)
+        self.assertEqual(probe.archive_target(permit,marker,'2'*64),'4'*64)
+        self.assertIsNone(probe.archive_target(None,marker,'2'*64))
+        self.assertIsNone(probe.archive_target(permit,marker,'5'*64))
+        self.assertIsNone(probe.archive_target(permit,marker,permit['targetId']))
+        for bad in (dict(permit,fixtureId='aa11bb22cc33'),dict(permit,bootId='wrong'),
+                    dict(permit,targetId='../../etc/passwd'),dict(permit,target=permit['source'])):
+            with self.assertRaises(ValueError):probe.archive_target(bad,marker,'2'*64)
+
 if __name__ == '__main__': unittest.main(verbosity=2)
