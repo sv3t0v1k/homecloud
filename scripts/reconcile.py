@@ -165,8 +165,11 @@ def main():
 
 
 def reconcile_snapshot(snapshot, db_user, db_name, backend_image, *, query=psql,
-                       enumerate_files=list_storage_files, detailed=True):
-    """Compare the already selected storage and database. Do not repair anything."""
+                       enumerate_files=list_storage_files, detailed=True, report_stream=None):
+    """Compare the selected storage and database, without repairing anything.
+
+    The legacy report goes to stdout unless a caller selects another stream.
+    """
     errors = []   # critical
     warnings = []  # non-critical
 
@@ -307,36 +310,39 @@ def reconcile_snapshot(snapshot, db_user, db_name, backend_image, *, query=psql,
     total_files_db = query("SELECT count(*) FROM files WHERE \"isFolder\"=false AND \"isDeleted\"=false", db_user, db_name)
 
     # --- Output report ---
-    print("Reconciliation Report")
-    print("=" * 60)
-    print("Database tables:    %s" % (total_tables or "N/A"))
-    print("DB users:           %s" % (total_users or "N/A"))
-    print("DB file records:    %s" % (total_files_db or "N/A"))
-    print("Physical files:     %d" % len(phys_files))
-    print()
-    print("DB file paths with no physical file: %d  [CRITICAL]" % len(dangling))
-    print("Physical files with no DB record:    %d  [WARNING]" % len(orphans))
-    print("Size mismatches:                    %d  [CRITICAL]" % len(size_mismatch))
-    print("Storage usage drift:                %d  [WARNING]" % drift_count)
-    print("Broken share links:                 %d  [WARNING]" % broken_shares_count)
-    print("Stale upload sessions:              %d  [WARNING]" % stale_count)
-    print()
+    def report(*parts):
+        print(*parts, file=report_stream)
+
+    report("Reconciliation Report")
+    report("=" * 60)
+    report("Database tables:    %s" % (total_tables or "N/A"))
+    report("DB users:           %s" % (total_users or "N/A"))
+    report("DB file records:    %s" % (total_files_db or "N/A"))
+    report("Physical files:     %d" % len(phys_files))
+    report()
+    report("DB file paths with no physical file: %d  [CRITICAL]" % len(dangling))
+    report("Physical files with no DB record:    %d  [WARNING]" % len(orphans))
+    report("Size mismatches:                    %d  [CRITICAL]" % len(size_mismatch))
+    report("Storage usage drift:                %d  [WARNING]" % drift_count)
+    report("Broken share links:                 %d  [WARNING]" % broken_shares_count)
+    report("Stale upload sessions:              %d  [WARNING]" % stale_count)
+    report()
     if detailed and errors:
-        print("Critical issues:")
+        report("Critical issues:")
         for e in errors:
-            print(e)
+            report(e)
     if detailed and warnings:
-        print("Warnings:")
+        report("Warnings:")
         for w in warnings:
-            print(w)
+            report(w)
 
     if errors:
-        print()
-        print("RECONCILE_STATUS: CRITICAL")
+        report()
+        report("RECONCILE_STATUS: CRITICAL")
         return 1
     else:
-        print()
-        print("RECONCILE_STATUS: OK")
+        report()
+        report("RECONCILE_STATUS: OK")
         return 0
 
 
@@ -548,8 +554,10 @@ def reconcile_ordinary_restore(snapshot, *, approved, ordinary_restore_binding,
         verify()
         return result
 
+    # The producer's stdout is the signed worker's one-JSON receipt channel.
     result = reconcile_snapshot(snapshot,'homecloud','homecloud',snapshot['image_id'],
-                                query=query,enumerate_files=enumerate_bound,detailed=False)
+                                query=query,enumerate_files=enumerate_bound,detailed=False,
+                                report_stream=sys.stderr)
     verify()
     if result != 0:
         raise StorageError('ordinary restore reconciliation failed')
