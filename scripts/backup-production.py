@@ -884,6 +884,152 @@ def open_ordinary_archive_file(stack, root_fd, parts, *, revalidate_root, termin
     return fd,revalidate
 
 
+def capture_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, share_policy,
+                                       postgres_version, migration_count, pg_dump_source,
+                                       storage_tar_source, confirm_fence, revalidate_stage):
+    """Build the four-file application stage from trusted gzip byte streams.
+
+    A producer's EOF is not proof of process success; the coordinator must
+    also confirm producer exit and hold the fence through publication. A
+    failed stage is provisional and must be disposed of by its private owner.
+    """
+    from contextlib import ExitStack
+    import gzip
+    from recovery_config import validate_share_policy_snapshot
+    from restore_storage import checked_archive_members
+
+    if (type(capture_manifest_sha256) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(capture_manifest_sha256)
+            or type(postgres_version) is not str or not 1 <= len(postgres_version) <= 256
+            or type(migration_count) is not int or not 0 <= migration_count <= 2**31 - 1
+            or not callable(confirm_fence)
+            or not all(callable(getattr(stream, 'read', None)) for stream in (pg_dump_source, storage_tar_source))):
+        raise ValueError('invalid ordinary application capture authority')
+    validate_share_policy_snapshot(share_policy)
+    stage = external_payload_stage_guard(stage_fd, revalidate_stage)
+
+    def guard(fd=None):
+        if confirm_fence() is False:
+            raise ValueError('ordinary application capture fence lost')
+        stage(fd)
+
+    guard()
+    if os.listdir(stage_fd):
+        raise ValueError('ordinary application capture staging must be empty')
+    now = dt.datetime.now(dt.timezone.utc)
+    timestamp = now.strftime('%Y%m%d_%H%M%S')
+    backup_id = timestamp + '_' + uuid.uuid4().hex[:8]
+    pg_name = 'homecloud_db_' + backup_id + '.sql.gz'
+    storage_name = 'homecloud_storage_' + backup_id + '.tar.gz'
+    meta_name = 'homecloud_' + backup_id + '.meta'
+
+    with ExitStack() as stack:
+        def new_file(name):
+            guard()
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=stage_fd)
+            stack.callback(os.close, fd)
+            os.fchmod(fd, 0o600)
+            initial = os.fstat(fd)
+
+            def check():
+                guard(fd)
+                if (not os.path.samestat(initial, os.fstat(fd))
+                        or not os.path.samestat(initial, os.stat(name,dir_fd=stage_fd,follow_symlinks=False))):
+                    raise ValueError('ordinary application capture file changed')
+
+            check()
+            return fd, check
+
+        def copy_source(name, source):
+            fd, check = new_file(name)
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(os.dup(fd),'wb') as output:
+                while True:
+                    check()
+                    block = source.read(EXTERNAL_PAYLOAD_CHUNK)
+                    if type(block) is not bytes or len(block) > EXTERNAL_PAYLOAD_CHUNK:
+                        raise ValueError('ordinary application producer returned invalid bytes')
+                    if not block:
+                        break
+                    size += len(block)
+                    if size > ORDINARY_APP_CIPHER_MAX:
+                        raise ValueError('ordinary application capture exceeds byte limit')
+                    output.write(block)
+                    digest.update(block)
+                output.flush()
+            if size == 0:
+                raise ValueError('ordinary application producer returned no data')
+            check()
+            os.fsync(fd)
+            return fd, check, digest.hexdigest(), size
+
+        pg, pg_check, pg_hash, pg_size = copy_source(pg_name, pg_dump_source)
+        storage, storage_check, storage_hash, storage_size = copy_source(storage_name, storage_tar_source)
+
+        # The transport checksum alone is not evidence that either gzip ended
+        # cleanly. Drain the checked gzip framing through EOF and bound expansion.
+        def verify_gzip_end(stream, check):
+            total = 0
+            while block := stream.read(EXTERNAL_PAYLOAD_CHUNK):
+                check()
+                total += len(block)
+                if total > ORDINARY_APP_CIPHER_MAX:
+                    raise ValueError('ordinary application uncompressed payload exceeds byte limit')
+            check()
+            return total
+
+        os.lseek(pg, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(pg),'rb') as raw, gzip.GzipFile(fileobj=raw) as unzipped:
+            if verify_gzip_end(unzipped,pg_check) == 0:
+                raise ValueError('ordinary application SQL gzip is empty')
+
+        os.lseek(storage, 0, os.SEEK_SET)
+        count = 0
+        with os.fdopen(os.dup(storage),'rb') as raw, gzip.GzipFile(fileobj=raw) as unzipped:
+            with tarfile.open(fileobj=unzipped, mode='r|') as archive:
+                for member, _, _ in checked_archive_members(archive):
+                    storage_check()
+                    count += member.isfile()
+                    if count > 2**31 - 1 or unzipped.tell() > ORDINARY_APP_CIPHER_MAX or member.size > ORDINARY_APP_CIPHER_MAX:
+                        raise ValueError('ordinary application storage archive exceeds bounds')
+            if unzipped.tell() + verify_gzip_end(unzipped,storage_check) > ORDINARY_APP_CIPHER_MAX:
+                raise ValueError('ordinary application storage archive exceeds byte limit')
+
+        meta = {'format_version':'2','share_policy':share_policy,'backup_id':backup_id,
+                'timestamp':timestamp,'created_at':now.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'db_dump':pg_name,'storage_archive':storage_name,'db_name':'homecloud','storage_path':'/storage',
+                'db_dump_size':pg_size,'storage_archive_size':storage_size,'db_dump_sha256':pg_hash,
+                'storage_archive_sha256':storage_hash,'storage_file_count':count,'retention_days':0,
+                'app_version':'manifest:' + capture_manifest_sha256,'migration_count':migration_count,
+                'postgresql_version':postgres_version,
+                'recovery_scope':'legacy-storage-only; pending SSD uploads/finalization and file copies unsupported'}
+        raw_meta = (json.dumps(meta,sort_keys=True,separators=(',', ':'),ensure_ascii=True) + '\n').encode('ascii')
+        raw_sidecar = (hashlib.sha256(raw_meta).hexdigest() + '  ' + meta_name + '\n').encode('ascii')
+        for name, raw in ((meta_name,raw_meta), (meta_name + '.sha256',raw_sidecar)):
+            fd, check = new_file(name)
+            with os.fdopen(os.dup(fd),'wb') as output:
+                output.write(raw)
+                output.flush()
+            check()
+            os.fsync(fd)
+        pg_check()
+        storage_check()
+        def validate_stage_identity(observed):
+            if observed != stage_fd:
+                raise ValueError('ordinary application capture staging descriptor differs')
+            guard()
+
+        result = verify_ordinary_application_stage(
+            stage_fd,capture_manifest_sha256=capture_manifest_sha256,
+            revalidate_stage=validate_stage_identity,
+        )
+        guard()
+        os.fsync(stage_fd)
+        guard()
+        return result
+
+
 def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, revalidate_stage):
     """Read-only check of the four sealed artifacts; this does not replay SQL."""
     from contextlib import ExitStack
