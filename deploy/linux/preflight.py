@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """D3: только чтение host/config; не создаёт каталоги, не монтирует и не запускает API."""
 import argparse
+from contextlib import contextmanager
 import datetime
 import importlib.util
 import json
@@ -955,16 +956,21 @@ def _ext_uuid_devices():
     return result
 
 
+def _ext_mount_fd_info(fd, mount):
+    info = os.fstat(fd)
+    ids = re.findall(r"^mnt_id:\s*([0-9]+)$",
+                     Path(f"/proc/self/fdinfo/{fd}").read_text(), re.MULTILINE)
+    source = os.stat(mount[4])
+    if (not stat.S_ISDIR(info.st_mode) or ids != [str(mount[0])] or info.st_dev != mount[1]
+            or not stat.S_ISBLK(source.st_mode) or source.st_rdev != info.st_dev):
+        raise ValueError("External library mount descriptor does not match the device")
+    return info
+
+
 def _ext_observe(path, mount, *, registry=False):
     fd = _ext_open(path)
     try:
-        info = os.fstat(fd)
-        ids = re.findall(r"^mnt_id:\s*([0-9]+)$",
-                         Path(f"/proc/self/fdinfo/{fd}").read_text(), re.MULTILINE)
-        source = os.stat(mount[4])
-        if (not stat.S_ISDIR(info.st_mode) or ids != [str(mount[0])] or info.st_dev != mount[1]
-                or not stat.S_ISBLK(source.st_mode) or source.st_rdev != info.st_dev):
-            raise ValueError("External library mount descriptor does not match the device")
+        info = _ext_mount_fd_info(fd, mount)
         if registry and (stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != 1001):
             raise ValueError("Expected private guest registry owned by backend uid 1001")
         birth = _ext_birthday_ns(_ext_command(
@@ -1066,6 +1072,171 @@ def qualify_external_profile(profile, *, protected_paths=()):
     if _ext_read_profile(profile) != raw:
         raise ValueError("External library approval changed during qualification")
     return {"services": {"backend": {"environment": environment, "volumes": mounts}}}
+
+
+def _ext_recovery_approval(record):
+    """Closed root-local operator approval, not recovered archive metadata."""
+    if (type(record) is not dict or set(record) != {
+            "version", "role", "path", "source_key", "source_authority", "identity"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or record["role"] not in ("source", "replacement")
+            or type(record["source_key"]) is not str or not _EXT_KEY.fullmatch(record["source_key"])
+            or type(record["source_authority"]) is not str
+            or not re.fullmatch(r"[a-f0-9]{64}", record["source_authority"])):
+        raise ValueError("Invalid external recovery extent approval")
+    path = _ext_canonical_path(record["path"])
+    if len(os.fsencode(path)) > 4096:
+        raise ValueError("External recovery extent path exceeds the Linux path budget")
+    identity = _ext_identity(record["identity"], library=False).copy()
+    if identity["filesystemRoot"] != "/":
+        raise ValueError("External recovery requires the full filesystem root")
+    return path, identity
+
+
+def read_external_recovery_extent_approval(path):
+    """Read an existing root-owned bounded local approval; never create one."""
+    raw = _ext_read_profile(_ext_canonical_path(str(path)))
+    if raw is None:
+        raise ValueError("Missing external recovery extent approval")
+    try:
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=_ext_json_object)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError("Invalid external recovery extent approval JSON") from None
+    _ext_recovery_approval(record)
+    return record
+
+
+def _ext_recovery_mount(path, mountinfo, *, readonly):
+    """A single full local mount, with both mount and superblock flags exact."""
+    mount = _ext_mount(path, mountinfo)
+    if mount[2] != "/" or mount[5] != readonly:
+        raise ValueError("External recovery requires a separate complete filesystem")
+    want, reject = ("ro", "rw") if readonly else ("rw", "ro")
+    aliases = []
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        match = re.fullmatch(r"([0-9]+):([0-9]+)", fields[2])
+        if match is None:
+            raise ValueError("Invalid mount device inventory")
+        if os.makedev(int(match[1]), int(match[2])) != mount[1]:
+            continue
+        aliases.append(_ext_decode(fields[4]))
+        if aliases[-1] == str(path):
+            for options in (fields[5].split(","), fs[2].split(",")):
+                if want not in options or reject in options:
+                    raise ValueError("External recovery filesystem and mount modes differ")
+    if aliases != [str(path)]:
+        raise ValueError("External recovery block device has a mount alias")
+    return mount
+
+
+def _ext_recovery_block_readonly(device):
+    # Kernel block-layer flag, not Docker bind permissions. Missing sysfs
+    # authority is a refusal, not evidence that the disk is read-only.
+    path = Path("/sys/dev/block") / f"{os.major(device)}:{os.minor(device)}" / "ro"
+    value = path.read_text(encoding="ascii").strip()
+    if value not in ("0", "1"):
+        raise ValueError("Unable to determine external block readability")
+    return value == "1"
+
+
+def _ext_recovery_vfs_readonly(fd):
+    return bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+
+
+def _ext_recovery_fd_state(fd, mount):
+    info = _ext_mount_fd_info(fd, mount)
+    inode = info.st_ino if info.st_ino < 2**63 else info.st_ino - 2**64
+    return info.st_dev, inode, info.st_uid, info.st_gid, info.st_mode
+
+
+@contextmanager
+def qualify_external_recovery_extent(approval, *, protected_paths, protected_uuids):
+    """Hold a read-capable directory descriptor and a revalidation callback.
+
+    The signed coordinator must independently authenticate the root-local
+    approval, bind its historical source_authority/source_key to the selected
+    recovery scope, hold the operation/writer fences, and prove a stable
+    independent snapshot/offline source or exclusively controlled replacement.
+    This observes the Linux host mount namespace and block flags. It cannot
+    prove physical custody, backing-device isolation or other namespaces.
+
+    Emptiness is checked before yielding a replacement descriptor. The yielded
+    callback verifies identity/mount/permissions, not emptiness after owned
+    files are written. No device or directory is mounted, changed, or enrolled.
+    """
+    path, approved = _ext_recovery_approval(approval)
+    readonly = approval["role"] == "source"
+    if (not isinstance(protected_paths, (tuple, list, set, frozenset)) or not protected_paths
+            or not isinstance(protected_uuids, (tuple, list, set, frozenset)) or not protected_uuids
+            or not all(type(uuid) is str and _EXT_UUID.fullmatch(uuid) and uuid == uuid.lower()
+                       for uuid in protected_uuids)):
+        raise ValueError("Missing protected external recovery identities")
+    protected = tuple(_ext_canonical_path(str(p), root=True) for p in protected_paths)
+    protected += (_EXT_BASE, _EXT_REGISTRY)
+    protected += tuple(p.resolve() for p in protected)
+    for other in protected:
+        if other != Path("/") and (path == other or path in other.parents or other in path.parents):
+            raise ValueError("External recovery overlaps a protected deployment path")
+    protected_uuids = frozenset(protected_uuids)
+    uuid = approved["filesystemUuid"]
+    if uuid in protected_uuids:
+        raise ValueError("External recovery UUID was previously protected")
+    mount = _ext_recovery_mount(path, _ext_mountinfo(), readonly=readonly)
+    device = mount[1]
+    if (mount[3] != approved["filesystemType"] or device in _ext_protected_devices(protected)
+            or _ext_recovery_block_readonly(device) != readonly):
+        raise ValueError("External recovery block device differs from approval")
+    known = (device, int(approved["inode"]), int(approved["birthtimeNs"]))
+
+    def persistent():
+        mapping = _ext_uuid_devices()
+        if (mapping.get(uuid) != {device}
+                or any(device in mapping.get(other, ()) for other in protected_uuids)
+                or _ext_observe(path, mount) != known):
+            raise ValueError("External recovery persistent identity differs from approval")
+
+    persistent()
+    anchor = _ext_open(path)
+    try:
+        fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=anchor)
+    finally:
+        os.close(anchor)
+    try:
+        expected = _ext_recovery_fd_state(fd, mount)
+        if expected[:2] != known[:2]:
+            raise ValueError("External recovery opened descriptor differs from approval")
+
+        def revalidate(checked_fd):
+            if (checked_fd != fd or _ext_recovery_mount(path, _ext_mountinfo(), readonly=readonly) != mount
+                    or device in _ext_protected_devices(protected)
+                    or _ext_recovery_block_readonly(device) != readonly
+                    or _ext_recovery_vfs_readonly(fd) != readonly
+                    or _ext_recovery_fd_state(fd, mount) != expected):
+                raise ValueError("External recovery descriptor or block authority changed")
+            visible = _ext_open(path)
+            try:
+                if _ext_recovery_fd_state(visible, mount) != expected:
+                    raise ValueError("External recovery visible root changed")
+            finally:
+                os.close(visible)
+
+        revalidate(fd)
+        if not readonly:
+            # Even ext4 lost+found needs separate preparation; the signed
+            # copy helper is append-only and accepts no pre-existing files.
+            with os.scandir(fd) as entries:
+                if next(entries, None) is not None:
+                    raise ValueError("External recovery replacement must be empty")
+        revalidate(fd)
+        yield fd, revalidate
+        revalidate(fd)
+        persistent()
+        revalidate(fd)
+    finally:
+        os.close(fd)
 
 
 def external_profile_cli():
