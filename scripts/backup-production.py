@@ -1366,23 +1366,26 @@ def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, 
         workspace()
         return result
 
-    def verify_sources():
-        verify_selected_ordinary_source_artifacts(
-            offsite_fd,refs,identity=identity_file,
-            revalidate_offsite=revalidate_offsite,limits=limits,
-        )
-        offsite()
-        workspace()
-    if validated_stage is not None:
-        verify_sources()
-    application_members = verify((expected['generation'],'backup.age'),
-        lambda source,stage,source_pin,stage_pin:decrypt_ordinary_application_archive(
-            source,stage,approved_receipt=approved_receipt,identity_file=identity_file,
-            revalidate_cipher=source_pin,revalidate_stage=stage_pin,
-        ),application=True)
-    if validated_stage is None:
-        verify_sources()
-    return {'application_members':application_members,'verified_sources':len(refs)}
+    with ExitStack() as source_lease:
+        def verify_sources():
+            _,revalidate = lease_selected_ordinary_source_artifacts(
+                source_lease,offsite_fd,refs,identity=identity_file,
+                revalidate_offsite=revalidate_offsite,limits=limits,
+            )
+            offsite()
+            workspace()
+            return revalidate
+        if validated_stage is not None:
+            check_sources = verify_sources()
+        application_members = verify((expected['generation'],'backup.age'),
+            lambda source,stage,source_pin,stage_pin:decrypt_ordinary_application_archive(
+                source,stage,approved_receipt=approved_receipt,identity_file=identity_file,
+                revalidate_cipher=source_pin,revalidate_stage=stage_pin,
+            ),application=True)
+        if validated_stage is None:
+            check_sources = verify_sources()
+        check_sources()
+        return {'application_members':application_members,'verified_sources':len(refs)}
 
 
 def open_ordinary_inspection_root(stack, path, expected):
@@ -1666,7 +1669,7 @@ def store_ordinary_source_receipt(directory, record):
     store_ordinary_record(directory,record['ref']['generation'],data)
 
 
-def store_ordinary_record(directory,generation,data):
+def store_ordinary_record(directory,generation,data,*,verify_before_commit=None):
     from recovery_storage import qualified_state_path
     if (type(generation) is not str or not ORDINARY_GENERATION.fullmatch(generation)
             or type(data) is not bytes or not 1 <= len(data) <= ORDINARY_VERIFICATION_MAX):
@@ -1693,6 +1696,8 @@ def store_ordinary_record(directory,generation,data):
             if (os.fstat(stream.fileno()).st_ino != os.stat(
                     temporary,dir_fd=owner,follow_symlinks=False).st_ino):
                 raise ValueError('ordinary source receipt staging changed')
+            if verify_before_commit is not None:
+                verify_before_commit()
             os.link(temporary,result,src_dir_fd=owner,dst_dir_fd=owner,follow_symlinks=False)
         check(owner)
     finally:
@@ -2007,28 +2012,61 @@ def load_ordinary_capture_references(environment, approved, root, manifest, chan
     return refs
 
 
-def verify_selected_ordinary_source_artifacts(offsite_fd,refs,*,identity,
+def lease_selected_ordinary_source_artifacts(stack,offsite_fd,refs,*,identity,
                                                revalidate_offsite,limits):
-    """Authenticate selected ciphertexts, keeping only their closed manifests."""
-    from contextlib import ExitStack
+    """Authenticate selected ciphertexts and retain immutable read-only leases.
 
-    manifests = {}
+    The caller owns the stack through its complete verification/publication
+    scope. A lease records the full ciphertext file signature before native-age
+    verification and cheaply checks that exact inode and all visible path/mount
+    constituents thereafter. It is not a permanent guarantee of offsite custody.
+    """
+    manifests,checks = {},[]
     for ref in refs:
         validated = validate_external_age_ref(ref,limits=limits)
         key,generation = validated['source_key'],validated['generation']
         if key in manifests or not ORDINARY_GENERATION.fullmatch(generation):
             raise ValueError('ordinary backup source selection differs')
-        with ExitStack() as stack:
-            cipher,cipher_pin = open_ordinary_archive_file(
-                stack,offsite_fd,('external-v1',key,generation,'source.age'),
-                revalidate_root=revalidate_offsite,
-            )
-            manifests[key] = verify_external_generation_bytes(
-                cipher,expected_ref=validated,identity_file=identity,
-                revalidate_cipher=cipher_pin,limits=limits,
-            )
-            cipher_pin(cipher)
-    return manifests
+        cipher,cipher_pin = open_ordinary_archive_file(
+            stack,offsite_fd,('external-v1',key,generation,'source.age'),
+            revalidate_root=revalidate_offsite,
+        )
+        expected = external_payload_fd_signature(os.fstat(cipher))
+
+        def pinned_cipher(observed,*,fd=cipher,pin=cipher_pin,signature=expected):
+            pin(observed)
+            if observed != fd or external_payload_fd_signature(os.fstat(fd)) != signature:
+                raise ValueError('ordinary selected source ciphertext changed')
+
+        pinned_cipher(cipher)
+        manifests[key] = verify_external_generation_bytes(
+            cipher,expected_ref=validated,identity_file=identity,
+            revalidate_cipher=pinned_cipher,limits=limits,
+        )
+        pinned_cipher(cipher)
+        checks.append((cipher,pinned_cipher))
+
+    def revalidate():
+        revalidate_offsite(offsite_fd)
+        for fd,check in checks:
+            check(fd)
+
+    revalidate()
+    return manifests,revalidate
+
+
+def verify_selected_ordinary_source_artifacts(offsite_fd,refs,*,identity,
+                                               revalidate_offsite,limits):
+    """Compatible short verification scope; retain only closed manifests."""
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        manifests,revalidate = lease_selected_ordinary_source_artifacts(
+            stack,offsite_fd,refs,identity=identity,
+            revalidate_offsite=revalidate_offsite,limits=limits,
+        )
+        revalidate()
+        return manifests
 
 
 def verify_ordinary_live_source_cut(entries, paths, manifests, capture, *, limits):
@@ -2167,8 +2205,8 @@ def run_ordinary_application_backup(environment):
             recipient_pin()
             identity_pin()
 
-        sources = verify_selected_ordinary_source_artifacts(
-            remote_fd,links,identity=identity,
+        sources,check_sources = lease_selected_ordinary_source_artifacts(
+            stack,remote_fd,links,identity=identity,
             revalidate_offsite=verify_remote,limits=EXTERNAL_BYTES_LIMITS,
         )
         workspace = Path('/proc/self/fd') / str(stage_fd)
@@ -2179,16 +2217,20 @@ def run_ordinary_application_backup(environment):
         # Native command selection remains process-local; none of these
         # transient values can enable legacy shell or checkpoint intake.
         os.environ.update(paths)
+        check_sources()
         with receive(environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120) as handoff:
             with storage.ordinary_backup_window(environment,approved,drain_handoff=handoff) as capture:
+                check_sources()
                 capture_ordinary_application_products(
                     app_fd,capture,manifest_sha256=manifest['manifest_sha256'],revalidate_stage=app_pin,
                     source_entries=approved['plan']['manual_external_entries'],
                     source_paths=approved['plan']['manual_live_sources'],source_manifests=sources,
                     limits=EXTERNAL_BYTES_LIMITS,
                 )
+                check_sources()
         # The app is restored to its former healthy service set before age
         # and potentially lengthy offsite readback. Both host locks remain held.
+        check_sources()
         verified = publish_ordinary_application_generation(
             app_fd,remote_fd,stage_fd,reference=ref,channel=runtime['UPDATE_CHANNEL'],
             capture_manifest_sha256=manifest['manifest_sha256'],recipients=recipients,
@@ -2197,14 +2239,17 @@ def run_ordinary_application_backup(environment):
         )
         verify_remote(remote_fd)
         stage_pin(stage_fd)
-    if (load_ordinary_ssd_recovery_config(environment,action='backup',generation=None) != approved
-            or storage.verify_user_recovery_identity(environment,include_manifest=True) != (runtime,manifest)
-            or load_ordinary_capture_references(environment,approved,root,manifest,runtime['UPDATE_CHANNEL']) != links):
-        raise ValueError('ordinary app backup authority changed')
-    store_ordinary_record(
-        receipt_directory,generation,
-        json.dumps(verified,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n',
-    )
+        check_sources()
+        if (load_ordinary_ssd_recovery_config(environment,action='backup',generation=None) != approved
+                or storage.verify_user_recovery_identity(environment,include_manifest=True) != (runtime,manifest)
+                or load_ordinary_capture_references(environment,approved,root,manifest,runtime['UPDATE_CHANNEL']) != links):
+            raise ValueError('ordinary app backup authority changed')
+        check_sources()
+        store_ordinary_record(
+            receipt_directory,generation,
+            json.dumps(verified,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n',
+            verify_before_commit=check_sources,
+        )
     return {'format':'homecloud-ordinary-archive-backup-v1','channel':runtime['UPDATE_CHANNEL'],
             'manifest_sha256':manifest['manifest_sha256'],'generation':generation,
             'verified_sources':len(links),'source_cut_verified':True,'offsite_verified':True}
