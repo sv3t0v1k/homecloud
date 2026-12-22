@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """An ordinary restore receipt cannot be consumed through legacy authority."""
 import os
+import runpy
 from pathlib import Path
 import tempfile
 import sys
@@ -9,6 +10,8 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SCRIPTS))
+PREFLIGHT = runpy.run_path(str(SCRIPTS.parent/'deploy/linux/preflight.py'))
+
 import recovery_config as config
 import recovery_storage as host
 import restore_maintenance as restore
@@ -82,12 +85,100 @@ class OrdinaryRestoreAuthorityTests(unittest.TestCase):
             with self.assertRaises(host.StorageError): restore.checked_ordinary_restore_binding()
 
 
+    def backend_snapshot(self, **fields):
+        return {**self.snapshot,'type':'bind','target':'/storage','container_id':'b'*64,
+                'image_id':'sha256:'+'1'*64,**fields}
+
+    def backend_inspect(self, snapshot, *, ssd_on=True):
+        env={'UPLOAD_SSD_ENABLED':'false','UPLOAD_SSD_RECOVERY_MODE':'manual'}
+        mounts=[
+            {'Type':'bind','Source':str(self.state),'Destination':'/run/homecloud/maintenance','RW':False},
+            {'Type':'bind','Source':str(restore.ROOT/'deploy/linux/startup-gate.sh'),
+             'Destination':'/run/homecloud/startup-gate.sh','RW':False},
+        ]
+        if ssd_on:
+            override,_gate = PREFLIGHT['upload_configuration']({
+                'mount':'/fixture-ssd','uuid':'f500-0001','serial':'FIXTURE',
+                'min_free_bytes':1024,'min_free_inodes':2,'data':'/fixture-ssd/homecloud-upload',
+                'mount_source':'/dev/vdb','filesystem_type':'ext4',
+            })
+            service=override['services']['backend']
+            env.update(service['environment'])
+            mounts.extend({'Type':item['type'],'Source':item['source'],'Destination':item['target'],
+                           'RW':not item['read_only']} for item in service['volumes'])
+        return {'Id':snapshot['container_id'],'Image':snapshot['image_id'],'Mounts':mounts,
+                'Config':{'User':'1001:65533','Entrypoint':['sh','/run/homecloud/startup-gate.sh','backend'],
+                          'Env':[f'{key}={value}' for key,value in env.items()]}}
+
+    def inspect_backend(self, snapshot, backend, *, current=None):
+        with (
+            patch.object(host,'resolve_storage',return_value=snapshot if current is None else current),
+            patch.object(host,'query',return_value=[backend]),
+        ):
+            return restore.validate_backend(snapshot,self.state)
+
+    def test_backend_accepts_signed_on_and_legacy_off_not_crossed(self):
+        snapshot=self.backend_snapshot()
+        enabled=self.backend_inspect(snapshot)
+        disabled=self.backend_inspect(snapshot,ssd_on=False)
+        self.assertIs(self.inspect_backend(snapshot,disabled),disabled)
+        with self.assertRaisesRegex(host.StorageError,'SSD restore configuration'):
+            self.inspect_backend(snapshot,enabled)
+        # Ordinary authority is a verified process-local scope, never just the
+        # environment that a legacy caller or a shutdown container can supply.
+        with patch.dict(os.environ,{'UPLOAD_SSD_ENABLED':'true'}):
+            with self.assertRaisesRegex(host.StorageError,'SSD restore configuration'):
+                self.inspect_backend(snapshot,enabled)
+        with self.authority():
+            self.assertIs(self.inspect_backend(snapshot,enabled),enabled)
+            with self.assertRaisesRegex(host.StorageError,'SSD restore configuration'):
+                self.inspect_backend(snapshot,disabled)
+        with self.assertRaisesRegex(host.StorageError,'SSD restore configuration'):
+            self.inspect_backend(snapshot,enabled)
+
+    def test_signed_backend_refuses_wrong_binding_or_proof_dependencies(self):
+        snapshot=self.backend_snapshot()
+        with self.authority():
+            enabled=self.backend_inspect(snapshot)
+            with self.assertRaisesRegex(host.StorageError,'Ordinary restore backend scope differs'):
+                self.inspect_backend({**snapshot,'project':'another-project'},enabled)
+            with self.assertRaisesRegex(host.StorageError,'backend storage identity changed'):
+                self.inspect_backend(snapshot,enabled,current={**snapshot,'source':'/wrong-fixture'})
+            for key, value in (('Id','f'*64),('Image','sha256:'+'f'*64)):
+                with self.subTest(key=key),self.assertRaisesRegex(host.StorageError,'backend identity'):
+                    self.inspect_backend(snapshot,{**enabled,key:value})
+            for key, value in (('User','0:0'),('Entrypoint',['unqualified'])):
+                with self.subTest(key=key),self.assertRaisesRegex(host.StorageError,'qualified restore admission'):
+                    self.inspect_backend(snapshot,{**enabled,'Config':{**enabled['Config'],key:value}})
+            for key, value in (('Source','/wrong-gate'),('RW',True)):
+                mounts=[{**enabled['Mounts'][0],key:value},*enabled['Mounts'][1:]]
+                with self.subTest(key=key),self.assertRaisesRegex(host.StorageError,'restore gate mount'):
+                    self.inspect_backend(snapshot,{**enabled,'Mounts':mounts})
+            self.locks.return_value=(11,13)
+            with self.assertRaisesRegex(host.StorageError,'Ordinary restore scope changed'):
+                self.inspect_backend(snapshot,enabled)
+
+    def test_mode_and_manual_declarations_remain_exact_single_values(self):
+        snapshot=self.backend_snapshot()
+        with self.authority():
+            enabled=self.backend_inspect(snapshot)
+            for entry in ('UPLOAD_SSD_ENABLED=true','UPLOAD_SSD_RECOVERY_MODE=manual'):
+                env=enabled['Config']['Env']
+                for invalid in ([item for item in env if item!=entry], [*env,entry],
+                                [*env,entry.split('=',1)[0]+'=other']):
+                    with (
+                        self.subTest(entry=entry,environment=invalid),
+                        self.assertRaisesRegex(host.StorageError,'SSD restore configuration'),
+                    ):
+                        self.inspect_backend(snapshot,{**enabled,'Config':{**enabled['Config'],'Env':invalid}})
+
     def exercise_signed_begin(self, *, reject=None):
         data=self.state/'data'
         data.mkdir(mode=0o700)
         info=data.stat()
-        snapshot={'project':'homecloud','source':str(data),'type':'bind','target':'/storage',
-                  'bind_identity':[info.st_dev,info.st_ino],'preview_worker':True}
+        snapshot=self.backend_snapshot(source=str(data),bind_identity=[info.st_dev,info.st_ino],
+                                       preview_worker=True)
+        backend=self.backend_inspect(snapshot)
         lock=self.state/'operation.lock'
         marker=self.state/host.MAINTENANCE_MARKER
         marker.unlink()
@@ -106,10 +197,11 @@ class OrdinaryRestoreAuthorityTests(unittest.TestCase):
         with self.authority() as binding,self.enterContext(patch.object(host,'test_channel',return_value=False)):
             for owner,name,change in (
                 (host,'assert_no_release_foreign_transaction',{}),
-                (host,'release_service_inventory',{'return_value':{'backend':{'Id':'b','Image':'b'},'preview-worker':{'Id':'p','Image':'p'}}}),
-                (host,'verify_backup_inhibitor',{}),(host,'checked_storage',{}),(host,'verify_backup_writers',{}),
+                (host,'release_service_inventory',{'return_value':{'backend':backend,'preview-worker':{'Id':'p','Image':'p'}}}),
+                (host,'verify_backup_inhibitor',{}),(host,'resolve_storage',{'return_value':snapshot}),
+                (host,'query',{'return_value':[backend]}),(host,'verify_backup_writers',{}),
                 (host,'release_compose',{'side_effect':stop}),
-                (restore,'hold_operation',{}),(restore,'validate_backend',{'return_value':{}}),
+                (restore,'hold_operation',{}),
                 (restore,'create_inhibit',{'side_effect':create}),
                 (restore.restore,'reject_nested_mounts',{}),
                 (restore.restore,'RESTORE_UID',{'new':os.geteuid()}),(restore.restore,'RESTORE_GID',{'new':os.getegid()}),

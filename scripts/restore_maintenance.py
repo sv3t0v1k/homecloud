@@ -385,6 +385,13 @@ def read_receipt(state, snapshot, token, allow_ready=False):
 
 
 def validate_backend(snapshot, state):
+    # Only the checked process-local ordinary restore may use the SSD ON
+    # profile. A legacy caller cannot select it by supplying an environment.
+    ordinary = checked_ordinary_restore_binding()
+    if ordinary is not None:
+        require(snapshot.get("project") == ordinary["project"]
+                and not storage.test_channel(snapshot.get("project")),
+                "Ordinary restore backend scope differs")
     storage.checked_storage(snapshot)
 
     backend = storage.only(
@@ -435,7 +442,7 @@ def validate_backend(snapshot, state):
     env = config.get("Env", [])
 
     for key, value in (
-        ("UPLOAD_SSD_ENABLED", "false"),
+        ("UPLOAD_SSD_ENABLED", "true" if ordinary is not None else "false"),
         ("UPLOAD_SSD_RECOVERY_MODE", "manual"),
     ):
         require(
