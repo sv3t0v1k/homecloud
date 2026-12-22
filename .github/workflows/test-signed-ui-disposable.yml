@@ -1,0 +1,129 @@
+name: HomeCloud signed UI in one disposable machine
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: "Disposable browser preflight, signed TEST, or separately pinned signed RELEASE A→B"
+        required: true
+        default: guest-preflight
+        type: choice
+        options:
+          - guest-preflight
+          - guest-install-a
+          - guest-observe-b
+          - guest-install-b
+          - guest-release-ui
+          - signed-A-to-B
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.actor == 'sv3t0v1k' &&
+      github.triggering_actor == 'sv3t0v1k' && github.repository == 'sv3t0v1k/homecloud' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ (inputs.intent == 'guest-install-a' || inputs.intent == 'guest-observe-b') && 100 || ((inputs.intent == 'guest-install-b' || inputs.intent == 'guest-release-ui') && 165 || 270) }}
+    concurrency:
+      group: hc-single-disposable-signed-update
+      cancel-in-progress: false
+    env:
+      HC_GUEST_INTENT: ${{ inputs.intent }}
+    steps:
+      - name: Checkout the protected reviewed harness
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check gates before any VM starts
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          printf 'CI_RUNNER_KIND=github-hosted\n' >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ "$HC_GUEST_INTENT" = guest-release-ui ]; then
+            python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_release_target"]()'
+          fi
+          test -c /dev/kvm
+          python3 -IB scripts/tests/update-rehearsal/test_host_only.py
+          python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
+          python3 -IB scripts/tests/update-rehearsal/test_merge_evidence.py
+          python3 -IB scripts/tests/update-rehearsal/test_historical_observe.py
+          python3 -IB scripts/tests/update-rehearsal/test_historical_install.py
+          python3 -IB scripts/tests/update-rehearsal/test_release_ui.py
+          python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
+          python3 -IB scripts/tests/update-rehearsal/test_install_runtime_observation.py
+          python3 -IB scripts/tests/update-rehearsal/test_start_outcomes.py
+          python3 -IB scripts/tests/update-rehearsal/test_fixture_dns_origin.py
+          python3 -IB scripts/tests/update-rehearsal/test_install_a_resume.py
+          python3 -IB scripts/tests/update-rehearsal/test_qualified_compose.py
+          python3 -IB scripts/tests/update-rehearsal/test_browser_setup_diagnostics.py
+          python3 -IB scripts/tests/update-rehearsal/test_browser_probe_transport.py
+          python3 -IB scripts/tests/update-rehearsal/test_build_browser.py
+          node --test scripts/tests/signed-update-browser.test.cjs scripts/tests/signed-update-file-canary.test.cjs
+          if [ "$HC_GUEST_INTENT" = signed-A-to-B ] || [ "$HC_GUEST_INTENT" = guest-observe-b ] || [ "$HC_GUEST_INTENT" = guest-install-b ]; then
+            python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_pull"]("B")'
+          fi
+      - name: Prepare disposable tools from pinned official sources
+        run: |
+          set -euo pipefail
+          sudo apt-get -q update
+          sudo apt-get -qy --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils ovmf e2fsprogs ubuntu-keyring acl libslirp0 genisoimage
+          test -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+          test -r /usr/share/OVMF/OVMF_CODE_4M.fd
+          test -r /usr/share/OVMF/OVMF_VARS_4M.fd
+          sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
+          python3 -IB scripts/tests/update-rehearsal/build-browser.py "$RUNNER_TEMP/hc-ui-browser.tar.gz"
+      - name: Build exact HomeCloud-qualified Compose for installation
+        if: inputs.intent != 'guest-preflight'
+        run: |
+          set -euo pipefail
+          python3 -IB - <<'PY'
+          import hashlib, os, shutil, subprocess, tempfile
+          from pathlib import Path
+          tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          expected="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
+          with tempfile.TemporaryDirectory(prefix="hc-compose-build-",dir=tmp) as private:
+              work=Path(private)/"work"
+              subprocess.run(["bash","scripts/ci/compose/build.sh",str(work)],check=True,timeout=1200)
+              binary=work/"docker-compose"
+              with binary.open("rb") as source:
+                  if hashlib.file_digest(source,"sha256").hexdigest()!=expected:
+                      raise SystemExit("fixture Compose build identity mismatch")
+                  source.seek(0)
+                  with (tmp/"hc-ui-qualified-compose").open("xb") as target:
+                      shutil.copyfileobj(source,target)
+              print("Using exact CI Compose v5.8.1 for signed install guest")
+          PY
+      - name: Start single job-scoped VM
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py launch "$HC_GUEST_INTENT"
+      - name: HOST_READY (browser and independent Linux services)
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" HOST_READY
+      - name: A_INSTALL_VERIFIED (already signed A only, no B or update)
+        if: inputs.intent == 'guest-install-a'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_INSTALL_VERIFIED
+      - name: HISTORICAL_B_OBSERVED (verified TEST offer; no submission)
+        if: inputs.intent == 'guest-observe-b'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" HISTORICAL_B_OBSERVED
+      - name: HISTORICAL_UI_DONE (one signed UI install and stock file continuity)
+        if: inputs.intent == 'guest-install-b'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" HISTORICAL_UI_DONE
+      - name: RELEASE_UI_DONE (one official RELEASE UI install and stock file continuity)
+        if: inputs.intent == 'guest-release-ui'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" RELEASE_UI_DONE
+      - name: A_READY (official installation and owner UI)
+        if: inputs.intent == 'signed-A-to-B'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_READY
+      - name: B_MERGED (actual reviewed B waiting for separate signed TEST)
+        if: inputs.intent == 'signed-A-to-B'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" B_MERGED
+      - name: UI_DONE (signed B via one UI submission)
+        if: inputs.intent == 'signed-A-to-B'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" UI_DONE
+      - name: Require worker completion and clean guest exit
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" EXIT_OK
+      - name: Reap this job's disposable guest on every exit
+        if: always() && env.CI_RUNNER_KIND == 'github-hosted'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py cleanup "$HC_GUEST_INTENT"

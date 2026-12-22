@@ -12,12 +12,12 @@ case "$tool" in
     expected_sha256='ced1c210b96d6c27142c6d08b2abcd5a818cc3248c9d98deb23e8f93ed39ac37'
     ;;
   gitleaks)
-    image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:2c18fed3f051481f6e1947245c20ac297b1a04302b40fd84eec8083c8fbf6465'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-gitleaks@sha256:6f03f48fba713a152442a4d0d58df26e580a3a518ebe14f41866de23c9ffd636'
     binary='/usr/bin/gitleaks'
     expected_sha256='08d065b993c8eac08a88c9ab7eaf6589a2b4f0e9e8e34b25998271776c2e2909'
     ;;
   compose)
-    image='ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:e86f5abb9dc79f8a2073e375049c6aaeecae21159bd1b7ae55e67d5930c4781e'
+    image='ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:420b682fd976619c13005aa268b36bb531c9e6051c3065d12c615f09d843eaae'
     binary='/docker-compose'
     expected_sha256='723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0'
     ;;

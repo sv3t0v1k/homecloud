@@ -1,0 +1,189 @@
+name: SEC-03 Verify original build artifacts
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: >-
+      github.repository == 'sv3t0v1k/homecloud' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'sv3t0v1k' && github.triggering_actor == 'sv3t0v1k' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: postgres
+            artifact_id: '17506744001'
+            artifact_digest: 'sha256:2c80b70a433e471eb5f49ec1d58f00fa78ca51c1bb9323ea1878752d1c8cac4d'
+            scan_id: '17507887132'
+            scan_digest: 'sha256:e3e958cc15057a1f3213bf4edf85e0e4a8bdec8a2441187ea27383d8e77a7ffb'
+          - role: ingress
+            artifact_id: '17507541950'
+            artifact_digest: 'sha256:97c624d2ce200595cdfbbbf6234ee8e508e036862fca0b4dd730a76b7bee2327'
+            scan_id: '17508285736'
+            scan_digest: 'sha256:e8593b4e6392b2aec232c2401937d8d3355c9c983e78f34dcddc05087f6bdc5f'
+          - role: buildkit
+            artifact_id: '17508530286'
+            artifact_digest: 'sha256:73999d2df2f3c11bbec8e711d3d6b886655ea77f67a8941a95fbbe72db0b781f'
+            scan_id: '17507542283'
+            scan_digest: 'sha256:b9f432ed3f4ac681152e14953cf04445ef2d155bf700852c830b66d54f257843'
+          - role: gitleaks
+            artifact_id: '17507454131'
+            artifact_digest: 'sha256:04aa4c87fdc44644a937ab2d53a373b1d58fcfb4a7a4c2655a3576ad3accf945'
+            scan_id: '17507871304'
+            scan_digest: 'sha256:be3dda8fa41c811e08959bd3d11ceec760a97d18d0c33eeaf6e866e96d1516d8'
+          - role: compose
+            artifact_id: '17506484725'
+            artifact_digest: 'sha256:b292b1d0baaf0ee2bbae584ffe73799bf6b8346e7d7ce83d13d766688e577198'
+            scan_id: '17508305286'
+            scan_digest: 'sha256:cdd389cb2f6f00882bf04a777ec5b62a013f059004a6589eaf7569ccd2473473'
+    env:
+      BUILD_SHA: 8e32a8731666278d4aafe88b75accf680d3beb42
+      BUILD_RUN: '50963917577'
+      BUILD_ATTEMPT: '1'
+      BUILD_REF: refs/heads/исправление-уязвимостей-образов
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: 8e32a8731666278d4aafe88b75accf680d3beb42
+          persist-credentials: false
+      - name: Получить исходный архив только из закреплённого build run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ matrix.role }}
+          ARTIFACT_ID: ${{ matrix.artifact_id }}
+          ARTIFACT_DIGEST: ${{ matrix.artifact_digest }}
+          SCAN_ID: ${{ matrix.scan_id }}
+          SCAN_DIGEST: ${{ matrix.scan_digest }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+          mkdir -p "$RUNNER_TEMP/sec03-built"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, zipfile
+          repo = os.environ['GITHUB_REPOSITORY']
+          artifact_id = os.environ['ARTIFACT_ID']
+          role = os.environ['ROLE']
+          run_id = os.environ['BUILD_RUN']
+          sha = os.environ['BUILD_SHA']
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
+          run = api(f'repos/{repo}/actions/runs/{run_id}')
+          if (run.get('id') != int(run_id) or run.get('run_attempt') != int(os.environ['BUILD_ATTEMPT']) or
+                  run.get('head_sha') != sha or run.get('event') != 'push' or
+                  run.get('status') != 'completed' or run.get('conclusion') != 'success' or
+                  run.get('path') != '.github/workflows/sec03-oci-provenance.yml' or
+                  run.get('head_branch') != os.environ['BUILD_REF'].removeprefix('refs/heads/')):
+              raise SystemExit('Build run custody mismatch')
+          archive = pathlib.Path(os.environ['RUNNER_TEMP']) / 'sec03-built'
+          for prefix, aid, digest, expected in (
+              ('built', artifact_id, os.environ['ARTIFACT_DIGEST'], {role + '.oci.tar', role + '.build.json'}),
+              ('scan', os.environ['SCAN_ID'], os.environ['SCAN_DIGEST'], {role + '.scan.json', role + '.scan.evidence.json'}),
+          ):
+              artifact = api(f'repos/{repo}/actions/artifacts/{aid}')
+              origin = artifact.get('workflow_run') or {}
+              if (origin.get('id') != int(run_id) or origin.get('head_sha') != sha or
+                      origin.get('repository_id') != 1361208027 or
+                      artifact.get('id') != int(aid) or artifact.get('expired') is not False or
+                      artifact.get('name') != f'sec03-{prefix}-{role}' or artifact.get('digest') != digest):
+                  raise SystemExit('Artifact custody mismatch')
+              zip_path = archive / (prefix + '.zip')
+              with zip_path.open('xb') as output:
+                  subprocess.run(['gh', 'api', '--allow-escape-sequences',
+                                  f'repos/{repo}/actions/artifacts/{aid}/zip'], stdout=output, check=True)
+              with zip_path.open('rb') as raw:
+                  observed = 'sha256:' + hashlib.file_digest(raw, 'sha256').hexdigest()
+              if observed != digest or zip_path.stat().st_size != artifact.get('size_in_bytes'):
+                  raise SystemExit('Artifact ZIP digest or size mismatch')
+              with zipfile.ZipFile(zip_path) as bundle:
+                  if len(bundle.namelist()) != len(expected) or set(bundle.namelist()) != expected:
+                      raise SystemExit('Unexpected or duplicate artifact members')
+                  for name in sorted(expected):
+                      with bundle.open(name) as source, (archive / name).open('xb') as target:
+                          shutil.copyfileobj(source, target)
+              zip_path.unlink()
+          PY
+          python3 -B scripts/ci/sec03-build-evidence.py --role "$ROLE" --source "$BUILD_SHA" \
+            --archive "$RUNNER_TEMP/sec03-built/$ROLE.oci.tar" \
+            --expected "$RUNNER_TEMP/sec03-built/$ROLE.build.json"
+      - name: Проверить build-time подпись до выдачи доступа к реестру
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "$RUNNER_TEMP/sec03-built/$ROLE.oci.tar" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/sec03-oci-provenance.yml" \
+            --signer-digest "$BUILD_SHA" --source-digest "$BUILD_SHA" \
+            --source-ref "$BUILD_REF" --deny-self-hosted-runners --format json \
+            > "$RUNNER_TEMP/sec03-built/verified-build.json"
+          python3 - "$RUNNER_TEMP/sec03-built/verified-build.json" "$RUNNER_TEMP/sec03-built/$ROLE.build.json" <<'PY'
+          import json, os, sys
+          verified = json.load(open(sys.argv[1]))
+          evidence = json.load(open(sys.argv[2]))
+          if len(verified) != 1:
+              raise SystemExit('Expected one signed build archive')
+          result = verified[0]['verificationResult']
+          subject = result['statement']['subject']
+          if subject != [{'name': evidence['role'] + '.oci.tar',
+                          'digest': {'sha256': evidence['archive_sha256']}}]:
+              raise SystemExit('Signed build archive subject mismatch')
+          if str(result['signature']['certificate'].get('sourceRepositoryIdentifier')) != '1361208027':
+              raise SystemExit('Signed build repository identity mismatch')
+          expected_run = (f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/"
+                          f"{os.environ['BUILD_RUN']}/attempts/{os.environ['BUILD_ATTEMPT']}")
+          if result['signature']['certificate'].get('runInvocationURI') != expected_run:
+              raise SystemExit('Signed build run/attempt identity mismatch')
+          if not result['verifiedTimestamps']:
+              raise SystemExit('Signed build timestamp missing')
+          PY
+      - name: Replay strict Trivy policy and bind original report to verified OCI
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/scan-policy.py "$RUNNER_TEMP/sec03-built/$ROLE.scan.json"
+          python3 -B - <<'PY'
+          import hashlib, importlib.util, json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts/ci')
+          spec = importlib.util.spec_from_file_location('binding', 'scripts/ci/oci-scan-binding.py')
+          binding = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(binding)
+          role = os.environ['ROLE']
+          root = Path(os.environ['RUNNER_TEMP']) / 'sec03-built'
+          report = json.loads((root / (role + '.scan.json')).read_text())
+          scan = json.loads((root / (role + '.scan.evidence.json')).read_text())
+          build = json.loads((root / (role + '.build.json')).read_text())
+          manifest_digest, manifest, config = binding.identity(root / (role + '.oci.tar'))
+          if (manifest_digest != build['manifest_digest'] or
+                  report.get('ArtifactType') != 'container_image' or
+                  Path(report['ArtifactName']).name != role + '.oci.tar.scan-layout' or
+                  report['Metadata']['ImageID'] != manifest['config']['digest'] or
+                  report['Metadata']['ImageConfig']['rootfs'] != config['rootfs'] or
+                  scan.get('evidence_status') != 'PASS' or scan.get('source_kind') != 'archive' or
+                  scan.get('platform') != 'linux/amd64' or
+                  scan.get('image_id') != manifest['config']['digest']):
+              raise SystemExit('Scan/archive identity mismatch')
+          print('SEC03_READ_ONLY_ROLE_PASS', role, manifest_digest, build['archive_sha256'])
+          PY
+  gate:
+    if: ${{ always() }}
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    env:
+      VERIFY_STATUS: ${{ needs.verify.result }}
+    steps:
+      - name: Require all five independent verifier receipts
+        run: test "$VERIFY_STATUS" = success

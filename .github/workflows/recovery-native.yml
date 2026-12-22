@@ -85,11 +85,11 @@ jobs:
       - name: Проверить подпись BuildKit до запуска builder
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:570c3bf76aefb14ad3a475badf7f68d4b0c9bce053d6bf96e13d52fd53fb8641
+        run: python3 -B scripts/ci/sec03-provenance.py --role buildkit --reference ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:a59cb36b267ed3ef4898da0b1f9028d27dd93279982e28543ff323e3e33f1fc6
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           version: v0.38.0
-          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:570c3bf76aefb14ad3a475badf7f68d4b0c9bce053d6bf96e13d52fd53fb8641
+          driver-opts: image=ghcr.io/sv3t0v1k/homecloud-sec02c-buildkit@sha256:a59cb36b267ed3ef4898da0b1f9028d27dd93279982e28543ff323e3e33f1fc6
       - name: Verify exact backend context before build
         id: context
         shell: bash

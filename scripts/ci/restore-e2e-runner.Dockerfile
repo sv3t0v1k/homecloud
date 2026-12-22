@@ -1,7 +1,7 @@
 # Disposable test tooling only; no host data or socket is mounted at runtime.
 # The existing node-ci INDEX pin (images.platforms.json) includes native ARM64
 # and AMD64. The old single AMD64 manifest cannot host native ARM64 DinD.
-FROM --platform=linux/amd64 ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:e86f5abb9dc79f8a2073e375049c6aaeecae21159bd1b7ae55e67d5930c4781e AS sec02-compose-amd64
+FROM --platform=linux/amd64 ghcr.io/sv3t0v1k/homecloud-sec02c-compose@sha256:420b682fd976619c13005aa268b36bb531c9e6051c3065d12c615f09d843eaae AS sec02-compose-amd64
 
 FROM docker.io/library/node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS runner-base
 ARG TARGETARCH

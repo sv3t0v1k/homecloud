@@ -1061,5 +1061,195 @@ class UploadStartupAuthorityTests(unittest.TestCase):
                 p.startup_gate_bytes(role, self.disk, 1001, 65533, upload_uuid=uuid)
 
 
+class NativeReplacementMoveTests(unittest.TestCase):
+    """Actual directory FDs with synthetic block/mount evidence; no live mounts."""
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.staging_parent=self.root/'staging-parent';self.staging_parent.mkdir()
+        self.final_parent=self.root/'enrollment-parent';self.final_parent.mkdir()
+        self.staging=self.staging_parent/'staging';self.staging.mkdir(mode=0o700)
+        (self.staging/'fixture').write_bytes(b'copied')
+        self.base=self.final_parent/'external';self.base.mkdir()
+        self.final=self.base/'archive';self.final.mkdir(mode=0o700)
+        self.registry=self.root/'registry';self.registry.mkdir()
+        self.internal=self.root/'protected';self.internal.mkdir()
+        self.fd=os.open(self.staging,os.O_RDONLY|os.O_DIRECTORY)
+        self.addCleanup(lambda:os.close(self.fd) if self.fd is not None else None)
+        self.info=os.fstat(self.fd)
+        self.dev=os.makedev(8,48)
+        self.uuid='00000000-0000-0000-0000-000000000033'
+        self.old_uuid='00000000-0000-0000-0000-000000000011'
+        self.stamp=1767225601123456789
+        self.boot='00000000-0000-0000-0000-0000000000aa'
+        self.phase='MOVING'
+        self.approval={'version':1,'role':'replacement','source_key':'archive','source_authority':'a'*64,
+                       'path':str(self.staging),'identity':{'filesystemUuid':self.uuid,
+                           'filesystemRoot':'/','filesystemType':'ext4','inode':str(self.info.st_ino),
+                           'birthtimeNs':str(self.stamp)}}
+        self.mounts=self.inventory(self.staging)
+        self.calls=[]
+        self.authorized=True
+        def fake_open(path,*,profile=False):
+            return os.open(path,os.O_PATH|os.O_NOFOLLOW|os.O_DIRECTORY)
+        def fake_state(fd,mount):
+            info=os.fstat(fd)
+            return self.dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode
+        patches={
+            '_EXT_BASE':self.base,'_EXT_REGISTRY':self.registry,
+            '_EXT_REPLACEMENT_UID':os.geteuid(),'_EXT_REPLACEMENT_GID':os.getegid(),
+            '_EXT_PLACEHOLDER_UID':os.geteuid(),
+            '_ext_mountinfo':lambda:self.mounts,'_ext_uuid_devices':lambda:{self.uuid:{self.dev}},
+            '_ext_protected_devices':lambda paths:{os.makedev(8,1)},
+            '_ext_open':fake_open,'_ext_recovery_fd_state':fake_state,
+            '_ext_observe':lambda path,mount,registry=False:(self.dev,path.stat().st_ino,self.stamp),
+            '_ext_recovery_block_readonly':lambda device:False,'_ext_recovery_vfs_readonly':lambda fd:False,
+        }
+        for name,value in patches.items():
+            self.enterContext(patch.object(p,name,value))
+
+    def inventory(self,path,*,mount_id=21,source_optional='',parent_optional='',target_optional=''):
+        parent=3 if path==self.staging else 4
+        return (f'2 1 8:1 / / rw shared:20 - ext4 /dev/sda rw\n'
+                f'3 2 8:2 / {self.staging_parent} rw {parent_optional} - ext4 /dev/sdb rw\n'
+                f'4 2 8:3 / {self.final_parent} rw {target_optional} - ext4 /dev/sdc rw\n'
+                f'{mount_id} {parent} 8:48 / {path} rw {source_optional} - ext4 /dev/sdd rw\n')
+
+    def check_target(self,fd):
+        if fd!=self.fd or os.fstat(fd).st_ino!=self.info.st_ino or self.staging.stat().st_ino!=self.info.st_ino:
+            raise ValueError('fixture staging identity differs')
+
+    def check_move(self):
+        if not self.authorized:raise ValueError('fixture inhibitor lost')
+
+    def simulate_move(self,source,destination):
+        self.assertEqual(os.fstat(source).st_ino,self.info.st_ino)
+        self.assertEqual(os.fstat(destination).st_ino,self.final.stat().st_ino)
+        self.calls.append((source,destination))
+        self.final.rmdir();self.staging.rename(self.final);self.staging.mkdir(mode=0o700)
+        self.mounts=self.inventory(self.final)
+
+    def pin_native(self):
+        return p.pin_native_external_replacement_mount_move(
+            self.approval,self.fd,revalidate_target=self.check_target,
+            protected_paths=[self.internal],protected_uuids=[self.old_uuid],
+            revalidate_move_authority=self.check_move,
+        )
+
+    def native_patches(self):
+        from contextlib import ExitStack
+        stack=ExitStack()
+        stack.enter_context(patch.object(p,'_ext_move_mount_id',return_value=4))
+        stack.enter_context(patch.object(p,'_ext_linux_move_mount',side_effect=self.simulate_move))
+        stack.enter_context(patch.object(p,'_ext_move_boot_id',side_effect=lambda:self.boot))
+        return stack
+
+    def test_move_same_retained_descriptor_with_nearest_private_boundaries(self):
+        with self.native_patches(),self.pin_native() as (retained,move,verify):
+            # The original staging qualification may close its FD while the
+            # independently retained OFD stays alive across MOVE.
+            os.close(self.fd)
+            self.fd=None
+            evidence=move()
+            self.assertEqual(self.calls[0][0],retained)
+            self.assertEqual(evidence['new_descriptor']['mount_id'],21)
+            self.assertEqual(evidence['boot_id'],self.boot)
+            self.assertEqual(verify()['path'],str(self.final))
+            with self.assertRaises((ValueError,OSError)):move()
+        self.assertEqual((self.final/'fixture').read_bytes(),b'copied')
+
+    def test_move_rejects_propagation_at_nearest_boundaries(self):
+        for kwargs in ({'source_optional':'shared:5'},{'parent_optional':'master:8'},
+                       {'target_optional':'shared:9'},{'target_optional':'unbindable'}):
+            self.mounts=self.inventory(self.staging,**kwargs)
+            with self.subTest(kwargs=kwargs),self.native_patches():
+                with self.assertRaises((ValueError,OSError)),self.pin_native() as (_,move,_):move()
+        self.assertEqual(self.calls,[])
+
+    def test_move_rejects_stacked_nearest_boundary_alias(self):
+        self.mounts=self.inventory(self.staging)+f'5 2 8:4 / {self.final_parent} rw - xfs /dev/sde rw\n'
+        with self.native_patches():
+            with self.assertRaises((ValueError,OSError)),self.pin_native() as (_,move,_):move()
+        self.assertEqual(self.calls,[])
+
+    def test_move_lost_inhibition_or_replaced_empty_target_refuses_and_no_retry(self):
+        with self.native_patches(),self.pin_native() as (_,move,_):
+            self.authorized=False
+            with self.assertRaises((ValueError,OSError)):move()
+            self.authorized=True
+            with self.assertRaises((ValueError,OSError)):move()
+        with self.native_patches(),self.pin_native() as (_,move,_):
+            self.final.rename(self.final.parent/'previous')
+            self.final.mkdir(mode=0o700)
+            with self.assertRaises((ValueError,OSError)):move()
+        self.assertEqual(self.calls,[])
+
+    def test_post_move_inhibition_loss_retains_uncertain_move_without_retry(self):
+        def lose(source,destination):
+            self.simulate_move(source,destination)
+            self.authorized=False
+        with self.native_patches(),patch.object(p,'_ext_linux_move_mount',side_effect=lose),self.pin_native() as (_,move,verify):
+            with self.assertRaises((ValueError,OSError)):move()
+            with self.assertRaises((ValueError,OSError)):move()
+            self.assertEqual(verify()['path'],str(self.final))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual((self.final/'fixture').read_bytes(),b'copied')
+
+    def test_explicit_readonly_reopen_accepts_only_post_boot_new_id(self):
+        with self.native_patches(),self.pin_native() as (_,move,_):
+            original=move()
+        requests=[]
+        def resume(request):
+            requests.append(request)
+        def reopen(phase='MOVING'):
+            return p.reopen_external_replacement_final_mount(
+                self.approval,recorded_descriptor=original['new_descriptor'],recorded_boot_id=original['boot_id'],
+                phase=phase,revalidate_resume=resume,protected_paths=[self.internal],protected_uuids=[self.old_uuid],
+            )
+        self.mounts=self.inventory(self.final,mount_id=22)
+        with patch.object(p,'_ext_move_boot_id',side_effect=lambda:self.boot):
+            with self.assertRaises((ValueError,OSError)),reopen():pass
+            self.boot='00000000-0000-0000-0000-0000000000bb'
+            with self.assertRaises((ValueError,OSError)),reopen('PREPARED'):pass
+            with reopen() as (fd,verify):
+                evidence=verify()
+                self.assertEqual(evidence['new_descriptor']['mount_id'],22)
+                self.assertEqual(evidence['phase'],'MOVING')
+                self.assertEqual(evidence['mode'],'read-only-reopen')
+                self.assertEqual(os.fstat(fd).st_ino,self.info.st_ino)
+            self.assertTrue(requests)
+
+
+    def test_readonly_filled_staging_reopen_preserves_exact_fd_and_final_vacancy(self):
+        descriptor={'device':str(self.dev),'inode':str(self.info.st_ino),'mount_id':21}
+        boot=self.boot
+        requests=[]
+        def resume(request):
+            requests.append(request)
+        def reopen(phase='VERIFIED_BYTES'):
+            return p.reopen_external_replacement_staging_mount(
+                self.approval,recorded_descriptor=descriptor,recorded_boot_id=boot,phase=phase,
+                revalidate_resume=resume,protected_paths=[self.internal],protected_uuids=[self.old_uuid],
+            )
+        with patch.object(p,'_ext_move_boot_id',side_effect=lambda:self.boot):
+            for phase in ('FENCED','COPYING','VERIFIED_BYTES','MOVING'):
+                with reopen(phase) as (fd,verify):
+                    evidence=verify()
+                    self.assertEqual(evidence['location'],'staging')
+                    self.assertEqual(evidence['phase'],phase)
+                    self.assertEqual(os.listdir(fd),['fixture'])
+                    self.assertEqual(evidence['new_descriptor'],descriptor)
+            with self.assertRaises((ValueError,OSError)),reopen('ARMED'):pass
+            self.mounts=self.inventory(self.staging,mount_id=22)
+            with self.assertRaises((ValueError,OSError)),reopen():pass
+            self.boot='00000000-0000-0000-0000-0000000000bb'
+            with reopen() as (_,verify):self.assertEqual(verify()['new_descriptor']['mount_id'],22)
+            (self.final/'owner-data').write_bytes(b'preserve')
+            with self.assertRaises((ValueError,OSError)),reopen():pass
+        self.assertEqual((self.final/'owner-data').read_bytes(),b'preserve')
+        self.assertTrue(requests)
+
+
 if __name__=='__main__':
     unittest.main()

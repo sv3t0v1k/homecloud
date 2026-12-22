@@ -11,7 +11,7 @@ services:
   preview-worker:
     platform: linux/amd64
   db:
-    image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:de0b85b24ab4e04babcfd59660a3ded467a69c574da3c4dadf7f1ced5acd6643
+    image: ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:a1a9941e37135c7fd3d0862607713967b1fe83ed7b50d36817935054d2d19b59
     platform: linux/amd64
     entrypoint: [sh, /run/homecloud/startup-gate.sh, db]
     command: [postgres]
@@ -122,7 +122,7 @@ services:
         ipv4_address: ${FRONTEND_PROXY_IP:?Укажите exact frontend peer IP}
       ingress_frontend:
   ingress:
-    image: ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:ba0096a8a2e41fe7205b80ad2978bff1dcb2c07f2d8e4df734a05d9d1a30e3a4
+    image: ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:a293144287ad2034ed93a5e0b81f68ff2c6aae913a72dffd5516164db63909c2
     platform: linux/amd64
     environment:
       PUBLIC_HOST: ${PUBLIC_HOST:?Укажите публичное DNS имя}

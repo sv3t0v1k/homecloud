@@ -296,6 +296,65 @@ def validate_findings(findings):
         identities.add(identity)
 
 
+# Closed review of the seven historical false positives from RELEASE dry-run
+# 50957229924. The TypeScript literal is the idempotency key consumed only by
+# a mocked transaction; the Python literal is test input asserted absent from
+# runtime diagnostics. Neither is used as authentication or a live secret.
+# Require the archived source in full, the exact scanner coordinates and match,
+# and the exact observed commit. Unknown findings remain in the report and block.
+_FIXTURE_ROWS = (
+    (
+        "backend/src/uploads/owner-admission-replay.spec.ts", 5, 61, 103,
+        "8389eccd33e3b952d7e72f374182bce77deb9edc3037a14b03285b45cf8e712d",
+        "90e2c6b1f727dfeec845a5602b3a2b3c30d702e5a8ada170b3dabf2b3f18123a",
+        (
+            "b226b2a18114a90fccd3a205ff71ecdb68456f98",
+            "f89761b50fb29a69c76d9d45145fa74a6c0952b2",
+            "0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd",
+            "cc8d70db5677cf5b36e998b22708b5b21bb0e685",
+            "93255ce9508db279ec332f5ccd5c6e3e92b4032a",
+        ),
+    ),
+    (
+        "scripts/tests/update-rehearsal/test_install_runtime_observation.py", 24, 2, 39,
+        "78ded82c1af66c4844123ae7101b2d84155a0c5d0bbeb02be7701db45ec48039",
+        "0b472b395b36566446bb8a84d7947575d5eb009833c70bce4bbcd6481825d74c",
+        (
+            "184baf760ae26dc63aa3819e8f1edc77fb9a9a55",
+            "6b292989396d22bd0d20e31775a9a7587b45cb30",
+        ),
+    ),
+)
+
+
+def _reviewed_synthetic_fixture(finding):
+    if (finding["RuleID"], finding["Secret"]) != ("generic-api-key", "REDACTED"):
+        return None
+    for path, number, first, last, expected_blob, expected_span, commits in _FIXTURE_ROWS:
+        commit = finding["Commit"]
+        if (commit not in commits or finding["File"] != path
+                or (finding["StartLine"], finding["EndLine"]) != (number, number)
+                or (finding["StartColumn"], finding["EndColumn"]) != (first, last)
+                or finding["Fingerprint"] != f"{commit}:{path}:generic-api-key:{number}"):
+            continue
+        try:
+            blob = git("show", f"{commit}:{path}").encode("utf-8")
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return None
+        if hashlib.sha256(blob).hexdigest() != expected_blob:
+            return None
+        lines = blob.splitlines()
+        if len(lines) < number or len(lines[number-1]) < last-1:
+            return None
+        # The pinned Git scanner counts the leading diff marker as one column.
+        if hashlib.sha256(lines[number-1][first-2:last-1]).hexdigest() != expected_span:
+            return None
+        return dict(kind="EXACT_HISTORICAL_SYNTHETIC_TEST_FIXTURE",
+                    source_commit=commit, source_file=path, source_line_number=number,
+                    source_blob_sha256=expected_blob, source_span_sha256=expected_span)
+    return None
+
+
 def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_line, verify_upstream=upstream, verify_local=local_commit, check_context=historical_context):
     if type(scanner_exit) is not int or scanner_exit not in (0,42) or not isinstance(findings,list) or (scanner_exit == 0) != (len(findings) == 0):
         raise ValueError('Scanner failure or inconsistent report')
@@ -385,6 +444,15 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
                     proof=proof,
                 )
 
+        if record["classification"] == "BLOCKED_UNCLASSIFIED_FINDING":
+            fixture_proof = _reviewed_synthetic_fixture(finding)
+            if fixture_proof is not None:
+                fixture_proof.update(finding_fingerprint=finding["Fingerprint"],
+                                     raw_report_sha256=raw_report_sha256,
+                                     source_columns=record["columns"])
+                record.update(classification="VERIFIED_SYNTHETIC_TEST_FIXTURE",
+                              reason="EXACT_REVIEWED_HISTORICAL_TEST_INPUT", proof=fixture_proof)
+
         records.append(record)
     public_count = sum(
         r["classification"] == "VERIFIED_PUBLIC_GIT_REFERENCE"
@@ -401,9 +469,10 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
         for r in records
     )
 
+    fixture_count = sum(r["classification"] == "VERIFIED_SYNTHETIC_TEST_FIXTURE" for r in records)
     blocked = (
         len(findings) - public_count
-        - source_count - public_name_count
+        - source_count - public_name_count - fixture_count
     )
 
     if blocked < 0:
@@ -416,6 +485,7 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
         verified_public_references=public_count,
         verified_source_hashes=source_count,
         verified_public_names=public_name_count,
+        verified_synthetic_test_fixtures=fixture_count,
         unresolved_findings=blocked,
         findings=records,
         status="BLOCKED" if blocked else "PASS",
