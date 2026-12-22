@@ -35,7 +35,7 @@ NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1'
 NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1'
 NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891'
 # Fill only by a separately reviewed pin from the completed official signed TEST build.
-NEXT_TEST_MANIFEST = None
+NEXT_TEST_MANIFEST = 'a89b7086f85a47c7c172091950f6c0142069378ea0fe4c322e3389ed07c94115'
 
 
 def approved_next_test_target():
