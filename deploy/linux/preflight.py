@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import datetime
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -915,6 +916,44 @@ def _ext_parse_profile(raw):
     if len(set(uuids)) != len(uuids):
         raise ValueError("External libraries and registry require independent UUIDs")
     return sources, writers, registry
+
+
+def plan_external_recovery_replacement(old_profile, desired_profile, *, key,
+                                       expected_old_profile_sha256, expected_original_source_sha256):
+    """Compare separately authorized declarations without mounting the old disk.
+
+    Read-only input to a future cutover, not permission to change approvals,
+    publish an overlay, or stop/start a writer. Actual live registry and every
+    non-target source, and the fresh target backing extent, still require
+    independent signed physical qualification under both operation locks.
+    """
+    if (type(key) is not str or not _EXT_KEY.fullmatch(key)
+            or not all(type(raw) is bytes and 0 < len(raw) <= 16384
+                       for raw in (old_profile,desired_profile))
+            or not all(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}",digest)
+                       for digest in (expected_old_profile_sha256,expected_original_source_sha256))):
+        raise ValueError("Invalid replacement profile selection")
+    prior = hashlib.sha256(old_profile).hexdigest()
+    desired = hashlib.sha256(desired_profile).hexdigest()
+    if prior != expected_old_profile_sha256 or prior == desired:
+        raise ValueError("Replacement is not bound to the exact historical approval")
+
+    original,writers,registry = _ext_parse_profile(old_profile)
+    proposed,next_writers,next_registry = _ext_parse_profile(desired_profile)
+    if (key not in original or set(original) != set(proposed)
+            or writers != next_writers or registry != next_registry
+            or any(original[name] != proposed[name] for name in original if name != key)):
+        raise ValueError("Replacement changes unrelated libraries, writers or guest registry")
+    old,new = original[key].copy(),proposed[key].copy()
+    old_identity = json.dumps(old,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+    if hashlib.sha256(old_identity).hexdigest() != expected_original_source_sha256:
+        raise ValueError("Replacement differs from selected independent source backup")
+    if old["filesystemUuid"] == new["filesystemUuid"] or new["filesystemRoot"] != "/":
+        raise ValueError("Replacement requires a distinct full filesystem")
+    del old["key"]
+    del new["key"]
+    return {"source_key":key,"old_profile_sha256":prior,"desired_profile_sha256":desired,
+            "old_source":old,"new_source":new}
 
 
 def _ext_mountinfo():
