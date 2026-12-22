@@ -284,6 +284,107 @@ USER_DOCKER_CONFIG = '/etc/homecloud/docker'
 USER_DOCKER_SOCKET = 'unix:///var/run/docker.sock'
 
 
+MANUAL_SSD_INTENT = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
+MANUAL_SSD_FORMAT = 'homecloud-manual-ssd-recovery-v1'
+_MANUAL_ACTIONS = frozenset(('admission', 'backup', 'validate', 'restore'))
+_MANUAL_CHECKPOINT_KEYS = frozenset((
+    'HOMECLOUD_UPDATE_CHECKPOINT_DIR',
+    'HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT',
+    'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
+    'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256',
+    'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256',
+    'HOMECLOUD_ENV_FILE',
+))
+_MANUAL_HASH = re.compile(r'[a-f0-9]{64}')
+_MANUAL_GENERATION = re.compile(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}')
+
+
+def read_manual_ssd_recovery_intent(environment, *, action=None, generation=None):
+    """Read an action-bound worker handoff, not permission to stop or write.
+
+    After this admission the caller still must bind channel/runtime/manifest
+    against the signed installed deployment, the current physical SSD and
+    external authority, and the operation-specific maintenance fence.
+    """
+    if MANUAL_SSD_INTENT not in environment:
+        if action is not None or generation is not None:
+            raise ConfigError('manual SSD recovery intent required')
+        return None
+
+    raw = environment[MANUAL_SSD_INTENT]
+    if (environment.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1'
+            or any(key in environment for key in _MANUAL_CHECKPOINT_KEYS)
+            or type(raw) is not str or not (0 < len(raw) <= 4096) or not raw.isascii()):
+        raise ConfigError('invalid manual SSD recovery authority')
+
+    def object_pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ConfigError('duplicate manual SSD intent field')
+            result[key] = value
+        return result
+
+    try:
+        intent = json.loads(raw, object_pairs_hook=object_pairs)
+    except (ValueError, RecursionError):
+        raise ConfigError('invalid manual SSD recovery intent') from None
+
+    def digest(value):
+        return type(value) is str and _MANUAL_HASH.fullmatch(value) is not None
+
+    if (type(intent) is not dict or set(intent) != {
+            'format', 'action', 'generation', 'channel', 'project',
+            'runtime_sha256', 'manifest_sha256', 'upload_contract', 'external',
+            } or intent['format'] != MANUAL_SSD_FORMAT
+            or type(intent['action']) is not str or intent['action'] not in _MANUAL_ACTIONS
+            or intent['channel'] not in ('release', 'test')
+            or type(intent['project']) is not str
+            or re.fullmatch(r'[a-z][a-z0-9-]{1,30}', intent['project']) is None
+            or intent['project'] in ('homecloud-preview', 'homecloud', 'docker', 'test')
+            or not digest(intent['runtime_sha256']) or not digest(intent['manifest_sha256'])
+            or raw != json.dumps(intent, sort_keys=True, separators=(',', ':'), ensure_ascii=True)):
+        raise ConfigError('invalid manual SSD recovery intent')
+
+    requested_generation = intent['generation']
+    if intent['action'] in ('admission', 'backup'):
+        valid_generation = requested_generation is None
+    else:
+        valid_generation = (type(requested_generation) is str
+                            and _MANUAL_GENERATION.fullmatch(requested_generation) is not None)
+    if (not valid_generation or (action is None and generation is not None)
+            or (action is not None and (intent['action'], requested_generation) != (action, generation))):
+        raise ConfigError('manual SSD recovery action or generation differs')
+
+    if ((intent['project'], intent['runtime_sha256'], intent['manifest_sha256']) != (
+            environment.get('HOMECLOUD_RECOVERY_PROJECT'),
+            environment.get('HOMECLOUD_RECOVERY_RUNTIME_SHA256'),
+            environment.get('HOMECLOUD_RECOVERY_MANIFEST_SHA256'))):
+        raise ConfigError('manual SSD recovery identity differs')
+
+    upload = intent['upload_contract']
+    if (type(upload) is not dict or set(upload) != {
+            'mode', 'inventory_sha256', 'override', 'override_sha256', 'gate_sha256',
+            } or upload['mode'] != 'on'
+            or upload['override'] != str(Path(USER_RUNTIME_ENV).parent / 'upload-ssd.compose.json')
+            or not all(digest(upload[key]) for key in ('inventory_sha256', 'override_sha256', 'gate_sha256'))):
+        raise ConfigError('manual recovery requires the exact SSD ON contract')
+
+    external = intent['external']
+    if (external is not None and (type(external) is not dict or set(external) != {
+            'overlay_sha256', 'authority_sha256',
+            } or not all(digest(value) for value in external.values()))):
+        raise ConfigError('invalid manual external recovery authority')
+
+    import recovery_storage as storage
+    try:
+        storage.verify_user_recovery_locks(environment)
+    except (OSError, ValueError, TypeError):
+        raise ConfigError('manual SSD recovery lock authority refused') from None
+
+    return intent
+
+
 def verified_user_recovery_root(environment=None):
     """Select user authority only after verifying the handoff."""
     if environment is None:

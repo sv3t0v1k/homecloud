@@ -890,4 +890,114 @@ class UploadPhysicalIdentityTests(unittest.TestCase):
             run.assert_called_once()
 
 
+class ManualSSDIntentTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        import recovery_config as config
+        import recovery_storage as storage
+        self.dumps = lambda doc: json.dumps(doc, sort_keys=True, separators=(',', ':'))
+        self.config = config
+        self.key = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
+        self.env = {
+            'HOMECLOUD_CONFIG_MODE': 'user-recovery-v1',
+            'HOMECLOUD_RECOVERY_PROJECT': 'hc-ssd-recovery',
+            'HOMECLOUD_RECOVERY_RUNTIME_SHA256': 'a' * 64,
+            'HOMECLOUD_RECOVERY_MANIFEST_SHA256': 'b' * 64,
+        }
+        self.intent = {
+            'format': 'homecloud-manual-ssd-recovery-v1',
+            'action': 'restore',
+            'generation': 'hc_20261222T123456Z_' + 'e' * 16,
+            'channel': 'release',
+            'project': self.env['HOMECLOUD_RECOVERY_PROJECT'],
+            'runtime_sha256': self.env['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+            'manifest_sha256': self.env['HOMECLOUD_RECOVERY_MANIFEST_SHA256'],
+            'upload_contract': {
+                'mode': 'on', 'inventory_sha256': 'c' * 64,
+                'override': '/etc/homecloud/upload-ssd.compose.json',
+                'override_sha256': 'd' * 64, 'gate_sha256': 'f' * 64,
+            },
+            'external': {'overlay_sha256': '1' * 64, 'authority_sha256': '2' * 64},
+        }
+        lock_patch = patch.object(storage, 'verify_user_recovery_locks', return_value=(11,12))
+        self.locks = lock_patch.start()
+        self.addCleanup(lock_patch.stop)
+
+    def decode(self, doc=None, *, env=None, action=None, generation=None):
+        data = self.env if env is None else env
+        doc = self.intent if doc is None else doc
+        return self.config.read_manual_ssd_recovery_intent(
+            dict(data, **{self.key: self.dumps(doc)}),
+            action=action, generation=generation,
+        )
+
+    def test_exact_intent_binds_lock_authority_operation_and_generation(self):
+        result = self.decode(action='restore', generation=self.intent['generation'])
+        self.assertEqual(result, self.intent)
+        self.assertEqual(self.locks.call_args.args[0][self.key], self.dumps(self.intent))
+        for action, generation in (
+            ('validate', self.intent['generation']), ('restore', 'hc_20261222T123456Z_' + 'f' * 16),
+            ('restore', None), (None, self.intent['generation']),
+        ):
+            with self.subTest(action=action, generation=generation), self.assertRaises(ConfigError):
+                self.decode(action=action, generation=generation)
+
+    def test_legacy_absence_does_not_create_authority_but_missing_intent_cannot_admit_operation(self):
+        self.assertIsNone(self.config.read_manual_ssd_recovery_intent(self.env))
+        with self.assertRaises(ConfigError):
+            self.config.read_manual_ssd_recovery_intent(self.env, action='backup')
+        self.locks.assert_not_called()
+
+    def test_checkpoint_and_manual_do_not_share_any_authority(self):
+        for key in ('HOMECLOUD_UPDATE_CHECKPOINT_DIR','HOMECLOUD_UPDATE_CHECKPOINT_HELPER_ROOT',
+                    'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT','HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256',
+                    'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256','HOMECLOUD_ENV_FILE'):
+            with self.subTest(key=key),self.assertRaises(ConfigError):
+                self.decode(env=dict(self.env, **{key: ''}))
+        self.locks.assert_not_called()
+
+    def test_different_environment_project_runtime_or_manifest_are_refused(self):
+        for key in ('HOMECLOUD_RECOVERY_PROJECT','HOMECLOUD_RECOVERY_RUNTIME_SHA256',
+                    'HOMECLOUD_RECOVERY_MANIFEST_SHA256','HOMECLOUD_CONFIG_MODE'):
+            with self.subTest(key=key), self.assertRaises(ConfigError):
+                self.decode(env=dict(self.env, **{key:'wrong'}))
+
+    def test_each_record_shape_is_exact_and_ssd_must_be_on(self):
+        bad = (
+            dict(self.intent, channel='local'), dict(self.intent, portable=True),
+            dict(self.intent, generation='../../foreign'), dict(self.intent, action='backup'),
+            dict(self.intent, action='admission'), dict(self.intent, generation=None),
+            dict(self.intent, project='Docker'),
+            dict(self.intent, external={'authority_sha256':'2' * 64}),
+            dict(self.intent, external=dict(self.intent['external'], path='/foreign')),
+            *(dict(self.intent, upload_contract=dict(self.intent['upload_contract'], **{key:value}))
+              for key,value in (('mode','off'), ('override','/foreign/upload-ssd.compose.json'),
+                                ('override_sha256',False), ('gate_sha256','G' * 64), ('unexpected','other'))),
+        )
+        for doc in bad:
+            with self.subTest(fields=tuple(doc)),self.assertRaises(ConfigError):
+                self.decode(doc)
+        for channel in ('release','test'):
+            for action,generation in (('backup',None),('admission',None),
+                                      ('validate',self.intent['generation']),('restore',self.intent['generation'])):
+                doc=dict(self.intent, channel=channel, action=action, generation=generation, external=None)
+                with self.subTest(channel=channel, action=action):
+                    self.assertEqual(self.decode(doc,action=action,generation=generation),doc)
+
+    def test_rejects_noncanonical_unicode_duplicate_and_oversized_input(self):
+        valid=self.dumps(self.intent)
+        for raw in (' '+valid, valid+' ', valid[:-1]+',"action":"restore"}',
+                    valid.replace('"mode":"on"','"mode":"on","mode":"on"'),
+                    valid[:-1]+',"note":"é"}', ' ' * 4097, True, None, '[{}]'):
+            with self.subTest(raw_type=type(raw).__name__),self.assertRaises(ConfigError):
+                self.config.read_manual_ssd_recovery_intent(dict(self.env,**{self.key:raw}))
+
+    def test_json_is_never_permission_without_both_exact_inherited_locks(self):
+        import recovery_storage as storage
+        self.locks.side_effect=storage.StorageError('closed guard')
+        with self.assertRaisesRegex(ConfigError,'lock authority'):
+            self.decode()
+        self.locks.assert_called_once()
+
+
 if __name__=='__main__': unittest.main()
