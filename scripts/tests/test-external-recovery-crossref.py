@@ -186,6 +186,35 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(list(stage.iterdir()),[])
         self.assertEqual(list(self.replacement.iterdir()),[])
 
+
+    def test_validation_callback_only_sees_ephemeral_app_stage_after_all_sidecars(self):
+        external_root=private_dir(self.offsite,'external-v1')
+        source_root=private_dir(external_root,SOURCE_KEY)
+        approved=private_dir(source_root,EXTERNAL_GENERATION)
+        shutil.copy2(self.sidecar,approved/'source.age')
+        stage=private_dir(self.recovery,'validation-workspace')
+        calls=[]
+        def consume(path):
+            self.assertEqual(path.parent.parent,stage)
+            self.assertTrue(path.parent.name.startswith('.ordinary-validate-'))
+            self.assertEqual(path.name,'plain')
+            self.assertEqual({p.name:p.read_bytes() for p in path.iterdir()},self.expected_application_bytes)
+            calls.append(path)
+        def verify():
+            with pinned(self.offsite,True) as (offsite_fd,offsite_pin),pinned(stage,True) as (stage_fd,stage_pin):
+                return backup.inspect_ordinary_ciphertexts(
+                    offsite_fd,stage_fd,approved_receipt=self.approved_record(),identity_file=self.identity,
+                    revalidate_offsite=offsite_pin,revalidate_stage=stage_pin,limits=LIMITS,validated_stage=consume,
+                )
+        self.assertEqual(verify(),{'application_members':4,'verified_sources':1})
+        self.assertEqual(len(calls),1)
+        self.assertFalse(calls[0].exists())
+        (approved/'source.age').unlink()
+        with self.assertRaises(FAILURES): verify()
+        self.assertEqual(len(calls),1)
+        self.assertEqual(list(self.replacement.iterdir()),[])
+
+
     def approved_record(self,expected=None):
         expected=self.expected_reference if expected is None else expected
         receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',

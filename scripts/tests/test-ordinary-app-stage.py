@@ -68,5 +68,65 @@ class OrdinaryAppStageTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises((ValueError, RuntimeError)):
                 self.exercise(**options)
 
+
+    def test_native_sql_adapter_uses_reverified_stage_and_signed_images_without_live_writes(self):
+        import gzip
+        from unittest.mock import patch
+        import recovery_config as config
+        import recovery_storage as host
+
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp).resolve()
+            dump=path/'homecloud_db_20261222_010203_1234abcd.sql.gz'
+            dump.write_bytes(gzip.compress(b'SELECT 1;'))
+            dump.chmod(0o600)
+            generation='hc_20261222T123456Z_'+'a'*16
+            target='hc-ordinary'
+            backend_id='2'*64
+            backend_image='ghcr.io/example/homecloud-backend@sha256:'+'5'*64
+            db_image='ghcr.io/example/homecloud-db@sha256:'+'6'*64
+            staged={'configuration':{'BACKUP_DIR':str(path)},'intent':{'external':None},
+                    'compose_argv':['signed-compose'],'plan':{'manual_external_entries':[]}}
+            signed_sql=b'SELECT true;\n'
+            manifest={'manifest_sha256':MANIFEST,'source_files':{'scripts/recovery-pending.sql':
+                                                                hashlib.sha256(signed_sql).hexdigest()}}
+            declared={'name':target,'services':{'db':{'image':db_image},'backend':{'image':backend_image}}}
+            backend={'Id':backend_id,'Image':'sha256:'+'7'*64,'Config':{'Env':[],'Labels':{
+                'com.docker.compose.project':target,'com.docker.compose.service':'backend',
+                'com.docker.compose.oneoff':'False'}}}
+            image={'Id':backend['Image'],'Config':{'Labels':{'io.homecloud.share-policy':'1'}}}
+            source={
+                'scripts/recovery-pending.sql':signed_sql,
+                'deploy/user/update-compatibility.py':b"def check_applied_migrations(manifest,rows):\n assert rows==[['1','fixture']]\n",
+                'deploy/user/update-db-checkpoint.py':("""
+def validate_ordinary(docker, db_ref, path, check_history, *, database_bytes, guard, guard_sha256, external_profile):
+    assert docker == ['docker','--config','/etc/homecloud/docker','--host','unix:///var/run/docker.sock']
+    assert db_ref == %r
+    assert path.name == %r
+    assert guard == b'SELECT true;\\n' and database_bytes == len(b'SELECT 1;') and not external_profile
+    check_history([['1','fixture']])
+"""%(db_image,dump.name)).encode(),
+            }
+            native=MODULE['native_ordinary_sql_stage']
+            metadata={'db_dump':dump.name,'format_version':'2','share_policy':{'version':1,'configuration':{}}}
+            with patch.object(config,'read_ordinary_validation_stage',return_value=staged) as lease, \
+                 patch.object(config,'signed_recovery_source',side_effect=lambda _,__,___,relative:source[relative]), \
+                 patch.object(host,'verify_user_recovery_identity',return_value=({'COMPOSE_PROJECT_NAME':target},manifest)), \
+                 patch.object(host,'user_recovery_runtime_root',return_value=SCRIPTS.parent), \
+                 patch.object(host,'query',side_effect=[declared,backend_id,[backend],[image]]) as query, \
+                 patch.dict(native.__globals__,{'ordinary_inspection_authorities':lambda *_:{},
+                            'load_ordinary_verification_receipt':lambda *_,**__:{'capture_manifest_sha256':MANIFEST},
+                            'verify_ordinary_application_stage':lambda *_,**__:metadata}):
+                receipt=native({'fixture':'sealed'},generation)
+                self.assertIs(receipt['isolated_sql_replayed'],True)
+                self.assertEqual(receipt['generation'],generation)
+                self.assertEqual(lease.call_count,2)
+                self.assertEqual([x.args[0][-2:] for x in query.call_args_list],
+                                 [['--format','json'],['-q','backend'],['inspect',backend_id],['inspect',backend_image]])
+                lease.side_effect=[staged,{**staged,'plan':{}}]
+                query.side_effect=[declared,backend_id,[backend],[image]]
+                with self.assertRaisesRegex(ValueError,'stage changed'):
+                    native({'fixture':'sealed'},generation)
+
 if __name__ == '__main__':
     unittest.main()

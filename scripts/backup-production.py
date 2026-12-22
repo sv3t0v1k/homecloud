@@ -994,7 +994,7 @@ def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, reva
 
 
 def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, identity_file,
-                                 revalidate_offsite, revalidate_stage, limits):
+                                 revalidate_offsite, revalidate_stage, limits, validated_stage=None):
     """Verify offsite-only ciphertexts in a disposable local stage.
 
     This is archive verification only, never an app schema or restore result.
@@ -1019,14 +1019,18 @@ def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, 
     workspace_root = Path('/proc/self/fd') / str(workspace_fd)
     stage_mount = external_mount_id(workspace_fd)
 
-    def verify(path, fn):
+    def verify(path, fn, *, application=False):
+        native = application and validated_stage is not None
         offsite()
         workspace()
         with ExitStack() as stack:
             source_fd,source_pin = open_ordinary_archive_file(
                 stack,offsite_fd,path,revalidate_root=revalidate_offsite)
             temp = Path(stack.enter_context(tempfile.TemporaryDirectory(
-                dir=workspace_root,prefix='.verify_')))
+                dir=workspace_root,prefix='.ordinary-validate-' if native else '.verify_')))
+            if native:
+                temp = temp/'plain'
+                temp.mkdir(mode=0o700)
             flat = os.open(temp,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             stack.callback(os.close,flat)
             identity = os.fstat(flat)
@@ -1043,23 +1047,34 @@ def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, 
             result = fn(source_fd,flat,source_pin,stage_pin)
             source_pin(source_fd)
             stage_pin(flat)
+            if native:
+                if not callable(validated_stage):
+                    raise ValueError('ordinary validation stage consumer unavailable')
+                local = Path(os.readlink(workspace_root))
+                validated_stage(local/temp.parent.name/temp.name)
+                source_pin(source_fd)
+                stage_pin(flat)
         offsite()
         workspace()
         return result
 
+    def verify_sources():
+        for row in refs:
+            verify(('external-v1',row['source_key'],row['generation'],'source.age'),
+                lambda source,stage,source_pin,stage_pin:decrypt_external_generation(
+                    source,stage,expected_ref=row,identity_file=identity_file,
+                    revalidate_cipher=source_pin,revalidate_stage=stage_pin,limits=limits,
+                ))
+    if validated_stage is not None:
+        verify_sources()
     application_members = verify((expected['generation'],'backup.age'),
         lambda source,stage,source_pin,stage_pin:decrypt_ordinary_application_archive(
             source,stage,approved_receipt=approved_receipt,identity_file=identity_file,
             revalidate_cipher=source_pin,revalidate_stage=stage_pin,
-        ))
-    for row in refs:
-        verify(('external-v1',row['source_key'],row['generation'],'source.age'),
-            lambda source,stage,source_pin,stage_pin:decrypt_external_generation(
-                source,stage,expected_ref=row,identity_file=identity_file,
-                revalidate_cipher=source_pin,revalidate_stage=stage_pin,limits=limits,
-            ))
+        ),application=True)
+    if validated_stage is None:
+        verify_sources()
     return {'application_members':application_members,'verified_sources':len(refs)}
-
 
 
 def open_ordinary_inspection_root(stack, path, expected):
@@ -1102,10 +1117,156 @@ def open_ordinary_inspection_key(stack, key_path):
     return fd,verify
 
 
-def inspect_ordinary_archive(environment, generation):
+
+def native_ordinary_sql_stage(environment, generation):
+    """Replay only the verified ordinary app dump in the owned disposable database."""
+    from contextlib import ExitStack
+    import gzip
+    from recovery_config import (check_share_policy_restore, read_ordinary_validation_stage,
+                                 signed_recovery_source, user_docker_command)
+    import recovery_storage as storage
+
+    staged = read_ordinary_validation_stage(environment,generation=generation)
+    runtime, manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root = storage.user_recovery_runtime_root(environment)
+    receipt = load_ordinary_verification_receipt(
+        environment,action='validate',generation=generation,
+        expected_source_authorities=ordinary_inspection_authorities(staged,root,manifest),
+    )
+    path = Path(staged['configuration']['BACKUP_DIR'])
+    after_signed = None
+
+    def signed(relative):
+        raw = signed_recovery_source(storage,root,manifest,relative)
+        module = {'__name__':'homecloud_signed_ordinary_sql_replay','__file__':str(root/relative)}
+        exec(compile(raw,str(root/relative),'exec'),module)
+        return module
+
+    with ExitStack() as stack:
+        stage_fd = os.open(path,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close,stage_fd)
+        stage_guard = root_stage_identity_guard(stage_fd,path)
+        metadata = verify_ordinary_application_stage(
+            stage_fd,capture_manifest_sha256=receipt['capture_manifest_sha256'],revalidate_stage=stage_guard,
+        )
+        project = runtime['COMPOSE_PROJECT_NAME']
+        command = [*staged['compose_argv'],'--project-name',project]
+        rendered = storage.query([*command,'config','--format','json'],True)
+        if rendered.get('name') != project:
+            raise ValueError('ordinary validation Compose project differs')
+        docker = user_docker_command()
+        current_backend = storage.query([*command,'ps','--all','-q','backend'])
+        if not re.fullmatch(r'[a-f0-9]{64}',current_backend):
+            raise ValueError('ordinary validation backend identity is ambiguous')
+        service = rendered['services']['backend']
+        backend = storage.only(storage.query([*docker,'inspect',current_backend],True),'ordinary backend')
+        image = storage.only(storage.query([*docker,'image','inspect',service['image']],True),'ordinary backend image')
+        labels = (backend.get('Config') or {}).get('Labels') or {}
+        if (backend.get('Id') != current_backend or backend.get('Image') != image.get('Id')
+                or labels.get('com.docker.compose.project') != project
+                or labels.get('com.docker.compose.service') != 'backend'
+                or str(labels.get('com.docker.compose.oneoff')).lower() != 'false'):
+            raise ValueError('ordinary validation running backend differs')
+        policy = storage.backend_share_policy(service,backend['Config'],image.get('Config') or {},
+                                              environment=staged['configuration'])
+        check_share_policy_restore(metadata,policy)
+        data = Path('/proc/self/fd') / str(stage_fd) / metadata['db_dump']
+        dump_fd = os.open(data,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        stack.callback(os.close,dump_fd)
+        file_before = external_payload_fd_signature(os.fstat(dump_fd))
+
+        def dump_check():
+            stage_guard(stage_fd)
+            if (external_payload_fd_signature(os.fstat(dump_fd)) != file_before
+                    or external_payload_fd_signature(data.lstat()) != file_before):
+                raise ValueError('ordinary validation SQL stage changed')
+
+        dump_check()
+        guard_relative = 'scripts/recovery-pending.sql'
+        guard = signed_recovery_source(storage,root,manifest,guard_relative)
+        replay = signed('deploy/user/update-db-checkpoint.py')['validate_ordinary']
+        check_history = signed('deploy/user/update-compatibility.py')['check_applied_migrations']
+        bytes_unpacked = 0
+        with os.fdopen(os.dup(dump_fd),'rb') as original, gzip.GzipFile(fileobj=original) as plain:
+            while block := plain.read(EXTERNAL_PAYLOAD_CHUNK):
+                bytes_unpacked += len(block)
+                if bytes_unpacked > ORDINARY_APP_CIPHER_MAX:
+                    raise ValueError('ordinary SQL volume exceeds validation capacity')
+                dump_check()
+        dump_check()
+        os.lseek(dump_fd,0,os.SEEK_SET)
+        replay(
+            docker[-5:],rendered['services']['db']['image'],data,
+            lambda rows:check_history(manifest,rows),database_bytes=bytes_unpacked,
+            guard=guard,guard_sha256=manifest['source_files'][guard_relative],
+            external_profile=staged['intent']['external'] is not None,
+        )
+        dump_check()
+        if read_ordinary_validation_stage(environment,generation=generation) != staged:
+            raise ValueError('ordinary validation stage changed after database replay')
+        after_signed = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    if after_signed != (runtime,manifest):
+        raise ValueError('ordinary validation runtime changed after database replay')
+    return {'format':'homecloud-ordinary-native-sql-replay-v1','generation':generation,
+            'manifest_sha256':manifest['manifest_sha256'],'isolated_sql_replayed':True}
+
+
+def root_stage_identity_guard(fd, path):
+    from restore_storage import external_mount_id
+    before = os.fstat(fd)
+    mounted = external_mount_id(fd)
+
+    def verify(observed):
+        info = os.fstat(fd)
+        visible = path.lstat()
+        if (observed != fd or external_mount_id(fd) != mounted
+                or (info.st_dev,info.st_ino,info.st_mode) != (before.st_dev,before.st_ino,before.st_mode)
+                or (visible.st_dev,visible.st_ino,visible.st_mode) != (before.st_dev,before.st_ino,before.st_mode)):
+            raise ValueError('ordinary application stage identity changed')
+
+    verify(fd)
+    return verify
+
+
+def ordinary_inspection_authorities(approved, root, manifest):
+    from recovery_config import load_signed_recovery_preflight
+    import recovery_storage as storage
+
+    preflight = load_signed_recovery_preflight(storage,root,manifest)
+    entries = approved['plan']['manual_external_entries']
+    authorities = {entry['key']:ordinary_external_source_authority(
+        entry,qualify_identity=preflight.get('_ext_identity')) for entry in entries}
+    if len(authorities) != len(entries) or bool(authorities) != (approved['intent']['external'] is not None):
+        raise ValueError('ordinary inspection differs from enrolled sources')
+    return authorities
+
+
+
+def run_native_ordinary_sql_stage(environment, approved, plain, generation, signed_root, manifest_sha256):
+    from recovery_config import seal_ordinary_validation_stage
+    from recovery_storage import verify_user_recovery_locks
+
+    with seal_ordinary_validation_stage(environment,approved,plain,generation=generation) as (child_env,stage_fd):
+        locks = verify_user_recovery_locks(environment)
+        outcome = subprocess.run(
+            ['/usr/bin/python3','-B','-E','-s','-S',
+             str(signed_root/'scripts/backup-production.py'),'validate-ordinary-stage',generation],
+            env=child_env,cwd=str(signed_root),pass_fds=(*locks,stage_fd),
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=24*3600,check=False,
+        )
+    if outcome.returncode or not 1 <= len(outcome.stdout) <= 4096:
+        raise ValueError('ordinary isolated SQL validation refused')
+    verified = {'format':'homecloud-ordinary-native-sql-replay-v1','generation':generation,
+                'manifest_sha256':manifest_sha256,'isolated_sql_replayed':True}
+    if (json.loads(outcome.stdout) != verified
+            or outcome.stdout != (json.dumps(verified,sort_keys=True)+'\n').encode()):
+        raise ValueError('ordinary isolated SQL validation receipt differs')
+
+
+def inspect_ordinary_archive(environment, generation, *, validate_sql=False):
     """Signed read-only artifact inspection, with ephemeral private work only."""
     from contextlib import ExitStack
-    from recovery_config import load_ordinary_ssd_recovery_config, load_signed_recovery_preflight
+    from recovery_config import load_ordinary_ssd_recovery_config
     import recovery_storage as storage
     from restore_storage import EXTERNAL_BYTES_LIMITS
 
@@ -1114,12 +1275,7 @@ def inspect_ordinary_archive(environment, generation):
     approved = load_ordinary_ssd_recovery_config(environment,action='validate',generation=generation)
     _runtime, manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
     root = storage.user_recovery_runtime_root(environment)
-    preflight = load_signed_recovery_preflight(storage,root,manifest)
-    entries = approved['plan']['manual_external_entries']
-    authorities = {entry['key']:ordinary_external_source_authority(
-        entry,qualify_identity=preflight.get('_ext_identity')) for entry in entries}
-    if len(authorities) != len(entries) or bool(authorities) != (approved['intent']['external'] is not None):
-        raise ValueError('ordinary inspection differs from enrolled sources')
+    authorities = ordinary_inspection_authorities(approved,root,manifest)
     receipt = load_ordinary_verification_receipt(environment,action='validate',generation=generation,
                                                  expected_source_authorities=authorities)
     paths = approved['configuration']
@@ -1135,9 +1291,19 @@ def inspect_ordinary_archive(environment, generation):
             remote_pin(fd)
             key_pin()
 
+        validator = None
+        if validate_sql:
+            def validator(plain):
+                verify_remote(remote_fd)
+                stage_pin(stage_fd)
+                run_native_ordinary_sql_stage(environment,approved,plain,generation,root,manifest['manifest_sha256'])
+                verify_remote(remote_fd)
+                stage_pin(stage_fd)
+
         result = inspect_ordinary_ciphertexts(
             remote_fd,stage_fd,approved_receipt=receipt,identity_file=key_fd,
             revalidate_offsite=verify_remote,revalidate_stage=stage_pin,limits=EXTERNAL_BYTES_LIMITS,
+            validated_stage=validator,
         )
         verify_remote(remote_fd)
         stage_pin(stage_fd)
@@ -1145,9 +1311,10 @@ def inspect_ordinary_archive(environment, generation):
             or load_ordinary_verification_receipt(environment,action='validate',generation=generation,
                                                    expected_source_authorities=authorities) != receipt):
         raise ValueError('ordinary archive inspection authority changed')
-    return {'format':'homecloud-ordinary-archive-inspection-v1',
+    return {'format':('homecloud-ordinary-archive-validation-v1' if validate_sql
+                      else 'homecloud-ordinary-archive-inspection-v1'),
             'channel':approved['intent']['channel'],'manifest_sha256':manifest['manifest_sha256'],
-            'generation':generation,'sql_validated':False,**result}
+            'generation':generation,'sql_validated':validate_sql,**result}
 
 
 def recovery_descriptors():
@@ -1281,9 +1448,14 @@ if __name__=='__main__':
                 probe_user_backup(os.environ),
                 sort_keys=True,
             ))
-        elif sys.argv[1:2] == ['inspect-ordinary-archive'] and len(sys.argv) == 3:
+        elif sys.argv[1:2] == ['validate-ordinary-stage'] and len(sys.argv) == 3:
             os.umask(0o077)
-            print(json.dumps(inspect_ordinary_archive(os.environ,sys.argv[2]),sort_keys=True))
+            print(json.dumps(native_ordinary_sql_stage(os.environ,sys.argv[2]),sort_keys=True))
+        elif sys.argv[1:2] in (['inspect-ordinary-archive'],['validate-ordinary-archive']) and len(sys.argv) == 3:
+            os.umask(0o077)
+            print(json.dumps(inspect_ordinary_archive(
+                os.environ,sys.argv[2],validate_sql=sys.argv[1] == 'validate-ordinary-archive'
+            ),sort_keys=True))
         elif sys.argv[1:] == ['probe-manual-ssd-admission']:
             print(json.dumps(probe_manual_ssd_admission(os.environ),sort_keys=True))
         else:

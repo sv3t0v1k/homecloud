@@ -236,5 +236,41 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(self.commands[-1][0],'rm')
 
 
+
+    def test_bad_ordinary_create_receipt_cleans_only_verified_owned_identity(self):
+        import hashlib
+        guard=b'SELECT 1;\n'
+        container='8'*64
+        for recognized in (True,False):
+            with self.subTest(recognized=recognized):
+                self.commands.clear()
+                created_name=None
+                def docker(args,**kwargs):
+                    nonlocal created_name
+                    cmd=args[len(DOCKER):]
+                    if cmd[0]=='create':
+                        created_name=cmd[cmd.index('--name')+1]
+                        self.commands.append(cmd)
+                        return subprocess.CompletedProcess(args,0,b'malformed result',b'')
+                    if cmd[0]=='inspect' and cmd[-1]==created_name:
+                        self.commands.append(cmd)
+                        mounts=[{'Type':'volume','Driver':'local','Destination':'/var/lib/postgresql/data',
+                                 'Source':str(self.volume_data),'RW':True}]
+                        label=created_name if recognized else 'foreign-validation'
+                        details={'Id':container,'Image':DIGEST,'Config':{'Labels':{'homecloud.restore.validation':label}},
+                                 'HostConfig':{'NetworkMode':'none','ReadonlyRootfs':True},'Mounts':mounts}
+                        return subprocess.CompletedProcess(args,0,__import__('json').dumps([details]).encode(),b'')
+                    return self.run_docker(args,**kwargs)
+                with patch.object(subprocess,'run',side_effect=docker):
+                    with self.assertRaisesRegex(self.module['ValidationError'],'ordinary recovery database identity unavailable'):
+                        self.module['validate_ordinary'](
+                            DOCKER,IMAGE,self.dump,lambda rows:None,database_bytes=1048576,
+                            guard=guard,guard_sha256=hashlib.sha256(guard).hexdigest(),external_profile=True,
+                        )
+                removed=[command for command in self.commands if command[0]=='rm']
+                self.assertEqual(removed,[['rm','-f','-v',container]] if recognized else [])
+                self.assertFalse(any(command[0] in ('start','exec') for command in self.commands))
+
+
 if __name__ == '__main__':
     unittest.main()

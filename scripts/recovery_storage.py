@@ -61,9 +61,9 @@ def clean_path(path):
         raise StorageError('invalid storage mount path')
     return path
 
-def backend_share_policy(service, container_config, image_config):
+def backend_share_policy(service, container_config, image_config, *, environment=None):
     """Prove source, rendered defaults and installed environment agree."""
-    source = share_policy_values(os.environ)
+    source = share_policy_values(os.environ if environment is None else environment)
     environment = service.get('environment') or {}
     if not isinstance(environment, dict):
         raise StorageError('invalid Compose environment for share policy')

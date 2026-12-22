@@ -11640,5 +11640,29 @@ class OrdinaryArtifactInspectionTests(unittest.TestCase):
             self.assertEqual(json.loads(output.call_args.args[0]),self.receipt)
 
 
+
+    def test_native_validation_cannot_promote_an_archive_only_receipt(self):
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_archive_inspection_probe',return_value=self.receipt):
+            with self.assertRaises(worker.Refusal):
+                worker.ordinary_archive_validation(object(),self.generation)
+        native = {**self.receipt,'format':'homecloud-ordinary-archive-validation-v1','sql_validated':True}
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_archive_inspection_probe',return_value=native) as probe:
+            self.assertEqual(worker.ordinary_archive_validation(object(),self.generation),native)
+            probe.assert_called_once_with(self.environment,(11,12),self.generation,validate_sql=True)
+
+    def test_manual_validate_routes_only_signed_ssd_on_to_isolated_replay(self):
+        for on in (True,False):
+            with self.subTest(on=on), \
+                 mock.patch.object(worker,'signed_ssd_lifecycle_channel',return_value='test' if on else None), \
+                 mock.patch.object(worker,'ordinary_archive_validation',return_value=self.receipt,create=True) as native, \
+                 mock.patch.object(worker,'run_user_recovery',return_value={}) as legacy, mock.patch('builtins.print'):
+                worker.main(['recovery-validate',self.generation],deps=object())
+                self.assertEqual(native.call_count,int(on))
+                self.assertEqual(legacy.call_count,int(not on))
+                if on: self.assertEqual(native.call_args.args[1],self.generation)
+
+
 if __name__ == '__main__':
     unittest.main()

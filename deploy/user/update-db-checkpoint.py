@@ -237,6 +237,36 @@ def _validate(docker, db_ref, dump_path, check_history, *,
         )
 
 
+
+def recover_owned_ordinary_helper(docker, name, image, volume_root):
+    """Retire an ambiguous create only when the exact owned helper is proved."""
+    result = command(docker,'inspect',name)
+    if result.returncode or not 1 <= len(result.stdout) <= 256 * 1024:
+        return False
+    try:
+        records = json.loads(result.stdout)
+        if type(records) is not list or len(records) != 1:
+            return False
+        view = records[0]
+        identity = view['Id']
+        settings = view['HostConfig']
+        mounts = view['Mounts']
+        if (type(identity) is not str or not re.fullmatch(r'[a-f0-9]{64}',identity)
+                or view['Image'] != image or view['Config']['Labels']['homecloud.restore.validation'] != name
+                or settings['NetworkMode'] != 'none' or settings['ReadonlyRootfs'] is not True
+                or type(mounts) is not list or len(mounts) != 1
+                or mounts[0]['Type'] != 'volume' or mounts[0]['Driver'] != 'local'
+                or mounts[0]['Destination'] != PGDATA
+                or mounts[0].get('RW') is not True):
+            return False
+        source = Path(mounts[0]['Source']).resolve(strict=True)
+        if volume_root not in source.parents or source.stat().st_dev != volume_root.stat().st_dev:
+            return False
+        return command(docker,'rm','-f','-v',identity).returncode == 0
+    except (OSError,ValueError,TypeError,KeyError,ValidationError):
+        return False
+
+
 def validate_isolated(docker, ref, dump, check_history, *,
                       database_bytes, restore_timeout=None, ordinary_sql=None):
     image = image_id(docker, ref)
@@ -272,9 +302,11 @@ def validate_isolated(docker, ref, dump, check_history, *,
         try:
             created_id = created.stdout.decode('ascii').strip()
         except UnicodeError:
-            raise ValidationError('isolated ordinary recovery database identity unavailable') from None
+            created_id = ''
         if not re.fullmatch(r'[a-f0-9]{64}',created_id):
-            raise ValidationError('isolated ordinary recovery database identity unavailable')
+            cleaned = recover_owned_ordinary_helper(docker,name,image,volume_root)
+            raise ValidationError('isolated ordinary recovery database identity unavailable'
+                                  + ('' if cleaned else '; isolated resources may require review'))
         name = created_id
 
     try:

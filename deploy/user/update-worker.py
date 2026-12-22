@@ -10643,11 +10643,12 @@ def manual_ssd_recovery_admission(deps):
 
 
 
-def run_ordinary_archive_inspection_probe(environment, descriptors, generation):
+def run_ordinary_archive_inspection_probe(environment, descriptors, generation, *, validate_sql=False):
     root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
     outcome = subprocess.run(
         ['/usr/bin/python3', '-B', '-E', '-s', '-S',
-         str(root / 'scripts/backup-production.py'), 'inspect-ordinary-archive', generation],
+         str(root / 'scripts/backup-production.py'),
+         'validate-ordinary-archive' if validate_sql else 'inspect-ordinary-archive', generation],
         cwd=str(root), env=environment, pass_fds=tuple(descriptors),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=24 * 3600, check=False,
@@ -10660,30 +10661,40 @@ def run_ordinary_archive_inspection_probe(environment, descriptors, generation):
         raise Refusal('invalid ordinary archive inspection receipt') from None
 
 
-def ordinary_archive_inspection(deps, generation):
-    """Review independently approved ciphertexts only; this cannot restore."""
+def qualify_ordinary_archive(deps, generation, *, validate_sql):
+    """Verify ciphertexts, or also replay SQL on a disposable DB; never restore."""
     with manual_ssd_recovery_window(deps,action='validate',generation=generation) as window:
         window.verify_readiness()
         result = run_ordinary_archive_inspection_probe(
             window.environment,window.descriptors,generation,
+            **({'validate_sql':True} if validate_sql else {}),
         )
         expected = {
-            'format':'homecloud-ordinary-archive-inspection-v1',
+            'format':('homecloud-ordinary-archive-validation-v1' if validate_sql
+                      else 'homecloud-ordinary-archive-inspection-v1'),
             'channel':window.identity['channel'],
             'manifest_sha256':window.identity['manifest_sha256'],
             'generation':generation,
-            'application_members':4,'sql_validated':False,
+            'application_members':4,'sql_validated':validate_sql,
         }
         require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
                 and type(result.get('application_members')) is int
                 and all(result.get(key) == value for key,value in expected.items())
-                and result.get('sql_validated') is False
+                and result.get('sql_validated') is validate_sql
                 and type(result['verified_sources']) is int
                 and 0 <= result['verified_sources'] <= 16
                 and bool(result['verified_sources']) == window.external_profile,
                 'ordinary archive inspection identity mismatch')
         window.verify_readiness()
         return result
+
+
+def ordinary_archive_inspection(deps,generation):
+    return qualify_ordinary_archive(deps,generation,validate_sql=False)
+
+
+def ordinary_archive_validation(deps,generation):
+    return qualify_ordinary_archive(deps,generation,validate_sql=True)
 
 
 def recovery_admission(deps):
@@ -10815,6 +10826,10 @@ def main(argv=None, deps=None):
 
     if args.mode == 'recovery-inspect':
         print(json.dumps(ordinary_archive_inspection(deps,args.generation),sort_keys=True))
+        return
+
+    if args.mode == 'recovery-validate' and signed_ssd_lifecycle_channel() is not None:
+        print(json.dumps(ordinary_archive_validation(deps,args.generation),sort_keys=True))
         return
 
     if args.mode in (
