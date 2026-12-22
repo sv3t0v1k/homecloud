@@ -364,7 +364,8 @@ def write_external_source_payload(output, stage_fd, source_key, source_authority
 
 
 def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, *,
-                                 expected_source_key, expected_source_authority, revalidate_stage, limits):
+                                 expected_source_key, expected_source_authority, revalidate_stage, limits,
+                                 verify_complete=None):
     """Check trusted origin and the bounded index before writing private blobs."""
     from restore_storage import validate_external_bytes
 
@@ -413,6 +414,8 @@ def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, 
                 output.flush()
                 os.fsync(fd)
         external_payload_require(input_stream.read(1) == b'')
+        if verify_complete is not None:
+            verify_complete()
         validate_external_bytes(stage_fd,manifest,revalidate_stage=revalidate_stage,limits=limits)
         os.fsync(stage_fd)
         check()
@@ -426,6 +429,204 @@ def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, 
             os.unlink(name,dir_fd=stage_fd)
         os.fsync(stage_fd)
         raise
+
+
+EXTERNAL_AGE_REF_FIELDS = {'source_key','source_authority','generation','index_sha256','sha256','size'}
+
+
+def external_age_max_size(limits):
+    # age overhead: header (bounded separately here), plus one authentication
+    # tag per 64 KiB STREAM chunk. Keep a generous but finite envelope.
+    from restore_storage import _ext_limits
+    policy = _ext_limits(limits)
+    plain = policy['max_bytes'] + EXTERNAL_PAYLOAD_INDEX_MAX + len(EXTERNAL_PAYLOAD_MAGIC) + 8
+    return plain + (plain // 65536 + 2) * 32 + 1024 * 1024
+
+
+def validate_external_age_ref(ref, *, limits):
+    """Pure closed receipt parser; the caller authenticates its provenance."""
+    external_payload_require(type(ref) is dict and set(ref) == EXTERNAL_AGE_REF_FIELDS
+                             and type(ref['source_key']) is str
+                             and EXTERNAL_PAYLOAD_KEY.fullmatch(ref['source_key'])
+                             and type(ref['generation']) is str and NAME.fullmatch(ref['generation'])
+                             and all(type(ref[name]) is str and EXTERNAL_PAYLOAD_HASH.fullmatch(ref[name])
+                                     for name in ('source_authority','index_sha256','sha256'))
+                             and type(ref['size']) is int
+                             and 0 < ref['size'] <= external_age_max_size(limits))
+    return ref.copy()
+
+
+class _ExternalAgePipe:
+    """Check independently pinned authorities around bounded pipe I/O."""
+    def __init__(self, stream, check):
+        self.stream, self.check = stream, check
+
+    def read(self, size):
+        self.check()
+        data = self.stream.read(size)
+        self.check()
+        return data
+
+    def write(self, data):
+        self.check()
+        size = self.stream.write(data)
+        self.check()
+        return size
+
+
+def _external_age_finish(process):
+    if process.wait():
+        raise RuntimeError('external age child failed')
+
+
+def _external_age_close(process):
+    # Do not keep child stdout/stderr (or report their potentially sensitive
+    # contents). Close pipes before terminating any unfinished child.
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            stream.close()
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def _external_age_file_hash(fd, check, max_size):
+    check()
+    before = external_payload_fd_signature(os.fstat(fd))
+    size = before[6]
+    external_payload_require(0 < size <= max_size)
+    sha = hashlib.sha256()
+    offset = 0
+    while offset < size:
+        check()
+        block = os.pread(fd,min(EXTERNAL_PAYLOAD_CHUNK,size-offset),offset)
+        external_payload_require(bool(block))
+        sha.update(block)
+        offset += len(block)
+    check()
+    external_payload_require(offset == size and not os.pread(fd,1,size)
+                             and before == external_payload_fd_signature(os.fstat(fd)))
+    return sha.hexdigest(),size
+
+
+def encrypt_external_generation(source_fd, output_dir_fd, output_name, *, source_key,
+                                source_authority, generation, manifest, recipients,
+                                revalidate_source, revalidate_output, limits):
+    """Encrypt a captured flat private byte stage into an exclusive new file.
+
+    Recipient path and stage/output extents have already been independently
+    qualified by the caller. A ref is not an offsite or app-generation receipt.
+    """
+    raw, manifest, _ = external_payload_index(source_key,source_authority,manifest,limits=limits)
+    external_payload_require(type(generation) is str and NAME.fullmatch(generation)
+                            and type(output_name) is str
+                            and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}\.age',output_name))
+    maximum = external_age_max_size(limits)
+    source_check = external_payload_stage_guard(source_fd,revalidate_source)
+    output_check = external_payload_stage_guard(output_dir_fd,revalidate_output)
+    a,b = os.fstat(source_fd),os.fstat(output_dir_fd)
+    external_payload_require((a.st_dev,a.st_ino)!=(b.st_dev,b.st_ino))
+    source_check(); output_check()
+    fd = os.open(output_name,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                 0o600,dir_fd=output_dir_fd)
+    owned = os.fstat(fd)
+    def check():
+        source_check()
+        output_check(fd)
+        visible = os.stat(output_name,dir_fd=output_dir_fd,follow_symlinks=False)
+        external_payload_require((owned.st_dev,owned.st_ino)==(visible.st_dev,visible.st_ino))
+
+    try:
+        check()
+        process = subprocess.Popen(['age','-R',os.fspath(recipients)],stdin=subprocess.PIPE,
+                                   stdout=fd,stderr=subprocess.DEVNULL,bufsize=0,
+                                   start_new_session=True)
+        try:
+            index_digest = write_external_source_payload(
+                _ExternalAgePipe(process.stdin,check),source_fd,source_key,source_authority,
+                manifest,revalidate_stage=revalidate_source,limits=limits,
+            )
+            process.stdin.close()
+            _external_age_finish(process)
+        finally:
+            _external_age_close(process)
+        external_payload_require(index_digest == hashlib.sha256(raw).hexdigest())
+        check()
+        os.fsync(fd)
+        sha,size = _external_age_file_hash(fd,check,maximum)
+        os.fsync(output_dir_fd)
+        check()
+        return validate_external_age_ref({'source_key':source_key,'source_authority':source_authority,
+                    'generation':generation,'index_sha256':index_digest,'sha256':sha,'size':size},
+                    limits=limits)
+    except BaseException:
+        # Cleanup only the owned inode, and do not require a still-valid
+        # source to remove our own incomplete encrypted file.
+        output_check(fd)
+        visible = os.stat(output_name,dir_fd=output_dir_fd,follow_symlinks=False)
+        external_payload_require((owned.st_dev,owned.st_ino)==(visible.st_dev,visible.st_ino))
+        os.unlink(output_name,dir_fd=output_dir_fd)
+        os.fsync(output_dir_fd)
+        raise
+    finally:
+        os.close(fd)
+
+
+def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, identity_file,
+                                revalidate_cipher, revalidate_stage, limits):
+    """Verify pinned offsite ciphertext and stream into an exclusive private stage.
+
+    The caller must independently authenticate the expected ref and verify the
+    selected generation, identity key and exclusively held root extents. No
+    plaintext output is trusted until complete age process success. On failure,
+    the payload reader removes only its owned staging blobs.
+    """
+    ref = validate_external_age_ref(expected_ref,limits=limits)
+    external_payload_require(callable(revalidate_cipher))
+    revalidate_cipher(cipher_fd)
+    opened = os.fstat(cipher_fd)
+    external_payload_require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
+                             and opened.st_uid == os.geteuid()
+                             and stat.S_IMODE(opened.st_mode) in (0o400,0o600))
+    from restore_storage import external_mount_id
+    signature = external_payload_fd_signature(opened)
+    mount = external_mount_id(cipher_fd)
+    def check_cipher():
+        revalidate_cipher(cipher_fd)
+        external_payload_require(external_payload_fd_signature(os.fstat(cipher_fd)) == signature
+                                 and external_mount_id(cipher_fd) == mount)
+
+    stage_check = external_payload_stage_guard(target_stage_fd,revalidate_stage)
+    def check():
+        check_cipher()
+        stage_check()
+
+    with os.scandir(target_stage_fd) as contents:
+        external_payload_require(next(contents,None) is None)
+    sha,size = _external_age_file_hash(cipher_fd,check,external_age_max_size(limits))
+    external_payload_require((sha,size)==(ref['sha256'],ref['size']))
+    # stdin consumes this pinned open file description, not a path. Preserve
+    # caller's offset, and never let a child read from the start of an alias.
+    offset = os.lseek(cipher_fd,0,os.SEEK_CUR)
+    try:
+        os.lseek(cipher_fd,0,os.SEEK_SET)
+        check()
+        process = subprocess.Popen(['age','-d','-i',os.fspath(identity_file)],stdin=cipher_fd,
+                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
+                                   start_new_session=True)
+        try:
+            def complete():
+                _external_age_finish(process)
+                check()
+            return read_external_source_payload(
+                _ExternalAgePipe(process.stdout,check),target_stage_fd,ref['index_sha256'],
+                expected_source_key=ref['source_key'],expected_source_authority=ref['source_authority'],
+                revalidate_stage=revalidate_stage,limits=limits,verify_complete=complete,
+            )
+        finally:
+            _external_age_close(process)
+    finally:
+        os.lseek(cipher_fd,offset,os.SEEK_SET)
 
 
 def recovery_descriptors():
