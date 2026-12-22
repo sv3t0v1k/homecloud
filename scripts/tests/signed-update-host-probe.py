@@ -17,6 +17,7 @@ MARKER = Path('/run/homecloud-ui-update-acceptance.json')
 CONFIG = Path('/etc/homecloud/update-worker.json')
 GID = 65533
 INSTALL_PERMIT = Path('/run/homecloud-ui-update-historical-install.json')
+RELEASE_PERMIT = Path('/run/homecloud-ui-update-release-install.json')
 WORKER_REASON_CODES = frozenset({
     'DISCOVERY_UNAVAILABLE', 'CATALOG_INVALID', 'CANDIDATE_CHANGED',
     'DEPLOYMENT_INTEGRITY', 'INCOMPATIBLE_DEPLOYMENT', 'INCOMPATIBLE_MIGRATIONS',
@@ -56,21 +57,23 @@ def read_json(path, gid, mode, limit, *, optional=False, links=(1,)):
     return result
 
 
-def check_fixture_endpoint(fixture_id, origin, config):
+def check_fixture_endpoint(fixture_id, origin, config, *, release_fixture=False):
     require(type(fixture_id) is str and re.fullmatch(r'[a-f0-9]{12}',fixture_id) and type(origin) is str)
     parsed = urlsplit(origin)
     domain = f'hc-ui-update-{fixture_id}.example.test'
     channel = config.get('channel','release')
     port = parsed.port or 443
-    # TEST is this one hosted rehearsal only; RELEASE keeps its old literal
-    # IPv4 loopback-only origin contract.
-    host = domain if channel == 'test' else '127.0.0.1'
+    # Stock rejects numeric origins; only explicitly marked fixtures may use
+    # the exact guest-only DNS name for RELEASE, still on IPv4 loopback.
+    require(not release_fixture or channel == 'release')
+    named = channel == 'test' or release_fixture
+    host = domain if named else '127.0.0.1'
     require(channel in ('test','release') and parsed.hostname == host
             and type(config.get('https_port')) is int and config['https_port'] == port
             and (parsed.port is None or 1 <= parsed.port <= 65535)
             and parsed.hostname == config.get('public_host')
             and origin == 'https://'+parsed.hostname+(f':{parsed.port}' if parsed.port else ''))
-    if channel == 'test':
+    if named:
         require(origin == f'https://{domain}:8443')
     if parsed.hostname == domain:
         rows = socket.getaddrinfo(domain,None,family=socket.AF_UNSPEC,type=socket.SOCK_STREAM)
@@ -81,15 +84,16 @@ def project_fixture():
     marker = read_json(MARKER, 0, 0o444, 1024)
     fixture_id = marker.get('fixtureId')
     origin = marker.get('origin')
+    release_fixture = marker.get('format') == 'homecloud-ci-release-disposable-v1'
     require(set(marker) == {'format', 'fixtureId', 'bootId', 'origin'}
-            and marker['format'] == 'homecloud-ui-update-disposable-v1'
+            and (release_fixture or marker['format'] == 'homecloud-ui-update-disposable-v1')
             and type(fixture_id) is str and re.fullmatch(r'[a-f0-9]{12}', fixture_id)
             and socket.gethostname() == f'hc-ui-update-{fixture_id}'
             and marker['bootId'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip())
     config = read_json(CONFIG, 0, 0o600, 8192)
     require(config.get('format') == 'homecloud-user-update-worker-v1'
             and config.get('compose_project_dir') == f'/opt/hc-ui-update-{fixture_id}/repo')
-    check_fixture_endpoint(fixture_id,origin,config)
+    check_fixture_endpoint(fixture_id,origin,config,release_fixture=release_fixture)
     trusted_directory(BASE, 0, 0o750)
     trusted_directory(STATUS, GID, 0o750)
     return marker, config.get('channel','release')
@@ -107,11 +111,13 @@ def project_worker_receipt(receipt):
     return proof
 
 
-def archive_target(permit, marker, installed_id):
+def archive_target(permit, marker, installed_id, *, channel='test'):
     if permit is None:
         return None
-    require(set(permit) == {'format','fixtureId','bootId','source','sourceId','target','targetId'}
-            and permit['format'] == 'homecloud-ci-historical-install-v1'
+    release = channel == 'release'
+    fields = {'format','fixtureId','bootId','source','sourceId','target','targetId'}
+    require(set(permit) == (fields|{'targetTag'} if release else fields)
+            and permit['format'] == ('homecloud-ci-release-install-v1' if release else 'homecloud-ci-historical-install-v1')
             and permit['fixtureId'] == marker['fixtureId'] and permit['bootId'] == marker['bootId']
             and all(type(permit[k]) is str and re.fullmatch(r'[a-f0-9]{40}',permit[k]) for k in ('source','target'))
             and all(type(permit[k]) is str and re.fullmatch(r'[a-f0-9]{64}',permit[k]) for k in ('sourceId','targetId'))
@@ -159,9 +165,8 @@ def main():
         marker, channel = project_fixture()
         installed = read_json(STATUS / 'installed-lock.json', GID, 0o640, 8 * 1024 * 1024)
         installed_id = installed.get('manifest_sha256')
-        target = None
-        if channel == 'test':
-            target = archive_target(read_json(INSTALL_PERMIT,0,0o444,1024,optional=True),marker,installed_id)
+        permit_path = RELEASE_PERMIT if channel == 'release' else INSTALL_PERMIT
+        target = archive_target(read_json(permit_path,0,0o444,1024,optional=True),marker,installed_id,channel=channel)
         candidate = read_json(STATUS / 'release-candidate.json', GID, 0o640, 8192, optional=True)
         receipt = terminal_receipt(installed_id,target)
         if candidate is not None:

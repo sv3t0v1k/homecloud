@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One disposable VM stays alive between two independently published, official TEST bundles."""
+"""Run one guarded disposable guest for the fixed TEST or official RELEASE lanes."""
 import hashlib, importlib.util, json, os, re, secrets, shutil, signal, stat, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
@@ -8,18 +8,18 @@ spec=importlib.util.spec_from_file_location("host_only_common",HERE/"host-only.p
 host=importlib.util.module_from_spec(spec);spec.loader.exec_module(host)
 shared=importlib.util.spec_from_file_location("merge_evidence",HERE/"merge-evidence.py")
 merge=importlib.util.module_from_spec(shared);shared.loader.exec_module(merge)
-GUEST_PIN='31dc4f2f9e7726ff7fb51ad587ca814dd78a7520056735e955249586ded5dacc'
+GUEST_PIN='b70a452c6fee8ec8d3f915943e5411286c8f0f79ff22c09cc57e28f9e0e74e42'
 COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='0ef62ef6cdc0824410963903f3616fa6734d9cd6800a0f9ff302e4a6aac1ab10'
+MERGE_PIN='117e78fa29c3100dc5024a8264667e44e0ba2639e04114444cfc087036747619'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),
- "browser.cjs":("scripts/tests/signed-update-browser.cjs","231481ff923f79fd4bc9f58f9e672c6ae949db3a55a98f9111fa9145e3759134"),
- "signed-update-file-canary.cjs":("scripts/tests/signed-update-file-canary.cjs","76fff97230ba6aa9874ab5a45be44ffe54dc35feede5341599342684e694dc7f"),
- "host-probe.py":("scripts/tests/signed-update-host-probe.py","a7aa8b5f2dca79c10e059e4fd5034ff7c6040ce7eb55920ae80933058fafc7bb"),
+ "browser.cjs":("scripts/tests/signed-update-browser.cjs","81f2e45a5b77342224b4e14f5a5939ddd3fe5281195ce08dab3bbdcf275758bf"),
+ "signed-update-file-canary.cjs":("scripts/tests/signed-update-file-canary.cjs","8bbedcbde16440132370ccae62851c20b402b6828a7071ff7c349f1953ff56b9"),
+ "host-probe.py":("scripts/tests/signed-update-host-probe.py","5712d6286303f58d7a332e26964ade2456b3e0adb1e001814575b6965b2cad0d"),
  "observe-source.cjs":("scripts/tests/update-rehearsal/observe-source.cjs","fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a"),
 }
 GUEST_APT="""ca-certificates openssl python3-pexpect git sudo docker.io docker-compose-v2 apparmor libnss3-tools
@@ -28,9 +28,9 @@ libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcom
 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation libgtk-3-0t64 libvulkan1 libcurl4t64 xdg-utils""".split()
 STOPS={"BOOT","GUARD","SYSTEMD_DOCKER","COMPOSE_PIN","BROWSER_SETUP","FIXTURE_ORIGIN","REFERENCE_CHECKOUT","PUBLISHED_A","INSTALL_A","SOURCE_UI","WAIT_MERGED_B","SIGNED_DISCOVERY_OR_UI","SIGNED_PROBE","SIGNED_RECEIPT",
        "OFFER_TIMEOUT_MISSING","OFFER_TIMEOUT_STALE","OFFER_TIMEOUT_CURRENT","OFFER_TIMEOUT_UNAVAILABLE",
-       "OFFER_TIMEOUT_OTHER","SIGNED_CATALOGUE","HISTORICAL_INSTALL_GUARD","SIGNED_BROWSER","SIGNED_REPORT"}
+       "OFFER_TIMEOUT_OTHER","SIGNED_CATALOGUE","HISTORICAL_INSTALL_GUARD","RELEASE_INSTALL_GUARD","SIGNED_BROWSER","SIGNED_REPORT"}
 MODES={"guest-preflight":"host-only","guest-install-a":"install-a-only","signed-A-to-B":"signed-ui",merge.OBSERVE_INTENT:merge.OBSERVE_MODE,
-       merge.HISTORICAL_INSTALL_INTENT:merge.HISTORICAL_INSTALL_MODE}
+       merge.HISTORICAL_INSTALL_INTENT:merge.HISTORICAL_INSTALL_MODE,merge.RELEASE_INTENT:merge.RELEASE_MODE}
 
 BROWSER_PHASES={"ARCHIVE_EXTRACT","USER_CREATE","NODE_PROBE","BINARY_PATH","APPARMOR_LOAD",
                "NSS_DB_CREATE","LOOPBACK_CERT","LOOPBACK_HTTPS","NSS_TRUST","CHROMIUM_PROBE",
@@ -52,6 +52,8 @@ def guard(env,intent):
     need(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_ACTOR")=="sv3t0v1k"
          and env.get("GITHUB_TRIGGERING_ACTOR","sv3t0v1k")=="sv3t0v1k","owner dispatch only")
     host.guard(env)
+    if intent==merge.RELEASE_INTENT:
+        need(env.get("GITHUB_TRIGGERING_ACTOR")=="sv3t0v1k","explicit RELEASE owner dispatch only")
     need(env.get("HC_GUEST_INTENT")==intent,"requested and observed workflow inputs differ")
 
 def private_regular(p,limit,pin=None):
@@ -62,15 +64,19 @@ def private_regular(p,limit,pin=None):
 
 def plan(n,mode,source=None):
     need(re.fullmatch(r"[a-f0-9]{12}",n) and mode in MODES,"invalid plan")
-    need(source is None if mode=="guest-preflight" else source==merge.PUBLISHED_A,"expected exact published A merge")
-    target=merge.PUBLISHED_B if mode==merge.HISTORICAL_INSTALL_INTENT else merge.B_HEAD
+    if mode==merge.RELEASE_INTENT:
+        need(source==merge.PUBLIC,"expected exact historical RELEASE 1.0.6")
+        target=merge.approved_release_target()["commit"]
+    else:
+        need(source is None if mode=="guest-preflight" else source==merge.PUBLISHED_A,"expected exact published A merge")
+        target=merge.PUBLISHED_B if mode==merge.HISTORICAL_INSTALL_INTENT else merge.B_HEAD
     return {"id":n,"host":"hc-ui-update-"+n,"mode":MODES[mode],"ssd":True,"source":source,"target":target,
             "disks":{r:str(uuid.uuid4()) for r in host.ROLES}}
 
 def stage_install_compose(p,browser,media):
     if p["mode"]=="host-only":
         return
-    need(p["mode"] in ("install-a-only","signed-ui",*merge.HISTORICAL_MODES),"invalid Compose fixture mode")
+    need(p["mode"] in ("install-a-only","signed-ui",*merge.HISTORICAL_MODES,merge.RELEASE_MODE),"invalid Compose fixture mode")
     source=browser.parent/"hc-ui-qualified-compose"
     private_regular(source,96*1024**2,COMPOSE_SHA256)
     shutil.copyfile(source,media/"docker-compose.bin")
@@ -139,6 +145,7 @@ def phases(mode):
     if mode=="guest-install-a":return ["HOST_READY","A_INSTALL_VERIFIED"]
     if mode==merge.OBSERVE_INTENT:return ["HOST_READY","HISTORICAL_B_OBSERVED"]
     if mode==merge.HISTORICAL_INSTALL_INTENT:return ["HOST_READY","HISTORICAL_UI_DONE"]
+    if mode==merge.RELEASE_INTENT:return ["HOST_READY","RELEASE_UI_DONE"]
     return ["HOST_READY","A_READY","B_MERGED","UI_DONE"]
 
 
@@ -147,7 +154,8 @@ def ok_marker(mode):
             "guest-install-a":"SIGNED_TEST_A_INSTALLED_NOT_AN_UPDATE",
             "signed-A-to-B":"SIGNED_TEST_UI_VERIFIED",
             merge.OBSERVE_INTENT:"SIGNED_TEST_B_OBSERVED_NOT_AN_UPDATE",
-            merge.HISTORICAL_INSTALL_INTENT:"SIGNED_TEST_HISTORICAL_UI_VERIFIED"}[mode]
+            merge.HISTORICAL_INSTALL_INTENT:"SIGNED_TEST_HISTORICAL_UI_VERIFIED",
+            merge.RELEASE_INTENT:"SIGNED_RELEASE_UI_VERIFIED"}[mode]
 
 
 FILE_CANARY_PASS="STOCK_FILE_CONTINUITY_VERIFIED"
@@ -160,12 +168,12 @@ def accepted(x,mode,seen,source_id):
         browser_fields={"phase","stage","updatePhase","kind","submissions","queued"}
         if set(x) in (browser_fields,browser_fields|{"worker"}) and x.get("stage")=="SIGNED_BROWSER":
             phase,kind,count,ack=x["updatePhase"],x["kind"],x["submissions"],x["queued"]
-            need(mode in ("signed-A-to-B",*merge.HISTORICAL_INTENTS) and [row["phase"] for row in seen]==order[:-1]
+            need(mode in ("signed-A-to-B",*merge.HISTORICAL_INTENTS,merge.RELEASE_INTENT) and [row["phase"] for row in seen]==order[:-1]
                  and type(phase) is str and phase in merge.UPDATE_UI_PHASES and type(kind) is str and kind in merge.UPDATE_UI_CODES
                  and type(count) is int and count in ((0,) if mode==merge.OBSERVE_INTENT else (0,1))
                  and type(ack) is bool and (not ack or count==1)
                  and ((phase=="post_install_evidence")==(kind in merge.POST_INSTALL_EVIDENCE_CODES))
-                 and (phase!="post_install_evidence" or (mode==merge.HISTORICAL_INSTALL_INTENT and count==1 and ack)),
+                 and (phase!="post_install_evidence" or (mode in (merge.HISTORICAL_INSTALL_INTENT,merge.RELEASE_INTENT) and count==1 and ack)),
                  "malformed refusal")
             if "worker" in x:
                 worker=x["worker"]
@@ -229,6 +237,15 @@ def accepted(x,mode,seen,source_id):
              and type(x["submissions"]) is int and x["submissions"]==1 and x["queued"] is True,
              "historical installation proof missing")
         source_id=x["sourceId"]
+    elif name=="RELEASE_UI_DONE":
+        release=merge.approved_release_target()
+        need(set(x)=={"phase","source","target","sourceId","targetId","targetTag","submissions","queued","result","files"}
+             and (x["source"],x["sourceId"],x["target"],x["targetId"],x["targetTag"],x["result"],x["files"])==
+                 (merge.PUBLIC,merge.RELEASE_BASELINE_MANIFEST,release["commit"],release["manifest"],release["tag"],
+                  "INSTALLED_UI",FILE_CANARY_PASS)
+             and type(x["submissions"]) is int and x["submissions"]==1 and x["queued"] is True,
+             "signed RELEASE installation proof missing")
+        source_id=x["sourceId"]
     elif name=="B_MERGED":
         need(set(x)=={"phase","source","target","sourceId","tree"} and x["source"]==seen[1]["source"]
              and x["sourceId"]==source_id and merge.actual_sha(x["target"])
@@ -241,6 +258,13 @@ def accepted(x,mode,seen,source_id):
              and type(x["submissions"]) is int and x["submissions"]==1 and x["files"]==FILE_CANARY_PASS,
              "positive UI proof missing")
     return source_id
+
+def official_release_target():
+    for name in ("bootstrap.py","release-catalog.py"):
+        relative,checksum=TOOL_PINS[name]
+        private_regular(REPO/relative,4*1024**2,checksum)
+    return merge.verify_official_release_target(REPO/"deploy/user/bootstrap.py")
+
 
 def live_binding(repo,source,x):
     if x["phase"]=="HOST_READY":
@@ -258,6 +282,14 @@ def live_binding(repo,source,x):
         except (ValueError,OSError,subprocess.SubprocessError):
             raise ValueError("HISTORICAL_UI_DONE binding refused; admitted 1; queued 1") from None
         return
+    if x["phase"]=="RELEASE_UI_DONE":
+        try:
+            target=official_release_target()
+            need((x["target"],x["targetId"],x["targetTag"])==(target["commit"],target["manifest"],target["tag"]),
+                 "official signed RELEASE target drifted")
+        except (ValueError,OSError,subprocess.SubprocessError):
+            raise ValueError("RELEASE_UI_DONE official binding refused; admitted 1; queued 1") from None
+        return
     if x["phase"]=="B_MERGED":
         # Guest and supervisor independently see the same GitHub PR and exact current TEST commit.
         for i in range(3):
@@ -272,7 +304,7 @@ def live_binding(repo,source,x):
         need(merge.test_tip(repo)==needed,"canonical TEST moved before guest evidence")
 
 def follow(p,d,mode,repo=None,source=None):
-    seen=[];at=0;ident=None;deadline=time.monotonic()+{"guest-preflight":35,"guest-install-a":75,"signed-A-to-B":230,merge.OBSERVE_INTENT:75,merge.HISTORICAL_INSTALL_INTENT:100}[mode]*60
+    seen=[];at=0;ident=None;deadline=time.monotonic()+{"guest-preflight":35,"guest-install-a":75,"signed-A-to-B":230,merge.OBSERVE_INTENT:75,merge.HISTORICAL_INSTALL_INTENT:100,merge.RELEASE_INTENT:100}[mode]*60
     terminal=phases(mode)[-1]
     while True:
         rc=p.poll();out=d/"events"
@@ -319,6 +351,7 @@ def host_available_memory(meminfo, cgroup, root):
 def run(intent):
     guard(os.environ,intent)
     if intent in ("signed-A-to-B",*merge.HISTORICAL_INTENTS):merge.approved_pull("B")
+    if intent==merge.RELEASE_INTENT:merge.approved_release_target()
     need(sys.platform=="linux" and os.geteuid()!=0 and os.access("/dev/kvm",os.R_OK|os.W_OK),"unprivileged nested KVM required")
     tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     need(shutil.disk_usage(tmp).free>=9*1024**3,"need 9 GiB physical free before VM")
@@ -332,7 +365,10 @@ def run(intent):
     signal.signal(signal.SIGTERM,cancel)
     with tempfile.TemporaryDirectory(prefix="hc-ui-positive-",dir=tmp) as name:
         d=Path(name);n=secrets.token_hex(6);repo=None;source=None
-        if intent!="guest-preflight":
+        if intent==merge.RELEASE_INTENT:
+            official_release_target()
+            source=merge.PUBLIC
+        elif intent!="guest-preflight":
             repo=d/"verified-github-commits"
             merge.new_repo(repo)
             if intent in merge.HISTORICAL_INTENTS:

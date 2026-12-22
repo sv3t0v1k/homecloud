@@ -32,6 +32,7 @@ const CHECK = `${API}/updates`;
 const PROBE = '/usr/local/libexec/homecloud-ui-update-status';
 const MARKER = '/run/homecloud-ui-update-acceptance.json';
 const HISTORICAL_PERMIT = '/run/homecloud-ui-update-historical-install.json';
+const RELEASE_PERMIT = '/run/homecloud-ui-update-release-install.json';
 const SHA = /^[a-f0-9]{40}$/;
 const HASH = /^[a-f0-9]{64}$/;
 // VALIDATION_REQUIRED is the worker's first receipt after accepting the request, not a refusal.
@@ -61,20 +62,20 @@ function fixtureDns(fixt) {
   return `hc-ui-update-${fixt}.example.test`;
 }
 
-function parseOrigin(url, mode, channel, fixtureId) {
+function parseOrigin(url, mode, channel, fixtureId, releaseFixture = false) {
   const name = fixtureDns(fixtureId);
   requireCheck(['observe','install'].includes(mode) && ['release','test'].includes(channel), 'INVALID_PLAN');
   let origin;
   try { origin = new URL(url); } catch { throw new AcceptanceError('INVALID_ORIGIN'); }
   const oldLoopback = typeof url === 'string' && /^https?:\/\/127\.0\.0\.1(?::[1-9]\d{0,4})?$/.test(url);
   requireCheck(typeof url === 'string' &&
-    (channel === 'test' ? url === `https://${name}:8443` : oldLoopback &&
+    ((channel === 'test' || releaseFixture) ? url === `https://${name}:8443` : oldLoopback &&
       (mode !== 'install' || origin.protocol === 'https:')), 'INVALID_ORIGIN');
   return origin;
 }
 
 async function fixtureBrowserArgs(plan, lookup = dns.lookup) {
-  const origin = parseOrigin(plan.origin, plan.mode, plan.channel, plan.fixtureId);
+  const origin = parseOrigin(plan.origin, plan.mode, plan.channel, plan.fixtureId, plan.releaseFixture);
   if (origin.hostname === '127.0.0.1') return [];
   let rows;
   try { rows = await lookup(origin.hostname,{ all:true, order:'verbatim' }); }
@@ -87,13 +88,15 @@ async function fixtureBrowserArgs(plan, lookup = dns.lookup) {
 }
 
 function validatePlan(raw) {
-  requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof', 'historicalInstall']), 'INVALID_PLAN');
-  const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null, historicalInstall = false } = raw;
+  requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof', 'historicalInstall', 'releaseFixture']), 'INVALID_PLAN');
+  const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null, historicalInstall = false, releaseFixture = false } = raw;
   requireCheck(['observe', 'install'].includes(mode) && typeof fixtureId === 'string' && /^[a-f0-9]{12}$/.test(fixtureId) &&
     ['release', 'test'].includes(channel) && Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 900,
   'INVALID_PLAN');
   requireCheck(typeof historicalInstall === 'boolean' && (!historicalInstall || (mode === 'install' && channel === 'test')), 'INVALID_PLAN');
-  const origin = parseOrigin(raw.origin,mode,channel,fixtureId).origin;
+  requireCheck(typeof releaseFixture === 'boolean' && (!releaseFixture ||
+    (mode === 'install' && channel === 'release' && raw.origin === 'https://' + fixtureDns(fixtureId) + ':8443')), 'INVALID_PLAN');
+  const origin = parseOrigin(raw.origin,mode,channel,fixtureId,releaseFixture).origin;
   const identity = value => keys(value, ['version', 'commit', 'manifestSha256']) &&
     typeof value.commit === 'string' && SHA.test(value.commit) &&
     typeof value.manifestSha256 === 'string' && HASH.test(value.manifestSha256) &&
@@ -111,7 +114,7 @@ function validatePlan(raw) {
         newerStable(target.version)), 'INVALID_TARGET');
   }
   if (historicalInstall) requireCheck(exactPublishedB(target), 'INVALID_TARGET');
-  return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof, historicalInstall };
+  return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof, historicalInstall, releaseFixture };
 }
 
 function proofRepository(mode, target) {
@@ -237,6 +240,7 @@ function assertReady(plan, check, job, host, now = Date.now()) {
     requireCheck(plan.mode === 'install' && plan.channel === 'test' && exactPublishedB(plan.target), 'INVALID_TARGET');
     assertHistoricalReadiness(host, now);
   }
+  if (plan.releaseFixture) assertHistoricalReadiness(host, now);
 }
 function historicalOfferObserved(plan, check, job, host, now = Date.now()) {
   requireCheck(plan.mode === 'observe' && plan.channel === 'test' && exactPublishedB(plan.target), 'INVALID_TARGET');
@@ -309,19 +313,37 @@ function verifyHistoricalPermit(plan, permit, bootId) {
     exactPublishedB(plan.target), 'NOT_HISTORICAL_INSTALL_FIXTURE');
 }
 
+function verifyReleasePermit(plan, permit, bootId) {
+  requireCheck(plan.releaseFixture === true && plan.mode === 'install' && plan.channel === 'release' &&
+    plan.origin === 'https://' + fixtureDns(plan.fixtureId) + ':8443' && plan.sourceProof === null &&
+    keys(permit, ['format','fixtureId','bootId','source','sourceId','target','targetId','targetTag']) &&
+    permit.format === 'homecloud-ci-release-install-v1' && permit.fixtureId === plan.fixtureId &&
+    permit.bootId === bootId && permit.source === BASE_COMMIT && permit.sourceId === BASE_RELEASE &&
+    plan.baseline?.commit === permit.source && plan.baseline?.manifestSha256 === permit.sourceId &&
+    plan.target?.commit === permit.target && plan.target?.manifestSha256 === permit.targetId &&
+    plan.target?.version === permit.targetTag && newerStable(permit.targetTag), 'NOT_RELEASE_INSTALL_FIXTURE');
+}
+
 function requireLabHost(plan) {
   requireCheck(process.platform === 'linux' && process.getuid() !== 0 &&
     os.hostname() === 'hc-ui-update-' + plan.fixtureId, 'NOT_LAB_HOST');
   const marker = readFixtureMarker(MARKER);
   const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
   requireCheck(keys(marker, ['format', 'fixtureId', 'bootId', 'origin']) &&
-    marker.format === 'homecloud-ui-update-disposable-v1' && marker.fixtureId === plan.fixtureId &&
+    marker.format === (plan.releaseFixture ? 'homecloud-ci-release-disposable-v1' : 'homecloud-ui-update-disposable-v1') &&
+    marker.fixtureId === plan.fixtureId &&
     marker.bootId === bootId && marker.origin === plan.origin, 'NOT_LAB_HOST');
   if (plan.historicalInstall || (plan.mode === 'install' && fs.existsSync(HISTORICAL_PERMIT))) {
     let permit;
     try { permit = readFixtureMarker(HISTORICAL_PERMIT); }
     catch { throw new AcceptanceError('NOT_HISTORICAL_INSTALL_FIXTURE'); }
     verifyHistoricalPermit(plan, permit, bootId);
+  }
+  if (plan.releaseFixture || (plan.mode === 'install' && fs.existsSync(RELEASE_PERMIT))) {
+    let permit;
+    try { permit = readFixtureMarker(RELEASE_PERMIT); }
+    catch { throw new AcceptanceError('NOT_RELEASE_INSTALL_FIXTURE'); }
+    verifyReleasePermit(plan, permit, bootId);
   }
   const probe = fs.lstatSync(PROBE);
   requireCheck(probe.isFile() && !probe.isSymbolicLink() && probe.uid === 0 && probe.gid === 0 &&
@@ -380,6 +402,10 @@ async function relayLocalResponse(route) {
   }
 }
 
+function needsFileCanary(plan) {
+  return plan.mode === 'install' && (plan.channel === 'test' || plan.releaseFixture === true);
+}
+
 async function openUpdates(browser, plan, password, gate, report) {
   const context = await browser.newContext({ serviceWorkers: 'block' });
   // Network guard only: all permitted responses come from the actual
@@ -409,7 +435,7 @@ async function openUpdates(browser, plan, password, gate, report) {
   requireCheck(new URL(page.url()).origin === plan.origin, 'WRONG_ORIGIN');
   await page.getByLabel('Электронная почта', { exact: true }).fill(`hc-ui-update-${plan.fixtureId}@example.test`);
   await page.getByLabel('Пароль', { exact: true }).fill(password);
-  const fileProof = plan.mode === 'install' && plan.channel === 'test';
+  const fileProof = needsFileCanary(plan);
   const [login] = await Promise.all([
     fileProof ? page.waitForResponse(response => response.url() === `${plan.origin}${API}/auth/login` &&
       response.request().method() === 'POST' && response.status() === 200) : null,
@@ -447,6 +473,7 @@ async function main() {
     report.channel = plan.channel;
     report.mode = plan.mode;
     if (plan.historicalInstall) report.historicalInstall = true;
+    if (plan.releaseFixture) report.releaseFixture = true;
     const proof = verifySourceProof(plan);
     if (proof) report.verifiedSourceTrees = proof;
     if (plan.mode === 'install' || plan.channel === 'test') assertLabSource(plan);
@@ -496,7 +523,7 @@ async function main() {
     report.phase = 'candidate_and_queue';
     assertReady(plan, ui.result, ui.observed.job, hostState());
     let original;
-    if (plan.channel === 'test') {
+    if (needsFileCanary(plan)) {
       report.phase = 'file_canary_source';
       original = await createTestFileCanary(plan, ui.token).seedOriginal();
     }
@@ -551,7 +578,7 @@ async function main() {
     const updated = await openUpdates(browser, plan, password, readOnly, report);
     await verifyLabel(updated, plan, plan.target);
     requireCheck(readOnly.violations === 0 && matchesLock(hostState().installed, plan.target, plan.channel), 'WRONG_HOST_TARGET');
-    if (plan.channel === 'test') {
+    if (needsFileCanary(plan)) {
       report.phase = 'file_canary_target';
       report.files = await createTestFileCanary(plan, updated.token).verifyAfterUpdate(original);
       requireCheck(readOnly.violations === 0 && matchesLock(hostState().installed, plan.target, plan.channel), 'WRONG_HOST_TARGET');
@@ -581,5 +608,5 @@ async function main() {
 
 module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
   createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs,
-  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit, terminalWorkerFailure };
+  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit, verifyReleasePermit, terminalWorkerFailure };
 if (require.main === module) void main();

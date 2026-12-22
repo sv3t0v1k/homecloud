@@ -19,7 +19,7 @@ const email = 'hc-ui-update-0123456789ab@example.test';
 const sourceSize = Buffer.byteLength('HomeCloud signed rehearsal before 0123456789ab\n') + 8;
 const limit = 65536;
 
-async function fixture(t, fault) {
+async function fixture(t, fault, fixturePlan = plan) {
   const events = [];
   const unexpected = [];
   const files = new Map();
@@ -130,11 +130,11 @@ async function fixture(t, fault) {
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const request = (url, options) => {
     const exact = new URL(url);
-    assert.equal(exact.origin, plan.origin);
+    assert.equal(exact.origin, fixturePlan.origin);
     assert.equal(options.redirect, 'error');
     return fetch(`http://127.0.0.1:${server.address().port}${exact.pathname}${exact.search}`, options);
   };
-  return { a: createTestFileCanary(plan, access.A, request), b: createTestFileCanary(plan, access.B, request),
+  return { a: createTestFileCanary(fixturePlan, access.A, request), b: createTestFileCanary(fixturePlan, access.B, request),
     events, unexpected, files, sinkHits: () => otherHits };
 }
 
@@ -213,8 +213,17 @@ test('a foreign or nonfresh source cannot receive a quota patch and B never repa
   }
 });
 
-test('non-TEST, read-only and foreign-origin clients cannot be created', () => {
+test('explicit RELEASE fixture requires the same authenticated stock file proof', async t => {
+  const f = await fixture(t, undefined, { ...plan, channel:'release', releaseFixture:true });
+  const original = await f.a.seedOriginal();
+  assert.equal(await f.b.verifyAfterUpdate(original), 'STOCK_FILE_CONTINUITY_VERIFIED');
+  assert.deepEqual(f.events, sequence);
+  assert.deepEqual(f.unexpected, []);
+});
+
+test('ungated RELEASE, read-only and foreign-origin clients cannot be created', () => {
   for (const unsafe of [{ ...plan, channel: 'release' }, { ...plan, mode: 'observe' },
+    { ...plan, channel:'release', releaseFixture:true, origin:'https://127.0.0.1:8443' },
     { ...plan, origin: 'https://127.0.0.1:8443' }, { ...plan, origin: plan.origin + '/files' },
     { ...plan, fixtureId: '0123456789ab.example.test' }]) {
     assert.throws(() => createTestFileCanary(unsafe, access.A, () => assert.fail('transport was reached')),

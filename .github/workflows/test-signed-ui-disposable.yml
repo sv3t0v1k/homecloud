@@ -1,9 +1,9 @@
-name: HomeCloud signed TEST in one disposable machine
+name: HomeCloud signed UI in one disposable machine
 on:
   workflow_dispatch:
     inputs:
       intent:
-        description: "Disposable browser preflight, signed TEST A, observe B, or explicitly install signed B"
+        description: "Disposable browser preflight, signed TEST, or separately pinned signed RELEASE A→B"
         required: true
         default: guest-preflight
         type: choice
@@ -12,6 +12,7 @@ on:
           - guest-install-a
           - guest-observe-b
           - guest-install-b
+          - guest-release-ui
           - signed-A-to-B
 permissions:
   contents: read
@@ -22,7 +23,7 @@ jobs:
       github.triggering_actor == 'sv3t0v1k' && github.repository == 'sv3t0v1k/homecloud' &&
       github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.intent == 'guest-install-a' || inputs.intent == 'guest-observe-b') && 100 || (inputs.intent == 'guest-install-b' && 165 || 270) }}
+    timeout-minutes: ${{ (inputs.intent == 'guest-install-a' || inputs.intent == 'guest-observe-b') && 100 || ((inputs.intent == 'guest-install-b' || inputs.intent == 'guest-release-ui') && 165 || 270) }}
     concurrency:
       group: hc-single-disposable-signed-update
       cancel-in-progress: false
@@ -42,12 +43,16 @@ jobs:
           test "$KIND" = github-hosted
           printf 'CI_RUNNER_KIND=github-hosted\n' >> "$GITHUB_ENV"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ "$HC_GUEST_INTENT" = guest-release-ui ]; then
+            python3 -IB -c 'from runpy import run_path; run_path("scripts/tests/update-rehearsal/merge-evidence.py")["approved_release_target"]()'
+          fi
           test -c /dev/kvm
           python3 -IB scripts/tests/update-rehearsal/test_host_only.py
           python3 -IB scripts/tests/update-rehearsal/test_signed_job.py
           python3 -IB scripts/tests/update-rehearsal/test_merge_evidence.py
           python3 -IB scripts/tests/update-rehearsal/test_historical_observe.py
           python3 -IB scripts/tests/update-rehearsal/test_historical_install.py
+          python3 -IB scripts/tests/update-rehearsal/test_release_ui.py
           python3 -IB scripts/tests/update-rehearsal/test_install_a_diagnostics.py
           python3 -IB scripts/tests/update-rehearsal/test_install_runtime_observation.py
           python3 -IB scripts/tests/update-rehearsal/test_start_outcomes.py
@@ -105,6 +110,9 @@ jobs:
       - name: HISTORICAL_UI_DONE (one signed UI install and stock file continuity)
         if: inputs.intent == 'guest-install-b'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" HISTORICAL_UI_DONE
+      - name: RELEASE_UI_DONE (one official RELEASE UI install and stock file continuity)
+        if: inputs.intent == 'guest-release-ui'
+        run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" RELEASE_UI_DONE
       - name: A_READY (official installation and owner UI)
         if: inputs.intent == 'signed-A-to-B'
         run: python3 -IB scripts/tests/update-rehearsal/managed-signed-job.py wait "$HC_GUEST_INTENT" A_READY

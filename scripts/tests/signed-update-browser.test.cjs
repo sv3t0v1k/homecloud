@@ -359,3 +359,29 @@ test('native terminal diagnostics are scoped to one fresh exact-manifest receipt
   assert.deepEqual(terminalWorkerFailure(plan,{...stop,phase:'DO NOT LOG',reasonCode:'PRIVATE_TOKEN'},now,now+2000),
     {status:'STOP',phase:'UNKNOWN',reasonCode:'UNKNOWN'});
 });
+
+test('official RELEASE uses the exact guest-only DNS over IPv4 loopback with a boot-bound permit', async () => {
+  const { verifyReleasePermit, submissionGateForPlan } = require('./signed-update-browser.cjs');
+  const p = validatePlan({ ...plan, origin:'https://hc-ui-update-' + plan.fixtureId + '.example.test:8443', releaseFixture:true });
+  const expected = '--host-resolver-rules=MAP hc-ui-update-' + plan.fixtureId + '.example.test 127.0.0.1';
+  assert.deepEqual(await fixtureBrowserArgs(p, async () => [{address:'127.0.0.1',family:4}]),[expected]);
+  await assert.rejects(() => fixtureBrowserArgs(p,async () => [{address:'192.0.2.1',family:4}]),{code:'UNSAFE_ORIGIN_ADDRESS'});
+  fails(() => validatePlan({...p,releaseFixture:false}),'INVALID_ORIGIN');
+  fails(() => validatePlan({...p,origin:'https://127.0.0.1:8443'}),'INVALID_PLAN');
+  const bootId = '12345678-9abc-def0-1234-56789abcdef0';
+  const permit = {format:'homecloud-ci-release-install-v1',fixtureId:p.fixtureId,bootId,
+    source:BASE_COMMIT,sourceId:BASE_RELEASE,target:target.commit,targetId:target.manifestSha256,targetTag:target.version};
+  assert.doesNotThrow(() => verifyReleasePermit(p,permit,bootId));
+  fails(() => validatePlan({...p,origin:'https://localhost:8443'}),'INVALID_PLAN');
+  fails(() => validatePlan({...p,mode:'observe'}),'INVALID_PLAN');
+  fails(() => validatePlan({...p,target:{...target,version:'v1.0.7-beta.1'}}),'INVALID_TARGET');
+  for (const bad of [{...permit,bootId:'another-boot'},{...permit,targetId:BASE_RELEASE},{...permit,targetTag:'v1.0.8'}]) {
+    fails(() => verifyReleasePermit(p,bad,bootId),'NOT_RELEASE_INSTALL_FIXTURE');
+  }
+  const gate = submissionGateForPlan(p);
+  assert.equal(gate.arm(),true);
+  const post=JSON.stringify({manifestSha256:target.manifestSha256});
+  assert.equal(gate.allow(post),true);
+  assert.equal(gate.allow(post),false);
+  assert.equal(gate.submissions,1);
+});

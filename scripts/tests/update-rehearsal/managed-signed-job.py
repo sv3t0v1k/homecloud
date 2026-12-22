@@ -76,7 +76,7 @@ def wait(d,mode,goal):
     goals=["EXIT_OK",*outer.phases(mode)]
     ck(goal in goals,"bad gate for mode")
     # Per-gate upper bounds; the guest and overall Actions timeouts are independent limits.
-    limit={"HOST_READY":45,"A_READY":95,"B_MERGED":36,"UI_DONE":100,"A_INSTALL_VERIFIED":70,"HISTORICAL_B_OBSERVED":70,"HISTORICAL_UI_DONE":95,"EXIT_OK":10}[goal]*60
+    limit={"HOST_READY":45,"A_READY":95,"B_MERGED":36,"UI_DONE":100,"A_INSTALL_VERIFIED":70,"HISTORICAL_B_OBSERVED":70,"HISTORICAL_UI_DONE":95,"RELEASE_UI_DONE":95,"EXIT_OK":10}[goal]*60
     end=time.monotonic()+limit
     while time.monotonic()<end:
         out=d/"out";ck(out.stat().st_size<=32768,"oversized supervisor output")
@@ -128,6 +128,8 @@ def cleanup(d):
 def entry(argv):
     ck(len(argv) in (2,3),"invalid invocation")
     action,mode=argv[:2];outer.guard(os.environ,mode)
+    if action=="launch" and mode==outer.merge.RELEASE_INTENT:
+        outer.merge.approved_release_target()
     d=location(os.environ);os.umask(0o077)
     if action=="launch" and len(argv)==2:launch(d,mode);return 0
     if action=="cleanup" and len(argv)==2:cleanup(d);return 0
