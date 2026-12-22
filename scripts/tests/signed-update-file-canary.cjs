@@ -37,8 +37,10 @@ async function readBounded(response, limit, code) {
 
 function createTestFileCanary(plan, token, fetcher = globalThis.fetch) {
   const { mode, channel, fixtureId, origin } = plan;
-  need(mode === 'install' && channel === 'test' && typeof fixtureId === 'string' &&
-    /^[a-f0-9]{12}$/.test(fixtureId) && origin === `https://hc-ui-update-${fixtureId}.example.test:8443`, 'FILE_CANARY_SCOPE');
+  // The runner authenticates the root-owned boot permit before using this branch.
+  need(mode === 'install' && typeof fixtureId === 'string' && /^[a-f0-9]{12}$/.test(fixtureId) &&
+    (channel === 'test' || (channel === 'release' && plan.releaseFixture === true)) &&
+    origin === 'https://hc-ui-update-' + fixtureId + '.example.test:8443', 'FILE_CANARY_SCOPE');
   need(typeof token === 'string' && token.length <= 4096 && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token), 'FILE_CANARY_AUTH');
   const deadline = AbortSignal.timeout(45_000);
   const email = `hc-ui-update-${fixtureId}@example.test`;

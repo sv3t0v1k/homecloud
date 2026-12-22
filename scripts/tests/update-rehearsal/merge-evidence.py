@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read only the two approved GitHub pull requests; no API/token/listing/publisher."""
+"""Read closed TEST merge evidence and an exact pinned official RELEASE; no writes or tokens."""
 import json
 import re
 import ssl
@@ -23,6 +23,12 @@ A_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9'
 B_TREE = 'a98170e9c2c55a455d43001058239685effcd3f9'
 PUBLISHED_B = '0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd'
 PUBLISHED_B_MANIFEST = '103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'
+RELEASE_INTENT = 'guest-release-ui'
+RELEASE_MODE = 'release-ui'
+RELEASE_BASELINE_TAG = 'v1.0.6'
+RELEASE_BASELINE_MANIFEST = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe'
+# Review and pin the actual signed RELEASE draft. No input, env, ref or alias may fill this.
+RELEASE_TARGET = None
 OBSERVE_INTENT = 'guest-observe-b'
 OBSERVE_MODE = 'observe-published-b'
 HISTORICAL_INSTALL_INTENT = 'guest-install-b'
@@ -57,7 +63,7 @@ UPDATE_UI_PHASES = frozenset((
     'observe_published_b', 'candidate_and_queue', 'file_canary_source', 'confirm_once',
     'await_host_terminal', 'fresh_browser_after_update', 'file_canary_target', 'complete', 'post_install_evidence',
 ))
-POST_INSTALL_EVIDENCE_CODES = frozenset(('FINAL_SIGNED_PROBE','FINAL_SIGNED_RECEIPT','FINAL_SIGNED_CATALOGUE'))
+POST_INSTALL_EVIDENCE_CODES = frozenset(('FINAL_SIGNED_PROBE','FINAL_SIGNED_RECEIPT','FINAL_SIGNED_CATALOGUE','FINAL_LOOPBACK_BIND'))
 UPDATE_UI_CODES = frozenset((
     'INVALID_PLAN', 'INVALID_ORIGIN', 'INVALID_BASELINE', 'INVALID_TARGET',
     'INVALID_SOURCE_PROOF', 'SOURCE_PROOF_UNAVAILABLE', 'SOURCE_TREE_MISMATCH',
@@ -67,7 +73,7 @@ UPDATE_UI_CODES = frozenset((
     'NO_VERIFIED_CANDIDATE', 'QUEUE_NOT_IDLE', 'JOB_UNAVAILABLE', 'HOST_REFUSED_UPDATE',
     'TERMINAL_NOT_PROVEN', 'REQUEST_NOT_QUEUED', 'UNEXPECTED_SUBMISSION',
     'UNEXPECTED_HTTP_STATUS', 'INVALID_API_RESPONSE', 'RUNNER_ERROR', 'OTHER',
-    'NOT_HISTORICAL_INSTALL_FIXTURE', 'FILE_CANARY_SOURCE_FAILED', 'FILE_CANARY_TARGET_FAILED',
+    'NOT_HISTORICAL_INSTALL_FIXTURE', 'NOT_RELEASE_INSTALL_FIXTURE', 'FILE_CANARY_SOURCE_FAILED', 'FILE_CANARY_TARGET_FAILED',
     'LAST_WORKER_VALIDATION', 'LAST_WORKER_RUNNING',
 )) | POST_INSTALL_EVIDENCE_CODES
 PULLS = {
@@ -134,6 +140,41 @@ def no_duplicates(pairs):
         require(key not in x, 'duplicate GitHub evidence field')
         x[key] = value
     return x
+
+
+def approved_release_target():
+    target = RELEASE_TARGET
+    require(type(target) is dict and set(target) == {'tag','commit','manifest','tag_object'},
+            'signed RELEASE target is not pinned')
+    tag = target['tag']
+    version = re.fullmatch(r'v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})', tag) if type(tag) is str else None
+    require(version is not None and tuple(map(int,version.groups())) > (1,0,6)
+            and sha(target['commit']) and target['commit'] not in (PUBLIC,PUBLISHED_A,PUBLISHED_B,'0'*40)
+            and sha(target['tag_object']) and target['tag_object'] not in (target['commit'],'0'*40)
+            and type(target['manifest']) is str and re.fullmatch(r'[a-f0-9]{64}',target['manifest'])
+            and target['manifest'] not in (RELEASE_BASELINE_MANIFEST,PUBLISHED_A_MANIFEST,PUBLISHED_B_MANIFEST,'0'*64),
+            'invalid stable RELEASE target pins')
+    return dict(target)
+
+
+def verify_official_release_target(bootstrap_path):
+    target = approved_release_target()
+    code = "import runpy,sys\n" + "\n".join((
+        "m=runpy.run_path(sys.argv[1])",
+        "tag,commit,manifest,tag_object=sys.argv[2:]",
+        "entry=m['catalogue_entry'](channel='release')",
+        "if (entry.get('tag'),entry.get('manifestSha256'))!=(tag,manifest): raise SystemExit(2)",
+        "root=m['RELEASES']+tag+'/'",
+        "fetch=m['real_fetch']",
+        "lock,_=m['verify_release_lock'](fetch(root+'release-lock.json'),fetch(root+'release-lock.json.sig'),tag)",
+        "if (lock['commit'],lock['manifest_sha256'],lock['tag_object'])!=(commit,manifest,tag_object): raise SystemExit(2)",
+    ))
+    subprocess.run(['/usr/bin/python3','-I','-B','-c',code,str(bootstrap_path),
+                    *(target[key] for key in ('tag','commit','manifest','tag_object'))],
+                   env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C'},
+                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                   stderr=subprocess.PIPE,timeout=150)
+    return target
 
 
 def approved_pull(role):
