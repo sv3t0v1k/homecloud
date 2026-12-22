@@ -150,3 +150,5 @@ jobs:
           retention-days: 30
 
 # Повторная квалификация всех пяти образов с исправлениями Alpine.
+
+# SEC-03 requalification: BusyBox 1.37.0-r35 (CVE-2026-124747).
