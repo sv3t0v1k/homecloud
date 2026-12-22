@@ -2,6 +2,7 @@
 """Ordinary restore scoped reconciliation and delivery quarantine."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -64,15 +65,52 @@ class OrdinaryReconcile(unittest.TestCase):
             reconcile.quarantine_ordinary_restore(self.snapshot,**self.args())
         self.run.assert_not_called()
 
+    def test_successful_ordinary_reconciliation_leaves_stdout_for_one_receipt(self):
+        self.run.side_effect=[subprocess.CompletedProcess([],0,x,'') for x in
+                              ('synthetic-object|12|99','','0','0','27','1','1')]
+        receipt={'format':'homecloud-ordinary-archive-restore-v1','restored':True}
+        with (
+            patch.object(reconcile,'list_storage_files',return_value={'synthetic-object':12}),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()) as report,
+        ):
+            reconcile.reconcile_ordinary_restore(self.snapshot,**self.args())
+            # The signed writer prints the receipt in the same process, and the
+            # parent requires its entire stdout to be a single JSON document.
+            print(json.dumps(receipt,sort_keys=True))
+        self.assertEqual(json.loads(output.getvalue()),receipt)
+        self.assertIn('RECONCILE_STATUS: OK',report.getvalue())
+        self.assertNotIn('synthetic-object',report.getvalue())
+
     def test_reconciliation_redacts_and_detects_critical(self):
         self.run.side_effect=[subprocess.CompletedProcess([],0,x,'') for x in
                               ('private-name|12|99','','0','0','27','1','1')]
-        with patch.object(reconcile,'list_storage_files',return_value={}),contextlib.redirect_stdout(io.StringIO()) as output:
+        with (
+            patch.object(reconcile,'list_storage_files',return_value={}),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()) as report,
+        ):
             with self.assertRaises(host.StorageError):
                 reconcile.reconcile_ordinary_restore(self.snapshot,**self.args())
-        self.assertNotIn('private-name',output.getvalue())
-        self.assertNotIn('user 99',output.getvalue())
+        self.assertEqual(output.getvalue(),'')
+        self.assertIn('RECONCILE_STATUS: CRITICAL',report.getvalue())
+        self.assertNotIn('private-name',report.getvalue())
+        self.assertNotIn('user 99',report.getvalue())
         self.assertGreaterEqual(self.inhibition.call_count,2)
+
+    def test_legacy_reconciliation_keeps_detailed_stdout_and_critical_status(self):
+        rows=iter(('synthetic-object|12|99','','0','0','27','1','1'))
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()) as report,
+        ):
+            self.assertEqual(reconcile.reconcile_snapshot(
+                self.snapshot,'fixture','fixture',self.snapshot['image_id'],
+                query=lambda *_:next(rows),enumerate_files=lambda *_:{},
+            ),1)
+        self.assertIn('DANGLING',output.getvalue())
+        self.assertIn('RECONCILE_STATUS: CRITICAL',output.getvalue())
+        self.assertEqual(report.getvalue(),'')
 
 
 
