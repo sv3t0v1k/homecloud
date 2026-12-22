@@ -1484,6 +1484,83 @@ def store_ordinary_source_receipt(directory, record):
             os.close(owner)
 
 
+
+def prepare_ordinary_replacement_bytes(offsite_fd, workspace_fd, target_fd, *,
+                                       approved_source_receipt, identity_file, revalidate_offsite,
+                                       revalidate_stage,revalidate_target,limits):
+    """Populate only an independently approved empty replacement; never enroll."""
+    from contextlib import ExitStack
+    from restore_storage import external_mount_id, restore_external_bytes
+
+    ordinary_source_receipt_bytes(approved_source_receipt,limits=limits)
+    ref = approved_source_receipt['ref']
+    offsite = external_payload_stage_guard(offsite_fd,revalidate_offsite)
+    local = external_payload_stage_guard(workspace_fd,revalidate_stage)
+    if not callable(revalidate_target):
+        raise ValueError('ordinary replacement authority required')
+    revalidate_target(target_fd)
+    target = os.fstat(target_fd)
+    mount = external_mount_id(target_fd)
+    roots = [(os.fstat(fd).st_dev,os.fstat(fd).st_ino) for fd in (offsite_fd,workspace_fd,target_fd)]
+    if (len(set(roots)) != 3 or not stat.S_ISDIR(target.st_mode)
+            or target.st_uid != os.geteuid() or target.st_mode & 0o022):
+        raise ValueError('ordinary replacement overlaps a protected extent')
+
+    def check_target(fd):
+        revalidate_target(fd)
+        observed = os.fstat(fd)
+        if (fd != target_fd or external_mount_id(fd) != mount
+                or (observed.st_dev,observed.st_ino,observed.st_uid,observed.st_gid,observed.st_mode) != (
+                    target.st_dev,target.st_ino,target.st_uid,target.st_gid,target.st_mode)):
+            raise ValueError('ordinary replacement root changed')
+
+    def require_empty():
+        check_target(target_fd)
+        with os.scandir(target_fd) as contents:
+            if next(contents,None) is not None:
+                raise ValueError('ordinary replacement must remain empty before writing')
+
+    require_empty()
+    workspace_root = Path('/proc/self/fd') / str(workspace_fd)
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            dir=workspace_root,prefix='.external-replacement-')))
+        stage_fd,stage_pin = open_ordinary_archive_file(
+            stack,workspace_fd,(tmp.name,),revalidate_root=revalidate_stage,terminal_directory=True,
+        )
+        cipher,cipher_pin = open_ordinary_archive_file(
+            stack,offsite_fd,('external-v1',ref['source_key'],ref['generation'],'source.age'),
+            revalidate_root=revalidate_offsite,
+        )
+        manifest = decrypt_external_generation(
+            cipher,stage_fd,expected_ref=ref,identity_file=identity_file,
+            revalidate_cipher=cipher_pin,revalidate_stage=stage_pin,limits=limits,
+        )
+        cipher_pin(cipher)
+        offsite()
+        local()
+        require_empty()
+        capacity = os.fstatvfs(target_fd)
+        if capacity.f_frsize <= 0 or capacity.f_bavail < 0 or capacity.f_favail < 0:
+            raise ValueError('ordinary replacement capacity unavailable')
+        needed = sum(1 if row['kind'] == 'directory' else
+                     (row['size'] + capacity.f_frsize - 1) // capacity.f_frsize
+                     for row in manifest['entries'])
+        if needed > capacity.f_bavail or len(manifest['entries']) > capacity.f_favail:
+            raise ValueError('ordinary replacement capacity insufficient before copy')
+
+        def guard(fd):
+            check_target(fd)
+            cipher_pin(cipher)
+
+        restore_external_bytes(stage_fd,target_fd,manifest,
+                               revalidate_stage=stage_pin,revalidate_target=guard,limits=limits)
+        guard(target_fd)
+    check_target(target_fd)
+    return {'enrolled':False,'source_generation':ref['generation'],
+            'restored_file_count':sum(row['kind'] == 'file' for row in manifest['entries'])}
+
+
 def export_ordinary_source_snapshot(environment, source_key):
     """Capture a separately approved offline source, not the live external tree."""
     from contextlib import ExitStack

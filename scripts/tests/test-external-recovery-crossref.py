@@ -246,6 +246,39 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(list(outgoing.iterdir()),[])
 
 
+
+    def test_operator_prepares_exact_new_target_without_export_or_any_enrollment(self):
+        external_root=private_dir(self.offsite,'external-v1')
+        source_root=private_dir(external_root,SOURCE_KEY)
+        approved=private_dir(source_root,EXTERNAL_GENERATION)
+        shutil.copy2(self.sidecar,approved/'source.age')
+        stage=private_dir(self.recovery,'replacement-workspace')
+        approved_ref={'format':'homecloud-ordinary-source-verification-v1',
+                      'channel':'test','project':PROJECT,'capture_manifest_sha256':'5'*64,
+                      'ref':self.expected_reference['sources'][0]}
+        def restore_selected(target_path):
+            with pinned(self.offsite,True) as (offsite_fd,offsite_pin),pinned(stage,True) as (ws,workspace_pin), \
+                 pinned(target_path,True) as (sink,sink_pin):
+                return backup.prepare_ordinary_replacement_bytes(offsite_fd,ws,sink,
+                    approved_source_receipt=approved_ref,identity_file=self.identity,
+                    revalidate_offsite=offsite_pin,revalidate_stage=workspace_pin,
+                    revalidate_target=sink_pin,limits=LIMITS,
+                )
+        occupied=private_dir(self.recovery,'already-has-data')
+        sentinel=occupied/'preserve'
+        sentinel.write_bytes(b'owner file unaffected')
+        with patch.object(backup.subprocess,'Popen',side_effect=AssertionError('unexpected age for occupied target')):
+            with self.assertRaises(FAILURES): restore_selected(occupied)
+        self.assertEqual(sentinel.read_bytes(),b'owner file unaffected')
+        result=restore_selected(self.replacement)
+        self.assertEqual(result['restored_file_count'],len(EXTERNAL_FILES))
+        self.assertEqual(result['source_generation'],EXTERNAL_GENERATION)
+        self.assertIs(result['enrolled'],False)
+        for name,value in EXTERNAL_FILES.items():
+            self.assertEqual((self.replacement/name).read_bytes(),value)
+        self.assertEqual(list(stage.iterdir()),[])
+
+
     def approved_record(self,expected=None):
         expected=self.expected_reference if expected is None else expected
         receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',
