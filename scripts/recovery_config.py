@@ -163,6 +163,7 @@ def load_config():
     env = os.environ.copy()
     path = env.get('HOMECLOUD_ENV_FILE')
     mode = env.get('HOMECLOUD_CONFIG_MODE', 'file')
+    require_legacy_recovery_intake(env)
     if mode == 'user-recovery-v1':
         if path:
             raise ConfigError('conflicting recovery configuration')
@@ -385,6 +386,11 @@ def read_manual_ssd_recovery_intent(environment, *, action=None, generation=None
     return intent
 
 
+def require_legacy_recovery_intake(environment):
+    if MANUAL_SSD_INTENT in environment:
+        raise ConfigError('manual SSD recovery requires the ordinary coordinator')
+
+
 def verified_user_recovery_root(environment=None):
     """Select user authority only after verifying the handoff."""
     if environment is None:
@@ -419,6 +425,7 @@ def verified_user_recovery_root(environment=None):
 
 
 def docker_command(*args):
+    require_legacy_recovery_intake(os.environ)
     root = verified_user_recovery_root()
 
     if root is not None:
@@ -428,6 +435,7 @@ def docker_command(*args):
 
 
 def compose_command():
+    require_legacy_recovery_intake(os.environ)
     root = verified_user_recovery_root()
 
     if root is not None:
@@ -517,9 +525,14 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
     import recovery_storage as storage
 
     try:
+        manual = read_manual_ssd_recovery_intent(environment)
         runtime, manifest = storage.verify_user_recovery_identity(
             environment, include_manifest=True,
         )
+        if manual is not None and (runtime.get('UPDATE_CHANNEL'), runtime.get('COMPOSE_PROJECT_NAME'),
+                                   manifest.get('manifest_sha256')) != (
+                manual['channel'], manual['project'], manual['manifest_sha256']):
+            raise ConfigError('manual SSD recovery differs from the signed installed identity')
         root = storage.user_recovery_runtime_root(environment)
         config_dir = storage.RELEASE_MAINTENANCE_ROOT.parent
         if str(config_dir / 'runtime.env') != USER_RUNTIME_ENV:
@@ -553,6 +566,9 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 or inventory['ssd']['data'] != runtime['SSD_DB_DIR']
                 or inventory['hdd']['data'] != runtime['HDD_STORAGE_DIR']):
             raise ConfigError('SSD recovery inventory/runtime mismatch')
+
+        if manual is not None and contract != manual['upload_contract']:
+            raise ConfigError('manual SSD recovery differs from the qualified upload receipt')
 
         if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment:
             handoff = environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT']
@@ -607,8 +623,12 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
         external_key = 'HOMECLOUD_RECOVERY_EXTERNAL_COMPOSE_SHA256'
         authority_key = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
         fixed_path = config_dir / 'external-libraries.compose.json'
-        if (external_key in environment or authority_key in environment or os.path.lexists(fixed_path)
-                or os.path.lexists(config_dir / 'external-libraries.json')):
+        expected_external = manual['external'] if manual is not None else None
+        profile_present = (os.path.lexists(fixed_path) or os.path.lexists(config_dir / 'external-libraries.json'))
+        if manual is not None and profile_present and expected_external is None:
+            raise ConfigError('manual SSD recovery omits the locally enrolled external library')
+        if (expected_external is not None or external_key in environment or authority_key in environment
+                or profile_present):
             qualify_external = worker.get('qualified_external_compose')
             if not callable(qualify_external) or contract['mode'] != 'on':
                 raise ConfigError('signed recovery lacks external library support')
@@ -616,11 +636,16 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 external = qualify_external(config, manifest)
             except worker['Refusal']:
                 raise ConfigError('external library recovery mount qualification refused') from None
+            expected_overlay = (expected_external['overlay_sha256'] if manual is not None
+                                else environment.get(external_key))
+            expected_authority = (expected_external['authority_sha256'] if manual is not None
+                                  else environment.get(authority_key))
             if (external is None or external['path'] != str(fixed_path)
-                    or external['sha256'] != environment.get(external_key)
-                    or external.get('authority_sha256') != environment.get(authority_key)
+                    or external['sha256'] != expected_overlay
+                    or external.get('authority_sha256') != expected_authority
                     or external['ssd'] != contract):
-                raise ConfigError('external library checkpoint handoff differs from signed authority')
+                raise ConfigError('external library handoff differs from signed authority' if manual is not None
+                                  else 'external library checkpoint handoff differs from signed authority')
             argv.extend(('-f', str(fixed_path)))
 
         # Re-read local authority after the signed Compose files and the plan
@@ -652,6 +677,10 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 plan['external_authority_sha256'] = external['authority_sha256']
         if verify_physical:
             plan['upload_physical'] = physical
+        if manual is not None:
+            if read_manual_ssd_recovery_intent(environment) != manual:
+                raise ConfigError('manual SSD recovery handoff changed during qualification')
+            plan['manual_ssd_intent'] = manual
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
         if isinstance(error, ConfigError):
@@ -767,6 +796,7 @@ def load_user_backup_config(environment):
     """
     import recovery_storage as storage
 
+    require_legacy_recovery_intake(environment)
     runtime = storage.verify_user_recovery_identity(
         environment
     )
@@ -881,6 +911,7 @@ def load_user_update_checkpoint_config(environment):
     """Resolve local capture only under both verified worker locks."""
     import recovery_storage as storage
 
+    require_legacy_recovery_intake(environment)
     runtime = storage.verify_user_recovery_identity(environment)
     root = storage.user_recovery_runtime_root(environment)
     user_compose_command(root)

@@ -666,6 +666,84 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
                 self.physical_plan()
 
 
+    def _manual_handoff(self, channel='release', external=True):
+        import json
+        self.set_mode(True)
+        self.runtime.update(UPDATE_CHANNEL=channel, COMPOSE_PROJECT_NAME='hc-recovery')
+        self.env.update(HOMECLOUD_CONFIG_MODE='user-recovery-v1',
+                        HOMECLOUD_RECOVERY_PROJECT='hc-recovery',
+                        HOMECLOUD_RECOVERY_MANIFEST_SHA256=self.manifest['manifest_sha256'])
+        binding = {
+            'path': str(self.directory/'external-libraries.compose.json'),
+            'ssd': self.receipt.return_value, 'sha256': '1' * 64, 'authority_sha256': '2' * 64,
+        } if external else None
+        self.worker['qualified_external_compose'] = Mock(return_value=binding)
+        manual = {
+            'format': 'homecloud-manual-ssd-recovery-v1', 'action': 'admission',
+            'channel': channel, 'generation': None, 'project': self.runtime['COMPOSE_PROJECT_NAME'],
+            'runtime_sha256': self.env['HOMECLOUD_RECOVERY_RUNTIME_SHA256'],
+            'manifest_sha256': self.manifest['manifest_sha256'],
+            'upload_contract': self.receipt.return_value.copy(),
+            'external': {'overlay_sha256':binding['sha256'], 'authority_sha256':binding['authority_sha256']}
+                        if external else None,
+        }
+        def put(value):
+            self.env['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'] = json.dumps(value,sort_keys=True,separators=(',',':'))
+        put(manual)
+        return manual, binding, put
+
+    def test_manual_plan_binds_real_signed_channel_ssd_and_external_authority_without_checkpoint(self):
+        for channel in ('release','test'):
+            with self.subTest(channel=channel):
+                manual, binding, _ = self._manual_handoff(channel)
+                plan = self.plan()
+                self.assertEqual(plan['manual_ssd_intent'],manual)
+                self.assertEqual(plan['external_authority_sha256'],binding['authority_sha256'])
+                self.assertEqual(plan['compose_argv'][-4:],
+                                 ['-f',self.receipt.return_value['override'],'-f',binding['path']])
+                self.assertNotIn('HOMECLOUD_UPDATE_CHECKPOINT_DIR',self.env)
+        self.install_preflight_fixture()
+        with patch.object(self.storage,'qualify_upload_physical',return_value={'identity':'exact'}) as physical:
+            self.assertEqual(self.physical_plan()['upload_physical'],{'identity':'exact'})
+            physical.assert_called_once()
+
+    def test_manual_plan_refuses_claimed_extra_stale_missing_or_changed_authority(self):
+        manual, binding, put = self._manual_handoff()
+        for changed in (
+            dict(manual, channel='test'),
+            dict(manual, upload_contract=dict(manual['upload_contract'],gate_sha256='a'*64)),
+            dict(manual, external=dict(manual['external'],authority_sha256='a'*64)),
+            dict(manual, external=dict(manual['external'],overlay_sha256='a'*64)),
+        ):
+            put(changed)
+            with self.subTest(changed=changed), self.assertRaises(ConfigError):
+                self.plan()
+        put(manual)
+        self.worker['qualified_external_compose'].return_value=None
+        with self.assertRaises(ConfigError):
+            self.plan()
+        self.worker['qualified_external_compose'].side_effect=[binding,dict(binding,authority_sha256='f'*64)]
+        with self.assertRaises(ConfigError):
+            self.plan()
+        manual, _, put=self._manual_handoff(external=False)
+        self.worker['qualified_external_compose'].return_value=binding
+        with patch.object(self.config.os.path,'lexists',return_value=True),self.assertRaises(ConfigError):
+            self.plan()
+
+    def test_manual_plan_without_external_still_requires_on_and_has_no_legacy_execution_fallback(self):
+        manual, _, _=self._manual_handoff(external=False)
+        plan=self.plan()
+        self.assertEqual(plan['manual_ssd_intent'],manual)
+        self.assertNotIn('external_override',plan)
+        with patch.dict(os.environ,self.env,clear=True):
+            with self.assertRaisesRegex(ConfigError,'manual SSD .* coordinator'):
+                self.config.load_config()
+            with self.assertRaisesRegex(ConfigError,'manual SSD .* coordinator'):
+                self.config.compose_command()
+        self.set_mode(False)
+        with self.assertRaises(ConfigError):
+            self.plan()
+
     def _checkpoint_handoff(self):
         import json
         self.set_mode(True)
