@@ -143,6 +143,7 @@ class EncryptedCrossReference(unittest.TestCase):
             backup.write_application_members(archive,members,reference=self.expected_reference)
         generation=private_dir(self.local,APP_GENERATION)
         age('-R',self.recipients,'-o',generation/'backup.age',bundle)
+        (generation/'backup.age').chmod(0o600)
         self.app_receipt={'format':1,'generation':APP_GENERATION,'created_at':'2026-12-22T12:34:56Z',
                           'sha256':sha(generation/'backup.age'),'size':(generation/'backup.age').stat().st_size}
         (generation/'manifest.json').write_text(json.dumps(self.app_receipt,sort_keys=True))
@@ -163,19 +164,23 @@ class EncryptedCrossReference(unittest.TestCase):
             workspace=Path(tmp)
             stage=private_dir(workspace,'flat')
             application=private_dir(workspace,'application')
-            # First verify actual ciphertext and the independently retained
-            # application receipt; stage bounded app members only after age
-            # returns success. A private seekable app package is fixture-only.
-            self.assertEqual(backup.verify(self.offsite/APP_GENERATION),self.app_receipt)
-            bundle=workspace/'application.tar'
-            age('-d','-i',self.identity,'-o',bundle,self.offsite/APP_GENERATION/'backup.age')
-            with tarfile.open(bundle,'r:') as archive:
-                backup.extract_application_members(archive,application,expected=expected)
+            # The root-held receipt and cipher FD must agree before the
+            # application verifier runs, independent of offsite manifest.json.
+            receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',
+                          'capture_manifest_sha256':'5'*64,
+                          'application_cipher':{key:self.app_receipt[key] for key in ('sha256','size')},
+                          'reference':expected}
+            receipt=backup.parse_ordinary_verification_receipt(
+                json.dumps(receipt_data,sort_keys=True,separators=(',',':')).encode()+b'\n',
+                channel='test',project=PROJECT,generation=APP_GENERATION,
+                expected_source_authorities={SOURCE_KEY:SOURCE_AUTHORITY})
+            with pinned(self.offsite/APP_GENERATION/'backup.age',False) as (app_fd,app_pin), \
+                 pinned(application,True) as (app_stage_fd,app_stage_pin):
+                self.assertEqual(backup.decrypt_ordinary_application_archive(app_fd,app_stage_fd,
+                    approved_receipt=receipt,identity_file=self.identity,
+                    revalidate_cipher=app_pin,revalidate_stage=app_stage_pin),len(self.expected_application_bytes))
             self.assertEqual({p.name:p.read_bytes() for p in application.iterdir()},
                              self.expected_application_bytes)
-            with tarfile.open(bundle,'r:') as archive:
-                self.assertEqual(set(archive.getnames()),set(self.expected_application_bytes)|{backup.APP_EXTERNAL_REFERENCE_MEMBER})
-            bundle.unlink()
             self.assertEqual(len(expected['sources']),1)
             with pinned(self.sidecar,False) as (sidecar_fd,sidecar_pin),pinned(stage,True) as (stage_fd,stage_pin):
                 manifest=backup.decrypt_external_generation(sidecar_fd,stage_fd,
@@ -197,6 +202,18 @@ class EncryptedCrossReference(unittest.TestCase):
             self.assertEqual(sha(path),hashlib.sha256(EXTERNAL_FILES[name]).hexdigest())
             self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
         self.assertFalse(self.original.exists())
+
+    def test_matching_untrusted_manifest_does_not_authorize_replaced_application_cipher(self):
+        cipher=self.offsite/APP_GENERATION/'backup.age'
+        body=bytearray(cipher.read_bytes())
+        body[-11]^=1
+        cipher.write_bytes(body)
+        untrusted={**self.app_receipt,'sha256':sha(cipher)}
+        (cipher.parent/'manifest.json').write_text(json.dumps(untrusted))
+        self.assertEqual(backup.verify(cipher.parent),untrusted)
+        with patch.object(backup.subprocess,'Popen',side_effect=AssertionError('unexpected age')):
+            with self.assertRaises(FAILURES): self.recover()
+        self.assertEqual(list(self.replacement.iterdir()),[])
 
     def test_wrong_or_missing_app_reference_never_reaches_replacement(self):
         wrong=deepcopy(self.expected_reference)

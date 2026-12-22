@@ -242,8 +242,11 @@ def extract_application_members(archive, destination, *, expected):
             if source.read(APP_EXTERNAL_REFERENCE_MAX + 1) != raw_expected:
                 raise ValueError('application external references differ')
     for member in payload:
-        with archive.extractfile(member) as source, (destination / member.name).open('xb') as target:
-            shutil.copyfileobj(source, target)
+        with archive.extractfile(member) as source:
+            fd = os.open(destination / member.name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, 'wb') as target:
+                shutil.copyfileobj(source, target)
 
 
 def external_payload_require(ok):
@@ -625,6 +628,197 @@ def decrypt_external_generation(cipher_fd, target_stage_fd, *, expected_ref, ide
             )
         finally:
             _external_age_close(process)
+    finally:
+        os.lseek(cipher_fd,offset,os.SEEK_SET)
+
+
+
+ORDINARY_VERIFICATION_FORMAT = 'homecloud-ordinary-recovery-verification-v1'
+ORDINARY_VERIFICATION_MAX = 256 * 1024
+ORDINARY_GENERATION = re.compile(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}')
+ORDINARY_APP_CIPHER_MAX = 32 * 1024**4
+ORDINARY_SOURCE_FIELDS = ('key', 'filesystemUuid', 'filesystemRoot', 'filesystemType', 'inode', 'birthtimeNs')
+
+
+def ordinary_external_source_authority(entry, *, qualify_identity):
+    """Stable original-source evidence, never authority over a read/write path."""
+    if type(entry) is not dict or not callable(qualify_identity):
+        raise ValueError('ordinary external source identity unavailable')
+    try:
+        stable = {key:entry[key] for key in ORDINARY_SOURCE_FIELDS}
+        if qualify_identity(stable.copy(), library=True) != stable:
+            raise ValueError('ordinary external source identity differs from approval')
+    except (KeyError, TypeError):
+        raise ValueError('ordinary external source identity unavailable') from None
+    data = json.dumps(stable,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_ordinary_verification_receipt(raw, *, channel, project, generation, expected_source_authorities):
+    """Parse separately trusted operator-held evidence, never offsite claims.
+
+    age authenticates ciphertext integrity but encrypting to a known recipient
+    does not establish who captured a source. The root-owned expected receipt
+    binds application ciphertext and selected original source sidecars.
+    """
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    if (type(raw) is not bytes or not 1 <= len(raw) <= ORDINARY_VERIFICATION_MAX
+            or type(generation) is not str or not ORDINARY_GENERATION.fullmatch(generation)
+            or channel not in ('release','test') or type(project) is not str
+            or not re.fullmatch(r'[a-z][a-z0-9-]{1,30}',project)
+            or type(expected_source_authorities) is not dict or len(expected_source_authorities) > 16
+            or not all(type(name) is str and EXTERNAL_PAYLOAD_KEY.fullmatch(name)
+                       and type(value) is str and EXTERNAL_PAYLOAD_HASH.fullmatch(value)
+                       for name,value in expected_source_authorities.items())):
+        raise ValueError('invalid ordinary verification scope')
+
+    def object_pairs(items):
+        fields = {}
+        for key,value in items:
+            if key in fields: raise ValueError('duplicate ordinary verification field')
+            fields[key] = value
+        return fields
+
+    try:
+        record = json.loads(raw.decode('ascii'),object_pairs_hook=object_pairs)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError('invalid ordinary verification receipt') from None
+    if (type(record) is not dict or set(record) != {
+            'format','channel','capture_manifest_sha256','application_cipher','reference'}
+            or record['format'] != ORDINARY_VERIFICATION_FORMAT or record['channel'] != channel
+            or type(record['capture_manifest_sha256']) is not str
+            or not EXTERNAL_PAYLOAD_HASH.fullmatch(record['capture_manifest_sha256'])):
+        raise ValueError('ordinary verification differs from signed scope')
+    cipher = record['application_cipher']
+    if (type(cipher) is not dict or set(cipher) != {'size','sha256'}
+            or type(cipher['size']) is not int or not 0 < cipher['size'] <= ORDINARY_APP_CIPHER_MAX
+            or type(cipher['sha256']) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(cipher['sha256'])):
+        raise ValueError('unverified ordinary application ciphertext identity')
+    ref = record['reference']
+    application_reference_bytes(ref)
+    if (ref['project'],ref['generation']) != (project,generation):
+        raise ValueError('ordinary application generation differs from approved selection')
+    observed = {}
+    for item in ref['sources']:
+        validate_external_age_ref(item,limits=EXTERNAL_BYTES_LIMITS)
+        if not ORDINARY_GENERATION.fullmatch(item['generation']):
+            raise ValueError('noncanonical ordinary source generation')
+        observed[item['source_key']] = item['source_authority']
+    if observed != expected_source_authorities:
+        raise ValueError('ordinary external sources differ from approved original scope')
+    if raw != json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n':
+        raise ValueError('noncanonical ordinary verification receipt')
+    return record
+
+
+def load_ordinary_verification_receipt(environment, *, action, generation, expected_source_authorities):
+    """Accept an exact private receipt selected under both signed recovery locks."""
+    from recovery_config import read_manual_ssd_recovery_intent
+    import recovery_storage as storage
+
+    if (action not in ('validate','restore') or type(generation) is not str
+            or not ORDINARY_GENERATION.fullmatch(generation)):
+        raise ValueError('explicit ordinary restore or validation receipt selection required')
+    intent = read_manual_ssd_recovery_intent(environment,action=action,generation=generation)
+    try:
+        runtime, manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+        if (intent['action'],intent['generation'],intent['channel'],intent['project'],intent['manifest_sha256']) != (
+                action,generation,runtime['UPDATE_CHANNEL'],runtime['COMPOSE_PROJECT_NAME'],manifest['manifest_sha256']):
+            raise ValueError('ordinary receipt authority differs from signed installation')
+        location = storage.RELEASE_MAINTENANCE_ROOT.parent / 'recovery-verified'
+        storage.qualified_state_path(location)
+        path = location / (generation + '.json')
+
+        def read():
+            return storage.read_user_recovery_file(path,0o600,storage.BACKUP_STATE_GID,ORDINARY_VERIFICATION_MAX)
+
+        raw = read()
+        record = parse_ordinary_verification_receipt(
+            raw,channel=intent['channel'],project=intent['project'],generation=generation,
+            expected_source_authorities=expected_source_authorities,
+        )
+        if read() != raw:
+            raise ValueError('ordinary verification receipt changed')
+        if storage.verify_user_recovery_identity(environment,include_manifest=True) != (runtime,manifest):
+            raise ValueError('signed recovery identity changed during receipt validation')
+        storage.verify_user_recovery_locks(environment)
+        return record
+    except (OSError, KeyError, TypeError, storage.StorageError):
+        raise ValueError('ordinary verification receipt unavailable or unsafe') from None
+
+
+
+def decrypt_ordinary_application_archive(cipher_fd, app_stage_fd, *, approved_receipt,
+                                         identity_file, revalidate_cipher, revalidate_stage):
+    """Stage an independently selected app artifact; never restore a live target.
+
+    The caller obtained approved_receipt from the local operator-held intake
+    and retains the private staging scope. A failure leaves any file staged
+    after tar validation provisional, and must never admit restore.
+    """
+    from restore_storage import external_mount_id
+    if (type(approved_receipt) is not dict or approved_receipt.get('format') != ORDINARY_VERIFICATION_FORMAT
+            or not callable(revalidate_cipher) or cipher_fd == app_stage_fd):
+        raise ValueError('ordinary application archive authority refused')
+    expected = approved_receipt['reference']
+    application_reference_bytes(expected)
+    target = approved_receipt['application_cipher']
+    if (type(target) is not dict or set(target) != {'size','sha256'}
+            or type(target['size']) is not int or not 0 < target['size'] <= ORDINARY_APP_CIPHER_MAX
+            or type(target['sha256']) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(target['sha256'])):
+        raise ValueError('ordinary application ciphertext authority refused')
+
+    stage_check = external_payload_stage_guard(app_stage_fd,revalidate_stage)
+    revalidate_cipher(cipher_fd)
+    opened = os.fstat(cipher_fd)
+    if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+            or opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) not in (0o400,0o600)):
+        raise ValueError('ordinary application ciphertext is not a private regular file')
+    signature = external_payload_fd_signature(opened)
+    mount = external_mount_id(cipher_fd)
+
+    def check():
+        stage_check()
+        revalidate_cipher(cipher_fd)
+        if external_payload_fd_signature(os.fstat(cipher_fd)) != signature or external_mount_id(cipher_fd) != mount:
+            raise ValueError('ordinary application ciphertext identity changed')
+
+    check()
+    with os.scandir(app_stage_fd) as contents:
+        if next(contents,None) is not None:
+            raise ValueError('ordinary application staging must be empty')
+    if _external_age_file_hash(cipher_fd,check,target['size']) != (target['sha256'],target['size']):
+        raise ValueError('ordinary application ciphertext differs from independent verification')
+
+    stage_path = Path('/proc/self/fd') / str(app_stage_fd)
+    offset = os.lseek(cipher_fd,0,os.SEEK_CUR)
+    try:
+        # App member validation requires seeking over the complete decrypted
+        # tar. Keep the transient archive unnamed in the already pinned scope.
+        with tempfile.TemporaryFile(dir=stage_path) as bundle:
+            os.lseek(cipher_fd,0,os.SEEK_SET)
+            check()
+            process = subprocess.Popen(['age','-d','-i',os.fspath(identity_file)],stdin=cipher_fd,
+                                       stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
+                                       start_new_session=True)
+            try:
+                read = _ExternalAgePipe(process.stdout,check).read
+                size = 0
+                while part := read(EXTERNAL_PAYLOAD_CHUNK):
+                    size += len(part)
+                    if size > target['size']:
+                        raise ValueError('ordinary application plaintext exceeds ciphertext extent')
+                    bundle.write(part)
+                _external_age_finish(process)
+                check()
+            finally:
+                _external_age_close(process)
+            bundle.seek(0)
+            with tarfile.open(fileobj=bundle,mode='r:') as archive:
+                extract_application_members(archive,stage_path,expected=expected)
+            check()
+        return 4
     finally:
         os.lseek(cipher_fd,offset,os.SEEK_SET)
 
