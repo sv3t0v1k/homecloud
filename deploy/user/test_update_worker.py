@@ -11441,7 +11441,7 @@ for line in sys.stdin:
 
 class ManualSSDAdmissionTests(unittest.TestCase):
     def exercise(self, channel='release', external=True, *, queued=False, late=False, browser_mode=False,
-                 digest_changed=False, installed_changed=False, probe_bad=False):
+                 digest_changed=False, installed_changed=False, probe_bad=False, action=None, signed_drift=False):
         from contextlib import ExitStack, nullcontext
         with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
             root = Path(work).resolve()
@@ -11488,6 +11488,24 @@ class ManualSSDAdmissionTests(unittest.TestCase):
                 mocks['qualified_external_compose'].side_effect=[approved,dict(approved,sha256='8'*64)]
             probe = fake('run_manual_ssd_recovery_admission_probe',return_value=probe_response,create=True)
             deps=object()
+            if action is not None:
+                generation = None if action == 'backup' else 'hc_20261222T010203Z_1234567890abcdef'
+                with worker.manual_ssd_recovery_window(deps, action=action, generation=generation) as window:
+                    intent = json.loads(window.environment['HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'])
+                    self.assertEqual((intent['action'], intent['generation']), (action, generation))
+                    self.assertEqual(window.descriptors, inherited)
+                    mocks['release_operation_locks'].assert_not_called()
+                    if signed_drift:
+                        mocks['verify_local_deployment'].return_value = (lock, b'different')
+                        with self.assertRaises(worker.Refusal):
+                            window.verify_readiness()
+                    else:
+                        window.verify_readiness()
+                with self.assertRaises(worker.Refusal):
+                    window.verify_readiness()
+                mocks['release_operation_locks'].assert_called_once_with(descriptors)
+                probe.assert_not_called()
+                return
             if queued or browser_mode or digest_changed or installed_changed or probe_bad or late:
                 with self.assertRaises(worker.Refusal):
                     worker.manual_ssd_recovery_admission(deps)
@@ -11517,6 +11535,21 @@ class ManualSSDAdmissionTests(unittest.TestCase):
                 mocks['acquire_operation_locks'].assert_not_called()
             else:
                 mocks['release_operation_locks'].assert_called_once_with(descriptors)
+
+    def test_typed_window_holds_both_locks_and_detects_signed_drift(self):
+        for action in ('backup', 'validate', 'restore'):
+            for drift in (False, True):
+                with self.subTest(action=action, drift=drift):
+                    self.exercise(action=action, signed_drift=drift)
+
+    def test_typed_window_refuses_stage_or_generation_mismatch_before_locks(self):
+        for action, generation in (('backup', 'hc_20261222T010203Z_1234567890abcdef'),
+                                   ('validate', None), ('restore', '../bad'), ('unknown', None)):
+            with self.subTest(action=action), mock.patch.object(worker, 'acquire_operation_locks') as locks:
+                with self.assertRaises(worker.Refusal):
+                    with worker.manual_ssd_recovery_window(object(), action=action, generation=generation):
+                        self.fail('unexpected admission')
+                locks.assert_not_called()
 
     def test_signed_release_and_test_same_fenced_read_only_paths(self):
         for channel in ('release','test'):

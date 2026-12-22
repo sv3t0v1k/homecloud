@@ -40,6 +40,7 @@ import urllib.error
 import ssl
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone, timedelta
+from typing import Callable, NamedTuple
 
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
 PUBLIC_KEY_PATH = Path('/etc/homecloud/release-public.b64')
@@ -10538,8 +10539,27 @@ def assert_idle_manual_ssd_recovery():
                 'unfinished update receipt prevents ordinary SSD recovery')
 
 
-def manual_ssd_recovery_admission(deps):
-    """Only a signed read-only probe; no drain, maintenance or archive writes."""
+class ManualSSDRecoveryWindow(NamedTuple):
+    identity: dict
+    external_profile: bool
+    environment: dict
+    descriptors: tuple
+    verify_readiness: Callable[[], None]
+
+
+@contextmanager
+def manual_ssd_recovery_window(deps, *, action, generation=None):
+    """Bind the intended action under both locks; no maintenance or mutation.
+
+    Only the pre-maintenance stage is supported. A stopped backend or a current
+    maintenance inhibitor is not authority for this readiness check.
+    """
+    require(type(action) is str and action in ('admission', 'backup', 'validate', 'restore'),
+            'invalid manual SSD recovery action')
+    require((generation is None if action in ('admission', 'backup') else
+             type(generation) is str
+             and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}', generation)),
+            'invalid generation for manual SSD recovery action')
     require(os.geteuid() == 0 and sys.platform == 'linux',
             'ordinary SSD recovery requires a root Linux host')
     require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
@@ -10568,34 +10588,58 @@ def manual_ssd_recovery_admission(deps):
         identity = {'channel': channel, 'project': project,
                     'deployment_commit': deployment['commit'], 'installed_commit': installed['commit'],
                     'manifest_sha256': installed['manifest_sha256']}
-        intent = {'format': 'homecloud-manual-ssd-recovery-v1', 'action': 'admission',
-                  'generation': None, 'channel': channel, 'project': project,
+        intent = {'format': 'homecloud-manual-ssd-recovery-v1', 'action': action,
+                  'generation': generation, 'channel': channel, 'project': project,
                   'manifest_sha256': installed['manifest_sha256'], 'runtime_sha256': runtime_hash,
                   'upload_contract': upload,
                   'external': {'overlay_sha256': external['sha256'],
                                'authority_sha256': external_authority_sha256(external)}
                               if external is not None else None}
+        opened = True
+
+        def verify_readiness():
+            require(opened, 'manual SSD recovery window is closed')
+            verify_ssd_rollback_locks(descriptors)
+            assert_idle_manual_ssd_recovery()
+            require(load_config() == config and load_public_key() == key
+                    and active_channel(config) == channel
+                    and verify_recovery_runtime(config, key, signed_updates=True) == (project, runtime_hash)
+                    and verify_local_deployment(config, deps, key) == (deployment, payload)
+                    and read_installed_lock() == (installed, installed_payload)
+                    and read_upload_lifecycle_contract(config, deployment) == upload
+                    and qualified_external_compose(config, deployment) == external
+                    and qualify_upload_runtime(config, deps, installed, project, expected_receipt=upload) == before,
+                    'ordinary SSD recovery authority changed during admission')
+            require_bound_runtime_launcher(config, deployment)
+            if action != 'admission':
+                check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
+
         with recovery_handoff_descriptors(descriptors) as inherited:
             environment = recovery_child_environment(
                 config, identity, runtime_hash, inherited, manual_intent=intent,
             )
-            observed = run_manual_ssd_recovery_admission_probe(environment, inherited)
-        expected = {'format': 'homecloud-manual-ssd-admission-v1',
-                    'channel': channel, 'manifest_sha256': installed['manifest_sha256'],
-                    'external_profile': external is not None}
-        require(type(observed) is dict and type(observed.get('external_profile')) is bool
-                and observed == expected, 'ordinary SSD recovery coordinator identity mismatch')
-        assert_idle_manual_ssd_recovery()
-        verify_ssd_rollback_locks(descriptors)
-        require(verify_recovery_runtime(config, key, signed_updates=True) == (project, runtime_hash)
-                and read_installed_lock() == (installed, installed_payload)
-                and read_upload_lifecycle_contract(config, deployment) == upload
-                and qualified_external_compose(config, deployment) == external
-                and qualify_upload_runtime(config, deps, installed, project, expected_receipt=upload) == before,
-                'ordinary SSD recovery authority changed during admission')
-        return {**identity, 'ssd_mode': 'on', 'external_profile': external is not None}
+            try:
+                yield ManualSSDRecoveryWindow(
+                    identity, external is not None, environment, inherited, verify_readiness,
+                )
+            finally:
+                opened = False
     finally:
         release_operation_locks(descriptors)
+
+
+def manual_ssd_recovery_admission(deps):
+    """Only a signed read-only probe; no drain, maintenance or archive writes."""
+    with manual_ssd_recovery_window(deps, action='admission') as window:
+        observed = run_manual_ssd_recovery_admission_probe(window.environment, window.descriptors)
+        expected = {'format': 'homecloud-manual-ssd-admission-v1',
+                    'channel': window.identity['channel'],
+                    'manifest_sha256': window.identity['manifest_sha256'],
+                    'external_profile': window.external_profile}
+        require(type(observed) is dict and type(observed.get('external_profile')) is bool
+                and observed == expected, 'ordinary SSD recovery coordinator identity mismatch')
+        window.verify_readiness()
+        return {**window.identity, 'ssd_mode': 'on', 'external_profile': window.external_profile}
 
 
 def recovery_admission(deps):
