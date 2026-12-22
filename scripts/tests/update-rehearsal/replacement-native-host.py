@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Boot only a fresh private KVM, then the same disposable OS without its old source."""
+import errno
 import hashlib
 import importlib.util
 import json
@@ -206,6 +207,48 @@ class QemuStderrTail:
             self.data += chunk
 
 
+KVM_ERRNO_NAMES = {
+    # Stable C-locale strerror strings; never use the original text as output.
+    b'No such file or directory': 'ENOENT',
+    b'Permission denied': 'EACCES',
+    b'Operation not permitted': 'EPERM',
+    b'No such device': 'ENODEV',
+    b'No such device or address': 'ENXIO',
+    b'Device or resource busy': 'EBUSY',
+    b'Resource temporarily unavailable': 'EAGAIN',
+    b'Cannot allocate memory': 'ENOMEM',
+    b'Invalid argument': 'EINVAL',
+    b'Inappropriate ioctl for device': 'ENOTTY',
+    b'Input/output error': 'EIO',
+    b'Function not implemented': 'ENOSYS',
+    b'Operation not supported': 'EOPNOTSUPP',
+    b'No space left on device': 'ENOSPC',
+    b'Too many open files': 'EMFILE',
+    b'Too many open files in system': 'ENFILE',
+    b'Bad file descriptor': 'EBADF',
+    b'Interrupted system call': 'EINTR',
+}
+
+
+def kvm_init_category(message, preceding):
+    """Match QEMU's wrapper to the immediately preceding KVM init report."""
+    name = KVM_ERRNO_NAMES.get(message)
+    if name is None:
+        return 'KVM_INIT_UNKNOWN'
+    open_prefix = b'Could not access KVM kernel module: '
+    create_prefix = b'ioctl(KVM_CREATE_VM) failed: '
+    if preceding.startswith(open_prefix):
+        return 'KVM_DEVICE_OPEN_'+name if preceding == open_prefix+message else 'UNKNOWN'
+    if preceding.startswith(create_prefix):
+        number = str(getattr(errno,name)).encode('ascii')
+        return 'KVM_CREATE_VM_'+name if preceding == create_prefix+number+b' '+message else 'UNKNOWN'
+    if preceding == b'kvm version too old':
+        return 'KVM_API_VERSION_'+name
+    if preceding == b'kvm version not supported':
+        return 'KVM_API_VERSION_EINVAL' if name == 'EINVAL' else 'UNKNOWN'
+    return 'KVM_INIT_'+name
+
+
 def qemu_exit_category(tail, *, truncated=False):
     """Report one fixed matching category without forwarding QEMU text."""
     if not tail:
@@ -213,12 +256,18 @@ def qemu_exit_category(tail, *, truncated=False):
     if truncated:
         tail = tail.partition(b'\n')[2]  # Omit an untrusted, possibly partial line.
     prefix = b'qemu-system-x86_64: '
-    for line in reversed(tail.splitlines()):
+    kvm_prefix = b'failed to initialize kvm: '
+    lines = tail.splitlines()
+    for index in reversed(range(len(lines))):
+        line = lines[index]
         if not line.startswith(prefix):
             continue
         detail = line[len(prefix):]
-        if detail.startswith((b'failed to initialize kvm', b'invalid accelerator kvm')):
-            return 'KVM_INIT'
+        if detail == b'invalid accelerator kvm':
+            return 'KVM_ACCELERATOR_INVALID'
+        if detail.startswith(kvm_prefix):
+            preceding = lines[index-1].removeprefix(prefix) if index else b''
+            return kvm_init_category(detail[len(kvm_prefix):],preceding)
         if detail.startswith(b'-netdev '):
             return 'NETWORK_INIT'
         if detail.endswith((b'Failed to get "write" lock', b'Failed to get shared "write" lock')):
@@ -249,7 +298,7 @@ def boot(work, nonce, target, phase):
     # Do not log guest serial or QEMU stderr. Drain the latter locally into
     # a bounded in-memory tail while preserving the original exit/receipt gate.
     task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                          stderr=subprocess.PIPE,bufsize=0)
+                          stderr=subprocess.PIPE,bufsize=0,env={**os.environ,'LC_ALL':'C'})
     try:
         with task.stderr, selectors.DefaultSelector() as ready:
             diagnostics = QemuStderrTail(task.stderr.fileno())

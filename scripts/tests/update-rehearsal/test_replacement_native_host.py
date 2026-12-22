@@ -51,6 +51,7 @@ class Contract(unittest.TestCase):
             child.poll.side_effect = poll
             def start(_argv, *, stdin, stdout, stderr, **kwargs):
                 self.assertEqual(stderr,subprocess.PIPE)
+                self.assertTrue(kwargs.get('env',{}).get('LC_ALL') == 'C','QEMU diagnostics need a fixed locale')
                 if diagnostic:
                     sink.write(diagnostic)
                 return child
@@ -114,8 +115,8 @@ class Contract(unittest.TestCase):
             (prefix+b'-device synthetic: Device or resource busy', 'RESOURCE_UNAVAILABLE'),
             (prefix+b'-device synthetic: Resource temporarily unavailable', 'RESOURCE_UNAVAILABLE'),
             (prefix+b"cannot set up guest memory 'pc.ram': Cannot allocate memory", 'MEMORY'),
-            (prefix+b'failed to initialize kvm: No such file or directory', 'KVM_INIT'),
-            (prefix+b'invalid accelerator kvm', 'KVM_INIT'),
+            (prefix+b'failed to initialize kvm: No such file or directory', 'KVM_INIT_ENOENT'),
+            (prefix+b'invalid accelerator kvm', 'KVM_ACCELERATOR_INVALID'),
             (prefix+b'-netdev user,id=out,restrict=bad: Invalid parameter', 'NETWORK_INIT'),
             (prefix+b'-drive file='+private+b': unrecognised disk failure', 'BLOCK_INIT'),
             (prefix+b'-device unknown: blocked', 'DEVICE_INIT'),
@@ -132,6 +133,42 @@ class Contract(unittest.TestCase):
                 self.assertNotIn(private.decode(),str(failure.exception)+output.getvalue())
                 self.assertEqual(output.getvalue(),'')
                 self.assertEqual(set(work.iterdir()),set())
+
+    def test_kvm_exact_init_step_and_errno_require_consistent_evidence(self):
+        wrapper=b'qemu-system-x86_64: failed to initialize kvm: '
+        for before, error, expected in (
+            (b'', b'Device or resource busy', 'KVM_INIT_EBUSY'),
+            (b'Could not access KVM kernel module: No such file or directory',
+             b'No such file or directory', 'KVM_DEVICE_OPEN_ENOENT'),
+            (b'Could not access KVM kernel module: Permission denied',
+             b'Permission denied', 'KVM_DEVICE_OPEN_EACCES'),
+            (b'Could not access KVM kernel module: Operation not permitted',
+             b'Operation not permitted', 'KVM_DEVICE_OPEN_EPERM'),
+            (b'ioctl(KVM_CREATE_VM) failed: 16 Device or resource busy',
+             b'Device or resource busy', 'KVM_CREATE_VM_EBUSY'),
+            (b'ioctl(KVM_CREATE_VM) failed: 12 Cannot allocate memory',
+             b'Cannot allocate memory', 'KVM_CREATE_VM_ENOMEM'),
+            (b'ioctl(KVM_CREATE_VM) failed: 11 Resource temporarily unavailable',
+             b'Resource temporarily unavailable', 'KVM_CREATE_VM_EAGAIN'),
+            (b'kvm version too old',
+             b'Inappropriate ioctl for device', 'KVM_API_VERSION_ENOTTY'),
+            (b'kvm version not supported', b'Invalid argument', 'KVM_API_VERSION_EINVAL'),
+            (b'kvm version not supported', b'Device or resource busy', 'UNKNOWN'),
+            (b'ioctl(KVM_CREATE_VM) failed: 13 Device or resource busy',
+             b'Device or resource busy', 'UNKNOWN'),
+            (b'ioctl(KVM_CREATE_VM) failed: 16 Permission denied',
+             b'Device or resource busy', 'UNKNOWN'),
+            (b'Could not access KVM kernel module: Permission denied',
+             b'Operation not permitted', 'UNKNOWN'),
+            (b'ioctl(KVM_CREATE_VM) failed: 16 Device or resource busy\nunrelated warning',
+             b'Device or resource busy', 'KVM_INIT_EBUSY'),
+            (b'', b'unclassified-test-secret', 'KVM_INIT_UNKNOWN'),
+        ):
+            with self.subTest(expected=expected):
+                rows=(before+b'\n' if before else b'')+wrapper+error+b'\n'
+                actual=host['qemu_exit_category'](rows)
+                self.assertEqual(actual,expected)
+                self.assertNotIn('unclassified-test-secret',actual)
 
     def test_qemu_classifier_ignores_partial_prefix_and_uses_closed_categories(self):
         lock=b'qemu-system-x86_64: -drive: Failed to get "write" lock\n'
