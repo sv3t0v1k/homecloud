@@ -13,7 +13,7 @@ COMPOSE_SHA256="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0
 diag_spec=importlib.util.spec_from_file_location("install_a_diagnostics",HERE/"install-a-diagnostics.py")
 diagnostics=importlib.util.module_from_spec(diag_spec);diag_spec.loader.exec_module(diagnostics)
 DIAGNOSTICS_PIN='ad79166e0cfd4b13800a514443ba738890a7c6d92ec32d69de7ad610f285ad99'
-MERGE_PIN='6086d2977e5932fa7d53ccfd18397065e68734288ab3091e244ca6feeb0ed8e8'
+MERGE_PIN='c2ec9b0e3b7618b3cafe6ad19f3d80081a847118812a2ac5d5376534c09c2c26'
 TOOL_PINS={
  "bootstrap.py":("deploy/user/bootstrap.py",host.BOOTSTRAP_PIN["bootstrap.py"]),
  "release-catalog.py":("deploy/user/release-catalog.py",host.BOOTSTRAP_PIN["release-catalog.py"]),

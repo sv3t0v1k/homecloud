@@ -34,7 +34,12 @@ APPROVED = {
         'commit': 'f05424e927726cdde366f95d5255c167cfa7ddc3',
         'manifest': 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468',
     },
-    'release': None,
+    'release': {
+        'channel': 'release',
+        'tag': 'v1.0.7',
+        'commit': '49fef12efbe8fd85328ef20402ca6393a6b4f600',
+        'manifest': 'a514a5c8576f129c018879f02a337193e071267f86fd33730b080ebd94b36ac2',
+    },
 }
 SIGNED_PRODUCT_FILES = (
     'deploy/user/update-worker.py','deploy/linux/preflight.py','deploy/linux/maintenance-inhibit.py',
