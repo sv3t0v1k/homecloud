@@ -13,7 +13,7 @@ need = fixture.need
 SYSTEMD = Path('/etc/systemd/system')
 UNIT = 'hc-fixture-replacement-private.service'
 ETC = Path('/etc/homecloud')
-MIXED = Path('/etc/hc-fixture-replacement-mixed.json')
+MIXED = second['MIXED']
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 PHASES = ('ARMED', 'FENCED', 'COPYING', 'VERIFIED_BYTES', 'MOVING',
           'VERIFIED_MOUNT', 'PUBLISHING')
