@@ -378,6 +378,79 @@ $quarantine$;
 """
 
 
+def ordinary_replacement_quarantine_sql(source_key, operation_id, *, old_source):
+    """Build the mutation for one retired physical source; caller holds the signed fence.
+
+    `old_source` is the approved historical source identity, not a probe of the
+    newly mounted disk. The operation label binds the returned statement to
+    its caller's journal receipt; this leaf does not create persistent state.
+    Execute under the controller's single transaction on the verified DB.
+    """
+    import hashlib
+
+    from recovery_config import _replacement_stable_source
+
+    if (type(source_key) is not str or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', source_key) is None
+            or type(operation_id) is not str or re.fullmatch(r'[a-f0-9]{32}', operation_id) is None):
+        raise ConfigError('invalid replacement reconciliation scope')
+    _replacement_stable_source(old_source, replacement=False)
+
+    # Keep the byte sequence identical to library-catalog.ts's JSON.stringify
+    # array. The logical key cannot by itself select any database library row.
+    identity = hashlib.sha256(json.dumps([
+        source_key, '/external-libraries/' + source_key,
+        old_source['filesystemUuid'], old_source['filesystemRoot'],
+        old_source['filesystemType'], old_source['inode'], old_source['birthtimeNs'],
+    ], ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+    # Only strictly validated hex enters SQL besides the constant statements.
+    return f"""
+-- HomeCloud replacement operation {operation_id}
+SET LOCAL search_path = pg_catalog;
+DO $replacement$
+DECLARE
+    retired_ids uuid[];
+BEGIN
+    SELECT ARRAY(
+        SELECT id FROM public.external_libraries
+        WHERE source_identity = '{identity}' ORDER BY id FOR UPDATE
+    ) INTO retired_ids;
+
+    IF EXISTS (
+        SELECT 1 FROM public.external_library_uploads
+        WHERE library_id = ANY(retired_ids)
+          AND state IN ('capturing', 'prepared', 'uncertain')
+    ) THEN
+        RAISE EXCEPTION 'Replacement source has unresolved external uploads';
+    END IF;
+
+    UPDATE public.external_libraries l
+    SET generation = NULL, revision = revision + 1
+    WHERE l.id = ANY(retired_ids)
+      AND (l.generation IS NOT NULL OR EXISTS (
+          SELECT 1 FROM public.external_library_acl a WHERE a.library_id = l.id
+      ));
+
+    DELETE FROM public.external_library_acl WHERE library_id = ANY(retired_ids);
+    UPDATE public.external_library_links SET revoked_at = clock_timestamp()
+    WHERE library_id = ANY(retired_ids) AND revoked_at IS NULL;
+
+    IF EXISTS (
+        SELECT 1 FROM public.external_libraries
+        WHERE id = ANY(retired_ids) AND generation IS NOT NULL
+    ) OR EXISTS (
+        SELECT 1 FROM public.external_library_acl WHERE library_id = ANY(retired_ids)
+    ) OR EXISTS (
+        SELECT 1 FROM public.external_library_links
+        WHERE library_id = ANY(retired_ids) AND revoked_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Replacement source quarantine refused';
+    END IF;
+END
+$replacement$;
+"""
+
+
 def _ordinary_restore_fence(snapshot, *, approved, ordinary_restore_binding,
                              verify_inhibition, db_container):
     """Bind operations to the process-local signed scope and exact owned receipt."""
