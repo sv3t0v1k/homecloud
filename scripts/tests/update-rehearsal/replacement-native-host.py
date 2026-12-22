@@ -28,9 +28,9 @@ need = fixture['need']
 APPROVED = {
     'test': {
         'channel': 'test',
-        'tag': 'test-5988e1caa64cd10fd3fab05d884608e07dfdfef1',
-        'commit': '5988e1caa64cd10fd3fab05d884608e07dfdfef1',
-        'manifest': 'a89b7086f85a47c7c172091950f6c0142069378ea0fe4c322e3389ed07c94115',
+        'tag': 'test-f05424e927726cdde366f95d5255c167cfa7ddc3',
+        'commit': 'f05424e927726cdde366f95d5255c167cfa7ddc3',
+        'manifest': 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468',
     },
     'release': None,
 }
