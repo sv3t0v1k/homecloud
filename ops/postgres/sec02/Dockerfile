@@ -24,9 +24,9 @@ RUN --network=none --mount=type=bind,source=libxml2-2.13.9-r5.apk,target=/tmp/li
 # Security floors on signed packages from the pinned base release branch.
 # Promotion requires scanning and signed provenance of the exact output digest.
 RUN apk add --no-cache --upgrade \
-    'busybox>=1.37.0-r34' \
-    'busybox-binsh>=1.37.0-r34' \
-    'ssl_client>=1.37.0-r34' \
+    'busybox>=1.37.0-r35' \
+    'busybox-binsh>=1.37.0-r35' \
+    'ssl_client>=1.37.0-r35' \
     'libcrypto3>=3.5.10-r0' \
     'libssl3>=3.5.10-r0' \
     'krb5-libs>=1.22.4-r0'
