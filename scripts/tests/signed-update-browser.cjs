@@ -31,6 +31,7 @@ const JOB = `${REQUEST}/current`;
 const CHECK = `${API}/updates`;
 const PROBE = '/usr/local/libexec/homecloud-ui-update-status';
 const MARKER = '/run/homecloud-ui-update-acceptance.json';
+const HISTORICAL_PERMIT = '/run/homecloud-ui-update-historical-install.json';
 const SHA = /^[a-f0-9]{40}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const TERMINAL_FAILURE = new Set(['STOP', 'MANUAL_RECOVERY_REQUIRED', 'VALIDATION_REQUIRED']);
@@ -73,11 +74,12 @@ async function fixtureBrowserArgs(plan, lookup = dns.lookup) {
 }
 
 function validatePlan(raw) {
-  requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof']), 'INVALID_PLAN');
-  const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null } = raw;
+  requireCheck(keys(raw, ['mode', 'origin', 'fixtureId', 'channel', 'baseline', 'target', 'timeoutSeconds', 'sourceProof', 'historicalInstall']), 'INVALID_PLAN');
+  const { mode, fixtureId, channel, baseline, target = null, timeoutSeconds = 600, sourceProof = null, historicalInstall = false } = raw;
   requireCheck(['observe', 'install'].includes(mode) && typeof fixtureId === 'string' && /^[a-f0-9]{12}$/.test(fixtureId) &&
     ['release', 'test'].includes(channel) && Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 900,
   'INVALID_PLAN');
+  requireCheck(typeof historicalInstall === 'boolean' && (!historicalInstall || (mode === 'install' && channel === 'test')), 'INVALID_PLAN');
   const origin = parseOrigin(raw.origin,mode,channel,fixtureId).origin;
   const identity = value => keys(value, ['version', 'commit', 'manifestSha256']) &&
     typeof value.commit === 'string' && SHA.test(value.commit) &&
@@ -95,7 +97,8 @@ function validatePlan(raw) {
       target.manifestSha256 !== BASE_RELEASE && (channel === 'test' ? target.version === `test-${target.commit}` :
         newerStable(target.version)), 'INVALID_TARGET');
   }
-  return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof };
+  if (historicalInstall) requireCheck(exactPublishedB(target), 'INVALID_TARGET');
+  return { mode, origin, fixtureId, channel, baseline, target, timeoutSeconds, sourceProof, historicalInstall };
 }
 
 function proofRepository(mode, target) {
@@ -198,6 +201,14 @@ function matchesLock(lock, id, channel) {
       : lock.format === 'homecloud-ci-candidate-v1' &&
         (lock.channel === undefined || lock.channel === 'release'));
 }
+function exactPublishedB(target) {
+  return target?.commit === PUBLISHED_B && target.version === 'test-' + PUBLISHED_B &&
+    target.manifestSha256 === PUBLISHED_B_MANIFEST;
+}
+function assertHistoricalReadiness(host, now) {
+  requireCheck(host.receipt === null, 'QUEUE_NOT_IDLE');
+  requireCheck(host.candidate.expiresAt * 1000 <= now + 305_000, 'WRONG_HOST_CANDIDATE');
+}
 function assertReady(plan, check, job, host, now = Date.now()) {
   assertSource(plan, check);
   requireCheck(check.status === 'available' && object(check.available), 'NO_VERIFIED_CANDIDATE');
@@ -209,14 +220,15 @@ function assertReady(plan, check, job, host, now = Date.now()) {
     candidate.installedManifestSha256 === plan.baseline.manifestSha256 && candidate.status === 'available' &&
     Number.isSafeInteger(candidate.expiresAt) && candidate.expiresAt * 1000 > now &&
     matchesOffer(candidate.available, plan.target), 'WRONG_HOST_CANDIDATE');
+  if (plan.historicalInstall) {
+    requireCheck(plan.mode === 'install' && plan.channel === 'test' && exactPublishedB(plan.target), 'INVALID_TARGET');
+    assertHistoricalReadiness(host, now);
+  }
 }
 function historicalOfferObserved(plan, check, job, host, now = Date.now()) {
-  requireCheck(plan.mode === 'observe' && plan.channel === 'test' &&
-    plan.target?.commit === PUBLISHED_B && plan.target.version === `test-${PUBLISHED_B}` &&
-    plan.target.manifestSha256 === PUBLISHED_B_MANIFEST, 'INVALID_TARGET');
+  requireCheck(plan.mode === 'observe' && plan.channel === 'test' && exactPublishedB(plan.target), 'INVALID_TARGET');
   assertReady(plan, check, job, host, now);
-  requireCheck(host.receipt === null, 'QUEUE_NOT_IDLE');
-  requireCheck(host.candidate.expiresAt * 1000 <= now + 305_000, 'WRONG_HOST_CANDIDATE');
+  assertHistoricalReadiness(host, now);
   return 'PUBLISHED_B_OBSERVED';
 }
 function matchesTerminal(plan, receipt, installed, startedAt, now = Date.now()) {
@@ -252,21 +264,40 @@ function submissionGateForPlan(plan) {
   return createSubmissionGate(plan.mode === 'install' ? plan.target?.manifestSha256 : null);
 }
 
-function requireLabHost(plan) {
-  requireCheck(process.platform === 'linux' && process.getuid() !== 0 &&
-    os.hostname() === `hc-ui-update-${plan.fixtureId}`, 'NOT_LAB_HOST');
-  const fd = fs.openSync(MARKER, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  let marker;
+function readFixtureMarker(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const st = fs.fstatSync(fd);
     requireCheck(st.isFile() && st.uid === 0 && st.gid === 0 && (st.mode & 0o7777) === 0o444 &&
       st.nlink === 1 && st.size > 0 && st.size <= 1024, 'NOT_LAB_HOST');
-    marker = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    return JSON.parse(fs.readFileSync(fd, 'utf8'));
   } finally { fs.closeSync(fd); }
+}
+
+function verifyHistoricalPermit(plan, permit, bootId) {
+  requireCheck(plan.historicalInstall === true && plan.mode === 'install' && plan.channel === 'test' &&
+    keys(permit, ['format','fixtureId','bootId','source','sourceId','target','targetId']) &&
+    permit.format === 'homecloud-ci-historical-install-v1' && permit.fixtureId === plan.fixtureId &&
+    permit.bootId === bootId && permit.source === TEST_BASELINE_COMMIT && permit.sourceId === TEST_BASELINE_MANIFEST &&
+    permit.target === PUBLISHED_B && permit.targetId === PUBLISHED_B_MANIFEST &&
+    plan.baseline?.commit === permit.source && plan.baseline?.manifestSha256 === permit.sourceId &&
+    exactPublishedB(plan.target), 'NOT_HISTORICAL_INSTALL_FIXTURE');
+}
+
+function requireLabHost(plan) {
+  requireCheck(process.platform === 'linux' && process.getuid() !== 0 &&
+    os.hostname() === 'hc-ui-update-' + plan.fixtureId, 'NOT_LAB_HOST');
+  const marker = readFixtureMarker(MARKER);
   const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
   requireCheck(keys(marker, ['format', 'fixtureId', 'bootId', 'origin']) &&
     marker.format === 'homecloud-ui-update-disposable-v1' && marker.fixtureId === plan.fixtureId &&
     marker.bootId === bootId && marker.origin === plan.origin, 'NOT_LAB_HOST');
+  if (plan.historicalInstall || (plan.mode === 'install' && fs.existsSync(HISTORICAL_PERMIT))) {
+    let permit;
+    try { permit = readFixtureMarker(HISTORICAL_PERMIT); }
+    catch { throw new AcceptanceError('NOT_HISTORICAL_INSTALL_FIXTURE'); }
+    verifyHistoricalPermit(plan, permit, bootId);
+  }
   const probe = fs.lstatSync(PROBE);
   requireCheck(probe.isFile() && !probe.isSymbolicLink() && probe.uid === 0 && probe.gid === 0 &&
     (probe.mode & 0o7777) === 0o755 && fs.realpathSync(PROBE) === PROBE, 'UNSAFE_HOST_PROBE');
@@ -390,6 +421,7 @@ async function main() {
     const plan = validatePlan(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
     report.channel = plan.channel;
     report.mode = plan.mode;
+    if (plan.historicalInstall) report.historicalInstall = true;
     const proof = verifySourceProof(plan);
     if (proof) report.verifiedSourceTrees = proof;
     if (plan.mode === 'install' || plan.channel === 'test') assertLabSource(plan);
@@ -459,10 +491,9 @@ async function main() {
     ]);
     report.submissions = gate.submissions;
     const queued = await envelope(post, 202);
-    requireCheck(queued.status === 'QUEUED' && queued.manifestSha256 === plan.target.manifestSha256 &&
-      gate.submissions === 1 && gate.violations === 0, 'REQUEST_NOT_QUEUED');
-
+    requireCheck(queued.status === 'QUEUED' && queued.manifestSha256 === plan.target.manifestSha256, 'REQUEST_NOT_QUEUED');
     report.queueAcknowledged = true;
+    requireCheck(gate.submissions === 1 && gate.violations === 0, 'UNEXPECTED_SUBMISSION');
     report.phase = 'await_host_terminal';
     let lastProbe = 0;
     await waitForValue(() => {
@@ -512,5 +543,5 @@ async function main() {
 
 module.exports = { BASE_COMMIT, BASE_RELEASE, validatePlan, assertSource, assertReady, matchesTerminal,
   createSubmissionGate, relayLocalResponse, verifySourceProof, parseCommitObject, gitCommitObject, assertLabSource, fixtureBrowserArgs,
-  historicalOfferObserved, submissionGateForPlan };
+  historicalOfferObserved, submissionGateForPlan, verifyHistoricalPermit };
 if (require.main === module) void main();

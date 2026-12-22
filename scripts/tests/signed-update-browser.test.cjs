@@ -277,3 +277,57 @@ test('already-published TEST observation cannot arm and binds the exact approved
   assert.throws(() => historicalOfferObserved(observe,state,{status:'NO_JOB'},{...host,receipt:{}},now));
   assert.throws(() => historicalOfferObserved(observe,state,{status:'NO_JOB'},{...host,candidate:{...host.candidate,expiresAt:Math.floor(now/1000)+500}},now));
 });
+
+test('historical install plan pins exact TEST pair and cannot arm any other offer', () => {
+  const { submissionGateForPlan } = require('./signed-update-browser.cjs');
+  const b = {version:'test-0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',commit:'0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',
+    manifestSha256:'103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'};
+  const published = { ...rehearsal, historicalInstall:true, target:b };
+  const accepted = validatePlan(published);
+  assert.equal(accepted.historicalInstall, true);
+  const gate = submissionGateForPlan(accepted);
+  const body = JSON.stringify({ manifestSha256:b.manifestSha256 });
+  assert.equal(gate.arm(),true);
+  assert.equal(gate.allow(body),true);
+  assert.equal(gate.allow(body),false);
+  assert.equal(gate.arm(),false);
+  assert.equal(gate.submissions,1);
+  fails(() => validatePlan({...published, target:rehearsal.target}),'INVALID_TARGET');
+  fails(() => validatePlan({...published, target:{...b,manifestSha256:'f'.repeat(64)}}),'INVALID_TARGET');
+  fails(() => validatePlan({...published, baseline:{...rehearsal.baseline,manifestSha256:'a'.repeat(64)}}),'INVALID_BASELINE');
+  fails(() => validatePlan({...published, mode:'observe'}),'INVALID_PLAN');
+  fails(() => validatePlan({...plan,historicalInstall:true}),'INVALID_PLAN');
+  assert.equal(submissionGateForPlan(validatePlan({...published,mode:'observe',historicalInstall:false})).arm(),false);
+});
+
+test('historical confirmation refuses a stale or competing native receipt even if the UI is idle', () => {
+  const b = {version:'test-0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',commit:'0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',
+    manifestSha256:'103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'};
+  const published = validatePlan({...rehearsal,historicalInstall:true,target:b});
+  const a=published.baseline;
+  const check={channel:'test',status:'available',installed:{version:a.version,gitSha:a.commit},
+    available:{version:b.version,gitSha:b.commit,manifestSha256:b.manifestSha256}};
+  const native={installed:{...lock(a),format:'homecloud-test-bundle-v1',channel:'test'},receipt:null,
+    candidate:{format:'homecloud-release-candidate-v1',channel:'test',installedManifestSha256:a.manifestSha256,
+      status:'available',available:check.available,expiresAt:Math.floor(now/1000)+60}};
+  assert.doesNotThrow(() => assertReady(published,check,{status:'NO_JOB'},native,now));
+  fails(() => assertReady(published,check,{status:'NO_JOB'},{...native,receipt:{}},now),'QUEUE_NOT_IDLE');
+  fails(() => assertReady(published,check,{status:'NO_JOB'},{...native,candidate:{...native.candidate,
+    expiresAt:Math.floor(now/1000)+400}},now),'WRONG_HOST_CANDIDATE');
+});
+
+test('historical boot permit cannot authorize another boot, wrong hashes or a generic install', () => {
+  const { verifyHistoricalPermit } = require('./signed-update-browser.cjs');
+  const b = {version:'test-0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',commit:'0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd',
+    manifestSha256:'103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'};
+  const published=validatePlan({...rehearsal,historicalInstall:true,target:b});
+  const boot='01234567-89ab-cdef-0123-456789abcdef';
+  const permit={format:'homecloud-ci-historical-install-v1',fixtureId:published.fixtureId,bootId:boot,
+    source:MERGE_A,sourceId:TEST_A_MANIFEST,target:b.commit,targetId:b.manifestSha256};
+  assert.doesNotThrow(() => verifyHistoricalPermit(published,permit,boot));
+  for (const changed of [{...permit,fixtureId:'a'.repeat(12)},{...permit,bootId:'invalid'},
+    {...permit,targetId:'a'.repeat(64)},{...permit,extra:true}]) {
+    fails(() => verifyHistoricalPermit(published,changed,boot),'NOT_HISTORICAL_INSTALL_FIXTURE');
+  }
+  fails(() => verifyHistoricalPermit({...published,historicalInstall:false},permit,boot),'NOT_HISTORICAL_INSTALL_FIXTURE');
+});
