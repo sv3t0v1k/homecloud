@@ -135,4 +135,41 @@ class OrdinaryRecoveryReceipt(unittest.TestCase):
                 identify(dict(entry,**{key:value}))
 
 
+
+    def test_source_reference_is_independent_and_existing_receipt_never_overwritten(self):
+        import os
+        import tempfile
+        from restore_storage import EXTERNAL_BYTES_LIMITS
+
+        ref=self.application_ref['sources'][0]
+        record={'format':'homecloud-ordinary-source-verification-v1',
+                'channel':'test','project':'hc-ordinary','capture_manifest_sha256':'5'*64,
+                'ref':ref}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary).resolve()
+            self.assertEqual(os.listdir(directory),[])
+            parsed=coordinator.parse_ordinary_source_receipt(
+                self.export(record),channel='test',project='hc-ordinary',source_key='photos',
+                generation=ref['generation'],source_authority='c'*64,limits=EXTERNAL_BYTES_LIMITS)
+            self.assertEqual(parsed,record)
+            coordinator.store_ordinary_source_receipt(directory,parsed)
+            saved=directory/(ref['generation']+'.json')
+            self.assertEqual(saved.read_bytes(),self.export(record))
+            self.assertEqual(saved.stat().st_nlink,1)
+            second={**record,'capture_manifest_sha256':'2'*64}
+            with self.assertRaises(FileExistsError): coordinator.store_ordinary_source_receipt(directory,second)
+            self.assertEqual(saved.read_bytes(),self.export(record))
+            for invalid in (
+                dict(record,project='foreign-project'),
+                dict(record,channel='release'),
+                dict(record,ref={**ref,'source_authority':'a'*64}),
+                dict(record,ref={**ref,'source_key':'elsewhere'}),
+                dict(record,ref={**ref,'generation':'hc_20261222T123456Z_'+'a'*16}),
+            ):
+                with self.assertRaises(ValueError):
+                    coordinator.parse_ordinary_source_receipt(
+                        self.export(invalid),channel='test',project='hc-ordinary',source_key='photos',
+                        generation=ref['generation'],source_authority='c'*64,limits=EXTERNAL_BYTES_LIMITS)
+
+
 if __name__=='__main__': unittest.main()

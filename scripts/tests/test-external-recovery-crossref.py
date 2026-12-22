@@ -215,6 +215,37 @@ class EncryptedCrossReference(unittest.TestCase):
         self.assertEqual(list(self.replacement.iterdir()),[])
 
 
+
+    def test_operator_source_backup_publishes_only_verified_new_separate_generation(self):
+        src=private_dir(self.recovery,'approved-snapshot-fixture')
+        (src/'selected.txt').write_bytes(b'independent source bytes')
+        outgoing=private_dir(self.recovery,'source-archive-workspace')
+        scope=private_dir(self.offsite,'external-v1')
+        scope=private_dir(scope,SOURCE_KEY)
+        def publish():
+            with pinned(src,True) as (source,source_check),pinned(self.offsite,True) as (remote,remote_check), \
+                 pinned(outgoing,True) as (stage,stage_check):
+                return backup.publish_ordinary_external_generation(
+                    source,remote,stage,source_key=SOURCE_KEY,source_authority=SOURCE_AUTHORITY,
+                    generation=EXTERNAL_GENERATION,recipients=self.recipients,identity_file=self.identity,
+                    revalidate_source=source_check,revalidate_offsite=remote_check,
+                    revalidate_stage=stage_check,limits=LIMITS,
+                )
+        reference=publish()
+        artifact=scope/EXTERNAL_GENERATION/'source.age'
+        self.assertEqual((reference['sha256'],reference['size']),(sha(artifact),artifact.stat().st_size))
+        self.assertEqual(reference['source_authority'],SOURCE_AUTHORITY)
+        approved=private_dir(self.recovery,'verified-published-source')
+        with pinned(artifact,False) as (cipher,cipher_pin),pinned(approved,True) as (flat,flat_pin):
+            manifest=backup.decrypt_external_generation(cipher,flat,expected_ref=reference,
+                identity_file=self.identity,revalidate_cipher=cipher_pin,revalidate_stage=flat_pin,limits=LIMITS)
+        self.assertEqual(len(manifest['entries']),1)
+        self.assertEqual(manifest['entries'][0]['path'],['selected.txt'])
+        with self.assertRaises(FileExistsError): publish()
+        self.assertEqual(sha(artifact),reference['sha256'])
+        self.assertEqual(list(outgoing.iterdir()),[])
+
+
     def approved_record(self,expected=None):
         expected=self.expected_reference if expected is None else expected
         receipt_data={'format':backup.ORDINARY_VERIFICATION_FORMAT,'channel':'test',

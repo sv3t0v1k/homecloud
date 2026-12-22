@@ -10762,6 +10762,45 @@ def ordinary_archive_validation(deps,generation):
     return qualify_ordinary_archive(deps,generation,validate_sql=True)
 
 
+
+def run_ordinary_source_export_probe(environment, descriptors, source_key):
+    root = Path(environment['HOMECLOUD_RECOVERY_ROOT'])
+    outcome = subprocess.run(
+        ['/usr/bin/python3','-B','-E','-s','-S',
+         str(root/'scripts/backup-production.py'),'export-ordinary-source',source_key],
+        cwd=str(root),env=environment,pass_fds=tuple(descriptors),
+        stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+        timeout=24*3600,check=False,
+    )
+    require(outcome.returncode == 0 and 1 <= len(outcome.stdout) <= 4096,
+            'ordinary encrypted source export refused')
+    try:
+        return json.loads(outcome.stdout,object_pairs_hook=unique_upload_json)
+    except (ValueError,UnicodeError,RecursionError):
+        raise Refusal('invalid ordinary source export receipt') from None
+
+
+def ordinary_source_export(deps, source_key):
+    """Encrypt approved snapshot bytes separately, never create an app backup."""
+    require(type(source_key) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',source_key),
+            'ordinary source export requires an explicit library key')
+    with manual_ssd_recovery_window(deps,action='backup') as window:
+        require(window.external_profile,'ordinary source export requires an enrolled source')
+        window.verify_readiness()
+        result = run_ordinary_source_export_probe(window.environment,window.descriptors,source_key)
+        expected = {'format':'homecloud-ordinary-source-export-v1','channel':window.identity['channel'],
+                    'manifest_sha256':window.identity['manifest_sha256'],
+                    'source_key':source_key,'offsite_verified':True}
+        require(type(result) is dict and set(result) == set(expected) | {'generation'}
+                and all(result.get(key) == value for key,value in expected.items())
+                and result.get('offsite_verified') is True
+                and type(result['generation']) is str
+                and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',result['generation']),
+                'ordinary source export receipt identity mismatch')
+        window.verify_readiness()
+        return result
+
+
 def recovery_admission(deps):
     """Read-only preflight; does not authorize a later operation."""
     if signed_ssd_lifecycle_channel() is not None:
@@ -10872,7 +10911,7 @@ def main(argv=None, deps=None):
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
-                                        'recovery-admission', 'recovery-inspect', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
+                                        'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore'))
     parser.add_argument('generation', nargs='?')
     args = parser.parse_args(argv)
 
@@ -10887,6 +10926,10 @@ def main(argv=None, deps=None):
     if args.mode == 'migrate':
         require(args.generation is not None, 'migration requires a verified bundle directory')
         migrate_legacy_bundle(deps, args.generation)
+        return
+
+    if args.mode == 'recovery-export-source':
+        print(json.dumps(ordinary_source_export(deps,args.generation),sort_keys=True))
         return
 
     if args.mode == 'recovery-inspect':

@@ -39,6 +39,7 @@
 
 ## Stage 3. Independent encrypted external bytes and reprovision
 - [x] Verify real age app/sidecar framing against independently selected expected originals; synthetic offsite-only, actual original bytes removed, missing/wrong references and changed target mount identity refuse replacement writes. This is not a native PostgreSQL or physical-device drill.
+- [x] Wire separately scoped signed recovery-export-source to approved immutable physical snapshot intake, append-only offsite real-age readback, and a distinct root-private source verification receipt. It is not application DB backup or replacement enrollment. Full physical mount/custody qualification remains required.
 - [ ] Produce source byte generation from approved stable source authority using signed existing recovery helpers. Protect/apply closed file inventory, fixed sizes/counts, output digest and provable offsite readback. Never archive journal/keys or accept absolute/alias/special paths as restore authority.
 - [ ] Validate target independent emptiness/identity and all file digests before reprovision; stage under pinned descriptors, write no replacement/overlap, stop on swap or changed root; confirm actual readable replacement bytes after operator enrollment and reindex.
 - [ ] Preserve independent journal monotonicity and app reconciliation: reuse restored ACL/24h SQL, verify against real PostgreSQL and actual app endpoints. Source still approved preserves active link only after regrant. Replacement always requires new authorization; lost journal never authorizes old URL.

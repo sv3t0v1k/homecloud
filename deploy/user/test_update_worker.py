@@ -11729,5 +11729,55 @@ class OrdinarySSDWriterDrainTests(unittest.TestCase):
         self.assertEqual(events[-2:],['owned-stopped','pg-closed'])
 
 
+
+class OrdinarySourceExportTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        self.environment={'HOMECLOUD_RECOVERY_ROOT':'/opt/homecloud','fixture':'signed'}
+        self.receipt={'format':'homecloud-ordinary-source-export-v1','channel':'test','manifest_sha256':'5'*64,
+                      'source_key':'photos','generation':'hc_20261222T123456Z_'+'a'*16,'offsite_verified':True}
+        self.events=[]
+        @contextmanager
+        def admitted(deps, *, action, generation=None):
+            self.assertEqual((action,generation),('backup',None))
+            def readiness():
+                self.events.append('ready')
+            try:
+                yield worker.ManualSSDRecoveryWindow({'channel':'test','manifest_sha256':'5'*64},
+                    True,self.environment,(11,12),readiness)
+            finally:
+                self.events.append('release')
+        self.admitted=admitted
+
+    def export(self, key='photos'):
+        def generated(*args):
+            self.assertEqual(args,(self.environment,(11,12),'photos'))
+            self.events.append('signed child')
+            return self.receipt
+        with mock.patch.object(worker,'manual_ssd_recovery_window',side_effect=self.admitted), \
+             mock.patch.object(worker,'run_ordinary_source_export_probe',side_effect=generated,create=True):
+            return worker.ordinary_source_export(object(),key)
+
+    def test_exact_independent_source_export_separate_from_app_backup(self):
+        self.assertEqual(self.export(),self.receipt)
+        self.assertEqual(self.events,['ready','signed child','ready','release'])
+        with mock.patch.object(worker,'ordinary_source_export',return_value=self.receipt) as export, \
+             mock.patch.object(worker,'run_user_recovery') as application, mock.patch('builtins.print'):
+            worker.main(['recovery-export-source','photos'],deps=object())
+            export.assert_called_once()
+            self.assertEqual(export.call_args.args[1],'photos')
+            application.assert_not_called()
+
+    def test_invalid_key_generation_or_unverified_export_refuses(self):
+        with self.assertRaises(worker.Refusal): self.export('../../filesystem')
+        self.assertEqual(self.events,[])
+        good=self.receipt
+        for changes in ({'source_key':'elsewhere'},{'generation':'../outside'},{'channel':'release'},
+                        {'offsite_verified':False},{'offsite_verified':1},{'database_backed_up':True}):
+            self.receipt={**good,**changes}
+            with self.subTest(changes=changes),self.assertRaises(worker.Refusal): self.export()
+            self.assertEqual(self.events[-1],'release')
+
+
 if __name__ == '__main__':
     unittest.main()

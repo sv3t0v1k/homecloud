@@ -541,9 +541,10 @@ def encrypt_external_generation(source_fd, output_dir_fd, output_name, *, source
 
     try:
         check()
-        process = subprocess.Popen(['age','-R',os.fspath(recipients)],stdin=subprocess.PIPE,
+        key,key_fds = external_age_identity_argument(recipients)
+        process = subprocess.Popen(['age','-R',key],stdin=subprocess.PIPE,
                                    stdout=fd,stderr=subprocess.DEVNULL,bufsize=0,
-                                   start_new_session=True)
+                                   pass_fds=key_fds,start_new_session=True)
         try:
             index_digest = write_external_source_payload(
                 _ExternalAgePipe(process.stdin,check),source_fd,source_key,source_authority,
@@ -837,7 +838,7 @@ def decrypt_ordinary_application_archive(cipher_fd, app_stage_fd, *, approved_re
 
 
 
-def open_ordinary_archive_file(stack, root_fd, parts, *, revalidate_root):
+def open_ordinary_archive_file(stack, root_fd, parts, *, revalidate_root, terminal_directory=False):
     """Open permitted offsite constituents under the admitted mount, not paths from a tar."""
     from restore_storage import external_mount_id
     if (type(parts) is not tuple or not 1 <= len(parts) <= 4 or any(
@@ -851,7 +852,7 @@ def open_ordinary_archive_file(stack, root_fd, parts, *, revalidate_root):
     parent = root_fd
     for index,name in enumerate(parts):
         check_root()
-        directory = index < len(parts)-1
+        directory = terminal_directory or index < len(parts)-1
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | (
             os.O_DIRECTORY if directory else os.O_NONBLOCK)
         fd = os.open(name,flags,dir_fd=parent)
@@ -991,6 +992,98 @@ def verify_ordinary_application_stage(stage_fd, *, capture_manifest_sha256, reva
         for fd, pin in opened.values():
             pin(fd)
         return meta
+
+
+
+def publish_ordinary_external_generation(source_fd, offsite_fd, workspace_fd, *,
+                                         source_key, source_authority, generation,
+                                         recipients, identity_file, revalidate_source,
+                                         revalidate_offsite, revalidate_stage, limits):
+    """Encrypt an independently admitted stable snapshot and read it back offsite.
+
+    The caller owns custody, exact approved mount and source identity, and
+    separate durable receipt publication. This does not authorize an original
+    live mount or expose a generation as successfully protected before readback.
+    """
+    from contextlib import ExitStack
+    from restore_storage import capture_external_bytes
+
+    if (type(source_key) is not str or not EXTERNAL_PAYLOAD_KEY.fullmatch(source_key)
+            or type(source_authority) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(source_authority)
+            or type(generation) is not str or not ORDINARY_GENERATION.fullmatch(generation)
+            or not callable(revalidate_source)):
+        raise ValueError('invalid ordinary source archive generation selection')
+    offsite = external_payload_stage_guard(offsite_fd,revalidate_offsite)
+    local = external_payload_stage_guard(workspace_fd,revalidate_stage)
+    revalidate_source(source_fd)
+    inputs = [(os.fstat(fd).st_dev,os.fstat(fd).st_ino) for fd in (source_fd,offsite_fd,workspace_fd)]
+    if len(set(inputs)) != len(inputs):
+        raise ValueError('ordinary source/archive/staging extents overlap')
+    workspace_root = Path('/proc/self/fd') / str(workspace_fd)
+    with ExitStack() as stack:
+        store_fd,store_pin = open_ordinary_archive_file(
+            stack,offsite_fd,('external-v1',source_key),revalidate_root=revalidate_offsite,
+            terminal_directory=True,
+        )
+        store_pin(store_fd)
+        # mkdir is exclusive: even an empty or interrupted earlier generation
+        # can never be silently replaced or resumed.
+        os.mkdir(generation,mode=0o700,dir_fd=store_fd)
+        os.fsync(store_fd)
+        generation_fd,generation_pin = open_ordinary_archive_file(
+            stack,offsite_fd,('external-v1',source_key,generation),
+            revalidate_root=revalidate_offsite,terminal_directory=True,
+        )
+        out_pin = external_payload_stage_guard(generation_fd,generation_pin)
+        with ExitStack() as capture:
+            temp = Path(capture.enter_context(tempfile.TemporaryDirectory(
+                dir=workspace_root,prefix='.external-capture-')))
+            stage_fd,stage_pin = open_ordinary_archive_file(
+                capture,workspace_fd,(temp.name,),revalidate_root=revalidate_stage,
+                terminal_directory=True,
+            )
+            manifest = capture_external_bytes(
+                source_fd,stage_fd,revalidate_source=revalidate_source,revalidate_stage=stage_pin,
+                limits=limits,
+            )
+            revalidate_source(source_fd)
+            ref = encrypt_external_generation(
+                stage_fd,generation_fd,'source.age',source_key=source_key,
+                source_authority=source_authority,generation=generation,manifest=manifest,
+                recipients=recipients,revalidate_source=stage_pin,revalidate_output=generation_pin,
+                limits=limits,
+            )
+        # Drop the captured plaintext before reading ciphertext back. Run age
+        # over a fresh independently pinned private stage, never the source.
+        local()
+        offsite()
+        revalidate_source(source_fd)
+        with ExitStack() as readback:
+            temp = Path(readback.enter_context(tempfile.TemporaryDirectory(
+                dir=workspace_root,prefix='.external-readback-')))
+            fresh,stage_pin = open_ordinary_archive_file(
+                readback,workspace_fd,(temp.name,),revalidate_root=revalidate_stage,
+                terminal_directory=True,
+            )
+            cipher,cipher_pin = open_ordinary_archive_file(
+                readback,offsite_fd,('external-v1',source_key,generation,'source.age'),
+                revalidate_root=revalidate_offsite,
+            )
+            verified = decrypt_external_generation(
+                cipher,fresh,expected_ref=ref,identity_file=identity_file,
+                revalidate_cipher=cipher_pin,revalidate_stage=stage_pin,limits=limits,
+            )
+            if verified != manifest:
+                raise ValueError('offsite ordinary source archive readback differs')
+            cipher_pin(cipher)
+        out_pin()
+        store_pin(store_fd)
+        revalidate_source(source_fd)
+        os.fsync(generation_fd)
+        os.fsync(store_fd)
+        offsite()
+        local()
+    return ref
 
 
 def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, identity_file,
@@ -1317,6 +1410,167 @@ def inspect_ordinary_archive(environment, generation, *, validate_sql=False):
             'generation':generation,'sql_validated':validate_sql,**result}
 
 
+
+ORDINARY_SOURCE_VERIFICATION_FORMAT = 'homecloud-ordinary-source-verification-v1'
+
+
+def ordinary_source_receipt_bytes(record, *, limits):
+    if (type(record) is not dict or set(record) != {
+            'format','channel','project','capture_manifest_sha256','ref'}
+            or record['format'] != ORDINARY_SOURCE_VERIFICATION_FORMAT
+            or record['channel'] not in ('release','test') or type(record['project']) is not str
+            or not re.fullmatch(r'[a-z][a-z0-9-]{1,30}',record['project'])
+            or type(record['capture_manifest_sha256']) is not str
+            or not EXTERNAL_PAYLOAD_HASH.fullmatch(record['capture_manifest_sha256'])):
+        raise ValueError('invalid ordinary source verification receipt')
+    ref = validate_external_age_ref(record['ref'],limits=limits)
+    if not ORDINARY_GENERATION.fullmatch(ref['generation']):
+        raise ValueError('noncanonical ordinary source receipt generation')
+    return json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n'
+
+
+def parse_ordinary_source_receipt(raw, *, channel, project, source_key, generation, source_authority, limits):
+    if type(raw) is not bytes or not 1 <= len(raw) <= 4096:
+        raise ValueError('invalid ordinary source verification receipt size')
+    record = json.loads(raw.decode('ascii'))
+    if ordinary_source_receipt_bytes(record,limits=limits) != raw:
+        raise ValueError('noncanonical ordinary source verification receipt')
+    ref = record['ref']
+    if (record['channel'],record['project'],ref['source_key'],ref['generation'],ref['source_authority']) != (
+            channel,project,source_key,generation,source_authority):
+        raise ValueError('ordinary source receipt differs from approved source selection')
+    return record
+
+
+def store_ordinary_source_receipt(directory, record):
+    """Append trusted receipts only after offsite readback, not in the archive."""
+    from recovery_storage import qualified_state_path
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    data = ordinary_source_receipt_bytes(record,limits=EXTERNAL_BYTES_LIMITS)
+    if len(data) > 4096:
+        raise ValueError('ordinary source receipt budget exceeded')
+    qualified_state_path(directory)
+    owner = os.open(directory,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    check = None
+    temporary = '.pending-' + uuid.uuid4().hex
+    created = False
+    try:
+        check = root_stage_identity_guard(owner,directory)
+        info = os.fstat(owner)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('ordinary source receipt directory is not private')
+        result = record['ref']['generation'] + '.json'
+        fd = os.open(temporary,os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600,dir_fd=owner)
+        created = True
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            check(owner)
+            if (os.fstat(stream.fileno()).st_ino != os.stat(
+                    temporary,dir_fd=owner,follow_symlinks=False).st_ino):
+                raise ValueError('ordinary source receipt staging changed')
+            os.link(temporary,result,src_dir_fd=owner,dst_dir_fd=owner,follow_symlinks=False)
+        check(owner)
+    finally:
+        try:
+            if created:
+                check(owner)
+                os.unlink(temporary,dir_fd=owner)
+                os.fsync(owner)
+        finally:
+            os.close(owner)
+
+
+def export_ordinary_source_snapshot(environment, source_key):
+    """Capture a separately approved offline source, not the live external tree."""
+    from contextlib import ExitStack
+    from recovery_config import load_ordinary_ssd_recovery_config, load_signed_recovery_preflight
+    import recovery_storage as storage
+    from restore_storage import EXTERNAL_BYTES_LIMITS
+
+    if type(source_key) is not str or not EXTERNAL_PAYLOAD_KEY.fullmatch(source_key) or not shutil.which('age'):
+        raise ValueError('ordinary source export selection refused')
+    approved = load_ordinary_ssd_recovery_config(environment,action='backup',generation=None)
+    runtime,manifest = storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root = storage.user_recovery_runtime_root(environment)
+    source_authority = ordinary_inspection_authorities(approved,root,manifest).get(source_key)
+    if source_authority is None:
+        raise ValueError('ordinary source export requires an independently enrolled source')
+    preflight = load_signed_recovery_preflight(storage,root,manifest)
+    config_root = storage.RELEASE_MAINTENANCE_ROOT.parent
+    approval_path = config_root / 'recovery-extents' / (source_key + '.source.json')
+
+    def raw_approval():
+        return storage.read_user_recovery_file(approval_path,0o600,storage.BACKUP_STATE_GID,16384)
+
+    raw = raw_approval()
+    extent = preflight['read_external_recovery_extent_approval'](approval_path)
+    if ((extent['role'],extent['source_key'],extent['source_authority']) != ('source',source_key,source_authority)
+            or raw_approval() != raw):
+        raise ValueError('ordinary source extent differs from independent approval')
+    paths = approved['configuration']
+    offsite = approved['offsite']
+    data = approved['plan']['manual_data_roots']
+    protected = (Path('/'),root,config_root,storage.RELEASE_UPDATER_ROOT,
+                 Path(paths['BACKUP_PRODUCTION_DIR']),Path(paths['BACKUP_OFFSITE_MOUNT']),
+                 Path(paths['BACKUP_AGE_RECIPIENTS_FILE']).parent,Path(paths['BACKUP_AGE_IDENTITY_FILE']).parent,
+                 *(Path(path) for path in data))
+    protected_uuids = {row['filesystemUuid'] for row in approved['plan']['manual_external_entries']}
+    protected_uuids.add(approved['plan']['upload_physical']['uuid'])
+    receipt_directory = config_root / 'recovery-verified' / 'sources' / source_key
+    storage.qualified_state_path(receipt_directory)
+    generation = 'hc_' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:16]
+    with ExitStack() as stack:
+        source_fd,source_pin = stack.enter_context(preflight['qualify_external_recovery_extent'](
+            extent,protected_paths=protected,protected_uuids=protected_uuids,
+        ))
+
+        def independent():
+            disks = storage.ordinary_block_roots(os.fstat(source_fd).st_dev)
+            occupied = set().union(*(storage.ordinary_block_roots(device) for device in {
+                storage.ordinary_path_device(path) for path in protected
+            }))
+            if not disks or not disks.isdisjoint(occupied) or raw_approval() != raw:
+                raise ValueError('ordinary recovery source shares a backing disk or approval changed')
+
+        independent()
+        remote_fd,remote_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_OFFSITE_DIR'],offsite['offsite_identity'])
+        stage_fd,stage_pin = open_ordinary_inspection_root(
+            stack,paths['BACKUP_PRODUCTION_DIR'],offsite['local_identity'])
+        recipients,recipient_pin = open_ordinary_inspection_key(stack,paths['BACKUP_AGE_RECIPIENTS_FILE'])
+        identity,identity_pin = open_ordinary_inspection_key(stack,paths['BACKUP_AGE_IDENTITY_FILE'])
+
+        def verify_remote(fd):
+            remote_pin(fd)
+            recipient_pin()
+            identity_pin()
+
+        ref = publish_ordinary_external_generation(
+            source_fd,remote_fd,stage_fd,source_key=source_key,source_authority=source_authority,
+            generation=generation,recipients=recipients,identity_file=identity,
+            revalidate_source=source_pin,revalidate_offsite=verify_remote,revalidate_stage=stage_pin,
+            limits=EXTERNAL_BYTES_LIMITS,
+        )
+        independent()
+        verify_remote(remote_fd)
+        stage_pin(stage_fd)
+    if (load_ordinary_ssd_recovery_config(environment,action='backup',generation=None) != approved
+            or storage.verify_user_recovery_identity(environment,include_manifest=True) != (runtime,manifest)
+            or raw_approval() != raw):
+        raise ValueError('ordinary source export authority changed')
+    record = {'format':ORDINARY_SOURCE_VERIFICATION_FORMAT,'channel':runtime['UPDATE_CHANNEL'],
+              'project':runtime['COMPOSE_PROJECT_NAME'],'capture_manifest_sha256':manifest['manifest_sha256'],
+              'ref':ref}
+    store_ordinary_source_receipt(receipt_directory,record)
+    return {'format':'homecloud-ordinary-source-export-v1','channel':record['channel'],
+            'manifest_sha256':record['capture_manifest_sha256'],
+            'source_key':source_key,'generation':generation,'offsite_verified':True}
+
+
 def recovery_descriptors():
     if os.environ.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1':
         return ()
@@ -1448,6 +1702,9 @@ if __name__=='__main__':
                 probe_user_backup(os.environ),
                 sort_keys=True,
             ))
+        elif sys.argv[1:2] == ['export-ordinary-source'] and len(sys.argv) == 3:
+            os.umask(0o077)
+            print(json.dumps(export_ordinary_source_snapshot(os.environ,sys.argv[2]),sort_keys=True))
         elif sys.argv[1:2] == ['validate-ordinary-stage'] and len(sys.argv) == 3:
             os.umask(0o077)
             print(json.dumps(native_ordinary_sql_stage(os.environ,sys.argv[2]),sort_keys=True))
