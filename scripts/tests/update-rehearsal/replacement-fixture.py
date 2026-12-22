@@ -16,10 +16,10 @@ HERE = Path(__file__).resolve().parent
 ROLES = {
     # Old and replacement are mutually exclusive across the two VM boots.
     'oldsource': 'O', 'newsource': 'N', 'wrongsource': 'W',
-    'journal': 'J', 'offsite': 'F',
+    'journal': 'J', 'offsite': 'F', 'snapshot': 'C',
 }
 _PHASES = {
-    'capture': ('oldsource', 'journal', 'offsite'),
+    'capture': ('oldsource', 'snapshot', 'journal', 'offsite'),
     'replace': ('newsource', 'wrongsource', 'journal', 'offsite'),
     'resume': ('newsource', 'wrongsource', 'journal', 'offsite'),
 }
@@ -108,6 +108,7 @@ User=root
 Group=root
 UMask=0077
 ExecStart=/usr/bin/python3 -IB /opt/hc-fixture/replacement-second-boot.py
+ExecStartPost=/usr/bin/systemctl --no-block poweroff
 TimeoutStartSec=24h
 StandardOutput=null
 StandardError=journal

@@ -1,0 +1,67 @@
+name: HomeCloud native signed external replacement
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Independently reviewed exact signed candidate channel
+        required: true
+        type: choice
+        options: [test, release]
+permissions:
+  contents: read
+jobs:
+  replacement:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.actor == 'sv3t0v1k' &&
+      github.triggering_actor == 'sv3t0v1k' && github.repository == 'sv3t0v1k/homecloud' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    concurrency:
+      group: hc-single-disposable-signed-update
+      cancel-in-progress: false
+    env:
+      HC_REPLACEMENT_CHANNEL: ${{ inputs.channel }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require exact checkout, candidate pin, and hosted KVM
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          export CI_RUNNER_KIND=github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -c /dev/kvm
+          python3 -IB scripts/tests/update-rehearsal/test_replacement_fixture.py
+          python3 -IB scripts/tests/update-rehearsal/test_replacement_native_host.py
+          python3 -IB deploy/user/test_replacement_controller.py
+          python3 -IB -c 'from runpy import run_path; import os; run_path("scripts/tests/update-rehearsal/replacement-native-host.py")["authorize"](os.environ, os.environ["HC_REPLACEMENT_CHANNEL"])'
+          printf 'CI_RUNNER_KIND=github-hosted\n' >> "$GITHUB_ENV"
+      - name: Prepare only the disposable host tools and pinned Compose
+        run: |
+          set -euo pipefail
+          sudo apt-get -q update
+          sudo apt-get -qy --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils ovmf e2fsprogs ubuntu-keyring acl libslirp0 genisoimage
+          test -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+          sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
+          python3 -IB - <<'PY'
+          import hashlib, os, shutil, subprocess, tempfile
+          from pathlib import Path
+          tmp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          expected="723f62efe9dfb25a6833a3ec11ebb559caf666d05d901d86cb7e3c0c074895c0"
+          with tempfile.TemporaryDirectory(prefix="hc-compose-build-",dir=tmp) as private:
+              work=Path(private)/"work"
+              subprocess.run(["bash","scripts/ci/compose/build.sh",str(work)],check=True,timeout=1200)
+              with (work/"docker-compose").open("rb") as source:
+                  if hashlib.file_digest(source,"sha256").hexdigest()!=expected:
+                      raise SystemExit("fixture Compose build identity mismatch")
+                  source.seek(0)
+                  with (tmp/"hc-ui-qualified-compose").open("xb") as target:
+                      shutil.copyfileobj(source,target)
+          PY
+      - name: Exercise capture and native replacement in one isolated guest
+        run: python3 -IB scripts/tests/update-rehearsal/replacement-native-host.py "$HC_REPLACEMENT_CHANNEL"

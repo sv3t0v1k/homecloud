@@ -5,9 +5,11 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location('fixture', HERE/'replacement-fixture.py')
@@ -56,7 +58,7 @@ def load_proof(raw):
                  and type(data['internal_canary']) is dict,
                  'invalid disposable disk proof')
     canary = data['internal_canary']
-    fixture.need(set(canary) == {'id','name','sha256','size'} and fixture._matches(UUID,canary['id'])
+    fixture.need(set(canary) == {'id','name','sha256','size'} and type(canary['id']) is int and canary['id'] > 0
                  and fixture._matches(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}',canary['name'])
                  and fixture._matches(HEX64,canary['sha256'])
                  and type(canary['size']) is int and 0 < canary['size'] <= 1024*1024,
@@ -173,9 +175,120 @@ def verify_terminal(raw, data):
     return result
 
 
+def private_boundaries(stage, final):
+    # This operates only after the guarded disposable VM and its exact signed
+    # installation were independently verified. No path is passed by dispatch.
+    for path in (stage.parent,final.parent):
+        path.mkdir(mode=0o700,exist_ok=True)
+        fixture._root_directory(path)
+        fixture.need(command('/usr/bin/findmnt','--mountpoint',str(path),check=False).returncode == 1,
+                     'already mounted disposable parent')
+        command('/usr/bin/mount','--bind',str(path),str(path))
+        command('/usr/bin/mount','--make-private',str(path))
+        fixture.need(output('/usr/bin/findmnt','-n','-o','PROPAGATION','--mountpoint',str(path)).strip() == b'private',
+                     'disposable mount boundary is not private')
+
+
+def prepare_fresh_extent(root, uuid):
+    observed_mount(root,uuid,'ext4')
+    info=root.lstat()
+    fixture.need(info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                 'disposable filesystem root not fresh')
+    existing=list(root.iterdir())
+    fixture.need(existing == [root/'lost+found'],'fresh ext4 fixture requires only lost+found')
+    lost=existing[0]
+    value=lost.lstat()
+    fixture.need(stat.S_ISDIR(value.st_mode) and value.st_uid==0 and not any(lost.iterdir())
+                 and value.st_dev==info.st_dev, 'fresh fixture lost+found is not empty')
+    lost.rmdir()
+    os.chown(root,1001,65533,follow_symlinks=False)
+    os.chmod(root,0o700,follow_symlinks=False)
+    fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def wait_database(project):
+    argv=['/usr/bin/docker','--config','/etc/homecloud/docker','--host','unix:///var/run/docker.sock']
+    until=time.monotonic()+120
+    while time.monotonic()<until:
+        listed=output(*argv,'ps','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project,
+                      '--filter','label=com.docker.compose.service=db').decode('ascii').splitlines()
+        if len(listed)==1 and fixture._matches(HEX64,listed[0]):
+            if output(*argv,'container','inspect','--format','{{.State.Health.Status}}',listed[0]).strip()==b'healthy':
+                return
+        time.sleep(2)
+    raise ValueError('signed disposable database did not become healthy')
+
+
 def emit(event):
     with open('/dev/virtio-ports/hc.status','wb',buffering=0) as report:
         report.write(fixture.canonical_record(event))
+
+
+class NativeRefusal(Exception):
+    def __init__(self, stderr):
+        match = re.fullmatch(rb'STOP: replacement ([A-Z_]{1,32})\n?',stderr)
+        phase = None if match is None else match[1].decode('ascii')
+        phases = ('ADMISSION','ARMED','FENCED','COPYING','VERIFIED_BYTES','MOVING','VERIFIED_MOUNT',
+                  'PUBLISHING','VERIFIED_PROFILE','QUARANTINING','QUARANTINED','PREPARING_START',
+                  'START_READY','ACTIVATION_AUTHORIZED','ACTIVE','COMPLETE')
+        self.stage=phase if phase in phases else None
+        super().__init__('disposable signed replacement refused')
+
+
+def interrupt_at_publishing(argv, data, approval):
+    # The fixture owns this single process group. No product failpoint or
+    # marker mutation: classify only the actual durable native journal.
+    pending=Path('/etc/homecloud/maintenance/replacement.pending.json')
+    marker=Path('/etc/homecloud/maintenance/maintenance.inhibit')
+    fixture.need(not os.path.lexists(pending) and not os.path.lexists(marker),
+                 'disposable cutover already active')
+    request_sha=hashlib.sha256(approval).hexdigest()
+    task=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          start_new_session=True,
+                          env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LANG':'C.UTF-8'})
+    try:
+        until=time.monotonic()+1200
+        while task.poll() is None and time.monotonic()<until:
+            observed=None
+            try:
+                observed=fixture._closed_json(fixture._root_file(pending,0o600,65536))
+            except (OSError,ValueError):
+                # Signed worker owns atomic journal publication; reread a
+                # moving inode, never change the journal or select a phase.
+                pass
+            if observed is not None:
+                fixture.need(observed.get('request_sha256')==request_sha,
+                             'disposable operation changed before interruption')
+                if observed['history'][-1]['phase']=='PUBLISHING':
+                    fixture.need(os.getpgid(task.pid)==task.pid,
+                                 'unexpected disposable worker process group')
+                    info=marker.lstat()
+                    fixture.need(stat.S_ISREG(info.st_mode) and info.st_uid==info.st_gid==0
+                                 and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1,
+                                 'disposable replacement lacks writer inhibition')
+                    os.killpg(task.pid,signal.SIGKILL)
+                    task.communicate(timeout=20)
+                    durable=fixture._closed_json(fixture._root_file(pending,0o600,65536))
+                    fixture.need(task.returncode==-signal.SIGKILL
+                                 and durable['request_sha256']==request_sha
+                                 and durable['history'][-1]['phase']=='PUBLISHING'
+                                 and os.path.samestat(info,marker.lstat()),
+                                 'disposable interruption did not leave the exact owned durable fence')
+                    sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
+                    return
+            time.sleep(0.03)
+        if task.poll() not in (0,None):
+            raise NativeRefusal(task.communicate(timeout=5)[1])
+        raise ValueError('disposable worker never reached a safe interruption point')
+    finally:
+        if task.poll() is None:
+            if os.getpgid(task.pid)==task.pid:
+                os.killpg(task.pid,signal.SIGKILL)
+            task.communicate(timeout=20)
 
 
 def main():
@@ -184,6 +297,7 @@ def main():
                  'replacement fixture has no private evidence port')
     raw = fixture._root_file(PROOF,0o600,16384)
     data,binding = load_proof(raw)
+    first_boot = dict(data)
     fixture._guest_disposable_guard(binding)
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     fixture.need(fixture._matches(UUID,boot) and boot != data['boot_id'],'not the next KVM boot')
@@ -214,6 +328,8 @@ def main():
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
     stage = Path('/mnt/homecloud-replacement')/data['source_key']
     target = Path('/mnt/homecloud-external')/data['source_key']
+    private_boundaries(stage,target)
+    wait_database(data['project'])
     for path in (stage,target):
         fixture._root_directory(path.parent)
         fixture.need(command('/usr/bin/findmnt','--mountpoint',str(path),check=False).returncode == 1,
@@ -227,6 +343,7 @@ def main():
     PHASE = 'ARM'
     command('/usr/bin/mount','-o','rw',disks['target'],str(stage))
     initial_id = observed_mount(stage,data['target_uuid'],data['filesystem'])
+    prepare_fresh_extent(stage,data['target_uuid'])
     temporary = stage.lstat()
     fixture.need((temporary.st_uid,temporary.st_gid,stat.S_IMODE(temporary.st_mode)) ==
                  (1001,65533,0o700) and not any(stage.iterdir()),
@@ -238,11 +355,14 @@ def main():
     PHASE = 'WRONG_EXTENT'
     command('/usr/bin/mount','-o','rw',disks['wrong'],str(stage))
     wrong_id = observed_mount(stage,data['wrong_uuid'],data['filesystem'])
+    prepare_fresh_extent(stage,data['wrong_uuid'])
     fixture.need(not any(stage.iterdir()),'negative fixture extent not empty')
     rejected = command(*worker,timeout=900,check=False)
     fixture.need(rejected.returncode != 0 and not any(stage.iterdir())
                  and not any(target.iterdir()) and observed_mount(stage,data['wrong_uuid'],data['filesystem']) == wrong_id
-                 and fixture._root_file(approval,0o600,16384) == approved_bytes,
+                 and fixture._root_file(approval,0o600,16384) == approved_bytes
+                 and not any(os.path.lexists(Path('/etc/homecloud/maintenance')/item)
+                             for item in ('maintenance.inhibit','replacement.pending.json')),
                  'wrong replacement extent did not fail before writes')
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
     command('/usr/bin/umount',str(stage))
@@ -251,6 +371,11 @@ def main():
     staged_id = observed_mount(stage,data['target_uuid'],data['filesystem'])
     fixture.need(staged_id != wrong_id and initial_id != wrong_id and not any(stage.iterdir()),
                  'replacement target or independent mount has changed')
+    PHASE = 'INTERRUPT'
+    interrupt_at_publishing(worker,data,approved_bytes)
+    fixture.need(observed_mount(target,data['target_uuid'],data['filesystem']) == staged_id,
+                 'interrupted move did not retain the approved staged mount')
+    PHASE = 'ROLL_FORWARD'
     result = verify_terminal(output_with_timeout(worker),data)
     final_mount = observed_mount(target,data['target_uuid'],data['filesystem'])
     fixture.need(final_mount == staged_id,'replacement did not move the validated mount')
@@ -260,8 +385,9 @@ def main():
     # Idempotent replay either returns the exact verified terminal receipt or
     # declines a completed attempt without changing independently read state.
     repeated = command(*worker,timeout=900,check=False)
-    if repeated.returncode == 0:
-        fixture.need(verify_terminal(repeated.stdout,data) == result,'repeat identity differs')
+    if repeated.returncode:
+        raise NativeRefusal(repeated.stderr)
+    fixture.need(verify_terminal(repeated.stdout,data) == result,'repeat terminal proof differs')
     require_signed_install(data)
     fixture.need(observed_mount(target,data['target_uuid'],data['filesystem']) == final_mount,
                  'repeat replaced the qualified mount')
@@ -269,21 +395,41 @@ def main():
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
     fixture.require_persistent_mount(fixture._root_file(Path('/etc/fstab'),0o644,65536).decode(),
                                      data['source_key'],data['target_uuid'],data['filesystem'])
-    emit({'phase':'REPLACEMENT_BYTES_VERIFIED','fixture_id':data['fixture_id'],
+    PHASE = 'LIVE_API'
+    spec = importlib.util.spec_from_file_location('replacement_fixture_api', HERE/'replacement-verify-api.py')
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    p = fixture._closed_json(fixture._root_file(Path('/etc/hc-fixture.json'),0o600,16384))
+    observation = api.verify_replacement_api(p,first_boot=first_boot,expected_new_uuid=data['target_uuid'],
+                                             source_key=data['source_key'])
+    yes = {'internal_canary_verified','old_active_revoked','old_revoked_still_denied','old_acl_inaccessible',
+           'old_deposit_replay_denied','prior_deposit_registry_preserved','fresh_reindex_and_grant_verified'}
+    fixture.need(type(observation) is dict and set(observation) == yes|{'fresh_guest_file_count','prior_registry_markers'}
+                 and all(observation[key] is True for key in yes)
+                 and type(observation['fresh_guest_file_count']) is int
+                 and observation['fresh_guest_file_count'] == len(data['external_files'])
+                 and type(observation['prior_registry_markers']) is int
+                 and observation['prior_registry_markers'] == len(data['registry_markers']),
+                 'replacement API proof did not complete')
+    emit({'phase':'REPLACEMENT_API_VERIFIED','fixture_id':data['fixture_id'],
           'manifest_sha256':data['manifest'],'channel':data['channel'],'files':len(data['external_files']),
-          'registry_markers':len(data['registry_markers']),'repeat_terminal':repeated.returncode == 0})
+          'registry_markers':len(data['registry_markers']),'repeat_terminal':True,'interrupted_roll_forward':True})
 
 
 def output_with_timeout(argv):
-    return command(*argv,timeout=15*3600).stdout
+    result=command(*argv,timeout=15*3600,check=False)
+    if result.returncode:
+        raise NativeRefusal(result.stderr)
+    return result.stdout
 
 
 if __name__ == '__main__':
     try:
         main()
-    except Exception:
+    except Exception as error:
         try:
-            emit({'phase':'STOP','stage':PHASE})
+            detail={'worker_phase':error.stage} if isinstance(error,NativeRefusal) and error.stage else {}
+            emit({'phase':'STOP','stage':PHASE,**detail})
         except Exception:
             pass
         sys.exit(1)
