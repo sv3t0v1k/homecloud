@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Durable restore admission. Never automatically resume writers."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import importlib.util
 import json
@@ -21,6 +23,7 @@ RELEASE_ROOT = Path("/opt/homecloud")
 
 RECEIPT = "restore.pending.json"
 FORMAT = "homecloud-restore-transaction-v1"
+_ORDINARY_RESTORE_SCOPE = ContextVar("homecloud_ordinary_restore_scope",default=None)
 
 
 def require(ok, message):
@@ -232,7 +235,69 @@ def sync_directory(path):
         os.close(fd)
 
 
+@contextmanager
+def ordinary_restore_authority(environment, approved, *, generation, archive_sha256):
+    """Bind the host's journal to an ordinary, selected and signed restore.
+
+    This scope does not create maintenance state or admit destructive work.
+    It cannot be used as an environment-based legacy/checkpoint fallback.
+    """
+    from recovery_config import checked_ordinary_command_scope,load_ordinary_ssd_recovery_config
+
+    require(_ORDINARY_RESTORE_SCOPE.get() is None and type(approved) is dict
+            and type(generation) is str and bool(re.fullmatch(r"hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}",generation))
+            and type(archive_sha256) is str and bool(re.fullmatch(r"[a-f0-9]{64}",archive_sha256)),
+            "Invalid ordinary restore scope")
+    verified = load_ordinary_ssd_recovery_config(environment,action="restore",generation=generation)
+    require(verified == approved,"Ordinary restore authority differs")
+    checked = checked_ordinary_command_scope()
+    intent = verified["intent"]
+    require(checked is not None and checked == tuple(verified["compose_argv"])
+            and (intent["action"],intent["generation"]) == ("restore",generation),
+            "Ordinary restore command/selection scope differs")
+    inherited = storage.verify_user_recovery_locks(environment)
+    require(len(inherited) == 2 and inherited[0] != inherited[1],"Missing both ordinary restore locks")
+    record = {
+        "format":"homecloud-ordinary-restore-binding-v1","channel":intent["channel"],
+        "project":intent["project"],"generation":generation,"archive_sha256":archive_sha256,
+        "manifest_sha256":intent["manifest_sha256"],"runtime_sha256":intent["runtime_sha256"],
+        "policy_sha256":verified["policy_sha256"],"external":intent["external"],
+    }
+    # Snapshot all attempt authority; callbacks never receive a mutable copy.
+    binding = json.dumps(record,sort_keys=True,separators=(",",":"))
+    signed = json.dumps(intent,sort_keys=True,separators=(",",":"))
+    scope = (dict(environment),inherited,checked,signed,binding,generation)
+    token = _ORDINARY_RESTORE_SCOPE.set(scope)
+    try:
+        yield checked_ordinary_restore_binding()
+    finally:
+        _ORDINARY_RESTORE_SCOPE.reset(token)
+
+
+def checked_ordinary_restore_binding():
+    scope = _ORDINARY_RESTORE_SCOPE.get()
+    if scope is None:
+        return None
+    from recovery_config import checked_ordinary_command_scope,read_manual_ssd_recovery_intent
+
+    environment,locks,argv,signed,binding,generation = scope
+    require(checked_ordinary_command_scope() == argv
+            and storage.verify_user_recovery_locks(environment) == locks
+            and read_manual_ssd_recovery_intent(environment,action="restore",generation=generation)
+                == json.loads(signed),
+            "Ordinary restore scope changed")
+    return json.loads(binding)
+
+
+def require_restore_receipt_scope(receipt):
+    binding = checked_ordinary_restore_binding()
+    require(type(receipt) is dict and ((binding is None and "ordinary" not in receipt)
+            or (binding is not None and receipt.get("ordinary") == binding)),
+            "Restore journal belongs to a different authority")
+
+
 def write_receipt(state, receipt, first=False):
+    require_restore_receipt_scope(receipt)
     path = state / RECEIPT
 
     if first:
@@ -293,6 +358,7 @@ def read_receipt(state, snapshot, token, allow_ready=False):
 
         receipt = json.load(stream)
 
+    require_restore_receipt_scope(receipt)
     marker_ok = (
         allow_ready
         and receipt.get("phase") == "READY"
@@ -382,6 +448,8 @@ def validate_backend(snapshot, state):
 
 def begin(snapshot, state, lock, operation_fd, token):
     require(valid_token(token), "Invalid restore token")
+    require(checked_ordinary_restore_binding() is None,
+            "Ordinary restore requires its own signed writer drain")
 
     hold_operation(lock, operation_fd, acquire=True)
 
