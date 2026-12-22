@@ -111,6 +111,75 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  it('starts on two SSD lanes, probes four on a sufficiently large file, and never overlaps the next file', async () => {
+    const server = fixture()
+    const original = request.getMockImplementation()!
+    request.mockImplementation(async (config) => {
+      if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd', ssdChunkConcurrency: 4 }
+      return original(config)
+    })
+    let active = 0
+    let peak = 0
+    const releaseFirst = deferred()
+    const releaseProbe = deferred()
+    const seen = new Set<string>()
+    const started: number[] = []
+    server.onChunk = async (session, index) => {
+      active++
+      peak = Math.max(peak, active)
+      seen.add(session.uploadId)
+      try {
+        if (session.uploadId === 'u1') {
+          started.push(index)
+          if (index < 4) await releaseFirst.promise
+          else if (index < 8) await releaseProbe.promise
+        }
+      } finally { active-- }
+    }
+    const q = queue()
+    q.enqueue([ssdFile('one', 36), ssdFile('two', 12)])
+    try {
+      await vi.waitFor(() => expect(started.length).toBeGreaterThanOrEqual(2), { timeout: 2000 })
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(started).toEqual([0, 1])
+      expect(peak).toBe(2)
+      releaseFirst.resolve()
+      await vi.waitFor(() => expect(peak).toBe(4), { timeout: 2000 })
+      expect(seen.size).toBe(1)
+      expect(server.creates()).toBe(1)
+    } finally { releaseFirst.resolve(); releaseProbe.resolve() }
+    await vi.waitFor(() => expect(q.getSnapshot().every(item => item.state === 'completed')).toBe(true), { timeout: 4000 })
+    expect(server.creates()).toBe(2)
+  })
+
+  it('reduces four SSD lanes after temporary busy exhaustion and skips confirmed parts on resume', async () => {
+    const server = fixture()
+    const original = request.getMockImplementation()!
+    request.mockImplementation(async (config) => {
+      if (config.url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd', ssdChunkConcurrency: 4 }
+      return original(config)
+    })
+    let resumed = false
+    let active = 0
+    let resumedPeak = 0
+    server.onDetail = async () => { resumed = true }
+    server.onChunk = async (_session, index) => {
+      if (!resumed && index >= 4) throw new ApiError('SSD ingress busy', 'busy', 503)
+      if (resumed) {
+        active++
+        resumedPeak = Math.max(resumedPeak, active)
+        try { await new Promise(resolve => setTimeout(resolve, 30)) } finally { active-- }
+      }
+    }
+    const q = queue()
+    const [id] = q.enqueue([ssdFile('backoff', 48)])
+    await vi.waitFor(() => expect(state(q, id).state).toBe('completed'), { timeout: 5000 })
+    expect(resumedPeak).toBe(2)
+    expect(server.creates()).toBe(1)
+    expect(server.chunkIndexes().filter(index => index === 0)).toEqual([0])
+    expect(server.sessions.get('u1')?.chunks).toHaveLength(16)
+  }, 6500)
+
   for (const submitTogether of [false, true]) {
     it(`does not contend with its own SSD workspace operation (batch=${submitTogether})`, async () => {
       const fixtureServer = fixture()

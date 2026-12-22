@@ -1,6 +1,7 @@
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
 import { UploadThrottleException } from "./upload-rate-limit";
+import { SSD_INGRESS_CONCURRENCY } from "./ssd-ingress-cohort";
 import { SsdUploadsService } from "./ssd-uploads.service";
 import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { UploadWorkspaceEntity } from "../entities/upload-workspace.entity";
@@ -873,7 +874,7 @@ export class UploadsService {
       ? await this.ssdUploads.availableUploadBytes()
       : Number.MAX_SAFE_INTEGER;
     return {
-      ...(this.ssdUploads?.enabled ? { storageMode: "ssd", wholeSha256Required: true } : {}),
+      ...(this.ssdUploads?.enabled ? { storageMode: "ssd", wholeSha256Required: true, ssdChunkConcurrency: SSD_INGRESS_CONCURRENCY } : {}),
       ownerAdmissionReplay: true,
       maxFileBytes,
       maxActiveBytes: this.maxTotalSize || null,
