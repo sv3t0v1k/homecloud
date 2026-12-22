@@ -144,6 +144,8 @@ def accept(line, nonce, target, phase):
         reason=event.get('stage')
         need(set(event) in ({'phase','stage'},{'phase','stage','worker_phase'}) and type(reason) is str
              and re.fullmatch('[A-Z_]{1,32}',reason), 'invalid disposable refusal receipt')
+        if phase=='capture':
+            need(reason in fixture['CAPTURE_STOP_STAGES'], 'invalid disposable capture refusal stage')
         worker = event.get('worker_phase')
         if worker is not None:
             need(phase in ('replace','resume') and reason in ('INTERRUPT','ROLL_FORWARD','REPEAT')

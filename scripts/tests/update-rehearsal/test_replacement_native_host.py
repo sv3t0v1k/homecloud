@@ -15,6 +15,60 @@ env={'GITHUB_ACTIONS':'true','CI_RUNNER_KIND':'github-hosted','RUNNER_OS':'Linux
 
 
 class Contract(unittest.TestCase):
+
+    def test_capture_admission_consumes_exact_stock_cli_receipt(self):
+        import contextlib
+        import io
+        import json
+        root=Path(__file__).resolve().parents[3]
+        stock=runpy.run_path(str(root/'deploy/user/update-worker.py'))
+        capture=runpy.run_path(str(Path(__file__).with_name('replacement-first-boot.py')))
+        receipt=dict(channel='test',manifest_sha256=candidate['manifest'],ssd_mode='on',
+                     external_profile=False,deployment_commit=candidate['commit'],
+                     installed_commit=candidate['commit'],project='fixture')
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch.dict(
+                stock['main'].__globals__,{'recovery_admission':lambda _:receipt}):
+            stock['main'](['recovery-admission'],object())
+        exact=output.getvalue().strip()
+        self.assertEqual(exact.splitlines()[1], 'RECOVERY_IDENTITY_PREFLIGHT_PASS')
+        p={'source':candidate['commit']}
+        def parse(stdout):
+            with mock.patch.dict(capture['admission'].__globals__,{'worker':lambda _:stdout}):
+                return capture['admission'](p,'test',candidate['manifest'],False)
+        self.assertEqual(parse(exact),receipt)
+        row=exact.splitlines()[0]
+        wrong_scope=json.dumps({**receipt,'external_profile':True},sort_keys=True)
+        duplicate=row.replace('"channel": "test"', '"channel": "release", "channel": "test"',1)
+        self.assertNotEqual(duplicate,row)
+        for stdout in (row, row+'\nWRONG_MARKER', exact+'\nunexpected',
+                       wrong_scope+'\nRECOVERY_IDENTITY_PREFLIGHT_PASS',
+                       duplicate+'\nRECOVERY_IDENTITY_PREFLIGHT_PASS'):
+            with self.subTest(case=stdout), self.assertRaises((ValueError,RuntimeError)):
+                parse(stdout)
+
+    def test_capture_stop_rejects_unregistered_stage_text(self):
+        import json
+        with self.assertRaisesRegex(ValueError,'capture: CAPTURE_BACKUP_APP$'):
+            host['accept'](json.dumps({'phase':'STOP','stage':'CAPTURE_BACKUP_APP'}),nonce,candidate,'capture')
+        with self.assertRaisesRegex(ValueError,'^invalid disposable capture refusal stage$'):
+            host['accept'](json.dumps({'phase':'STOP','stage':'NOT_A_CAPTURE_CODE'}),nonce,candidate,'capture')
+
+    def test_capture_admission_refusal_does_not_mount_any_disk(self):
+        capture=runpy.run_path(str(Path(__file__).with_name('replacement-first-boot.py')))
+        stages=[]
+        mount=mock.Mock()
+        with mock.patch.dict(capture['prepare_first_boot'].__globals__,{
+                'guard':lambda *args:{},
+                'admission':mock.Mock(side_effect=RuntimeError('synthetic admission refusal')),
+                'mount_fresh':mount}):
+            with self.assertRaises(RuntimeError):
+                capture['prepare_first_boot']({'source':candidate['commit']},
+                    signed_channel='test',signed_manifest=candidate['manifest'],
+                    admin_password='synthetic only',disk_uuids={},progress=stages.append)
+        self.assertEqual(stages,['CAPTURE_GUARD','CAPTURE_INITIAL_ADMISSION'])
+        mount.assert_not_called()
+
     def test_candidate_pin_absent_never_provisions(self):
         with (mock.patch('subprocess.Popen') as vm,
               mock.patch.dict(host['APPROVED'],{'test':None,'release':None})):
