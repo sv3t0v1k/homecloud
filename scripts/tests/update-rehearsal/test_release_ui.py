@@ -45,13 +45,15 @@ def proof(*, installed=False, busy=False):
 
 class ReleaseUi(unittest.TestCase):
     def test_absent_pins_refuse_before_runner_or_external_access(self):
-        with patch.dict(os.environ,ENV,clear=True),patch.object(h.host,'image') as provision, \
+        with patch.dict(h.merge.__dict__,RELEASE_TARGET=None), \
+             patch.dict(os.environ,ENV,clear=True),patch.object(h.host,'image') as provision, \
              self.assertRaisesRegex(ValueError,'signed RELEASE target is not pinned'):
             h.run(MODE)
         provision.assert_not_called()
 
     def test_no_supervisor_or_authority_fallback_with_unset_pins(self):
-        with patch.dict(os.environ,ENV,clear=True),patch.object(manager,'location') as location, \
+        with patch.dict(manager.outer.merge.__dict__,RELEASE_TARGET=None), \
+             patch.dict(os.environ,ENV,clear=True),patch.object(manager,'location') as location, \
              patch.object(manager,'launch') as launch,self.assertRaisesRegex(ValueError,'not pinned'):
             manager.entry(['launch',MODE])
         location.assert_not_called();launch.assert_not_called()

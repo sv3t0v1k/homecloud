@@ -28,7 +28,12 @@ RELEASE_MODE = 'release-ui'
 RELEASE_BASELINE_TAG = 'v1.0.6'
 RELEASE_BASELINE_MANIFEST = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe'
 # Review and pin the actual signed RELEASE draft. No input, env, ref or alias may fill this.
-RELEASE_TARGET = None
+RELEASE_TARGET = {
+    'tag': 'v1.0.7',
+    'commit': '49fef12efbe8fd85328ef20402ca6393a6b4f600',
+    'manifest': 'a514a5c8576f129c018879f02a337193e071267f86fd33730b080ebd94b36ac2',
+    'tag_object': '998aaf752b352b658e5e0bcb080a9557d4c789bc',
+}
 NEXT_TEST_INTENT = 'guest-next-test-ui'
 NEXT_TEST_MODE = 'next-test-ui'
 PRIOR_NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1'
