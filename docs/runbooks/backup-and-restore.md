@@ -1,3 +1,9 @@
+**Выберите инструкцию по своей версии.** Для подписанной установки с включённым
+SSD-буфером используйте [подписанное копирование и восстановление SSD ON](signed-ssd-recovery.md),
+если эти операции указаны в заметках к вашему выпуску. В публичной 1.0.6 нового
+пути ещё нет: процедуры ниже его не заменяют. Не выключайте SSD, не редактируйте
+Compose и не используйте команды ниже, чтобы обойти отказ подписанного worker.
+
 > Для всех команд legacy helpers ниже также обязателен `HOMECLOUD_ENV_FILE` либо явный environment mode из [контракта recovery](./backup-productionization.md#единый-внешний-config-для-recovery-helpers).
 
 > Production entry points: `scripts/backup-production.sh` и `scripts/restore-offsite.sh`. Legacy plaintext v1 workflow ниже сохранён для maintenance и внутренних проверок. Полный контракт шифрования, offsite, keys, retention и failure semantics: [Backup Productionization](./backup-productionization.md).

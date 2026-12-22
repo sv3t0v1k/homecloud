@@ -2,6 +2,10 @@
 
 Ненумерованный блок после Secret Lifecycle. Общая готовность: **NOT_READY**.
 
+Этот раздел описывает прежний wrapper. Для подписанной установки с SSD ON
+сверьтесь с [отдельным порядком копирования и восстановления](signed-ssd-recovery.md).
+Не запускайте старые скрипты вместо подписанного worker.
+
 ## Границы доказательства
 
 Production wrapper сохраняет существующий v1 paired backup/restore, включая checksums, metadata sidecar, archive security scan, storage staging/swap, migration/reconciliation. Полные backup зашифрованы age; внешний filesystem target представляет подключённое offsite хранилище. Разный путь на одном диске не создаёт другой failure domain. Оператор обязан проверить внешний mount, доступность, ёмкость, права и аварийный доступ. Disposable drill проверяет transport/recovery contract на изолированном target; потеря реального production-узла этим не моделируется.
