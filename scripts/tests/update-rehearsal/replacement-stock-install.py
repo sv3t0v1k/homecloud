@@ -83,8 +83,13 @@ def main():
         os.fsync(out.fileno())
     stage='CAPTURE'
     capture=load_local(HERE/'replacement-first-boot.py')
+    def capture_progress(value):
+        global stage
+        need(value in fixture['CAPTURE_STAGES'], 'unknown fixed capture stage')
+        stage=value
     receipt=capture.prepare_first_boot(p,signed_channel=target['channel'],signed_manifest=ident,admin_password=password,
-               disk_uuids={k:disks[k] for k in ('oldsource','snapshot','journal','offsite')})
+               disk_uuids={k:disks[k] for k in ('oldsource','snapshot','journal','offsite')},progress=capture_progress)
+    capture_progress('CAPTURE_RECEIPT')
     need(receipt.get('manifest')==ident and receipt.get('fixture_id')==p['id'],'signed capture proof differs')
     stage='NEXT_BOOT'
     service=Path('/etc/systemd/system/hc-replacement-fixture.service')
