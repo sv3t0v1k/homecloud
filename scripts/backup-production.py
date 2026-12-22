@@ -144,6 +144,196 @@ def retain(target, count, days, protected=None):
                 shutil.rmtree(tombstone)
             except OSError: event('retention_warning',reason='cleanup_failed')
 
+EXTERNAL_PAYLOAD_MAGIC = b'homecloud-external-byte-source-v1\n'
+EXTERNAL_PAYLOAD_FORMAT = 'homecloud-external-source-v1'
+EXTERNAL_PAYLOAD_INDEX_MAX = 32 * 1024 * 1024
+EXTERNAL_PAYLOAD_CHUNK = 1024 * 1024
+EXTERNAL_PAYLOAD_KEY = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+EXTERNAL_PAYLOAD_HASH = re.compile(r'[a-f0-9]{64}')
+
+
+def external_payload_require(ok):
+    if not ok:
+        raise ValueError('external source payload refused')
+
+
+def external_payload_index(source_key, source_authority, manifest, *, limits):
+    from restore_storage import validate_external_bytes_manifest
+
+    external_payload_require(
+        type(source_key) is str and EXTERNAL_PAYLOAD_KEY.fullmatch(source_key)
+        and type(source_authority) is str and EXTERNAL_PAYLOAD_HASH.fullmatch(source_authority)
+    )
+    entries = [row for _, row in validate_external_bytes_manifest(manifest, limits=limits)]
+    manifest = {'version': 1, 'entries': entries}
+    index = {
+        'format': EXTERNAL_PAYLOAD_FORMAT, 'source_key': source_key,
+        'source_authority_sha256': source_authority, 'manifest': manifest,
+    }
+    raw = json.dumps(index, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    external_payload_require(0 < len(raw) <= EXTERNAL_PAYLOAD_INDEX_MAX)
+    return raw, manifest, [row for row in entries if row['kind'] == 'file']
+
+
+def external_payload_stage_guard(stage_fd, revalidate_stage):
+    from restore_storage import external_mount_id
+
+    external_payload_require(callable(revalidate_stage))
+    revalidate_stage(stage_fd)
+    opened = os.fstat(stage_fd)
+    external_payload_require(stat.S_ISDIR(opened.st_mode)
+                             and opened.st_uid == os.geteuid()
+                             and stat.S_IMODE(opened.st_mode) == 0o700)
+    def capture_identity():
+        info = os.fstat(stage_fd)
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                external_mount_id(stage_fd))
+
+    expected = capture_identity()
+    def check(file_fd=None):
+        revalidate_stage(stage_fd)
+        external_payload_require(capture_identity() == expected)
+        if file_fd is not None:
+            info = os.fstat(file_fd)
+            external_payload_require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                                     and info.st_uid == opened.st_uid
+                                     and stat.S_IMODE(info.st_mode) == 0o600
+                                     and info.st_dev == expected[0]
+                                     and external_mount_id(file_fd) == expected[-1])
+    check()
+    return check
+
+
+def external_payload_write(output, data):
+    pending = memoryview(data)
+    while pending:
+        size = output.write(pending)
+        external_payload_require(type(size) is int and 0 < size <= len(pending))
+        pending = pending[size:]
+
+
+def external_payload_read(input_stream, length):
+    data = bytearray()
+    while len(data) < length:
+        remaining = length - len(data)
+        block = input_stream.read(min(remaining, EXTERNAL_PAYLOAD_CHUNK))
+        external_payload_require(type(block) is bytes and 0 < len(block) <= remaining)
+        data.extend(block)
+    return bytes(data)
+
+
+def external_payload_copy(input_stream, output, size, expected, guard):
+    sha = hashlib.sha256()
+    left = size
+    while left:
+        guard()
+        blob = external_payload_read(input_stream, min(left, EXTERNAL_PAYLOAD_CHUNK))
+        external_payload_write(output, blob)
+        sha.update(blob)
+        left -= len(blob)
+    external_payload_require(sha.hexdigest() == expected)
+    guard()
+
+
+def external_payload_fd_signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def write_external_source_payload(output, stage_fd, source_key, source_authority, manifest, *,
+                                  revalidate_stage, limits):
+    """Frame a verified flat private byte stage for the existing age transport.
+
+    Output is private plaintext supplied by the coordinator. The returned
+    digest must come from the independently accepted offsite receipt at read
+    time. No path, ACL or registry is sourced from the frame.
+    """
+    from restore_storage import validate_external_bytes
+
+    raw, manifest, files = external_payload_index(source_key, source_authority, manifest, limits=limits)
+    check = external_payload_stage_guard(stage_fd,revalidate_stage)
+    validate_external_bytes(stage_fd,manifest,revalidate_stage=revalidate_stage,limits=limits)
+    external_payload_write(output,EXTERNAL_PAYLOAD_MAGIC)
+    external_payload_write(output,len(raw).to_bytes(8,'big'))
+    external_payload_write(output,raw)
+    for row in files:
+        fd = os.open(row['blob'],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=stage_fd)
+        with os.fdopen(fd,'rb') as current:
+            check(fd)
+            before = external_payload_fd_signature(os.fstat(fd))
+            external_payload_copy(current,output,row['size'],row['sha256'],lambda:check(fd))
+            visible = os.stat(row['blob'],dir_fd=stage_fd,follow_symlinks=False)
+            external_payload_require(not current.read(1) and before == external_payload_fd_signature(visible)
+                                     == external_payload_fd_signature(os.fstat(fd)))
+    check()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_external_source_payload(input_stream, stage_fd, expected_index_sha256, *,
+                                 expected_source_key, expected_source_authority, revalidate_stage, limits):
+    """Check trusted origin and the bounded index before writing private blobs."""
+    from restore_storage import validate_external_bytes
+
+    external_payload_require(type(expected_index_sha256) is str
+                             and EXTERNAL_PAYLOAD_HASH.fullmatch(expected_index_sha256))
+    check = external_payload_stage_guard(stage_fd,revalidate_stage)
+    with os.scandir(stage_fd) as contents:
+        external_payload_require(next(contents,None) is None)
+    external_payload_require(external_payload_read(input_stream,len(EXTERNAL_PAYLOAD_MAGIC))
+                             == EXTERNAL_PAYLOAD_MAGIC)
+    count = int.from_bytes(external_payload_read(input_stream,8),'big')
+    external_payload_require(0 < count <= EXTERNAL_PAYLOAD_INDEX_MAX)
+    raw = external_payload_read(input_stream,count)
+    external_payload_require(hashlib.sha256(raw).hexdigest() == expected_index_sha256)
+    def closed_object(pairs):
+        obj = {}
+        for key,value in pairs:
+            external_payload_require(key not in obj)
+            obj[key] = value
+        return obj
+    try:
+        index = json.loads(raw.decode('utf-8'),object_pairs_hook=closed_object)
+    except (ValueError,UnicodeError,RecursionError):
+        raise ValueError('external source index refused') from None
+    external_payload_require(type(index) is dict and set(index) == {
+        'format','source_key','source_authority_sha256','manifest',
+    } and (index['format'],index['source_key'],index['source_authority_sha256']) == (
+        EXTERNAL_PAYLOAD_FORMAT,expected_source_key,expected_source_authority,
+    ))
+    wanted,manifest,files = external_payload_index(
+        expected_source_key,expected_source_authority,index['manifest'],limits=limits,
+    )
+    external_payload_require(raw == wanted)
+
+    owned = {}
+    try:
+        for row in files:
+            check()
+            name = row['blob']
+            fd = os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=stage_fd)
+            with os.fdopen(fd,'wb') as output:
+                opened = os.fstat(fd)
+                owned[name] = (opened.st_dev,opened.st_ino)
+                check(fd)
+                external_payload_copy(input_stream,output,row['size'],row['sha256'],lambda:check(fd))
+                output.flush()
+                os.fsync(fd)
+        external_payload_require(input_stream.read(1) == b'')
+        validate_external_bytes(stage_fd,manifest,revalidate_stage=revalidate_stage,limits=limits)
+        os.fsync(stage_fd)
+        check()
+        return manifest
+    except BaseException:
+        for name,identity in owned.items():
+            check()
+            info = os.stat(name,dir_fd=stage_fd,follow_symlinks=False)
+            external_payload_require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                                     and (info.st_dev,info.st_ino) == identity)
+            os.unlink(name,dir_fd=stage_fd)
+        os.fsync(stage_fd)
+        raise
+
+
 def recovery_descriptors():
     if os.environ.get('HOMECLOUD_CONFIG_MODE') != 'user-recovery-v1':
         return ()
