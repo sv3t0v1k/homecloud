@@ -16,6 +16,7 @@ SPEC = importlib.util.spec_from_file_location('fixture', HERE/'replacement-fixtu
 fixture = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fixture)
 PROOF = Path('/etc/hc-fixture-replacement-first-boot.json')
+MIXED = Path('/etc/hc-fixture-replacement-mixed.json')
 DISKS = Path('/etc/hc-replacement-disks.json')
 REGISTRY = Path('/mnt/homecloud-guest-registry')
 TOOLS = Path('/mnt/hc-tools')

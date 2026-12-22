@@ -4,11 +4,14 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 COLD = runpy.run_path(str(Path(__file__).with_name('replacement-cold-boot.py')))
 F = COLD['fixture']
@@ -38,6 +41,87 @@ class ClosedColdContract(unittest.TestCase):
         self.assertEqual(raw.count(b'/usr/bin/mount --make-private '),2)
         with self.assertRaises(ValueError):
             COLD['boot_unit'](stage,final,'other.mount')
+
+    def test_second_boot_uses_same_durable_marker_to_choose_replace_or_resume(self):
+        second = COLD['second']
+        main = second['main']
+        marker = Path('/etc/hc-fixture-replacement-mixed.json')
+        boot_id = Path('/proc/sys/kernel/random/boot_id')
+        control = b'fixed synthetic authority'
+        digest = hashlib.sha256(control).hexdigest()
+        uuid_plan = {key:f'44000000-0000-4000-8000-{index:012d}'
+                     for index,key in enumerate(('oldsource','newsource','wrongsource','journal','offsite','snapshot'),1)}
+        first_boot = {**DATA,
+            'format':'homecloud-replacement-first-boot-v1',
+            'old_uuid':uuid_plan['oldsource'],
+            'registry_uuid':uuid_plan['journal'],'offsite_uuid':uuid_plan['offsite'],
+            'snapshot_uuid':uuid_plan['snapshot'],'old_profile_sha256':digest,
+            'old_overlay_sha256':digest,'source_receipt_sha256':digest,'app_receipt_sha256':digest,
+            'app_generation':'hc_20261222T043210Z_1123456789abcdef',
+            'external_files':{'fixture.bin':digest},'registry_markers':{'r-fixture':digest,'u-fixture':digest},
+            'internal_canary':{'name':'app.bin','id':1,'sha256':digest,'size':1}}
+        def guest_path(*parts):
+            path = Path(*parts)
+            if path == boot_id:
+                return mock.Mock(**{'read_text.return_value':SECOND+'\n'})
+            if path == Path('/dev/virtio-ports/hc.status'):
+                return mock.Mock(**{'stat.return_value':SimpleNamespace(st_mode=stat.S_IFCHR)})
+            return path
+
+        def read_root(path, mode, limit, **_):
+            if path == second['PROOF']:
+                return F.canonical_record(first_boot)
+            if path == second['DISKS']:
+                return F.canonical_record(uuid_plan)
+            self.assertEqual(mode,0o600)
+            return control
+
+        class ReachedReplacementBoundary(Exception):
+            pass
+
+        for continued in (False,True):
+            with self.subTest(continued=continued):
+                exists = mock.Mock(return_value=continued)
+                replace = mock.Mock(side_effect=ReachedReplacementBoundary)
+                resume = mock.Mock()
+                verify = mock.Mock()
+                with (
+                    mock.patch.dict(main.__globals__,{'Path':guest_path,
+                        'os':SimpleNamespace(path=SimpleNamespace(lexists=exists)),
+                        'require_signed_install':verify,'exact_product_binding':mock.Mock(),
+                        'block_devices':mock.Mock(return_value={}), 'observed_mount':mock.Mock(),
+                        'sha_tree_files':mock.Mock(),'wait_database':mock.Mock(),
+                        'private_boundaries':replace,'complete_after_cold':resume}),
+                    mock.patch.multiple(F,_root_file=read_root,_root_directory=mock.Mock(),
+                                        _guest_disposable_guard=mock.Mock()),
+                ):
+                    if continued:
+                        main()
+                        replace.assert_not_called()
+                        self.assertEqual(resume.call_count,1)
+                        self.assertEqual(resume.call_args.args[1:3],(first_boot,control))
+                    else:
+                        with self.assertRaises(ReachedReplacementBoundary):
+                            main()
+                        replace.assert_called_once_with(*COLD['boot_paths'](DATA['source_key']))
+                        resume.assert_not_called()
+                exists.assert_called_once_with(marker)
+                self.assertEqual(verify.call_count,1)
+        self.assertEqual(COLD['MIXED'],marker)
+
+    def test_mixed_marker_is_exclusive_private_and_consumable_by_cold_verifier(self):
+        write = COLD['second']['persist_mixed_fixture']
+        boot = COLD['BOOT'].read_text().strip()
+        with tempfile.TemporaryDirectory() as work:
+            marker = Path(work)/COLD['MIXED'].name
+            with mock.patch.dict(write.__globals__,{'MIXED':marker}):
+                write(DATA,REQUEST,PROOF['marker'],PROOF['stage_mount_id'])
+                self.assertEqual(stat.S_IMODE(marker.stat().st_mode),0o600)
+                raw = marker.read_bytes()
+                self.assertEqual(COLD['load_mixed'](raw,DATA,REQUEST,THIRD),{**PROOF,'boot_id':boot})
+                with self.assertRaises(FileExistsError):
+                    write(DATA,REQUEST,[12,34],999)
+                self.assertEqual(marker.read_bytes(),raw)
 
     def test_actual_third_boot_and_exact_mixed_pair_are_required(self):
         self.assertEqual(COLD['load_mixed'](F.canonical_record(PROOF),DATA,REQUEST,THIRD),PROOF)
