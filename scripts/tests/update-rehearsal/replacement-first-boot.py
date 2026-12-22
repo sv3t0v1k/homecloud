@@ -26,6 +26,7 @@ SUFFIX = dict(oldsource='O', snapshot='C', journal='J', offsite='F')
 WORKER = '/usr/local/sbin/homecloud-user-update'
 HEX = r'[0-9a-f]{64}'
 GEN = r'hc_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{16}'
+FIXTURE_QUOTA_BYTES = 65536
 
 
 def need(ok, stage):
@@ -206,10 +207,41 @@ def upload_internal(api, name, data):
     return dict(id=fid,name=name,sha256=sha(data),size=len(data))
 
 
+def provision_fresh_fixture_admin(api,p):
+    # The first owner starts with zero quota. Use the same stock admin API
+    # as the signed browser canary, only for this nonce-bound fresh account.
+    need(type(p.get('id')) is str and re.fullmatch(r'[0-9a-f]{12}',p['id'])
+         and p.get('host')=='hc-ui-update-'+p['id'],'fixture owner scope')
+    email=p['host']+'@example.test'
+
+    def owner(row):
+        return (type(row) is dict and type(row.get('id')) is int
+                and 0 < row['id'] < 2147483647 and row.get('email')==email
+                and row.get('role')=='ADMIN' and row.get('isActive') is True)
+
+    def quantity(value,expected):
+        return type(value) in (int,str) and value in (expected,str(expected))
+
+    fresh=api.call('GET','/users/me')
+    need(owner(fresh) and type(fresh.get('capabilities')) is dict
+         and fresh['capabilities'].get('manageUsers') is True
+         and quantity(fresh.get('storageQuota'),0) and quantity(fresh.get('storageUsed'),0),
+         'fresh fixture owner with zero quota and usage required')
+    admin=fresh['id']
+    updated=api.call('PATCH',f'/admin/users/{admin}',{'storageQuota':str(FIXTURE_QUOTA_BYTES)})
+    need(owner(updated) and updated['id']==admin
+         and quantity(updated.get('storageQuota'),FIXTURE_QUOTA_BYTES)
+         and quantity(updated.get('storageUsed'),0)
+         and all(type(updated.get(key)) is int and updated[key]==0 for key in ('fileCount','folderCount')),
+         'fixture quota write receipt differs')
+    return admin
+
+
 def seed_api(p,pwd,progress):
     progress('CAPTURE_API_LOGIN')
     a=Api(p); a.token=a.call('POST','/auth/login',dict(email=p['host']+'@example.test',password=pwd))['accessToken']
-    admin=a.call('GET','/users/me')['id']; need(type(admin) is int and admin>0,'admin identity')
+    progress('CAPTURE_API_QUOTA')
+    admin=provision_fresh_fixture_admin(a,p)
     data=b'internal replacement continuity '+p['id'].encode()+b'\n'
     progress('CAPTURE_API_INTERNAL')
     internal=upload_internal(a,'internal-canary.txt',data)
