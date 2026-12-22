@@ -289,12 +289,79 @@ def qemu_exit_category(tail, *, truncated=False):
     return 'UNKNOWN'
 
 
-def boot(work, nonce, target, phase):
+KVM_DEVICE = '/dev/kvm'
+KVM_PHASES = ('capture','replace','resume')
+KVM_WORKFLOW_REF = 'sv3t0v1k/homecloud/.github/workflows/test-signed-native-replacement.yml@refs/heads/main'
+
+
+def hosted_kvm_uid():
+    uid = os.getuid()
+    need(sys.platform == 'linux' and uid > 0 and os.geteuid() == uid,
+         'requires unprivileged nested KVM; no live fallback')
+    return uid
+
+
+def kvm_device_identity(device):
+    # Linux registers KVM as misc character device 10:232.
+    need(stat.S_ISCHR(device.st_mode) and device.st_uid == 0
+         and (os.major(device.st_rdev),os.minor(device.st_rdev)) == (10,232),
+         'hosted KVM device identity mismatch')
+    return (device.st_dev,device.st_ino,device.st_rdev)
+
+
+def visible_kvm_identity():
+    directory = os.lstat('/dev')
+    need(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and not (directory.st_mode & 0o022),
+         'hosted KVM device directory is not protected')
+    return kvm_device_identity(os.lstat(KVM_DEVICE))
+
+
+def try_kvm_open(identity):
+    # Only an errno from open itself, never from validation/close, can trigger ACL repair.
+    try:
+        fd = os.open(KVM_DEVICE,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC)
+    except OSError as error:
+        return errno.errorcode.get(error.errno,'UNKNOWN')
+    try:
+        need(kvm_device_identity(os.fstat(fd)) == identity,'hosted KVM device changed during open')
+    finally:
+        os.close(fd)
+    return None
+
+
+def require_kvm_access(target, phase, runner_uid):
+    need(phase in KVM_PHASES and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+         and os.environ.get('GITHUB_WORKFLOW_REF') == KVM_WORKFLOW_REF
+         and hosted_kvm_uid() == runner_uid and authorize(os.environ,target['channel']) == target,
+         'hosted KVM prelaunch authority differs')
+    identity = visible_kvm_identity()
+    denied = try_kvm_open(identity)
+    if denied is None:
+        return
+    need(denied == 'EACCES',f'hosted KVM prelaunch {phase}: {denied}')
+    need(visible_kvm_identity() == identity,'hosted KVM device changed before ACL refresh')
+    # Only extend this runner UID's entry. Do not recalculate an existing mask
+    # or change other principals. A restrictive mask must fail the next open.
+    try:
+        subprocess.run(['/usr/bin/sudo','-n','--','/usr/bin/setfacl','--no-mask','-m',
+                        f'u:{runner_uid}:rw-','--',KVM_DEVICE],
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                       check=True,timeout=10)
+    except (OSError,subprocess.SubprocessError):
+        raise ValueError(f'hosted KVM prelaunch {phase}: ACL_APPLY_FAILED') from None
+    need(visible_kvm_identity() == identity,'hosted KVM device changed after ACL refresh')
+    denied = try_kvm_open(identity)
+    need(denied is None,f'hosted KVM prelaunch {phase}: ACL_REFRESH_{denied}')
+    print(f'HC_NATIVE_KVM_ACCESS phase={phase} acl_refreshed=true',flush=True)
+
+
+def boot(work, nonce, target, phase, *, runner_uid):
     event_file = work/'events'
     need(not os.path.lexists(event_file),'stale private KVM port receipt')
     command = fixture['qemu_args'](work,nonce,phase)
     command += ['-drive',f'if=none,id=tools,format=raw,file={work}/tools.iso,readonly=on',
                 '-device','scsi-cd,bus=scsi.0,drive=tools']
+    require_kvm_access(target,phase,runner_uid)
     # Do not log guest serial or QEMU stderr. Drain the latter locally into
     # a bounded in-memory tail while preserving the original exit/receipt gate.
     task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
@@ -344,8 +411,7 @@ def boot(work, nonce, target, phase):
 
 def main(channel):
     target=authorize(os.environ,channel)
-    need(sys.platform == 'linux' and os.geteuid()!=0 and os.access('/dev/kvm',os.R_OK|os.W_OK),
-         'requires unprivileged nested KVM; no live fallback')
+    runner_uid = hosted_kvm_uid()
     verify_signed_candidate(target)
     root=Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     need(shutil.disk_usage(root).free>=11*1024**3,'disposable replacement needs 11 GiB free')
@@ -360,9 +426,8 @@ def main(channel):
         nonce=secrets.token_hex(6)
         host.image(work)
         candidate_media(work,target,nonce)
-        boot(work,nonce,target,'capture')
-        boot(work,nonce,target,'replace')
-        boot(work,nonce,target,'resume')
+        for phase in KVM_PHASES:
+            boot(work,nonce,target,phase,runner_uid=runner_uid)
     print('NATIVE_SIGNED_REPLACEMENT_API_VERIFIED_NOT_UI_UPDATE',flush=True)
 
 

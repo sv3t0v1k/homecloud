@@ -1,12 +1,15 @@
 import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -22,6 +25,131 @@ env={'GITHUB_ACTIONS':'true','CI_RUNNER_KIND':'github-hosted','RUNNER_OS':'Linux
 
 class Contract(unittest.TestCase):
 
+    @contextlib.contextmanager
+    def hosted_kvm(self, *, opens=(), devices=(), open_device=None, replace_env=None,
+                   real_uid=1001, effective_uid=1001, parent_mode=0o755, platform='linux',
+                   acl_error=None):
+        device = SimpleNamespace(st_mode=stat.S_IFCHR|0o660, st_uid=0, st_dev=42,
+                                 st_ino=19, st_rdev=os.makedev(10,232))
+        choices = iter(devices)
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR|parent_mode,st_uid=0)
+        def lstat(path):
+            if path == '/dev':
+                return directory
+            self.assertEqual(path,'/dev/kvm')
+            override = next(choices,{})
+            if isinstance(override, OSError):
+                raise override
+            return SimpleNamespace(**{**vars(device),**override})
+        bound_os=SimpleNamespace(
+            environ={**env, 'RUNNER_ENVIRONMENT':'github-hosted',
+                     'GITHUB_WORKFLOW_REF':'sv3t0v1k/homecloud/.github/workflows/test-signed-native-replacement.yml@refs/heads/main',
+                     **(replace_env or {})},
+            getuid=lambda:real_uid, geteuid=lambda:effective_uid, lstat=mock.Mock(side_effect=lstat),
+            O_RDWR=os.O_RDWR, O_NOFOLLOW=os.O_NOFOLLOW, O_CLOEXEC=os.O_CLOEXEC,
+            major=os.major, minor=os.minor,
+            open=mock.Mock(side_effect=opens), fstat=mock.Mock(return_value=SimpleNamespace(
+                **{**vars(device),**(open_device or {})})), close=mock.Mock(),
+        )
+        acl = mock.Mock(side_effect=acl_error)
+        with (mock.patch.dict(host['boot'].__globals__,{'os':bound_os,'sys':SimpleNamespace(platform=platform),
+                  'subprocess':SimpleNamespace(run=acl, DEVNULL=subprocess.DEVNULL,
+                                               SubprocessError=subprocess.SubprocessError)}),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            yield bound_os, acl, output
+
+    def test_kvm_device_acl_is_refreshed_only_after_denial_for_same_runner(self):
+        target=host['pin']('test')
+        denied=PermissionError(errno.EACCES,'synthetic sensitive value')
+        with self.hosted_kvm(opens=[91,denied,92,denied,93]) as (system,acl,output):
+            for phase in ('capture','replace','resume'):
+                host['require_kvm_access'](target,phase,1001)
+        self.assertEqual(system.open.call_args_list,5*[mock.call(
+            '/dev/kvm',os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC)])
+        self.assertEqual(system.close.call_args_list,[mock.call(91),mock.call(92),mock.call(93)])
+        expected=mock.call(['/usr/bin/sudo','-n','--','/usr/bin/setfacl','--no-mask','-m',
+                            'u:1001:rw-','--','/dev/kvm'], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=10)
+        self.assertEqual(acl.call_args_list,[expected,expected])
+        self.assertEqual(output.getvalue().splitlines(),[
+            'HC_NATIVE_KVM_ACCESS phase=replace acl_refreshed=true',
+            'HC_NATIVE_KVM_ACCESS phase=resume acl_refreshed=true',
+        ])
+
+    def test_kvm_capture_initial_denial_recovers_without_workflow_grant(self):
+        target=host['pin']('test')
+        denied=PermissionError(errno.EACCES,'only the errno matters')
+        with self.hosted_kvm(opens=[denied,91]) as (system,acl,output):
+            host['require_kvm_access'](target,'capture',1001)
+        self.assertEqual(acl.call_count,1)
+        system.close.assert_called_once_with(91)
+        self.assertEqual(output.getvalue(),'HC_NATIVE_KVM_ACCESS phase=capture acl_refreshed=true\n')
+
+    def test_kvm_authority_wrong_device_or_other_errno_never_grants_acl(self):
+        target=host['pin']('test')
+        for change in (
+            {'replace_env':{'RUNNER_ENVIRONMENT':'self-hosted'}},
+            {'replace_env':{'CI_RUNNER_KIND':'self-hosted'}},
+            {'replace_env':{'GITHUB_WORKFLOW_REF':'other'}},
+            {'replace_env':{'GITHUB_TRIGGERING_ACTOR':'other'}},
+            {'replace_env':{'GITHUB_REF_PROTECTED':'false'}},
+            {'platform':'darwin'}, {'real_uid':0,'effective_uid':0},
+            {'effective_uid':0}, {'real_uid':1002,'effective_uid':1002},
+            {'parent_mode':0o777},
+            {'devices':[{'st_mode':stat.S_IFLNK|0o777}]},
+            {'devices':[{'st_mode':stat.S_IFREG|0o660}]},
+            {'devices':[{'st_rdev':os.makedev(1,3)}]},
+            {'devices':[{'st_uid':1001}]},
+            {'devices':[OSError(errno.ENOENT,'not printed')]},
+            {'opens':[OSError(errno.EPERM,'not printed')]},
+            {'opens':[OSError(errno.ENOENT,'not printed')]},
+        ):
+            with self.subTest(case=change), self.hosted_kvm(**change) as (_,acl,output):
+                with self.assertRaises((ValueError,OSError)):
+                    host['require_kvm_access'](target,'replace',1001)
+                acl.assert_not_called()
+                self.assertEqual(output.getvalue(),'')
+        with self.hosted_kvm() as (system,acl,_):
+            with self.assertRaises(ValueError):
+                host['require_kvm_access']({**target,'manifest':'0'*64},'replace',1001)
+            with self.assertRaises(ValueError):
+                host['require_kvm_access'](target,'untrusted phase',1001)
+            system.lstat.assert_not_called()
+            acl.assert_not_called()
+
+    def test_kvm_failed_acl_or_device_drift_never_passes(self):
+        target=host['pin']('test')
+        denied=PermissionError(errno.EACCES,'synthetic credential should stay private')
+        for change,count in (
+            ({'opens':[denied], 'devices':[{}, {'st_ino':20}]},0),
+            ({'opens':[denied], 'devices':[{}, {}, {'st_dev':43}]},1),
+            ({'opens':[denied,denied]},1),
+            ({'opens':[denied], 'acl_error':subprocess.TimeoutExpired('private command',10)},1),
+            ({'opens':[91], 'open_device':{'st_ino':21}},0),
+        ):
+            with self.subTest(case=change), self.hosted_kvm(**change) as (system,acl,output):
+                with self.assertRaises(ValueError) as failure:
+                    host['require_kvm_access'](target,'replace',1001)
+                self.assertNotIn('private',str(failure.exception))
+                self.assertEqual(acl.call_count,count)
+                self.assertEqual(output.getvalue(),'')
+                if 'open_device' in change:
+                    system.close.assert_called_once_with(91)
+
+    def test_denied_kvm_prelaunch_starts_no_qemu(self):
+        target=host['pin']('test')
+        denied=mock.Mock(side_effect=ValueError('hosted KVM refusal'))
+        with (
+            tempfile.TemporaryDirectory() as name,
+            mock.patch.dict(host['fixture'],{'qemu_args':lambda *_:['private-fixture']}),
+            mock.patch.dict(host['boot'].__globals__,{'require_kvm_access':denied}),
+            mock.patch('subprocess.Popen') as qemu,
+        ):
+            with self.assertRaisesRegex(ValueError,'hosted KVM refusal'):
+                host['boot'](Path(name),nonce,target,'replace',runner_uid=1001)
+        denied.assert_called_once_with(target,'replace',1001)
+        qemu.assert_not_called()
+
     @staticmethod
     def replacement_receipt(**fields):
         row = dict(phase='REPLACEMENT_MIXED_FENCED', fixture_id=nonce,
@@ -33,6 +161,7 @@ class Contract(unittest.TestCase):
     def exit_observation(self, work, transitions, *, diagnostic=b''):
         events = work/'events'
         child = mock.Mock()
+        prelaunch = mock.Mock()
         transitions = iter(transitions)
         status = None
         reader, writer = os.pipe()
@@ -50,6 +179,7 @@ class Contract(unittest.TestCase):
                 return status
             child.poll.side_effect = poll
             def start(_argv, *, stdin, stdout, stderr, **kwargs):
+                prelaunch.assert_called_once_with(candidate,'replace',1001)
                 self.assertEqual(stderr,subprocess.PIPE)
                 self.assertTrue(kwargs.get('env',{}).get('LC_ALL') == 'C','QEMU diagnostics need a fixed locale')
                 if diagnostic:
@@ -58,6 +188,7 @@ class Contract(unittest.TestCase):
             with (
                 mock.patch.dict(host['fixture'], {'qemu_args':lambda *_:['private-fixture']}),
                 mock.patch('subprocess.Popen', side_effect=start) as started,
+                mock.patch.dict(host['boot'].__globals__,{'require_kvm_access':prelaunch}),
                 mock.patch('time.sleep'),
                 contextlib.redirect_stdout(io.StringIO()) as output,
             ):
@@ -70,7 +201,7 @@ class Contract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             work = Path(name)
             with self.exit_observation(work, [(0,raw)]) as output:
-                host['boot'](work,nonce,candidate,'replace')
+                host['boot'](work,nonce,candidate,'replace',runner_uid=1001)
             self.assertEqual((work/'evidence-replace.json').read_bytes(),raw)
             self.assertEqual(output.getvalue(), 'HC_NATIVE_REPLACEMENT '+raw.decode())
             self.assertFalse((work/'events').exists())
@@ -81,7 +212,7 @@ class Contract(unittest.TestCase):
             work = Path(name)
             with self.exit_observation(work, [(None,raw),(0,raw+raw)]) as output:
                 with self.assertRaisesRegex(ValueError,'duplicate disposable replacement receipt'):
-                    host['boot'](work,nonce,candidate,'replace')
+                    host['boot'](work,nonce,candidate,'replace',runner_uid=1001)
             self.assertEqual(output.getvalue(),'')
             self.assertFalse((work/'evidence-replace.json').exists())
 
@@ -99,7 +230,7 @@ class Contract(unittest.TestCase):
                 work = Path(name)
                 with self.exit_observation(work, [(status,receipt)]) as output:
                     with self.assertRaisesRegex(ValueError,error):
-                        host['boot'](work,nonce,candidate,'replace')
+                        host['boot'](work,nonce,candidate,'replace',runner_uid=1001)
                 self.assertEqual(output.getvalue(),'')
                 self.assertFalse((work/'evidence-replace.json').exists())
 
@@ -127,7 +258,7 @@ class Contract(unittest.TestCase):
                 work = Path(name)
                 with self.exit_observation(work, [(1,None)], diagnostic=line+b'\n') as output:
                     with self.assertRaises(ValueError) as failure:
-                        host['boot'](work,nonce,candidate,'replace')
+                        host['boot'](work,nonce,candidate,'replace',runner_uid=1001)
                 self.assertEqual(str(failure.exception),
                                  f'disposable guest exited at replace: QEMU_NONZERO_EXIT 1 {reason}')
                 self.assertNotIn(private.decode(),str(failure.exception)+output.getvalue())
@@ -200,12 +331,12 @@ class Contract(unittest.TestCase):
             work=Path(name)
             with (
                 mock.patch.dict(host['fixture'],{'qemu_args':lambda *_:[sys.executable,'-IB','-c',code]}),
-                mock.patch.dict(boot.__globals__,{'qemu_exit_category':classify}),
+                mock.patch.dict(boot.__globals__,{'qemu_exit_category':classify,'require_kvm_access':mock.Mock()}),
                 contextlib.redirect_stdout(io.StringIO()) as stdout,
                 contextlib.redirect_stderr(io.StringIO()) as stderr,
             ):
                 with self.assertRaisesRegex(ValueError,'^disposable guest exited at replace: QEMU_NONZERO_EXIT 1 PERMISSION_DENIED$'):
-                    boot(work,nonce,candidate,'replace')
+                    boot(work,nonce,candidate,'replace',runner_uid=1001)
             self.assertEqual(observed,[8192])
             self.assertEqual(stdout.getvalue()+stderr.getvalue(),'')
             self.assertEqual(set(work.iterdir()),set())
@@ -216,7 +347,7 @@ class Contract(unittest.TestCase):
             work = Path(name)
             with self.exit_observation(work, [(1,raw)]) as output:
                 with self.assertRaisesRegex(ValueError,'replace: INTERRUPT VERIFIED_BYTES$'):
-                    host['boot'](work,nonce,candidate,'replace')
+                    host['boot'](work,nonce,candidate,'replace',runner_uid=1001)
             self.assertEqual(output.getvalue(),'')
             self.assertFalse((work/'evidence-replace.json').exists())
 
