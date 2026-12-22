@@ -666,6 +666,362 @@ def restore_storage(snapshot, root_fd, archive_path, expected_sha, expected_coun
     return switch_staged_storage(snapshot, root_fd, checkpoint)
 
 
+# Separate external byte generations. The caller must qualify an offline or
+# independently immutable source, an exclusive private stage, and (for replay)
+# a separately approved, exclusively held empty replacement. These callbacks
+# revalidate that authority; no manifest field is an authority for a host path.
+EXTERNAL_BYTES_LIMITS = {"max_entries": 100000, "max_bytes": 16 * 1024**4}
+_EXT_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_EXT_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_EXT_WRITE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
+_EXT_CHUNK = 1024 * 1024
+
+
+def external_mount_id(fd):
+    # st_dev alone misses bind mounts. Production requires Linux mount IDs.
+    with open("/proc/self/fdinfo/" + str(fd), encoding="ascii") as info:
+        matches = [line.split()[1] for line in info if line.startswith("mnt_id:")]
+    require(len(matches) == 1 and matches[0].isdigit(), "External mount ID unavailable")
+    return int(matches[0])
+
+
+def _ext_limits(limits):
+    require(type(limits) is dict and limits.keys() == EXTERNAL_BYTES_LIMITS.keys()
+            and all(type(value) is int and 0 <= value <= EXTERNAL_BYTES_LIMITS[key]
+                    for key, value in limits.items()), "Invalid external byte limits")
+    return limits.copy()
+
+
+def _ext_path(parts):
+    require(type(parts) is list and 0 < len(parts) <= 32, "Invalid external path depth")
+    total = 0
+    for part in parts:
+        require(type(part) is str and part not in ("", ".", "..", ".tmp")
+                and not any(ch in part for ch in ("/", "\\", "\x00"))
+                and not part.startswith((".homecloud-", ".restore-", ".hc-probe-")),
+                "Unsafe or reserved external path")
+        try:
+            count = len(part.encode("utf-8", "strict"))
+        except UnicodeError:
+            raise storage.StorageError("External path is not representable in UTF-8")
+        require(count <= 255, "External path component too long")
+        total += count + 1
+    require(total <= 4096, "External path too long")
+    return tuple(parts)
+
+
+def _ext_signature(info):
+    return (identity(info), info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _ext_root(fd, revalidate):
+    require(callable(revalidate), "External authority callback required")
+    revalidate(fd)
+    info = os.fstat(fd)
+    require(stat.S_ISDIR(info.st_mode), "External root is not a directory")
+    return identity(info), external_mount_id(fd)
+
+
+def _ext_guard(fd, expected, revalidate):
+    require(_ext_root(fd, revalidate) == expected, "External root identity changed")
+
+
+def _ext_child(fd, mount, directory=None):
+    info = os.fstat(fd)
+    require(info.st_dev == mount[0][0] and external_mount_id(fd) == mount[1],
+            "External mount boundary refused")
+    if directory is True:
+        require(stat.S_ISDIR(info.st_mode), "External directory expected")
+    elif directory is False:
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                "External nonregular or hard-linked file refused")
+    return info
+
+
+def _ext_visible(parent, name, fd):
+    visible = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    require(_ext_signature(visible) == _ext_signature(os.fstat(fd)),
+            "External entry changed or was replaced")
+
+
+def _ext_names(fd, limit):
+    # os.listdir can allocate an unbounded directory in one call.
+    names = []
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            require(len(names) < limit, "External entry count exceeded")
+            names.append(entry.name)
+    return sorted(names)
+
+
+def _ext_empty(fd):
+    with os.scandir(fd) as entries:
+        require(next(entries, None) is None, "External stage or target not empty")
+
+
+def _ext_copy(source, expected_size, output, mount, check):
+    before = _ext_child(source, mount, False)
+    require(before.st_size == expected_size, "External byte size mismatch")
+    h = hashlib.sha256()
+    left = expected_size
+    while left:
+        check()
+        block = os.read(source, min(left, _EXT_CHUNK))
+        require(bool(block), "External file truncated during read")
+        h.update(block)
+        left -= len(block)
+        if output is not None:
+            view = memoryview(block)
+            while view:
+                written = os.write(output, view)
+                require(written > 0, "External write made no progress")
+                view = view[written:]
+    require(not os.read(source, 1), "External file grew during read")
+    require(_ext_signature(before) == _ext_signature(os.fstat(source)),
+            "External file changed during read")
+    check()
+    return h.hexdigest()
+
+
+def _ext_walk(root_fd, mount, check, limits, visitor):
+    """Bounded preorder walk, with no following of links or alternate mounts."""
+    count = size = 0
+
+    def walk(directory, parents):
+        nonlocal count, size
+        check()
+        before = _ext_child(directory, mount, True)
+        for name in _ext_names(directory, limits["max_entries"] - count):
+            check()
+            path = parents + [name]
+            _ext_path(path)
+            count += 1
+            require(count <= limits["max_entries"], "External entry count exceeded")
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            require(is_dir or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+                    "External nonregular or hard-linked file refused")
+            fd = os.open(name, _EXT_DIRECTORY if is_dir else _EXT_READ, dir_fd=directory)
+            try:
+                opened = _ext_child(fd, mount, is_dir)
+                require(_ext_signature(info) == _ext_signature(opened),
+                        "External entry changed on open")
+                if not is_dir:
+                    size += opened.st_size
+                    require(size <= limits["max_bytes"], "External byte limit exceeded")
+                visitor(path, fd, is_dir, opened.st_size, count)
+                if is_dir:
+                    walk(fd, path)
+                _ext_visible(directory, name, fd)
+                require(_ext_signature(opened) == _ext_signature(os.fstat(fd)),
+                        "External entry changed during traversal")
+            finally:
+                os.close(fd)
+        require(_ext_signature(before) == _ext_signature(os.fstat(directory)),
+                "External directory changed during traversal")
+        check()
+
+    walk(root_fd, [])
+
+
+def validate_external_bytes_manifest(manifest, *, limits):
+    """Pure closed manifest decoder; returns ordered (path tuple, entry dict) pairs."""
+    limits = _ext_limits(limits)
+    require(type(manifest) is dict and set(manifest) == {"version", "entries"}
+            and type(manifest["version"]) is int and manifest["version"] == 1
+            and type(manifest["entries"]) is list
+            and len(manifest["entries"]) <= limits["max_entries"],
+            "Invalid external manifest")
+    entries, dirs, total, last = [], set(), 0, None
+    for index, row in enumerate(manifest["entries"], 1):
+        require(type(row) is dict and row.get("kind") in ("directory", "file"),
+                "Invalid external manifest entry")
+        path = _ext_path(row.get("path"))
+        require((last is None or last < path) and (len(path) == 1 or path[:-1] in dirs),
+                "External manifest path duplicate, out of order or lacks parent")
+        last = path
+        if row["kind"] == "directory":
+            require(set(row) == {"path", "kind"}, "Unknown external directory metadata")
+            dirs.add(path)
+        else:
+            require(set(row) == {"path", "kind", "size", "sha256", "blob"}
+                    and type(row["size"]) is int and row["size"] >= 0
+                    and type(row["sha256"]) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+                    and row["blob"] == "blob-" + format(index, "08d"),
+                    "Invalid external file manifest metadata")
+            total += row["size"]
+            require(total <= limits["max_bytes"], "External byte limit exceeded")
+        entries.append((path, dict(row, path=list(path))))
+    return entries
+
+
+def capture_external_bytes(source_fd, stage_fd, *, revalidate_source, revalidate_stage, limits):
+    """Capture only approved stable source bytes into an exclusive private stage.
+
+    The caller must encrypt the returned manifest and exact stage blobs, and
+    independently verify offsite copies. Plaintext stage never grants access.
+    """
+    limits = _ext_limits(limits)
+    source = _ext_root(source_fd, revalidate_source)
+    stage = _ext_root(stage_fd, revalidate_stage)
+    require(source[0] != stage[0], "External source/stage overlap")
+    _ext_empty(stage_fd)
+    entries, owned = [], {}
+
+    def check():
+        _ext_guard(source_fd, source, revalidate_source)
+        _ext_guard(stage_fd, stage, revalidate_stage)
+
+    def visit(path, fd, directory, size, index):
+        if directory:
+            entries.append({"path": path, "kind": "directory"})
+            return
+        name = "blob-" + format(index, "08d")
+        check()
+        output = os.open(name, _EXT_WRITE, 0o600, dir_fd=stage_fd)
+        try:
+            owned[name] = identity(_ext_child(output, stage, False))
+            sha = _ext_copy(fd, size, output, source, check)
+            os.fsync(output)
+            _ext_visible(stage_fd, name, output)
+        finally:
+            os.close(output)
+        entries.append({"path": path, "kind": "file", "size": size,
+                        "sha256": sha, "blob": name})
+
+    try:
+        _ext_walk(source_fd, source, check, limits, visit)
+        os.fsync(stage_fd)
+        manifest = {"version": 1, "entries": entries}
+        validate_external_bytes(stage_fd, manifest, revalidate_stage=revalidate_stage,
+                                limits=limits)
+        check()
+        return manifest
+    except BaseException:
+        # Never delete a replacement or any unowned stage file. If authority
+        # has changed, leave all remaining artifacts to the operator.
+        _ext_guard(stage_fd, stage, revalidate_stage)
+        for name, created in owned.items():
+            _ext_guard(stage_fd, stage, revalidate_stage)
+            info = os.stat(name, dir_fd=stage_fd, follow_symlinks=False)
+            require(identity(info) == created and stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1, "External stage cleanup identity changed")
+            os.unlink(name, dir_fd=stage_fd)
+        os.fsync(stage_fd)
+        raise
+
+
+def _ext_blob(stage_fd, mount, row, check, output=None):
+    fd = os.open(row["blob"], _EXT_READ, dir_fd=stage_fd)
+    try:
+        sha = _ext_copy(fd, row["size"], output, mount, check)
+        require(sha == row["sha256"], "External byte digest mismatch")
+        _ext_visible(stage_fd, row["blob"], fd)
+    finally:
+        os.close(fd)
+
+
+def validate_external_bytes(stage_fd, manifest, *, revalidate_stage, limits):
+    """Prevalidate every staged file and refuse extra files, dirs or aliases."""
+    limits = _ext_limits(limits)
+    entries = validate_external_bytes_manifest(manifest, limits=limits)
+    stage = _ext_root(stage_fd, revalidate_stage)
+
+    def check():
+        _ext_guard(stage_fd, stage, revalidate_stage)
+
+    before = os.fstat(stage_fd)
+    expected = sorted(row["blob"] for _, row in entries if row["kind"] == "file")
+    require(_ext_names(stage_fd, len(expected)) == expected, "External stage inventory mismatch")
+    for _, row in entries:
+        check()
+        if row["kind"] == "file":
+            _ext_blob(stage_fd, stage, row, check)
+    require(_ext_signature(before) == _ext_signature(os.fstat(stage_fd)),
+            "External stage changed during validation")
+    check()
+
+
+def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
+                           revalidate_target, limits):
+    """Append-only replay to an approved empty replacement; never unlink target.
+
+    On failure after first write, retain partial files for explicit operator
+    recovery. A retry is refused because the target is no longer empty.
+    """
+    limits = _ext_limits(limits)
+    entries = validate_external_bytes_manifest(manifest, limits=limits)
+    stage = _ext_root(stage_fd, revalidate_stage)
+    target = _ext_root(target_fd, revalidate_target)
+    require(stage[0] != target[0], "External stage/target overlap")
+
+    def check():
+        _ext_guard(stage_fd, stage, revalidate_stage)
+        _ext_guard(target_fd, target, revalidate_target)
+
+    _ext_empty(target_fd)
+    validate_external_bytes(stage_fd, manifest, revalidate_stage=revalidate_stage,
+                            limits=limits)
+    check()
+    _ext_empty(target_fd)
+    created_dirs = {(): target[0]}
+    for path, row in entries:
+        check()
+        parent = os.dup(target_fd)
+        try:
+            for index, component in enumerate(path[:-1], 1):
+                child = os.open(component, _EXT_DIRECTORY, dir_fd=parent)
+                try:
+                    require(identity(_ext_child(child, target, True)) == created_dirs[path[:index]],
+                            "External created directory replaced")
+                    _ext_visible(parent, component, child)
+                except BaseException:
+                    os.close(child)
+                    raise
+                os.close(parent)
+                parent = child
+            check()
+            name = path[-1]
+            if row["kind"] == "directory":
+                os.mkdir(name, 0o700, dir_fd=parent)
+                output = os.open(name, _EXT_DIRECTORY, dir_fd=parent)
+                try:
+                    created_dirs[path] = identity(_ext_child(output, target, True))
+                    _ext_empty(output)
+                    os.fsync(output)
+                    _ext_visible(parent, name, output)
+                finally:
+                    os.close(output)
+            else:
+                output = os.open(name, _EXT_WRITE, 0o600, dir_fd=parent)
+                try:
+                    _ext_child(output, target, False)
+                    _ext_blob(stage_fd, stage, row, check, output)
+                    os.fsync(output)
+                    _ext_visible(parent, name, output)
+                finally:
+                    os.close(output)
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    os.fsync(target_fd)
+    observed = []
+
+    def readback(path, fd, directory, size, index):
+        if directory:
+            observed.append({"path": path, "kind": "directory"})
+        else:
+            observed.append({"path": path, "kind": "file", "size": size,
+                             "sha256": _ext_copy(fd, size, None, target, check),
+                             "blob": "blob-" + format(index, "08d")})
+
+    _ext_walk(target_fd, target, check, limits, readback)
+    require(observed == manifest["entries"], "External replacement readback mismatch")
+    check()
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in ("scan-archive", "sparse-metadata"):
         raise SystemExit("Use the verified restore maintenance lifecycle")
