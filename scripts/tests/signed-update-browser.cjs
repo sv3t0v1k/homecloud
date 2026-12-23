@@ -12,6 +12,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const BASE_COMMIT = '9f76b4b71fed2af1cb4ba562511b145e604424cf';
 const BASE_RELEASE = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe';
+const RELEASE_FIXTURE_COMMIT = '49fef12efbe8fd85328ef20402ca6393a6b4f600';
+const RELEASE_FIXTURE_MANIFEST = 'a514a5c8576f129c018879f02a337193e071267f86fd33730b080ebd94b36ac2';
+const RELEASE_FIXTURE_TAG = 'v1.0.7';
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
 const TEST_BASELINE_COMMIT = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
 const TEST_BASELINE_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
@@ -116,13 +119,13 @@ function validatePlan(raw) {
   else requireCheck(sourceProof === null, 'INVALID_SOURCE_PROOF');
   requireCheck(identity(baseline) &&
     (channel === 'release'
-      ? baseline.commit === BASE_COMMIT && baseline.version === 'v1.0.6' && baseline.manifestSha256 === BASE_RELEASE
+      ? (releaseFixture ? baseline.commit === RELEASE_FIXTURE_COMMIT && baseline.version === RELEASE_FIXTURE_TAG && baseline.manifestSha256 === RELEASE_FIXTURE_MANIFEST : baseline.commit === BASE_COMMIT && baseline.version === 'v1.0.6' && baseline.manifestSha256 === BASE_RELEASE)
       : baseline.commit === TEST_BASELINE_COMMIT && baseline.version === `test-${TEST_BASELINE_COMMIT}` &&
         baseline.manifestSha256 === TEST_BASELINE_MANIFEST), 'INVALID_BASELINE');
   if (target !== null || mode === 'install') {
     requireCheck(identity(target) && target.commit !== baseline.commit && target.manifestSha256 !== baseline.manifestSha256 &&
       target.manifestSha256 !== BASE_RELEASE && (channel === 'test' ? target.version === `test-${target.commit}` :
-        newerStable(target.version)), 'INVALID_TARGET');
+        newerStable(target.version, releaseFixture ? 7 : 6)), 'INVALID_TARGET');
   }
   if (historicalInstall) requireCheck(exactPublishedB(target), 'INVALID_TARGET');
   if (nextTestFixture) requireCheck(target.commit === NEXT_TEST_COMMIT && target.manifestSha256 === NEXT_TEST_MANIFEST, 'INVALID_TARGET');
@@ -220,11 +223,11 @@ function verifySourceProof(plan, resolve = gitCommitObject) {
     targetTree: b.tree, targetParents: b.parents };
 }
 
-function newerStable(version) {
+function newerStable(version, minimumPatch = 6) {
   const parts = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.exec(version);
   if (!parts) return false;
   const [major, minor, patch] = parts.slice(1).map(Number);
-  return major > 1 || (major === 1 && (minor > 0 || patch > 6));
+  return major > 1 || (major === 1 && (minor > 0 || patch > minimumPatch));
 }
 
 function assertSource(plan, check, source = plan.baseline) {
@@ -342,10 +345,10 @@ function verifyReleasePermit(plan, permit, bootId) {
     plan.origin === 'https://' + fixtureDns(plan.fixtureId) + ':8443' && plan.sourceProof === null &&
     keys(permit, ['format','fixtureId','bootId','source','sourceId','target','targetId','targetTag']) &&
     permit.format === 'homecloud-ci-release-install-v1' && permit.fixtureId === plan.fixtureId &&
-    permit.bootId === bootId && permit.source === BASE_COMMIT && permit.sourceId === BASE_RELEASE &&
+    permit.bootId === bootId && permit.source === RELEASE_FIXTURE_COMMIT && permit.sourceId === RELEASE_FIXTURE_MANIFEST &&
     plan.baseline?.commit === permit.source && plan.baseline?.manifestSha256 === permit.sourceId &&
     plan.target?.commit === permit.target && plan.target?.manifestSha256 === permit.targetId &&
-    plan.target?.version === permit.targetTag && newerStable(permit.targetTag), 'NOT_RELEASE_INSTALL_FIXTURE');
+    plan.target?.version === permit.targetTag && newerStable(permit.targetTag, 7), 'NOT_RELEASE_INSTALL_FIXTURE');
 }
 
 function verifyNextTestPermit(plan, permit, bootId) {
