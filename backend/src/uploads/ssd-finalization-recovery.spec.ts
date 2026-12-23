@@ -355,6 +355,39 @@ describe("isolated SSD recovery restart and cleanup orchestration (portable)", (
       expect(store.commit).toHaveBeenCalledTimes(state === "committed" ? 0 : 1);
     },
   );
+  it("verifies an already committed target exactly once, after authoritative lookup and before cleanup", async () => {
+    seed("committed", "final");
+    await run();
+    expect(events.filter(value => value === "sync final")).toHaveLength(1);
+    expect(events.lastIndexOf("lookup")).toBeLessThan(events.indexOf("sync final"));
+    expect(events.indexOf("sync final")).toBeLessThan(events.indexOf("before unlink 0"));
+    expect(store.commit).not.toHaveBeenCalled();
+    expect(operation.cleanupState).toBe("cleaned");
+  });
+  it("keeps independent checks before publication commit and before source deletion", async () => {
+    seed("published", "final");
+    await run();
+    expect(events.filter(value => value === "sync final")).toHaveLength(2);
+    expect(events.indexOf("sync final")).toBeLessThan(events.indexOf("before commit"));
+    expect(events.lastIndexOf("sync final")).toBeGreaterThan(events.indexOf("after commit"));
+    expect(events.lastIndexOf("sync final")).toBeLessThan(events.indexOf("before unlink 0"));
+  });
+  it("retains every source chunk without an authoritative committed file", async () => {
+    seed("committed", "final");
+    file = null;
+    await expect(run()).rejects.toThrow("Authoritative committed outcome");
+    expect(fs.readdirSync(source)).toEqual(["0", "1"]);
+    expect(operation.cleanupState).toBe("pending");
+    expect(store.commit).not.toHaveBeenCalled();
+  });
+  it("retains every source chunk when an already committed target is corrupt", async () => {
+    seed("committed", "final");
+    fs.writeFileSync(operation.binding.storagePath, Buffer.alloc(bytes.length, 42));
+    await expect(run()).rejects.toThrow("integrity mismatch");
+    expect(fs.readdirSync(source)).toEqual(["0", "1"]);
+    expect(operation.cleanupState).toBe("pending");
+    expect(store.commit).not.toHaveBeenCalled();
+  });
   it.each([
     "before verified",
     "after verified",
