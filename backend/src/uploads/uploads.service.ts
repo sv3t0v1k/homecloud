@@ -1,3 +1,4 @@
+import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
 import { UploadThrottleException } from "./upload-rate-limit";
@@ -432,6 +433,7 @@ export class UploadsService {
 
       if (access && this.ssdUploads?.enabled)
         await this.ssdUploads.reserveLegacyCapacity(manager, totalSize);
+      else await requireSsdUpdateAdmission(manager);
 
       const session = manager.create(UploadSessionEntity, {
         uploadId,

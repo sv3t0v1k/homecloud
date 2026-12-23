@@ -59,7 +59,7 @@ sudo ./deploy/user/install.sh
 
 | Раздел | Материалы |
 | --- | --- |
-| Администрирование | [Первый администратор](docs/runbooks/admin-bootstrap.md) · [Эксплуатация](docs/runbooks/operations-runbook.md) |
+| Администрирование | [Первый администратор](docs/runbooks/admin-bootstrap.md) · [Пауза загрузок](docs/runbooks/upload-admission.md) · [Эксплуатация](docs/runbooks/operations-runbook.md) |
 | Сохранность данных | [Резервное копирование и восстановление](docs/runbooks/backup-and-restore.md) · [Управление секретами](docs/security/secret-lifecycle.md) |
 | Разработка | [Веб-интерфейс на React](frontend/) · [Сервер на NestJS](backend/) · [Архитектура развёртывания](docs/architecture/production-topology.md) |
 | Внешние библиотеки | [Поддерживаемые версии, настройка и ограничения](docs/runbooks/external-libraries.md) |

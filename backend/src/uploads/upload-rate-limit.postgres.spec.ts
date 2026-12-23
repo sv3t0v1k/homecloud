@@ -1,3 +1,4 @@
+import { UploadAdmissionSettings1792833000000 } from "../migrations/1792833000000-UploadAdmissionSettings";
 import { UploadWorkspaceEntity, LEGACY_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { StorageLocationEntity, LEGACY_STORAGE_LOCATION } from "../entities/storage-location.entity";
 import { INestApplication, ValidationPipe } from "@nestjs/common";
@@ -86,6 +87,7 @@ postgres(
     try {
       await migrationRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(migrationRunner);
+      await new UploadAdmissionSettings1792833000000().up(migrationRunner);
       await migrationRunner.commitTransaction();
     } finally {
       if (migrationRunner.isTransactionActive) {

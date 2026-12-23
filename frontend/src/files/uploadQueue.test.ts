@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AxiosRequestConfig } from 'axios'
+import { PublicUploadTransport } from '../sharing/publicUploadTransport'
 import { apiRequest } from '../api/client'
 import { ApiError } from '../api/errors'
 import * as storageChanges from '../account/storageChanges'
@@ -111,6 +112,86 @@ beforeEach(() => { vi.stubGlobal('crypto', { subtle: { digest: async (_algorithm
 afterEach(() => { for (const q of queues.splice(0)) q.dispose(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('UploadQueue', () => {
+  async function heldFinalizer(guest: boolean, retryAfter?: string, code = 'SSD_FINALIZATION_BUSY', ttlMs?: number) {
+    const server = fixture(), original = request.getMockImplementation()!
+    const first = deferred(), releaseFirst = deferred()
+    const proof = '/sharing/public/test-link'
+    const observed: string[] = []
+    let free = false, attempts = 0
+    vi.stubGlobal('crypto', { ...crypto, randomUUID: () => '12345678-4321-4000-8000-ccccdddd0001' })
+    request.mockImplementation(async (cfg) => {
+      const url = cfg.url!.replace(proof, '')
+      if (url === '/upload-authorizations') return { proof: 'fixture', expiresAt: '2030-01-01T00:00:00Z' }
+      if (url === '/uploads/limits') return { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000, storageMode: 'ssd', ssdChunkConcurrency: 2 }
+      observed.push(`${cfg.method} ${url}`)
+      if (url.endsWith('/complete')) {
+        if (++attempts === 1) { first.resolve(); await releaseFirst.promise }
+        if (!free) throw new ApiError('SSD finalization is busy', 'busy', 503, retryAfter, code)
+      }
+      const result = await original({ ...cfg, url })
+      if (ttlMs !== undefined && url === '/uploads/session') return { ...(result as TestSession), expiresAt: new Date(Date.now() + ttlMs).toISOString() }
+      return result
+    })
+    const q = new UploadQueue(42, null, guest ? new PublicUploadTransport('test-link', '') : undefined)
+    queues.push(q)
+    const input = ssdFile('postavka.pdf', 3)
+    const [id] = q.enqueue([input]); await first.promise
+    vi.useFakeTimers(); releaseFirst.resolve(); await vi.advanceTimersByTimeAsync(0)
+    return { q, id, server, input, observed, unlock: () => { free = true } }
+  }
+  it.each([false, true])('waits out a long HDD writer and retries only completion (guest=%s)', async (guest) => {
+    const t = await heldFinalizer(guest)
+    expect(state(t.q, t.id).state).toBe('waiting-hdd')
+    const slices = vi.mocked(t.input.slice).mock.calls.length, cut = t.observed.indexOf('POST /uploads/session/u1/complete')
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(state(t.q, t.id)).toMatchObject({ state: 'waiting-hdd', committedBytes: 3 })
+    t.unlock(); await vi.advanceTimersByTimeAsync(40_000)
+    expect(state(t.q, t.id)).toMatchObject({ state: 'completed', committedBytes: 3 })
+    expect(t.observed.slice(cut).length).toBeGreaterThan(3)
+    expect(t.observed.slice(cut).every(r => r === 'POST /uploads/session/u1/complete')).toBe(true)
+    expect(t.observed.slice(cut).length).toBeLessThan(20)
+    expect(vi.mocked(t.input.slice).mock.calls.length).toBe(slices)
+    expect(t.server.creates()).toBe(1); expect(t.server.chunkIndexes()).toEqual([0])
+  })
+  it('pauses after the bounded HDD wait; explicit resume respects Retry-After and never resends file data', async () => {
+    const t = await heldFinalizer(true, '10800')
+    const marker = t.observed.length, slices = vi.mocked(t.input.slice).mock.calls.length
+    await vi.advanceTimersByTimeAsync(2 * 3600_000)
+    expect(state(t.q, t.id)).toMatchObject({ state: 'paused', committedBytes: 3 })
+    expect(state(t.q, t.id).error).toMatch(/части|частей/i)
+    expect(t.observed.slice(marker)).toEqual([])
+    t.unlock(); t.q.resume(t.id); await vi.advanceTimersByTimeAsync(3600_000 - 1)
+    expect(t.observed.slice(marker)).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(state(t.q, t.id).state).toBe('completed')
+    expect(t.observed.slice(marker)).toEqual(['POST /uploads/session/u1/complete'])
+    expect(vi.mocked(t.input.slice).mock.calls.length).toBe(slices)
+  })
+  it('stops automatic completion polling at the server session expiry even within the two-hour window', async () => {
+    const t = await heldFinalizer(false, '600', 'SSD_FINALIZATION_BUSY', 45_000)
+    const n = t.observed.length
+    await vi.advanceTimersByTimeAsync(46_000)
+    expect(state(t.q, t.id)).toMatchObject({ state: 'paused', committedBytes: 3 })
+    await vi.advanceTimersByTimeAsync(700_000)
+    expect(t.observed).toHaveLength(n)
+  })
+  it('cancels the HDD timer on Pause and Cancel without re-entering /complete', async () => {
+    const t = await heldFinalizer(false, '120')
+    const start = t.observed.length
+    t.q.pause(t.id); await vi.advanceTimersByTimeAsync(120_000)
+    expect(state(t.q, t.id).state).toBe('paused'); expect(t.observed.slice(start)).toEqual([])
+    t.q.resume(t.id); await vi.advanceTimersByTimeAsync(0)
+    expect(state(t.q, t.id).state).toBe('waiting-hdd')
+    t.q.cancel(t.id); await vi.advanceTimersByTimeAsync(600_000)
+    expect(state(t.q, t.id).state).toBe('cancelled')
+    expect(t.observed.slice(start).filter(r => r.endsWith('/complete'))).toHaveLength(1)
+  })
+  it('does not convert an untyped 503 into prolonged public HDD polling', async () => {
+    const t = await heldFinalizer(true, undefined, 'OTHER_FAILURE')
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(state(t.q, t.id).state).toBe('error')
+    expect(t.observed.filter(r => r.endsWith('/complete'))).toHaveLength(3)
+  })
   it('starts on two SSD lanes, probes four on a sufficiently large file, and never overlaps the next file', async () => {
     const server = fixture()
     const original = request.getMockImplementation()!

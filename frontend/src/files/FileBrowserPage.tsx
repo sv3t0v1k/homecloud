@@ -1583,7 +1583,7 @@ function useUploadDestinations(items: readonly UploadQueueItem[]) {
 }
 
 function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
-  const canPause = ['queued', 'preparing', 'hashing', 'uploading', 'retrying'].includes(item.state)
+  const canPause = ['queued', 'preparing', 'hashing', 'uploading', 'retrying', 'waiting-hdd'].includes(item.state)
   const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile && !item.cancellationPending
   const canCancel = !['completed', 'cancelled', 'cancelling', 'completing'].includes(item.state)
   const [reselectionError, setReselectionError] = useState<string | null>(null)

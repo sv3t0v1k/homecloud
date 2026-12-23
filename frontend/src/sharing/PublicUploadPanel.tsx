@@ -185,7 +185,7 @@ function Workspace({ runtime, capability, error, batch, running, parentId, targe
         const item = items.find((entry) => entry.id === node.fileJob)
         return <li key={node.key} className="public-upload-result"><span>{node.path}</span><span>{node.kind === 'folder' ? node.actualName ? `Создана: ${node.actualName}` : 'Папка' : item?.state === 'completed' && item.completedFile ? `Сохранён: ${item.completedFile.name}` : item ? uploadStateLabels[item.state] : 'Ожидает запуска'}</span>
           {item ? <progress aria-label={`Прогресс ${node.path}`} value={item.state === 'hashing' ? item.hashPercent : item.percent} max={100} /> : null}
-          {node.error || item?.error ? <p role="alert">{node.error ?? item?.error} {item?.error ? 'Доступ, квота или ограничения могли измениться. Повтор использует прежнюю сессию.' : ''}</p> : null}
+          {node.error || item?.error ? <p role="alert">{node.error ?? item?.error} {item?.error && item.state !== 'paused' ? 'Доступ, квота или ограничения могли измениться. Повтор использует прежнюю сессию.' : ''}</p> : null}
         </li>
       })}</ul>
       <button type="button" className="button button--primary" disabled={active || completed === batch.nodes.length} onClick={retry}>Повторить неудачные операции</button>

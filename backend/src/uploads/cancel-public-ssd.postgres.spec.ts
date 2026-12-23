@@ -145,8 +145,15 @@ postgres("Public SSD cancellation guards", () => {
     return (await db.query('SELECT name FROM migrations ORDER BY "timestamp" DESC LIMIT 1'))[0]?.name;
   }
 
-  async function moveToOwnerFilenameRollbackBoundary() {
+  async function moveToOwnerAdmissionRollbackBoundary() {
+    expect(await newestMigration()).toBe("UploadAdmissionSettings1792833000000");
+    await db.undoLastMigration();
+    expect((await db.query("SELECT to_regclass('upload_admission_settings') AS settings"))[0].settings).toBeNull();
     expect(await newestMigration()).toBe("OwnerAdmissionReceipts1792832900000");
+  }
+
+  async function moveToOwnerFilenameRollbackBoundary() {
+    await moveToOwnerAdmissionRollbackBoundary();
     await db.undoLastMigration();
     expect((await db.query("SELECT to_regclass('owner_admission_receipts') AS receipts"))[0].receipts).toBeNull();
     expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
@@ -169,6 +176,7 @@ postgres("Public SSD cancellation guards", () => {
       await manager.query("SELECT id FROM users WHERE id=1 FOR UPDATE");
       return findOwnerAdmissionReceipt(manager, operation);
     });
+    await moveToOwnerAdmissionRollbackBoundary();
     await record();
     await expect(replay()).resolves.toBe(1);
     await expect(db.undoLastMigration()).rejects.toThrow("Cannot drop live owner admission receipts");
@@ -180,7 +188,7 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
     const applied = await db.runMigrations();
-    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000"]);
+    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000"]);
     await expect(replay()).resolves.toBeUndefined();
     await record();
     await expect(replay()).resolves.toBe(1);

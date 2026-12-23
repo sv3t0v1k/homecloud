@@ -8,7 +8,7 @@ export const SSD_UPDATE_ADMISSION_LOCK_KEY = 1792832600;
 
 const MAINTENANCE_ROOT = "/run/homecloud/maintenance";
 
-async function liveMaintenanceInhibit(): Promise<boolean> {
+export async function liveMaintenanceInhibit(): Promise<boolean> {
   const required = process.env.HOMECLOUD_MAINTENANCE_REQUIRED;
   // The installed signed startup gate supplies this flag and verifies
   // the readonly bind. Standalone development does not use this mount.
@@ -23,9 +23,18 @@ async function liveMaintenanceInhibit(): Promise<boolean> {
     // refuse new uploads. This never obstructs an existing session.
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as { code?: string }).code === "ENOENT") return false;
     throw error;
   }
+}
+
+/** Always read in a fresh statement after taking the shared admission lock.
+ * READ COMMITTED then sees a concurrent pause that committed just before admission. */
+export async function manualUploadPause(manager: Pick<EntityManager, "query">): Promise<boolean> {
+  const rows = await manager.query("SELECT manual_paused FROM upload_admission_settings WHERE id = 1");
+  if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0]?.manual_paused !== "boolean")
+    throw new ServiceUnavailableException("Upload admission policy unavailable");
+  return rows[0].manual_paused;
 }
 
 export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "query">): Promise<void> {
@@ -51,8 +60,10 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
   // Check under the shared SQL lock. After the worker publishes the
   // maintenance inode, a lost SQL connection cannot reopen admission.
   let inhibited: boolean;
+  let manual: boolean;
   try {
     inhibited = await liveMaintenanceInhibit();
+    manual = !inhibited && await manualUploadPause(manager);
   } catch {
     throw new ServiceUnavailableException({
       code: "SSD_UPLOAD_ADMISSION_UNAVAILABLE",
@@ -61,6 +72,10 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
   }
   if (inhibited) throw new ServiceUnavailableException({
     code: "SSD_UPLOAD_ADMISSION_PAUSED",
+    message: "New uploads are paused for maintenance",
+  });
+  if (manual) throw new ServiceUnavailableException({
+    code: "UPLOAD_MAINTENANCE_PAUSED",
     message: "New uploads are paused for maintenance",
   });
 }

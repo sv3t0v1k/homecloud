@@ -76,3 +76,14 @@ export function isUploadCapacityError(error: unknown): boolean {
 export function isUploadBusyError(error: unknown): boolean {
   return error instanceof ApiError && error.status === 503 && /busy/i.test(error.message)
 }
+
+/** Both codes are definitive admission refusals, not a lost create response. */
+export function isUploadMaintenanceError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 503 &&
+    (error.code === 'UPLOAD_MAINTENANCE_PAUSED' || error.code === 'SSD_UPLOAD_ADMISSION_PAUSED')
+}
+
+/** Only an authoritative refusal to acquire the existing upload's finalization slot. */
+export function isSsdFinalizationBusy(error: unknown): error is ApiError & { status: 503; code: 'SSD_FINALIZATION_BUSY' } {
+  return error instanceof ApiError && error.status === 503 && error.code === 'SSD_FINALIZATION_BUSY'
+}

@@ -120,6 +120,8 @@ describe("UploadsService - Post-Review Fixes", () => {
         createQueryBuilder: jest.fn(() => mockQueryBuilder),
         delete: jest.fn(),
         query: jest.fn(async (sql: string, params: unknown[]) => {
+          if (sql.includes('SELECT manual_paused')) return [{ manual_paused: false }];
+          if (sql.includes('pg_try_advisory_xact_lock_shared($1::bigint)')) return [{ acquired: true }];
           if (sql.includes('FROM "users" u')) {
             if (!lockedOwner) return [];
 

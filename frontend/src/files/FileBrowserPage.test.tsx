@@ -615,6 +615,26 @@ describe('FileBrowserPage', () => {
     expect(screen.getByRole('button', { name: 'Продолжить: small.png' })).toBeEnabled()
   })
 
+  it('shows an ordinary HDD wait in the owner upload dock, with Pause available before the next attempt', async () => {
+    apiClient.defaults.adapter = async (config) => {
+      if (['/files/folders', '/files', '/uploads/sessions'].includes(config.url!)) return ok(config, [])
+      if (config.url === '/uploads/limits') return ok(config, { effectiveMaxFileBytes: 100, maxChunkBytes: 10485760, maxChunks: 100000 })
+      if (config.url === '/uploads/session') return created(config, { uploadId: 'held', totalChunks: 1 })
+      if (config.url?.endsWith('/chunk')) return ok(config, {})
+      if (config.url?.endsWith('/complete')) {
+        throw responseFailure(config, 503, 'SSD finalization is busy', 'SSD_FINALIZATION_BUSY')
+      }
+      throw Error(`Unexpected request: ${config.url}`)
+    }
+    const view = renderPage('/files'); await screen.findByText('В этой папке пока пусто')
+    const user = userEvent.setup()
+    await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File(['x'], 'hdd.txt'))
+    expect(await screen.findByText('Ожидает записи на HDD')).toBeVisible()
+    expect(screen.queryByText('Требуется действие')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Пауза: hdd.txt' }))
+    expect(await screen.findByRole('button', { name: 'Продолжить: hdd.txt' })).toBeEnabled()
+    view.unmount()
+  })
   it('rejects an oversized automatic upload before creating a session', async () => {
     let sessionCalls = 0
     apiClient.defaults.adapter = async (config) => {
@@ -2089,12 +2109,13 @@ function responseFailure(
   config: InternalAxiosRequestConfig,
   status: number,
   message = 'Request failed',
+  code?: string,
 ) {
   return new AxiosError('failed', undefined, config, undefined, {
     config,
     status,
     statusText: 'Error',
     headers: new AxiosHeaders(),
-    data: { statusCode: status, message },
+    data: { statusCode: status, message, ...(code ? { code } : {}) },
   })
 }

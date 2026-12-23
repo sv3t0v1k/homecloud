@@ -152,6 +152,23 @@ describe("request observability", () => {
       expect(json.mock.calls[1][0].message).toBe("Internal server error");
     });
   });
+  it("exposes only the typed finalization contention code, without its internal detail", () => {
+    const json = jest.fn();
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => ({ status: () => ({ json }) }),
+        getRequest: () => ({ path: "/uploads/session/id/complete" }),
+      }),
+    } as unknown as ArgumentsHost;
+    for (const code of ["SSD_FINALIZATION_BUSY", "PRIVATE_FAILURE"]) {
+      new HttpExceptionFilter().catch(
+        new ServiceUnavailableException({ code, message: "Busy", internal: "private-token" }), host,
+      );
+    }
+    expect(json.mock.calls[0][0]).toMatchObject({ code: "SSD_FINALIZATION_BUSY", statusCode: 503 });
+    expect(json.mock.calls[1][0]).not.toHaveProperty("code");
+    expect(JSON.stringify(json.mock.calls)).not.toContain("private-token");
+  });
   it("exposes only allowlisted startup diagnostics", () => {
     const lines: string[] = [];
     const logger = new StructuredLogger((line) => lines.push(line));
