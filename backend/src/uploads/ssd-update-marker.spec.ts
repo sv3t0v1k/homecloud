@@ -31,7 +31,7 @@ it("checks the live inhibit after it acquires the shared transaction lock", asyn
 });
 
 it("permits admission after the exact inhibit is removed", async () => {
-  const query = jest.fn(async () => [{ acquired: true }]);
+  const query = jest.fn(async (sql: string) => sql.includes("manual_paused") ? [{ manual_paused: false }] : [{ acquired: true }]);
   jest.spyOn(fs, "lstat").mockImplementation(async path => {
     if (path === root) return qualified as never;
     throw missing;
@@ -40,7 +40,7 @@ it("permits admission after the exact inhibit is removed", async () => {
 });
 
 it("does not interpret absent mount or inspection failure as an absent inhibit", async () => {
-  const query = jest.fn(async () => [{ acquired: true }]);
+  const query = jest.fn(async (sql: string) => sql.includes("manual_paused") ? [{ manual_paused: false }] : [{ acquired: true }]);
   for (const [failPath, error] of [[root, missing], [marker, denied]] as const) {
     jest.spyOn(fs, "lstat").mockImplementation(async path => {
       if (path === failPath) throw error;

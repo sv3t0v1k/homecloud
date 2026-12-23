@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { SSD_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { StorageService } from "../storage/storage.service";
 import { SecureFilesystem } from "./secure-filesystem";
+import { isSsdBodySlotName } from "./ssd-data-lease";
 import {
   UploadWorkspaceIdentity,
   WorkspaceBoundSession,
@@ -68,6 +69,7 @@ export class PreparedSsdWorkspace {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
         session.uploadId,
       ) ||
+      isSsdBodySlotName(session.uploadId) ||
       session.tempPath !== path.join(root, session.uploadId)
     )
       throw new Error("Invalid temporary SSD session binding");

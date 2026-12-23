@@ -435,12 +435,27 @@ static napi_value close_root(napi_env e,napi_callback_info info) {
   if(managed && rc<0)return fail(e);
   return nothing(e);
 }
-static napi_value lock_root(napi_env e,napi_callback_info info) {
- napi_value v[2];root_cap *c=args(e,info,v,2);int fd;struct stat a,b;if(!c)return fail(e);
+/* Keep the existing exclusive host/workspace fence. Ordinary writers take
+ * LOCK_SH on this exact same inode, then LOCK_EX on their own pinned session. */
+static int lock_same_dir(int fd,int anchor,int mode) {
+ struct stat a,b;
+ if(owned(fd,1)<0 || fstat(fd,&a)<0 || fstat(anchor,&b)<0)return -1;
+ if(a.st_dev!=b.st_dev || a.st_ino!=b.st_ino || (a.st_mode&0022)){errno=EPERM;return -1;}
+ return flock(fd,mode|LOCK_NB);
+}
+static napi_value root_lock_mode(napi_env e,napi_callback_info info,int mode) {
+ napi_value v[2];root_cap *c=args(e,info,v,2);int fd;if(!c)return fail(e);
  if(napi_get_value_int32(e,v[1],&fd)!=napi_ok){errno=EINVAL;return fail(e);}
- if(owned(fd,1)<0 || fstat(fd,&a)<0 || fstat(c->fd,&b)<0)return fail(e);
- if(a.st_dev!=b.st_dev || a.st_ino!=b.st_ino || (a.st_mode&0022)){errno=EPERM;return fail(e);}
- return flock(fd,LOCK_EX|LOCK_NB)<0?fail(e):nothing(e);
+ return lock_same_dir(fd,c->fd,mode)<0?fail(e):nothing(e);
+}
+static napi_value lock_root(napi_env e,napi_callback_info i){return root_lock_mode(e,i,LOCK_EX);}
+static napi_value lock_shared(napi_env e,napi_callback_info i){return root_lock_mode(e,i,LOCK_SH);}
+static napi_value lock_directory(napi_env e,napi_callback_info info) {
+ napi_value v[3];root_cap *c=args(e,info,v,3);char key[4096];int fd;if(!c)return fail(e);
+ if(text_arg(e,v[1],key,sizeof(key))<0 || !key_ok(key) || napi_get_value_int32(e,v[2],&fd)!=napi_ok){errno=EINVAL;return fail(e);}
+ int anchor=safe_open(c->fd,key,O_RDONLY|O_DIRECTORY);if(anchor<0)return fail(e);
+ int rc=lock_same_dir(fd,anchor,LOCK_EX),err=errno;close(anchor);errno=err;
+ return rc<0?fail(e):nothing(e);
 }
 /* A read-side probe cannot acquire a retained grant or convert a shared
  * observer lock into authority. Only the root fixture/issuer may take it. */
@@ -482,7 +497,7 @@ static napi_value remove_owned(napi_env e,napi_callback_info info) {
 }
 static napi_value init(napi_env e,napi_value exports) {
  napi_property_descriptor props[]={
- {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
+ {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"lockShared",0,lock_shared,0,0,0,napi_default,0},{"lockDirectory",0,lock_directory,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
  napi_define_properties(e,exports,sizeof(props)/sizeof(props[0]),props);return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

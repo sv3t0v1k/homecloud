@@ -1,19 +1,19 @@
 import { notifyStorageChanged } from '../account/storageChanges'
 import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
-import { ApiError, isUploadCapacityError, isUploadBusyError } from '../api/errors'
+import { ApiError, isUploadCapacityError, isUploadBusyError, isUploadMaintenanceError, isSsdFinalizationBusy } from '../api/errors'
 import type { FileItem } from '../types/files'
-import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
+import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, abortableDelay, retryAfterDelay, type RetryBudget, type UploadLimits } from './upload'
 
 import { hashFileSha256 } from './wholeSha256'
 
 export type UploadQueueState = 'selected' | 'queued' | 'preparing' | 'hashing' | 'uploading' | 'pausing' | 'paused' |
-  'retrying' | 'completing' | 'completed' | 'error' | 'cancelling' | 'cancelled' | 'needs-file'
+  'retrying' | 'waiting-hdd' | 'completing' | 'completed' | 'error' | 'cancelling' | 'cancelled' | 'needs-file'
 
 export const uploadStateLabels: Record<UploadQueueState, string> = {
   selected: 'Ожидает запуска', queued: 'В очереди', preparing: 'Подготовка загрузки…', hashing: 'Проверяем файл…', uploading: 'Загрузка…',
   pausing: 'Ждём завершения отправленных частей…', paused: 'Приостановлено', retrying: 'Ожидание повторной попытки…',
-  completing: 'Завершаем сохранение…', completed: 'Файл загружен', error: 'Требуется действие', cancelling: 'Отменяем загрузку…',
+  'waiting-hdd': 'Ожидает записи на HDD', completing: 'Завершаем сохранение…', completed: 'Файл загружен', error: 'Требуется действие', cancelling: 'Отменяем загрузку…',
   cancelled: 'Загрузка отменена.', 'needs-file': 'Для докачки выберите исходный файл',
 }
 
@@ -105,10 +105,16 @@ interface Job {
   hashVerifiedFile?: File
   retryTimer?: number
   autoRetries?: number
+  // In-memory only: server has received all parts; replays are for this uploadId only.
+  finalizationOnly?: boolean
+  hddRetryAt?: number
+  hddWaitDeadline?: number
 }
 
 const CONCURRENT_FILES = 2
 const WAIT_BUDGET_MS = 300_000
+const MAX_HDD_WAIT_MS = 2 * 60 * 60_000
+class HddWaitElapsed extends Error {}
 const MAX_DEFERRED_RETRIES = 4
 const MAX_DEFERRED_WAIT_MS = 60_000
 const STORAGE_VERSION = 1
@@ -353,6 +359,7 @@ export class UploadQueue {
     if (!Number.isSafeInteger(job.file.size) || job.file.size <= 0) return
     this.clearDeferredRetry(job)
     job.autoRetries = 0
+    job.hddWaitDeadline = undefined // An explicit Continue opens a new window, not an earlier Retry-After.
     job.pauseRequested = false
     job.view.error = undefined
     job.view.canRetry = undefined
@@ -390,6 +397,8 @@ export class UploadQueue {
         throw new Error('Выбранный файл отличается от исходного. Загрузка не продолжена.')
       }
       if (this.disposed || job.cancellationPending || terminal(job)) return
+      // A replacement local File must still pass the ordinary full resume checks.
+      if (job.file !== file) job.finalizationOnly = false
       job.file = file
       job.fingerprint = fingerprint
       job.lastModified = file.lastModified
@@ -531,7 +540,7 @@ export class UploadQueue {
     } catch (error) {
       job.verifyCommitted = Boolean(job.view.uploadId)
       if (job.creationUncertain && error instanceof ApiError &&
-        (isUploadBusyError(error) || isUploadCapacityError(error) || !['network', 'server'].includes(error.kind))) {
+        (isUploadBusyError(error) || isUploadCapacityError(error) || isUploadMaintenanceError(error) || !['network', 'server'].includes(error.kind))) {
         job.creationUncertain = false
       }
       if (job.creationUncertain && !this.transport && !job.ownerKey && !this.disposed) {
@@ -540,6 +549,13 @@ export class UploadQueue {
       if (job.cancellationPending) return
       if (job.pauseRequested || this.disposed) {
         job.view.state = job.file ? 'paused' : 'needs-file'
+      } else if (error instanceof HddWaitElapsed) {
+        job.view.state = 'paused'
+        job.view.error = `Автоматическое ожидание записи на HDD закончилось. Части уже приняты сервером. Чтобы проверить сессию и завершить запись, нажмите «${this.transport ? 'Повторить неудачные операции' : 'Продолжить'}».`
+      } else if (isUploadMaintenanceError(error)) {
+        // A declared maintenance pause is expected, not a transfer failure.
+        job.view.state = job.file ? 'paused' : 'needs-file'
+        job.view.error = 'На сервере обслуживание. Нажмите «Продолжить», когда приём новых загрузок будет открыт.'
       } else if (this.scheduleDeferredRetry(job, error)) {
         return
       } else {
@@ -559,7 +575,7 @@ export class UploadQueue {
   }
 
   private canDelay(error: unknown): boolean {
-    return error instanceof ApiError && !isUploadCapacityError(error) &&
+    return error instanceof ApiError && !isUploadCapacityError(error) && !isUploadMaintenanceError(error) &&
       (error.kind === 'network' || error.kind === 'busy' || error.kind === 'rate-limit' || error.status === 502 || error.status === 504)
   }
 
@@ -631,7 +647,7 @@ export class UploadQueue {
         } catch (error) {
           // A rejected attempt did not reserve a session. Interrupting its
           // subsequent backoff must not be mistaken for a lost create ACK.
-          if (error instanceof ApiError && (isUploadBusyError(error) || isUploadCapacityError(error) ||
+          if (error instanceof ApiError && (isUploadBusyError(error) || isUploadCapacityError(error) || isUploadMaintenanceError(error) ||
             !['network', 'server'].includes(error.kind))) job.creationUncertain = false
           throw error
         }
@@ -649,6 +665,7 @@ export class UploadQueue {
       this.publish()
     }
     if (this.stopped(job)) return
+    if (job.finalizationOnly) return this.finishFile(job, job.view.uploadId!)
     let session = job.session!
     if (job.verifyCommitted || !session?.chunks) {
       session = await this.reconcile(job)
@@ -700,6 +717,48 @@ export class UploadQueue {
       await runAdaptiveSsdChunkPipeline(session.totalChunks, job.concurrency ?? 1, sendPart, job.control?.signal, accepted)
     } else await runChunkPipeline(session.totalChunks, job.concurrency ?? 1, sendPart, job.control?.signal)
     if (this.stopped(job)) return
+    await this.finishFile(job, session.uploadId)
+  }
+
+  /** A typed /complete contention means no new work was accepted by this attempt. Poll just
+   * this idempotent endpoint; ordinary 503/network errors retain their existing policy. */
+  private async completeWhenReady(job: Job, session: Session | undefined, send: () => Promise<FileItem>): Promise<FileItem> {
+    const signal = job.control?.signal
+    let interval = 3_000
+    const deadline = () => {
+      const expiresAt = session?.status === 'completed' ? NaN : Date.parse(session?.expiresAt ?? '')
+      return job.hddWaitDeadline ??= Math.min(Date.now() + MAX_HDD_WAIT_MS, Number.isFinite(expiresAt) ? expiresAt : Infinity)
+    }
+    for (;;) {
+      signal?.throwIfAborted()
+      const now = Date.now()
+      if ((job.hddRetryAt ?? 0) > now) {
+        const remaining = deadline() - now
+        if (remaining <= 0) throw new HddWaitElapsed()
+        job.view.state = 'waiting-hdd'
+        this.publish()
+        await abortableDelay(Math.min(job.hddRetryAt! - now, remaining), signal)
+        continue
+      }
+      if (job.hddWaitDeadline !== undefined && now >= job.hddWaitDeadline) throw new HddWaitElapsed()
+      job.view.state = 'completing'
+      this.publish()
+      try { return await send() }
+      catch (error) {
+        if (!isSsdFinalizationBusy(error)) {
+          job.finalizationOnly = false // A lost response again needs ordinary reconciliation.
+          throw error
+        }
+        job.finalizationOnly = true
+        deadline()
+        const delay = Math.min(30_000, Math.round(interval * (1 + Math.random() * 0.15)))
+        job.hddRetryAt = Date.now() + Math.max(delay, retryAfterDelay(error.retryAfter) ?? 0)
+        interval = Math.min(30_000, interval * 2)
+      }
+    }
+  }
+
+  private async finishFile(job: Job, uploadId: string) {
     // Keep the transfer slot until a finalizer accepts the file. Otherwise
     // slow disks could leave an entire batch staged but unpublished.
     job.view.state = 'queued'
@@ -713,11 +772,11 @@ export class UploadQueue {
         this.pump()
       }
       return withChunkRetry(
-        () => this.requests.run(() => this.complete(session.uploadId, undefined, (receipt) => {
+        () => this.completeWhenReady(job, job.session, () => this.requests.run(() => this.complete(uploadId, undefined, (receipt) => {
           if (!this.transport) notifyStorageChanged()
           job.view.completedFile = receipt
           this.publish()
-        }), job.control?.signal), job.control?.signal, 250, job.budget,
+        }), job.control?.signal)), job.control?.signal, 250, job.budget,
       )
     }, job.control?.signal)
     // A late Pause/Cancel cannot pretend that a successfully finalized file is still an upload.
@@ -725,7 +784,7 @@ export class UploadQueue {
     job.view.state = 'completed'
     if (!this.transport) notifyStorageChanged()
     job.view.completedFile = completed
-    job.view.committedBytes = file.size
+    job.view.committedBytes = job.view.size
     job.file = undefined
     job.view.needsFile = false
     this.publish()
@@ -778,10 +837,12 @@ export class UploadQueue {
         this.publish()
         const replayBudget = deadline === undefined ? job.budget : { remainingWaitMs: timeout!,
           deadline, notBefore: job.budget.notBefore }
-        const completed = await this.finalizers.run(() => withChunkRetry(() => requests.run(
-          () => this.complete(session.uploadId, control?.signal, undefined,
-            deadline === undefined ? undefined : Math.max(1, deadline - Date.now())), scheduling,
-        ), scheduling, 250, replayBudget), scheduling)
+        const send = () => requests.run(() => this.complete(session.uploadId, control?.signal, undefined,
+          deadline === undefined ? undefined : Math.max(1, deadline - Date.now())), scheduling)
+        // A cancellation reconciliation keeps its own strict deadline; never start a long wait there.
+        const completed = await this.finalizers.run(() => withChunkRetry(
+          () => control ? send() : this.completeWhenReady(job, session, send), scheduling, 250, replayBudget,
+        ), scheduling)
         job.view.state = 'completed'
         if (!this.transport) notifyStorageChanged()
         job.view.completedFile = completed

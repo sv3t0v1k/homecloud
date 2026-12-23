@@ -1376,7 +1376,7 @@ postgres(
         },
       };
       await expect(store.begin(request)).rejects.toMatchObject({
-        code: "23505",
+        code: "23505", message: "Isolated finalizer is busy",
       });
       await store.finishCleanup(operationId);
       await store.begin(request);

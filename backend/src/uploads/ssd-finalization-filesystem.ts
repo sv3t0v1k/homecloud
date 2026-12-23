@@ -144,8 +144,9 @@ export class IsolatedSsdFinalizationFilesystem
       const sourceRootPin = this.pinDirectory(sourceRoot, this.source);
       // Independent FD/open description: a live old worker retains its flock
       // even after DB connectivity is lost. Never wait for or steal that lock.
-      this.source.lock(sourceRootPin.fd);
+      this.source.lockShared(sourceRootPin.fd);
       const sourceDirectoryPin = this.pinDirectory(sourcePath, this.source);
+      this.source.lockDirectory(sourcePath, sourceDirectoryPin.fd);
       const targetRoot = this.storage.getStoragePath();
       const targetRootFd = fs.openSync(
         targetRoot,
@@ -614,10 +615,17 @@ export class IsolatedSsdFinalizationFilesystem
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.target?.close();
-    for (const pin of this.pins) fs.closeSync(pin.fd);
-    if (this.temporaryPin) fs.closeSync(this.temporaryPin.fd);
-    if (this.anonymousTemporary) fs.closeSync(this.anonymousTemporary.fd);
+    // A close failure must not strand the other kernel leases. The shared
+    // source-root maintenance fence (first pin) is always the last to drop.
+    let first: unknown;
+    const close = (operation: () => void) => {
+      try { operation(); } catch (error) { first ??= error; }
+    };
+    close(() => this.target?.close());
+    if (this.temporaryPin) close(() => fs.closeSync(this.temporaryPin!.fd));
+    if (this.anonymousTemporary) close(() => fs.closeSync(this.anonymousTemporary!.fd));
+    for (const pin of this.pins.reverse()) close(() => fs.closeSync(pin.fd));
+    if (first) throw first;
     // PreparedSsdWorkspace owns and releases the shared source capability.
   }
 }

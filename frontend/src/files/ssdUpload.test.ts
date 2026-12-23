@@ -303,6 +303,23 @@ describe('SSD upload queue regression gates', () => {
     expect(backend.reservedBytes).toBe(0)
   })
 
+  it.each(['UPLOAD_MAINTENANCE_PAUSED', 'SSD_UPLOAD_ADMISSION_PAUSED'])('pauses a new session on explicit maintenance %s, then resumes without duplicate reservation', async (code) => {
+    const backend = server()
+    backend.failAdmissions(1, new ApiError('New uploads are paused for maintenance', 'server', 503, undefined, code))
+    const q = queue()
+    const [id] = q.enqueue([makeFile(bytesFor(100))])
+    await vi.waitFor(() => expect(item(q, id).state).toBe('paused'))
+    expect(backend.admissionCalls()).toHaveLength(1)
+    expect(backend.sessions.size).toBe(0)
+    expect(backend.reservedBytes).toBe(0)
+    expect(item(q, id).error).toContain('обслуживание')
+    q.resume(id)
+    await vi.waitFor(() => expect(item(q, id).state).toBe('completed'))
+    expect(backend.admissionCalls()).toHaveLength(2)
+    expect(backend.sessions.size).toBe(1)
+    expect(backend.publications).toBe(1)
+  })
+
   it.each(['SSD', 'HDD'])('does not retry capacity503 for %s and shows capacity rather than busy', async (tier) => {
     const backend = server()
     backend.failAdmissions(20, rejected503(`Insufficient ${tier} capacity`, '1'))

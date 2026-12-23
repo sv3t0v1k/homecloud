@@ -1,3 +1,4 @@
+import { UploadAdmissionSettings1792833000000 } from "../migrations/1792833000000-UploadAdmissionSettings";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -69,6 +70,7 @@ describePostgres("Legacy upload publication — real PostgreSQL service races", 
     try {
       await migrationRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(migrationRunner);
+      await new UploadAdmissionSettings1792833000000().up(migrationRunner);
       await migrationRunner.commitTransaction();
     } finally {
       if (migrationRunner.isTransactionActive) {

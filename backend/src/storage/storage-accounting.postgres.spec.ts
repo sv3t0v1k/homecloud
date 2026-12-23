@@ -114,11 +114,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 47 ||
-      applied.at(-1)?.name !== "OwnerAdmissionReceipts1792832900000"
+      applied.length !== 48 ||
+      applied.at(-1)?.name !== "UploadAdmissionSettings1792833000000"
     ) {
       throw new Error(
-        `Expected 47 migrations ending in OwnerAdmissionReceipts, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 48 migrations ending in UploadAdmissionSettings, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 
@@ -385,6 +385,9 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
       stat: (target: string) =>
         fs.lstatSync(checkPath(target, base)),
       lock: jest.fn(),
+      lockShared: jest.fn(),
+      lockDirectory: jest.fn(),
+      directory: (target: string) => fs.openSync(checkPath(target, base), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW),
       mkdir: (target: string) =>
         fs.mkdirSync(
           checkPath(target, base),
