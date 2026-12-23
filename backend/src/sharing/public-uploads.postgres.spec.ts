@@ -1028,6 +1028,57 @@ pg(
     });
 
     crossVolume("public SSD on separate Linux filesystems", () => {
+      it("accepts four parallel owner HTTP ingress requests under one flock and publishes one verified file", async () => {
+        const f = await fixture();
+        const ssd = app.get(SsdUploadsService);
+        const enabled = ssd.enabled;
+        const server = app.getHttpServer();
+        const fresh = await db.getRepository(UserEntity).findOneByOrFail({ id: f.user.id });
+        const jwt = app.get(JwtService).sign({ sub: fresh.id, email: fresh.email, sv: fresh.sessionVersion, tokenUse: "access" }, { expiresIn: 60 });
+        const headers = { Authorization: `Bearer ${jwt}`, "X-Forwarded-Proto": "https" };
+        const base = "/api/v1/uploads/session";
+        expect(fs.statSync(ssdRoot).dev).not.toBe(fs.statSync(root).dev);
+        jest.spyOn(app.get(StorageService), "getPreparedSsdRoot").mockReturnValue(ssdRoot);
+        Object.assign(ssd, { enabled: true });
+        const allAdmitted = gate();
+        const acquire = ssd.acquireIngress.bind(ssd);
+        let acquired = 0;
+        try {
+          const limits = await request(server).get("/api/v1/uploads/limits").set(headers).expect(200);
+          expect(limits.body.ssdChunkConcurrency).toBe(4);
+          const created = await request(server).post(base).set(headers).send({
+            filename: "owner-parallel.bin", totalSize: bytes.length, chunkSize: 2, expectedSha256: sha,
+          }).expect(201);
+          const uploadId = created.body.uploadId;
+          const spy = jest.spyOn(ssd, "acquireIngress").mockImplementation(async (...args) => {
+            const capability = await acquire(...args);
+            if (++acquired === 4) allAdmitted.release();
+            try { await bounded(allAdmitted.promise); return capability; }
+            catch (error) { capability.release(); throw error; }
+          });
+          try {
+            await Promise.all([2, 0, 1, 0].map(index => request(server)
+              .post(`${base}/${uploadId}/chunk`).set(headers)
+              .field("chunkIndex", index)
+              .attach("chunk", bytes.subarray(index * 2, index * 2 + 2), "chunk")
+              .expect(200)));
+          } finally { allAdmitted.release(); spy.mockRestore(); }
+          expect(acquired).toBe(4);
+          const status = await request(server).get(`${base}/${uploadId}`).set(headers).expect(200);
+          expect(status.body.chunks).toHaveLength(3);
+          expect(status.body.uploadedSize).toBe(bytes.length);
+          const file = (await request(server).post(`${base}/${uploadId}/complete`).set(headers).expect(200)).body;
+          expect(file.checksum).toBe(sha);
+          expect((await request(server).post(`${base}/${uploadId}/complete`).set(headers).expect(200)).body.id).toBe(file.id);
+          const stored = await db.getRepository(FileEntity).findBy({ uploadId });
+          expect(stored).toHaveLength(1);
+          expect(fs.readFileSync(stored[0].storagePath)).toEqual(bytes);
+          expect(fs.readdirSync(path.join(ssdRoot, "multipart-ingress"))).toEqual([]);
+          expect(await used(f)).toBe(bytes.length);
+        } finally { Object.assign(ssd, { enabled }); }
+      }, 15000);
+
+
       it("stages public HTTP chunks on SSD, publishes once on the main volume and denies revoked links", async () => {
         const f = await fixture();
         const ssd = app.get(SsdUploadsService);
