@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Boot only a fresh private KVM, then the same disposable OS without its old source."""
+import errno
 import hashlib
 import importlib.util
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import selectors
 import shutil
 import signal
 import stat
@@ -25,7 +27,15 @@ fixture = runpy.run_path(str(HERE/'replacement-fixture.py'))
 need = fixture['need']
 # Reviewed exact signed inputs only, enabled in a separate CI-only pin review.
 # A public RELEASE authorization is not inferred from signed TEST.
-APPROVED = {'test': None, 'release': None}
+APPROVED = {
+    'test': {
+        'channel': 'test',
+        'tag': 'test-f05424e927726cdde366f95d5255c167cfa7ddc3',
+        'commit': 'f05424e927726cdde366f95d5255c167cfa7ddc3',
+        'manifest': 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468',
+    },
+    'release': None,
+}
 SIGNED_PRODUCT_FILES = (
     'deploy/user/update-worker.py','deploy/linux/preflight.py','deploy/linux/maintenance-inhibit.py',
     'scripts/backup-production.py','scripts/reconcile.py','scripts/recovery_config.py',
@@ -134,14 +144,24 @@ def accept(line, nonce, target, phase):
     event = stock['ev'](line)
     if event.get('phase') == 'STOP':
         reason=event.get('stage')
-        need(set(event) in ({'phase','stage'},{'phase','stage','worker_phase'}) and type(reason) is str
+        need(set(event) in ({'phase','stage'},{'phase','stage','worker_phase'},{'phase','stage','resume_failure'}) and type(reason) is str
              and re.fullmatch('[A-Z_]{1,32}',reason), 'invalid disposable refusal receipt')
+        if phase=='capture':
+            need(reason in fixture['CAPTURE_STOP_STAGES'], 'invalid disposable capture refusal stage')
         worker = event.get('worker_phase')
         if worker is not None:
             need(phase in ('replace','resume') and reason in ('INTERRUPT','ROLL_FORWARD','REPEAT')
                  and type(worker) is str and re.fullmatch('[A-Z_]{1,32}',worker),
                  'invalid native worker refusal phase')
-        raise ValueError(f'disposable replacement stopped at {phase}: {reason}'+(' '+worker if worker else ''))
+        suffix = ' '+worker if worker else ''
+        if 'resume_failure' in event:
+            closed = event['resume_failure']
+            need(phase == 'resume' and fixture['valid_resume_failure'](reason,closed),
+                 'invalid disposable resume refusal details')
+            suffix = f" {closed['check']} {closed['reason']}"
+            if 'exit' in closed:
+                suffix += f" {closed['exit']}"
+        raise ValueError(f'disposable replacement stopped at {phase}: {reason}'+suffix)
     shared = {'phase','fixture_id','manifest_sha256','channel'}
     need((event.get('fixture_id'),event.get('manifest_sha256'),event.get('channel')) ==
          (nonce,target['manifest'],target['channel']), 'disposable replacement evidence differs from signed candidate')
@@ -164,32 +184,229 @@ def accept(line, nonce, target, phase):
     return event
 
 
-def boot(work, nonce, target, phase):
+QEMU_STDERR_LIMIT = 8192
+
+
+class QemuStderrTail:
+    """Drain a nonblocking pipe without retaining unbounded QEMU output."""
+    def __init__(self, fd):
+        self.fd = fd
+        self.data = b''
+        self.truncated = False
+        self.eof = False
+        os.set_blocking(fd, False)
+
+    def drain_ready(self):
+        if self.eof:
+            return
+        # Bound each drain so continuous stderr cannot prevent receipt/time checks.
+        for _ in range(32):
+            try:
+                chunk = os.read(self.fd, QEMU_STDERR_LIMIT)
+            except BlockingIOError:
+                return
+            if not chunk:
+                self.eof = True
+                return
+            overflow = len(self.data)+len(chunk)-QEMU_STDERR_LIMIT
+            if overflow > 0:
+                self.truncated = True
+                self.data = self.data[overflow:]
+            self.data += chunk
+
+
+KVM_ERRNO_NAMES = {
+    # Stable C-locale strerror strings; never use the original text as output.
+    b'No such file or directory': 'ENOENT',
+    b'Permission denied': 'EACCES',
+    b'Operation not permitted': 'EPERM',
+    b'No such device': 'ENODEV',
+    b'No such device or address': 'ENXIO',
+    b'Device or resource busy': 'EBUSY',
+    b'Resource temporarily unavailable': 'EAGAIN',
+    b'Cannot allocate memory': 'ENOMEM',
+    b'Invalid argument': 'EINVAL',
+    b'Inappropriate ioctl for device': 'ENOTTY',
+    b'Input/output error': 'EIO',
+    b'Function not implemented': 'ENOSYS',
+    b'Operation not supported': 'EOPNOTSUPP',
+    b'No space left on device': 'ENOSPC',
+    b'Too many open files': 'EMFILE',
+    b'Too many open files in system': 'ENFILE',
+    b'Bad file descriptor': 'EBADF',
+    b'Interrupted system call': 'EINTR',
+}
+
+
+def kvm_init_category(message, preceding):
+    """Match QEMU's wrapper to the immediately preceding KVM init report."""
+    name = KVM_ERRNO_NAMES.get(message)
+    if name is None:
+        return 'KVM_INIT_UNKNOWN'
+    open_prefix = b'Could not access KVM kernel module: '
+    create_prefix = b'ioctl(KVM_CREATE_VM) failed: '
+    if preceding.startswith(open_prefix):
+        return 'KVM_DEVICE_OPEN_'+name if preceding == open_prefix+message else 'UNKNOWN'
+    if preceding.startswith(create_prefix):
+        number = str(getattr(errno,name)).encode('ascii')
+        return 'KVM_CREATE_VM_'+name if preceding == create_prefix+number+b' '+message else 'UNKNOWN'
+    if preceding == b'kvm version too old':
+        return 'KVM_API_VERSION_'+name
+    if preceding == b'kvm version not supported':
+        return 'KVM_API_VERSION_EINVAL' if name == 'EINVAL' else 'UNKNOWN'
+    return 'KVM_INIT_'+name
+
+
+def qemu_exit_category(tail, *, truncated=False):
+    """Report one fixed matching category without forwarding QEMU text."""
+    if not tail:
+        return 'NO_STDERR'
+    if truncated:
+        tail = tail.partition(b'\n')[2]  # Omit an untrusted, possibly partial line.
+    prefix = b'qemu-system-x86_64: '
+    kvm_prefix = b'failed to initialize kvm: '
+    lines = tail.splitlines()
+    for index in reversed(range(len(lines))):
+        line = lines[index]
+        if not line.startswith(prefix):
+            continue
+        detail = line[len(prefix):]
+        if detail == b'invalid accelerator kvm':
+            return 'KVM_ACCELERATOR_INVALID'
+        if detail.startswith(kvm_prefix):
+            preceding = lines[index-1].removeprefix(prefix) if index else b''
+            return kvm_init_category(detail[len(kvm_prefix):],preceding)
+        if detail.startswith(b'-netdev '):
+            return 'NETWORK_INIT'
+        if detail.endswith((b'Failed to get "write" lock', b'Failed to get shared "write" lock')):
+            return 'LOCK'
+        for suffix, category in (
+            (b'No such file or directory', 'FILE_MISSING'),
+            (b'Permission denied', 'PERMISSION_DENIED'),
+            (b'No space left on device', 'NO_SPACE'),
+            (b'Resource temporarily unavailable', 'RESOURCE_UNAVAILABLE'),
+            (b'Device or resource busy', 'RESOURCE_UNAVAILABLE'),
+            (b'Cannot allocate memory', 'MEMORY'),
+        ):
+            if detail == suffix or detail.endswith(b': '+suffix):
+                return category
+        if detail.startswith(b'-drive '):
+            return 'BLOCK_INIT'
+        if detail.startswith(b'-device '):
+            return 'DEVICE_INIT'
+    return 'UNKNOWN'
+
+
+KVM_DEVICE = '/dev/kvm'
+KVM_PHASES = ('capture','replace','resume')
+KVM_WORKFLOW_REF = 'sv3t0v1k/homecloud/.github/workflows/test-signed-native-replacement.yml@refs/heads/main'
+
+
+def hosted_kvm_uid():
+    uid = os.getuid()
+    need(sys.platform == 'linux' and uid > 0 and os.geteuid() == uid,
+         'requires unprivileged nested KVM; no live fallback')
+    return uid
+
+
+def kvm_device_identity(device):
+    # Linux registers KVM as misc character device 10:232.
+    need(stat.S_ISCHR(device.st_mode) and device.st_uid == 0
+         and (os.major(device.st_rdev),os.minor(device.st_rdev)) == (10,232),
+         'hosted KVM device identity mismatch')
+    return (device.st_dev,device.st_ino,device.st_rdev)
+
+
+def visible_kvm_identity():
+    directory = os.lstat('/dev')
+    need(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and not (directory.st_mode & 0o022),
+         'hosted KVM device directory is not protected')
+    return kvm_device_identity(os.lstat(KVM_DEVICE))
+
+
+def try_kvm_open(identity):
+    # Only an errno from open itself, never from validation/close, can trigger ACL repair.
+    try:
+        fd = os.open(KVM_DEVICE,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC)
+    except OSError as error:
+        return errno.errorcode.get(error.errno,'UNKNOWN')
+    try:
+        need(kvm_device_identity(os.fstat(fd)) == identity,'hosted KVM device changed during open')
+    finally:
+        os.close(fd)
+    return None
+
+
+def require_kvm_access(target, phase, runner_uid):
+    need(phase in KVM_PHASES and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+         and os.environ.get('GITHUB_WORKFLOW_REF') == KVM_WORKFLOW_REF
+         and hosted_kvm_uid() == runner_uid and authorize(os.environ,target['channel']) == target,
+         'hosted KVM prelaunch authority differs')
+    identity = visible_kvm_identity()
+    denied = try_kvm_open(identity)
+    if denied is None:
+        return
+    need(denied == 'EACCES',f'hosted KVM prelaunch {phase}: {denied}')
+    need(visible_kvm_identity() == identity,'hosted KVM device changed before ACL refresh')
+    # Only extend this runner UID's entry. Do not recalculate an existing mask
+    # or change other principals. A restrictive mask must fail the next open.
+    try:
+        subprocess.run(['/usr/bin/sudo','-n','--','/usr/bin/setfacl','--no-mask','-m',
+                        f'u:{runner_uid}:rw-','--',KVM_DEVICE],
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                       check=True,timeout=10)
+    except (OSError,subprocess.SubprocessError):
+        raise ValueError(f'hosted KVM prelaunch {phase}: ACL_APPLY_FAILED') from None
+    need(visible_kvm_identity() == identity,'hosted KVM device changed after ACL refresh')
+    denied = try_kvm_open(identity)
+    need(denied is None,f'hosted KVM prelaunch {phase}: ACL_REFRESH_{denied}')
+    print(f'HC_NATIVE_KVM_ACCESS phase={phase} acl_refreshed=true',flush=True)
+
+
+def boot(work, nonce, target, phase, *, runner_uid):
     event_file = work/'events'
     need(not os.path.lexists(event_file),'stale private KVM port receipt')
     command = fixture['qemu_args'](work,nonce,phase)
     command += ['-drive',f'if=none,id=tools,format=raw,file={work}/tools.iso,readonly=on',
                 '-device','scsi-cd,bus=scsi.0,drive=tools']
-    task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    require_kvm_access(target,phase,runner_uid)
+    # Do not log guest serial or QEMU stderr. Drain the latter locally into
+    # a bounded in-memory tail while preserving the original exit/receipt gate.
+    task=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE,bufsize=0,env={**os.environ,'LC_ALL':'C'})
     try:
-        until=time.monotonic()+(100*60 if phase=='capture' else 50*60)
-        while True:
-            result = None
-            if event_file.is_file():
-                raw = event_file.read_bytes()
-                need(len(raw) <= 4096,'oversized disposable replacement receipt')
-                if raw.endswith(b'\n'):
-                    lines = raw.splitlines()
-                    need(len(lines) == 1,'duplicate disposable replacement receipt')
-                    result = accept(lines[0],nonce,target,phase)
-            status = task.poll()
-            if status is not None:
-                need(status == 0 and result is not None,'disposable guest exited without verified evidence')
-                os.replace(event_file,work/('evidence-'+phase+'.json'))
-                print('HC_NATIVE_REPLACEMENT '+json.dumps(result,sort_keys=True),flush=True)
-                return
-            need(time.monotonic()<until,'disposable replacement timed out; no live fallback')
-            time.sleep(2)
+        with task.stderr, selectors.DefaultSelector() as ready:
+            diagnostics = QemuStderrTail(task.stderr.fileno())
+            ready.register(diagnostics.fd,selectors.EVENT_READ)
+            until=time.monotonic()+(100*60 if phase=='capture' else 50*60)
+            while True:
+                # After observing exit, inspect the final serial bytes, not a
+                # snapshot from before QEMU finished writing the receipt.
+                status = task.poll()
+                diagnostics.drain_ready()
+                result = None
+                if event_file.is_file():
+                    raw = event_file.read_bytes()
+                    need(len(raw) <= 4096,'oversized disposable replacement receipt')
+                    if raw.endswith(b'\n'):
+                        lines = raw.splitlines()
+                        need(len(lines) == 1,'duplicate disposable replacement receipt')
+                        result = accept(lines[0],nonce,target,phase)
+                if status is not None:
+                    if status != 0:
+                        category = (qemu_exit_category(diagnostics.data,truncated=diagnostics.truncated)
+                                    if diagnostics.eof else 'UNKNOWN')
+                        raise ValueError(f'disposable guest exited at {phase}: QEMU_NONZERO_EXIT {status} {category}')
+                    need(result is not None,f'disposable guest exited at {phase}: CLEAN_EXIT_NO_RECEIPT')
+                    os.replace(event_file,work/('evidence-'+phase+'.json'))
+                    print('HC_NATIVE_REPLACEMENT '+json.dumps(result,sort_keys=True),flush=True)
+                    return
+                remaining = until-time.monotonic()
+                need(remaining>0,'disposable replacement timed out; no live fallback')
+                if diagnostics.eof:
+                    time.sleep(min(2,remaining))
+                else:
+                    ready.select(min(2,remaining))
     finally:
         if task.poll() is None:
             task.terminate()
@@ -202,8 +419,7 @@ def boot(work, nonce, target, phase):
 
 def main(channel):
     target=authorize(os.environ,channel)
-    need(sys.platform == 'linux' and os.geteuid()!=0 and os.access('/dev/kvm',os.R_OK|os.W_OK),
-         'requires unprivileged nested KVM; no live fallback')
+    runner_uid = hosted_kvm_uid()
     verify_signed_candidate(target)
     root=Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     need(shutil.disk_usage(root).free>=11*1024**3,'disposable replacement needs 11 GiB free')
@@ -218,9 +434,8 @@ def main(channel):
         nonce=secrets.token_hex(6)
         host.image(work)
         candidate_media(work,target,nonce)
-        boot(work,nonce,target,'capture')
-        boot(work,nonce,target,'replace')
-        boot(work,nonce,target,'resume')
+        for phase in KVM_PHASES:
+            boot(work,nonce,target,phase,runner_uid=runner_uid)
     print('NATIVE_SIGNED_REPLACEMENT_API_VERIFIED_NOT_UI_UPDATE',flush=True)
 
 

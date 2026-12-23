@@ -324,6 +324,14 @@ _FIXTURE_ROWS = (
             "6b292989396d22bd0d20e31775a9a7587b45cb30",
         ),
     ),
+    # Dry-run 50992922638: the exact same synthetic redaction marker (same
+    # matched span), in the specific merged blob with one unrelated test change.
+    (
+        "scripts/tests/update-rehearsal/test_install_runtime_observation.py", 24, 2, 39,
+        "3dfeab5bfe12ba551b04538d500ac672d16bef776c1a2698724d52df8ce3412e",
+        "0b472b395b36566446bb8a84d7947575d5eb009833c70bce4bbcd6481825d74c",
+        ("5988e1caa64cd10fd3fab05d884608e07dfdfef1",),
+    ),
 )
 
 

@@ -18,9 +18,13 @@ const gate = fs.readFileSync(
 const base = "/run/homecloud/maintenance";
 const token = "a".repeat(32);
 
-const gateCode = gate.match(
-  /node -e '([\s\S]*?)'\s+"\$maintenance\/maintenance\.inhibit"/
-)[1];
+// The separate SSD identity probe also uses node -e. A shell single-quoted
+// program cannot run across that probe's closing quote.
+const maintenancePrograms = [...gate.matchAll(
+  /^[ \t]*node -e '([^']*)' "\$maintenance\/maintenance\.inhibit" "\$maintenance_mode" "\$restore_token" \|\| stop$/gm
+)];
+assert.equal(maintenancePrograms.length, 1, "exactly one startup maintenance program required");
+const [, gateCode] = maintenancePrograms[0];
 
 function fixture() {
   const files = new Map();

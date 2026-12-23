@@ -21,6 +21,7 @@ export interface RetryBudget {
 export interface UploadLimits {
   storageMode?: 'legacy' | 'ssd'
   wholeSha256Required?: boolean
+  ssdChunkConcurrency?: number
   ownerAdmissionReplay?: boolean
   maxFileBytes: number | null
   maxActiveBytes: number | null
@@ -45,7 +46,14 @@ export function selectChunkSize(size: number, { maxChunkBytes, maxChunks }: Pick
 }
 
 export function chunkConcurrency(fileSize: number, limits: UploadLimits): number {
-  return limits.storageMode === 'ssd' || fileSize < 100 * 1024 ** 2 ? 1 : 2
+  if (limits.storageMode === 'ssd') {
+    // Older servers only understand one SSD part at a time.
+    const advertised = limits.ssdChunkConcurrency ?? 1
+    if (!Number.isSafeInteger(advertised) || advertised < 2) return 1
+    const chunks = Math.ceil(fileSize / selectChunkSize(fileSize, limits))
+    return Math.max(1, Math.min(4, advertised, chunks))
+  }
+  return fileSize < 100 * 1024 ** 2 ? 1 : 2
 }
 
 export function chunkTimeoutMs(bytes: number): number {
@@ -125,7 +133,8 @@ export async function uploadFile({
   try {
     let completedBytes = 0
     const concurrency = chunkConcurrency(file.size, limits)
-    await runChunkPipeline(totalChunks, concurrency, async (chunkIndex, scheduling) => {
+    const pipeline = limits.storageMode === 'ssd' ? runAdaptiveSsdChunkPipeline : runChunkPipeline
+    await pipeline(totalChunks, concurrency, async (chunkIndex, scheduling) => {
       throwIfAborted(signal)
       const start = chunkIndex * chunkSize
       const chunk = file.slice(start, Math.min(start + chunkSize, file.size))
@@ -193,6 +202,40 @@ export async function runChunkPipeline(
   } finally {
     signal?.removeEventListener('abort', stop)
   }
+}
+
+// Probe equal-sized leading groups only on uploads with sufficient pending
+// parts. Two lanes are the conservative default; four must measurably improve
+// confirmed payload throughput. Keep the same bounded retry/drain semantics.
+export async function runAdaptiveSsdChunkPipeline(
+  totalChunks: number,
+  ceiling: number,
+  send: (index: number, signal: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
+  accepted: ReadonlySet<number> = new Set(),
+  now: () => number = () => performance.now(),
+): Promise<void> {
+  const pending = Array.from({ length: totalChunks }, (_, index) => index).filter(index => !accepted.has(index))
+  const run = (indices: number[], lanes: number) =>
+    runChunkPipeline(indices.length, lanes, (index, scheduling) => send(indices[index], scheduling), signal)
+  const base = Math.max(1, Math.min(2, ceiling))
+  if (ceiling < 4 || pending.length < 12) {
+    await run(pending, base)
+    return
+  }
+  // Four full-sized chunks per probe. The short final chunk is excluded
+  // because at least four later pending indices remain.
+  const firstStart = now()
+  await run(pending.slice(0, 4), 2)
+  const elapsedTwo = now() - firstStart
+  if (signal?.aborted) return
+  const probeStart = now()
+  await run(pending.slice(4, 8), 4)
+  const elapsedFour = now() - probeStart
+  if (signal?.aborted) return
+  // A 15% improvement justifies the extra requests and SSD pressure.
+  const lanes = elapsedFour > 0 && elapsedTwo / elapsedFour >= 1.15 ? 4 : 2
+  await run(pending.slice(8), lanes)
 }
 
 export async function withChunkRetry<T>(

@@ -29,6 +29,65 @@ RELEASE_BASELINE_TAG = 'v1.0.6'
 RELEASE_BASELINE_MANIFEST = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe'
 # Review and pin the actual signed RELEASE draft. No input, env, ref or alias may fill this.
 RELEASE_TARGET = None
+NEXT_TEST_INTENT = 'guest-next-test-ui'
+NEXT_TEST_MODE = 'next-test-ui'
+PRIOR_NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1'
+NEXT_TEST_COMMIT = 'f05424e927726cdde366f95d5255c167cfa7ddc3'
+PRIOR_NEXT_TEST_TREE = '0841dd669ca4191ccd63995df31ca37cbf609ae1'
+NEXT_TEST_TREE = 'da25e5ac5857c237ce3ebb358a52cf44889fbbb1'
+PRIOR_NEXT_TEST_PR_HEAD = 'eda9b4b822b54509c859db916bfea8c564223891'
+NEXT_TEST_PR_HEAD = '4e1278c796c05a4b1bae7c91ce8e738164da84b6'
+# Fill only by a separately reviewed pin from the completed official signed TEST build.
+PRIOR_NEXT_TEST_MANIFEST = 'a89b7086f85a47c7c172091950f6c0142069378ea0fe4c322e3389ed07c94115'
+NEXT_TEST_MANIFEST = 'db7b39fc7b5ec927b6b3e1b96012d527d3b7a3925f262dbb585159b8e7396468'
+
+
+def approved_next_test_target():
+    manifest = NEXT_TEST_MANIFEST
+    require(type(manifest) is str and re.fullmatch(r'[a-f0-9]{64}',manifest)
+            and manifest not in ('0'*64,PUBLISHED_A_MANIFEST,PUBLISHED_B_MANIFEST,
+                                 PRIOR_NEXT_TEST_MANIFEST,RELEASE_BASELINE_MANIFEST),
+            'next signed TEST target manifest is not pinned')
+    return {'tag':'test-'+NEXT_TEST_COMMIT,'commit':NEXT_TEST_COMMIT,'manifest':manifest}
+
+
+def verify_next_test_target(bootstrap_path):
+    target = approved_next_test_target()
+    code = "import runpy,sys\n" + "\n".join((
+        "m=runpy.run_path(sys.argv[1])",
+        "tag,commit,manifest=sys.argv[2:]",
+        "public=m['trusted_test_public_key']()",
+        "entry=m['catalogue_entry'](channel='test',test_public_der=public)",
+        "if (entry.get('tag'),entry.get('manifestSha256'))!=(tag,manifest): raise SystemExit(2)",
+        "root=m['CATALOG_BASE']+'test/'+commit+'/'",
+        "fetch=m['real_fetch']",
+        "lock,_=m['verify_test_lock'](fetch(root+'test-bundle.json'),fetch(root+'test-bundle.json.sig'),public,tag)",
+        "if (lock['commit'],lock['manifest_sha256'],lock['channel'])!=(commit,manifest,'test'): raise SystemExit(2)",
+    ))
+    subprocess.run(['/usr/bin/python3','-I','-B','-c',code,str(bootstrap_path),
+                    *(target[key] for key in ('tag','commit','manifest'))],
+                   env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C'},
+                   check=True,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=150)
+    return target
+
+
+def admit_next_test_pair(repo):
+    target = approved_next_test_target()
+    require(test_tip(repo) == target['commit'], 'next signed TEST target is not canonical')
+    for commit, tree in ((PUBLIC,A_TREE),(PUBLISHED_A,A_TREE),(PUBLISHED_B,B_TREE),
+                         (PRIOR_NEXT_TEST_COMMIT,PRIOR_NEXT_TEST_TREE),
+                         (target['commit'],NEXT_TEST_TREE)):
+        fetch_tree(repo,commit,tree)
+    merge_parents(git(repo,'cat-file','-p',PUBLISHED_A),A_TREE,(PRE_TEST,A_HEAD))
+    # Keep the full reviewed A → B → prior TEST → current TEST merge chain.
+    merge_parents(git(repo,'cat-file','-p',PUBLISHED_B),B_TREE,(PUBLISHED_A,B_HEAD))
+    merge_parents(git(repo,'cat-file','-p',PRIOR_NEXT_TEST_COMMIT),PRIOR_NEXT_TEST_TREE,
+                  (PUBLISHED_B,PRIOR_NEXT_TEST_PR_HEAD))
+    merge_parents(git(repo,'cat-file','-p',target['commit']),NEXT_TEST_TREE,
+                  (PRIOR_NEXT_TEST_COMMIT,NEXT_TEST_PR_HEAD))
+    require(test_tip(repo) == target['commit'], 'canonical TEST moved during next pair verification')
+    return PUBLISHED_A,target['commit']
+
 OBSERVE_INTENT = 'guest-observe-b'
 OBSERVE_MODE = 'observe-published-b'
 HISTORICAL_INSTALL_INTENT = 'guest-install-b'
@@ -73,7 +132,7 @@ UPDATE_UI_CODES = frozenset((
     'NO_VERIFIED_CANDIDATE', 'QUEUE_NOT_IDLE', 'JOB_UNAVAILABLE', 'HOST_REFUSED_UPDATE',
     'TERMINAL_NOT_PROVEN', 'REQUEST_NOT_QUEUED', 'UNEXPECTED_SUBMISSION',
     'UNEXPECTED_HTTP_STATUS', 'INVALID_API_RESPONSE', 'RUNNER_ERROR', 'OTHER',
-    'NOT_HISTORICAL_INSTALL_FIXTURE', 'NOT_RELEASE_INSTALL_FIXTURE', 'FILE_CANARY_SOURCE_FAILED', 'FILE_CANARY_TARGET_FAILED',
+    'NOT_HISTORICAL_INSTALL_FIXTURE', 'NOT_RELEASE_INSTALL_FIXTURE', 'NOT_NEXT_TEST_FIXTURE', 'FILE_CANARY_SOURCE_FAILED', 'FILE_CANARY_TARGET_FAILED',
     'LAST_WORKER_VALIDATION', 'LAST_WORKER_RUNNING',
 )) | POST_INSTALL_EVIDENCE_CODES
 PULLS = {

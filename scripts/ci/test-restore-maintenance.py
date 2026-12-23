@@ -566,6 +566,12 @@ python3() {
         (self.root / "original").write_bytes(b"retained")
         self.stage()
 
+        maintenance.mark_database_replay_started(
+            self.snapshot, self.state, self.lock,
+            self.fd, self.root_fd, self.token,
+        )
+        self.assertEqual(self.receipt()["phase"], "DB_IN_FLIGHT")
+
         maintenance.mark_database_restored(
             self.snapshot, self.state, self.lock,
             self.fd, self.root_fd, self.token,
@@ -612,9 +618,19 @@ python3() {
         self.stage()
         self.assertEqual(self.receipt()["phase"], "STORAGE_STAGED")
         self.assertEqual(self.receipt()["staged_storage"]["archive_sha256"], self.checksum)
+        with self.assertRaisesRegex(storage.StorageError, "database restore phase"):
+            maintenance.mark_database_restored(
+                self.snapshot, self.state, self.lock,
+                self.fd, self.root_fd, self.token,
+            )
         (self.root / restore.STAGE / "new").write_bytes(b"tampered")
         with self.assertRaisesRegex(storage.StorageError, "content changed"):
             maintenance.verify_staged(
+                self.snapshot, self.state, self.lock,
+                self.fd, self.root_fd, self.token,
+            )
+        with self.assertRaisesRegex(storage.StorageError, "content changed"):
+            maintenance.mark_database_replay_started(
                 self.snapshot, self.state, self.lock,
                 self.fd, self.root_fd, self.token,
             )

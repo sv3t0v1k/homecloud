@@ -3,7 +3,7 @@ import type { AxiosRequestConfig } from 'axios'
 import { apiRequest } from '../api/client'
 import { ApiError, isUploadCapacityError, isUploadBusyError } from '../api/errors'
 import type { FileItem } from '../types/files'
-import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
+import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, type RetryBudget, type UploadLimits } from './upload'
 
 import { hashFileSha256 } from './wholeSha256'
 
@@ -593,6 +593,9 @@ export class UploadQueue {
     const until = Math.max(this.ssdBackoffUntil, job.budget.notBefore ?? 0, now + 1000)
     if (until - now > MAX_DEFERRED_WAIT_MS) return false
     job.autoRetries = (job.autoRetries ?? 0) + 1
+    if (job.storageMode === 'ssd' && (job.concurrency ?? 1) > 1) {
+      job.concurrency = Math.max(1, Math.floor(job.concurrency! / 2))
+    }
     job.view.state = 'retrying'
     job.view.retryReason = error instanceof ApiError && error.kind === 'network' ? 'network' : 'server'
     job.view.error = undefined
@@ -670,7 +673,7 @@ export class UploadQueue {
     }
     const accepted = new Set((session.chunks ?? []).map((chunk) => chunk.chunkIndex))
     // Restored sessions may belong to SSD storage. Keep them serial until their mode is known.
-    await runChunkPipeline(session.totalChunks, job.concurrency ?? 1, async (index, scheduling) => {
+    const sendPart = async (index: number, scheduling: AbortSignal) => {
       if (accepted.has(index)) return
       const start = index * session.chunkSize
       const chunk = file.slice(start, Math.min(start + session.chunkSize, file.size))
@@ -692,7 +695,10 @@ export class UploadQueue {
       // Out-of-order acknowledgements count only the bytes actually confirmed.
       job.view.committedBytes += chunk.size
       this.publish()
-    }, job.control?.signal)
+    }
+    if (!this.transport && job.storageMode === 'ssd') {
+      await runAdaptiveSsdChunkPipeline(session.totalChunks, job.concurrency ?? 1, sendPart, job.control?.signal, accepted)
+    } else await runChunkPipeline(session.totalChunks, job.concurrency ?? 1, sendPart, job.control?.signal)
     if (this.stopped(job)) return
     // Keep the transfer slot until a finalizer accepts the file. Otherwise
     // slow disks could leave an entire batch staged but unpublished.

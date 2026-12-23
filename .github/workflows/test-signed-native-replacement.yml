@@ -48,7 +48,6 @@ jobs:
           sudo apt-get -q update
           sudo apt-get -qy --no-install-recommends install qemu-system-x86 qemu-utils cloud-image-utils ovmf e2fsprogs ubuntu-keyring acl libslirp0 genisoimage
           test -r /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
-          sudo setfacl -m "u:$(id -un):rw-" /dev/kvm
           python3 -IB - <<'PY'
           import hashlib, os, shutil, subprocess, tempfile
           from pathlib import Path

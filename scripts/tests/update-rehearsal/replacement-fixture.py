@@ -5,11 +5,14 @@ No runner, device formatting, product import, workflow dispatch or live host
 target is exposed here. The signed guest supervisor must supply boot/disk and
 release proof before using the fixed product argv.
 """
+import errno
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
@@ -23,6 +26,161 @@ _PHASES = {
     'replace': ('newsource', 'wrongsource', 'journal', 'offsite'),
     'resume': ('newsource', 'wrongsource', 'journal', 'offsite'),
 }
+
+
+# A guest may report only fixed operation codes, never an exception message,
+# path, failed command, HTTP body, token, or any of the fixture's secrets.
+CAPTURE_STAGES = frozenset({
+    'CAPTURE_GUARD', 'CAPTURE_INITIAL_ADMISSION', 'CAPTURE_MOUNTS',
+    'CAPTURE_SOURCE_PROFILE', 'CAPTURE_ACTIVATE', 'CAPTURE_PROFILE_READBACK',
+    'CAPTURE_ENROLLED_ADMISSION', 'CAPTURE_API_LOGIN', 'CAPTURE_API_QUOTA', 'CAPTURE_API_INTERNAL',
+    'CAPTURE_API_LIBRARY', 'CAPTURE_API_LINKS', 'CAPTURE_API_GUEST_READ',
+    'CAPTURE_API_GUEST_DEPOSIT', 'CAPTURE_SNAPSHOT', 'CAPTURE_BACKUP_POLICY',
+    'CAPTURE_EXPORT_SOURCE', 'CAPTURE_VERIFY_SOURCE', 'CAPTURE_BACKUP_APP',
+    'CAPTURE_VERIFY_BACKUP', 'CAPTURE_POST_BACKUP_FILES', 'CAPTURE_INSPECT',
+    'CAPTURE_VALIDATE', 'CAPTURE_RESTORE', 'CAPTURE_RESTORE_CONTINUITY',
+    'CAPTURE_RESTORE_REINDEX', 'CAPTURE_RESTORE_REPLAY', 'CAPTURE_PERSIST',
+    'CAPTURE_RECEIPT',
+})
+CAPTURE_STOP_STAGES = CAPTURE_STAGES | {
+    'GUARD', 'TRACE_CAPABILITY', 'INSTALL', 'NATIVE_MOVE_SMOKE',
+    'CAPTURE', 'NEXT_BOOT',
+}
+
+
+# Only compile-time checks and reasons may cross the private guest proof port.
+RESUME_CHECKS = {
+    'COLD_GUARD': frozenset({
+        'COLD_IMPORT','COLD_GUEST','COLD_SIGNED_INSTALL','COLD_BOOT_ID','COLD_PRIOR_MIXED',
+        'COLD_PRIOR_APPROVAL','COLD_REQUEST','COLD_JOURNAL_IDENTITY','COLD_JOURNAL_HISTORY',
+        'COLD_JOURNAL_MARKER','COLD_JOURNAL_EPOCH','COLD_FENCE_INODE','COLD_FENCE_TAG',
+        'COLD_FENCE_CONTENT','COLD_FENCE_STABILITY','COLD_MIXED_PAIR','COLD_DISK_TOPOLOGY',
+        'COLD_FSTAB','COLD_BOOT_UNIT_NAME','COLD_BOOT_UNIT_FILE','COLD_BOOT_UNIT_LINK',
+        'COLD_BOOT_UNIT_FRAGMENT','COLD_BOOT_UNIT_STATE','COLD_PRIVATE_STAGE',
+        'COLD_PRIVATE_TARGET','COLD_STAGING_ABSENT','COLD_TARGET_MOUNT','COLD_TARGET_ROOT',
+        'COLD_TARGET_BYTES','COLD_REGISTRY_MOUNT','COLD_REGISTRY_BYTES','COLD_DB_READY',
+        'COLD_ROLE_IDS','COLD_ROLE_INVENTORY','COLD_RUNNING_ROLES','COLD_ROLE_STATES',
+        'COLD_CURRENT_MOUNT','COLD_CURRENT_PROOF',
+    }),
+    'ROLL_FORWARD': frozenset({'ROLL_FORWARD_WORKER','ROLL_FORWARD_MOUNT','ROLL_FORWARD_BYTES','ROLL_FORWARD_REGISTRY'}),
+    'REPEAT': frozenset({'REPEAT_WORKER','REPEAT_SIGNED','REPEAT_MOUNT','REPEAT_BYTES','REPEAT_REGISTRY','REPEAT_FSTAB'}),
+    'LIVE_API': frozenset({'LIVE_API_LOAD','LIVE_API_CHECKS','LIVE_API_PROOF'}),
+}
+RESUME_PREDICATES = {
+    'replacement fixture requires disposable guest root':'NOT_DISPOSABLE_ROOT',
+    'not the disposable signed replacement guest':'GUEST_IDENTITY_MISMATCH',
+    'unsafe replacement fixture authority file':'AUTHORITY_FILE_UNSAFE',
+    'replacement fixture authority file changed':'AUTHORITY_FILE_CHANGED',
+    'unsafe replacement fixture directory':'AUTHORITY_DIRECTORY_UNSAFE',
+    'duplicate replacement fixture metadata':'DUPLICATE_METADATA',
+    'replacement fixture trust media not read-only':'TRUST_MEDIA_MISMATCH',
+    'disposable replacement signed installation differs':'SIGNED_INSTALL_MISMATCH',
+    'third boot has no exact prior mixed proof':'PRIOR_MIXED_PROOF_MISMATCH',
+    'mixed proof is not bound to independently approved request':'PRIOR_APPROVAL_MISMATCH',
+    'replacement request changed across boot':'REQUEST_CHANGED',
+    'replacement pending journal or prior mount epoch changed':'PENDING_JOURNAL_MISMATCH',
+    'replacement writer inhibitor changed across boot':'WRITER_INHIBITOR_MISMATCH',
+    'cold boot did not retain the actual mixed configuration':'MIXED_PAIR_MISMATCH',
+    'old fixture disk still visible':'OLD_DISK_PRESENT',
+    'fixture block identity does not match signed isolation plan':'BLOCK_IDENTITY_MISMATCH',
+    'invalid persistent replacement identity':'PERSISTENT_IDENTITY_INVALID',
+    'replacement fixture persistent mount differs or is ambiguous':'PERSISTENT_MOUNT_MISMATCH',
+    'invalid fixture source key':'SOURCE_KEY_INVALID',
+    'unexpected private boundary paths':'BOUNDARY_PATH_MISMATCH',
+    'unexpected generated target mount unit':'MOUNT_UNIT_NAME_MISMATCH',
+    'persistent target does not have the exact active boot ordering':'BOOT_ORDERING_MISMATCH',
+    'third-boot boundary not private':'BOUNDARY_NOT_PRIVATE',
+    'replacement staging unexpectedly mounted on cold boot':'STAGING_MOUNTED',
+    'fixture mount identity differs':'MOUNT_IDENTITY_MISMATCH',
+    'cold final mount is not the previously validated physical filesystem root':'FINAL_ROOT_CHANGED',
+    'replacement file inventory differs':'FILE_INVENTORY_CHANGED',
+    'unsafe synthetic fixture file':'FILE_METADATA_UNSAFE',
+    'synthetic fixture bytes changed':'FILE_BYTES_CHANGED',
+    'signed disposable database did not become healthy':'DB_UNHEALTHY',
+    'durable signed role identities differ':'ROLE_IDS_MISMATCH',
+    'replacement application writers auto-started or role identities differ':'UNEXPECTED_RUNNING_ROLE',
+    'replacement role state differs across cold boot':'ROLE_STATE_MISMATCH',
+    'third boot retained no independent current physical mount proof':'CURRENT_MOUNT_PROOF_MISMATCH',
+    'native replacement terminal receipt differs':'TERMINAL_RECEIPT_MISMATCH',
+    'replacement resume remounted the verified cold-boot extent':'ROLLED_FORWARD_MOUNT_CHANGED',
+    'repeat terminal proof differs':'REPEAT_RECEIPT_CHANGED',
+    'repeat replaced the qualified mount':'REPEAT_MOUNT_CHANGED',
+    'disposable exact candidate scope differs':'CANDIDATE_SCOPE_MISMATCH',
+    'replacement API proof did not complete':'API_PROOF_INCOMPLETE',
+}
+_RESUME_DOCKER = ('/usr/bin/docker','--config','/etc/homecloud/docker','--host','unix:///var/run/docker.sock')
+_RESUME_COMMANDS = {
+    ('/usr/bin/systemd-detect-virt','--vm'):'VIRT',
+    ('/usr/bin/findmnt','--json'):'FINDMNT_REPORT',
+    ('/usr/bin/findmnt','--mountpoint'):'FINDMNT_MOUNTPOINT',
+    ('/usr/bin/findmnt','-n'):'FINDMNT_PRIVATE',
+    ('/usr/bin/mount','-t','iso9660'):'MOUNT_TRUST_MEDIA',
+    ('/usr/bin/python3','-IB','/mnt/hc-tools/bootstrap.py','verify-local'):'SIGNED_VERIFY_LOCAL',
+    ('/usr/bin/lsblk',):'LSBLK',
+    ('/usr/bin/systemd-escape','--path','--suffix=mount'):'SYSTEMD_ESCAPE',
+    ('/usr/bin/systemctl','show','--property=FragmentPath','--value'):'SYSTEMCTL_FRAGMENT',
+    ('/usr/bin/systemctl','is-active'):'SYSTEMCTL_ACTIVE',
+    (*_RESUME_DOCKER,'ps'):'DOCKER_INVENTORY',
+    (*_RESUME_DOCKER,'container','inspect'):'DOCKER_INSPECT',
+    ('/usr/local/sbin/homecloud-user-update','recovery-replace'):'SIGNED_REPLACE',
+}
+_RESUME_CMD_NAMES = frozenset(_RESUME_COMMANDS.values()) | {'UNKNOWN'}
+_RESUME_ERRNOS = frozenset({
+    'EACCES','EPERM','ENOENT','ENODEV','ENXIO','ESTALE','EINVAL','EEXIST','ENOTDIR',
+    'EISDIR','EIO','EBUSY','ELOOP','ENOSPC','EROFS','EINTR','EAGAIN','ENODATA',
+    'ENOTSUP','EOPNOTSUPP','ETIMEDOUT','EMFILE','ENFILE','UNKNOWN',
+})
+_RESUME_EXIT_REASONS = frozenset('COMMAND_'+name for name in _RESUME_CMD_NAMES)
+_RESUME_NONEXIT_REASONS = (frozenset(RESUME_PREDICATES.values())
+    | {'VALUE_ERROR','KEY_ERROR','TYPE_ERROR','UNICODE_ERROR','JSON_ERROR','OTHER','COMMAND_EXIT_UNKNOWN'}
+    | {'TIMEOUT_'+name for name in _RESUME_CMD_NAMES}
+    | {'OS_'+name for name in _RESUME_ERRNOS})
+
+
+def _resume_command(argv):
+    if type(argv) in (tuple,list):
+        for prefix, code in _RESUME_COMMANDS.items():
+            if tuple(argv[:len(prefix)]) == prefix:
+                return code
+    return 'UNKNOWN'
+
+
+def _resume_exit_valid(code):
+    return type(code) is int and -128 <= code <= 255 and code != 0
+
+
+def resume_failure(check, error):
+    detail = {'check':check,'reason':'OTHER'}
+    if isinstance(error, subprocess.CalledProcessError):
+        if _resume_exit_valid(error.returncode):
+            detail.update(reason='COMMAND_'+_resume_command(error.cmd),exit=error.returncode)
+        else:
+            detail['reason'] = 'COMMAND_EXIT_UNKNOWN'
+    elif isinstance(error, subprocess.TimeoutExpired):
+        detail['reason'] = 'TIMEOUT_'+_resume_command(error.cmd)
+    elif isinstance(error, OSError):
+        code = errno.errorcode.get(error.errno,'UNKNOWN')
+        detail['reason'] = 'OS_'+(code if code in _RESUME_ERRNOS else 'UNKNOWN')
+    elif isinstance(error, (ValueError,RuntimeError)):
+        message = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
+        fallback = ('UNICODE_ERROR' if isinstance(error,UnicodeError) else
+                    'JSON_ERROR' if isinstance(error,json.JSONDecodeError) else 'VALUE_ERROR')
+        detail['reason'] = RESUME_PREDICATES.get(message,fallback)
+    elif isinstance(error, KeyError):
+        detail['reason'] = 'KEY_ERROR'
+    elif isinstance(error, TypeError):
+        detail['reason'] = 'TYPE_ERROR'
+    return detail
+
+
+def valid_resume_failure(stage, detail):
+    if (type(detail) is not dict or type(detail.get('check')) is not str
+            or detail['check'] not in RESUME_CHECKS.get(stage,())
+            or type(detail.get('reason')) is not str):
+        return False
+    if detail['reason'] in _RESUME_EXIT_REASONS:
+        return set(detail) == {'check','reason','exit'} and _resume_exit_valid(detail['exit'])
+    return set(detail) == {'check','reason'} and detail['reason'] in _RESUME_NONEXIT_REASONS
 
 
 class ReplacementBinding(NamedTuple):

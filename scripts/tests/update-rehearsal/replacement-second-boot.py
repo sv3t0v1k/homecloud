@@ -16,11 +16,13 @@ SPEC = importlib.util.spec_from_file_location('fixture', HERE/'replacement-fixtu
 fixture = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fixture)
 PROOF = Path('/etc/hc-fixture-replacement-first-boot.json')
+MIXED = Path('/etc/hc-fixture-replacement-mixed.json')
 DISKS = Path('/etc/hc-replacement-disks.json')
 REGISTRY = Path('/mnt/homecloud-guest-registry')
 TOOLS = Path('/mnt/hc-tools')
 WORKER = '/usr/local/sbin/homecloud-user-update'
 PHASE = 'GUARD'
+RESUME_CHECK = None
 HEX64 = r'[a-f0-9]{64}'
 UUID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 
@@ -117,6 +119,12 @@ def observed_mount(path, uuid, filesystem=None):
                  and 'rw' in info['options'].split(',') and int(info['id']) > 0,
                  'fixture mount identity differs')
     return int(info['id'])
+
+
+def unmount_fixture_extent(path):
+    command('/usr/bin/umount',str(path))
+    fixture.need(command('/usr/bin/findmnt','--mountpoint',str(path),check=False).returncode == 1,
+                 'disposable extent still mounted after umount')
 
 
 def install_fstab(data):
@@ -339,40 +347,61 @@ def load_cold_fixture():
     return module
 
 
+def resume_check(check):
+    global RESUME_CHECK
+    RESUME_CHECK = check
+
+
 def complete_after_cold(data, first_boot, approval, worker, target):
     global PHASE
     PHASE = 'COLD_GUARD'
+    resume_check('COLD_IMPORT')
     cold=load_cold_fixture()
-    cold_proof=cold.verify_cold_boot(data,approved_bytes=approval)
+    cold_proof=cold.verify_cold_boot(data,approved_bytes=approval,progress=resume_check)
+    resume_check('COLD_CURRENT_MOUNT')
     current=observed_mount(target,data['target_uuid'],data['filesystem'])
+    resume_check('COLD_CURRENT_PROOF')
     fixture.need(type(cold_proof) is dict and set(cold_proof)=={'previous_boot_id','boot_id','mount_id'}
                  and cold_proof['mount_id']==current
                  and cold_proof['boot_id']==Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                  'third boot retained no independent current physical mount proof')
     PHASE = 'ROLL_FORWARD'
+    resume_check('ROLL_FORWARD_WORKER')
     result = verify_terminal(output_with_timeout(worker),data)
+    resume_check('ROLL_FORWARD_MOUNT')
     final_mount = observed_mount(target,data['target_uuid'],data['filesystem'])
     fixture.need(final_mount == current,'replacement resume remounted the verified cold-boot extent')
+    resume_check('ROLL_FORWARD_BYTES')
     sha_tree_files(target,data['external_files'],exact=True)
+    resume_check('ROLL_FORWARD_REGISTRY')
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
     PHASE = 'REPEAT'
+    resume_check('REPEAT_WORKER')
     repeated = command(*worker,timeout=900,check=False)
     if repeated.returncode:
         raise NativeRefusal(repeated.stderr)
     fixture.need(verify_terminal(repeated.stdout,data) == result,'repeat terminal proof differs')
+    resume_check('REPEAT_SIGNED')
     require_signed_install(data)
+    resume_check('REPEAT_MOUNT')
     fixture.need(observed_mount(target,data['target_uuid'],data['filesystem']) == final_mount,
                  'repeat replaced the qualified mount')
+    resume_check('REPEAT_BYTES')
     sha_tree_files(target,data['external_files'],exact=True)
+    resume_check('REPEAT_REGISTRY')
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
+    resume_check('REPEAT_FSTAB')
     fixture.require_persistent_mount(fixture._root_file(Path('/etc/fstab'),0o644,65536).decode(),
                                      data['source_key'],data['target_uuid'],data['filesystem'])
     PHASE = 'LIVE_API'
+    resume_check('LIVE_API_LOAD')
     spec = importlib.util.spec_from_file_location('replacement_fixture_api', HERE/'replacement-verify-api.py')
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
+    resume_check('LIVE_API_CHECKS')
     observation = api.verify_replacement_api(exact_product_binding(data),first_boot=first_boot,
                         expected_new_uuid=data['target_uuid'],source_key=data['source_key'])
+    resume_check('LIVE_API_PROOF')
     yes = {'internal_canary_verified','old_active_revoked','old_revoked_still_denied','old_acl_inaccessible',
            'old_deposit_replay_denied','prior_deposit_registry_preserved','fresh_reindex_and_grant_verified'}
     fixture.need(type(observation) is dict and set(observation) == yes|{'fresh_guest_file_count','prior_registry_markers'}
@@ -446,7 +475,7 @@ def main():
     load_cold_fixture().install_private_boot_order(stage,target)
     PHASE = 'ARM'
     command('/usr/bin/mount','-o','rw',disks['target'],str(stage))
-    initial_id = observed_mount(stage,data['target_uuid'],data['filesystem'])
+    observed_mount(stage,data['target_uuid'],data['filesystem'])
     prepare_fresh_extent(stage,data['target_uuid'])
     temporary = stage.lstat()
     fixture.need((temporary.st_uid,temporary.st_gid,stat.S_IMODE(temporary.st_mode)) ==
@@ -455,10 +484,12 @@ def main():
     approval = fixture.write_guest_replacement_request(binding,signed_channel=data['channel'],
                                                         signed_manifest=data['manifest'],absent_old_extent=True)
     approved_bytes = fixture._root_file(approval,0o600,16384)
-    command('/usr/bin/umount',str(stage))
+    unmount_fixture_extent(stage)
     PHASE = 'WRONG_EXTENT'
     command('/usr/bin/mount','-o','rw',disks['wrong'],str(stage))
     wrong_id = observed_mount(stage,data['wrong_uuid'],data['filesystem'])
+    fixture.need(stage.lstat().st_dev != temporary.st_dev,
+                 'wrong replacement extent shares the target device')
     prepare_fresh_extent(stage,data['wrong_uuid'])
     fixture.need(not any(stage.iterdir()),'negative fixture extent not empty')
     rejected = command(*worker,timeout=900,check=False)
@@ -469,12 +500,14 @@ def main():
                              for item in ('maintenance.inhibit','replacement.pending.json')),
                  'wrong replacement extent did not fail before writes')
     sha_tree_files(REGISTRY,data['registry_markers'],exact=False)
-    command('/usr/bin/umount',str(stage))
+    unmount_fixture_extent(stage)
     PHASE = 'REPLACE'
     command('/usr/bin/mount','-o','rw',disks['target'],str(stage))
     staged_id = observed_mount(stage,data['target_uuid'],data['filesystem'])
-    fixture.need(staged_id != wrong_id and initial_id != wrong_id and not any(stage.iterdir()),
-                 'replacement target or independent mount has changed')
+    # A legacy findmnt ID can be recycled after umount. Recheck the
+    # physical root across mounts; retain staged_id for the same live MOVE.
+    fixture.need(os.path.samestat(temporary,stage.lstat()) and not any(stage.iterdir()),
+                 'replacement target root differs or is not empty')
     PHASE = 'INTERRUPT'
     marker = interrupt_at_mixed_pair(worker,data,approved_bytes)
     fixture.need(observed_mount(target,data['target_uuid'],data['filesystem']) == staged_id,
@@ -498,6 +531,10 @@ if __name__ == '__main__':
     except Exception as error:
         try:
             detail={'worker_phase':error.stage} if isinstance(error,NativeRefusal) and error.stage else {}
+            if not detail and RESUME_CHECK in fixture.RESUME_CHECKS.get(PHASE,()):
+                closed = fixture.resume_failure(RESUME_CHECK,error)
+                if fixture.valid_resume_failure(PHASE,closed):
+                    detail = {'resume_failure':closed}
             emit({'phase':'STOP','stage':PHASE,**detail})
         except Exception:
             pass

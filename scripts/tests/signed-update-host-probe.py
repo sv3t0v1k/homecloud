@@ -17,6 +17,7 @@ MARKER = Path('/run/homecloud-ui-update-acceptance.json')
 CONFIG = Path('/etc/homecloud/update-worker.json')
 GID = 65533
 INSTALL_PERMIT = Path('/run/homecloud-ui-update-historical-install.json')
+NEXT_TEST_PERMIT = Path('/run/homecloud-ui-update-next-test-install.json')
 RELEASE_PERMIT = Path('/run/homecloud-ui-update-release-install.json')
 WORKER_REASON_CODES = frozenset({
     'DISCOVERY_UNAVAILABLE', 'CATALOG_INVALID', 'CANDIDATE_CHANGED',
@@ -111,13 +112,14 @@ def project_worker_receipt(receipt):
     return proof
 
 
-def archive_target(permit, marker, installed_id, *, channel='test'):
+def archive_target(permit, marker, installed_id, *, channel='test', next_test=False):
     if permit is None:
         return None
     release = channel == 'release'
+    require(not next_test or channel == 'test')
     fields = {'format','fixtureId','bootId','source','sourceId','target','targetId'}
     require(set(permit) == (fields|{'targetTag'} if release else fields)
-            and permit['format'] == ('homecloud-ci-release-install-v1' if release else 'homecloud-ci-historical-install-v1')
+            and permit['format'] == ('homecloud-ci-release-install-v1' if release else ('homecloud-ci-next-test-install-v1' if next_test else 'homecloud-ci-historical-install-v1'))
             and permit['fixtureId'] == marker['fixtureId'] and permit['bootId'] == marker['bootId']
             and all(type(permit[k]) is str and re.fullmatch(r'[a-f0-9]{40}',permit[k]) for k in ('source','target'))
             and all(type(permit[k]) is str and re.fullmatch(r'[a-f0-9]{64}',permit[k]) for k in ('sourceId','targetId'))
@@ -165,8 +167,12 @@ def main():
         marker, channel = project_fixture()
         installed = read_json(STATUS / 'installed-lock.json', GID, 0o640, 8 * 1024 * 1024)
         installed_id = installed.get('manifest_sha256')
-        permit_path = RELEASE_PERMIT if channel == 'release' else INSTALL_PERMIT
-        target = archive_target(read_json(permit_path,0,0o444,1024,optional=True),marker,installed_id,channel=channel)
+        next_test = os.path.lexists(NEXT_TEST_PERMIT)
+        require(not next_test or (channel == 'test' and not os.path.lexists(INSTALL_PERMIT)
+                                  and not os.path.lexists(RELEASE_PERMIT)))
+        permit_path = NEXT_TEST_PERMIT if next_test else (RELEASE_PERMIT if channel == 'release' else INSTALL_PERMIT)
+        target = archive_target(read_json(permit_path,0,0o444,1024,optional=True),marker,installed_id,
+                                channel=channel,next_test=next_test)
         candidate = read_json(STATUS / 'release-candidate.json', GID, 0o640, 8192, optional=True)
         receipt = terminal_receipt(installed_id,target)
         if candidate is not None:

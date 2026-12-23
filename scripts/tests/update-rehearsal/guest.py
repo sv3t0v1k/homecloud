@@ -26,10 +26,10 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': '81f2e45a5b77342224b4e14f5a5939ddd3fe5281195ce08dab3bbdcf275758bf',
+    'browser.cjs': 'e5d19d2f1778985cae231e07e362ec999745087cdbf0388a4c2ea7b0502d88fa',
     'signed-update-file-canary.cjs': '8bbedcbde16440132370ccae62851c20b402b6828a7071ff7c349f1953ff56b9',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
-    'host-probe.py': '5712d6286303f58d7a332e26964ade2456b3e0adb1e001814575b6965b2cad0d',
+    'host-probe.py': '76b48a7bbc795957ba1dd23f270a6c3c227c036fa5cc9e27a5e8414967aa1e3e',
 }
 REF_A = '/var/lib/hc-rehearsal/reference-a'
 REF = '/var/lib/hc-rehearsal/reference'
@@ -43,6 +43,7 @@ FIXTURE_HTTPS_PORT = 8443
 REPLACEMENT_MODE = 'external-replacement-capture'
 FIXTURE_HOSTS_FILE = Path('/etc/hosts')
 PROBE = '/usr/local/libexec/homecloud-ui-update-status'
+NEXT_TEST_PERMIT = Path('/run/homecloud-ui-update-next-test-install.json')
 INSTALL_PERMIT = Path('/run/homecloud-ui-update-historical-install.json')
 RELEASE_PERMIT = Path('/run/homecloud-ui-update-release-install.json')
 REPORT = '/dev/virtio-ports/hc.status'
@@ -66,12 +67,16 @@ def validate_plan(p):
     require(set(p) == {'id', 'host', 'mode', 'source', 'target', 'disks', 'ssd'}, 'plan schema')
     require(type(p['id']) is str and re.fullmatch(r'[0-9a-f]{12}', p['id'])
             and p['host'] == 'hc-ui-update-' + p['id'], 'fixture name')
-    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only', *MERGE.HISTORICAL_MODES, MERGE.RELEASE_MODE, REPLACEMENT_MODE)
+    require(p['mode'] in ('host-only', 'signed-ui', 'install-a-only', *MERGE.HISTORICAL_MODES, MERGE.RELEASE_MODE, MERGE.NEXT_TEST_MODE, REPLACEMENT_MODE)
             and type(p['ssd']) is bool, 'mode')
     historical_install = p['mode'] == MERGE.HISTORICAL_INSTALL_MODE
     if p['mode'] == REPLACEMENT_MODE:
         require(p['ssd'] and type(p['source']) is str and re.fullmatch(r'[a-f0-9]{40}', p['source'])
                 and p['target'] == p['source'], 'replacement exact signed candidate identity required')
+    elif p['mode'] == MERGE.NEXT_TEST_MODE:
+        require(p['source'] == MERGE.PUBLISHED_A and p['ssd']
+                and p['target'] == MERGE.approved_next_test_target()['commit'],
+                'wrong next signed TEST pair')
     elif p['mode'] == MERGE.RELEASE_MODE:
         require(p['source'] == MERGE.PUBLIC and p['target'] == MERGE.approved_release_target()['commit'] and p['ssd'],
                 'wrong historical RELEASE pair')
@@ -152,7 +157,7 @@ def fixture_hosts_append(data, domain):
 def configure_fixture_origin(p):
     if p['mode'] == 'host-only':
         return
-    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,REPLACEMENT_MODE) and os.geteuid() == 0,
+    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,MERGE.NEXT_TEST_MODE,REPLACEMENT_MODE) and os.geteuid() == 0,
             'not a fresh disposable installer')
     domain = fixture_domain(p)
     fd = os.open(FIXTURE_HOSTS_FILE, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -550,7 +555,7 @@ def select_install_compose(p):
     # requires the exact project-qualified normalization of explicit bind flags.
     if p['mode'] == 'host-only':
         return
-    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,REPLACEMENT_MODE),'invalid Compose fixture mode')
+    require(p['mode'] in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,MERGE.NEXT_TEST_MODE,REPLACEMENT_MODE),'invalid Compose fixture mode')
     source = TOOL/'docker-compose.bin'
     require(has_exact_compose(source) and not os.path.lexists(COMPOSE_PLUGIN),
             'missing pinned Compose or nonfresh plugin path')
@@ -623,7 +628,7 @@ def verify_published_b_bundle():
 
 def historical_fetch_command(p):
     validate_plan(p)
-    require(p['mode'] in MERGE.HISTORICAL_MODES and p['ssd'], 'historic signed fixture only')
+    require(p['mode'] in (*MERGE.HISTORICAL_MODES,MERGE.NEXT_TEST_MODE) and p['ssd'], 'historic signed fixture only')
     code = """import json,runpy,sys
 m=runpy.run_path(sys.argv[1])
 print(json.dumps(m['fetch_signed_test'](sys.argv[2],sys.argv[4],m['trusted_test_public_key'](),expected_identity=sys.argv[3])))"""
@@ -644,6 +649,9 @@ def release_source_command(p):
 
 
 def already_published_source(p):
+    if p['mode'] == MERGE.NEXT_TEST_MODE:
+        next_test_entry()
+        return MERGE.PUBLISHED_A_MANIFEST
     if p['mode'] == MERGE.RELEASE_MODE:
         MERGE.verify_official_release_target(TOOL/'bootstrap.py')
         return MERGE.RELEASE_BASELINE_MANIFEST
@@ -699,7 +707,7 @@ def install_source(p, expected, *, replacement_pin=None):
                                   channel,replacement_pin['tag'],expected,str(repo),timeout=420))
         elif channel == 'release':
             info = json.loads(cmd(*release_source_command(p),timeout=420))
-        elif p['mode'] in MERGE.HISTORICAL_MODES:
+        elif p['mode'] in (*MERGE.HISTORICAL_MODES,MERGE.NEXT_TEST_MODE):
             info = json.loads(cmd(*historical_fetch_command(p),timeout=420))
         else:
             info = bootstrap('fetch','--latest-test','--dest',str(repo))
@@ -784,7 +792,7 @@ class ClosedUiFailure(Exception):
         self.details = details
 
 
-def closed_ui_refusal(error, mode, *, historical=False, release_fixture=False):
+def closed_ui_refusal(error, mode, *, historical=False, release_fixture=False, next_test=False):
     if (mode not in ('install','observe') or error.returncode not in (1,77)
             or type(error.output) is not bytes or not 0 < len(error.output) <= 4096):
         return None
@@ -804,7 +812,9 @@ def closed_ui_refusal(error, mode, *, historical=False, release_fixture=False):
         return None
     if ('releaseFixture' in report) != release_fixture or (release_fixture and report['releaseFixture'] is not True):
         return None
-    if historical or release_fixture:
+    if ('nextTestFixture' in report) != next_test or (next_test and report['nextTestFixture'] is not True):
+        return None
+    if historical or release_fixture or next_test:
         if mode != 'install' or (historical != (report.get('historicalInstall') is True)):
             return None
         if type(kind) is str and kind in FILE_FAILURES and (phase,count,ack) != (
@@ -828,16 +838,17 @@ def run_browser(plan, script, pwd, timeout):
     out.chmod(0o644)
     historical = plan.get('historicalInstall') is True
     release_fixture = plan.get('releaseFixture') is True
+    next_test = plan.get('nextTestFixture') is True
     try:
         raw = browser_cmd(['/opt/hc-browser/node',str(TOOL/script),str(out)],
                           input=(pwd+'\n').encode(),pem=BASE/'fixture.crt',timeout=timeout)
-        if historical or release_fixture:
+        if historical or release_fixture or next_test:
             require(type(raw) is bytes and 0 < len(raw) <= 4096,'invalid historical browser report size')
             return json.loads(raw,object_pairs_hook=MERGE.no_duplicates)
         return json.loads(raw)
     except sp.CalledProcessError as error:
         # Never pass raw stdout/stderr. Preserve the two existing file-continuity failure types.
-        if not historical and script == 'browser.cjs' and error.returncode == 1 and isinstance(error.output, bytes) and 0 < len(error.output) <= 4096:
+        if not historical and not next_test and script == 'browser.cjs' and error.returncode == 1 and isinstance(error.output, bytes) and 0 < len(error.output) <= 4096:
             try:
                 report = json.loads(error.output)
             except (ValueError, RecursionError):
@@ -849,7 +860,7 @@ def run_browser(plan, script, pwd, timeout):
                         and submissions == FILE_FAILURES[kind]):
                     raise FileCheckFailure(kind, submissions) from None
         if script == 'browser.cjs' and (plan.get('channel') == 'test' or release_fixture):
-            closed = closed_ui_refusal(error,plan.get('mode'),historical=historical,release_fixture=release_fixture)
+            closed = closed_ui_refusal(error,plan.get('mode'),historical=historical,release_fixture=release_fixture,next_test=next_test)
             if closed is not None:
                 raise ClosedUiFailure(closed) from None
         raise
@@ -990,9 +1001,69 @@ def install_published_b(p, readonly, ident, pwd, proof, boot_id):
          queued=True,result='INSTALLED_UI',files=FILE_CANARY_PASS)
 
 
+def next_test_entry():
+    target = MERGE.verify_next_test_target(TOOL/'bootstrap.py')
+    require(MERGE.test_tip(Path(REF)) == target['commit'], 'next signed TEST is not canonical')
+    return target
+
+
+def install_next_test_ui(p, readonly, ident, pwd, proof, boot_id):
+    global STAGE
+    validate_plan(p)
+    target = MERGE.approved_next_test_target()
+    a, b, manifest = MERGE.PUBLISHED_A, target['commit'], target['manifest']
+    require(p['mode'] == MERGE.NEXT_TEST_MODE and ident == MERGE.PUBLISHED_A_MANIFEST
+            and readonly == {'origin':fixture_origin(p),'fixtureId':p['id'],'channel':'test',
+                             'baseline':{'version':'test-'+a,'commit':a,'manifestSha256':ident}},
+            'wrong next TEST install source')
+    offered = await_candidate(proof,ident,a,b,12*60)
+    STAGE = 'SIGNED_CATALOGUE'
+    require(offered == manifest and next_test_entry() == target, 'next signed TEST catalogue differs')
+    STAGE = 'SIGNED_PROBE'
+    before = proof()
+    STAGE = 'SIGNED_RECEIPT'
+    require(before.get('format') == 'homecloud-ui-update-proof-v1' and before['receipt'] is None
+            and read_offer(before,ident,time.time(),a,b) == manifest,
+            'next TEST source, offer or idle queue changed before install')
+    plan = {**readonly,'mode':'install','nextTestFixture':True,'timeoutSeconds':900,
+            'target':{'version':target['tag'],'commit':b,'manifestSha256':manifest},
+            'sourceProof':{'format':'homecloud-ui-update-next-test-proof-v1','repository':REF,
+                           'reviewedTargetCommit':b,'reviewedTargetTree':MERGE.NEXT_TEST_TREE}}
+    STAGE = 'NEXT_TEST_INSTALL_GUARD'
+    verify_release_loopback_bind(p)
+    require(os.geteuid() == 0 and type(boot_id) is str and str(uuid.UUID(boot_id)) == boot_id,
+            'next TEST permit requires the exact private guest boot')
+    create_install_permit(NEXT_TEST_PERMIT,{'format':'homecloud-ci-next-test-install-v1',
+        'fixtureId':p['id'],'bootId':boot_id,'source':a,'sourceId':ident,'target':b,'targetId':manifest})
+    STAGE = 'SIGNED_BROWSER'
+    started = time.time()
+    report = run_browser(plan,'browser.cjs',pwd,1140)
+    STAGE = 'SIGNED_REPORT'
+    require(type(report) is dict and (report.get('result'),report.get('phase'),report.get('channel'),report.get('mode')) ==
+            ('INSTALLED_UI','complete','test','install') and report.get('nextTestFixture') is True
+            and (report.get('baseline'),report.get('target'),report.get('manifestSha256')) == (a,b,manifest)
+            and type(report.get('submissions')) is int and report['submissions'] == 1
+            and report.get('queueAcknowledged') is True and report.get('files') == FILE_CANARY_PASS,
+            'next TEST browser installation or file continuity unproven')
+    kind = 'FINAL_SIGNED_PROBE'
+    try:
+        final = proof()
+        kind = 'FINAL_SIGNED_RECEIPT'
+        check_terminal_receipt(final,started,b,manifest)
+        kind = 'FINAL_LOOPBACK_BIND'
+        verify_release_loopback_bind(p)
+        kind = 'FINAL_SIGNED_CATALOGUE'
+        require(next_test_entry() == target, 'next signed TEST target drifted')
+    except Exception:
+        raise ClosedUiFailure(('post_install_evidence',kind,1,True)) from None
+    emit('NEXT_TEST_UI_DONE',source=a,sourceId=ident,target=b,targetId=manifest,
+         submissions=1,queued=True,result='INSTALLED_UI',files=FILE_CANARY_PASS)
+
+
 def verify_release_loopback_bind(p):
     validate_plan(p)
-    require(p['mode'] == MERGE.RELEASE_MODE and os.geteuid() == 0, 'not a RELEASE fixture')
+    require(p['mode'] in (MERGE.RELEASE_MODE,MERGE.NEXT_TEST_MODE) and os.geteuid() == 0,
+            'not an explicitly bound signed UI fixture')
     ids = txt('/usr/bin/docker','ps','--quiet','--no-trunc',
               '--filter','label=com.docker.compose.project='+p['host'],
               '--filter','label=com.docker.compose.service=ingress',
@@ -1083,6 +1154,9 @@ def observe(p, ident, pwd):
     readonly = {'origin':fixture_origin(p),'fixtureId':p['id'],'channel':'release' if is_release else 'test','baseline':source}
     if is_release:
         install_release_ui(p,readonly,ident,pwd,proof,boot_id)
+        return
+    if p['mode'] == MERGE.NEXT_TEST_MODE:
+        install_next_test_ui(p,readonly,ident,pwd,proof,boot_id)
         return
     if p['mode'] == MERGE.OBSERVE_MODE:
         observe_published_b(readonly,ident,pwd,proof)
@@ -1195,7 +1269,7 @@ def prepare_target(a, ident, proof):
 
 
 def install_runtime(error, plan):
-    if not INSTALL.needs_runtime(error) or plan.get('mode') not in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE):
+    if not INSTALL.needs_runtime(error) or plan.get('mode') not in ('install-a-only','signed-ui',*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,MERGE.NEXT_TEST_MODE):
         return None
     try:
         assert_vm(plan, txt('systemd-detect-virt','--vm'), socket.gethostname(),
@@ -1222,7 +1296,7 @@ def main():
               Path('/sys/class/dmi/id/product_serial').read_text().strip())
     require(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd','fresh rootful systemd required')
     require(not any(os.path.lexists(s) for s in ('/etc/homecloud','/opt/'+p['host'],'/var/lib/homecloud-update',
-        REF_A,REF,PROBE,INSTALL_PERMIT,RELEASE_PERMIT,'/run/homecloud-ui-update-acceptance.json','/etc/sudoers.d/hc-disposable-probe')),'nonempty guest')
+        REF_A,REF,PROBE,INSTALL_PERMIT,RELEASE_PERMIT,NEXT_TEST_PERMIT,'/run/homecloud-ui-update-acceptance.json','/etc/sudoers.d/hc-disposable-probe')),'nonempty guest')
     os.umask(0o022)
     BASE.mkdir(mode=0o755)
     STAGE = 'SYSTEMD_DOCKER'
@@ -1244,11 +1318,17 @@ def main():
         configure_fixture_origin(p)
         STAGE = 'REFERENCE_CHECKOUT'
         verify_tools()
-        if p['mode'] != MERGE.RELEASE_MODE:
+        if p['mode'] == MERGE.NEXT_TEST_MODE:
+            repo = Path(REF)
+            MERGE.new_repo(repo)
+            require(MERGE.admit_next_test_pair(repo) == (p['source'],p['target']),
+                    'wrong next TEST Git pair')
+            freeze_reference(REF,p['source'])
+        elif p['mode'] != MERGE.RELEASE_MODE:
             prepare_source(p['source'], paired=p['mode'] == 'signed-ui', historical=p['mode'] in MERGE.HISTORICAL_MODES)
     emit('HOST_READY')
     if p['mode'] != 'host-only':
-        STAGE = 'SIGNED_CATALOGUE' if p['mode'] in (*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE) else 'PUBLISHED_A'
+        STAGE = 'SIGNED_CATALOGUE' if p['mode'] in (*MERGE.HISTORICAL_MODES,MERGE.RELEASE_MODE,MERGE.NEXT_TEST_MODE) else 'PUBLISHED_A'
         expected = already_published_source(p)
         STAGE = 'INSTALL_A'
         try:
