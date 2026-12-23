@@ -7,7 +7,8 @@ import {
   FinalizationStore,
 } from "./ssd-finalization-contract";
 import { ArtifactIdentity } from "./ssd-recovery-contract";
-export const FINALIZER_BUFFER_BYTES = 64 * 1024;
+// Bounded sequential I/O; one MiB reduces syscall and allocation overhead.
+export const FINALIZER_BUFFER_BYTES = 1024 * 1024;
 const sha256 = /^[a-f0-9]{64}$/;
 const sync = (fd: number) =>
   new Promise<void>((resolve, reject) =>

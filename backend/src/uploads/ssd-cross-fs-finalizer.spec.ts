@@ -19,6 +19,9 @@ const hash = (data: Buffer | string) =>
   createHash("sha256").update(data).digest("hex");
 const uploadId = "12345678-1234-4234-8234-123456789abc";
 describe("isolated cross-FS finalizer portable orchestration contract", () => {
+  it("uses a bounded one-MiB I/O block for assembly and verification", () => {
+    expect(FINALIZER_BUFFER_BYTES).toBe(1024 * 1024);
+  });
   let root: string,
     source: string,
     target: string,

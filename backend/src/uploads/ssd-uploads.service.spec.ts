@@ -133,6 +133,26 @@ describe("SSD upload service portable API orchestration", () => {
     fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(hdd, { recursive: true, force: true });
   });
 
+  it("uses one bounded MiB for finalization preflight while preserving the ordinary chunk digest", async () => {
+    const data = Buffer.alloc(2 * 1024 * 1024 + 17, 0x5a);
+    const filename = path.join(root, "profile-synthetic");
+    fs.writeFileSync(filename, data, { mode: 0o600 });
+    const read = jest.spyOn(mutableFs, "read");
+    const fd = fs.openSync(filename, "r");
+    try {
+      const expected = createHash("sha256").update(data).digest("hex");
+      const whole = createHash("sha256");
+      expect(await service["digest"](fd, data.length, whole)).toBe(expected);
+      expect(whole.digest("hex")).toBe(expected);
+      expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(1024 * 1024);
+      read.mockClear();
+      expect(await service["digest"](fd, data.length)).toBe(expected);
+      expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(64 * 1024);
+    } finally {
+      fs.closeSync(fd);
+      read.mockRestore();
+    }
+  });
   it("defaults OFF without opening SSD, querying journals or starting recovery", async () => {
     service = new SsdUploadsService(db, storage, { get: () => undefined } as any, store);
     expect(service.enabled).toBe(false);
