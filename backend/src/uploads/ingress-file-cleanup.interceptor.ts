@@ -21,11 +21,15 @@ import { StorageService } from "../storage/storage.service";
 import { cleanupIngressFile, IngressRequestState } from "./chunk-ingress";
 
 interface RequestEvents extends IngressRequestState {
+  aborted?: boolean;
+  destroyed?: boolean;
   once(event: "aborted", listener: () => void): this;
   off(event: "aborted", listener: () => void): this;
 }
 
 interface ResponseEvents {
+  destroyed?: boolean;
+  writableEnded?: boolean;
   once(event: "close", listener: () => void): this;
   off(event: "close", listener: () => void): this;
 }
@@ -105,6 +109,12 @@ export class IngressFileCleanupInterceptor implements NestInterceptor {
       }
     };
     request.closeIngress = cleanup;
+    // The socket may have closed while session admission was awaiting the
+    // database or the cohort lane. No Multer writer owns this slot yet.
+    if (request.aborted || request.destroyed || response.destroyed || response.writableEnded) {
+      cleanup();
+      throw new BadRequestException("Upload request disconnected before ingress");
+    }
     const disconnected = () => {
       // A response can close while the service is still hashing or committing.
       // Finalize owns release; the writer callback owns an aborted pending writer.
@@ -113,12 +123,16 @@ export class IngressFileCleanupInterceptor implements NestInterceptor {
     };
     request.once("aborted", disconnected);
     response.once("close", disconnected);
-    return next.handle().pipe(
-      finalize(() => {
-        request.off("aborted", disconnected);
-        response.off("close", disconnected);
-        cleanup();
-      }),
-    );
+    const finalizeIngress = () => {
+      request.off("aborted", disconnected);
+      response.off("close", disconnected);
+      cleanup();
+    };
+    try {
+      return next.handle().pipe(finalize(finalizeIngress));
+    } catch (error) {
+      finalizeIngress();
+      throw error;
+    }
   }
 }
