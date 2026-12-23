@@ -4,7 +4,6 @@ import * as path from "path";
 import { EventEmitter } from "events";
 import { lastValueFrom, NEVER, of, throwError } from "rxjs";
 import { IngressFileCleanupInterceptor } from "./ingress-file-cleanup.interceptor";
-import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 
 describe("IngressFileCleanupInterceptor", () => {
   let root: string;
@@ -23,12 +22,12 @@ describe("IngressFileCleanupInterceptor", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  function makeInterceptor(uploads = { getUploadSession: jest.fn().mockResolvedValue({ status: "pending" }) }, ssd?: any) {
+  function makeInterceptor(uploads = { getUploadSession: jest.fn().mockResolvedValue({ status: "pending" }) }) {
     const interceptor = new IngressFileCleanupInterceptor({
       assertTemporaryPath: jest.fn((target: string) => target),
       assertTrustedPath: jest.fn((target: string) => target),
       getTempPath: () => root,
-    } as any, uploads as any, ssd);
+    } as any, uploads as any);
     interceptors.push(interceptor);
     return interceptor;
   }
@@ -101,40 +100,6 @@ describe("IngressFileCleanupInterceptor", () => {
     ctx.request.emit("aborted");
 
     expect(fs.existsSync(file)).toBe(false);
-  });
-
-  it("releases an SSD slot when the request aborts during async admission", async () => {
-    const release = jest.fn();
-    let admitted!: () => void;
-    const entered = new Promise<void>((resolve) => { admitted = resolve; });
-    let grant!: (cap: unknown) => void;
-    const pending = new Promise((resolve) => { grant = resolve; });
-    const interceptor = makeInterceptor({
-      getUploadSession: jest.fn().mockResolvedValue({ status: "pending", workspaceId: SSD_UPLOAD_WORKSPACE_ID }),
-    }, { enabled: true, acquireIngress: async () => { admitted(); return pending; } });
-    const ctx = context(path.join(ingress, "request-id"));
-    delete ctx.request.file;
-    const handle = jest.fn(() => of("unexpected"));
-    const processing = interceptor.intercept(ctx, { handle } as any);
-    await entered;
-    ctx.request.aborted = true;
-    ctx.request.emit("aborted");
-    grant({ release });
-    await expect(processing).rejects.toThrow("disconnected");
-    expect(handle).not.toHaveBeenCalled();
-    expect(release).toHaveBeenCalledTimes(1);
-  });
-
-  it("releases an SSD slot on synchronous downstream failure", async () => {
-    const release = jest.fn();
-    const interceptor = makeInterceptor({
-      getUploadSession: jest.fn().mockResolvedValue({ status: "pending", workspaceId: SSD_UPLOAD_WORKSPACE_ID }),
-    }, { enabled: true, acquireIngress: async () => ({ release }) });
-    const ctx = context(path.join(ingress, "request-id"));
-    delete ctx.request.file;
-    await expect(interceptor.intercept(ctx, { handle: () => { throw Error("downstream failure"); } } as any)).rejects.toThrow("downstream failure");
-    expect(release).toHaveBeenCalledTimes(1);
-    expect(ctx.request.listenerCount("aborted")).toBe(0);
   });
 
   it("rejects an unavailable bound workspace before downstream ingress writes", async () => {

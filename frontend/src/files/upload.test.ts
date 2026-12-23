@@ -8,38 +8,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { apiClient } from '../api/client'
-import { UPLOAD_CHUNK_SIZE, uploadFile, runAdaptiveSsdChunkPipeline, type UploadProgress } from './upload'
-
-describe('adaptive SSD lanes', () => {
-  it.each([[100, 4], [150, 2]])('uses %i ms four-lane probe to select %i lanes for remaining chunks', async (probeMs, expected) => {
-    const clock = [0, 150, 150, 150 + probeMs]
-    let active = 0
-    const peaks = [0, 0, 0]
-    const seen: number[] = []
-    await runAdaptiveSsdChunkPipeline(13, 4, async (index) => {
-      active++
-      seen.push(index)
-      const phase = index <= 4 ? 0 : index <= 8 ? 1 : 2
-      peaks[phase] = Math.max(peaks[phase], active)
-      await Promise.resolve()
-      active--
-    }, undefined, new Set([0]), () => clock.shift()!)
-    expect(seen).toEqual(Array.from({ length: 12 }, (_, i) => i + 1))
-    expect(peaks).toEqual([2, 4, expected])
-  })
-
-  it('uses two lanes without a speculative four-lane probe for a short remaining upload', async () => {
-    let active = 0
-    let peak = 0
-    await runAdaptiveSsdChunkPipeline(8, 4, async () => {
-      active++
-      peak = Math.max(peak, active)
-      await Promise.resolve()
-      active--
-    })
-    expect(peak).toBe(2)
-  })
-})
+import { UPLOAD_CHUNK_SIZE, uploadFile, type UploadProgress } from './upload'
 
 describe('uploadFile', () => {
   beforeEach(() => {

@@ -29,9 +29,6 @@ import { PublicUploadAccess } from "./public-upload-access";
 import { checkpointSsdMime } from "./ssd-mime";
 
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
-import { SsdIngressCohort } from "./ssd-ingress-cohort";
-
-type SsdRootLease = { root: string; filesystem: SecureFilesystem; release(): void };
 
 export interface SsdIngressCapability {
   root: string;
@@ -48,8 +45,7 @@ export class SsdUploadsService {
   readonly enabled: boolean;
   private readonly logger = new Logger(SsdUploadsService.name);
   private readonly prepared: PreparedSsdWorkspace;
-  private readonly ingress = new SsdIngressCohort<SsdRootLease>();
-  private readonly capabilities = new WeakMap<SsdIngressCapability, { userId: number; uploadId: string; users: number; releaseRequested: boolean; enterCommit(): Promise<() => void> }>();
+  private readonly capabilities = new WeakMap<SsdIngressCapability, { userId: number; uploadId: string; users: number; releaseRequested: boolean }>();
   private readonly maxChunkSize: number;
   private readonly maxFileSize: number;
   private readonly maxTotalSize: number;
@@ -101,7 +97,7 @@ export class SsdUploadsService {
       throw new ServiceUnavailableException("SSD workspace is not enrolled");
     return record;
   }
-  private async lock(): Promise<SsdRootLease> {
+  private async lock(): Promise<{ root: string; filesystem: SecureFilesystem; release(): void }> {
     const record = await this.workspace();
     let fd: number | undefined;
     try {
@@ -307,21 +303,12 @@ export class SsdUploadsService {
     } finally { capability.release(); }
   }
   async acquireIngress(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<SsdIngressCapability> {
-    // Public ingress keeps its original exclusive behavior. Authenticated
-    // parts may share one root flock for a bounded, single-session cohort.
-    const cohort = access ? undefined : await this.ingress.acquire(userId, uploadId, () => this.lock());
-    const lock = cohort ?? await this.lock();
+    const lock = await this.lock();
     try {
       const session = await this.getUploadSession(userId, uploadId, access);
       this.active(session);
       await this.requireUnreserved(session.id);
-      if (cohort && cohort.slots > 1) {
-        // The ordinary headroom includes one full multipart slot. Reserve
-        // additional worst-case ingress bytes, including duplicate requests.
-        const extra = BigInt(cohort.slots - 1) * BigInt(this.maxChunkSize);
-        if (await this.headroom(lock.root) < extra)
-          throw new ServiceUnavailableException("SSD ingress busy: extra multipart headroom unavailable");
-      } else await this.capacity(lock.root, 0);
+      await this.capacity(lock.root, 0);
       const destination = this.prepared.ingress(SSD_UPLOAD_WORKSPACE);
       lock.filesystem.mkdir(destination);
       lock.filesystem.sync(lock.root, true);
@@ -338,8 +325,7 @@ export class SsdUploadsService {
           if (state.users === 0) { this.capabilities.delete(capability); lock.release(); }
         },
       };
-      this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false,
-        enterCommit: cohort ? cohort.enterCommit : async () => () => undefined });
+      this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false });
       return capability;
     } catch (error) { lock.release(); throw error; }
   }
@@ -375,7 +361,6 @@ export class SsdUploadsService {
     capabilityState.users++;
     let fd: number | undefined;
     let targetFd: number | undefined;
-    let leaveCommit: (() => void) | undefined;
     try {
       const session = await this.getUploadSession(userId, uploadId, access);
       this.active(session); await this.requireUnreserved(session.id);
@@ -385,9 +370,6 @@ export class SsdUploadsService {
       let sha256: string;
       if (Buffer.isBuffer(data)) sha256 = createHash("sha256").update(data).digest("hex");
       else { capability.guard(data.path); fd = capability.filesystem.open(data.path); sha256 = await this.digest(fd, size); }
-      // Hashing and multipart writes may overlap. The existing durable
-      // read/check/rename/manifest commit stays indivisible for this session.
-      leaveCommit = await capabilityState.enterCommit();
       const record = await this.db.getRepository(UploadChunkEntity).findOneBy({ sessionId: session.id, chunkIndex });
       if (record && (record.sha256 !== sha256 || record.byteSize !== size)) throw new BadRequestException("Chunk already uploaded with different content");
       const target = path.join(session.tempPath, String(chunkIndex));
@@ -428,20 +410,15 @@ export class SsdUploadsService {
         return manager.save(current);
       });
     } finally {
-      try {
-        try { if (targetFd !== undefined) fs.closeSync(targetFd); }
-        finally {
-          if (fd !== undefined) {
-            try { capability.filesystem.removeOwned((data as IngressChunkFile).path, fd); }
-            catch (error) { if ((error as { code?: string }).code !== "ENOENT") this.logger.warn("SSD ingress cleanup retained"); }
-            finally { fs.closeSync(fd); }
-          }
-        }
-      } finally {
-        leaveCommit?.();
-        capabilityState.users--;
-        if (owned || capabilityState.releaseRequested) capability.release();
+      if (targetFd !== undefined) fs.closeSync(targetFd);
+      if (fd !== undefined) {
+        try { capability.filesystem.removeOwned((data as IngressChunkFile).path, fd); }
+        catch (error) { if ((error as { code?: string }).code !== "ENOENT") this.logger.warn("SSD ingress cleanup retained"); }
+        fs.closeSync(fd);
       }
+      if (owned) capability.release();
+      capabilityState.users--;
+      if (capabilityState.releaseRequested) capability.release();
     }
   }
   private filesystem(): IsolatedSsdFinalizationFilesystem {

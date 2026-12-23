@@ -980,7 +980,7 @@ describe("UploadsService - Post-Review Fixes", () => {
           { enabled: true, availableUploadBytes: async () => available } as import("./ssd-uploads.service").SsdUploadsService,
         );
         await expect(target.getUploadLimits(1)).resolves.toMatchObject({
-          storageMode: "ssd", wholeSha256Required: true, ssdChunkConcurrency: 4,
+          storageMode: "ssd", wholeSha256Required: true,
           quotaRemainingBytes: 400, effectiveMaxFileBytes: expected,
         });
       },
