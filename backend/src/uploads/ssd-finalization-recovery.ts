@@ -219,8 +219,11 @@ export class SsdFinalizationRecovery {
       }
       if (operation.state !== "published" && operation.state !== "committed")
         throw new Error("Unsupported recovery outcome");
-      await this.verifyFinal(operation);
       if (operation.state === "published") {
+        // An uncommitted publication must be independently verified before commit.
+        // For an already committed receipt, verification below follows the
+        // authoritative lookup and still fences all source deletion.
+        await this.verifyFinal(operation);
         // Response loss is handled by authoritative lookup on a later invocation,
         // never an eager retry or a compensating quota update.
         await this.store.commit(operation.id);

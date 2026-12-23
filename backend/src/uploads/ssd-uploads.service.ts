@@ -21,7 +21,7 @@ import { SecureFilesystem } from "./secure-filesystem";
 import { IngressChunkFile, parseMaxChunkSize } from "./chunk-ingress";
 import { PostgresSsdFinalizationStore } from "./ssd-finalization-store";
 import { IsolatedSsdFinalizationFilesystem } from "./ssd-finalization-filesystem";
-import { SsdCrossFsFinalizer } from "./ssd-cross-fs-finalizer";
+import { FINALIZER_BUFFER_BYTES, SsdCrossFsFinalizer } from "./ssd-cross-fs-finalizer";
 import { SsdFinalizationRecovery } from "./ssd-finalization-recovery";
 import { UPLOAD_RATE_POLICY } from "./upload-rate-limit";
 import { allocateNamespaceName } from "../files/namespace-name";
@@ -351,7 +351,9 @@ export class SsdUploadsService {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.size !== expectedSize) throw new BadRequestException("Chunk size or type changed");
     const hash = createHash("sha256");
-    const buffer = Buffer.allocUnsafe(64 * 1024);
+    // Only the exclusive finalization preflight needs the larger sequential
+    // buffer; ordinary parallel ingress keeps its original memory bound.
+    const buffer = Buffer.allocUnsafe(whole ? FINALIZER_BUFFER_BYTES : 64 * 1024);
     for (let offset = 0; offset < expectedSize;) {
       const count = await new Promise<number>((resolve, reject) => fs.read(fd, buffer, 0, Math.min(buffer.length, expectedSize - offset), offset, (error, count) => error ? reject(error) : resolve(count)));
       if (!count) throw new BadRequestException("Truncated chunk");
