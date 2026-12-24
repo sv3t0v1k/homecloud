@@ -1,0 +1,93 @@
+import { useEffect, useRef, useState, type MouseEvent, type KeyboardEvent } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { Icon } from '../ui/Icon'
+import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
+import { ActionMenu } from '../ui/ActionMenu'
+import { useToast } from '../ui/toastContext'
+import { formatBytes } from '../ui/formatBytes'
+import { PreviewModal } from '../files/PreviewModal'
+import { LibraryPreviewDialog } from '../external-libraries/LibraryPreviewDialog'
+import { ObjectName, OpenObjectButton } from '../files/FileOpenControls'
+import { useFavorites } from './FavoritesContext'
+import { type Favorite } from './favoriteTypes'
+import './favorites.css'
+
+function directory(item: Favorite) {
+  if (item.source === 'owner') {
+    const id = item.kind === 'folder' ? item.folderId : item.parentId
+    return id ? `/files/folders/${id}` : '/files'
+  }
+  const key = item.kind === 'folder' ? item.nodeId : item.parentNodeId
+  return `/files/libraries/${item.libraryId}${key ? '?folder=' + encodeURIComponent(key) : ''}`
+}
+
+export function FavoritesPage() {
+  const favorites = useFavorites()
+  const refresh = favorites?.refresh
+  const navigate = useNavigate()
+  const toast = useToast()
+  const active = useRef(true)
+  const openingKey = useRef<string|null>(null)
+  const [previewItem, setPreviewItem] = useState<Favorite | null>(null)
+  const [opening, setOpening] = useState(true)
+  const [menu, setMenu] = useState<{key:string;x:number;y:number} | null>(null)
+  const opener = useRef<HTMLElement|null>(null)
+  useEffect(() => {
+    active.current = true
+    let alive = true
+    void refresh?.().finally(() => { if (alive) setOpening(false) })
+    return () => { alive = false; active.current=false }
+  }, [refresh])
+  function showMenu(event: MouseEvent<HTMLElement>|KeyboardEvent<HTMLElement>, item: Favorite) {
+    event.preventDefault()
+    const trigger = event.currentTarget.querySelector<HTMLElement>('.file-name')
+    opener.current = trigger
+    const box = (trigger ?? event.currentTarget).getBoundingClientRect()
+    setMenu({key:item.key,x:'clientX' in event ? event.clientX : box.left,y:'clientY' in event ? event.clientY : box.bottom})
+  }
+  function closeMenu() { setMenu(null); opener.current?.focus({preventScroll:true}) }
+  const menuItem = menu && favorites?.items.find(i=>i.key===menu.key)
+  const preview = previewItem && favorites?.items.some(i=>i.key===previewItem.key) ? previewItem : null
+  async function open(item: Favorite, locate = false) {
+    if (!favorites || openingKey.current) return
+    openingKey.current=item.key
+    try {
+      // Re-resolve the stored pin just before navigating. The existing viewer
+      // and directory will again enforce their own permission boundaries.
+      const current=await favorites.resolve(item.key)
+      if (!active.current) return
+      if (current.kind==='folder' || locate) navigate(directory(current),locate && current.source==='owner'?{state:{target:{kind:'file',id:current.fileId}}}:undefined)
+      else setPreviewItem(current)
+    } catch {
+      if(active.current){toast.notify({kind:'error',key:'favorite-open',message:'Объект изменился или больше недоступен.'});void refresh?.()}
+    } finally {openingKey.current=null}
+  }
+  function actions(item: Favorite): ContextMenuItem[] {
+    return [
+      {label:item.kind==='folder'?'Открыть':'Просмотр',icon:item.kind==='folder'?'folder':'preview',onSelect:()=>open(item)},
+      ...(item.kind==='file'?[{label:'Показать в папке',icon:'folder' as const,onSelect:()=>void open(item,true)}]:[]),
+      ...(favorites?[favorites.action(item.key)]:[]),
+    ]
+  }
+  return <section className="files-page favorites-page" aria-labelledby="favorites-heading">
+    <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Избранное</span></nav>
+    <header className="files-page-header"><div className="page-heading"><h2 id="favorites-heading">Избранное</h2></div>
+      <button className="button button--ghost" type="button" onClick={()=>void refresh?.()}><Icon name="refresh" />Обновить</button></header>
+    {opening || favorites?.status === 'loading' ? <p role="status">Загружаем избранное…</p> : null}
+    {favorites?.status === 'error' ? <p className="inline-alert" role="alert">Не удалось загрузить избранное. Проверьте связь и нажмите «Обновить».</p> : null}
+    {!opening && favorites?.status === 'ready' && !favorites.items.length ? <div className="empty-state"><Icon name="star" /><h3>Сохраните нужное под рукой</h3><p>Откройте меню файла или папки и выберите «В избранное».</p><Link className="text-link" to="/files">К моим файлам</Link></div> : null}
+    {!opening && favorites?.status === 'ready' && favorites.items.length > 0 ? <ul className="favorites-list" aria-label="Избранные объекты">
+      {favorites.items.map(item => <li className="directory-row favorite-row" key={item.key} onContextMenu={event=>showMenu(event,item)} onKeyDown={event=>{ if(event.key==="ContextMenu"||(event.shiftKey&&event.key==="F10")) showMenu(event,item) }}>
+        <span className={`file-icon ${item.kind==='folder'?'file-icon-folder':''}`}><Icon name={item.kind==='folder'?'folder':'file'} /></span>
+        <div className="favorite-label"><ObjectName name={item.name} onOpen={()=>open(item)} /><small className="muted">{item.source==='external'?'Внешняя библиотека':'Мои файлы'}{item.kind==='file' && item.size!==null ? ' · '+formatBytes(item.size) : ''}</small></div>
+        <div className="file-actions">
+          <OpenObjectButton icon={item.kind==='folder'?'chevron':'preview'} label={`${item.kind==='folder'?'Открыть':'Просмотреть'} ${item.name}`} onOpen={()=>open(item)} />
+          <ActionMenu label={`Действия: ${item.name}`} items={actions(item)} />
+        </div>
+      </li>)}
+    </ul> : null}
+    {menu && menuItem ? <ContextMenu x={menu.x} y={menu.y} label={`Действия: ${menuItem.name}`} items={actions(menuItem)} onClose={closeMenu} /> : null}
+    {preview?.source==='owner'  && preview.fileId ? <PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType??null,size:preview.size??0,updatedAt:preview.updatedAt}} onClose={()=>setPreviewItem(null)} /> : null}
+    {preview?.source==='external' && preview.libraryId && preview.nodeId ? <LibraryPreviewDialog libraryId={preview.libraryId} node={{id:preview.nodeId,name:preview.name,bytes:preview.size}} onClose={()=>setPreviewItem(null)} /> : null}
+  </section>
+}

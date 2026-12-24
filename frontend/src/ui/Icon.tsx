@@ -39,6 +39,7 @@ import {
   QrCode,
   Keyboard,
   RotateCw,
+  Star,
 } from 'lucide-react'
 
 type IconName =
@@ -81,8 +82,10 @@ type IconName =
   | 'qr'
   | 'keyboard'
   | 'refresh'
+  | 'star'
 
 const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = {
+  star: Star,
   search: Search,
   preview: Eye,
   'arrow-left': ArrowLeft,

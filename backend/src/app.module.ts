@@ -12,6 +12,7 @@ import { PreviewsModule } from "./previews/previews.module";
 import { StorageModule } from "./storage/storage.module";
 import { UpdatesModule } from "./updates/updates.module";
 import { ExternalLibrariesModule } from "./external-libraries/external-libraries.module";
+import { FavoritesModule } from "./favorites/favorites.module";
 import { CommonModule } from "./common/common.module";
 import { MetricsController } from "./common/observability/metrics.controller";
 import { MetricsService } from "./common/observability/metrics.service";
@@ -54,6 +55,7 @@ import { HealthController } from "./common/health.controller";
     StorageModule,
     UpdatesModule,
     ExternalLibrariesModule,
+    FavoritesModule,
     CommonModule,
   ],
   controllers: [HealthController, MetricsController],

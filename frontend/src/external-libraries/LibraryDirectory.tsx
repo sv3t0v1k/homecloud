@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type Mous
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { ObjectName, OpenObjectButton } from '../files/FileOpenControls'
+import { useFavorites } from '../favorites/FavoritesContext'
+import { libraryFavoriteKey } from '../favorites/favoriteTypes'
 import { ActionMenu } from '../ui/ActionMenu'
 import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
 import { Icon } from '../ui/Icon'
@@ -178,16 +180,20 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     if (canUpload === true) actions.push({ label: 'Загрузить', icon: 'upload', onSelect: () => openAction('upload', folder) })
     return actions
   }
+  const favorites = useFavorites()
+  const favoriteItems = (id: string) => favorites ? [favorites.action(libraryFavoriteKey(library.id,id))] : []
   function actionsFor(item: Entry): ContextMenuItem[] {
     return item.kind === 'folder' ? [
       { label: 'Открыть', icon: 'folder', onSelect: () => open(item) },
+      ...favoriteItems(item.id),
       ...folderActions(item, item.canUpload, item.canPublish),
     ] : [
       { label: 'Просмотр', icon: 'preview', onSelect: () => open(item) },
+      ...favoriteItems(item.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void download(item) },
     ]
   }
-  const toolbar = currentFolder ? folderActions(currentFolder, page?.directory.canUpload, page?.directory.canPublish) : []
+  const toolbar = currentFolder ? [...favoriteItems(currentFolder.id), ...folderActions(currentFolder, page?.directory.canUpload, page?.directory.canPublish)] : []
   const contextEntry = context && page?.directory.entries.find(entry => entry.id === context.item.id)
   const previous = offset > 0 ? Math.max(0, offset - pageSize) : null
   const next = page?.directory.nextOffset

@@ -114,11 +114,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 50 ||
-      applied.at(-1)?.name !== "ActiveSessionManagement1792833200000"
+      applied.length !== 51 ||
+      applied.at(-1)?.name !== "CreateUserFavorites1792833300000"
     ) {
       throw new Error(
-        `Expected 50 migrations ending in ActiveSessionManagement, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 51 migrations ending in CreateUserFavorites, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 
