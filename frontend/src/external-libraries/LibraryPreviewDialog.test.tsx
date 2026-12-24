@@ -20,6 +20,18 @@ it('shows literal inert text and never downloads until deliberately requested', 
   expect(downloadLibraryFile).toHaveBeenCalledWith('opaque-library', node.id, expect.any(AbortSignal))
 })
 
+it('retains the pinned version through an open preview and rejects a replaced original', async () => {
+  const version='b'.repeat(64)
+  vi.mocked(fetchLibraryPreview).mockResolvedValue({ kind:'text',value:'pinned content' })
+  vi.mocked(downloadLibraryFile).mockRejectedValue(new Error('Favorite changed'))
+  render(<LibraryPreviewDialog libraryId="opaque-library" node={node} favoriteVersion={version} onClose={vi.fn()} />)
+  await screen.findByText('pinned content')
+  expect(fetchLibraryPreview).toHaveBeenCalledWith('opaque-library',node,expect.any(AbortSignal),version)
+  fireEvent.click(screen.getByRole('button',{name:'Скачать оригинал'}))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/файл или права изменились/)
+  expect(downloadLibraryFile).toHaveBeenCalledWith('opaque-library',node.id,expect.any(AbortSignal),version)
+})
+
 it('offers explicit download for unsupported files without navigating', async () => {
   vi.mocked(fetchLibraryPreview).mockResolvedValue({ kind: 'unsupported' })
   render(<LibraryPreviewDialog libraryId="opaque-library" node={node} onClose={vi.fn()} />)

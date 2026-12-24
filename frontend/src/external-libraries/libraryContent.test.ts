@@ -64,6 +64,18 @@ it('explicit download hands the file to the browser and does not fetch into JS',
   expect(fetcher).not.toHaveBeenCalled()
 })
 
+it('uses the pinned identity for preview and download and never falls back to the replacement path', async () => {
+  const version = 'b'.repeat(64)
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+  vi.mocked(apiRequest).mockClear().mockResolvedValueOnce({ downloadPath: path }).mockRejectedValueOnce(new Error('Favorite changed'))
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(stream()))
+  await expect(fetchLibraryPreview('opaque-library', target, controller.signal, version)).resolves.toEqual({ kind: 'text', value: 'hello' })
+  await expect(downloadLibraryFile('opaque-library', target.id, controller.signal, version)).rejects.toThrow('Favorite changed')
+  expect(apiRequest).toHaveBeenCalledTimes(2)
+  for(const [request] of vi.mocked(apiRequest).mock.calls) expect(request.params).toEqual({ favoriteVersion: version })
+  expect(click).not.toHaveBeenCalled()
+})
+
 it('rejects invalid UTF-8 rather than inserting replacement characters', async () => {
   vi.mocked(apiRequest).mockResolvedValue({ downloadPath: path })
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(Uint8Array.of(0xff), {

@@ -1,6 +1,14 @@
 import {
   Controller,
   Post,
+  Get,
+  Delete,
+  Param,
+  Query,
+  ParseUUIDPipe,
+  Headers,
+  BadRequestException,
+  Header,
   Body,
   ValidationPipe,
   HttpCode,
@@ -48,8 +56,8 @@ export class AuthController {
 
   @Post("login")
   @HttpCode(HttpStatus.OK)
-  async login(@Body(ValidationPipe) dto: LoginDto) {
-    const tokens = await this.authService.login(dto.email, dto.password);
+  async login(@Body(ValidationPipe) dto: LoginDto, @Headers("user-agent") agent?: string) {
+    const tokens = await this.authService.login(dto.email, dto.password, ...(agent ? [agent] : []));
     return {
       message: "Login successful",
       ...tokens,
@@ -58,16 +66,41 @@ export class AuthController {
 
   @Post("refresh")
   @HttpCode(HttpStatus.OK)
-  async refresh(@Body(ValidationPipe) dto: RefreshTokenDto) {
+  async refresh(@Body(ValidationPipe) dto: RefreshTokenDto, @Headers("user-agent") agent?: string) {
     const payload = await this.authService.verifyRefreshToken(dto.refreshToken);
     const tokens = await this.authService.refresh(
       payload.sub,
       dto.refreshToken,
+      ...(agent ? [agent] : []),
     );
     return {
       message: "Token refreshed",
       ...tokens,
     };
+  }
+
+  @Get("sessions")
+  @Header("Cache-Control", "no-store")
+  @UseGuards(JwtGuard)
+  async sessions(@NestRequest() req: ExpressRequest & { user: UserInfo }, @Query("page") page?: string) {
+    if (page !== undefined && (typeof page !== "string" || !/^[1-9][0-9]{0,5}$/.test(page))) {
+      throw new BadRequestException("Invalid page");
+    }
+    return this.authService.listSessions(req.user, page === undefined ? 1 : Number(page));
+  }
+
+  @Delete("sessions/others")
+  @UseGuards(JwtGuard)
+  @HttpCode(HttpStatus.OK)
+  async revokeOthers(@NestRequest() req: ExpressRequest & { user: UserInfo }) {
+    return this.authService.revokeOtherSessions(req.user);
+  }
+
+  @Delete("sessions/:familyId")
+  @UseGuards(JwtGuard)
+  @HttpCode(HttpStatus.OK)
+  async revokeSession(@NestRequest() req: ExpressRequest & { user: UserInfo }, @Param("familyId", new ParseUUIDPipe({ version: "4" })) familyId: string) {
+    return this.authService.revokeSession(req.user, familyId.toLowerCase());
   }
 
   @Post("change-password")
@@ -82,6 +115,7 @@ export class AuthController {
       dto.oldPassword,
       dto.newPassword,
       req.user.sessionVersion,
+      ...(req.user.authFamilyId ? [req.user.authFamilyId] : []),
     );
     return { message: "Password changed successfully" };
   }

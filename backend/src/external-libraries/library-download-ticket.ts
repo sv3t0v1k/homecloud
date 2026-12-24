@@ -3,7 +3,12 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { UserInfo } from "../auth/jwt.strategy";
 
 export const libraryDownloadTtlMs = 60_000;
-type TicketTarget = { actor: UserInfo; library: string; file: string };
+type TicketTarget = {
+  actor: UserInfo;
+  library: string;
+  file: string;
+  favoriteVersion?: string;
+};
 type Ticket = TicketTarget & { expiresAt: number; digest: Buffer };
 
 function ticketDigest(secret: string) {
@@ -14,7 +19,13 @@ function ticketDigest(secret: string) {
 export class LibraryDownloadTickets {
   private readonly tickets = new Map<string, Ticket>();
 
-  issue(actor: UserInfo, library: string, file: string, now = Date.now()) {
+  issue(
+    actor: UserInfo,
+    library: string,
+    file: string,
+    now = Date.now(),
+    favoriteVersion?: string,
+  ) {
     let count = 0;
     for (const [id, ticket] of this.tickets) {
       if (ticket.expiresAt <= now) this.tickets.delete(id);
@@ -31,6 +42,7 @@ export class LibraryDownloadTickets {
       actor: { ...actor },
       library,
       file,
+      ...(favoriteVersion !== undefined ? { favoriteVersion } : {}),
       expiresAt: now + libraryDownloadTtlMs,
       digest: ticketDigest(secret),
     });
@@ -57,6 +69,9 @@ export class LibraryDownloadTickets {
       actor: { ...ticket.actor },
       library: ticket.library,
       file: ticket.file,
+      ...(ticket.favoriteVersion !== undefined
+        ? { favoriteVersion: ticket.favoriteVersion }
+        : {}),
     };
   }
 }

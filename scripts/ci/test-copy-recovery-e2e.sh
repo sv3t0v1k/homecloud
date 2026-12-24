@@ -1329,7 +1329,14 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "NativeDownloadContinuation1792833100000");
+        assert.equal(row.name, "CreateUserFavorites1792833300000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [sessions] = await db.query("SELECT name, to_regclass($$user_favorites$$) AS favorites FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(sessions.name, "ActiveSessionManagement1792833200000");
+        assert.equal(sessions.favorites, null);
+        await db.undoLastMigration({ transaction: "all" });
+        const [native] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(native.name, "NativeDownloadContinuation1792833100000");
         await db.undoLastMigration({ transaction: "all" });
         const [admission] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(admission.name, "UploadAdmissionSettings1792833000000");
@@ -1496,7 +1503,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 28-table schema"
+  "Migration compatibility failed: expected current 29-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 

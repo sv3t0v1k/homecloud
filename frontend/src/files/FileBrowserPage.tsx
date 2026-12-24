@@ -6,6 +6,8 @@ import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
 import { ObjectName, OpenObjectButton } from './FileOpenControls'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
+import { useFavorites } from '../favorites/FavoritesContext'
+import { ownFavoriteKey } from '../favorites/favoriteTypes'
 import { ActionMenu } from '../ui/ActionMenu'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
@@ -719,6 +721,8 @@ function DirectoryTable({
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const archivePendingRef = useRef(false)
   const toast = useToast()
+  const favorites = useFavorites()
+  const favoriteItems = (id: number) => favorites ? [favorites.action(ownFavoriteKey(id))] : []
   const workspace = useFileWorkspace()
   const [highlight, setHighlight] = useState<{ key: string; navigation: string } | null>(null)
   const appliedLocation = useRef<string>()
@@ -873,6 +877,7 @@ function DirectoryTable({
       if (!folder) return []
       return [
         { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
+        ...favoriteItems(folder.shareFileId),
         { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
         { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
         { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'move' }) },
@@ -883,6 +888,7 @@ function DirectoryTable({
     if (!file) return []
     return [
       { label: 'Просмотр', icon: 'file', onSelect: () => setPreviewFile(file) },
+      ...favoriteItems(file.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void downloadFromMenu(file) },
       { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: file.id, name: file.name, isFolder: false, mimeType: file.mimeType, updatedAt: file.updatedAt }) },
       { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'file', item: file, action: 'rename' }) },
@@ -1250,6 +1256,7 @@ function DirectoryTable({
               <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
               <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
+        ...favoriteItems(folder.shareFileId),
                 { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
                 { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'rename' }) },
                 { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'folder', item: folder, action: 'move' }) },
@@ -1303,6 +1310,7 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     catch (error) { setDownloadError(downloadErrorMessage(error)); setDownloadState('idle') }
     finally { downloadPending.current = false }
   }
+  const favorites = useFavorites()
   const fileType = file.mimeType?.startsWith('image/') ? 'image' : file.mimeType?.startsWith('text/') ? 'text' : 'file'
   return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}${highlighted ? ' is-located' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
     <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} /> : <span className={`file-icon file-icon-${fileType}`}><Icon name={fileType} /></span>}<ObjectName name={file.name} onOpen={onPreview} /></td>
@@ -1311,6 +1319,7 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
     <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
       { label: 'Просмотр', icon: 'file', onSelect: onPreview },
+      ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },
       { label: 'Переименовать', icon: 'edit', onSelect: () => onAction('rename') },

@@ -14,6 +14,7 @@ import { ExternalLibrariesService } from "./external-libraries.service";
 
 @Module({
   imports: [AuthModule],
+  exports: [ExternalLibrariesService],
   controllers: [
     ExternalLibrariesController,
     ExternalLibraryGuestController,
