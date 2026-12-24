@@ -27,11 +27,34 @@ describe('AccountDialog', () => {
     session.user.role = 'USER'
     updatesAccess.admin = false
     vi.mocked(getAdminUsers).mockResolvedValue({ items: [], page: 1, pageSize: 25, total: 0 })
+    apiClient.defaults.adapter = async config => ({ data: { success: true, data: { current: { id:'fixture', current:true, deviceLabel:null, lastActivityAt:'2026-12-24T05:10:00Z' }, items:[], page:1, pageSize:25, total:0, legacyCount:0 } }, status:200, statusText:'OK', headers:{}, config })
     vi.mocked(getStorageInfo).mockResolvedValue({ storageQuota: '1000', storageUsed: '25', fileCount: 2, folderCount: 1 })
   })
   afterEach(() => {
     cleanup()
     apiClient.defaults.adapter = undefined
+  })
+  it('admits only admins and lets them drain and reopen uploads from Settings', async () => {
+    const user = userEvent.setup()
+    const plain = render(<AccountDialog onClose={vi.fn()} />)
+    expect(screen.queryByRole('button', { name: 'Обслуживание' })).not.toBeInTheDocument()
+    plain.unmount()
+    session.user.role = 'ADMIN'
+    let paused = false
+    const changes: boolean[] = []
+    apiClient.defaults.adapter = async (config) => {
+      expect(config.url).toBe('/admin/upload-maintenance')
+      if (config.method === 'put') { paused = JSON.parse(config.data as string).paused; changes.push(paused) }
+      return { data: { success: true, data: { manualPaused: paused, hostInhibited: false, coordinationBusy: false, pending: 2 } }, status: 200, statusText: 'OK', headers: {}, config }
+    }
+    render(<AccountDialog onClose={vi.fn()} />)
+    await user.click(screen.getByRole('button', { name: 'Обслуживание' }))
+    expect(await screen.findByText('Приём открыт')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Приостановить новые загрузки' }))
+    expect(await screen.findByText('Ожидаем завершения загрузок')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Снять ручную паузу' }))
+    expect(await screen.findByText('Приём открыт')).toBeInTheDocument()
+    expect(changes).toEqual([true, false])
   })
   it('shows users to an admin independently of updates access', async () => {
     session.user.role = 'ADMIN'

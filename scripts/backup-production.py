@@ -2386,7 +2386,7 @@ def capture_ordinary_application_products(stage_fd, capture, *, manifest_sha256,
     if not re.fullmatch(r'[0-9]{1,6}',count):
         raise ValueError('ordinary capture migration count unavailable')
     dump = [*db,'pg_dump','-U','homecloud','-d','homecloud','--clean','--if-exists',
-            '--exclude-table-data=public.viewer_capabilities']
+            '--exclude-table-data=public.viewer_capabilities', '--exclude-table-data=public.download_capabilities']
     tar = storage.storage_command(snapshot,'ro',snapshot['image_id'],
         ['tar','-czf','-','--exclude=./.tmp','--exclude=./.homecloud-storage-identity',
          '-C',snapshot['target'],'.'])

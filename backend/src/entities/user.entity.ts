@@ -51,6 +51,9 @@ export class UserEntity {
   })
   sessionVersion!: string;
 
+  @Column({ type: "boolean", default: false })
+  legacyAccessRevoked!: boolean;
+
   @Column({ type: "bigint", default: "0" })
   previewVisibilityVersion!: string;
 

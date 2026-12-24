@@ -25,7 +25,7 @@ function kindFor(name: string): PreviewKind | undefined {
   }
 }
 
-async function prepare(libraryId: string, fileId: string, signal?: AbortSignal): Promise<string> {
+async function prepare(libraryId: string, fileId: string, signal?: AbortSignal, favoriteVersion?: string): Promise<string> {
   const base = new URL(nativeDownloadUrl(downloadBase))
   if (base.pathname !== '/api/v1' + downloadBase || base.username || base.password || base.search || base.hash) {
     throw new Error('Invalid library download base')
@@ -36,6 +36,7 @@ async function prepare(libraryId: string, fileId: string, signal?: AbortSignal):
   signal?.throwIfAborted()
   const result = await apiRequest<{ downloadPath: string }>({
     method: 'POST', url: `${downloadBase}/${libraryId}/${fileId}/prepare`, withCredentials: true, signal,
+    ...(favoriteVersion !== undefined ? { params: {favoriteVersion} } : {}),
   })
   signal?.throwIfAborted()
   if (typeof result.downloadPath !== 'string' || !/^\/external-library-downloads\/[a-f0-9]{32}$/.test(result.downloadPath)
@@ -43,8 +44,8 @@ async function prepare(libraryId: string, fileId: string, signal?: AbortSignal):
   return nativeDownloadUrl(result.downloadPath)
 }
 
-export async function downloadLibraryFile(libraryId: string, fileId: string, signal?: AbortSignal): Promise<void> {
-  const url = await prepare(libraryId, fileId, signal)
+export async function downloadLibraryFile(libraryId: string, fileId: string, signal?: AbortSignal, favoriteVersion?: string): Promise<void> {
+  const url = await prepare(libraryId, fileId, signal, favoriteVersion)
   signal?.throwIfAborted()
   const anchor = document.createElement('a')
   anchor.href = url
@@ -145,14 +146,14 @@ function jpeg(bytes: Uint8Array) {
   invalid()
 }
 
-export async function fetchLibraryPreview(libraryId: string, file: LibraryPreviewNode, signal: AbortSignal): Promise<LibraryPreview> {
+export async function fetchLibraryPreview(libraryId: string, file: LibraryPreviewNode, signal: AbortSignal, favoriteVersion?: string): Promise<LibraryPreview> {
   const kind = kindFor(file.name)
   const size = file.bytes === null ? NaN : Number(file.bytes)
   if (!kind || file.bytes === null || String(size) !== file.bytes ||
       !Number.isSafeInteger(size) || size < 0 || size > limits[kind] || (size === 0 && kind !== 'text')) {
     return { kind: 'unsupported' }
   }
-  const bytes = await readOriginal(await prepare(libraryId, file.id, signal), size, signal)
+  const bytes = await readOriginal(await prepare(libraryId, file.id, signal, favoriteVersion), size, signal)
   signal.throwIfAborted()
   if (kind === 'text') {
     const value = new TextDecoder('utf-8', { fatal: true }).decode(bytes)

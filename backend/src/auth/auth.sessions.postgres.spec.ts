@@ -7,11 +7,17 @@ import * as bcrypt from "bcryptjs";
 import { AuthService } from "./auth.service";
 import { normalizeUserEmail } from "../users/user-email";
 import { JwtStrategy } from "./jwt.strategy";
+import { AuthController } from "./auth.controller";
+import { JwtGuard } from "./guards/jwt.guard";
+import { Test } from "@nestjs/testing";
+import { INestApplication } from "@nestjs/common";
+import request from "supertest";
 import {
   lockSessionUser,
   revokeLockedUserSessions,
 } from "./session-revocation";
-import { refreshTokenDigest } from "./session-token";
+import { refreshTokenDigest, sessionVersionMatches } from "./session-token";
+import { ActiveSessionManagement1792833200000 } from "../migrations/1792833200000-ActiveSessionManagement";
 import { RevokeLegacyRefreshTokens1792831500000 } from "../migrations/1792831500000-RevokeLegacyRefreshTokens";
 
 import { UserEntity, UserRole } from "../entities/user.entity";
@@ -44,6 +50,7 @@ postgres("Real PostgreSQL session concurrency", () => {
   let auth: AuthService;
   let strategy: JwtStrategy;
   let jwt: JwtService;
+  let app: INestApplication;
   let schemaCreated = false;
 
   beforeAll(async () => {
@@ -114,9 +121,17 @@ postgres("Real PostgreSQL session concurrency", () => {
       db.getRepository(UserEntity),
       config,
     );
+    const module = await Test.createTestingModule({
+      controllers: [AuthController], providers: [JwtGuard,
+        { provide: AuthService, useValue: auth }, { provide: JwtStrategy, useValue: strategy },
+        { provide: JwtService, useValue: jwt }],
+    }).compile();
+    app = module.createNestApplication();
+    await app.init();
   }, 30000);
 
   afterAll(async () => {
+    if (app) await app.close();
     try {
       if (db?.isInitialized) {
         await db.destroy();
@@ -895,4 +910,153 @@ postgres("Real PostgreSQL session concurrency", () => {
       secondSession.refreshToken,
     )).resolves.toHaveProperty("accessToken");
   }, 30000);
+
+  describe("owner session management over the authenticated HTTP boundary", () => {
+    const authorization = (access: string) => ({ Authorization: `Bearer ${access}` });
+    const family = (access: string) => jwt.verify(access).sid as string;
+    function list(access: string, page = 1) {
+      return request(app.getHttpServer()).get(`/auth/sessions?page=${page}`).set(authorization(access));
+    }
+    function revoke(access: string, target: string) {
+      return request(app.getHttpServer()).delete(`/auth/sessions/${target}`).set(authorization(access));
+    }
+    const chromiumMac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36";
+    const safariPhone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1";
+
+    it("adds metadata without altering existing refresh credentials, then preserves the real catalog", async () => {
+      const { user, issued } = await createUser();
+      const runner = db.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        const migration = new ActiveSessionManagement1792833200000();
+        // Emulate the stock schema without performing an intentional downgrade.
+        await runner.query('ALTER TABLE refresh_tokens DROP COLUMN "deviceLabel"');
+        await runner.query('ALTER TABLE users DROP COLUMN "legacyAccessRevoked"');
+        await migration.up(runner);
+        const [record] = await runner.query(`SELECT r.token_hash, r.revoked, r."deviceLabel", u."legacyAccessRevoked", u."sessionVersion"
+          FROM refresh_tokens r JOIN users u ON u.id=r.user_id WHERE r.user_id=$1`, [user.id]);
+        expect(record).toEqual({ token_hash:refreshTokenDigest(issued.refreshToken), revoked:false, deviceLabel:null, legacyAccessRevoked:false, sessionVersion:'1' });
+      } finally { await runner.rollbackTransaction(); await runner.release(); }
+      await list(issued.accessToken).expect(200);
+    }, 30000);
+
+    it("cannot revive a revoked access JWT on downgrade to the old version-only guard", async () => {
+      const { user, issued } = await createUser();
+      const second = await auth.login(user.email, OLD_PASSWORD);
+      await revoke(issued.accessToken, family(second.accessToken)).expect(200);
+      const runner = db.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await new ActiveSessionManagement1792833200000().down(runner);
+        const [owner] = await runner.query('SELECT "sessionVersion" FROM users WHERE id=$1', [user.id]);
+        expect(sessionVersionMatches(jwt.verify(second.accessToken).sv, owner.sessionVersion)).toBe(false);
+        expect(sessionVersionMatches(jwt.verify(issued.accessToken).sv, owner.sessionVersion)).toBe(false);
+        const [active] = await runner.query('SELECT count(*)::int AS n FROM refresh_tokens WHERE user_id=$1 AND NOT revoked', [user.id]);
+        expect(active.n).toBe(0);
+      } finally { await runner.rollbackTransaction(); await runner.release(); }
+      await list(issued.accessToken).expect(200);
+    }, 30000);
+
+    it("lists owner-only metadata, tracks refresh without exposing any credentials, and excludes foreign families", async () => {
+      const { user, issued } = await createUser();
+      const other = await createUser();
+      const login = await request(app.getHttpServer()).post('/auth/login').set('User-Agent', chromiumMac + ' private-value-not-to-be-stored').send({email:user.email,password:OLD_PASSWORD}).expect(200);
+      const refreshed = await request(app.getHttpServer()).post('/auth/refresh').set('User-Agent', safariPhone).send({refreshToken:login.body.refreshToken}).expect(200);
+      const result = await list(issued.accessToken).expect(200);
+      expect(result.body.current).toMatchObject({ id:family(issued.accessToken), deviceLabel:null, current:true });
+      expect(result.body.items).toHaveLength(1);
+      expect(result.body.items[0]).toMatchObject({ id:family(refreshed.body.accessToken), current:false, deviceLabel:'Chrome · macOS' });
+      expect(Object.keys(result.body.items[0]).sort()).toEqual(['current','deviceLabel','id','lastActivityAt']);
+      expect(Date.parse(result.body.items[0].lastActivityAt)).toBeGreaterThan(0);
+      expect(JSON.stringify(result.body)).not.toContain('private-value');
+      expect(JSON.stringify(result.body)).not.toContain(other.issued.accessToken);
+      expect(JSON.stringify(result.body)).not.toContain(family(other.issued.accessToken));
+      expect(JSON.stringify(result.body)).not.toContain('tokenHash');
+      expect(JSON.stringify(result.body)).not.toContain('refreshToken');
+      await list(issued.accessToken, -1).expect(400);
+    }, 30000);
+
+    it.each([false, true])("rechecks the actor after password verification and owner-lock wait (legacy=%s)", async legacy => {
+      const { user, issued } = await createUser();
+      const other = await auth.login(user.email, OLD_PASSWORD);
+      const access = legacy ? jwt.sign({sub:user.id,email:user.email,sv:'1',tokenUse:'access'},{expiresIn:60}) : other.accessToken;
+      const [outcome] = await queueBehindUserLock(user.id, () => [request(app.getHttpServer()).post('/auth/change-password')
+        .set(authorization(access)).send({oldPassword:OLD_PASSWORD,newPassword:NEW_PASSWORD}).then(result => result)],
+        async manager => {
+          await manager.update(RefreshTokenEntity,{userId:user.id,authFamilyId:family(other.accessToken)}, {revoked:true,revokedAt:new Date()});
+          if (legacy) await manager.update(UserEntity,{id:user.id},{legacyAccessRevoked:true});
+        });
+      expect(outcome).toMatchObject({status:'fulfilled',value:{status:401}});
+      const owner = await users().findOneByOrFail({id:user.id});
+      expect(owner.sessionVersion).toBe('1');
+      expect(await bcrypt.compare(OLD_PASSWORD, owner.password)).toBe(true);
+      await list(issued.accessToken).expect(200);
+    }, 30000);
+
+    it("revokes a single other family while preserving current/foreign sessions, rejecting both old access and refresh", async () => {
+      const { user, issued } = await createUser();
+      const foreign = await createUser();
+      const second = await auth.login(user.email, OLD_PASSWORD);
+      const rotated = await auth.refresh(user.id, second.refreshToken);
+      await revoke(issued.accessToken, family(issued.accessToken)).expect(409);
+      await revoke(issued.accessToken, family(foreign.issued.accessToken)).expect(404);
+      await revoke(issued.accessToken, 'not-a-uuid').expect(400);
+      await revoke(issued.accessToken, family(second.accessToken)).expect(200);
+      await list(rotated.accessToken).expect(401);
+      await expect(validateAccess(second.accessToken)).rejects.toThrow();
+      await expect(auth.refresh(user.id, rotated.refreshToken)).rejects.toThrow();
+      await expect(auth.refresh(user.id, second.refreshToken)).rejects.toThrow();
+      await list(foreign.issued.accessToken).expect(200);
+      const owner = await list(issued.accessToken).expect(200);
+      expect(owner.body.items).toEqual([]);
+      expect(await activeTokenCount(user.id)).toBe(1);
+      expect((await users().findOneByOrFail({id:user.id})).sessionVersion).toBe('1');
+      // Single revoke does not set legacyAccessRevoked. Restoring the backup
+      // nevertheless clears all family identifiers, including revoked history.
+      await tokens().update({userId:user.id}, {authFamilyId:null});
+      await expect(auth.refresh(user.id, second.refreshToken)).rejects.toThrow();
+      await expect(auth.refresh(user.id, rotated.refreshToken)).rejects.toThrow();
+      const surviving = await auth.refresh(user.id, issued.refreshToken);
+      await list(surviving.accessToken).expect(200);
+      expect((await users().findOneByOrFail({id:user.id})).sessionVersion).toBe('1');
+    }, 30000);
+
+    it("serializes refresh with bulk revoke, closes legacy sessions only after explicit bulk action", async () => {
+      const { user, issued: initial } = await createUser();
+      const issued = await auth.refresh(user.id, initial.refreshToken, chromiumMac);
+      const second = await auth.login(user.email, OLD_PASSWORD);
+      const old = await auth.login(user.email, OLD_PASSWORD);
+      await tokens().update({tokenHash: refreshTokenDigest(old.refreshToken)}, {authFamilyId:null});
+      const legacyJWT = jwt.sign({sub:user.id,email:user.email,sv:'1',tokenUse:'access'},{expiresIn:60});
+      await expect(validateAccess(legacyJWT)).resolves.toMatchObject({userId:user.id});
+      await list(legacyJWT).expect(409);
+      const result = await list(issued.accessToken).expect(200);
+      expect(result.body.legacyCount).toBe(1);
+      const attempts = await Promise.allSettled([
+        auth.refresh(user.id, second.refreshToken),
+        revoke(issued.accessToken, 'others').expect(200),
+      ]);
+      expect(attempts[1].status).toBe('fulfilled');
+      const accessAfterRace = attempts[0].status === 'fulfilled' ? attempts[0].value.accessToken : second.accessToken;
+      await expect(validateAccess(accessAfterRace)).rejects.toThrow();
+      await expect(auth.refresh(user.id, second.refreshToken)).rejects.toThrow();
+      await expect(auth.refresh(user.id, old.refreshToken)).rejects.toThrow();
+      await expect(validateAccess(legacyJWT)).rejects.toThrow();
+      await list(issued.accessToken).expect(200);
+      expect(await activeTokenCount(user.id)).toBe(1);
+      // Ordinary restore clears all family identifiers (scripts/restore.sh).
+      // The surviving credential can rotate into a new family; revoked rows cannot.
+      await tokens().update({userId:user.id}, {authFamilyId:null});
+      await expect(validateAccess(issued.accessToken)).rejects.toThrow();
+      await expect(validateAccess(legacyJWT)).rejects.toThrow();
+      await expect(auth.refresh(user.id, old.refreshToken)).rejects.toThrow();
+      await expect(auth.refresh(user.id, second.refreshToken)).rejects.toThrow();
+      const owner = await auth.refresh(user.id, issued.refreshToken);
+      expect(family(owner.accessToken)).not.toBe(family(issued.accessToken));
+      const restored = await list(owner.accessToken).expect(200);
+      expect(restored.body.current).toMatchObject({ deviceLabel:'Chrome · macOS', id:family(owner.accessToken) });
+      expect((await users().findOneByOrFail({id:user.id})).sessionVersion).toBe('1');
+    }, 30000);
+  });
+
 });

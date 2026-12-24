@@ -805,6 +805,25 @@ class UploadRecoveryPlanningTests(unittest.TestCase):
 
 
 class SsdEmptyWorkspaceInventoryTests(unittest.TestCase):
+    def test_bounded_empty_multiuser_slot_directories_preserve_original_inventory(self):
+        import recovery_storage as storage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            marker = root / '.homecloud-storage-identity'
+            marker.touch()
+            physical = {'workspace_identity': [root.stat().st_dev, root.stat().st_ino],
+                        'marker_identity': [marker.stat().st_dev, marker.stat().st_ino]}
+            slots = [root / f'18dbe8ff-575a-8c11-b76e-{i:012x}' for i in range(1, 17)]
+            for slot in slots: slot.mkdir(mode=0o700)
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                before = storage.upload_empty_inventory(fd, root, physical)
+                self.assertEqual(before, storage.upload_empty_inventory(fd, root, physical))
+                (slots[-1] / 'unexpected.data').touch()
+                with self.assertRaisesRegex(storage.StorageError, 'nonempty SSD'):
+                    storage.upload_empty_inventory(fd, root, physical)
+            finally: os.close(fd)
+
     def test_reserved_multipart_directory_is_bound_and_only_allowed_when_empty(self):
         import json
         import hashlib

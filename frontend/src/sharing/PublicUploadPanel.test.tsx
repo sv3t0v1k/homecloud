@@ -49,6 +49,18 @@ async function select(files: File[]) {
 function treeFile(path: string) { const file = new File(['bytes'], path.split('/').slice(-1)[0]!); Object.defineProperty(file, 'webkitRelativePath', { value: path }); return file }
 
 describe('public upload workspace', () => {
+  it('shows a guest that a fully uploaded file is waiting for HDD, without asking to retry the batch', async () => {
+    const normal = request.getMockImplementation()!
+    request.mockImplementation(async (cfg) => {
+      if (cfg.url?.endsWith('/complete')) throw new ApiError('Busy', 'busy', 503, '30', 'SSD_FINALIZATION_BUSY')
+      return normal(cfg)
+    })
+    const view = panel(); await select([new File(['x'], 'queue.txt')])
+    expect(await screen.findByText('Ожидает записи на HDD')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Повторить неудачные операции' })).toBeDisabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    view.unmount()
+  })
   it('uses returned folder ID, freezes target during navigation and confirms actual file name', async () => {
     const view = panel()
     await select([treeFile('tree/deep.txt')])

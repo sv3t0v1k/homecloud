@@ -84,7 +84,7 @@ export function assertAdminActor(
   }
 }
 
-async function authorizeRead(
+export async function authorizeAdminAccess(
   manager: EntityManager,
   actor: AdminActor,
 ): Promise<void> {
@@ -270,7 +270,7 @@ export class AdminUsersReadService {
     return this.database.transaction(
       "READ COMMITTED",
       async (manager) => {
-        await authorizeRead(manager, actor);
+        await authorizeAdminAccess(manager, actor);
 
         const query = parseAdminListUsers(rawQuery);
         const offset = (query.page - 1) * query.pageSize;
@@ -310,7 +310,7 @@ export class AdminUsersReadService {
     return this.database.transaction(
       "READ COMMITTED",
       async (manager) => {
-        await authorizeRead(manager, actor);
+        await authorizeAdminAccess(manager, actor);
 
         const id = parseAdminUserId(rawId);
 

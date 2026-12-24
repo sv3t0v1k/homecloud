@@ -115,7 +115,11 @@ jest.mock("./secure-filesystem", () => ({
       this.safe(target);
       return fs.lstatSync(target);
     }
-    lock(fd: number) {
+    lockShared(fd: number) {
+      if (!fs.fstatSync(fd).isDirectory()) throw Error("Not a root directory");
+    }
+    lockDirectory(target: string, fd: number) {
+      this.safe(target);
       (fs as unknown as { lockRootForTest(fd: number): void }).lockRootForTest(
         fd,
       );
@@ -686,7 +690,9 @@ describe("isolated SSD finalization filesystem portable contract", () => {
       path.join(__dirname, "../../native/secure-fs.c"),
       "utf8",
     );
-    expect(code).toContain("flock(fd,LOCK_EX|LOCK_NB)");
+    expect(code).toContain("flock(fd,mode|LOCK_NB)");
+    expect(code).toContain("root_lock_mode(e,i,LOCK_EX)");
+    expect(code).toContain("root_lock_mode(e,i,LOCK_SH)");
     expect(code).toContain("a.st_dev!=b.st_dev || a.st_ino!=b.st_ino");
     expect(code).toContain("unlinkat(p,leaf,0)");
     expect(code).toContain("fsync(p)");

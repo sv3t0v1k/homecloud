@@ -1,3 +1,4 @@
+import { UploadMaintenanceController, UploadMaintenanceService } from "./upload-maintenance.service";
 import { StorageEngine } from "multer";
 import { SsdUploadsModule } from "./ssd-uploads.module";
 import { SsdIngressCapability } from "./ssd-uploads.service";
@@ -112,11 +113,12 @@ export class SecureUploadMulterOptions implements MulterOptionsFactory {
   ],
   providers: [
     UploadsService,
+    UploadMaintenanceService,
     IngressFileCleanupInterceptor,
     UploadRateLimitService,
     UploadRateLimitInterceptor,
   ],
-  controllers: [UploadsController],
+  controllers: [UploadsController, UploadMaintenanceController],
   exports: [SsdUploadsModule, UploadsService, UploadRateLimitService, UploadRateLimitInterceptor, IngressFileCleanupInterceptor, MulterModule],
 })
 export class UploadsModule {}

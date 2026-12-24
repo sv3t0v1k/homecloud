@@ -6,6 +6,7 @@ import {
   LEGACY_UPLOAD_WORKSPACE,
 } from "../entities/upload-workspace.entity";
 import { StorageService } from "../storage/storage.service";
+import { ssdBodySlotName, SSD_BODY_SLOTS } from "./ssd-data-lease";
 import { PreparedSsdWorkspace } from "./prepared-ssd-workspace";
 
 // Portable contract test only; does not qualify Linux openat2 or physical mounts.
@@ -50,6 +51,13 @@ describe("prepared SSD workspace contract without session admission", () => {
       ),
     ).toBe(path.join(root, id));
     expect(fs.readdirSync(root)).toEqual([]);
+  });
+  it("never interprets a reserved empty ingress-slot UUID as a DB upload", () => {
+    for (let i = 0; i < SSD_BODY_SLOTS; i++) {
+      const slot = ssdBodySlotName(i);
+      expect(slot[14]).not.toBe("4");
+      expect(() => workspace.resolve({ workspaceId: SSD_UPLOAD_WORKSPACE.id, uploadId: slot, tempPath: path.join(root, slot) }, SSD_UPLOAD_WORKSPACE)).toThrow("binding");
+    }
   });
   it("rejects DB identity substitution and path/session mismatches", () => {
     expect(() => workspace.root(LEGACY_UPLOAD_WORKSPACE)).toThrow("Unapproved");

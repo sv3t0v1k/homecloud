@@ -188,6 +188,7 @@ class StorageFixtures(unittest.TestCase):
         self.assertEqual(snapshot['name'], 'existing-external-storage')
         args = storage.storage_command(snapshot,'ro','fixture-image',['tar','-czf','-','-C','/storage','.'])
         self.assertIn(self.cid + ':ro', args)
+        self.assertIn('--log-driver=none', args)
         self.assertNotIn('-v',args)
         self.assertNotIn('--mount',args)
     def test_backend_and_configured_image_identity_must_match(self):

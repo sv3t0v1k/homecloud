@@ -20,6 +20,25 @@ describeLinux("SecureFilesystem root flock", () => {
     });
   });
 
+  it("allows independent upload owners while fencing the same session and exclusive host maintenance", () => {
+    const boundary = new SecureFilesystem(root, fs.lstatSync(root));
+    const a = path.join(root, "session-a"), b = path.join(root, "session-b");
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    const fds = [root, root, root, a, a, b].map(p => boundary.directory(p));
+    try {
+      boundary.lockShared(fds[0]); boundary.lockShared(fds[1]);
+      expect(() => boundary.lock(fds[2])).toThrow();
+      boundary.lockDirectory(a, fds[3]); boundary.lockDirectory(b, fds[5]);
+      expect(() => boundary.lockDirectory(a, fds[4])).toThrow();
+      expect(() => boundary.lockDirectory(b, fds[4])).toThrow();
+      expect(() => boundary.lockShared(fds[3])).toThrow();
+      fs.closeSync(fds[0]); fds[0]=-1;
+      expect(() => boundary.lock(fds[2])).toThrow();
+      fs.closeSync(fds[1]); fds[1]=-1;
+      boundary.lock(fds[2]);
+    } finally { for (const fd of fds) if (fd >= 0) fs.closeSync(fd); boundary.close(); }
+  });
+
   it("rejects an independently opened competing lock", () => {
     const a = new SecureFilesystem(root, fs.lstatSync(root));
     const b = new SecureFilesystem(root, fs.lstatSync(root));

@@ -5,7 +5,7 @@ import type { UploadQueue } from './uploadQueue'
 vi.mock('./api', () => ({ createFolder: vi.fn() }))
 afterEach(() => { vi.mocked(createFolder).mockReset(); vi.unstubAllGlobals() })
 const file = new File(['content'], 'leaf.txt')
-function queue() { return { enqueue: vi.fn() } as unknown as UploadQueue }
+function queue() { return { addOwnerFile: vi.fn() } as unknown as UploadQueue }
 describe('private folder upload through the existing queue', () => {
   it('creates empty folders and nested parents before queuing bytes into their actual IDs', async () => {
     const q = queue()
@@ -13,19 +13,19 @@ describe('private folder upload through the existing queue', () => {
     await enqueueTree([{ kind: 'folder', path: 'root/empty' }, { kind: 'file', path: 'root/leaf.txt', file }], q, 9, undefined, undefined, 'Мои файлы / Архив')
     expect(createFolder).toHaveBeenNthCalledWith(1, 'root', 9)
     expect(createFolder).toHaveBeenNthCalledWith(2, 'empty', 30)
-    expect(q.enqueue).toHaveBeenCalledExactlyOnceWith([file], 30, true, 'Мои файлы / Архив / root')
+    expect(q.addOwnerFile).toHaveBeenCalledExactlyOnceWith(file, 30, 'Мои файлы / Архив / root')
   })
   it('does not flatten the tree or automatically retry an ambiguous mkdir error', async () => {
     const q = queue()
     vi.mocked(createFolder).mockResolvedValueOnce({ id: 300, folderId: 30 } as never).mockRejectedValueOnce(new Error('lost response'))
     await expect(enqueueTree([{ kind: 'file', path: 'root/child/leaf.txt', file }], q)).rejects.toThrow('lost response')
     expect(createFolder).toHaveBeenCalledTimes(2)
-    expect(q.enqueue).not.toHaveBeenCalled()
+    expect(q.addOwnerFile).not.toHaveBeenCalled()
   })
   it('reselects an interrupted folder with the same mkdir/file keys and skips completed files', async () => {
     const ledger = new Map<string, string>()
     const q = {
-      enqueue: vi.fn(),
+      addOwnerFile: vi.fn(),
       ownerTreeLedger: async () => ({ get: (name: string) => ledger.get(name), set: (name: string, value: string) => { ledger.set(name, value) }, remove: (name: string) => { ledger.delete(name) } }),
       continueTreeFile: vi.fn<UploadQueue['continueTreeFile']>().mockResolvedValue('pending'),
       trackTreeFile: vi.fn(),
@@ -112,11 +112,11 @@ describe('private folder upload through the existing queue', () => {
     const q = queue()
     vi.mocked(createFolder).mockResolvedValueOnce({ id: 300 } as never)
     await expect(enqueueTree([{ kind: 'file', path: 'root/leaf.txt', file }], q)).rejects.toThrow('не подтвердил папку')
-    expect(q.enqueue).not.toHaveBeenCalled()
+    expect(q.addOwnerFile).not.toHaveBeenCalled()
   })
   it('stops further writes when the authenticated workspace is disposed', async () => {
     const q = queue()
     await enqueueTree([{ kind: 'file', path: 'leaf.txt', file }], q, 9, () => false)
-    expect(q.enqueue).not.toHaveBeenCalled()
+    expect(q.addOwnerFile).not.toHaveBeenCalled()
   })
 })

@@ -119,6 +119,7 @@ describe('FileThumbnail', () => {
     expect(load).toHaveBeenCalledWith(
       42,
       expect.any(AbortSignal),
+      expect.any(Function),
     )
 
     // Entering the actual viewport must not download the same file twice.
