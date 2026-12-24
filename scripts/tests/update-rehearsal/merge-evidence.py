@@ -25,11 +25,11 @@ PUBLISHED_B = '0d853c2fb04774c44f8f4d1186b3fe15f9af9fdd'
 PUBLISHED_B_MANIFEST = '103108204a660d3613dfbf5e7aa90501483fabab78aeec7613e6171335bd94ea'
 RELEASE_INTENT = 'guest-release-ui'
 RELEASE_MODE = 'release-ui'
-RELEASE_BASELINE_TAG = 'v1.0.7'
-RELEASE_BASELINE_COMMIT = '49fef12efbe8fd85328ef20402ca6393a6b4f600'
-RELEASE_BASELINE_MANIFEST = 'a514a5c8576f129c018879f02a337193e071267f86fd33730b080ebd94b36ac2'
+RELEASE_BASELINE_TAG = 'v1.0.8'
+RELEASE_BASELINE_COMMIT = '41281ad0b0289e4eaf5cfb5788381184cbbb402c'
+RELEASE_BASELINE_MANIFEST = '4f50cc1d53d891418ad3698d1049d3c1c32800ee792a652d7de39c2b9b1a47ed'
 # Review and pin the actual signed RELEASE draft. No input, env, ref or alias may fill this.
-RELEASE_TARGET = {'tag': 'v1.0.8', 'commit': '41281ad0b0289e4eaf5cfb5788381184cbbb402c', 'manifest': '4f50cc1d53d891418ad3698d1049d3c1c32800ee792a652d7de39c2b9b1a47ed', 'tag_object': '1d7a006e5033aab0e67dee69c9a20dd96b8fc376'}
+RELEASE_TARGET = {'tag': 'v1.0.9', 'commit': 'ebf092a8204597d5d6852b00a3f61d50294d0fdb', 'manifest': '3ac97225f8062be7a8b20d864013b23441620885601bb093590649476cda4a31', 'tag_object': '0e981dba62ffd23f34da052b9bc7cb1344e83986'}
 NEXT_TEST_INTENT = 'guest-next-test-ui'
 NEXT_TEST_MODE = 'next-test-ui'
 PRIOR_NEXT_TEST_COMMIT = '5988e1caa64cd10fd3fab05d884608e07dfdfef1'
@@ -208,7 +208,7 @@ def approved_release_target():
             'signed RELEASE target is not pinned')
     tag = target['tag']
     version = re.fullmatch(r'v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})', tag) if type(tag) is str else None
-    require(version is not None and tuple(map(int,version.groups())) > (1,0,7)
+    require(version is not None and tuple(map(int,version.groups())) > (1,0,8)
             and sha(target['commit']) and target['commit'] not in (PUBLIC,RELEASE_BASELINE_COMMIT,PUBLISHED_A,PUBLISHED_B,'0'*40)
             and sha(target['tag_object']) and target['tag_object'] not in (target['commit'],'0'*40)
             and type(target['manifest']) is str and re.fullmatch(r'[a-f0-9]{64}',target['manifest'])

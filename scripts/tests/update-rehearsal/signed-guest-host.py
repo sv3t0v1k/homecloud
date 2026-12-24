@@ -65,7 +65,7 @@ def private_regular(p,limit,pin=None):
 def plan(n,mode,source=None):
     need(re.fullmatch(r"[a-f0-9]{12}",n) and mode in MODES,"invalid plan")
     if mode==merge.RELEASE_INTENT:
-        need(source==merge.RELEASE_BASELINE_COMMIT,"expected exact historical RELEASE 1.0.7")
+        need(source==merge.RELEASE_BASELINE_COMMIT,"expected exact historical RELEASE 1.0.8")
         target=merge.approved_release_target()["commit"]
     elif mode==merge.NEXT_TEST_INTENT:
         need(source==merge.PUBLISHED_A,"expected exact immutable TEST A")
