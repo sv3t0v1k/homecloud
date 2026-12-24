@@ -36,7 +36,7 @@ def binding():
             'environment':{'HOMECLOUD_NFS_APPEND_WRITER_SOURCES':RAW},
             'volumes':[bind('/mnt/homecloud-external-rw/nas','/external-libraries-rw/nas',False),bind(ipc,target,False)]}
     return {'authority_sha256':AUTH,'backend':{'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]',
-       'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'','HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES':RAW},
+       'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'','HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES':RAW,'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED':'1'},
        'volumes':[bind('/mnt/homecloud-external-append-read/nas','/external-libraries-append/nas',True),bind(ipc,target,True)]},
        'append_writer':writer}
 def ref():
@@ -47,6 +47,35 @@ def receipt(reference):
                       sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n'
 
 class AppendRecoveryTests(unittest.TestCase):
+    def test_metadata_plan_is_reference_only_before_drain(self):
+        with patch.object(Path,'stat',side_effect=AssertionError('NAS access')),patch.object(Path,'resolve',side_effect=AssertionError('NAS access')):
+            inventory=config.ordinary_ssd_append_reference_inventory(binding())
+            self.assertEqual(inventory['reference'],EVIDENCE)
+            self.assertEqual(inventory['legacy']['backend']['environment'],{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':''})
+            self.assertEqual(inventory['legacy']['backend']['volumes'],[])
+            self.assertEqual(inventory['nas_wrapper_paths'],['/mnt/homecloud-external-append-read/nas','/mnt/homecloud-external-rw/nas'])
+        # Metadata-only evidence cannot be substituted for an actual drained proof.
+        with self.assertRaises(config.ConfigError):config.ordinary_ssd_append_reference_plan(binding(),None)
+
+    def test_retired_root_receipt_must_match_exact_active_handoff(self):
+        active={'format':'homecloud-nfs-append-generation-v1','phase':'active','generationId':FENCE['writer_generation'],
+                'sourceIdentity':SOURCE_ID,'containerId':'6'*64,'bootId':'00b571a9-db2d-42ea-b962-8b7b4abcf187',
+                'startedAt':'2026-12-22T12:34:56Z','authoritySha256':AUTH,'cgroup':'/docker/'+'6'*64}
+        retired={**active,'phase':'retired'}
+        self.assertEqual(config.ordinary_append_retirement_evidence(active,retired,None,EVIDENCE),{k:FENCE[k] for k in ('writer_generation','authority_sha256','source_identity')})
+        for record,current in ((None,None),({**retired,'containerId':'0'*64},None),(retired,active)):
+            with self.assertRaises(config.ConfigError):config.ordinary_append_retirement_evidence(active,record,current,EVIDENCE)
+
+    def test_guard_does_not_ignore_other_sources_or_claims(self):
+        spec=importlib.util.spec_from_file_location('checkpoint_append_guard',SCRIPTS.parent/'deploy/user/update-db-checkpoint.py')
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        self.assertIn(b'public.nfs_append_operations',mod._ORDINARY_APPEND_GUARD)
+        guard=(SCRIPTS/'recovery-pending.sql').read_bytes()
+        self.assertIn(b'public.nfs_append_operations',guard)
+        self.assertIn(b"phase NOT IN (''done'',''cancelled'')",guard)
+        self.assertIn(b'claim IS NOT NULL',guard)
+        self.assertNotIn(b'WHERE source_identity',guard)
+
     def test_exact_paired_authority_and_drained_fence_are_reference_only(self):
         with patch.object(Path,'stat',side_effect=AssertionError('NAS access')),patch.object(Path,'resolve',side_effect=AssertionError('NAS access')):
             plan=config.ordinary_ssd_append_reference_plan(binding(),FENCE)

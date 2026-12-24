@@ -1617,6 +1617,7 @@ def native_ordinary_sql_stage(environment, generation, *, action='validate', rec
             lambda rows:check_history(manifest,rows),database_bytes=bytes_unpacked,
             guard=guard,guard_sha256=manifest['source_files'][guard_relative],
             external_profile=staged['intent']['external'] is not None,
+            **({'append_profile':True} if 'nfs_append_sources' in staged['plan'].get('manual_nfs_reference',{}) else {}),
         )
         dump_check()
         if read_ordinary_validation_stage(environment,**authority) != staged:
@@ -2540,7 +2541,8 @@ def run_ordinary_application_backup(environment):
         # transient values can enable legacy shell or checkpoint intake.
         os.environ.update(paths)
         check_sources()
-        with receive(environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120) as handoff:
+        with receive(environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120,
+                     **({'append_recovery':True} if 'nfs_append_sources' in approved['plan'].get('manual_nfs_reference',{}) else {})) as handoff:
             with storage.ordinary_backup_window(environment,approved,drain_handoff=handoff) as capture:
                 check_sources()
                 capture_ordinary_application_products(
@@ -2625,6 +2627,7 @@ def run_ordinary_application_restore(environment,generation):
         os.environ.update(approved['configuration'])
         with transport['receive_ssd_drain_channel'](
             environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120,
+            **({'append_recovery':True} if 'nfs_append_sources' in approved['plan'].get('manual_nfs_reference',{}) else {}),
         ) as drain:
             with maintenance.ordinary_restore_writer_window(
                 environment,approved,generation=generation,
