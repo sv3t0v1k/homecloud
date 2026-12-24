@@ -88,6 +88,52 @@ if (!-f /run/homecloud-site-edge/READY) { return 503; }
     return maps, gate, locations
 
 
+PRIVATE_INGRESS_SOCKET = '/run/homecloud-site-private/ingress.sock'
+
+
+def render_private_transport(legacy_template: str):
+    """Derive outer and inner nginx configs from the *verified signed* template.
+
+    This structural transform deliberately accepts only the v1.0.9 listener
+    and upstream contract. The host must bind the input bytes to that signed
+    generation before calling it. It does not enroll either container.
+    """
+    if type(legacy_template) is not str or len(legacy_template) > 65536:
+        raise ValueError('unsupported legacy ingress template')
+    listens = re.findall(r'\blisten[ \t]+[^;]+;', legacy_template)
+    proxies = re.findall(r'\bproxy_pass[ \t]+[^;]+;', legacy_template)
+    expected_listens = ['listen 80 default_server;', 'listen 443 ssl default_server;', 'listen 443 ssl;']
+    frontend = 'proxy_pass http://frontend:80;'
+    if (listens != expected_listens or proxies != [frontend] * 3
+            or legacy_template.count('    ' + frontend) != 3
+            or not legacy_template.rstrip().endswith('}')
+            or 'set_real_ip_from' in legacy_template or 'real_ip_header' in legacy_template
+            or 'error_page 503' in legacy_template):
+        raise ValueError('legacy ingress listener/upstream contract changed')
+
+    maps, gate, locations = render_nginx_contract()
+    indented_gate = '\n'.join('    ' + line for line in gate.strip().splitlines())
+    outer = legacy_template.replace(
+        '    ' + frontend,
+        indented_gate + '\n    proxy_pass http://unix:' + PRIVATE_INGRESS_SOCKET + ':;',
+    )
+    # The final server is the trusted TLS host (the other two are the original
+    # HTTP/ACME and unknown-host TLS boundaries). Error assets are internal.
+    outer = outer.rstrip()[:-1] + '\n' + '\n'.join('  ' + line for line in locations.strip().splitlines()) + '\n}\n'
+
+    # The inner keeps its existing loopback HTTPS healthcheck, but exposes no
+    # network listener to the app network or host. The private socket is shared
+    # only by the two qualified containers, in a root-governed directory. The
+    # outer overwrites forwarding metadata; only that socket is trusted here.
+    inner = legacy_template.replace('listen 80 default_server;', 'listen 127.0.0.1:80 default_server;')
+    inner = inner.replace('listen 443 ssl default_server;',
+                          'listen 127.0.0.1:443 ssl default_server;\n  listen unix:' + PRIVATE_INGRESS_SOCKET + ' default_server;')
+    inner = inner.replace('listen 443 ssl;',
+                          'listen 127.0.0.1:443 ssl;\n  listen unix:' + PRIVATE_INGRESS_SOCKET + ';\n'
+                          '  set_real_ip_from unix:;\n  real_ip_header X-Forwarded-For;\n  real_ip_recursive off;')
+    return maps, outer, inner
+
+
 @dataclass(frozen=True)
 class ReadinessProof:
     manifest: str

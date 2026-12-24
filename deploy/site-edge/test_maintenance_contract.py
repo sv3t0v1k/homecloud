@@ -77,6 +77,34 @@ class MaintenanceContractTest(unittest.TestCase):
         self.assertNotIn('proxy_pass', locations)
         self.assertNotIn('$request_uri', locations)
 
+    def test_signed_legacy_template_derives_outer_and_loopback_unix_inner_without_other_ports(self):
+        legacy = (ROOT.parent / 'ingress' / 'default.conf.template').read_text(encoding='utf-8')
+        maps, outer, inner = self.contract.render_private_transport(legacy)
+        self.assertIn('map $uri $hc_maintenance_document_route', maps)
+        self.assertEqual(outer.count('proxy_pass http://unix:/run/homecloud-site-private/ingress.sock:;'), 3)
+        self.assertEqual(outer.count('if (!-f /run/homecloud-site-edge/READY) { return 503; }'), 3)
+        for line in ('listen 80 default_server;', 'listen 443 ssl default_server;', 'listen 443 ssl;',
+                     'client_max_body_size 1024m;', 'proxy_read_timeout 3600s;',
+                     'proxy_set_header Range $http_range;'):
+            self.assertIn(line, outer)
+        self.assertNotIn('proxy_pass http://frontend:80;', outer)
+        self.assertIn('listen 127.0.0.1:80 default_server;', inner)
+        self.assertIn('listen 127.0.0.1:443 ssl default_server;', inner)
+        self.assertIn('listen 127.0.0.1:443 ssl;', inner)
+        self.assertIn('listen unix:/run/homecloud-site-private/ingress.sock default_server;', inner)
+        self.assertIn('listen unix:/run/homecloud-site-private/ingress.sock;', inner)
+        self.assertIn('set_real_ip_from unix:;', inner)
+        self.assertIn('real_ip_header X-Forwarded-For;', inner)
+        self.assertNotIn('listen 443 ssl;', inner)
+        self.assertNotIn('listen 80 default_server;', inner)
+        self.assertNotIn('READY', inner)
+        self.assertEqual(inner.count('proxy_pass http://frontend:80;'), 3)
+        for changed in (legacy.replace('proxy_pass http://frontend:80;', 'proxy_pass http://unexpected:80;', 1),
+                        legacy.replace('listen 80 default_server;', 'listen 81 default_server;'),
+                        legacy.replace('listen 443 ssl;', 'listen 443 ssl; listen 444 ssl;')):
+            with self.assertRaises(ValueError):
+                self.contract.render_private_transport(changed)
+
     def proof(self, **kw):
         values = dict(manifest=GOOD_MANIFEST, edge_instance=GOOD_EDGE_INSTANCE,
                       start=GOOD_START, private_smoke_ok=True)
