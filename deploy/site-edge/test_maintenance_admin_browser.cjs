@@ -57,7 +57,7 @@ function ok(res, data) { reply(res, 200, {success:true,data}); }
         if(scenario==='wrong-credentials') return reply(res,401,{message:'DO_NOT_SHOW_SECRET'});
         if(scenario==='host-unavailable') return reply(res,503,{message:'DO_NOT_SHOW_SECRET'});
         if(scenario==='bad-login-envelope') return reply(res,200,{success:true,data:{accessToken}});
-        
+
         if(scenario==='slow') await pause(500);
         return ok(res,{accessToken,refreshToken});
       }
