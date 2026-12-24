@@ -1,5 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
+import {
+  NFS_METADATA_REPLY_LIMIT,
+  NFS_MAX_READ_REPLY_BYTES,
+  nfsReadReplyLimit,
+} from "./nfs-worker-core";
 
 export class NfsWorkerError extends Error {
   constructor(
@@ -20,11 +25,13 @@ interface Limits {
   readonly timeoutMs: number;
   readonly maxRequestBytes: number;
   readonly maxReplyBytes: number;
+  readonly maxReadReplyBytes?: number;
 }
 const productionLimits: Limits = {
   timeoutMs: 3000,
   maxRequestBytes: 16 * 1024,
-  maxReplyBytes: 512 * 1024,
+  maxReplyBytes: NFS_METADATA_REPLY_LIMIT,
+  maxReadReplyBytes: NFS_MAX_READ_REPLY_BYTES,
 };
 
 // Intended to be ONE shared instance for the future NFS adapter. No exported
@@ -47,7 +54,11 @@ export class NfsWorkerSupervisor {
       limits.maxRequestBytes > 64 * 1024 ||
       !Number.isSafeInteger(limits.maxReplyBytes) ||
       limits.maxReplyBytes < 1 ||
-      limits.maxReplyBytes > 1024 * 1024
+      limits.maxReplyBytes > 1024 * 1024 ||
+      (limits.maxReadReplyBytes !== undefined &&
+        (!Number.isSafeInteger(limits.maxReadReplyBytes) ||
+          limits.maxReadReplyBytes < 1 ||
+          limits.maxReadReplyBytes > NFS_MAX_READ_REPLY_BYTES))
     )
       throw new RangeError("Invalid NFS worker limits");
     this.limits = Object.freeze({ ...limits });
@@ -77,6 +88,21 @@ export class NfsWorkerSupervisor {
     }
     if (payload.length > this.limits.maxRequestBytes)
       throw new NfsWorkerError("NFS_REQUEST_LIMIT", "NFS request limit");
+    // Derive the reply cap from the actual serialized internal read request,
+    // not user-supplied output size; all other operations keep their old cap.
+    const wire = JSON.parse(payload.toString("utf8")) as {
+      op?: unknown;
+      length?: unknown;
+    } | null;
+    const readLimit =
+      wire?.op === "read" ? nfsReadReplyLimit(wire.length) : undefined;
+    const replyLimit =
+      readLimit === undefined
+        ? this.limits.maxReplyBytes
+        : Math.min(
+            readLimit,
+            this.limits.maxReadReplyBytes ?? this.limits.maxReplyBytes,
+          );
 
     return new Promise<Buffer>((resolve, reject) => {
       let child: ReturnType<typeof spawn>;
@@ -94,7 +120,7 @@ export class NfsWorkerSupervisor {
         return;
       }
       this.active.set(source, child);
-      const output = Buffer.alloc(this.limits.maxReplyBytes);
+      const output = Buffer.alloc(replyLimit);
       let length = 0,
         failed = false,
         closed = false;
@@ -120,7 +146,7 @@ export class NfsWorkerSupervisor {
       signal?.addEventListener("abort", abort, { once: true });
       child.stdout?.on("data", (chunk: Buffer) => {
         if (failed || closed) return;
-        if (length + chunk.length > this.limits.maxReplyBytes) {
+        if (length + chunk.length > replyLimit) {
           fail(new NfsWorkerError("NFS_OUTPUT_LIMIT", "NFS output limit"));
           return;
         }

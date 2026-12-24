@@ -8,6 +8,8 @@ import {
 import { NfsWorkerError, NfsWorkerSupervisor } from "./nfs-supervisor";
 import {
   NFS_READ_LIMIT,
+  NFS_METADATA_REPLY_LIMIT,
+  nfsReadReplyLimit,
   NFS_LIST_LIMIT,
   NFS_LIST_DIRECTORY_LIMIT,
   type NfsListEntry,
@@ -99,7 +101,16 @@ export class NfsReadOnlyWorkerClient {
       },
       signal,
     );
-    if (!Buffer.isBuffer(buffer) || buffer.length > 512 * 1024) badReply();
+    const replyLimit =
+      op === "read"
+        ? nfsReadReplyLimit(fields.length)
+        : NFS_METADATA_REPLY_LIMIT;
+    if (
+      replyLimit === undefined ||
+      !Buffer.isBuffer(buffer) ||
+      buffer.length > replyLimit
+    )
+      badReply();
     let value: unknown;
     try {
       value = JSON.parse(buffer.toString("utf8"));

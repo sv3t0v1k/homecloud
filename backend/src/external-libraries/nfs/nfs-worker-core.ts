@@ -25,7 +25,20 @@ export interface NfsWorkerIo {
   ): Iterable<{ name: Buffer; kind: "file" | "directory" | "unsupported" }>;
   close(fd: number): void;
 }
-export const NFS_READ_LIMIT = 128 * 1024;
+// Keep metadata/list replies on their original bound. Only a strictly
+// bounded read may return base64 for up to 2 MiB of file content.
+export const NFS_READ_LIMIT = 2 * 1024 * 1024;
+export const NFS_METADATA_REPLY_LIMIT = 512 * 1024;
+export const NFS_MAX_READ_REPLY_BYTES =
+  Math.ceil(NFS_READ_LIMIT / 3) * 4 + 1024;
+export function nfsReadReplyLimit(length: unknown): number | undefined {
+  return typeof length === "number" &&
+    Number.isSafeInteger(length) &&
+    length > 0 &&
+    length <= NFS_READ_LIMIT
+    ? Math.ceil(length / 3) * 4 + 1024
+    : undefined;
+}
 export const NFS_LIST_LIMIT = 256;
 export const NFS_LIST_DIRECTORY_LIMIT = 50_000;
 export type NfsListEntry = {

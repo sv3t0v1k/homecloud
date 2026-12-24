@@ -294,6 +294,33 @@ describe("NFS worker source and bounded read authority (no DB/API)", () => {
     );
     expect(f.reads).not.toContain(103);
   });
+  it("reads at most a two-MiB batch with the same fresh descriptor/root proofs", () => {
+    const f = fixture();
+    const length = 2 * 1024 * 1024;
+    f.bodies[103] = Buffer.alloc(length, 0x71);
+    f.records[103] = { ...f.records[103], size: String(length) };
+    const leaf = executeNfsWorkerRequest(inspect, f.io);
+    if (leaf.op !== "inspect") throw new Error("fixture inspect failed");
+    const result = executeNfsWorkerRequest(
+      {
+        ...base,
+        op: "read",
+        parts: inspect.parts,
+        expectedIdentity: leaf.identity,
+        expectedAncestors: leaf.ancestors,
+        offset: 0,
+        length,
+      },
+      f.io,
+    );
+    if (result.op !== "read") throw new Error("fixture read failed");
+    expect(Buffer.from(result.bytes, "base64")).toEqual(f.bodies[103]);
+    expect(f.reads.filter((fd) => fd === 103)).toHaveLength(1);
+    // The pinned leaf is still re-opened on the fresh root after the range.
+    expect(
+      f.opened.filter((path) => path === "102:file:false").length,
+    ).toBeGreaterThanOrEqual(4);
+  });
   it("throws away content when fresh descriptor, path mapping or mount changes during read", () => {
     const f = fixture();
     const indexed = executeNfsWorkerRequest(inspect, f.io);
@@ -537,7 +564,7 @@ describe("NFS worker source and bounded read authority (no DB/API)", () => {
           `nfs-node-v1:${digest("folder")}`,
         ],
         offset: 0,
-        length: 1024 * 1024,
+        length: 2 * 1024 * 1024 + 1,
       },
     ]) {
       expect(() => executeNfsWorkerRequest(request, f.io)).toThrow(

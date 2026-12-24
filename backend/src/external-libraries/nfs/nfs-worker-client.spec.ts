@@ -85,6 +85,39 @@ describe("NFS parent boundary, no API or enrollment", () => {
       ).rejects.toThrow(/worker failed/i);
     }
   });
+  it("accepts exact scoped 512KiB and 2MiB replies without enlarging metadata or small reads", async () => {
+    for (const length of [512 * 1024, 2 * 1024 * 1024]) {
+      const bytes = Buffer.alloc(length, 0x71);
+      const good = {
+        ...base,
+        op: "read",
+        identity: id,
+        bytes: bytes.toString("base64"),
+      };
+      await expect(
+        fixture(good).client.read(["file"], id, [rootId], 0, length),
+      ).resolves.toEqual(bytes);
+      await expect(
+        fixture(good).client.read(["file"], id, [rootId], 0, 3),
+      ).rejects.toThrow(/worker failed/i);
+      await expect(
+        fixture({ ...good, surplus: "x".repeat(2048) }).client.read(
+          ["file"],
+          id,
+          [rootId],
+          0,
+          length,
+        ),
+      ).rejects.toThrow(/worker failed/i);
+    }
+    await expect(
+      fixture({
+        ...base,
+        op: "probe",
+        surplus: "x".repeat(600 * 1024),
+      }).client.probe(),
+    ).rejects.toThrow(/worker failed/i);
+  });
   it("accepts only exact bounded directory pages with matching ancestry and version", async () => {
     const version = "e".repeat(64),
       good = {
@@ -121,7 +154,7 @@ describe("NFS parent boundary, no API or enrollment", () => {
       f.client.inspect([".homecloud-nfs-source"], "file"),
     ).rejects.toThrow();
     await expect(
-      f.client.read(["file"], id, [rootId], 0, 1024 * 1024),
+      f.client.read(["file"], id, [rootId], 0, 2 * 1024 * 1024 + 1),
     ).rejects.toThrow();
     expect(f.calls).toEqual([]);
   });

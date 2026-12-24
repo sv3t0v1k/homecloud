@@ -40,6 +40,35 @@ describe("NFS bounded worker supervisor (real subprocess)", () => {
     }
     expect(worker.activeCount).toBe(0);
   });
+  it("allocates a larger reply only for the exact bounded read request, not metadata or malformed range", async () => {
+    const worker = new NfsWorkerSupervisor(fixture);
+    const length = 2 * 1024 * 1024,
+      replyBytes = Math.ceil(length / 3) * 4 + 200;
+    await expect(
+      worker.run("source-one", {
+        op: "read",
+        length,
+        action: "repeat",
+        replyBytes,
+      }),
+    ).resolves.toHaveLength(replyBytes);
+    for (const request of [
+      { op: "list", length, action: "repeat", replyBytes },
+      { op: "read", length: length + 1, action: "repeat", replyBytes },
+      { op: "read", length: 3, action: "repeat", replyBytes },
+      {
+        op: "read",
+        length,
+        action: "repeat",
+        replyBytes: Math.ceil(length / 3) * 4 + 1025,
+      },
+    ]) {
+      await expect(worker.run("source-one", request)).rejects.toThrow(
+        /output limit/i,
+      );
+      await reaped(worker);
+    }
+  });
   it("limits global occupancy to two and one per source; never queues a flood", async () => {
     const worker = lane();
     const first = worker.run("source-one", { action: "wait", ms: 400 });
