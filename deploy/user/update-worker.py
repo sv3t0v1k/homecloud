@@ -11860,7 +11860,19 @@ def reconcile_site_edge_after_archive(config,deps,lock_fds):
         print('SITE_EDGE_ENROLLMENT_ROLLED_BACK',file=sys.stderr)
         return False
     require(result.get('phase')=='PRIVATE_READY','site edge did not reach closed private readiness')
-    publish_site_edge_active(config,deps,lock_fds,result,operations)
+    try:
+        publish_site_edge_active(config,deps,lock_fds,result,operations)
+    except (Refusal,OSError,subprocess.SubprocessError):
+        # A fresh operational refusal after PRIVATE_READY but before durable
+        # ACTIVE must restore the exact original public topology, not strand a
+        # recoverable maintenance page. If publication may have happened (even
+        # a broken/uncertain path), never roll it back to legacy implicitly.
+        if os.path.lexists(site_edge_active_path()):raise
+        require_site_edge_recovery_exclusive(lock_fds,result)
+        outcome=drive_site_edge_enrollment(config,deps,lock_fds,operations,rollback=True)
+        require(outcome.get('outcome')=='ROLLED_BACK','site edge pre-active rollback did not finish')
+        print('SITE_EDGE_ENROLLMENT_ROLLED_BACK',file=sys.stderr)
+        return False
     return open_active_site_edge(config,deps,lock_fds)
 
 

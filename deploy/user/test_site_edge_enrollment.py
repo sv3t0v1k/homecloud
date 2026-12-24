@@ -637,6 +637,26 @@ networks:
             worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
             self.assertEqual(open_gate.call_count,2);drive.assert_called_once()
 
+    def test_private_ready_failure_before_active_publication_rolls_back_but_uncertain_active_does_not(self):
+        root,intent,ops=self.active_fixture();operations=self.fake_handoff()
+        operations.verify_private_ready.return_value=False
+        with mock.patch.object(worker,'SignedSiteEdgeHandoff',return_value=operations),mock.patch.object(worker,'open_active_site_edge') as opener:
+            self.assertFalse(worker.reconcile_site_edge_after_archive(self.config,object(),(3,4)))
+            operations.remove_owned_edge.assert_called_once();operations.restore_legacy.assert_called_once();opener.assert_not_called()
+            self.assertFalse(worker.site_edge_pending_path().exists());self.assertFalse(worker.site_edge_active_path().exists())
+
+    def test_uncertain_active_publication_preserves_exact_pending_for_replay_not_rollback(self):
+        _,intent,ops=self.active_fixture();operations=self.fake_handoff()
+        operations.verify_private_ready.return_value=True
+        active=worker.site_edge_active_path();pending=worker.site_edge_pending_path();original=worker.fsync_dir
+        def fail_after_publish(directory):
+            if directory==active.parent and active.exists() and pending.exists():raise OSError('fixture uncertain active publication')
+            return original(directory)
+        with mock.patch.object(worker,'SignedSiteEdgeHandoff',return_value=operations),mock.patch.object(worker,'open_active_site_edge') as opener,mock.patch.object(worker,'fsync_dir',side_effect=fail_after_publish):
+            with self.assertRaises(OSError):worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+            operations.remove_owned_edge.assert_not_called();opener.assert_not_called()
+            self.assertTrue(active.exists());self.assertTrue(pending.exists())
+
     def test_retained_original_signature_and_manifest_are_verified_not_just_receipt(self):
         root,intent=self.setup_intent();lock=copy.deepcopy(self.lock)
         lock.pop('manifest_sha256');identity=hashlib.sha256(worker.canonical(lock).encode()).hexdigest()
