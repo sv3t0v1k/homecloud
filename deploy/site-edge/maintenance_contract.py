@@ -1,0 +1,119 @@
+"""Independent HTTP/state policy capsule; not wired into the live ingress yet.
+
+The host supplies already verified authority and owns any READY marker. This
+module does not verify signatures, inspect Docker, change ports, or grant access.
+"""
+from dataclasses import dataclass
+import re
+from typing import Optional
+
+# Exact browser navigation routes at v1.0.9 (frontend/src/App.tsx). Unknown
+# routes, assets, API and downloads must not be rewritten into an HTML body.
+DOCUMENT_ROUTE = r'^(?:/|/login/?|/files/?|/files/(?:folders/[^/]+|trash|favorites|search|libraries(?:/[^/]+)?|preview/holidays)/?|/(?:share|library-share)/[^/]+/?)$'
+# Respect an explicitly unacceptable HTML media range (q=0). Content
+# negotiation never changes the independently allowlisted API/path boundary.
+HTML_ACCEPT = r'(?:^|,\s*)text/html(?=\s*(?:;|,|$))(?![^,]*;\s*q\s*=\s*0(?:\.0*)?(?=\s*(?:;|,|$)))'
+HEX64 = re.compile(r'[0-9a-f]{64}\Z')
+HEX32 = re.compile(r'[0-9a-f]{32}\Z')
+
+
+def closed_body(method: str, normalized_path: str, accept: str, byte_range: str = '') -> str:
+    """Reference model for the same regex and flags rendered into nginx maps."""
+    is_document = (
+        method in ('GET', 'HEAD')
+        and not byte_range
+        and re.fullmatch(DOCUMENT_ROUTE, normalized_path) is not None
+        and re.search(HTML_ACCEPT, accept, flags=re.IGNORECASE) is not None
+    )
+    return 'maintenance.html' if is_document else 'maintenance.json'
+
+
+def render_nginx_contract():
+    """Return http-context maps, ordinary-route gate, internal server locations.
+
+    Callers integrate a gate ONLY after public host/ACME/operational restrictions.
+    Existing manual-recovery allowlisting and trusted upstream are separate work.
+    No request/header interpolation into static file content or filesystem paths.
+    """
+    maps = f'''map $request_method $hc_maintenance_document_method {{
+    default 0;
+    GET 1;
+    HEAD 1;
+}}
+map $http_range $hc_maintenance_no_range {{
+    default 0;
+    "" 1;
+}}
+map $uri $hc_maintenance_document_route {{
+    default 0;
+    "~{DOCUMENT_ROUTE}" 1;
+}}
+map $http_accept $hc_maintenance_accepts_html {{
+    default 0;
+    "~*{HTML_ACCEPT}" 1;
+}}
+map "$hc_maintenance_document_method$hc_maintenance_no_range$hc_maintenance_document_route$hc_maintenance_accepts_html" $hc_maintenance_asset {{
+    default maintenance.json;
+    1111 maintenance.html;
+}}
+'''
+    # nginx's dynamic file check misses invalid content by design: READY is a
+    # positive marker, in a root-governed per-edge process tmpfs, not user input.
+    # Do NOT enable open_file_cache: every request must observe the current gate.
+    # Native application 503 stays unmodified because intercept_errors is off.
+    gate = '''open_file_cache off;
+proxy_intercept_errors off;
+error_page 503 =503 /__hc_site_edge__/$hc_maintenance_asset;
+if (!-f /run/homecloud-site-edge/READY) { return 503; }
+'''
+    security = '''    add_header Retry-After 60 always;
+    add_header Cache-Control "no-store" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
+'''
+    locations = ''
+    for suffix, mime in (('html', 'text/html'), ('json', 'application/json')):
+        locations += f'''location = /__hc_site_edge__/maintenance.{suffix} {{
+    internal;
+    alias /usr/share/homecloud-site-edge/maintenance.{suffix};
+    types {{ }}
+    default_type {mime};
+    charset utf-8;
+{security}}}
+'''
+    return maps, gate, locations
+
+
+@dataclass(frozen=True)
+class ReadinessProof:
+    manifest: str
+    edge_instance: str
+    start: str
+    private_smoke_ok: bool
+
+
+def open_permitted(*, host_closed: bool, manual_closed: bool,
+                   activation_complete: bool, manifest: str, edge_instance: str,
+                   current_start: str, proof: Optional[ReadinessProof]) -> bool:
+    """Conservative pure gate decision under already verified host authority.
+
+    Unknown, partial or stale evidence cannot grant readiness. Actual lifecycle
+    code must acquire existing operation locks, independently bind signature,
+    journal, edge process/start nonce, smoke proof and atomic gate mutation. This
+    predicate is not itself authentication or authority to write READY.
+    """
+    if (host_closed is not False or manual_closed is not False
+            or activation_complete is not True or type(proof) is not ReadinessProof):
+        return False
+    if not all(type(value) is str and pattern.fullmatch(value) for value, pattern in (
+        (manifest, HEX64), (edge_instance, HEX64), (current_start, HEX32),
+    )):
+        return False
+    return (proof.private_smoke_ok is True and type(proof.manifest) is str
+            and type(proof.edge_instance) is str and type(proof.start) is str
+            and proof.manifest == manifest and proof.edge_instance == edge_instance
+            and proof.start == current_start)
