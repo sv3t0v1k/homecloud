@@ -25,6 +25,7 @@ import { JwtGuard } from "../auth/guards/jwt.guard";
 import { attachmentContentDisposition } from "../common/content-disposition";
 import { FilesService } from "./files.service";
 import { searchPageNumber, searchQuery } from "./search-input";
+import { viewerFingerprint } from "../viewer/viewer-content";
 import { StorageService } from "../storage/storage.service";
 
 type RangeParseResult =
@@ -423,12 +424,19 @@ interface OpenedOriginal {
   safePath: string;
   fd: number;
   viewerAdmission?: OriginalStreamAdmission;
+  nativeAdmission?: { etag: string; size: number; parsed: RangeParseResult; afterCommit?: () => void };
+
 }
 
 interface OriginalStreamPolicy {
   admit(file: FileEntity, manager: EntityManager, fd: number): Promise<OriginalStreamAdmission>;
   assertConnected(): void;
   monitor(res: Response): void;
+}
+
+interface NativeDownloadPolicy {
+  expectedETag?: string;
+  admit(manager: EntityManager, etag: string, resumable: boolean): Promise<(() => void) | undefined>;
 }
 
 export async function streamOriginalDownload(
@@ -438,6 +446,7 @@ export async function streamOriginalDownload(
   id: string,
   res: Response,
   policy?: OriginalStreamPolicy,
+  native?: NativeDownloadPolicy,
 ) {
   if (
     !/^[1-9]\d*$/.test(id) ||
@@ -467,7 +476,7 @@ export async function streamOriginalDownload(
     assertConnected();
 
     // Authorization and opening share one PostgreSQL transaction.
-    const { file, safePath, fd, viewerAdmission } = await filesService.withVisibleContentFile<OpenedOriginal>(
+    const { file, safePath, fd, viewerAdmission, nativeAdmission } = await filesService.withVisibleContentFile<OpenedOriginal>(
       req.user.userId,
       Number(id),
       (authorized, manager) => {
@@ -492,6 +501,19 @@ export async function streamOriginalDownload(
         // Register ownership BEFORE callback returns: COMMIT can fail.
         openedFd = descriptor;
         const opened = { file: authorized, safePath: resolved, fd: descriptor };
+        if (native) {
+          const { identity, size } = viewerFingerprint(descriptor, authorized.contentGeneration);
+          const etag = '"' + identity + '"';
+          if (native.expectedETag !== undefined && etag !== native.expectedETag) {
+            throw new NotFoundException("Download unavailable");
+          }
+          // Для первого GET неподходящий If-Range даёт целый файл; секрет продолжения
+          // никогда не получает этот запасной путь (он требует точное совпадение).
+          const validator = req.headers["if-range"];
+          const parsed = parseDownloadRange(validator === undefined || validator === etag ? req.headers.range : undefined, size);
+          return native.admit(manager, etag, size > 0 && parsed.type !== "unsatisfiable")
+            .then(afterCommit => ({ ...opened, nativeAdmission: { etag, size, parsed, afterCommit } }));
+        }
         if (!policy) return opened;
         return policy.admit(authorized, manager, descriptor)
           .then(viewerAdmission => ({ ...opened, viewerAdmission }));
@@ -505,20 +527,27 @@ export async function streamOriginalDownload(
     }
 
     viewerAdmission?.verify();
+    if (nativeAdmission && (
+      nativeAdmission.size !== stat.size ||
+      '"' + viewerFingerprint(fd, file.contentGeneration).identity + '"' !== nativeAdmission.etag
+    )) throw new NotFoundException("Download unavailable");
     const fileSize = stat.size;
+    const nativeWindow = nativeAdmission && fileSize >= 8 * 1024 ** 2 ? 256 * 1024 : undefined;
     const mimeType = viewerAdmission?.mimeType ?? (
       file.mimeType &&
       /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(file.mimeType)
         ? file.mimeType
         : "application/octet-stream");
     const baseHeaders = {
+      ...(nativeAdmission ? { ETag: nativeAdmission.etag } : {}),
       "Content-Type": mimeType,
       "Content-Disposition": attachmentContentDisposition(file.name),
       "Accept-Ranges": "bytes",
       "Cache-Control": policy ? "private, no-store" : "no-store",
       "X-Content-Type-Options": "nosniff",
     };
-    const parsed = parseDownloadRange(req.headers.range, fileSize);
+    const parsed = nativeAdmission?.parsed ?? parseDownloadRange(req.headers.range, fileSize);
+    nativeAdmission?.afterCommit?.();
 
     if (parsed.type === "unsatisfiable") {
       res.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE).set({
@@ -536,8 +565,8 @@ export async function streamOriginalDownload(
         return;
       }
       policy?.monitor(res);
-      const stream = policy && fileSize > 0
-        ? streamFile(safePath, res, fd, 0, fileSize - 1)
+      const stream = (policy || nativeAdmission) && fileSize > 0
+        ? streamFile(safePath, res, fd, 0, fileSize - 1, nativeWindow)
         : streamFile(safePath, res, fd);
       streamOwnsDescriptor = true;
       await pipeOriginalStream(stream, res, Boolean(policy));
@@ -555,7 +584,7 @@ export async function streamOriginalDownload(
       return;
     }
     policy?.monitor(res);
-    const stream = streamFile(safePath, res, fd, start, end);
+    const stream = streamFile(safePath, res, fd, start, end, nativeWindow);
     streamOwnsDescriptor = true;
     await pipeOriginalStream(stream, res, Boolean(policy));
   } catch (error) {
@@ -589,12 +618,12 @@ function streamFile(
   fd: number,
   start?: number,
   end?: number,
+  highWaterMark?: number,
 ): fs.ReadStream {
   const stream = fs.createReadStream(
     filePath,
-    start === undefined
-      ? { fd, autoClose: true }
-      : { fd, autoClose: true, start, end },
+    { fd, autoClose: true, ...(start === undefined ? {} : { start, end }),
+      ...(highWaterMark === undefined ? {} : { highWaterMark }) },
   );
 
   stream.on("error", (error) => {

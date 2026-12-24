@@ -361,7 +361,39 @@ except (ValueError, TypeError):
 1792832900000:OwnerAdmissionReceipts1792832900000"
         local EXPECTED_UPLOAD_ADMISSION_MIGRATIONS="$EXPECTED_OWNER_ADMISSION_MIGRATIONS
 1792833000000:UploadAdmissionSettings1792833000000"
-        if { [ "$TABLE_COUNT" = 28 ] && [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; } || {
+        local EXPECTED_NATIVE_MIGRATIONS="$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS
+1792833100000:NativeDownloadContinuation1792833100000"
+        local WITH_UPLOAD_ADMISSION=false
+        if [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ]; then
+          WITH_UPLOAD_ADMISSION=true
+        fi
+        if [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ]; then
+          local NATIVE_CATALOG
+          NATIVE_CATALOG=$(validation_psql -qAt -c "$(cat <<'NATIVE_SQL'
+/* Exact native download continuation catalog */
+WITH cols AS (
+  SELECT attname::text AS name, format_type(atttypid, atttypmod) AS typ,
+         attnotnull OR atthasdef OR attidentity<>'' OR attgenerated<>'' AS changed
+  FROM pg_catalog.pg_attribute
+  WHERE attrelid='public.download_capabilities'::regclass AND attnum>0 AND NOT attisdropped
+    AND attname IN ('authFamilyId','sessionVersion','resumeETag')
+)
+SELECT (SELECT count(*)=3 AND NOT bool_or(changed) AND bool_and((name,typ) IN
+  (('authFamilyId','uuid'),('sessionVersion','bigint'),('resumeETag','character varying(66)'))) FROM cols)
+  AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+    WHERE conrelid='public.download_capabilities'::regclass AND conname='native_download_session_scope'
+      AND contype='c' AND convalidated AND NOT connoinherit
+      AND encode(sha256(convert_to(pg_catalog.pg_get_constraintdef(oid),'UTF8')),'hex')
+          ='f80cd12dfa3417af5116357fb7dacf22e3754447b32c218c61212aeb80c64f71')
+  AND NOT EXISTS (SELECT 1 FROM public.download_capabilities);
+NATIVE_SQL
+          )") || die "Native download continuation catalog check failed"
+          [ "$NATIVE_CATALOG" = t ] || die "Native download catalog differs or transient grants were restored"
+        fi
+        if { [ "$TABLE_COUNT" = 28 ] && [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ]; } || {
+          [ "$TABLE_COUNT" = 28 ] && [ "${1:-historical}" != current ] &&
+            [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ];
+        } || {
           [ "$TABLE_COUNT" = 27 ] && [ "${1:-historical}" != current ] &&
             [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ];
         } || {
@@ -482,7 +514,7 @@ VIEWER_SCHEMA_SQL
            [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
-           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; }; then
+           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; }; then
           local COVER_CATALOG
           COVER_CATALOG=$(validation_psql -qAt -f - <<'COVER_SCHEMA_SQL'
 -- Exact catalog contract for PublicShareAppearance1792832400000.
@@ -534,7 +566,7 @@ COVER_SCHEMA_SQL
            [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
-           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; }; then
+           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; }; then
           local SSD_FILENAME_CATALOG
           SSD_FILENAME_CATALOG=$(validation_psql -qAt -c "
 -- Exact SSD final filename guard.
@@ -557,7 +589,7 @@ SELECT EXISTS (
         if [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
-           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; }; then
+           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; }; then
           local SHOWCASE_CATALOG
           SHOWCASE_CATALOG=$(validation_psql -qAt -c "$(cat <<'SHOWCASE_SCHEMA_SQL'
 -- Exact public folder showcase catalog.
@@ -595,7 +627,7 @@ SHOWCASE_SCHEMA_SQL
 
         if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
-           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; }; then
+           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; }; then
           local EXTERNAL_CATALOG
           EXTERNAL_CATALOG=$(validation_psql -qAt -c "$(cat <<'EXTERNAL_SCHEMA_SQL'
 SET search_path = pg_catalog;
@@ -637,7 +669,7 @@ EXTERNAL_SCHEMA_SQL
         fi
 
         if [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
-           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; }; then
+           { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; }; then
           local EXTERNAL_DELIVERY_CATALOG
           EXTERNAL_DELIVERY_CATALOG=$(validation_psql -qAt -c "$(cat <<'EXTERNAL_DELIVERY_SQL'
 SET search_path = pg_catalog;
@@ -678,7 +710,7 @@ EXTERNAL_DELIVERY_SQL
             || die "External library delivery catalog differs from confirmed schema"
         fi
 
-        if { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; }; then
+        if { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; }; then
           local OWNER_ADMISSION_CATALOG
           OWNER_ADMISSION_CATALOG=$(validation_psql -qAt -c "$(cat <<'OWNER_ADMISSION_SQL'
 SET search_path = pg_catalog;
@@ -729,7 +761,7 @@ OWNER_ADMISSION_SQL
           esac
         fi
 
-        if [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; then
+        if [ "$WITH_UPLOAD_ADMISSION" = true ]; then
           local UPLOAD_ADMISSION_CATALOG UPLOAD_ADMISSION_ROW
           UPLOAD_ADMISSION_CATALOG=$(validation_psql -qAt -c "$(cat <<'UPLOAD_ADMISSION_SQL'
 SET search_path = pg_catalog;
@@ -779,7 +811,7 @@ UPLOAD_ADMISSION_SQL
           [ "$UPLOAD_ADMISSION_ROW" = t ] || die "Upload admission settings singleton missing or invalid"
         fi
 
-        if { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ]; } ||
+        if { [ "$MIGRATIONS" = "$EXPECTED_OWNER_ADMISSION_MIGRATIONS" ] || [ "$WITH_UPLOAD_ADMISSION" = true ]; } ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_DELIVERY_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_EXTERNAL_MIGRATIONS" ] ||
            [ "$MIGRATIONS" = "$EXPECTED_SHOWCASE_MIGRATIONS" ] ||

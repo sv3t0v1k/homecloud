@@ -15,4 +15,13 @@ export class DownloadCapabilityEntity {
 
   @Column({ type: "timestamptz" })
   expiresAt!: Date;
+
+  @Column({ type: "uuid", nullable: true })
+  authFamilyId!: string | null;
+
+  @Column({ type: "bigint", nullable: true })
+  sessionVersion!: string | null;
+
+  @Column({ type: "varchar", length: 66, nullable: true })
+  resumeETag!: string | null;
 }

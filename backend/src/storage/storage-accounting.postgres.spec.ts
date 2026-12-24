@@ -114,11 +114,11 @@ postgres("Shared storage accounting on migrated PostgreSQL", () => {
     // Fail setup if the complete migration inventory is not
     // installed. Do not use Jest assertions outside test blocks.
     if (
-      applied.length !== 48 ||
-      applied.at(-1)?.name !== "UploadAdmissionSettings1792833000000"
+      applied.length !== 49 ||
+      applied.at(-1)?.name !== "NativeDownloadContinuation1792833100000"
     ) {
       throw new Error(
-        `Expected 48 migrations ending in UploadAdmissionSettings, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
+        `Expected 49 migrations ending in NativeDownloadContinuation, applied ${applied.length}: ${applied.at(-1)?.name ?? "none"}`,
       );
     }
 
