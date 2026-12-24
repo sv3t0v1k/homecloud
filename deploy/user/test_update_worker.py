@@ -5215,6 +5215,290 @@ class FinalReviewMetadataTests(H042StorageTests):
         self.assert_metadata_refusal('overlay')
 
 
+
+class SSDRetentionTests(WorkerCase):
+    """Оригинальные подписи, полные маленькие архивы и durable records; Docker — fixture."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = worker.load_config()
+        self.deps = FakeDeps()
+        self.key = worker.load_public_key()
+        self.contract = {'mode': 'on', 'inventory_sha256': '1' * 64,
+                         'override': '/etc/homecloud/upload-ssd.compose.json',
+                         'override_sha256': '2' * 64, 'gate_sha256': '3' * 64}
+        self.authority = {'upload_contract': self.contract, 'startup_gate_sha256': '4' * 64,
+                          'upload_device': {'uuid': 'fixture-uuid', 'mount_source': '/dev/fixture',
+                                            'filesystem_type': 'ext4'}}
+        self.physical = {**self.authority['upload_device'], 'mount_identity': [5, 6],
+                         'workspace_identity': [5, 7], 'marker_identity': [5, 8],
+                         'marker_sha256': '5' * 64}
+        helper = self.project / 'deploy/user/update-backup.py'
+        for name in worker.UPGRADE_PATHS:
+            path = self.project / name
+            path.write_bytes(Path(__file__).with_name(path.name).read_bytes() if path == helper
+                             else ('fixture:' + name).encode())
+            path.chmod(0o644)
+        self.sources = {name: hashlib.sha256((self.project / name).read_bytes()).hexdigest()
+                        for name in worker.USER_DEPLOYMENT_PATHS + worker.UPGRADE_PATHS}
+        self.generations = [make_lock(tag=f'v1.2.{i}', source_files=self.sources) for i in range(5)]
+        self.archive_dir = self.base / 'status' / 'archive'
+        self.archive_dir.mkdir(mode=0o700)
+        self.kits = []
+        for index in range(1, 4):
+            self.kits.append(self.completed(index))
+        self.install(3)
+        self.manual = self.base.parent / 'manual-backups'
+        self.manual.mkdir(mode=0o700)
+        (self.manual / 'keep').write_bytes(b'manual bytes')
+        self.unknown = worker.checkpoint_directory('f' * 64)
+        (self.unknown / 'unclaimed').write_bytes(b'unknown bytes')
+        for guard in (
+                mock.patch.object(worker, 'check_ssd_setup'),
+                mock.patch.object(worker, 'verify_recovery_runtime',
+                                  side_effect=lambda *a, **k: ('fixture-project', hashlib.sha256(self.env_path.read_bytes()).hexdigest())),
+                mock.patch.object(worker, 'require_qualified_ssd_update_source', return_value=self.contract),
+                mock.patch.object(worker, 'read_ssd_startup_binding', return_value=self.authority),
+                mock.patch.object(worker, 'qualified_external_compose', return_value=None),
+                mock.patch.object(worker, 'smoke_https'),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def sign_generation(self, root, index):
+        lock, payload = self.generations[index]
+        evidence = root / worker.RELEASE_EVIDENCE_DIR
+        (evidence / 'release-lock.json').write_bytes(payload)
+        (evidence / 'release-lock.json.sig').write_text(openssl_sign(payload))
+        return lock, payload
+
+    def runtime(self, index):
+        lock, _ = self.generations[index]
+        backend, frontend = worker.lock_image_refs(lock)
+        return (f'COMPOSE_PROJECT_NAME=fixture-project\nRELEASE_BACKEND_IMAGE={backend}\n'
+                f'RELEASE_FRONTEND_IMAGE={frontend}\nSHARE_MIME_POLICY=all\n').encode()
+
+    def install(self, index):
+        _, payload = self.sign_generation(self.project, index)
+        worker.write_private_file(self.env_path, self.runtime(index), gid=worker.ROOT_GID)
+        worker.write_installed_lock(payload)
+
+    def completed(self, index):
+        previous, _ = self.generations[index - 1]
+        candidate, candidate_payload = self.generations[index]
+        identity = candidate['manifest_sha256']
+        old = previous['manifest_sha256']
+        directory = worker.checkpoint_directory(identity)
+        stage = worker.update_work_dir(self.config) / identity
+        stage.mkdir(mode=0o700)
+        shutil.copytree(self.project, stage / 'previous')
+        self.sign_generation(stage / 'previous', index - 1)
+        original, desired = self.runtime(index - 1), self.runtime(index)
+        digest = lambda raw: hashlib.sha256(raw).hexdigest()
+        worker.write_private_file(stage / worker.ROLLBACK_RUNTIME, original, gid=worker.ROOT_GID)
+        worker.write_private_file(stage / 'runtime.env', desired, gid=worker.ROOT_GID)
+        config = dict(self.config, compose_project_dir=str(stage / 'previous'))
+        helper = worker.load_signed_module(config, previous, 'update-backup.py')
+        # The signed helper checks real private files using euid (patched by WorkerCase).
+        with mock.patch('os.geteuid', return_value=os.getuid()):
+            op = digest(('operation:' + identity).encode())
+            capture = {'format': helper['CAPTURE_FORMAT'], 'operation_id': op,
+                       'installed_manifest_sha256': old, 'runtime_sha256': digest(original),
+                       'marker_identity': [1, 2], 'storage_identity': [3, 4],
+                       'service_identities': {role: ['1' * 64, 'sha256:' + '2' * 64]
+                                              for role in ('db', 'backend', 'frontend', 'ingress')}}
+            raw_capture = helper['ssd_record_bytes'](capture)
+            worker.write_private_file(directory / 'capture.json', raw_capture, gid=worker.ROOT_GID)
+            evidence = {'format': 'homecloud-ssd-quiescence-v1', 'manifest_sha256': old,
+                        'runtime_sha256': digest(original), 'upload_contract': self.contract,
+                        'upload_physical': self.physical, 'workspace_inventory_sha256': '6' * 64,
+                        'marker_identity': [1, 2], 'container_id': '1' * 64,
+                        'storage_identity': [3, 4], 'pending_guard_sha256': '7' * 64}
+            env = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': old,
+                   'HOMECLOUD_RECOVERY_RUNTIME_SHA256': digest(original)}
+            intent = helper['ssd_capture_intent'](directory, env, evidence)
+        raw_intent = helper['ssd_record_bytes'](intent)
+        worker.write_private_file(directory / worker.SSD_CHECKPOINT_FILES[0], raw_intent, gid=worker.ROOT_GID)
+        backup_id = f'20261214_12000{index}_12345678'
+        names = worker.rollback_names(backup_id)
+        metadata = {'format_version': '2', 'backup_id': backup_id, 'app_version': 'manifest:' + old,
+                    'share_policy': {'version': 1, 'configuration': {'SHARE_MIME_POLICY': 'all'}}}
+        for role in ('db_dump', 'storage_archive'):
+            raw = (role + identity).encode()
+            worker.write_private_file(directory / names[role], raw, gid=worker.ROOT_GID)
+            metadata.update({role: names[role], role + '_size': len(raw), role + '_sha256': digest(raw)})
+        raw_meta = json.dumps(metadata).encode()
+        worker.write_private_file(directory / names['meta'], raw_meta, gid=worker.ROOT_GID)
+        worker.write_private_file(directory / names['meta_sha256'],
+                                  (digest(raw_meta) + '  ' + names['meta'] + '\n').encode(), gid=worker.ROOT_GID)
+        receipt = {'format': helper['SSD_RECEIPT_FORMAT'], 'operation_id': op,
+                   'intent_sha256': digest(raw_intent), 'backup_id': backup_id, 'metadata_sha256': digest(raw_meta)}
+        raw_receipt = helper['ssd_record_bytes'](receipt)
+        worker.write_private_file(directory / worker.SSD_CHECKPOINT_FILES[1], raw_receipt, gid=worker.ROOT_GID)
+        entry = {'format': 'homecloud-update-bundle-v1', 'candidate': identity, 'previous': old, 'step': 'COMPLETE',
+                 'backup_id': backup_id, 'runtime_sha256': digest(original), 'candidate_runtime_sha256': digest(desired),
+                 'ssd_operation_id': op, 'ssd_checkpoint_sha256': digest(raw_receipt)}
+        bound_intent = {'candidate': identity, 'previous': old, 'upload_contract': self.contract}
+        proof = {'format': 'homecloud-ssd-rollback-v1',
+                 **{k: v for k, v in entry.items() if k not in ('format', 'step')},
+                 'capture_sha256': digest(raw_capture), 'intent_sha256': digest(raw_intent),
+                 'checkpoint_intent_sha256': digest(worker.canonical(bound_intent).encode()),
+                 'metadata_sha256': digest(raw_meta), **self.authority, 'upload_physical': self.physical,
+                 'workspace_inventory_sha256': '6' * 64, 'pending_guard_sha256': '7' * 64}
+        raw_proof = (worker.canonical(proof) + '\n').encode()
+        worker.write_private_file(directory / worker.SSD_ROLLBACK_PROOF, raw_proof, gid=worker.ROOT_GID)
+        entry['ssd_rollback_sha256'] = digest(raw_proof)
+        services = {role: {'container_id': letter * 64, 'image_id': 'sha256:' + 'b' * 64,
+                           'config_hash': 'c' * 64}
+                    for role, letter in [('db', 'a'), ('backend', 'b'), ('frontend', 'c'), ('ingress', 'd')]}
+        terminal = {'format': 'homecloud-ssd-terminal-v1', 'entry': entry, 'project': 'fixture-project',
+                    'services': services, 'marker': capture['marker_identity'], 'upload_contract': self.contract,
+                    'candidate_payload_sha256': digest(candidate_payload), 'proof_sha256': digest(worker.canonical(proof).encode())}
+        worker.write_private_file(worker.ssd_terminal_receipt_path(entry),
+                                  (worker.canonical(terminal) + '\n').encode(), gid=worker.ROOT_GID)
+        worker.write_private_file(worker.ssd_retired_journal_path(entry), worker.canonical(entry).encode(), gid=worker.ROOT_GID)
+        worker.write_private_file(worker.ssd_forward_db_binding_path(entry), worker.ssd_forward_db_binding_bytes(
+            entry, 'fixture-project', [9, 10, *capture['service_identities']['db']], services['db']), gid=worker.ROOT_GID)
+        for role in ('backend', 'frontend', 'ingress'):
+            worker.write_private_file(worker.ssd_forward_role_path(entry, role), worker.ssd_forward_role_bytes(
+                entry, role, 'fixture-project', services[role]), gid=worker.ROOT_GID)
+        if index != 3:
+            status = self.write_receipt(identity=identity, updated=f'2026-12-24T11:00:0{index}+00:00')
+            (self.base / 'status' / 'current.json').rename(self.archive_dir / worker.receipt_archive_name(status))
+        else:
+            self.write_receipt(identity=identity)
+        return entry, directory, stage
+
+    def archive(self):
+        # The Linux production helper uses root euid+file uid together. Fake UID on Mac only;
+        # archived signed bytes and real flock/remove operations stay real.
+        original = worker.load_signed_module
+        with mock.patch.object(worker, 'load_signed_module', wraps=original) as load:
+            def fixture_uid(*a, **k):
+                helper = original(*a, **k)
+                if 'read_ssd_record' in helper:
+                    for name in ('read_ssd_record', 'ssd_capture_intent', 'parse_capture'):
+                        fn = helper[name]
+                        def call(*args, _fn=fn, **kwargs):
+                            with mock.patch('os.geteuid', return_value=os.getuid()):
+                                return _fn(*args, **kwargs)
+                        helper[name] = call
+                return helper
+            load.side_effect = fixture_uid
+            worker.archive(self.deps, ssd_channel='release')
+
+    def assert_kept(self, kit):
+        self.assertTrue(kit[1].is_dir())
+        self.assertTrue((kit[2] / 'previous').is_dir())
+
+    def test_ssd_archive_prunes_two_historical_kits_and_keeps_latest(self):
+        self.archive()
+        for kit in self.kits[:2]:
+            self.assertFalse(kit[1].exists())
+            self.assertFalse(kit[2].exists())
+            self.assertTrue(worker.ssd_terminal_receipt_path(kit[0]).exists())
+            self.assertTrue(worker.ssd_retired_journal_path(kit[0]).exists())
+        self.assert_kept(self.kits[2])
+        self.assertEqual((self.manual / 'keep').read_bytes(), b'manual bytes')
+        self.assertEqual((self.unknown / 'unclaimed').read_bytes(), b'unknown bytes')
+        # Repeated archive must not rehash the current kit when there is no predecessor.
+        with mock.patch.object(worker, 'verify_rollback_artifact', wraps=worker.verify_rollback_artifact) as verify:
+            self.archive()
+        verify.assert_not_called()
+        self.assert_kept(self.kits[2])
+
+    def test_ssd_archive_keeps_old_kits_if_latest_corrupted(self):
+        entry, directory, _ = self.kits[-1]
+        archive = directory / worker.rollback_names(entry['backup_id'])['storage_archive']
+        raw = archive.read_bytes()
+        archive.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        self.archive()
+        for kit in self.kits:
+            self.assert_kept(kit)
+        self.assertFalse((self.base / 'status' / 'current.json').exists())
+
+    def test_ssd_archive_never_prunes_unproven_predecessor_or_beyond_gap(self):
+        entry, directory, _ = self.kits[1]
+        (directory / 'other-backup').write_bytes(b'unregistered')
+        self.archive()
+        for kit in self.kits:
+            self.assert_kept(kit)
+        self.assertEqual((directory / 'other-backup').read_bytes(), b'unregistered')
+
+    def interrupt_cleanup(self):
+        first = self.kits[0][1]
+        quarantine = first.with_name('.prune-' + first.name)
+        rmtree = shutil.rmtree
+        def interrupted(path, *args, **kwargs):
+            if Path(path) == quarantine:
+                (Path(path) / 'capture.json').unlink()
+                raise SystemExit('simulated crash')
+            return rmtree(path, *args, **kwargs)
+        interrupted.avoids_symlink_attacks = True
+        with mock.patch.object(shutil, 'rmtree', interrupted):
+            with self.assertRaises(SystemExit):
+                self.archive()
+        self.assertTrue(quarantine.is_dir())
+        self.assert_kept(self.kits[-1])
+        return quarantine
+
+    def test_ssd_archive_resumes_registered_partial_removal(self):
+        quarantine = self.interrupt_cleanup()
+        self.archive()
+        self.assertFalse(quarantine.exists())
+        for kit in self.kits[:2]:
+            self.assertFalse(kit[1].exists())
+            self.assertFalse(kit[2].exists())
+        self.assert_kept(self.kits[-1])
+
+
+    def test_ssd_archive_refuses_dangling_symlink_in_predecessor(self):
+        _, _, stage = self.kits[1]
+        (stage / 'unknown-backup').symlink_to(self.manual / 'keep')
+        self.archive()
+        for kit in self.kits:
+            self.assert_kept(kit)
+        self.assertEqual((self.manual / 'keep').read_bytes(), b'manual bytes')
+
+    def test_ssd_archive_pending_registry_refuses_modified_file_and_rollback(self):
+        quarantine = self.interrupt_cleanup()
+        entry, _, stage = self.kits[0]
+        artifact = quarantine / worker.rollback_names(entry['backup_id'])['db_dump']
+        raw = artifact.read_bytes()
+        artifact.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])  # Same inode and size.
+        self.archive()
+        self.assertTrue(artifact.exists())
+        self.assertTrue(stage.is_dir())
+        self.assert_kept(self.kits[1])
+        self.install(2)  # Simulate restored installed lock + signed generation.
+        self.archive()
+        self.assertTrue(quarantine.is_dir())
+        self.assert_kept(self.kits[1])
+        self.assert_kept(self.kits[2])
+
+    def test_ssd_archive_pending_registry_refuses_foreign_object_in_other_half(self):
+        quarantine = self.interrupt_cleanup()
+        _, _, stage = self.kits[0]
+        (stage / 'manual-backup').write_bytes(b'keep')
+        self.archive()
+        self.assertTrue(quarantine.is_dir())
+        self.assertEqual((stage / 'manual-backup').read_bytes(), b'keep')
+        self.assert_kept(self.kits[1])
+        self.assert_kept(self.kits[2])
+
+    def test_ssd_archive_pending_registry_refuses_request_and_invalid_registry(self):
+        quarantine = self.interrupt_cleanup()
+        self.write_request(self.kits[2][0]['candidate'])
+        self.archive()
+        self.assertTrue(quarantine.is_dir())
+        (self.base / 'inbox' / 'request.json').unlink()
+        worker.write_private_file(worker.ssd_retention_path(), b'{}', gid=worker.ROOT_GID)
+        self.archive()
+        self.assertTrue(quarantine.is_dir())
+        self.assert_kept(self.kits[1])
+        self.assert_kept(self.kits[2])
+
+
 class H041ImageTests(WorkerCase):
     def setUp(self):
         super().setUp()
