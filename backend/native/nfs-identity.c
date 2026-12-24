@@ -4,7 +4,6 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/magic.h>
-#include <linux/stat.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
