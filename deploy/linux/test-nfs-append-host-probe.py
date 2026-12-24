@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Bounded signed v3 host subprocess contract. No NFS mount on test runner."""
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+spec=importlib.util.spec_from_file_location('preflight',Path(__file__).with_name('preflight.py'))
+p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+SOURCE={'version':3,'kind':'nfs4-appendonly','key':'nas','server':'10.77.0.1','exportPath':'/','filesystemRoot':'/','minor':2,'security':'sys',
+        'rootHandleSha256':'1'*64,'markerHandleSha256':'2'*64,'markerSha256':'3'*64,'stagingHandleSha256':'4'*64,
+        'uploadDirectory':'Входящие','uploadHandleSha256':'5'*64}
+PAIR={'writer':{'mountId':'42','devMajor':'0','devMinor':'54'},'reader':{'mountId':'43','devMajor':'0','devMinor':'54'}}
+
+class AppendProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.lock=Path(self.temp.name)/'external-nfs-probe.lock';self.lock.write_bytes(b'homecloud-nfs-probe-v1\n');self.lock.chmod(0o600)
+        original=os.fstat
+        def root_stat(fd):
+            info=original(fd)
+            return SimpleNamespace(st_mode=stat.S_IFREG|0o600,st_uid=0,st_gid=0,st_nlink=1,st_size=info.st_size,st_dev=info.st_dev,st_ino=info.st_ino)
+        for obj,name,side in ((p,'_ext_open',lambda path,**kw:os.open(path,os.O_RDONLY|os.O_CLOEXEC)),(p.os,'fstat',root_stat)):
+            q=patch.object(obj,name,side_effect=side);q.start();self.addCleanup(q.stop)
+
+    def test_only_fixed_capless_program_and_no_remote_ordinary(self):
+        class Child:
+            returncode=0;stdout=io.BytesIO()
+            def communicate(self,timeout):assert timeout==3.0;return b'NFS_APPEND_PROBE_OK\n',None
+        with patch.object(p.subprocess,'Popen',return_value=Child()) as spawn:
+            p._ext_append_probe(SOURCE,self.lock)
+            args,kw=spawn.call_args
+            self.assertEqual(args[0][:5],['/usr/bin/python3','-I','-S','-B','-c'])
+            self.assertEqual(args[0][-2],p._EXT_APPEND_PROBE_PROGRAM)
+            request=json.loads(args[0][-1])
+            self.assertEqual(request['writerWrapper'],'/mnt/homecloud-external-rw/nas')
+            self.assertEqual(request['readerWrapper'],'/mnt/homecloud-external-append-read/nas')
+            self.assertEqual(request['ipc'],'/run/homecloud-nfs-append/transport')
+            self.assertEqual(request['source'],SOURCE)
+            self.assertIsNone(request['physicalMounts'])
+            self.assertEqual((kw['user'],kw['group'],kw['extra_groups']),(1001,65533,()))
+            self.assertEqual(len(kw['pass_fds']),1)
+            p._ext_append_probe(SOURCE,self.lock,physical_mounts=PAIR)
+            self.assertEqual(json.loads(spawn.call_args.args[0][-1])['physicalMounts'],PAIR)
+    def test_invalid_pair_refuses_before_subprocess(self):
+        with patch.object(p.subprocess,'Popen') as spawn:
+            for pair in ({'writer':PAIR['writer'],'reader':None},
+                         {'writer':PAIR['writer'],'reader':PAIR['writer']},
+                         {'writer':PAIR['writer'],'reader':{**PAIR['reader'],'devMinor':'55'}},
+                         {'writer':{**PAIR['writer'],'mountId':'bad'},'reader':PAIR['reader']}):
+                with self.assertRaises(ValueError):p._ext_append_probe(SOURCE,self.lock,physical_mounts=pair)
+            spawn.assert_not_called()
+    def test_shared_lock_retained_until_actual_hard_child_exit(self):
+        held=[]
+        class Stuck:
+            returncode=None;stdout=io.BytesIO()
+            def communicate(self,timeout):raise subprocess.TimeoutExpired('fixture',timeout)
+            def kill(self):pass
+            def wait(self,*args,**kw):raise AssertionError('must not wait for hard NFS')
+        def launch(argv,**kw):held.append(os.dup(kw['pass_fds'][0]));return Stuck()
+        try:
+            with patch.object(p.subprocess,'Popen',side_effect=launch) as spawn:
+                with self.assertRaisesRegex(ValueError,'deadline'):p._ext_append_probe(SOURCE,self.lock,physical_mounts=PAIR)
+                with self.assertRaisesRegex(ValueError,'busy'):p._ext_append_probe(SOURCE,self.lock)
+                self.assertEqual(spawn.call_count,1)
+        finally:
+            for fd in held:os.close(fd)
+
+class AppendChildScopeTests(unittest.TestCase):
+    def namespace(self):
+        ns={'__name__':'synthetic-host-child'}
+        exec(compile(p._EXT_APPEND_PROBE_PROGRAM.rsplit('try:append_main()',1)[0],'<signed-append-child>','exec'),ns)
+        return ns
+    def test_ordinary_probe_never_opens_export_or_capability(self):
+        import sys
+        ns=self.namespace();ns['check_privilege']=lambda:None
+        paths={'/mnt/homecloud-external-rw/nas':10,'/mnt/homecloud-external-append-read/nas':20}
+        ns['wrapper_fd']=lambda path:paths[path]
+        ns['append_ipc_fd']=lambda path:30
+        ns['wrapper_signature']=lambda fd:(1,fd,0o40755,'19')
+        ns['append_physical_probe']=lambda *args,**kw:self.fail('ordinary must not touch NFS')
+        ns['os']=SimpleNamespace(close=lambda fd:None)
+        req={'writerWrapper':list(paths)[0],'readerWrapper':list(paths)[1],'ipc':'/run/homecloud-nfs-append/transport','source':SOURCE,'physicalMounts':None}
+        with patch.object(sys,'argv',['child',json.dumps(req)]),patch.object(sys,'stdout',io.StringIO()) as out:
+            ns['append_main']();self.assertEqual(out.getvalue(),'NFS_APPEND_PROBE_OK\n')
+    def test_fresh_absolute_wrapper_swap_fails_before_success(self):
+        import sys
+        ns=self.namespace();ns['check_privilege']=lambda:None
+        counts={}
+        def opened(path):
+            counts[path]=counts.get(path,0)+1
+            base=10 if '-rw/' in path else 20
+            return base if counts[path]==1 else base+1
+        ns['wrapper_fd']=opened;ns['append_ipc_fd']=lambda path:30
+        ns['wrapper_signature']=lambda fd:(1,fd,0o40755,'19')
+        ns['append_physical_probe']=lambda *args,**kw:('root','marker','stage','target')
+        ns['os']=SimpleNamespace(close=lambda fd:None)
+        req={'writerWrapper':'/mnt/homecloud-external-rw/nas','readerWrapper':'/mnt/homecloud-external-append-read/nas','ipc':'/run/homecloud-nfs-append/transport','source':SOURCE,'physicalMounts':PAIR}
+        with patch.object(sys,'argv',['child',json.dumps(req)]),patch.object(sys,'stdout',io.StringIO()):
+            with self.assertRaises(ValueError):ns['append_main']()
+
+if __name__=='__main__':unittest.main()

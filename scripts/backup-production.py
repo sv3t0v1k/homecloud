@@ -156,7 +156,9 @@ EXTERNAL_PAYLOAD_HASH = re.compile(r'[a-f0-9]{64}')
 APP_EXTERNAL_REFERENCE_MEMBER = 'external-sources.json'
 APP_EXTERNAL_REFERENCE_FORMAT = 'homecloud-app-external-references-v1'
 APP_NFS_REFERENCE_FORMAT = 'homecloud-app-external-references-v2'
+APP_NFS_APPEND_REFERENCE_FORMAT = 'homecloud-app-external-references-v3'
 NFS_REFERENCE_FIELDS = frozenset(('nfs_authority_sha256','nfs_sources'))
+NFS_APPEND_REFERENCE_FIELDS = NFS_REFERENCE_FIELDS | {'nfs_append_sources'}
 APP_EXTERNAL_REFERENCE_MAX = 128 * 1024
 APP_EXTERNAL_CIPHER_MAX = (1 << 63) - 1
 
@@ -164,9 +166,12 @@ APP_EXTERNAL_CIPHER_MAX = (1 << 63) - 1
 def application_reference_bytes(reference):
     """Canonical evidence only; never derive paths or target authority from it."""
     fields = {'format', 'generation', 'project', 'sources'}
-    nfs = type(reference) is dict and reference.get('format') == APP_NFS_REFERENCE_FORMAT
-    if (type(reference) is not dict or set(reference) != (fields | NFS_REFERENCE_FIELDS if nfs else fields)
-            or reference['format'] != (APP_NFS_REFERENCE_FORMAT if nfs else APP_EXTERNAL_REFERENCE_FORMAT)
+    fmt=reference.get('format') if type(reference) is dict else None
+    append=fmt==APP_NFS_APPEND_REFERENCE_FORMAT
+    nfs=append or fmt==APP_NFS_REFERENCE_FORMAT
+    expected_fields=fields|NFS_APPEND_REFERENCE_FIELDS if append else fields|NFS_REFERENCE_FIELDS if nfs else fields
+    if (type(reference) is not dict or set(reference)!=expected_fields
+            or fmt not in (APP_EXTERNAL_REFERENCE_FORMAT,APP_NFS_REFERENCE_FORMAT,APP_NFS_APPEND_REFERENCE_FORMAT)
             or type(reference['generation']) is not str or not NAME.fullmatch(reference['generation'])
             or type(reference['project']) is not str
             or not re.fullmatch(r'[a-z][a-z0-9-]{1,30}', reference['project'])
@@ -188,7 +193,7 @@ def application_reference_bytes(reference):
         rows = reference['nfs_sources']
         authority = reference['nfs_authority_sha256']
         if (type(authority) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(authority)
-                or type(rows) is not list or not 1 <= len(rows) <= 16
+                or type(rows) is not list or not (0 if append else 1) <= len(rows) <= 16
                 or len(rows)+len(reference['sources']) > 16):
             raise ValueError('invalid application NFS references')
         previous = ''
@@ -202,6 +207,18 @@ def application_reference_bytes(reference):
                     or row['contents'] != 'reference-only'):
                 raise ValueError('invalid application NFS reference evidence')
             previous = row['source_key']
+    if append:
+        rows=reference['nfs_append_sources']
+        reserved={row['source_key'] for row in reference['sources']+reference['nfs_sources']}
+        if (type(rows) is not list or len(rows)!=1 or len(reserved)+1>16):
+            raise ValueError('invalid application NFS append references')
+        row=rows[0]
+        if (type(row) is not dict or set(row)!={'source_key','source_identity','contents'}
+                or type(row['source_key']) is not str or not EXTERNAL_PAYLOAD_KEY.fullmatch(row['source_key'])
+                or row['source_key'] in reserved or type(row['source_identity']) is not str
+                or not re.fullmatch(r'nfs-append-v1:[a-f0-9]{64}',row['source_identity'])
+                or row['contents']!='reference-only'):
+            raise ValueError('invalid application NFS append reference evidence')
     raw = json.dumps(reference, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
     if len(raw) > APP_EXTERNAL_REFERENCE_MAX:
         raise ValueError('application external references too large')
@@ -209,6 +226,8 @@ def application_reference_bytes(reference):
 
 
 def ordinary_reference_nfs(reference):
+    if reference.get('format')==APP_NFS_APPEND_REFERENCE_FORMAT:
+        return {field:reference[field] for field in NFS_APPEND_REFERENCE_FIELDS}
     return ({field:reference[field] for field in NFS_REFERENCE_FIELDS}
             if reference.get('format') == APP_NFS_REFERENCE_FORMAT else None)
 
@@ -220,8 +239,11 @@ def ordinary_nfs_expectations(approved):
 
 def ordinary_nfs_result(reference):
     evidence = ordinary_reference_nfs(reference)
-    return ({'reference_only_nfs_sources':len(evidence['nfs_sources']),'nfs_contents_included':False}
-            if evidence is not None else {})
+    if evidence is None:return {}
+    result={'reference_only_nfs_sources':len(evidence['nfs_sources']),'nfs_contents_included':False}
+    if 'nfs_append_sources' in evidence:
+        result.update(reference_only_nfs_append_sources=len(evidence['nfs_append_sources']),nfs_append_contents_included=False)
+    return result
 
 
 def app_legacy_names(names, *, exact_generation):
@@ -2488,7 +2510,7 @@ def run_ordinary_application_backup(environment):
     storage.qualified_state_path(receipt_directory)
     generation = 'hc_' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:16]
     nfs = approved['plan'].get('manual_nfs_reference')
-    ref = {'format':APP_NFS_REFERENCE_FORMAT if nfs is not None else APP_EXTERNAL_REFERENCE_FORMAT,
+    ref = {'format':APP_NFS_APPEND_REFERENCE_FORMAT if nfs is not None and 'nfs_append_sources' in nfs else APP_NFS_REFERENCE_FORMAT if nfs is not None else APP_EXTERNAL_REFERENCE_FORMAT,
            'generation':generation,'project':runtime['COMPOSE_PROJECT_NAME'],'sources':links,
            **(nfs or {})}
     application_reference_bytes(ref)

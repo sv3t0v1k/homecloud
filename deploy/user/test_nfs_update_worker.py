@@ -53,6 +53,14 @@ class NfsSignedAuthorityTests(unittest.TestCase):
         self.preflight['qualify_external_sources']=self.combined
         self.overlay.write_bytes(b'old overlay')
         with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+    def test_unwired_append_active_profile_or_activation_fail_closed(self):
+        for name in ('external-libraries-nfs-append.json','external-libraries-nfs-append.activation.json'):
+            path=self.root/name;path.write_bytes(b'v3')
+            try:
+                with self.assertRaisesRegex(w.Refusal,'append'):
+                    w.qualified_external_compose(self.config,{})
+                self.legacy.assert_not_called();self.combined.assert_not_called()
+            finally:path.unlink()
     def test_prospective_enrollment_uses_pending_and_pending_journal_fences_other_modes(self):
         self.pending.write_bytes(NFS_RAW);self.journal.write_bytes(b'activation')
         with self.assertRaisesRegex(w.Refusal,'NFS activation'):w.qualified_external_compose(self.config,{})

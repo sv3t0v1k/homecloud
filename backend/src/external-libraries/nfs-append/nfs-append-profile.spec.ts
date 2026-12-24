@@ -2,6 +2,7 @@ import { parseNfsReadOnlyProfile } from "../nfs/nfs-profile";
 import {
   parseNfsAppendProfile,
   verifyNfsAppendWriterMount,
+  verifyNfsAppendReaderMount,
 } from "./nfs-append-profile";
 
 const testProfile = {
@@ -97,5 +98,30 @@ describe("isolated NFS append profile", () => {
         "42",
       ),
     ).toThrow();
+  });
+  it("verifies separate physical read-only mount while RW NFS superblock remains unchanged", () => {
+    const p = parseNfsAppendProfile(testProfile);
+    expect(p.readRoot).toBe("/external-libraries-append/nas/export");
+    const reader = mount
+      .replace(root, p.readRoot)
+      .replace("rw,nosuid", "ro,nosuid")
+      .replace("42 19", "43 19");
+    expect(verifyNfsAppendReaderMount(p, reader, "43")).toEqual({
+      mountId: "43",
+      devMajor: "0",
+      devMinor: "54",
+    });
+    expect(() =>
+      verifyNfsAppendReaderMount(
+        p,
+        reader.replace("ro,nosuid", "rw,nosuid"),
+        "43",
+      ),
+    ).toThrow();
+    expect(() =>
+      verifyNfsAppendReaderMount(p, reader.replace("rw,hard", "ro,hard"), "43"),
+    ).toThrow();
+    expect(() => verifyNfsAppendReaderMount(p, mount, "42")).toThrow();
+    expect(() => verifyNfsAppendWriterMount(p, reader, "43")).toThrow();
   });
 });

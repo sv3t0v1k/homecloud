@@ -62,7 +62,12 @@ describe("append publication intent, yet no filesystem or database side effects"
     const tampered = JSON.parse(JSON.stringify(i));
     tampered.prepared.reservation.finalName = "other.txt";
     expect(() => parseAppendPublishIntent(profile, tampered)).toThrow();
-    const { root: _root, identity: _identity, ...raw } = profile;
+    const {
+      root: _root,
+      identity: _identity,
+      readRoot: _readRoot,
+      ...raw
+    } = profile;
     expect(() =>
       parseAppendPublishIntent(
         parseNfsAppendProfile({ ...raw, uploadHandleSha256: "8".repeat(64) }),
