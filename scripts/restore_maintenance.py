@@ -1367,7 +1367,7 @@ def finish_ordinary_restore_data(window,approved,*,verify_current_database):
     confirm()
 
 
-def finish_ordinary_restore_activation(snapshot,state,lock,operation_fd,token,approved,*,confirm_archive):
+def finish_ordinary_restore_activation(snapshot,state,lock,operation_fd,token,approved,*,confirm_archive,before_restart=None):
     """Restart only the original signed service set after durable reconciliation."""
     confirm_archive()
     receipt = verify_ordinary_restore_inhibition(snapshot,state,lock,operation_fd,token,approved)
@@ -1381,6 +1381,9 @@ def finish_ordinary_restore_activation(snapshot,state,lock,operation_fd,token,ap
         external_roots=tuple(Path(storage.clean_path(path)) for path in plan["manual_external_paths"]),
         **storage.ordinary_reference_writer_scope(plan),
     )
+    if before_restart is not None:
+        require(callable(before_restart),"Invalid NFS append restart handoff")
+        before_restart()
     receipt["phase"] = "READY"
     write_receipt(state,receipt)
     try:
@@ -1405,11 +1408,12 @@ def ordinary_restore_writer_window(environment,approved,*,generation,archive_sha
     The caller must positively reconcile the data and access state under
     this scope. Returning from a partial operation never enables writers.
     """
-    from recovery_config import ordinary_recovery_commands
+    from recovery_config import ordinary_recovery_commands,verify_ordinary_append_retired
     from restore_storage import external_mount_id
 
     require(callable(drain_handoff) and callable(confirm_archive),"Ordinary restore admission incomplete")
     confirm_archive()
+    append='nfs_append_sources' in approved.get('plan',{}).get('manual_nfs_reference',{})
     with ordinary_recovery_commands(environment,approved,action="restore",generation=generation):
         with ordinary_restore_authority(environment,approved,generation=generation,archive_sha256=archive_sha256):
             storage.backup_local_daemon()
@@ -1434,6 +1438,7 @@ def ordinary_restore_writer_window(environment,approved,*,generation,archive_sha
                 storage.check_ordinary_backup_pending(snapshot,approved,environment)
 
                 def inhibited():
+                    if append:verify_ordinary_append_retired(environment,approved)
                     return verify_ordinary_restore_inhibition(snapshot,state,lock,operation_fd,token,approved)
 
                 marker = state / storage.MAINTENANCE_MARKER
@@ -1472,8 +1477,12 @@ def ordinary_restore_writer_window(environment,approved,*,generation,archive_sha
             # Startup acquires storage/SSD locks independently. Release the
             # old writer locks only after RECONCILED; the durable inhibit and
             # BOTH inherited operation locks still protect the transition.
+            def restart_append():
+                storage.check_ordinary_backup_pending(snapshot,approved,environment)
+                signed_drain('before-restart')
             finish_ordinary_restore_activation(
                 snapshot,state,lock,operation_fd,token,approved,confirm_archive=confirm_archive,
+                **({'before_restart':restart_append} if append else {}),
             )
 
 
