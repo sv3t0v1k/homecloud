@@ -111,18 +111,27 @@ integration(
       publishPermit = true;
       authCount = 0;
       stageCount = 0;
-      repo = new AppendOperationRepository(db, undefined, async (m) => {
-        expect(m.queryRunner?.isTransactionActive).toBe(true);
-        stageCount++;
-        return stagePermit;
-      }, async () => true);
-      service = new NfsAppendWriteService(repo, async (m) => {
-        expect(m.queryRunner?.isTransactionActive).toBe(true);
-        authCount++;
-        return publishPermit
-          ? { authorizationId: randomUUID(), accessRevision: "11" }
-          : null;
-      });
+      repo = new AppendOperationRepository(
+        db,
+        undefined,
+        async (m) => {
+          expect(m.queryRunner?.isTransactionActive).toBe(true);
+          stageCount++;
+          return stagePermit;
+        },
+        async () => true,
+      );
+      service = new NfsAppendWriteService(
+        repo,
+        async (m) => {
+          expect(m.queryRunner?.isTransactionActive).toBe(true);
+          authCount++;
+          return publishPermit
+            ? { authorizationId: randomUUID(), accessRevision: "11" }
+            : null;
+        },
+        async () => {},
+      );
     });
     afterAll(async () => {
       jest.restoreAllMocks();

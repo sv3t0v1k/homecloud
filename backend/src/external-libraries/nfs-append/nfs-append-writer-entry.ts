@@ -1,4 +1,6 @@
-import { chmod, lstat } from "node:fs/promises";
+import { chmod, lstat, open } from "node:fs/promises";
+import { constants as C } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { NFS_APPEND_UID, NFS_APPEND_GID } from "./nfs-append-profile";
 import {
@@ -31,6 +33,39 @@ async function main() {
     file: process.execPath,
     args: [join(__dirname, "nfs-append-child-entry.js")],
   });
+  // Exclusive local receipt, stable for this generation and retained after
+  // exit. Host binds it to actual signed container and retires it, never writer.
+  const sourceIds = [...sources.keys()];
+  check(sourceIds.length === 1);
+  const host = hostname();
+  check(/^[0-9a-f]{12}$/.test(host));
+  const generation = await open(
+    "/run/homecloud-nfs-append/generation.json",
+    C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    await generation.writeFile(
+      JSON.stringify({
+        format: "homecloud-nfs-append-writer-v1",
+        generationId: s.writerGeneration,
+        sourceIdentity: sourceIds[0],
+        containerHostname: host,
+      }) + "\n",
+    );
+    await generation.sync();
+  } finally {
+    await generation.close();
+  }
+  const directory = await open(
+    "/run/homecloud-nfs-append",
+    C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW,
+  );
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
   s.once("error", () => {
     process.exitCode = 1;
   });

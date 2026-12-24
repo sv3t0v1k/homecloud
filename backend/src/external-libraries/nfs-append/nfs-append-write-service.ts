@@ -1,3 +1,4 @@
+import { assertActiveNfsAppendGeneration } from "./nfs-append-generation-registry";
 import type { Readable } from "node:stream";
 import {
   AppendOperationRepository,
@@ -20,6 +21,7 @@ export class NfsAppendWriteService {
   constructor(
     private readonly operations: AppendOperationRepository,
     private readonly authorize: AppendAuthorize,
+    private readonly activeGeneration = assertActiveNfsAppendGeneration,
   ) {}
   private async step(
     p: NfsAppendSource,
@@ -36,6 +38,7 @@ export class NfsAppendWriteService {
       action,
     });
     try {
+      await this.activeGeneration(p, ch.generationId);
       const row =
         action === "link"
           ? await this.operations.claimPublish(

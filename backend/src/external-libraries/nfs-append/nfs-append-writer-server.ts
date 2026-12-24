@@ -189,5 +189,5 @@ export function createWriterServer(
     },
   );
   server.maxConnections = 64;
-  return server;
+  return Object.assign(server, { writerGeneration: supervisor.generationId });
 }
