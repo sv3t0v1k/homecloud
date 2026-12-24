@@ -336,7 +336,9 @@ networks:
         return root,intent
 
     def test_nfs_and_site_edge_recovery_fences_cannot_bypass_each_other(self):
+        real_guard=worker.assert_no_foreign_operation
         root,intent=self.setup_intent()
+        self.stack.enter_context(mock.patch.object(worker,'assert_no_foreign_operation',real_guard))
         worker.assert_no_foreign_operation(site_edge_receipt=intent)
         nfs=root/worker.EXTERNAL_NFS_ACTIVATION_NAME
         nfs.symlink_to(root/'absent')
