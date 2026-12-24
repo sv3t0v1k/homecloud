@@ -1409,7 +1409,9 @@ export function UploadQueueProvider({ ownerId, children }: { ownerId: number; ch
   const [discoveryError, setDiscoveryError] = useState(false)
   useEffect(() => {
     void queue.discover().catch(() => setDiscoveryError(true))
-    return () => queue.dispose()
+    const online = () => queue.reconnect()
+    window.addEventListener('online', online)
+    return () => { window.removeEventListener('online', online); queue.dispose() }
   }, [queue])
   return <DirectoryMotionContext.Provider value={motionHistory}>
     <UploadQueueContext.Provider value={queue}>{discoveryError ? <p className="inline-alert" role="alert">Не удалось проверить незавершённые загрузки. <button className="text-link" onClick={() => { void queue.discover().then(() => setDiscoveryError(false)).catch(() => setDiscoveryError(true)) }} type="button">Проверить снова</button></p> : null}{children}<WorkspaceDockItem><UploadManager queue={queue} /></WorkspaceDockItem></UploadQueueContext.Provider>
@@ -1482,7 +1484,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const saving = items.filter((item) => item.state === 'completing').length
   const completed = items.filter((item) => item.state === 'completed').length
   const cancelled = items.filter((item) => item.state === 'cancelled').length
-  const problems = items.filter((item) => item.state === 'error' || item.needsFile || item.state === 'paused').length
+  const problems = items.filter((item) => item.state === 'error' || item.state === 'unavailable' || item.needsFile || item.state === 'paused').length
   const pending = items.length - uploading.length - saving - completed - cancelled - problems
   const retryable = items.filter(item => item.state === 'error' && item.canRetry && !item.cancellationPending).length
   const phases = [
@@ -1546,6 +1548,7 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     </button>
     <span className="sr-only" role="status">{phases}</span>
     <div id="upload-list" hidden={collapsed}>
+      {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="muted">После закрытия вкладки выберите исходный файл или папку в том же разделе. Уже принятые части не отправятся повторно.</p> : null}
       <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
       {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
       {completed + cancelled > 0 ? (
@@ -1584,8 +1587,8 @@ function useUploadDestinations(items: readonly UploadQueueItem[]) {
 
 function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
   const canPause = ['queued', 'preparing', 'hashing', 'uploading', 'retrying', 'waiting-hdd'].includes(item.state)
-  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile && !item.cancellationPending
-  const canCancel = !['completed', 'cancelled', 'cancelling', 'completing'].includes(item.state)
+  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource
+  const canCancel = !['completed', 'cancelled', 'cancelling', 'completing', 'unavailable'].includes(item.state)
   const [reselectionError, setReselectionError] = useState<string | null>(null)
   const speedTrackerRef = useRef<UploadSpeedTracker | null>(null)
   if (speedTrackerRef.current === null) speedTrackerRef.current = new UploadSpeedTracker()
@@ -1608,7 +1611,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
     : item.state === 'completing' ? 'Сохраняется'
     : item.state === 'retrying' && item.retryReason === 'network' ? 'Ждём сеть'
     : item.state === 'retrying' && item.retryReason === 'server' ? 'Ждём сервер'
-    : completed ? 'Готово' : uploadStateLabels[item.state]
+    : completed ? 'Готово' : item.canFinishWithoutSource && item.needsFile ? 'Все части переданы' : uploadStateLabels[item.state]
   const percent = item.state === 'hashing'
     ? item.hashPercent
     : item.percent
@@ -1675,7 +1678,9 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
     <div className="state-actions">
       {canPause ? <button aria-label={`Пауза: ${item.name}`} className="button button--ghost" onClick={() => queue.pause(item.id)} type="button">Пауза</button> : null}
       {canResume ? <button aria-label={`Продолжить: ${item.name}`} className="button button--ghost" onClick={() => queue.resume(item.id)} type="button">{item.state === 'error' && !item.uploadId ? 'Повторить загрузку' : 'Продолжить'}</button> : null}
-      {item.needsFile && !item.cancellationPending ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
+      {item.state === 'unavailable' ? <button className="button button--ghost" onClick={() => queue.forgetUnavailable(item.id)} type="button">Убрать из списка</button> : null}
+      {item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? <button aria-label={`Завершить сохранение: ${item.name}`} className="button button--ghost" onClick={() => queue.resume(item.id)} type="button">Завершить сохранение</button> : null}
+      {item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
       {canCancel ? <button aria-label={`Отменить загрузку: ${item.name}`} className="button button--ghost" onClick={() => queue.cancel(item.id)} type="button">Отменить загрузку</button> : null}
     </div>
   </li>

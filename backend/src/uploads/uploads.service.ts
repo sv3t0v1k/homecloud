@@ -1366,7 +1366,12 @@ export class UploadsService {
       if (session.workspaceId === SSD_UPLOAD_WORKSPACE_ID) await this.ssdUploads?.getUploadSession(userId, session.uploadId);
       else await this.resolveSessionWorkspace(session);
     }
-    return visible.map((session) => this.toSessionMetadata(session));
+    // Только список собственных сессий: позволяет сверить исходник после потери локальной записи.
+    // Общий ответ toSessionMetadata, включая гостевые ссылки, остаётся без хеша исходного файла.
+    return visible.map((session) => ({
+      ...this.toSessionMetadata(session),
+      ...(session.expectedSha256 && /^[a-f0-9]{64}$/.test(session.expectedSha256) ? { expectedSha256: session.expectedSha256 } : {}),
+    }));
   }
 
   async cleanupExpiredSessions(): Promise<number> {

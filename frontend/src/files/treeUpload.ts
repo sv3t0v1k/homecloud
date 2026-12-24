@@ -57,6 +57,7 @@ export async function enqueueTree(entries: TreeEntry[], queue: UploadQueue, pare
 
     const parents = new Map<string, number | undefined>([['', parentId]])
     let changed = false
+    let selectionError: unknown
     try {
       verifyCurrent()
       if (!alive()) return
@@ -156,10 +157,12 @@ export async function enqueueTree(entries: TreeEntry[], queue: UploadQueue, pare
               } catch { /* Expired or corrupt ledger is not rewritten. */ }
             })
           } else {
-            queue.enqueue([file], target, true, paths.get(target))
+            try { await queue.addOwnerFile(file, target, paths.get(target)) }
+            catch (error) { selectionError ??= error } // Независимые файлы пачки всё равно попадут в очередь.
           }
         }
       }
+      if (selectionError) throw selectionError
     } finally {
       if (digest) active.delete(digest)
       if (changed && alive()) onFolder()

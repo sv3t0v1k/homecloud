@@ -656,6 +656,194 @@ describe('UploadQueue', () => {
     expect(window.localStorage.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
   })
 
+  it('ordinary picker after reopening uses the old owner session and never sends confirmed parts again', async () => {
+    const server = fixture(), gate = deferred(), saved = window.localStorage
+    server.onChunk = async (_, n) => { if (n === 1) await gate.promise }
+    const first = queue(saved)
+    const [id] = first.enqueue([file()], 11)
+    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0, 1]))
+    first.dispose(); gate.resolve()
+    await vi.waitFor(() => expect(state(first, id).committedBytes).toBe(6))
+    const restored = queue(saved)
+    const otherOwner = new UploadQueue(77, saved); queues.push(otherOwner)
+    expect(otherOwner.getSnapshot()).toEqual([])
+    await expect(restored.addOwnerFile(new File([new Uint8Array(10).fill(85)], 'artifact.bin'), 11)).rejects.toThrow('отличается')
+    expect(server.creates()).toBe(1)
+    const same = file()
+    const picks = await Promise.all([restored.addOwnerFile(same, 11), restored.addOwnerFile(same, 11)])
+    expect(picks).toEqual([id, id])
+    await vi.waitFor(() => expect(state(restored, id).state).toBe('completed'))
+    expect(server.creates()).toBe(1)
+    expect(server.chunkIndexes()).toEqual([0, 1, 2, 3])
+    expect(saved.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
+  })
+
+  it('waits for owner discovery and will not select an unverified server-only namesake by name and size', async () => {
+    const server = fixture(), gate = deferred()
+    server.sessions.set('found', { uploadId: 'found', filename: 'artifact.bin', totalSize: 10, chunkSize: 3,
+      totalChunks: 4, uploadedSize: 0, parentId: 8, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] })
+    server.onDiscovery = () => gate.promise
+    const q = queue(), discovery = q.discover(), picked = q.addOwnerFile(file(), 8)
+    expect(server.creates()).toBe(0)
+    gate.resolve(); await discovery
+    await expect(picked).rejects.toThrow(/строке/)
+    expect(server.creates()).toBe(0)
+    const differentFolder = await q.addOwnerFile(file(), 9)
+    await vi.waitFor(() => expect(state(q, differentFolder!).state).toBe('completed'))
+    expect(server.creates()).toBe(1)
+  })
+
+  it.each([true, false])('after reopening, finish without a file only after authoritative manifest check (all=%s)', async (all) => {
+    const server = fixture(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3, uploadId: 'existing', committedBytes: 3 }]))
+    server.sessions.set('existing', { uploadId: 'existing', filename: 'artifact.bin', totalSize: 3, chunkSize: 3,
+      totalChunks: 1, uploadedSize: all ? 3 : 0, status: 'uploading', expiresAt: '2030-01-01T00:00:00Z',
+      chunks: all ? [{ chunkIndex: 0, byteSize: 3, sha256: await hash(Uint8Array.from([0, 1, 2]).buffer) }] : [] })
+    const q = queue(saved)
+    expect(state(q, 'old').canFinishWithoutSource).toBe(true)
+    q.resume('old')
+    await vi.waitFor(() => expect(state(q, 'old')).toMatchObject(all
+      ? { state: 'completed', committedBytes: 3 } : { state: 'needs-file', committedBytes: 0, needsFile: true }))
+    expect(server.calls.filter(c => c.url?.endsWith('/complete'))).toHaveLength(all ? 1 : 0)
+    expect(server.chunkIndexes()).toEqual([])
+    expect(server.creates()).toBe(0)
+  })
+
+  it('large legacy namesakes require explicit source selection, and switching users during discovery never enqueues bytes', async () => {
+    const server = fixture(), gate = deferred(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'legacy', name: 'large.bin', size: 130000,
+      uploadId: 'old', committedBytes: 10, fingerprint: 'a'.repeat(64) }]))
+    const q = queue(saved)
+    await expect(q.addOwnerFile(file('large.bin', 130000))).rejects.toThrow('нужной строке')
+    expect(server.creates()).toBe(0)
+    server.onDiscovery = () => gate.promise
+    const list = q.discover(), picked = q.addOwnerFile(file('other.txt'))
+    q.dispose(); gate.resolve(); await list
+    expect(await picked).toBeUndefined()
+    expect(new UploadQueue(77, saved).getSnapshot()).toEqual([])
+    expect(server.creates()).toBe(0)
+  })
+
+  it('isolates upload metadata by configured API server and owner, including private deployments sharing a UI origin', () => {
+    const saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'my-file', name: 'local.txt', size: 5, uploadId: 'old', committedBytes: 2 }]))
+    vi.stubEnv('VITE_API_URL', 'https://other.invalid/api/v1')
+    try {
+      expect(queue(saved).getSnapshot()).toEqual([])
+      const scope = '.server.' + encodeURIComponent('https://other.invalid/api/v1')
+      saved.setItem('homecloud.uploads.v1' + scope + '.owner.42', JSON.stringify([{ id: 'remote-file', name: 'remote.txt', size: 5, uploadId: 'old', committedBytes: 2 }]))
+      expect(queue(saved).getSnapshot().map(item => item.name)).toEqual(['remote.txt'])
+      vi.stubEnv('VITE_API_URL', '/api/v1')
+      expect(queue(saved).getSnapshot().map(item => item.name)).toEqual(['local.txt'])
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('does not open a second admission when the normal picker follows an explicit source choice', async () => {
+    const server = fixture(), gate = deferred(), q = queue()
+    server.sessions.set('resume', { uploadId: 'resume', filename: 'artifact.bin', totalSize: 10, chunkSize: 3,
+      totalChunks: 4, uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] })
+    await q.discover()
+    server.onChunk = async () => gate.promise
+    await q.reselect('server-resume', file())
+    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0]))
+    try {
+      await expect(q.addOwnerFile(file())).rejects.toThrow('уже докачивается')
+      expect(server.creates()).toBe(0)
+    } finally { gate.resolve() }
+    await vi.waitFor(() => expect(state(q, 'server-resume').state).toBe('completed'))
+  })
+
+  it('does not readmit a restored file while source-free completion is awaiting the disk', async () => {
+    const server = fixture(), gate = deferred(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3,
+      uploadId: 'old', committedBytes: 3, fingerprint: await hash(Uint8Array.from([0, 1, 2]).buffer) }]))
+    server.sessions.set('old', { uploadId: 'old', filename: 'artifact.bin', totalSize: 3, chunkSize: 3,
+      totalChunks: 1, uploadedSize: 3, status: 'uploading', expiresAt: '2030-01-01T00:00:00Z',
+      chunks: [{ chunkIndex: 0, byteSize: 3, sha256: await hash(Uint8Array.from([0, 1, 2]).buffer) }] })
+    server.onComplete = () => gate.promise
+    const q = queue(saved)
+    q.resume('old')
+    await vi.waitFor(() => expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(1))
+    try {
+      await expect(q.addOwnerFile(file('artifact.bin', 3))).rejects.toThrow('уже докачивается')
+      expect(server.creates()).toBe(0)
+    } finally { gate.resolve() }
+    await vi.waitFor(() => expect(state(q, 'old').state).toBe('completed'))
+    expect(server.creates()).toBe(0)
+    expect(server.chunkIndexes()).toEqual([])
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(1)
+  })
+
+  it('does not silently create an unmatched upload when the discovery list reached its server limit', async () => {
+    const server = fixture(), q = queue()
+    for (let i = 0; i < 200; i++) {
+      const uploadId = 'prior-' + i
+      server.sessions.set(uploadId, { uploadId, filename: 'prior-' + i + '.bin', totalSize: 10, chunkSize: 3,
+        totalChunks: 4, uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] })
+    }
+    await q.discover()
+    await expect(q.addOwnerFile(file('not-in-list.bin'))).rejects.toThrow('200')
+    expect(server.creates()).toBe(0)
+    // The operator completed or cancelled another session; on retry the actual
+    // owner list is no longer bounded and a real new upload is possible.
+    server.sessions.delete('prior-199')
+    const id = await q.addOwnerFile(file('not-in-list.bin'))
+    await vi.waitFor(() => expect(state(q, id!).state).toBe('completed'))
+    expect(server.creates()).toBe(1)
+  })
+
+  it('reflected final part acknowledged while the tab was closed needs neither the old file nor a new admission', async () => {
+    const server = fixture(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3, uploadId: 'old', committedBytes: 0 }]))
+    server.sessions.set('old', { uploadId: 'old', filename: 'artifact.bin', totalSize: 3, chunkSize: 3, totalChunks: 1,
+      uploadedSize: 3, status: 'uploading', expiresAt: '2030-01-01T00:00:00Z',
+      chunks: [{ chunkIndex: 0, byteSize: 3, sha256: await hash(Uint8Array.from([0, 1, 2]).buffer) }] })
+    const q = queue(saved); await q.discover()
+    expect(state(q, 'old').canFinishWithoutSource).toBe(true)
+    q.resume('old')
+    await vi.waitFor(() => expect(state(q, 'old').state).toBe('completed'))
+    expect(server.creates()).toBe(0)
+    expect(server.chunkIndexes()).toEqual([])
+  })
+
+  it.each([404, 410, 400])('an unavailable session cannot implicitly create a new upload or promise saved progress (%s)', async (status) => {
+    const server = fixture(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3, uploadId: 'missing', committedBytes: 3 }]))
+    server.onDetail = async () => { throw new ApiError(status === 400 ? 'Upload session expired' : 'Missing upload', 'validation', status) }
+    const q = queue(saved); q.resume('old')
+    await vi.waitFor(() => expect(state(q, 'old').state).toBe('unavailable'))
+    expect(state(q, 'old').error).not.toContain('Прогресс сохранён')
+    expect(saved.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
+    q.forgetUnavailable('old'); expect(q.getSnapshot()).toEqual([])
+    expect(server.creates()).toBe(0)
+  })
+
+  it('expired cancellation after reopening can be forgotten without claiming a successful delete', async () => {
+    const server = fixture(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3,
+      uploadId: 'old', committedBytes: 0, cancellationPending: true }]))
+    server.onDelete = async () => { throw new ApiError('Missing upload', 'unknown', 404) }
+    server.onDetail = async () => { throw new ApiError('Missing upload', 'unknown', 404) }
+    const q = queue(saved); q.cancel('old')
+    await vi.waitFor(() => expect(state(q, 'old')).toMatchObject({ state: 'unavailable', cancellationPending: false }))
+    q.dispose(); expect(saved.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
+    expect(server.creates()).toBe(0)
+  })
+
+  it('reconnect resumes only recoverable network errors and never reopens an explicit pause', async () => {
+    const server = fixture(), q = queue()
+    let offline = true
+    server.onChunk = async () => { if (offline) throw new ApiError('offline', 'network') }
+    const [active] = q.enqueue([file('active.bin', 3)])
+    const [manual] = q.enqueue([file('manual.bin', 3)], undefined, false)
+    q.pause(manual)
+    await vi.waitFor(() => expect(state(q, active).state).toBe('error'), { timeout: 2500 })
+    offline = false; q.reconnect()
+    await vi.waitFor(() => expect(state(q, active).state).toBe('completed'), { timeout: 3500 })
+    expect(state(q, manual).state).toBe('paused')
+    expect(server.creates()).toBe(1)
+  })
+
   it('discovered sessions validate EVERY committed hash even without a saved fingerprint', async () => {
     const server = fixture()
     const expectedHash = await hash(Uint8Array.from([7, 8, 9]).buffer)

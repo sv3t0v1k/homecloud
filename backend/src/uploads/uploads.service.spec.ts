@@ -315,8 +315,10 @@ describe("UploadsService - Post-Review Fixes", () => {
       expect(JSON.stringify(result)).not.toContain("/private");
     });
     it("lists bounded active nonexpired safe metadata", async () => {
-      mockUploadSessionRepository.find.mockResolvedValue([session()]);
+      mockUploadSessionRepository.find.mockResolvedValue([{ ...session(), expectedSha256: "e".repeat(64) }]);
       const result = await service.listUploadSessions(1);
+      expect(result[0]).toHaveProperty("expectedSha256", "e".repeat(64));
+      expect(service.toSessionMetadata({ ...session(), expectedSha256: "e".repeat(64) } as never)).not.toHaveProperty("expectedSha256");
       expect(result[0].status).toBe("uploading");
       expect(result[0]).not.toHaveProperty("tempPath");
       expect(mockUploadSessionRepository.find.mock.calls[0][0]).toMatchObject({ where: { userId: 1, origin: "owner" }, take: 200 });

@@ -1329,7 +1329,10 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "UploadAdmissionSettings1792833000000");
+        assert.equal(row.name, "NativeDownloadContinuation1792833100000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [admission] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(admission.name, "UploadAdmissionSettings1792833000000");
         await db.undoLastMigration({ transaction: "all" });
         const [owner] = await db.query("SELECT name, to_regclass($$upload_admission_settings$$) AS settings FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(owner.name, "OwnerAdmissionReceipts1792832900000");
