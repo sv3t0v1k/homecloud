@@ -1325,5 +1325,33 @@ class UploadWriterFenceTests(unittest.TestCase):
                 storage.verify_backup_writers(self.snapshot, upload_root=self.root)
 
 
+class SiteEdgeWriterBarrierTests(unittest.TestCase):
+    def test_signed_recovery_stop_closes_before_any_compose_mutation(self):
+        import recovery_config as config
+        events=[]
+        with patch.object(storage,'compose_command',side_effect=lambda:['docker','compose']), \
+                patch.object(config,'close_signed_active_site_edge_for_recovery',side_effect=lambda *_:events.append('close')), \
+                patch.object(storage.subprocess,'run',side_effect=lambda *a,**kw:(events.append('stop') or subprocess.CompletedProcess(a,0))):
+            storage.release_compose('stop','--timeout','60','ingress','backend')
+            self.assertEqual(events,['close','stop'])
+        with patch.object(storage,'compose_command',return_value=['docker','compose']), \
+                patch.object(config,'close_signed_active_site_edge_for_recovery',side_effect=config.ConfigError('gate unavailable')), \
+                patch.object(storage.subprocess,'run') as command:
+            with self.assertRaises(config.ConfigError):storage.release_compose('stop','ingress')
+            command.assert_not_called()
+
+    def test_exact_signed_recovery_edge_bridge_refuses_missing_locks_or_capability(self):
+        import recovery_config as config
+        env={'fixture':'environment'};events=[]
+        with patch.object(config,'qualified_recovery_site_edge',return_value=None):
+            self.assertFalse(config.close_signed_active_site_edge_for_recovery(env))
+        worker={'close_active_site_edge':lambda *args,**kw:events.append((args,kw)) or True,
+                'Deps':lambda:'deps','Refusal':ValueError}
+        with patch.object(config,'qualified_recovery_site_edge',return_value=(worker,{'config':1},(3,4),{'path':'/edge'})):
+            self.assertTrue(config.close_signed_active_site_edge_for_recovery(env))
+        self.assertEqual(events,[(({'config':1},'deps'),{'lock_fds':(3,4)})])
+
+
+
 if __name__ == "__main__":
     unittest.main()

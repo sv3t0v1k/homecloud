@@ -489,6 +489,63 @@ def docker_command(*args):
     return ['docker', *args]
 
 
+def qualified_recovery_site_edge(environment, *, worker=None, manifest=None, root=None):
+    """Use the already signed worker's exact active overlay; no ambient path.
+
+    This is also the close-gate authority for all existing signed recovery
+    intake paths. Legacy installations have no active receipt or extra args.
+    """
+    import recovery_storage as storage
+    config_dir=storage.RELEASE_MAINTENANCE_ROOT.parent
+    active=config_dir/'site-edge'/'active.json'
+    if not os.path.lexists(active): return None
+    try:
+        runtime,verified=storage.verify_user_recovery_identity(environment,include_manifest=True)
+        verified_root=storage.user_recovery_runtime_root(environment)
+        descriptors=storage.verify_user_recovery_locks(environment)
+        if manifest is not None and manifest!=verified or root is not None and root!=verified_root:
+            raise ConfigError('site edge recovery signed authority changed')
+        if worker is None:
+            relative='deploy/user/update-worker.py'
+            raw=signed_recovery_source(storage,verified_root,verified,relative)
+            worker={'__name__':'homecloud_signed_site_edge_recovery','__file__':str(verified_root/relative)}
+            exec(compile(raw,str(verified_root/relative),'exec'),worker)
+        required=('qualified_active_site_edge','close_active_site_edge','load_config','Deps')
+        if (worker.get('CONFIG_PATH')!=config_dir/'update-worker.json'
+                or not all(callable(worker.get(name)) for name in required)
+                or not isinstance(worker.get('Refusal'),type) or not issubclass(worker['Refusal'],Exception)):
+            raise ConfigError('signed recovery lacks active site edge capability')
+        try:
+            config=worker['load_config']()
+            if config.get('compose_project_dir')!=str(verified_root) or config.get('runtime_env')!=USER_RUNTIME_ENV:
+                raise ConfigError('site edge recovery worker root differs')
+            edge=worker['qualified_active_site_edge'](config,verified_lock=verified)
+        except worker['Refusal']:
+            raise ConfigError('site edge recovery authority refused') from None
+        if (type(edge) is not dict or not isinstance(edge.get('path'),str)
+                or Path(edge['path']).parent.parent!=config_dir/'site-edge'/'profiles'
+                or Path(edge['path']).name!='inner-overlay.yml'
+                or storage.verify_user_recovery_locks(environment)!=descriptors
+                or storage.verify_user_recovery_identity(environment,include_manifest=True)!=(runtime,verified)):
+            raise ConfigError('site edge recovery authority differs')
+        return worker,config,descriptors,edge
+    except (OSError,ValueError,TypeError,KeyError,SyntaxError) as error:
+        if isinstance(error,ConfigError):raise
+        raise ConfigError('site edge recovery refused') from None
+
+
+def close_signed_active_site_edge_for_recovery(environment):
+    qualified=qualified_recovery_site_edge(environment)
+    if qualified is None:return False
+    worker,config,descriptors,_=qualified
+    try:
+        if worker['close_active_site_edge'](config,worker['Deps'](),lock_fds=descriptors) is not True:
+            raise ConfigError('active site edge closure was not verified')
+    except worker['Refusal']:
+        raise ConfigError('active site edge closure refused') from None
+    return True
+
+
 def compose_command():
     ordinary = checked_ordinary_command_scope()
     if ordinary is not None:
@@ -500,8 +557,13 @@ def compose_command():
         if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
             return qualify_user_upload_recovery_config(
                 os.environ)['compose_argv']
-        return user_compose_command(root)
+        command=user_compose_command(root)
+        edge=qualified_recovery_site_edge(os.environ,root=root)
+        if edge is not None:command+=['-f',edge[3]['path']]
+        return command
 
+    if qualified_recovery_site_edge(os.environ) is not None:
+        raise ConfigError('active site edge requires signed recovery authority')
     return ['docker', 'compose', '--env-file', '/dev/null']
 
 
@@ -863,6 +925,9 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 raise ConfigError('external library handoff differs from signed authority' if manual is not None
                                   else 'external library checkpoint handoff differs from signed authority')
             argv.extend(('-f', str(fixed_path)))
+
+        site_edge=qualified_recovery_site_edge(environment,worker=worker,manifest=manifest,root=root)
+        if site_edge is not None:argv.extend(('-f',site_edge[3]['path']))
 
         # Re-read local authority after the signed Compose files and the plan
         # have been checked. No Compose or host mutation is performed here.
@@ -1839,6 +1904,8 @@ def shell_docker_command(args):
 def exec_shell_docker(args):
     try:
         command = shell_docker_command(args)
+        if len(args)>=2 and args[0]=='compose' and args[1] in ('stop','down'):
+            close_signed_active_site_edge_for_recovery(os.environ)
     except (ConfigError, OSError):
         print(
             'ERROR: recovery Docker authority refused',

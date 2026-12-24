@@ -619,6 +619,24 @@ networks:
             private.side_effect=worker.Refusal('private app down')
             with self.assertRaises(worker.Refusal):actual(self.config,deps)
 
+    def test_archive_dispatches_owned_pending_edge_before_normal_foreign_fence(self):
+        _,intent=self.setup_intent();deps=object()
+        with mock.patch.object(worker,'load_config',return_value=self.config),mock.patch.object(worker,'acquire_operation_locks',return_value=(3,4)),mock.patch.object(worker,'release_operation_locks'),mock.patch.object(worker.os,'geteuid',return_value=0),mock.patch.object(worker,'reconcile_site_edge_after_archive') as reconcile:
+            self.mocks['assert_no_foreign_operation'].reset_mock()
+            worker.archive(deps)
+            reconcile.assert_called_once_with(self.config,deps,(3,4))
+            self.mocks['assert_no_foreign_operation'].assert_not_called()
+
+    def test_archive_reconciliation_promotes_only_private_ready_and_opens_after_retirement(self):
+        _,intent,ops=self.active_fixture()
+        with mock.patch.object(worker,'SignedSiteEdgeHandoff',return_value=ops),mock.patch.object(worker,'drive_site_edge_enrollment',return_value=intent) as drive,mock.patch.object(worker,'open_active_site_edge') as open_gate:
+            def opened(*args):self.assertFalse(worker.site_edge_pending_path().exists());self.assertTrue(worker.site_edge_active_path().exists())
+            open_gate.side_effect=opened
+            worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+            drive.assert_called_once();open_gate.assert_called_once()
+            worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+            self.assertEqual(open_gate.call_count,2);drive.assert_called_once()
+
     def test_retained_original_signature_and_manifest_are_verified_not_just_receipt(self):
         root,intent=self.setup_intent();lock=copy.deepcopy(self.lock)
         lock.pop('manifest_sha256');identity=hashlib.sha256(worker.canonical(lock).encode()).hexdigest()

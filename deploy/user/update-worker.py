@@ -7144,6 +7144,10 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
             'SSD terminal journal retirement differs')
     clear_checkpoint_intent()
     require(not os.path.lexists(checkpoint_intent()), 'SSD terminal checkpoint retirement failed')
+    if os.path.lexists(site_edge_active_path()):
+        try: open_active_site_edge(config,deps,descriptors)
+        except (Refusal,OSError,subprocess.SubprocessError):
+            print('SITE_EDGE_READY_RETRY',file=sys.stderr)
     return True
 
 
@@ -10025,6 +10029,7 @@ def bootstrap(deps, *, ssd_channel=None):
                     'signed SSD source changed before writing installed lock')
         else:
             smoke(config, deps, lock)
+        prepare_site_edge_bootstrap_receipt(lock,lock_bytes)
         write_installed_lock(lock_bytes)
     finally:
         release_operation_locks(lock_fds)
@@ -10604,6 +10609,43 @@ def require_site_edge_enrollment_idle():
     )), 'site edge enrollment requires archived idle generation')
 
 
+def site_edge_generation_supported(lock):
+    sources=lock.get('source_files')
+    return type(sources) is dict and all(type(sources.get(name)) is str and HASH.fullmatch(sources[name])
+                                        for name in SITE_EDGE_ENROLLMENT_ASSETS)
+
+
+def site_edge_bootstrap_receipt_path():
+    return CONFIG_PATH.parent/'site-edge'/'bootstrap.json'
+
+
+def site_edge_bootstrap_bytes(lock,payload):
+    return (canonical({'format':'homecloud-site-edge-bootstrap-v1','manifest_sha256':lock['manifest_sha256'],
+                       'lock_sha256':hashlib.sha256(payload).hexdigest()})+'\n').encode()
+
+
+def prepare_site_edge_bootstrap_receipt(lock,payload):
+    # Called ONLY by the existing signed fresh-install bootstrap after its
+    # ordinary runtime image/migration/public health proof, before installed
+    # lock publication. The timer still requires exact matching installed bytes.
+    if not site_edge_generation_supported(lock): return
+    path=site_edge_bootstrap_receipt_path();ensure_site_edge_private_directory(path.parent)
+    expected=site_edge_bootstrap_bytes(lock,payload)
+    if os.path.lexists(path):
+        require(read_upload_config_bytes(path,0o600,16384)==expected,'site edge fresh bootstrap receipt conflicts')
+    else: write_private_file(path,expected,0o600,gid=ROOT_GID)
+
+
+def verify_site_edge_initial_success(lock,payload):
+    # A signed update has the unique archived terminal ordinary receipt. Only
+    # a real fresh bootstrap has the independent sealed fresh-install proof.
+    try: verify_ssd_archived_success(lock['manifest_sha256'])
+    except (Refusal,FileNotFoundError):
+        path=site_edge_bootstrap_receipt_path()
+        require(os.path.lexists(path) and read_upload_config_bytes(path,0o600,16384)==site_edge_bootstrap_bytes(lock,payload),
+                'site edge requires archived success or exact signed fresh bootstrap')
+
+
 def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
     """Read-only evidence for a later transactional edge enrollment.
 
@@ -10622,7 +10664,7 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
     require(type(identity) is str and HASH.fullmatch(identity), 'invalid site edge generation')
     # Existing archived INSTALLED/COMPLETE receipt verification is identical for
     # SSD ON/OFF. Do not equate rollback STOP or lack of a receipt with success.
-    verify_ssd_archived_success(identity)
+    verify_site_edge_initial_success(installed,signed_bytes)
     project, runtime_hash = verify_recovery_runtime(config, key, signed_updates=True)
     runtime = read_runtime_values(config)
     proof = qualify_upload_runtime(config, deps, installed, project)
@@ -11773,6 +11815,61 @@ def drive_site_edge_enrollment(config,deps,lock_fds,operations,*,rollback=False)
             SITE_EDGE_FORWARD_TRANSITIONS[phase],**observed)
     raise Refusal('site edge recovery phase bound exhausted')
 
+def site_edge_generation_rolled_back(identity):
+    attempts=CONFIG_PATH.parent/'site-edge'/'attempts'
+    if not os.path.lexists(attempts): return False
+    verify_deployment_parents(attempts);verify_deployment_directory(attempts,evidence=True)
+    for path in attempts.iterdir():
+        if not re.fullmatch(r'[0-9a-f]{32}\.json',path.name): continue
+        value=json.loads(read_upload_config_bytes(path,0o600,16384),object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and value.get('format')=='homecloud-site-edge-terminal-v1'
+                and value.get('outcome')=='ROLLED_BACK','invalid site edge terminal attempt')
+        intent=validate_site_edge_intent(value.get('intent'))
+        require(path.name==intent['operation']+'.json' and intent['phase']=='LEGACY_RESTORED',
+                'invalid site edge rollback attempt identity')
+        if intent['enrollment']['manifest_sha256']==identity: return True
+    return False
+
+
+def reconcile_site_edge_after_archive(config,deps,lock_fds):
+    """Independent edge activation after the stock signed transition retires.
+
+    This is the existing signed archive timer, not another Compose service.
+    Pending intent takes priority over ordinary archival admission. A proven
+    rolled-back cutover preserves the original public app; do not loop through
+    a failed port cutover on every timer tick of that same generation.
+    """
+    verify_ssd_rollback_locks(lock_fds)
+    pending=os.path.lexists(site_edge_pending_path())
+    active=os.path.lexists(site_edge_active_path())
+    if active and not pending:
+        return open_active_site_edge(config,deps,lock_fds)
+    if not pending:
+        if not os.path.lexists(installed_lock_path()):return False
+        installed,payload=read_installed_lock()
+        if not site_edge_generation_supported(installed):return False
+        if site_edge_generation_rolled_back(installed['manifest_sha256']):return False
+        # All qualification and drain occur while the original public ingress
+        # is still healthy. Existing active uploads may postpone enrollment;
+        # the ordinary archive timer retries without disrupting those uploads.
+        proof=qualify_site_edge_enrollment_after_update(config,deps,lock_fds)
+        begin_site_edge_enrollment_intent(config,deps,lock_fds,proof)
+    operations=SignedSiteEdgeHandoff(config,deps,lock_fds)
+    result=drive_site_edge_enrollment(config,deps,lock_fds,operations)
+    if result.get('outcome')=='ROLLED_BACK':
+        print('SITE_EDGE_ENROLLMENT_ROLLED_BACK',file=sys.stderr)
+        return False
+    require(result.get('phase')=='PRIVATE_READY','site edge did not reach closed private readiness')
+    publish_site_edge_active(config,deps,lock_fds,result,operations)
+    return open_active_site_edge(config,deps,lock_fds)
+
+
+def maybe_reconcile_site_edge_after_archive(deps,lock_fds):
+    if any(os.path.lexists(path) for path in (site_edge_pending_path(),site_edge_active_path(),installed_lock_path())):
+        return reconcile_site_edge_after_archive(load_config(),deps,lock_fds)
+    return False
+
+
 def receipt_archive_name(receipt):
     identity = receipt['manifestSha256']
     suffix = hashlib.sha256(receipt['updatedAt'].encode()).hexdigest()[:16]
@@ -11821,6 +11918,9 @@ def archive(deps, *, ssd_channel=None):
     archive_dir = status_dir / 'archive'
     lock_fds = acquire_operation_locks()
     try:
+        if os.path.lexists(site_edge_pending_path()):
+            reconcile_site_edge_after_archive(load_config(),deps,lock_fds)
+            return
         if os.path.lexists(checkpoint_intent()):
             if dispatch_bound_ssd_recovery(load_config(), deps, lock_fds):
                 return
@@ -11888,6 +11988,7 @@ def archive(deps, *, ssd_channel=None):
 
         if not status_path.exists():
             if not marker_path.exists():
+                maybe_reconcile_site_edge_after_archive(deps,lock_fds)
                 rotate_ssd()
                 return
             marker = read_json_root(marker_path, 0o640, GID, 4096)
@@ -11902,6 +12003,7 @@ def archive(deps, *, ssd_channel=None):
             require(archived.get('manifestSha256') == identity, 'archived receipt differs from marker')
             os.unlink(marker_path)
             fsync_dir(status_dir)
+            maybe_reconcile_site_edge_after_archive(deps,lock_fds)
             rotate_ssd()
             return
         receipt = read_json_root(status_path, 0o640, GID, 4096, (1, 2))
@@ -11939,6 +12041,7 @@ def archive(deps, *, ssd_channel=None):
         fsync_dir(status_dir)
         os.unlink(marker_path)
         fsync_dir(status_dir)
+        maybe_reconcile_site_edge_after_archive(deps,lock_fds)
         rotate_ssd()
     finally:
         release_operation_locks(lock_fds)
@@ -14668,6 +14771,7 @@ class SignedExternalReplacement:
         with ssd_update_drain(factory, prove_drain, timeout=120) as confirm_drain:
             marker = acquire_replacement_marker(self.marker, self.claimant, self.operation)
             self.marker_proof(marker)
+            close_active_site_edge(self.config,self.deps,lock_fds=self.locks)
             # Fixed exact IDs; no Compose actions read from historical approval.
             for role in ('ingress', 'frontend', 'preview-worker', 'backend'):
                 if role in known:

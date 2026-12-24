@@ -2264,8 +2264,12 @@ def release_service_inventory(snapshot, require_ready=True):
 
 
 def release_compose(*args):
+    command=[*compose_command(),*args]
+    if args and args[0] in ('stop','down'):
+        from recovery_config import close_signed_active_site_edge_for_recovery
+        close_signed_active_site_edge_for_recovery(os.environ)
     result = subprocess.run(
-        [*compose_command(), *args],
+        command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=900,
