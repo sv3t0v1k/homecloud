@@ -10010,6 +10010,134 @@ SITE_EDGE_ENROLLMENT_ASSETS = (
 SITE_EDGE_INGRESS_REPOSITORY = 'ghcr.io/sv3t0v1k/homecloud-sec03-ingress'
 
 
+# BEGIN GENERATED SITE EDGE CAPSULE
+SITE_EDGE_EMBEDDED_B64 = {
+    'deploy/site-edge/maintenance_contract.py': (
+        'IiIiSW5kZXBlbmRlbnQgSFRUUC9zdGF0ZSBwb2xpY3kgY2Fwc3VsZTsgbm90IHdpcmVkIGludG8gdGhlIGxpdmUg'
+        'aW5ncmVzcyB5ZXQuCgpUaGUgaG9zdCBzdXBwbGllcyBhbHJlYWR5IHZlcmlmaWVkIGF1dGhvcml0eSBhbmQgb3du'
+        'cyBhbnkgUkVBRFkgbWFya2VyLiBUaGlzCm1vZHVsZSBkb2VzIG5vdCB2ZXJpZnkgc2lnbmF0dXJlcywgaW5zcGVj'
+        'dCBEb2NrZXIsIGNoYW5nZSBwb3J0cywgb3IgZ3JhbnQgYWNjZXNzLgoiIiIKZnJvbSBkYXRhY2xhc3NlcyBpbXBv'
+        'cnQgZGF0YWNsYXNzCmltcG9ydCByZQpmcm9tIHR5cGluZyBpbXBvcnQgT3B0aW9uYWwKCiMgRXhhY3QgYnJvd3Nl'
+        'ciBuYXZpZ2F0aW9uIHJvdXRlcyBhdCB2MS4wLjkgKGZyb250ZW5kL3NyYy9BcHAudHN4KS4gVW5rbm93bgojIHJv'
+        'dXRlcywgYXNzZXRzLCBBUEkgYW5kIGRvd25sb2FkcyBtdXN0IG5vdCBiZSByZXdyaXR0ZW4gaW50byBhbiBIVE1M'
+        'IGJvZHkuCkRPQ1VNRU5UX1JPVVRFID0gcideKD86L3wvbG9naW4vP3wvZmlsZXMvP3wvZmlsZXMvKD86Zm9sZGVy'
+        'cy9bXi9dK3x0cmFzaHxmYXZvcml0ZXN8c2VhcmNofGxpYnJhcmllcyg/Oi9bXi9dKyk/fHByZXZpZXcvaG9saWRh'
+        'eXMpLz98Lyg/OnNoYXJlfGxpYnJhcnktc2hhcmUpL1teL10rLz8pJCcKIyBSZXNwZWN0IGFuIGV4cGxpY2l0bHkg'
+        'dW5hY2NlcHRhYmxlIEhUTUwgbWVkaWEgcmFuZ2UgKHE9MCkuIENvbnRlbnQKIyBuZWdvdGlhdGlvbiBuZXZlciBj'
+        'aGFuZ2VzIHRoZSBpbmRlcGVuZGVudGx5IGFsbG93bGlzdGVkIEFQSS9wYXRoIGJvdW5kYXJ5LgpIVE1MX0FDQ0VQ'
+        'VCA9IHInKD86XnwsXHMqKXRleHQvaHRtbCg/PVxzKig/Ojt8LHwkKSkoPyFbXixdKjtccypxXHMqPVxzKjAoPzpc'
+        'LjAqKT8oPz1ccyooPzo7fCx8JCkpKScKSEVYNjQgPSByZS5jb21waWxlKHInWzAtOWEtZl17NjR9XFonKQpIRVgz'
+        'MiA9IHJlLmNvbXBpbGUocidbMC05YS1mXXszMn1cWicpCgoKZGVmIGNsb3NlZF9ib2R5KG1ldGhvZDogc3RyLCBu'
+        'b3JtYWxpemVkX3BhdGg6IHN0ciwgYWNjZXB0OiBzdHIsIGJ5dGVfcmFuZ2U6IHN0ciA9ICcnKSAtPiBzdHI6CiAg'
+        'ICAiIiJSZWZlcmVuY2UgbW9kZWwgZm9yIHRoZSBzYW1lIHJlZ2V4IGFuZCBmbGFncyByZW5kZXJlZCBpbnRvIG5n'
+        'aW54IG1hcHMuIiIiCiAgICBpc19kb2N1bWVudCA9ICgKICAgICAgICBtZXRob2QgaW4gKCdHRVQnLCAnSEVBRCcp'
+        'CiAgICAgICAgYW5kIG5vdCBieXRlX3JhbmdlCiAgICAgICAgYW5kIHJlLmZ1bGxtYXRjaChET0NVTUVOVF9ST1VU'
+        'RSwgbm9ybWFsaXplZF9wYXRoKSBpcyBub3QgTm9uZQogICAgICAgIGFuZCByZS5zZWFyY2goSFRNTF9BQ0NFUFQs'
+        'IGFjY2VwdCwgZmxhZ3M9cmUuSUdOT1JFQ0FTRSkgaXMgbm90IE5vbmUKICAgICkKICAgIHJldHVybiAnbWFpbnRl'
+        'bmFuY2UuaHRtbCcgaWYgaXNfZG9jdW1lbnQgZWxzZSAnbWFpbnRlbmFuY2UuanNvbicKCgpkZWYgcmVuZGVyX25n'
+        'aW54X2NvbnRyYWN0KCk6CiAgICAiIiJSZXR1cm4gaHR0cC1jb250ZXh0IG1hcHMsIG9yZGluYXJ5LXJvdXRlIGdh'
+        'dGUsIGludGVybmFsIHNlcnZlciBsb2NhdGlvbnMuCgogICAgQ2FsbGVycyBpbnRlZ3JhdGUgYSBnYXRlIE9OTFkg'
+        'YWZ0ZXIgcHVibGljIGhvc3QvQUNNRS9vcGVyYXRpb25hbCByZXN0cmljdGlvbnMuCiAgICBFeGlzdGluZyBtYW51'
+        'YWwtcmVjb3ZlcnkgYWxsb3dsaXN0aW5nIGFuZCB0cnVzdGVkIHVwc3RyZWFtIGFyZSBzZXBhcmF0ZSB3b3JrLgog'
+        'ICAgTm8gcmVxdWVzdC9oZWFkZXIgaW50ZXJwb2xhdGlvbiBpbnRvIHN0YXRpYyBmaWxlIGNvbnRlbnQgb3IgZmls'
+        'ZXN5c3RlbSBwYXRocy4KICAgICIiIgogICAgbWFwcyA9IGYnJydtYXAgJHJlcXVlc3RfbWV0aG9kICRoY19tYWlu'
+        'dGVuYW5jZV9kb2N1bWVudF9tZXRob2Qge3sKICAgIGRlZmF1bHQgMDsKICAgIEdFVCAxOwogICAgSEVBRCAxOwp9'
+        'fQptYXAgJGh0dHBfcmFuZ2UgJGhjX21haW50ZW5hbmNlX25vX3JhbmdlIHt7CiAgICBkZWZhdWx0IDA7CiAgICAi'
+        'IiAxOwp9fQptYXAgJHVyaSAkaGNfbWFpbnRlbmFuY2VfZG9jdW1lbnRfcm91dGUge3sKICAgIGRlZmF1bHQgMDsK'
+        'ICAgICJ+e0RPQ1VNRU5UX1JPVVRFfSIgMTsKfX0KbWFwICRodHRwX2FjY2VwdCAkaGNfbWFpbnRlbmFuY2VfYWNj'
+        'ZXB0c19odG1sIHt7CiAgICBkZWZhdWx0IDA7CiAgICAifip7SFRNTF9BQ0NFUFR9IiAxOwp9fQptYXAgIiRoY19t'
+        'YWludGVuYW5jZV9kb2N1bWVudF9tZXRob2QkaGNfbWFpbnRlbmFuY2Vfbm9fcmFuZ2UkaGNfbWFpbnRlbmFuY2Vf'
+        'ZG9jdW1lbnRfcm91dGUkaGNfbWFpbnRlbmFuY2VfYWNjZXB0c19odG1sIiAkaGNfbWFpbnRlbmFuY2VfYXNzZXQg'
+        'e3sKICAgIGRlZmF1bHQgbWFpbnRlbmFuY2UuanNvbjsKICAgIDExMTEgbWFpbnRlbmFuY2UuaHRtbDsKfX0KJycn'
+        'CiAgICAjIG5naW54J3MgZHluYW1pYyBmaWxlIGNoZWNrIG1pc3NlcyBpbnZhbGlkIGNvbnRlbnQgYnkgZGVzaWdu'
+        'OiBSRUFEWSBpcyBhCiAgICAjIHBvc2l0aXZlIG1hcmtlciwgaW4gYSByb290LWdvdmVybmVkIHBlci1lZGdlIHBy'
+        'b2Nlc3MgdG1wZnMsIG5vdCB1c2VyIGlucHV0LgogICAgIyBEbyBOT1QgZW5hYmxlIG9wZW5fZmlsZV9jYWNoZTog'
+        'ZXZlcnkgcmVxdWVzdCBtdXN0IG9ic2VydmUgdGhlIGN1cnJlbnQgZ2F0ZS4KICAgICMgTmF0aXZlIGFwcGxpY2F0'
+        'aW9uIDUwMyBzdGF5cyB1bm1vZGlmaWVkIGJlY2F1c2UgaW50ZXJjZXB0X2Vycm9ycyBpcyBvZmYuCiAgICBnYXRl'
+        'ID0gJycnb3Blbl9maWxlX2NhY2hlIG9mZjsKcHJveHlfaW50ZXJjZXB0X2Vycm9ycyBvZmY7CmVycm9yX3BhZ2Ug'
+        'NTAzID01MDMgL19faGNfc2l0ZV9lZGdlX18vJGhjX21haW50ZW5hbmNlX2Fzc2V0OwppZiAoIS1mIC9ydW4vaG9t'
+        'ZWNsb3VkLXNpdGUtZWRnZS9SRUFEWSkgeyByZXR1cm4gNTAzOyB9CicnJwogICAgc2VjdXJpdHkgPSAnJycgICAg'
+        'YWRkX2hlYWRlciBSZXRyeS1BZnRlciA2MCBhbHdheXM7CiAgICBhZGRfaGVhZGVyIENhY2hlLUNvbnRyb2wgIm5v'
+        'LXN0b3JlIiBhbHdheXM7CiAgICBhZGRfaGVhZGVyIFN0cmljdC1UcmFuc3BvcnQtU2VjdXJpdHkgIm1heC1hZ2U9'
+        'MzE1MzYwMDAiIGFsd2F5czsKICAgIGFkZF9oZWFkZXIgWC1Db250ZW50LVR5cGUtT3B0aW9ucyAibm9zbmlmZiIg'
+        'YWx3YXlzOwogICAgYWRkX2hlYWRlciBSZWZlcnJlci1Qb2xpY3kgIm5vLXJlZmVycmVyIiBhbHdheXM7CiAgICBh'
+        'ZGRfaGVhZGVyIFgtRnJhbWUtT3B0aW9ucyAiREVOWSIgYWx3YXlzOwogICAgYWRkX2hlYWRlciBQZXJtaXNzaW9u'
+        'cy1Qb2xpY3kgImNhbWVyYT0oKSwgbWljcm9waG9uZT0oKSwgZ2VvbG9jYXRpb249KCkiIGFsd2F5czsKICAgIGFk'
+        'ZF9oZWFkZXIgQ29udGVudC1TZWN1cml0eS1Qb2xpY3kgImRlZmF1bHQtc3JjICdub25lJzsgc3R5bGUtc3JjICd1'
+        'bnNhZmUtaW5saW5lJzsgZnJhbWUtYW5jZXN0b3JzICdub25lJzsgYmFzZS11cmkgJ25vbmUnOyBmb3JtLWFjdGlv'
+        'biAnbm9uZSciIGFsd2F5czsKJycnCiAgICBsb2NhdGlvbnMgPSAnJwogICAgZm9yIHN1ZmZpeCwgbWltZSBpbiAo'
+        'KCdodG1sJywgJ3RleHQvaHRtbCcpLCAoJ2pzb24nLCAnYXBwbGljYXRpb24vanNvbicpKToKICAgICAgICBsb2Nh'
+        'dGlvbnMgKz0gZicnJ2xvY2F0aW9uID0gL19faGNfc2l0ZV9lZGdlX18vbWFpbnRlbmFuY2Uue3N1ZmZpeH0ge3sK'
+        'ICAgIGludGVybmFsOwogICAgYWxpYXMgL3Vzci9zaGFyZS9ob21lY2xvdWQtc2l0ZS1lZGdlL21haW50ZW5hbmNl'
+        'LntzdWZmaXh9OwogICAgdHlwZXMge3sgfX0KICAgIGRlZmF1bHRfdHlwZSB7bWltZX07CiAgICBjaGFyc2V0IHV0'
+        'Zi04Owp7c2VjdXJpdHl9fX0KJycnCiAgICByZXR1cm4gbWFwcywgZ2F0ZSwgbG9jYXRpb25zCgoKQGRhdGFjbGFz'
+        'cyhmcm96ZW49VHJ1ZSkKY2xhc3MgUmVhZGluZXNzUHJvb2Y6CiAgICBtYW5pZmVzdDogc3RyCiAgICBlZGdlX2lu'
+        'c3RhbmNlOiBzdHIKICAgIHN0YXJ0OiBzdHIKICAgIHByaXZhdGVfc21va2Vfb2s6IGJvb2wKCgpkZWYgb3Blbl9w'
+        'ZXJtaXR0ZWQoKiwgaG9zdF9jbG9zZWQ6IGJvb2wsIG1hbnVhbF9jbG9zZWQ6IGJvb2wsCiAgICAgICAgICAgICAg'
+        'ICAgICBhY3RpdmF0aW9uX2NvbXBsZXRlOiBib29sLCBtYW5pZmVzdDogc3RyLCBlZGdlX2luc3RhbmNlOiBzdHIs'
+        'CiAgICAgICAgICAgICAgICAgICBjdXJyZW50X3N0YXJ0OiBzdHIsIHByb29mOiBPcHRpb25hbFtSZWFkaW5lc3NQ'
+        'cm9vZl0pIC0+IGJvb2w6CiAgICAiIiJDb25zZXJ2YXRpdmUgcHVyZSBnYXRlIGRlY2lzaW9uIHVuZGVyIGFscmVh'
+        'ZHkgdmVyaWZpZWQgaG9zdCBhdXRob3JpdHkuCgogICAgVW5rbm93biwgcGFydGlhbCBvciBzdGFsZSBldmlkZW5j'
+        'ZSBjYW5ub3QgZ3JhbnQgcmVhZGluZXNzLiBBY3R1YWwgbGlmZWN5Y2xlCiAgICBjb2RlIG11c3QgYWNxdWlyZSBl'
+        'eGlzdGluZyBvcGVyYXRpb24gbG9ja3MsIGluZGVwZW5kZW50bHkgYmluZCBzaWduYXR1cmUsCiAgICBqb3VybmFs'
+        'LCBlZGdlIHByb2Nlc3Mvc3RhcnQgbm9uY2UsIHNtb2tlIHByb29mIGFuZCBhdG9taWMgZ2F0ZSBtdXRhdGlvbi4g'
+        'VGhpcwogICAgcHJlZGljYXRlIGlzIG5vdCBpdHNlbGYgYXV0aGVudGljYXRpb24gb3IgYXV0aG9yaXR5IHRvIHdy'
+        'aXRlIFJFQURZLgogICAgIiIiCiAgICBpZiAoaG9zdF9jbG9zZWQgaXMgbm90IEZhbHNlIG9yIG1hbnVhbF9jbG9z'
+        'ZWQgaXMgbm90IEZhbHNlCiAgICAgICAgICAgIG9yIGFjdGl2YXRpb25fY29tcGxldGUgaXMgbm90IFRydWUgb3Ig'
+        'dHlwZShwcm9vZikgaXMgbm90IFJlYWRpbmVzc1Byb29mKToKICAgICAgICByZXR1cm4gRmFsc2UKICAgIGlmIG5v'
+        'dCBhbGwodHlwZSh2YWx1ZSkgaXMgc3RyIGFuZCBwYXR0ZXJuLmZ1bGxtYXRjaCh2YWx1ZSkgZm9yIHZhbHVlLCBw'
+        'YXR0ZXJuIGluICgKICAgICAgICAobWFuaWZlc3QsIEhFWDY0KSwgKGVkZ2VfaW5zdGFuY2UsIEhFWDY0KSwgKGN1'
+        'cnJlbnRfc3RhcnQsIEhFWDMyKSwKICAgICkpOgogICAgICAgIHJldHVybiBGYWxzZQogICAgcmV0dXJuIChwcm9v'
+        'Zi5wcml2YXRlX3Ntb2tlX29rIGlzIFRydWUgYW5kIHR5cGUocHJvb2YubWFuaWZlc3QpIGlzIHN0cgogICAgICAg'
+        'ICAgICBhbmQgdHlwZShwcm9vZi5lZGdlX2luc3RhbmNlKSBpcyBzdHIgYW5kIHR5cGUocHJvb2Yuc3RhcnQpIGlz'
+        'IHN0cgogICAgICAgICAgICBhbmQgcHJvb2YubWFuaWZlc3QgPT0gbWFuaWZlc3QgYW5kIHByb29mLmVkZ2VfaW5z'
+        'dGFuY2UgPT0gZWRnZV9pbnN0YW5jZQogICAgICAgICAgICBhbmQgcHJvb2Yuc3RhcnQgPT0gY3VycmVudF9zdGFy'
+        'dCkK'
+    ),
+    'deploy/site-edge/maintenance.html': (
+        'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9InJ1Ij4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0idXRmLTgiPgog'
+        'IDxtZXRhIG5hbWU9InZpZXdwb3J0IiBjb250ZW50PSJ3aWR0aD1kZXZpY2Utd2lkdGgsIGluaXRpYWwtc2NhbGU9'
+        'MSI+CiAgPG1ldGEgbmFtZT0icm9ib3RzIiBjb250ZW50PSJub2luZGV4LCBub2ZvbGxvdyI+CiAgPHRpdGxlPkhv'
+        'bWVDbG91ZCDigJQg0L7QsdGB0LvRg9C20LjQstCw0L3QuNC1PC90aXRsZT4KICA8c3R5bGU+CiAgICA6cm9vdCB7'
+        'IGNvbG9yLXNjaGVtZTogZGFyazsgZm9udC1mYW1pbHk6IE1hbnJvcGUsIHVpLXNhbnMtc2VyaWYsIHN5c3RlbS11'
+        'aSwgc2Fucy1zZXJpZjsgY29sb3I6ICNmMWYwZTk7IGJhY2tncm91bmQ6ICMxNjE3MTU7IH0KICAgICosICo6OmJl'
+        'Zm9yZSwgKjo6YWZ0ZXIgeyBib3gtc2l6aW5nOiBib3JkZXItYm94OyB9CiAgICBib2R5IHsgbWluLWhlaWdodDog'
+        'MTAwdmg7IGRpc3BsYXk6IGdyaWQ7IHBsYWNlLWl0ZW1zOiBjZW50ZXI7IG1hcmdpbjogMDsgcGFkZGluZzogMjRw'
+        'eDsgfQogICAgbWFpbiB7IHdpZHRoOiBtaW4oMTAwJSwgNDQwcHgpOyBiYWNrZ3JvdW5kOiAjMjAyMTFlOyBib3Jk'
+        'ZXI6IDFweCBzb2xpZCAjMzYzODJmOyBib3JkZXItcmFkaXVzOiAyNHB4OyBwYWRkaW5nOiBjbGFtcCgyNHB4LCA3'
+        'dncsIDQwcHgpOyB9CiAgICAuYnJhbmQgeyBkaXNwbGF5OiBmbGV4OyBhbGlnbi1pdGVtczogY2VudGVyOyBnYXA6'
+        'IDEycHg7IGNvbG9yOiAjOWZiZTYzOyBmb250LXdlaWdodDogNjUwOyBsZXR0ZXItc3BhY2luZzogLS4wMjVlbTsg'
+        'fQogICAgLm1hcmsgeyB3aWR0aDogMzZweDsgaGVpZ2h0OiAzNnB4OyBkaXNwbGF5OiBncmlkOyBwbGFjZS1pdGVt'
+        'czogY2VudGVyOyB9CiAgICAuc3RhdHVzIHsgZGlzcGxheTogaW5saW5lLWZsZXg7IGdhcDogOHB4OyBhbGlnbi1p'
+        'dGVtczogY2VudGVyOyBjb2xvcjogI2U4YzM4OTsgZm9udC1zaXplOiAxM3B4OyBtYXJnaW4tdG9wOiA0MHB4OyB9'
+        'CiAgICAuZG90IHsgd2lkdGg6IDhweDsgaGVpZ2h0OiA4cHg7IGJvcmRlci1yYWRpdXM6IDEwMCU7IGJhY2tncm91'
+        'bmQ6IGN1cnJlbnRDb2xvcjsgfQogICAgaDEgeyBmb250LXNpemU6IGNsYW1wKDI1cHgsIDZ2dywgMzJweCk7IGxp'
+        'bmUtaGVpZ2h0OiAxLjE1OyBsZXR0ZXItc3BhY2luZzogLS4wMzVlbTsgbWFyZ2luOiAxMnB4IDA7IGZvbnQtd2Vp'
+        'Z2h0OiA2NTA7IH0KICAgIHAgeyBjb2xvcjogI2MxYzFiNTsgbWFyZ2luOiAwIDAgMjRweDsgbGluZS1oZWlnaHQ6'
+        'IDEuNjsgZm9udC1zaXplOiAxNHB4OyB9CiAgICAuaGVscCB7IHBhZGRpbmctdG9wOiAyMHB4OyBib3JkZXItdG9w'
+        'OiAxcHggc29saWQgIzM2MzgyZjsgbWFyZ2luLWJvdHRvbTogMDsgY29sb3I6ICNhM2E1OTg7IGZvbnQtc2l6ZTog'
+        'MTNweDsgfQogIDwvc3R5bGU+CjwvaGVhZD4KPGJvZHk+CiAgPG1haW4+CiAgICA8ZGl2IGNsYXNzPSJicmFuZCI+'
+        'PGRpdiBjbGFzcz0ibWFyayIgYXJpYS1oaWRkZW49InRydWUiPjxzdmcgd2lkdGg9IjM2IiBoZWlnaHQ9IjM2IiB2'
+        'aWV3Qm94PSIwIDAgMjQgMjQiPjxyZWN0IHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgcng9IjYiIGZpbGw9IiM5ZmJl'
+        'NjMiLz48cGF0aCBmaWxsPSIjMTcyMDBkIiBkPSJNMTYuMjUgMTBhNC41IDQuNSAwIDAgMSAwIDlIOWE3IDcgMCAx'
+        'IDEgNi43MS05eiIvPjwvc3ZnPjwvZGl2PkhvbWVDbG91ZDwvZGl2PgogICAgPGRpdiBjbGFzcz0ic3RhdHVzIj48'
+        'c3BhbiBjbGFzcz0iZG90IiBhcmlhLWhpZGRlbj0idHJ1ZSI+PC9zcGFuPtCS0YDQtdC80LXQvdC90L4g0L3QtdC0'
+        '0L7RgdGC0YPQv9C10L08L2Rpdj4KICAgIDxoMT7QodC10YDQstC40YEg0L3QsCDQvtCx0YHQu9GD0LbQuNCy0LDQ'
+        'vdC40Lg8L2gxPgogICAgPHA+0JzRiyDQstGA0LXQvNC10L3QvdC+INC/0YDQuNC+0YHRgtCw0L3QvtCy0LjQu9C4'
+        'INC00L7RgdGC0YPQvyDQuiBIb21lQ2xvdWQuINCa0LDQuiDRgtC+0LvRjNC60L4g0L7QsdGB0LvRg9C20LjQstCw'
+        '0L3QuNC1INC30LDQstC10YDRiNC40YLRgdGPLCDRgdC10YDQstC40YEg0YHQvdC+0LLQsCDQsdGD0LTQtdGCINC0'
+        '0L7RgdGC0YPQv9C10L0uPC9wPgogICAgPHAgY2xhc3M9ImhlbHAiPtCf0L7Qv9GA0L7QsdGD0LnRgtC1INC+0LHQ'
+        'vdC+0LLQuNGC0Ywg0Y3RgtGDINGB0YLRgNCw0L3QuNGG0YMg0YfQtdGA0LXQtyDQvNC40L3Rg9GC0YMuPC9wPgog'
+        'IDwvbWFpbj4KPC9ib2R5Pgo8L2h0bWw+Cg=='
+    ),
+    'deploy/site-edge/maintenance.json': (
+        'eyJjb2RlIjoiU0lURV9NQUlOVEVOQU5DRSIsIm1lc3NhZ2UiOiJTZXJ2aWNlIHRlbXBvcmFyaWx5IHVuYXZhaWxh'
+        'YmxlIn0K'
+    ),
+}
+# END GENERATED SITE EDGE CAPSULE
+
+
 def site_edge_signed_ingress(lock, reference, image_id):
     """Bind enrollment to the specifically signed ingress artifact and assets.
 
@@ -10061,6 +10189,100 @@ def verify_site_edge_asset_bytes(signed_hashes, assets):
                 and type(payload) is bytes and 0 < len(payload) <= 65536
                 and hashlib.sha256(payload).hexdigest() == expected,
                 'site edge asset differs from signed qualification')
+
+
+def site_edge_embedded_capsule(signed_hashes):
+    """Use only bytes already inside this verified signed worker generation."""
+    require(set(SITE_EDGE_EMBEDDED_B64) == set(SITE_EDGE_ENROLLMENT_ASSETS),
+            'incomplete embedded site edge capsule')
+    try:
+        assets = {path: base64.b64decode(encoded, validate=True)
+                  for path, encoded in SITE_EDGE_EMBEDDED_B64.items()}
+    except (ValueError, TypeError) as error:
+        raise Refusal('invalid embedded site edge capsule') from error
+    verify_site_edge_asset_bytes(signed_hashes, assets)
+    return assets
+
+
+def site_edge_asset_mode(path):
+    # Static documents can be mounted individually read-only into nginx; the
+    # root-owned capsule directory remains 0700 and the Python source 0600.
+    return 0o600 if path.endswith('.py') else 0o644
+
+
+def verify_site_edge_capsule_layout(directory, signed_hashes):
+    verify_deployment_directory(directory, evidence=True)
+    require(directory.lstat().st_gid == ROOT_GID, 'unsafe site edge capsule owner')
+    require({p.name for p in directory.iterdir()} == {
+        Path(path).name for path in SITE_EDGE_ENROLLMENT_ASSETS},
+        'unexpected site edge capsule layout')
+    assets = {}
+    for path in SITE_EDGE_ENROLLMENT_ASSETS:
+        local = directory / Path(path).name
+        require(local.lstat().st_gid == ROOT_GID, 'unsafe site edge capsule file owner')
+        assets[path] = read_deployment_file(local, site_edge_asset_mode(path))
+    verify_site_edge_asset_bytes(signed_hashes, assets)
+    return assets
+
+
+def ensure_site_edge_private_directory(path):
+    verify_deployment_parents(path)
+    path.mkdir(mode=0o700, exist_ok=True)
+    verify_deployment_directory(path, evidence=True)
+    require(path.lstat().st_gid == ROOT_GID, 'unsafe site edge materialization directory owner')
+    fsync_dir(path.parent)
+
+
+def materialize_site_edge_capsule(config, deps, lock_fds, proof):
+    """Publish immutable exact bytes outside the legacy signed-app layout.
+
+    This is not a port or Docker operation. A failed stage leaves old serving
+    topology untouched. Existing generation bytes must be exact or we refuse;
+    never repair a corrupt published capsule by overwriting its live files.
+    """
+    require(os.geteuid() == ROOT_UID, 'site edge materialization requires root')
+    verify_ssd_rollback_locks(lock_fds)
+    require_site_edge_enrollment_idle()
+    installed, signed_bytes = read_installed_lock()
+    require(verify_local_deployment(config, deps, load_public_key()) == (installed, signed_bytes),
+            'site edge materialization signed generation changed')
+    identity = installed.get('manifest_sha256')
+    require(type(identity) is str and HASH.fullmatch(identity)
+            and type(proof) is dict and proof.get('format') == 'homecloud-site-edge-enrollment-proof-v1'
+            and proof.get('manifest_sha256') == identity, 'site edge materialization proof is stale')
+    ingress = proof.get('legacy_ingress')
+    require(type(ingress) is dict, 'site edge materialization legacy proof missing')
+    signed_hashes = site_edge_signed_ingress(installed, ingress.get('image_ref'), ingress.get('image_id'))
+    require(proof.get('assets') == signed_hashes, 'site edge materialization asset authority changed')
+    assets = site_edge_embedded_capsule(signed_hashes)
+    root = CONFIG_PATH.parent / 'site-edge'
+    ensure_site_edge_private_directory(root)
+    capsules = root / 'capsules'
+    ensure_site_edge_private_directory(capsules)
+    destination = capsules / identity
+    if os.path.lexists(destination):
+        verify_site_edge_capsule_layout(destination, signed_hashes)
+        return destination
+    stage = Path(tempfile.mkdtemp(prefix='.capsule-', dir=capsules))
+    try:
+        verify_deployment_directory(stage, evidence=True)
+        require(stage.lstat().st_gid == ROOT_GID, 'unsafe site edge staging owner')
+        for path, payload in assets.items():
+            write_private_file(stage / Path(path).name, payload,
+                               site_edge_asset_mode(path), gid=ROOT_GID)
+        verify_site_edge_capsule_layout(stage, signed_hashes)
+        require(read_installed_lock() == (installed, signed_bytes), 'site edge materialization generation changed')
+        verify_ssd_rollback_locks(lock_fds)
+        require_site_edge_enrollment_idle()
+        require(not os.path.lexists(destination), 'site edge capsule publication conflict')
+        os.rename(stage, destination)
+        fsync_dir(capsules)
+        verify_site_edge_capsule_layout(destination, signed_hashes)
+        return destination
+    finally:
+        if os.path.lexists(stage):
+            shutil.rmtree(stage)
+            fsync_dir(capsules)
 
 def site_edge_legacy_bindings(config, runtime, ports):
     """Only the canonical existing signed IPv4 TCP endpoint pair is eligible."""

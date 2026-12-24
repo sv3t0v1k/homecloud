@@ -83,6 +83,62 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         with self.assertRaises(worker.Refusal):
             worker.verify_site_edge_asset_bytes({**signed, ASSETS[0]:'garbage'}, assets)
 
+    def test_embedded_capsule_is_exact_signed_source_without_network(self):
+        root = Path(__file__).resolve().parents[2]
+        expected = {name:(root/name).read_bytes() for name in ASSETS}
+        signed = {name:hashlib.sha256(payload).hexdigest() for name,payload in expected.items()}
+        self.assertEqual(worker.site_edge_embedded_capsule(signed), expected)
+        signed[ASSETS[0]] = 'e'*64
+        with self.assertRaises(worker.Refusal):
+            worker.site_edge_embedded_capsule(signed)
+
+    def setup_materialization(self):
+        self.setup_qualification()
+        root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        config_path = root / 'update-worker.json'
+        self.stack.enter_context(mock.patch.object(worker, 'CONFIG_PATH', config_path))
+        # Only the temporary fixture's external /tmp ancestor is not a trusted
+        # /etc ancestor. All capsule directories/files use real validators.
+        self.stack.enter_context(mock.patch.object(worker, 'verify_deployment_parents'))
+        self.stack.enter_context(mock.patch.object(worker, 'ROOT_UID', __import__('os').getuid()))
+        self.stack.enter_context(mock.patch.object(worker, 'ROOT_GID', __import__('os').getgid()))
+        source = Path(__file__).resolve().parents[2]
+        assets = {name:(source/name).read_bytes() for name in ASSETS}
+        self.lock['source_files'] = {name:hashlib.sha256(payload).hexdigest() for name,payload in assets.items()}
+        proof = self.call()
+        return root, assets, proof
+
+    def test_atomic_capsule_materialization_is_idempotent_and_exact(self):
+        root, assets, proof = self.setup_materialization()
+        destination = worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof)
+        self.assertEqual(destination, root/'site-edge'/'capsules'/MANIFEST)
+        self.assertEqual({p.name:p.read_bytes() for p in destination.iterdir()},
+                         {Path(name).name:payload for name,payload in assets.items()})
+        inode = destination.stat().st_ino
+        self.assertEqual(worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof), destination)
+        self.assertEqual(destination.stat().st_ino, inode)
+        # A corrupt already-published generation must not be overwritten.
+        file = destination/'maintenance.html'; file.write_bytes(b'changed')
+        with self.assertRaises(worker.Refusal):
+            worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof)
+        self.assertEqual(file.read_bytes(), b'changed')
+
+    def test_no_capsule_on_stale_authority_or_failed_stage_write(self):
+        root, _, proof = self.setup_materialization()
+        with self.assertRaises(worker.Refusal):
+            worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), {**proof,'manifest_sha256':'5'*64})
+        self.assertFalse((root/'site-edge').exists())
+        original = worker.write_private_file
+        def fail_second(path, payload, *args, **kwargs):
+            if path.name == 'maintenance.html': raise OSError('fixture stage interrupted')
+            return original(path, payload, *args, **kwargs)
+        with mock.patch.object(worker, 'write_private_file', side_effect=fail_second), self.assertRaises(OSError):
+            worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof)
+        directory = root/'site-edge'/'capsules'
+        self.assertFalse((directory/MANIFEST).exists())
+        self.assertFalse(list(directory.iterdir()))
+        self.assertTrue(worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof).is_dir())
+
     def test_test_bundle_uses_its_signed_artifact_not_release_fallback(self):
         lock = release_lock(); lock['format'] = 'homecloud-test-bundle-v1'
         lock['runtime'] = {'ingress': {'reference': REF, 'platform_digest': IMAGE,
