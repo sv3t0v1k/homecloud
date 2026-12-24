@@ -255,7 +255,6 @@ export class UploadQueue {
     if (candidate.selectedAfterRestore && !candidate.view.needsFile)
       throw new Error('Этот файл уже докачивается. Дождитесь окончания или проверьте его в пульте загрузок.')
     await this.reselect(candidate.view.id, file)
-    if (!this.disposed) candidate.selectedAfterRestore = true
     return candidate.view.id
   }
 
@@ -461,6 +460,7 @@ export class UploadQueue {
       if (this.disposed || job.busy || job.cancellationPending || terminal(job)) return
       // A replacement local File must still pass the ordinary full resume checks.
       if (job.file !== file) job.finalizationOnly = false
+      job.selectedAfterRestore = true
       job.file = file
       job.fingerprint = fingerprint
       job.lastModified = file.lastModified

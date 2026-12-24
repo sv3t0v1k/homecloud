@@ -738,6 +738,21 @@ describe('UploadQueue', () => {
     } finally { vi.unstubAllEnvs() }
   })
 
+  it('does not open a second admission when the normal picker follows an explicit source choice', async () => {
+    const server = fixture(), gate = deferred(), q = queue()
+    server.sessions.set('resume', { uploadId: 'resume', filename: 'artifact.bin', totalSize: 10, chunkSize: 3,
+      totalChunks: 4, uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] })
+    await q.discover()
+    server.onChunk = async () => gate.promise
+    await q.reselect('server-resume', file())
+    await vi.waitFor(() => expect(server.chunkIndexes()).toEqual([0]))
+    try {
+      await expect(q.addOwnerFile(file())).rejects.toThrow('уже докачивается')
+      expect(server.creates()).toBe(0)
+    } finally { gate.resolve() }
+    await vi.waitFor(() => expect(state(q, 'server-resume').state).toBe('completed'))
+  })
+
   it('reflected final part acknowledged while the tab was closed needs neither the old file nor a new admission', async () => {
     const server = fixture(), saved = window.localStorage
     saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3, uploadId: 'old', committedBytes: 0 }]))
