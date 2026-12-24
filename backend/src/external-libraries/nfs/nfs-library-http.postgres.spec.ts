@@ -59,7 +59,7 @@ import {
   appendFixtureSource,
   appendFixtureSha,
 } from "./nfs-append-reader.fixture";
-import { createAppendOperationsDraft } from "../nfs-append/nfs-append-operations";
+import { createNfsAppendOperationsSchema } from "../nfs-append/nfs-append-operations";
 import { reserveAppend, prepareAppend } from "../nfs-append/nfs-append-intent";
 const database = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const postgres = database ? describe : describe.skip;
@@ -351,7 +351,7 @@ postgres(
       );
       await createLibraryTables(db.manager);
       await createExternalDeliverySchema(db.manager);
-      await createAppendOperationsDraft(db);
+      await createNfsAppendOperationsSchema(db);
       const runner = db.createQueryRunner();
       await new CreateUserFavorites1792833300000().up(runner);
       await runner.release();
@@ -455,7 +455,7 @@ postgres(
       worker = workerFixture();
       workerTwo = workerFixture(profileTwo);
       appendWorker = appendFixture();
-      await db.query("TRUNCATE nfs_append_operations_draft");
+      await db.query("TRUNCATE nfs_append_operations");
       libraryId = "";
       const enrolled = await call("post", api + "/external-libraries/admin", 2)
         .send({ name: "NAS fixture", sourceKey: "lab" })
@@ -572,7 +572,7 @@ postgres(
       pendingKey = libraryPathKey(["inbox", "pending.txt"]);
     async function pending(handle: string, name: string) {
       // A metadata-only fixture receipt in the private test schema; no real NFS mutation.
-      const ownerId = randomUUID(),
+      const ownerId = "1",
         operationId = randomUUID();
       const reservation = reserveAppend(appendFixtureSource, {
         operationId,
@@ -589,7 +589,7 @@ postgres(
         nlink: 1,
       });
       await db.query(
-        `INSERT INTO nfs_append_operations_draft(operation_id,owner_id,source_identity,stage_name,reservation,prepared,phase,stage_allowed) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,'prepared',false)`,
+        `INSERT INTO nfs_append_operations(operation_id,owner_id,source_identity,stage_name,reservation,prepared,phase,stage_allowed) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,'prepared',false)`,
         [
           operationId,
           ownerId,

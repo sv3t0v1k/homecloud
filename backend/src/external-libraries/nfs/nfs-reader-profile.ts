@@ -1,3 +1,5 @@
+import { nfsAppendDirectoryIdentity } from "../nfs-append/nfs-append-directory-identity";
+export { nfsAppendDirectoryIdentity };
 import { createHash } from "node:crypto";
 import {
   type NfsAppendProfileV3,
@@ -86,25 +88,16 @@ function appendIdentity(
     .digest("hex");
   return `${prefix}:${fh}:${digest}`;
 }
-// Signed catalogue binding used by the DB-only writer admission as well.
-export function nfsAppendDirectoryIdentity(
-  profile: NfsAppendSource,
-  handleSha256: string,
-): string {
-  return appendIdentity(profile, "directory", handleSha256, []);
-}
 export function deriveReaderIdentity(
   source: NfsReaderSource,
   metadata: NfsNodeMetadata,
 ): string {
   if (source.version === 2)
     return deriveNfsNodeIdentity(source.identity, metadata);
-  return appendIdentity(
-    source,
-    metadata.type,
-    metadata.handleSha256,
-    nfsNodeMetadataSuffix(metadata),
-  );
+  const suffix = nfsNodeMetadataSuffix(metadata);
+  return metadata.type === "directory"
+    ? nfsAppendDirectoryIdentity(source, metadata.handleSha256)
+    : appendIdentity(source, "file", metadata.handleSha256, suffix);
 }
 export function readerRootIdentity(source: NfsReaderSource): string {
   return source.version === 3
