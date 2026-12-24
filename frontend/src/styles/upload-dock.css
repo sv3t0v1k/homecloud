@@ -61,7 +61,7 @@
   white-space: normal;
 }
 
-.upload-dock-heading > strong { color: var(--text-primary); font-size: 13px; line-height: 1.25; }
+.upload-dock-heading > strong { color: var(--text-primary); font-size: 14px; line-height: 1.25; }
 .upload-dock-subtitle,
 .upload-dock-metrics {
   color: var(--text-secondary);
@@ -72,7 +72,14 @@
 
 .upload-dock-metrics { color: var(--upload-amber); }
 .upload-dock-metrics:empty { display: none; }
+.upload-dock-metrics { display: grid; gap: 2px; }
+.upload-dock-total { display: flex; justify-content: space-between; gap: 5px; align-items: baseline; }
+.upload-dock-total > strong { color: var(--text-primary); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.upload-dock-rate { color: var(--text-secondary); }
+.upload-resume-hint { font-size: 12px; line-height: 1.4; margin: 3px 4px 8px; overflow-wrap: anywhere; }
 .liquid-upload-dock[data-completed="true"] .upload-dock-subtitle { color: var(--success); }
+.liquid-upload-dock[data-completed="true"] .upload-dock-track > span { background: var(--success); }
+.liquid-upload-dock[data-completed="true"] .upload-dock-mark { color: var(--success); border-color: var(--accent-muted); background: var(--accent-soft); }
 
 .upload-dock-track {
   display: block;
@@ -138,18 +145,21 @@
   overflow-wrap: anywhere;
 }
 
-.upload-file-copy > strong { font-size: 13px; line-height: 1.35; }
+.upload-file-copy > strong { font-size: 14px; line-height: 1.35; }
 .upload-file-copy > small,
 .upload-file-statusline,
 .upload-file-size,
 .liquid-upload-dock .upload-details {
   color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
 }
 
 .upload-file-statusline { display: flex; flex-wrap: wrap; gap: 5px; }
+.upload-file-statusline > span:first-child { font-weight: 600; }
+.liquid-upload-dock .upload-details > p { margin: 0; }
+.liquid-upload-dock .upload-save-note { color: var(--warning); }
 .upload-file-percent {
   flex-shrink: 0;
   color: var(--upload-amber);
@@ -185,10 +195,10 @@
   clip-path: inset(50%);
 }
 
-.liquid-upload-dock [data-upload-state="error"] { border-color: color-mix(in srgb, var(--danger) 35%, var(--border-subtle)); }
-.liquid-upload-dock [data-upload-state="error"] .upload-file-mark { background: var(--danger-soft); color: var(--danger); }
-.liquid-upload-dock [data-upload-state="error"] .upload-file-statusline .muted { color: var(--danger); }
-.liquid-upload-dock :is([data-upload-state="paused"], [data-upload-state="retrying"], [data-needs-file="true"]) .upload-file-statusline .muted { color: var(--warning); }
+.liquid-upload-dock :is([data-upload-state="error"], [data-upload-state="unavailable"]) { border-color: color-mix(in srgb, var(--danger) 35%, var(--border-subtle)); }
+.liquid-upload-dock :is([data-upload-state="error"], [data-upload-state="unavailable"]) .upload-file-mark { background: var(--danger-soft); color: var(--danger); }
+.liquid-upload-dock :is([data-upload-state="error"], [data-upload-state="unavailable"]) .upload-file-statusline .muted { color: var(--danger); }
+.liquid-upload-dock :is([data-upload-state="paused"], [data-upload-state="retrying"], [data-upload-state="waiting-hdd"], [data-needs-file="true"]) .upload-file-statusline .muted { color: var(--warning); }
 
 .liquid-upload-dock .state-actions { gap: 5px; margin-top: 8px; }
 .liquid-upload-dock .state-actions:empty { display: none; }
@@ -207,6 +217,10 @@
 @media (prefers-reduced-motion: no-preference) {
   .upload-dock-chevron > svg { transition: transform 160ms ease; }
   .upload-dock-track > span { transition: width 180ms ease; }
+}
+
+@media (max-width: 900px) {
+  .workspace-dock > .liquid-upload-dock[data-collapsed="false"] #upload-list { max-height: min(28dvh, 250px); }
 }
 
 @media (max-width: 600px) {

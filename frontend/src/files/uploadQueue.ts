@@ -1138,10 +1138,21 @@ function sessionUrl(id: string, suffix = '') { return `/uploads/session/${encode
 function errorMessage(error: unknown) {
   if (error instanceof ApiError) {
     if (/upload session.*expired|session.*expired|сесси.*истек/i.test(error.message)) return 'Сессия загрузки истекла. Выберите файл и начните загрузку заново.'
+    if (/destination folder unavailable|invalid target folder|folder not found/i.test(error.message)) return 'Папка назначения недоступна. Откройте существующую папку перед новой загрузкой.'
+    if (/different content|whole.file.*(?:mismatch|does not match)|chunk manifest changed|untrusted existing chunk|checksum mismatch/i.test(error.message)) return 'Содержимое частей не совпало. Если исходный файл менялся, отмените загрузку и выберите нужный файл заново.'
+    if (/upload is incomplete|missing chunks/i.test(error.message)) return 'Сервер принял не все части файла. Нажмите «Продолжить», чтобы сверить прогресс и докачать недостающее.'
+    if (/upload is being finalized|finalization is reserved/i.test(error.message)) return 'Сервер уже завершает сохранение. Подождите и продолжите эту загрузку, не создавая новую.'
+    if (/chunk size exceeds allowed maximum/i.test(error.message)) return 'Размер части превышает предел сервера. Проверьте ограничение загрузки в настройках сервера.'
+    if (error.status === 413) return 'Сервер отклонил слишком большой запрос. Проверьте ограничения загрузки.'
+    if (/invalid filename/i.test(error.message)) return 'Имя файла не подходит. Переименуйте файл и добавьте его заново.'
     if (/file size|file.*too large|размер.*превыш|exceed.*maximum|exceed.*limit/i.test(error.message)) return 'Размер файла превышает допустимый предел загрузки.'
     if (/quota|storage.*exceeded|недостаточно.*мест|квот/i.test(error.message)) return 'Недостаточно места в хранилище.'
     if (error.kind === 'network') return 'Нет связи с сервером.'
-    if (isUploadCapacityError(error)) return 'Недостаточно свободного места на SSD или HDD. Освободите место и продолжите загрузку.'
+    if (isUploadCapacityError(error)) {
+      if (/insufficient hdd capacity/i.test(error.message)) return 'Недостаточно свободного места на HDD для сохранения файла. Освободите место и продолжите.'
+      if (/insufficient ssd capacity/i.test(error.message)) return 'Недостаточно свободного места на SSD для новых частей. Освободите место или дождитесь записи других файлов.'
+      return 'Недостаточно свободного места на SSD или HDD. Освободите место и продолжите загрузку.'
+    }
     if (isUploadBusyError(error)) return 'Хранилище занято или временно недоступно. Подождите и продолжите загрузку.'
     if (error.kind === 'server') return 'Временная ошибка сервера.'
     if (error.kind === 'authentication') return 'Авторизация истекла. Войдите снова.'
