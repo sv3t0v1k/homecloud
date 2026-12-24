@@ -149,6 +149,22 @@ describe("SSD upload service portable API orchestration", () => {
     fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(hdd, { recursive: true, force: true });
   });
 
+  it("verifies the whole-file preflight with exactly one SHA-256 state across all chunks", async () => {
+    const parts = [Buffer.alloc(1024 * 1024 + 17, 0x5a), Buffer.alloc(17, 0x7b)];
+    const expected = createHash("sha256").update(Buffer.concat(parts)).digest("hex");
+    for (const [index, data] of parts.entries()) fs.writeFileSync(path.join(root, `profile-${index}`), data, { mode: 0o600 });
+    const crypto = jest.requireActual<typeof import("node:crypto")>("node:crypto");
+    const create = jest.spyOn(crypto, "createHash");
+    const session = { totalChunks: 2, totalSize: parts[0].length + parts[1].length, chunkSize: parts[0].length, expectedSha256: expected } as UploadSessionEntity;
+    try {
+      await service["verifySourceBeforeReservation"](session, index => fs.openSync(path.join(root, `profile-${index}`), "r"));
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith("sha256");
+      fs.writeFileSync(path.join(root, "profile-1"), Buffer.alloc(17, 0x7c));
+      await expect(service["verifySourceBeforeReservation"](session, index => fs.openSync(path.join(root, `profile-${index}`), "r"))).rejects.toThrow("Whole-file checksum mismatch");
+    } finally { create.mockRestore(); }
+  });
+
   it("uses one bounded MiB for finalization preflight while preserving the ordinary chunk digest", async () => {
     const data = Buffer.alloc(2 * 1024 * 1024 + 17, 0x5a);
     const filename = path.join(root, "profile-synthetic");
@@ -158,7 +174,7 @@ describe("SSD upload service portable API orchestration", () => {
     try {
       const expected = createHash("sha256").update(data).digest("hex");
       const whole = createHash("sha256");
-      expect(await service["digest"](fd, data.length, whole)).toBe(expected);
+      await service["hashChunk"](fd, data.length, whole, 1024 * 1024);
       expect(whole.digest("hex")).toBe(expected);
       expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(1024 * 1024);
       read.mockClear();

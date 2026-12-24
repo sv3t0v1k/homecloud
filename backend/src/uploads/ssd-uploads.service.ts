@@ -385,23 +385,23 @@ export class SsdUploadsService {
     const rows = await manager.query(`SELECT id FROM ssd_finalization_operations WHERE "sessionId"=$1 AND "cleanupState"='pending'`, [sessionId]);
     if (rows.length) throw new ServiceUnavailableException("Upload finalization is reserved; recovery required");
   }
-  private async digest(fd: number, expectedSize: number, whole?: ReturnType<typeof createHash>): Promise<string> {
+  private async hashChunk(fd: number, expectedSize: number, hash: ReturnType<typeof createHash>, bufferSize: number): Promise<void> {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.size !== expectedSize) throw new BadRequestException("Chunk size or type changed");
-    const hash = createHash("sha256");
-    // Only the exclusive finalization preflight needs the larger sequential
-    // buffer; ordinary parallel ingress keeps its original memory bound.
-    const buffer = Buffer.allocUnsafe(whole ? FINALIZER_BUFFER_BYTES : 64 * 1024);
+    const buffer = Buffer.allocUnsafe(bufferSize);
     for (let offset = 0; offset < expectedSize;) {
       const count = await new Promise<number>((resolve, reject) => fs.read(fd, buffer, 0, Math.min(buffer.length, expectedSize - offset), offset, (error, count) => error ? reject(error) : resolve(count)));
       if (!count) throw new BadRequestException("Truncated chunk");
-      const block = buffer.subarray(0, count);
-      hash.update(block);
-      whole?.update(block);
+      hash.update(buffer.subarray(0, count));
       offset += count;
     }
     const after = fs.fstatSync(fd);
     if (after.dev !== stats.dev || after.ino !== stats.ino || after.size !== stats.size || after.mtimeMs !== stats.mtimeMs || after.ctimeMs !== stats.ctimeMs) throw new BadRequestException("Chunk changed while hashing");
+  }
+  private async digest(fd: number, expectedSize: number): Promise<string> {
+    const hash = createHash("sha256");
+    // Ordinary parallel ingress retains its existing 64 KiB memory bound.
+    await this.hashChunk(fd, expectedSize, hash, 64 * 1024);
     return hash.digest("hex");
   }
   async uploadChunk(userId: number, uploadId: string, chunkIndex: number, data: Buffer | IngressChunkFile, capability?: SsdIngressCapability, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
@@ -514,7 +514,9 @@ export class SsdUploadsService {
     for (let index = 0; index < session.totalChunks; index++) {
       const size = Math.min(session.chunkSize, session.totalSize - index * session.chunkSize);
       const fd = openChunk(index);
-      try { await this.digest(fd, size, whole); }
+      // Preflight authenticates only the complete ordered byte sequence. The
+      // journal-backed assembly independently verifies each part and the whole file.
+      try { await this.hashChunk(fd, size, whole, FINALIZER_BUFFER_BYTES); }
       finally { fs.closeSync(fd); }
     }
     if (whole.digest("hex") !== session.expectedSha256)
