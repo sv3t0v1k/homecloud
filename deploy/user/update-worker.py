@@ -9915,6 +9915,47 @@ def start_registered_append_writer(config,deps,installed,project,binding):
     check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--no-deps','--wait','--wait-timeout','60',_APPEND_ROLE],timeout=90)
     return register_qualified_append_generation(config,deps,installed,project,binding)
 
+def recover_stopped_nfs_append_writer(deps,*,channel=None,restart=False):
+    """Explicit host-only retirement of a deliberately stopped/crashed writer.
+    Existing unresolved DB operations are retained for exact owner reconciliation.
+    Never stop a running writer in this recovery mode and never delete NAS bytes.
+    """
+    require(NFS_APPEND_RUNTIME_ENABLED,'NFS append lifecycle is not yet qualified')
+    require(os.geteuid()==0 and sys.platform=='linux' and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
+            'NFS append retirement requires permanent signed Linux launcher')
+    config=load_config();channel=configured_channel(config) if channel is None else channel;check_ssd_setup(config,channel)
+    descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()),'finish existing signed maintenance first')
+        key=load_public_key();installed,payload=read_installed_lock()
+        require(verify_local_deployment(config,deps,key)==(installed,payload),'writer recovery requires installed signed source')
+        require_bound_runtime_launcher(config,installed);project,_=verify_recovery_runtime(config,key,signed_updates=True)
+        binding=qualified_external_compose(config,installed);require(external_binding_has_append(binding),'no approved NFS append writer')
+        directory=append_ledger_directory();journal=directory/'retirement.pending.json'
+        active=append_ledger_read(directory,'active.json')
+        if active is None:
+            require(_nfs_profile_present(journal),'no registered stopped generation to retire')
+            prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
+            active=validate_append_generation_receipt(prior['receipt'])
+        command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+        def stopped():
+            verify_ssd_rollback_locks(descriptors)
+            require(qualified_external_compose(config,installed)==binding and read_installed_lock()==(installed,payload), 'writer recovery authority changed')
+            selected=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+            if selected:
+                current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+                require(current['stopped'] and current['containerId']==active['containerId'] and current['startedAt']==active['startedAt'],
+                        'stop the exact writer before explicit retirement')
+            else:require(_nfs_profile_present(journal),'writer disappearance is not an owned retirement')
+        stopped()
+        retire_qualified_append_generation(config,deps,installed,project,binding,stopped)
+        if restart:
+            start_registered_append_writer(config,deps,installed,project,binding)
+        print('NFS_APPEND_STOPPED_GENERATION_RETIRED')
+    finally:release_operation_locks(descriptors)
+
+
 def activate_external_nfs_append_libraries(deps,*,channel=None):
     """Explicit host-only approval; one immutable writable export, stopped stack.
     No arbitrary path or implicit v2 migration. Reconnect repeats same receipt.
@@ -16005,6 +16046,7 @@ def main(argv=None, deps=None):
                                         'activate-external-libraries', 'activate-external-libraries-test',
                                         'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
                                         'activate-external-nfs-append-libraries', 'activate-external-nfs-append-libraries-test',
+                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
@@ -16065,6 +16107,9 @@ def main(argv=None, deps=None):
 
     require(args.generation is None, 'unexpected worker argument')
 
+    if args.mode in ('retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer'):
+        require(args.generation is None,'unexpected writer retirement selector')
+        return recover_stopped_nfs_append_writer(deps,restart=args.mode.startswith('recover-'))
     if args.mode in ('activate-external-nfs-append-libraries','activate-external-nfs-append-libraries-test'):
         require(args.generation is None,'unexpected NFS append enrollment selector')
         return activate_external_nfs_append_libraries(deps,**({'channel':'test'} if args.mode.endswith('-test') else {}))
