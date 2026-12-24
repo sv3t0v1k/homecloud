@@ -91,3 +91,30 @@ it('fails closed without durable pointer storage; no possible mutation is issued
   mount();pick();submit();await screen.findByRole('alert')
   expect(vi.mocked(apiRequest)).not.toHaveBeenCalled()
 })
+
+it('only a positively verified empty reservation may explicitly cancel; cancelled tombstone is terminal and may start deliberate new operation',async()=>{
+  sessionStorage.setItem(key,id)
+  vi.mocked(apiRequest).mockImplementation(async cfg=>{
+    if(cfg.url===path+'/'+id)return receipt('ready','0') as never
+    if(cfg.url===path+'/'+id+'/cancel')return receipt('cancelled','1') as never
+    throw Error('unexpected write')
+  })
+  mount()
+  fireEvent.click(await screen.findByRole('button',{name:'Отменить пустую загрузку'}))
+  await screen.findByText(/Пустая загрузка отменена/)
+  expect(vi.mocked(apiRequest).mock.calls.map(([c])=>c.url)).toEqual([path+'/'+id,path+'/'+id+'/cancel'])
+  expect(sessionStorage.getItem(key)).toBe(id)
+  fireEvent.click(screen.getByRole('button',{name:'Загрузить другой файл'}))
+  expect(sessionStorage.getItem(key)).toBeNull()
+})
+it('refresh after saved-but-not-indexed can only advance the same DONE operation; never sends body',async()=>{
+  sessionStorage.setItem(key,id)
+  vi.mocked(apiRequest).mockImplementation(async cfg=>{
+    if(cfg.url===path+'/'+id)return receipt('done','6',false) as never
+    if(cfg.url===path+'/'+id+'/advance')return receipt('done','6',true) as never
+    throw Error('unexpected write')
+  })
+  mount();fireEvent.click(await screen.findByRole('button',{name:'Обновить список'}))
+  await screen.findByText('Файл добавлен.')
+  expect(vi.mocked(apiRequest).mock.calls.map(([c])=>c.url)).toEqual([path+'/'+id,path+'/'+id+'/advance'])
+})

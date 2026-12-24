@@ -123,6 +123,24 @@ export class NfsAppendCatalogue {
     await this.db.transaction((m) => this.recheck(m, actor, binding));
     return profile;
   }
+  // Cancellation is metadata-only, requires fresh owner auth but deliberately
+  // not remote mount or write ACL. Never reveal any catalogue data or let
+  // this weaker target resolution authorize CREATE/LINK/read status.
+  async cancellationTarget(
+    actor: UserInfo,
+    id: string,
+    key: string,
+  ): Promise<NfsAppendSource> {
+    if (!externalLibraryId.test(id) || !/^[a-f0-9]{64}$/.test(key)) denied();
+    return this.db.transaction(async (manager) => {
+      await assertNfsActor(manager, actor);
+      const library = await readNfsGeneration(manager, id, true);
+      const p = this.registry.registered(library.source_identity)?.source;
+      if (p?.version !== 3 || key !== libraryPathKey([p.uploadDirectory]))
+        denied();
+      return p;
+    });
+  }
   async refreshAfterDone(
     actor: UserInfo,
     id: string,

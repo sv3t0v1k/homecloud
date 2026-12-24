@@ -8,9 +8,9 @@ import { formatBytes } from '../ui/formatBytes'
 
 const maxBytes=1024**3
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
-type State='ready'|'waiting'|'inspect'|'partial'|'prepared'|'retry-publish'|'verify-publish'|'reconcile'|'conflict'|'done'
+type State='ready'|'waiting'|'inspect'|'partial'|'prepared'|'retry-publish'|'verify-publish'|'reconcile'|'conflict'|'done'|'cancelled'
 type Receipt={operationId:string;name:string;size:string;revision:string;state:State;indexed?:boolean}
-const states:State[]=['ready','waiting','inspect','partial','prepared','retry-publish','verify-publish','reconcile','conflict','done']
+const states:State[]=['ready','waiting','inspect','partial','prepared','retry-publish','verify-publish','reconcile','conflict','done','cancelled']
 function verified(value:unknown,operation:string):Receipt{
   if(!value||typeof value!=='object')throw Error()
   const v=value as Receipt
@@ -30,6 +30,7 @@ const stateText:Record<State,string>={
   reconcile:'Проверяем, что файл добавлен полностью и доступен без промежуточных копий.',
   conflict:'В папке уже есть файл с таким именем. Существующий файл не изменён. Обратитесь к администратору.',
   done:'Файл добавлен.',
+  cancelled:'Пустая загрузка отменена. Файлы на диске не изменены.',
 }
 type Props={path:string;onUploaded():void;onBusyChange?(busy:boolean):void}
 export function NfsAppendUpload(props:Props){
@@ -78,10 +79,10 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange}:Props
   function apply(v:Receipt,signal:AbortSignal,generation:number){
     if(signal.aborted||!mounted.current||generation!==tokenStorage.getOwnerGeneration())throw Error()
     setReceipt(v)
-    if(v.state==='done'){setFile(null);if(inputRef.current)inputRef.current.value='';notify.current()}
+    if(v.state==='done'||v.state==='cancelled'){setFile(null);if(inputRef.current)inputRef.current.value='';if(v.state==='done')notify.current()}
     return v
   }
-  function options(signal:AbortSignal,generation:number){return {signal,ownerGenerationUsed:generation,skipRefresh:true,timeout:310_000}}
+  function options(signal:AbortSignal,generation:number){return {signal,ownerGenerationUsed:generation,skipRefresh:true,timeout:370_000}}
   function url(id:string){return path+'/'+encodeURIComponent(id)}
   async function step(id:string,v:Receipt,signal:AbortSignal,generation:number){
     setLabel(v.state==='prepared'||v.state==='retry-publish'?'Добавляем файл в папку…':'Проверяем сохранение…')
@@ -143,6 +144,15 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange}:Props
     if(!operation||!receipt||busy)return
     void run(async(signal,generation)=>{await step(operation,receipt,signal,generation)})
   }
+  function cancelEmpty(){
+    if(!operation||receipt?.state!=='ready'||busy)return
+    const id=operation,revision=receipt.revision
+    void run(async(signal,generation)=>{
+      setLabel('Отменяем пустую загрузку…')
+      const v=verified(await apiRequest<unknown>({method:'POST',url:url(id)+'/cancel',data:{revision},...options(signal,generation)}),id)
+      apply(v,signal,generation)
+    })
+  }
   const eligible=!receipt||receipt.state==='ready'
   return <form className="nfs-append-upload" onSubmit={submit}>
     <p className="muted">Добавление нового файла. Существующие файлы не заменяются. До 1 ГиБ.</p>
@@ -160,9 +170,11 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange}:Props
     {error?<p className="inline-alert" role="alert">{error}</p>:null}
     <div className="external-libraries__actions">
       {eligible?<button className="button button--primary" disabled={!file||busy} type="submit">{operation?'Продолжить ту же загрузку':'Загрузить'}</button>:null}
-      {operation&&receipt?.state!=='done'?<button className="button button--ghost" disabled={busy} type="button" onClick={()=>checkStatus()}>Проверить состояние</button>:null}
+      {operation&&receipt?.state!=='done'&&receipt?.state!=='cancelled'?<button className="button button--ghost" disabled={busy} type="button" onClick={()=>checkStatus()}>Проверить состояние</button>:null}
       {receipt&&(['waiting','inspect','prepared','retry-publish','verify-publish','reconcile'] as State[]).includes(receipt.state)?<button className="button button--primary" disabled={busy} type="button" onClick={recover}>{receipt.state==='prepared'||receipt.state==='retry-publish'?'Завершить добавление':'Проверить запись'}</button>:null}
-      {receipt?.state==='done'?<button className="button button--primary" disabled={busy} type="button" onClick={()=>{try{sessionStorage.removeItem(key);setOperation(null);setReceipt(null);setFile(null);setError('')}catch{setError('Не удалось сохранить состояние загрузки.')}}}>Загрузить другой файл</button>:null}
+      {receipt?.state==='ready'?<button className="button button--ghost" disabled={busy} type="button" onClick={cancelEmpty}>Отменить пустую загрузку</button>:null}
+      {receipt?.state==='done'&&receipt.indexed!==true?<button className="button button--ghost" disabled={busy} type="button" onClick={recover}>Обновить список</button>:null}
+      {receipt?.state==='done'||receipt?.state==='cancelled'?<button className="button button--primary" disabled={busy} type="button" onClick={()=>{try{sessionStorage.removeItem(key);setOperation(null);setReceipt(null);setFile(null);setError('')}catch{setError('Не удалось сохранить состояние загрузки.')}}}>Загрузить другой файл</button>:null}
     </div>
   </form>
 }

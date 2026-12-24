@@ -51,6 +51,9 @@ import {
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import { AppendOperationRepository } from "./nfs-append/nfs-append-operations";
 import { NfsAppendCatalogue } from "./nfs-append/nfs-append-catalogue";
+import { assertActiveNfsAppendGeneration } from "./nfs-append/nfs-append-generation-registry";
+import { openWriterChannel } from "./nfs-append/nfs-append-writer-client";
+import type { NfsAppendSource } from "./nfs-append/nfs-append-profile";
 import type { LibrarySnapshotStore } from "./library-index";
 import {
   SqlLibrarySnapshotStore,
@@ -292,6 +295,36 @@ export class ExternalLibrariesService {
   async resolveAppendUploadTarget(actor: UserInfo, id: string, key: string) {
     if (!this.appendCatalogue) throw new NotFoundException();
     return this.appendCatalogue.resolve(actor, id, key);
+  }
+  async resolveAppendCancellationTarget(
+    actor: UserInfo,
+    id: string,
+    key: string,
+  ) {
+    if (!this.appendCatalogue) throw new NotFoundException();
+    return this.appendCatalogue.cancellationTarget(actor, id, key);
+  }
+  async assertAppendWriterReady(
+    actor: UserInfo,
+    p: NfsAppendSource,
+    operationId: string,
+  ) {
+    if (
+      !this.appendCatalogue ||
+      this.nfsRegistry.registered(p.identity)?.source.version !== 3
+    )
+      throw new NotFoundException();
+    const ch = await openWriterChannel(p, {
+      operationId,
+      ownerId: String(actor.userId),
+      sourceIdentity: p.identity,
+      action: "stage",
+    });
+    try {
+      await assertActiveNfsAppendGeneration(p, ch.generationId);
+    } finally {
+      ch.close();
+    }
   }
   async refreshAfterNfsAppend(
     actor: UserInfo,

@@ -15,6 +15,7 @@ import { AppendOperationRepository } from "./nfs-append-operations";
 import type { NfsAppendSource } from "./nfs-append-profile";
 import { NfsAppendWriteService } from "./nfs-append-write-service";
 import { uuid } from "./nfs-append-writer-wire";
+import { verifyRetiredNfsAppendGeneration } from "./nfs-append-generation-registry";
 import {
   appendError,
   appendRevision,
@@ -32,6 +33,11 @@ export interface NfsAppendUploadTarget {
     actor: UserInfo,
     id: string,
     folderKey: string,
+  ): Promise<NfsAppendSource>;
+  resolveAppendCancellationTarget(
+    actor: UserInfo,
+    id: string,
+    key: string,
   ): Promise<NfsAppendSource>;
   // C2: live approved writer generation, checked before a new reservation.
   assertAppendWriterReady(
@@ -60,6 +66,7 @@ export class NfsAppendUploadService {
     id: string,
     folder: string,
     operation?: string,
+    cancelling = false,
   ) {
     const owner = String(actor.userId);
     if (
@@ -70,7 +77,9 @@ export class NfsAppendUploadService {
       (operation !== undefined && !uuid(operation))
     )
       throw new NotFoundException();
-    const p = await this.target.resolveAppendUploadTarget(actor, id, folder);
+    const p = cancelling
+      ? await this.target.resolveAppendCancellationTarget(actor, id, folder)
+      : await this.target.resolveAppendUploadTarget(actor, id, folder);
     if (
       p.version !== 3 ||
       p.kind !== "nfs4-appendonly" ||
@@ -80,7 +89,7 @@ export class NfsAppendUploadService {
     const a = createNfsAppendAdmission(p, actor, id),
       repo = new AppendOperationRepository(
         this.db,
-        undefined,
+        verifyRetiredNfsAppendGeneration,
         a.stage,
         a.reserve,
       ),
@@ -89,6 +98,7 @@ export class NfsAppendUploadService {
       p,
       repo,
       service,
+      authorizeCancel: a.cancel,
       owner,
       ref: { operationId: operation ?? "", ownerId: owner },
     };
@@ -157,6 +167,54 @@ export class NfsAppendUploadService {
       appendError(e);
     }
   }
+  async cancel(
+    actor: UserInfo,
+    id: string,
+    folder: string,
+    operation: string,
+    revisionInput: unknown,
+  ) {
+    try {
+      const revision = appendRevision(revisionInput),
+        { p, repo, ref, authorizeCancel } = await this.context(
+          actor,
+          id,
+          folder,
+          operation,
+          true,
+        );
+      const row = expectCurrent(await repo.load(p, ref));
+      // Idempotent receipt on an already-confirmed immutable tombstone;
+      // never DELETE the reservation or dispatch a worker.
+      if (row.phase === "cancelled") return uploadView(row);
+      expectCurrent(row, revision);
+      if (uploadView(row).state !== "ready")
+        throw new ConflictException(
+          "Only a verified empty reservation can be cancelled",
+        );
+      return uploadView(
+        await repo.cancelReserved(p, ref, revision, authorizeCancel),
+      );
+    } catch (e) {
+      appendError(e);
+    }
+  }
+  private async collectExact(
+    service: NfsAppendWriteService,
+    repo: AppendOperationRepository,
+    p: NfsAppendSource,
+    ref: { operationId: string; ownerId: string },
+    revision: string,
+  ) {
+    try {
+      return await service.collectLost(p, ref, revision);
+    } catch {
+      // Only C2's independently verified retired generation can clear a
+      // lost-generation claim. Never infer from timeout, a new generation
+      // or inaccessible socket. New raw actions still require inspect/ACL.
+      return repo.reapOrphan(p, ref, revision);
+    }
+  }
   async advance(
     actor: UserInfo,
     id: string,
@@ -176,7 +234,7 @@ export class NfsAppendUploadService {
         state = uploadView(current).state;
       const result =
         state === "waiting"
-          ? await service.collectLost(p, ref, revision)
+          ? await this.collectExact(service, repo, p, ref, revision)
           : state === "inspect"
             ? await service.inspect(p, ref, revision)
             : state === "prepared" || state === "retry-publish"
@@ -187,7 +245,7 @@ export class NfsAppendUploadService {
       const verified = await this.context(actor, id, folder, operation);
       if (verified.p.identity !== p.identity) throw new NotFoundException();
       let indexed: boolean | undefined;
-      if (current.phase !== "done" && result.phase === "done") {
+      if (result.phase === "done") {
         try {
           indexed = await this.target.refreshAfterNfsAppend(
             actor,

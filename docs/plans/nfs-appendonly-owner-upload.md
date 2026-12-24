@@ -59,3 +59,50 @@ build, targeted lint. No actual mounted NFS or transport proof in this
 D qualification. The production resolver, exact done-file publication,
 generation retirement, cancellation and scoped ingress/module registration
 remain the dependent integration steps. No arbitrary non-admin reindex.
+
+## D2, D3: подключение к доказанным A/B/C2 контрактам
+
+D2: `NfsAppendCatalogue` работает только с текущим подписанным v3-профилем
+и exact direct folder FH. В админке разрешается только явный список
+upload_users этой папки; наследование, publish и legacy /upload закрыты.
+Положительная canAppend появляется лишь после fresh reader FD/FH proof
+действительно проверенного каталога. Явное включение:
+`HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED=1`; по умолчанию
+недоступно. C2 требует approved active generation до новой резервации и
+до каждой отправки child; иной generation не разрешается по TTL/PID.
+
+После durable DONE fresh reader inspect только точного final из
+сохранённого intent (имя, FH, размер, signed ancestry, nlink1).
+Под краткой транзакцией: свежий owner/session + explicit ACL, exact
+current revision/generation/source, текущая pending visibility и точный
+immutable terminal receipt. При отличающейся уже индексированной записи
+ничего не менять. При отсутствии бережно копировать предыдущие строки
+в новый generation, добавить только одну exact file row, CAS публикации;
+старое поколение удаляется в той же транзакции. Лимит 50k записей и
+консервативный лимит JSON 24MiB. Никогда не запускать общий scan от owner.
+При fail-closed результат «сохранён, ожидает индексации», повторная кнопка
+«Обновить список» проверяет только ту же DONE row, не raw upload.
+
+D3: явная POST /:operation/cancel {revision} только для подтверждённой
+пустой резервации или exact inspected missing; owner/session свежая даже
+если read/upload ACL уже отозван. В PG неизменяемый cancelled tombstone;
+ни одного файла/байта на NAS не удалять. Не разрешать cancel при любом
+claim, prepared, publishing, partial, conflict или uncertain. Новый UUID
+только после положительного терминального DONE/cancelled и отдельного
+действия пользователя. Потеря связи — тот же operationId.
+Если прежний generation действительно retired по C2, владелец может
+явно собрать exact orphan evidence → uncertain → inspect/reconcile.
+Ни один неизвестный результат автоматически не переотправляется.
+
+Совместная local qualification на дереве после A/C1/C2 + B + D1/D2/D3:
+218/218 backend (19 узких NFS suites), 44/44 FE (6 external-libraries suites),
+оба production build, ESLint изменённых файлов. Synthetic reader/child,
+реальные временные PostgreSQL/Unix-сокеты, JWT/HTTP fixture. Не реальный NAS,
+не актуальная production topology и не подписанный Linux образ.
+D3 `NfsAppendUploadModule` определён, но **не подключён** в AppModule.
+Нужен явный следующий integration gate, отдельное точное правило ingress
+для /nfs-append/:operation/body (1GiB, 375s, request buffering off, proxy
+retry forbidden) и /advance (малый metadata body, 375s). Клиентский
+предел 370s на запрос. Stage может занимать до 300s + короткие
+проверки целевой папки и SQL. Интеграционный synthetic Linux proof должен
+проверить лимит/отказы через фактический HTTP ingress, а также recovery.

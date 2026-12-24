@@ -120,6 +120,20 @@ describe("owner-only NFS append API boundary", () => {
       "done",
     );
   });
+  it("distinguishes cancelled tombstone from any writable state and uncertain publish", () => {
+    expect(
+      uploadView(row({ phase: "cancelled", stageAllowed: false })).state,
+    ).toBe("cancelled");
+    expect(
+      uploadView(
+        row({
+          phase: "publishing",
+          stageAllowed: false,
+          holdReason: "uncertain",
+        }),
+      ).state,
+    ).toBe("verify-publish");
+  });
   it("rejects forged fields, noncanonical UUID or over-limit size before reserve", () => {
     const x = {
       operationId: r.operationId,

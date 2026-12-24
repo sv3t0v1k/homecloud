@@ -23,7 +23,8 @@ export type UploadState =
   | "verify-publish"
   | "reconcile"
   | "conflict"
-  | "done";
+  | "done"
+  | "cancelled";
 export interface UploadView {
   operationId: string;
   name: string;
@@ -35,6 +36,7 @@ export interface UploadView {
 export function uploadView(o: AppendOperation, indexed?: boolean): UploadView {
   let state: UploadState;
   if (o.phase === "done") state = "done";
+  else if (o.phase === "cancelled") state = "cancelled";
   else if (o.claim) state = "waiting";
   else if (o.holdReason === "conflict") state = "conflict";
   else if (o.holdReason === "partial-stage") state = "partial";

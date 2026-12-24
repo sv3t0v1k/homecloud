@@ -55,6 +55,30 @@ export class NfsAppendUploadController {
   ) {
     return this.uploads.stage(req.user, id, folder, operation, revision, req);
   }
+  @Post(":operation/cancel")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  cancel(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+    @Param("operation") operation: string,
+    @Body() input: unknown,
+  ) {
+    const body = input as { revision?: unknown } | null;
+    return this.uploads.cancel(
+      req.user,
+      id,
+      folder,
+      operation,
+      body &&
+        typeof body === "object" &&
+        !Array.isArray(body) &&
+        Object.keys(body).length === 1
+        ? body.revision
+        : undefined,
+    );
+  }
   @Post(":operation/advance")
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")

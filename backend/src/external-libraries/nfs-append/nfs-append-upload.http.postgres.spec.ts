@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Test } from "@nestjs/testing";
 import {
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
   type ExecutionContext,
   type INestApplication,
@@ -22,6 +23,8 @@ import {
 } from "./nfs-append-upload.service";
 import { NfsAppendWriteService } from "./nfs-append-write-service";
 import { AppendOperationRepository } from "./nfs-append-operations";
+import { createNfsAppendAdmission } from "./nfs-append-admission";
+import * as generationRegistry from "./nfs-append-generation-registry";
 import type { UserInfo } from "../../auth/jwt.strategy";
 const socket = process.env.HOMECLOUD_NFS_APPEND_TEST_PG_SOCKET,
   pg = socket ? describe : describe.skip;
@@ -57,7 +60,9 @@ const make = () => ({
 pg("unregistered append HTTP controller on isolated PG", () => {
   let app: INestApplication, db: DataSource;
   let resolution = 0,
-    refreshes = 0;
+    refreshes = 0,
+    readiness = 0,
+    readyAllowed = true;
   beforeAll(async () => {
     if (
       !/^\/tmp\/hc110-nfs-append-ops-pg\.[A-Za-z0-9]+\/socket$/.test(
@@ -101,7 +106,20 @@ pg("unregistered append HTTP controller on isolated PG", () => {
                 return p;
               });
             },
-            assertAppendWriterReady: async () => {},
+            resolveAppendCancellationTarget: async (
+              actor: UserInfo,
+              id: string,
+              key: string,
+            ) => {
+              if (id !== library || key !== folder)
+                throw new NotFoundException();
+              await db.transaction((manager) => assertNfsActor(manager, actor));
+              return p;
+            },
+            assertAppendWriterReady: async () => {
+              readiness++;
+              if (!readyAllowed) throw new ServiceUnavailableException();
+            },
             refreshAfterNfsAppend: async () => {
               refreshes++;
               return false;
@@ -132,6 +150,8 @@ pg("unregistered append HTTP controller on isolated PG", () => {
   beforeEach(async () => {
     resolution = 0;
     refreshes = 0;
+    readiness = 0;
+    readyAllowed = true;
     await db.query(
       `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
     );
@@ -264,5 +284,77 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     await db.query('UPDATE users SET "sessionVersion"=2 WHERE id=1');
     await good().send(Buffer.from("abc")).expect(404);
     expect(stage).toHaveBeenCalledTimes(1);
+  });
+  it("fails closed before reserve absent approved writer; cancellation only exact owner empty CAS even after ACL withdrawal", async () => {
+    readyAllowed = false;
+    const o = make();
+    await http()
+      .post(route)
+      .set("Authorization", "Bearer fixture-one")
+      .send(o)
+      .expect(503);
+    expect(readiness).toBe(1);
+    expect(
+      await db.query("SELECT operation_id FROM nfs_append_operations"),
+    ).toEqual([]);
+    readyAllowed = true;
+    const { url } = await reserve(o);
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
+    const cancel = (owner: string, revision: string) =>
+      http()
+        .post(url + "/cancel")
+        .set("Authorization", "Bearer fixture-" + owner)
+        .send({ revision });
+    await cancel("two", "0").expect(404);
+    await cancel("one", "1").expect(409);
+    const first = await cancel("one", "0").expect(200);
+    expect(first.body.state).toBe("cancelled");
+    const again = await cancel("one", "0").expect(200);
+    expect(again.body).toEqual(first.body);
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[1,2]");
+    await http()
+      .post(url + "/body?revision=" + first.body.revision)
+      .set("Authorization", "Bearer fixture-one")
+      .set("Content-Type", "application/octet-stream")
+      .send(Buffer.from("abc"))
+      .expect(409);
+    const prior = await http()
+      .post(route)
+      .set("Authorization", "Bearer fixture-one")
+      .send(o)
+      .expect(200);
+    expect(prior.body.state).toBe("cancelled");
+    expect(readiness).toBe(2);
+  });
+  it("live/unknown claim never cancels; only trusted retired generation clears to uncertain inspect", async () => {
+    const { o, url } = await reserve(),
+      who = { userId: 1, email: "fixture@example.test", sessionVersion: "1" };
+    const a = createNfsAppendAdmission(p, who, library),
+      repo = new AppendOperationRepository(db, undefined, a.stage, a.reserve);
+    const ref = { operationId: o.operationId, ownerId: "1" },
+      claimed = await repo.claim(p, ref, "0", randomUUID(), "stage");
+    await http()
+      .post(url + "/cancel")
+      .set("Authorization", "Bearer fixture-one")
+      .send({ revision: claimed.revision })
+      .expect(409);
+    jest
+      .spyOn(NfsAppendWriteService.prototype, "collectLost")
+      .mockRejectedValue(Error("never observed close"));
+    const retired = jest
+      .spyOn(generationRegistry, "verifyRetiredNfsAppendGeneration")
+      .mockResolvedValue(false);
+    const next = () =>
+      http()
+        .post(url + "/advance")
+        .set("Authorization", "Bearer fixture-one")
+        .send({ revision: claimed.revision });
+    await next().expect(503);
+    expect((await repo.load(p, ref))?.claim).toEqual(claimed.claim);
+    retired.mockResolvedValue(true);
+    const h = await next().expect(200);
+    expect(h.body.state).toBe("inspect");
+    expect((await repo.load(p, ref))?.claim).toBeNull();
+    expect((await repo.load(p, ref))?.stageAllowed).toBe(false);
   });
 });
