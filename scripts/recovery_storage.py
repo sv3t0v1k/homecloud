@@ -570,7 +570,41 @@ def verify_backup_inhibitor(
         os.close(directory)
 
 
-def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
+def reference_safe_writer_path(source, wrappers):
+    """Resolve local aliases without descending into a protected NFS wrapper.
+
+    A read-only reference needs no remote writer fence or device identity.
+    Check a symlink target lexically before touching the next component.
+    """
+    def overlaps(path):
+        return any(path == wrapper or path in wrapper.parents or wrapper in path.parents
+                   for wrapper in wrappers)
+
+    path = Path(clean_path(source))
+    for _ in range(41):
+        backup_require(path.is_absolute() and not overlaps(path),
+                       'Writable container overlaps NFS reference wrapper')
+        current = Path('/')
+        parts = path.parts[1:]
+        for index, part in enumerate(parts):
+            if part == '..':
+                current = current.parent
+                continue
+            current = current / part
+            backup_require(not any(current == wrapper or wrapper in current.parents for wrapper in wrappers),
+                           'Writable container overlaps NFS reference wrapper')
+            if stat.S_ISLNK(current.lstat().st_mode):
+                link = Path(os.readlink(current))
+                destination = link if link.is_absolute() else current.parent / link
+                path = destination.joinpath(*parts[index+1:])
+                break
+        else:
+            backup_require(not overlaps(current),'Writable container overlaps NFS reference wrapper')
+            return current
+    raise StorageError('Writable container source alias depth exceeded')
+
+
+def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), reference_external_roots=()):
     backend = only(
         query([
             *docker_command(), "inspect",
@@ -635,7 +669,8 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
             )
 
     protected_external = {}
-    for allowed in external_roots:
+    wrappers = tuple(Path(allowed) for allowed in reference_external_roots)
+    for allowed in (*external_roots,*wrappers):
         path = Path(allowed)
         backup_require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
                        'External writer fence root changed')
@@ -707,7 +742,8 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
                 "Unqualified writable mount source",
             )
 
-            path = Path(source).resolve(strict=True)
+            path = (reference_safe_writer_path(source,wrappers) if wrappers
+                    else Path(source).resolve(strict=True))
 
             # Compare filesystem identities as well as paths.
             # A bind alias of the root or its parent must not
@@ -740,7 +776,7 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
                 overlap = overlap or (
                     path == protected or protected in path.parents or path in protected.parents
                     or source_id in ancestors or identity in source_ancestors
-                    or source_id[0] == identity[0]
+                    or (protected not in wrappers and source_id[0] == identity[0])
                 )
             backup_require(
                 not overlap,
@@ -1492,7 +1528,8 @@ def read_test_backup_checkpoint(backup_id, *, capturing=False):
     return marker_identity
 
 
-def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None, external_roots=()):
+def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None, external_roots=(),
+                          reference_external_roots=()):
     """Capture belongs to this maintenance owner, never an existing restore."""
     backup_require(
         isinstance(marker_identity, list) and len(marker_identity) == 2
@@ -1514,6 +1551,8 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_roo
     options = {} if upload_root is None else {'upload_root':upload_root}
     if external_roots:
         options['external_roots'] = external_roots
+    if reference_external_roots:
+        options['reference_external_roots'] = reference_external_roots
     backend = verify_backup_writers(snapshot,**options)
     verify_backup_inhibitor(snapshot, backend, expected_identity=marker_identity)
 
@@ -2567,6 +2606,11 @@ def check_ordinary_backup_pending(snapshot, approved, environment):
     backup_require(result.returncode == 0,'ordinary capture pending upload or copy state refused')
 
 
+def ordinary_reference_writer_scope(plan):
+    wrappers = tuple(Path(clean_path(path)) for path in plan.get('manual_nfs_wrapper_paths',()))
+    return {'reference_external_roots':wrappers} if wrappers else {}
+
+
 def ordinary_backup_stream_proof(confirm, verify_pins, *, clock=time.monotonic):
     """Refresh costly signed/daemon/SQL proof without doing it per chunk.
 
@@ -2630,7 +2674,8 @@ def ordinary_backup_window(environment, approved, *, drain_handoff):
 
             def inhibited():
                 checked_storage(snapshot)
-                verify_backup_capture(snapshot,operation_fd,marker_id,upload_root=upload,external_roots=external)
+                verify_backup_capture(snapshot,operation_fd,marker_id,upload_root=upload,external_roots=external,
+                                      **ordinary_reference_writer_scope(plan))
                 check_ordinary_backup_pending(snapshot,approved,environment)
 
             # Catch an absent/substituted owned writer fence before lending the
