@@ -408,6 +408,9 @@ export class UploadQueue {
       return
     }
     if (job.file && (!Number.isSafeInteger(job.file.size) || job.file.size <= 0)) return
+    // Восстановление уже принятых частей без локального файла — та же
+    // незавершённая операция, а не повод для повторного создания сессии.
+    if (!job.file) job.selectedAfterRestore = true
     job.view.needsFile = false
     job.networkInterrupted = false
     this.clearDeferredRetry(job)

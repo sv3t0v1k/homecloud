@@ -753,6 +753,27 @@ describe('UploadQueue', () => {
     await vi.waitFor(() => expect(state(q, 'server-resume').state).toBe('completed'))
   })
 
+  it('does not readmit a restored file while source-free completion is awaiting the disk', async () => {
+    const server = fixture(), gate = deferred(), saved = window.localStorage
+    saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3,
+      uploadId: 'old', committedBytes: 3, fingerprint: await hash(Uint8Array.from([0, 1, 2]).buffer) }]))
+    server.sessions.set('old', { uploadId: 'old', filename: 'artifact.bin', totalSize: 3, chunkSize: 3,
+      totalChunks: 1, uploadedSize: 3, status: 'uploading', expiresAt: '2030-01-01T00:00:00Z',
+      chunks: [{ chunkIndex: 0, byteSize: 3, sha256: await hash(Uint8Array.from([0, 1, 2]).buffer) }] })
+    server.onComplete = () => gate.promise
+    const q = queue(saved)
+    q.resume('old')
+    await vi.waitFor(() => expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(1))
+    try {
+      await expect(q.addOwnerFile(file('artifact.bin', 3))).rejects.toThrow('уже докачивается')
+      expect(server.creates()).toBe(0)
+    } finally { gate.resolve() }
+    await vi.waitFor(() => expect(state(q, 'old').state).toBe('completed'))
+    expect(server.creates()).toBe(0)
+    expect(server.chunkIndexes()).toEqual([])
+    expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(1)
+  })
+
   it('reflected final part acknowledged while the tab was closed needs neither the old file nor a new admission', async () => {
     const server = fixture(), saved = window.localStorage
     saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3, uploadId: 'old', committedBytes: 0 }]))
