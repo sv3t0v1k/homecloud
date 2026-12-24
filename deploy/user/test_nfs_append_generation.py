@@ -38,6 +38,46 @@ class RegisterTests(unittest.TestCase):
    self.assertEqual(w.register_qualified_append_generation({},None,{},'fixture',{}),fresh)
    self.assertEqual(register['retired-'+GEN+'.json']['phase'],'retired')
 
+class RetireRestartedTests(unittest.TestCase):
+ def exercise(self, *, explicit=False, wrong_ipc=False, wrong_id=False):
+  import json
+  events=[];binding={'append_writer':{},'ssd':{'mode':'on'},'authority_sha256':AUTH}
+  stopped={'containerId':('7'*64 if wrong_id else CID),'startedAt':'2026-12-24T23:20:00.123456789Z','stopped':True}
+  ipc={'generation':{'generationId':('ae81c4a0-898f-481f-8b78-65a455db9b75' if wrong_ipc else GEN),'sourceIdentity':SOURCE,'containerHostname':CID[:12]},'directory':[1,1],'file':[1,2],'socket':[1,3]}
+  state={'active':RECEIPT,'container':CID,'retired':None}
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   root=Path(td);journal=root/'retirement.pending.json'
+   stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=root))
+   stack.enter_context(mock.patch.object(w,'qualified_compose_command',return_value=['docker','compose']))
+   stack.enter_context(mock.patch.object(w,'docker_prefix',return_value=['docker']))
+   stack.enter_context(mock.patch.object(w,'append_boot_id',return_value=BOOT))
+   stack.enter_context(mock.patch.object(w,'inspect_qualified_append_writer',return_value=stopped))
+   stack.enter_context(mock.patch.object(w,'append_ipc_snapshot',return_value=ipc))
+   stack.enter_context(mock.patch.object(w,'_nfs_profile_present',side_effect=lambda p:p==journal and journal.exists()))
+   stack.enter_context(mock.patch.object(w,'append_ledger_read',side_effect=lambda _,name:state['active'] if name=='active.json' else state['retired']))
+   stack.enter_context(mock.patch.object(w,'write_private_file',side_effect=lambda path,raw,**_:path.write_bytes(raw)))
+   stack.enter_context(mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*_:path.read_bytes()))
+   stack.enter_context(mock.patch.object(w,'fsync_dir'))
+   def run(c,d,command,**kw):
+    if 'rm' in command:events.append('rm');state['container']='';return CID
+    if 'stop' in command:events.append('stop');return CID
+    return state['container']
+   stack.enter_context(mock.patch.object(w,'check_output',side_effect=run))
+   def retire(d,old,**kw):
+    self.assertFalse(state['container']);self.assertTrue(kw['cgroup_absent']);events.append('retired');state['active']=None;state['retired']={**old,'phase':'retired'};return state['retired']
+   stack.enter_context(mock.patch.object(w,'append_ledger_publish_retired',side_effect=retire))
+   stack.enter_context(mock.patch.object(w,'append_cleanup_retired_ipc',side_effect=lambda actual:(events.append('cleanup'),self.assertEqual(actual,ipc))))
+   try:w.retire_qualified_append_generation({},None,{},'fixture',binding,lambda:None,**({'explicit_stopped_restart':True} if explicit else {}))
+   except w.Refusal:return events,False
+   self.assertFalse(journal.exists());return events,True
+ def test_normal_drain_refuses_restarted_stopped_container(self):
+  events,ok=self.exercise();self.assertFalse(ok);self.assertEqual(events,[])
+ def test_explicit_recovery_exact_old_ipc_and_stopped_same_id_after_restart(self):
+  events,ok=self.exercise(explicit=True);self.assertTrue(ok);self.assertEqual(events,['rm','retired','cleanup'])
+ def test_explicit_recovery_foreign_ipc_or_container_never_mutates(self):
+  for args in ({'wrong_ipc':True},{'wrong_id':True}):
+   events,ok=self.exercise(explicit=True,**args);self.assertFalse(ok);self.assertEqual(events,[])
+
 class StartTests(unittest.TestCase):
  def exercise(self, *, pending=False, active=None, boot=BOOT):
   events=[];binding={'append_writer':{},'ssd':{'mode':'on'},'authority_sha256':AUTH};root=Path('/synthetic-ledger')

@@ -1842,12 +1842,26 @@ def append_cleanup_retired_ipc(ipc):
         require(not os.listdir(fd) and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)), 'retired writer IPC changed after cleanup')
     finally:os.close(fd)
 
-def retire_qualified_append_generation(config,deps,installed,project,binding,confirm_closed):
+def append_stopped_writer_matches(receipt,current,*,explicit_stopped_restart=False):
+    if not (type(current) is dict and current.get('stopped') is True
+            and current.get('containerId')==receipt['containerId']):return False
+    if current.get('startedAt')==receipt['startedAt']:return True
+    if not explicit_stopped_restart:return False
+    # Docker's automatic restart can change StartedAt without granting a new
+    # generation: the fixed writer refuses any pre-existing private transport.
+    # Only the explicit stopped recovery path may accept that same container;
+    # its original generation IPC and later exact removal remain mandatory.
+    try:validate_append_generation_receipt(dict(receipt,startedAt=current.get('startedAt')))
+    except Refusal:return False
+    return True
+
+
+def retire_qualified_append_generation(config,deps,installed,project,binding,confirm_closed,*,explicit_stopped_restart=False):
     """Owned drain/retirement only. Hold durable admission closure and exact
     host locks through this function. Do not equate absence to successful stop.
     Replay after stop/rm/receipt/IPC removal using only the root-owned intent.
     """
-    require(callable(confirm_closed),'missing closed NFS append admission proof')
+    require(callable(confirm_closed) and type(explicit_stopped_restart) is bool,'missing closed NFS append admission proof')
     confirm_closed()
     directory=append_ledger_directory();journal=directory/'retirement.pending.json'
     old=append_ledger_read(directory,'active.json');prior=None
@@ -1863,7 +1877,7 @@ def retire_qualified_append_generation(config,deps,installed,project,binding,con
         require(old is not None,'no registered writer generation to retire')
         receipt=old;current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
         if current['stopped']:
-            require(current['containerId']==receipt['containerId'] and current['startedAt']==receipt['startedAt'],'stopped writer identity changed')
+            require(append_stopped_writer_matches(receipt,current,explicit_stopped_restart=explicit_stopped_restart),'stopped writer identity changed')
             ipc=append_ipc_snapshot()
             require(ipc['generation']['generationId']==receipt['generationId'] and ipc['generation']['sourceIdentity']==receipt['sourceIdentity']
                     and ipc['generation']['containerHostname']==receipt['containerId'][:12],'stopped writer IPC identity differs')
@@ -1892,11 +1906,16 @@ def retire_qualified_append_generation(config,deps,installed,project,binding,con
     if selected():
         runtime=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
         if not runtime['stopped']:
-            require(runtime['receipt']==receipt and runtime['ipc']==ipc,'writer changed before stop')
+            require(not explicit_stopped_restart and runtime['receipt']==receipt and runtime['ipc']==ipc,'writer changed before stop')
             check_output(config,deps,docker+['stop','--time','15',cid],timeout=25)
+        else:
+            require(append_stopped_writer_matches(receipt,runtime,explicit_stopped_restart=explicit_stopped_restart),'stopped writer identity changed')
         stopped=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
-        require(stopped['stopped'] and stopped['containerId']==cid and stopped['startedAt']==receipt['startedAt'],'writer stop not proved')
+        require(append_stopped_writer_matches(receipt,stopped,explicit_stopped_restart=explicit_stopped_restart)
+                and (not runtime['stopped'] or stopped==runtime) and append_ipc_snapshot()==ipc,'writer stop or original IPC not proved')
         confirm_closed()
+        require(inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)==stopped
+                and append_ipc_snapshot()==ipc,'stopped writer changed before removal')
         check_output(config,deps,docker+['rm',cid],timeout=20)
     require(not selected(),'removed writer still selected')
     # Docker's exact ID filter plus owned cgroup absence, not just missing PID.
@@ -9958,17 +9977,21 @@ def recover_stopped_nfs_append_writer(deps,*,channel=None,restart=False):
             prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
             active=validate_append_generation_receipt(prior['receipt'])
         command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+        observed_stopped=None
         def stopped():
+            nonlocal observed_stopped
             verify_ssd_rollback_locks(descriptors)
             require(qualified_external_compose(config,installed)==binding and read_installed_lock()==(installed,payload), 'writer recovery authority changed')
             selected=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
             if selected:
                 current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
-                require(current['stopped'] and current['containerId']==active['containerId'] and current['startedAt']==active['startedAt'],
+                require(append_stopped_writer_matches(active,current,explicit_stopped_restart=True)
+                        and (observed_stopped is None or observed_stopped==current),
                         'stop the exact writer before explicit retirement')
+                observed_stopped=current
             else:require(_nfs_profile_present(journal),'writer disappearance is not an owned retirement')
         stopped()
-        retire_qualified_append_generation(config,deps,installed,project,binding,stopped)
+        retire_qualified_append_generation(config,deps,installed,project,binding,stopped,explicit_stopped_restart=True)
         if restart:
             start_registered_append_writer(config,deps,installed,project,binding)
         print('NFS_APPEND_STOPPED_GENERATION_RETIRED')
