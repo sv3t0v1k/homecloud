@@ -165,7 +165,7 @@ describe("SSD upload service portable API orchestration", () => {
     } finally { create.mockRestore(); }
   });
 
-  it("uses one bounded MiB for finalization preflight while preserving the ordinary chunk digest", async () => {
+  it("keeps finalization preflight at one MiB and bounds ordinary chunk digest to 256 KiB", async () => {
     const data = Buffer.alloc(2 * 1024 * 1024 + 17, 0x5a);
     const filename = path.join(root, "profile-synthetic");
     fs.writeFileSync(filename, data, { mode: 0o600 });
@@ -179,7 +179,7 @@ describe("SSD upload service portable API orchestration", () => {
       expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(1024 * 1024);
       read.mockClear();
       expect(await service["digest"](fd, data.length)).toBe(expected);
-      expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(64 * 1024);
+      expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(256 * 1024);
     } finally {
       fs.closeSync(fd);
       read.mockRestore();
