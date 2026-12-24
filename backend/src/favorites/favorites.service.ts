@@ -14,6 +14,10 @@ import {
   libraryPathKey,
   readLibraryAccess,
 } from "../external-libraries/library-store";
+import {
+  externalFavoriteIdentity,
+  externalFavoriteVersion,
+} from "./favorite-identity";
 import { libraryDescriptorIdentity } from "../external-libraries/library-scan";
 
 type Target =
@@ -29,6 +33,7 @@ type Favorite = {
   parentId?: number | null;
   libraryId?: string;
   nodeId?: string;
+  pinVersion?: string;
   parentNodeId?: string | null;
   size: string | null;
   mimeType?: string | null;
@@ -335,8 +340,12 @@ export class FavoritesService {
     } catch {
       return;
     }
+    const pinIdentity = externalFavoriteIdentity(
+      entry.source_identity,
+      entry.identity,
+    );
     return {
-      pinIdentity: JSON.stringify([entry.source_identity, entry.identity]),
+      pinIdentity,
       favorite: {
         key: target.key,
         source: "external",
@@ -344,6 +353,7 @@ export class FavoritesService {
         name: entry.node_path.at(-1) ?? entry.library_name,
         libraryId,
         nodeId,
+        pinVersion: externalFavoriteVersion(pinIdentity),
         parentNodeId: entry.kind === "file" ? entry.parent_id : null,
         size: entry.bytes,
       },

@@ -172,10 +172,28 @@ export class ExternalLibraryDownloadsController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
     @Param("file") file: string,
+    @Query("favoriteVersion") version?: unknown,
   ) {
-    const allowed = await this.libraries.openDownload(req.user, id, file);
+    if (
+      version !== undefined &&
+      (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version))
+    )
+      throw new BadRequestException("Invalid favorite version");
+    const favoriteVersion = typeof version === "string" ? version : undefined;
+    const allowed = await this.libraries.openDownload(
+      req.user,
+      id,
+      file,
+      favoriteVersion,
+    );
     allowed.lease.close();
-    const ticket = this.tickets.issue(req.user, id, file);
+    const ticket = this.tickets.issue(
+      req.user,
+      id,
+      file,
+      Date.now(),
+      favoriteVersion,
+    );
     res.cookie(downloadCookie, ticket.secret, {
       ...this.cookieOptions(ticket.id),
       maxAge: libraryDownloadTtlMs,
@@ -207,6 +225,7 @@ export class ExternalLibraryDownloadsController {
       target.actor,
       target.library,
       target.file,
+      target.favoriteVersion,
     );
     await streamLibraryOriginal(prepared, req, res);
   }

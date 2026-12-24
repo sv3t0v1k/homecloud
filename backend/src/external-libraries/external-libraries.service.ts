@@ -11,6 +11,10 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { DataSource, type EntityManager } from "typeorm";
 import type { UserInfo } from "../auth/jwt.strategy";
+import {
+  externalFavoriteIdentity,
+  externalFavoriteVersion,
+} from "../favorites/favorite-identity";
 import { hasActiveAuthFamily } from "../auth/auth-family";
 import {
   parseExternalSources,
@@ -464,8 +468,17 @@ export class ExternalLibrariesService {
     return { saved: true };
   }
 
-  openDownload(actor: UserInfo, id: string, target: string) {
-    return this.openAuthorizedDownload(target, () => ({ actor, id }));
+  openDownload(
+    actor: UserInfo,
+    id: string,
+    target: string,
+    favoriteVersion?: string,
+  ) {
+    return this.openAuthorizedDownload(target, () => ({
+      actor,
+      id,
+      favoriteVersion,
+    }));
   }
 
   async openAuthorizedDownload(
@@ -473,8 +486,18 @@ export class ExternalLibrariesService {
     authorize: (
       manager: EntityManager,
     ) =>
-      | { actor: UserInfo; id: string; scopeRoot?: string }
-      | Promise<{ actor: UserInfo; id: string; scopeRoot?: string }>,
+      | {
+          actor: UserInfo;
+          id: string;
+          scopeRoot?: string;
+          favoriteVersion?: string;
+        }
+      | Promise<{
+          actor: UserInfo;
+          id: string;
+          scopeRoot?: string;
+          favoriteVersion?: string;
+        }>,
   ): Promise<{
     name: string;
     size: number;
@@ -486,7 +509,8 @@ export class ExternalLibrariesService {
     let lease: ExternalReadLease | undefined;
     try {
       return await this.db.transaction("REPEATABLE READ", async (manager) => {
-        const { actor, id, scopeRoot } = await authorize(manager);
+        const { actor, id, scopeRoot, favoriteVersion } =
+          await authorize(manager);
         requireLibraryId(id);
         const actorRows = await manager.query<unknown[]>(
           'SELECT id FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2',
@@ -520,6 +544,26 @@ export class ExternalLibrariesService {
         const access = file && (await readLibraryAccess(manager, id));
         if (!file || !access?.canRead(file.parent_id, String(actor.userId)))
           throw new NotFoundException();
+        if (favoriteVersion !== undefined) {
+          const identity = externalFavoriteIdentity(
+            file.source_identity,
+            file.identity,
+          );
+          const [favorite] = await manager.query<
+            { external_identity: string }[]
+          >(
+            "SELECT external_identity FROM user_favorites WHERE user_id=$1 AND target_key=$2",
+            [actor.userId, `l-${id}-${target}`],
+          );
+          // Проверяется под тем же снимком ACL/индекса, до открытия FD.
+          // Даже явно закреплённая заново замена не совпадёт со старой версией.
+          if (
+            !favorite ||
+            favorite.external_identity !== identity ||
+            externalFavoriteVersion(identity) !== favoriteVersion
+          )
+            throw new NotFoundException();
+        }
         if (
           scopeRoot !== undefined &&
           !access.canPublishInside(

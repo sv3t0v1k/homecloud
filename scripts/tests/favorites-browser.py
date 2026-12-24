@@ -15,13 +15,13 @@ from playwright.sync_api import sync_playwright
 
 DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 LIB = "f31f166e-e992-4d3e-8c4c-e5a7a04b271a"
-ROOT, NODE, TICKET = "1" * 64, "2" * 64, "a" * 32
+ROOT, NODE, TICKET, PIN = "1" * 64, "2" * 64, "a" * 32, "b" * 64
 FOLDER = dict(id=10, shareFileId=100, name="Документы", parentId=None, isDeleted=False, updatedAt="2026-01-01T00:00:00Z")
 FILE = dict(id=101,name="Личный.txt",size=7,mimeType="text/plain",parentId=None,isDeleted=False,isStarred=False,updatedAt="2026-01-01T00:00:00Z")
 ITEMS = {
     "f-100": dict(key="f-100",source="owner",kind="folder",name=FOLDER["name"],fileId=100,folderId=10,parentId=None,size=None),
     "f-101": dict(key="f-101",source="owner",kind="file",name=FILE["name"],fileId=101,parentId=None,size="7",mimeType="text/plain",updatedAt=FILE["updatedAt"]),
-    f"l-{LIB}-{NODE}": dict(key=f"l-{LIB}-{NODE}",source="external",kind="file",name="Библиотека.txt",libraryId=LIB,nodeId=NODE,parentNodeId=ROOT,size="7"),
+    f"l-{LIB}-{NODE}": dict(key=f"l-{LIB}-{NODE}",source="external",kind="file",name="Библиотека.txt",libraryId=LIB,nodeId=NODE,parentNodeId=ROOT,size="7",pinVersion=PIN),
 }
 
 
@@ -64,7 +64,9 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length",0)))
         if self.route in ("/auth/login","/auth/refresh"): return self.send_data(dict(accessToken="fixture-only",refreshToken="fixture-only"))
-        if self.route.startswith("/external-library-downloads/") and self.route.endswith("/prepare"): return self.send_data(dict(downloadPath=f"/external-library-downloads/{TICKET}"))
+        if self.route.startswith("/external-library-downloads/") and self.route.endswith("/prepare"):
+            if parse_qs(urlsplit(self.path).query).get("favoriteVersion") != [self.server.pin_version]: return self.send_data(None,404)
+            return self.send_data(dict(downloadPath=f"/external-library-downloads/{TICKET}"))
         return self.send_data(None,404)
 
     def do_PUT(self):
@@ -80,7 +82,7 @@ class Handler(SimpleHTTPRequestHandler):
 def run():
     assert (DIST/"index.html").is_file()
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),partial(Handler,directory=str(DIST))) as server:
-        server.daemon_threads=True;server.pins=set();threading.Thread(target=server.serve_forever,daemon=True).start()
+        server.daemon_threads=True;server.pins=set();server.pin_version=PIN;threading.Thread(target=server.serve_forever,daemon=True).start()
         base=f"http://127.0.0.1:{server.server_port}"
         with sync_playwright() as pw:
             kwargs={}
@@ -114,6 +116,15 @@ def run():
             page.get_by_text("Библиотека.txt",exact=True).click(button="right")
             page.get_by_role("menuitem",name="Просмотр",exact=True).click()
             page.get_by_role("dialog").get_by_text("fixture",exact=True).wait_for()
+            # Replacement while the pinned preview is open: native handoff must
+            # never retry without the pin. The real PG HTTP test checks the FD/ticket.
+            server.pin_version="c"*64
+            downloads=[]
+            page.on("download",lambda download:downloads.append(download))
+            page.get_by_role("button",name="Скачать оригинал").click()
+            page.get_by_text("Не удалось начать скачивание.",exact=False).wait_for()
+            assert not downloads
+            server.pin_version=PIN
             page.get_by_label("Закрыть просмотр",exact=True).click()
             page.get_by_text("Документы",exact=True).click(button="right")
             page.get_by_role("menuitem",name="Открыть",exact=True).click()
@@ -130,7 +141,7 @@ def run():
             page.get_by_role("menuitem",name="Убрать из избранного",exact=True).click()
             page.wait_for_function("document.querySelectorAll('.favorite-row').length===2")
             assert "f-101" not in server.pins and len(server.pins)==2
-            print("FAVORITES_BROWSER_PASS desktop context + mobile actions; own/external previews; folder navigation; fresh independent session; no horizontal overflow")
+            print("FAVORITES_BROWSER_PASS desktop context + mobile actions; own/external previews; stale-pinned download denied; folder navigation; fresh independent session; no horizontal overflow")
             mobile.close();browser.close()
         server.shutdown()
 

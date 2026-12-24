@@ -57,7 +57,10 @@ export function FavoritesPage() {
       const current=await favorites.resolve(item.key)
       if (!active.current) return
       if (current.kind==='folder' || locate) navigate(directory(current),locate && current.source==='owner'?{state:{target:{kind:'file',id:current.fileId}}}:undefined)
-      else setPreviewItem(current)
+      else {
+        if(current.source==='external' && !/^[a-f0-9]{64}$/.test(current.pinVersion??'')) throw new Error('Missing favorite binding')
+        setPreviewItem(current)
+      }
     } catch {
       if(active.current){toast.notify({kind:'error',key:'favorite-open',message:'Объект изменился или больше недоступен.'});void refresh?.()}
     } finally {openingKey.current=null}
@@ -88,6 +91,6 @@ export function FavoritesPage() {
     </ul> : null}
     {menu && menuItem ? <ContextMenu x={menu.x} y={menu.y} label={`Действия: ${menuItem.name}`} items={actions(menuItem)} onClose={closeMenu} /> : null}
     {preview?.source==='owner'  && preview.fileId ? <PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType??null,size:preview.size??0,updatedAt:preview.updatedAt}} onClose={()=>setPreviewItem(null)} /> : null}
-    {preview?.source==='external' && preview.libraryId && preview.nodeId ? <LibraryPreviewDialog libraryId={preview.libraryId} node={{id:preview.nodeId,name:preview.name,bytes:preview.size}} onClose={()=>setPreviewItem(null)} /> : null}
+    {preview?.source==='external' && preview.libraryId && preview.nodeId ? <LibraryPreviewDialog libraryId={preview.libraryId} favoriteVersion={preview.pinVersion} node={{id:preview.nodeId,name:preview.name,bytes:preview.size}} onClose={()=>setPreviewItem(null)} /> : null}
   </section>
 }
