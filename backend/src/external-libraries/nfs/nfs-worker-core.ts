@@ -4,7 +4,12 @@ import {
   type NfsMountSnapshot,
   type NfsNodeMetadata,
 } from "./nfs-profile";
-import { NFS_APPEND_STAGING } from "../nfs-append/nfs-append-profile";
+import {
+  NFS_APPEND_STAGING,
+  NFS_APPEND_UID,
+  NFS_APPEND_GID,
+  type NfsAppendSource,
+} from "../nfs-append/nfs-append-profile";
 import {
   parseNfsReaderProfile,
   readerRoot,
@@ -20,7 +25,12 @@ import {
 // All methods may block on a hard NFS mount, including close. Only the child
 // entrypoint is allowed to supply real filesystem IO; never call it in Nest.
 export interface NfsDescriptorSnapshot
-  extends NfsNodeMetadata, NfsMountSnapshot {}
+  extends NfsNodeMetadata, NfsMountSnapshot {
+  // Native reader proves service ownership for the two v3 authority dirs.
+  // Optional for v2 metadata fixtures; a missing field is refusal for v3.
+  readonly uid?: number;
+  readonly gid?: number;
+}
 export interface NfsWorkerIo {
   readMountInfo(): string;
   openRoot(root: string): number;
@@ -304,6 +314,39 @@ function sameRootProof(a: RootProof, b: RootProof): boolean {
     a.markerIdentity === b.markerIdentity
   );
 }
+function verifyAppendAuthorityDirectories(
+  io: NfsWorkerIo,
+  source: NfsAppendSource,
+  mount: NfsMountSnapshot,
+  rootFd: number,
+): void {
+  for (const [name, fh, stage] of [
+    [NFS_APPEND_STAGING, source.stagingHandleSha256, true],
+    [source.uploadDirectory, source.uploadHandleSha256, false],
+  ] as const) {
+    const fd = io.openEntry(rootFd, name, true);
+    try {
+      const observed = inspectDescriptor(
+        io,
+        source,
+        mount,
+        fd,
+        "directory",
+      ).snapshot;
+      if (
+        observed.handleSha256 !== fh ||
+        observed.uid !== NFS_APPEND_UID ||
+        observed.gid !== NFS_APPEND_GID ||
+        (stage
+          ? (observed.mode & 0o7777) !== 0o700
+          : (observed.mode & 0o022) !== 0)
+      )
+        unavailable();
+    } finally {
+      io.close(fd);
+    }
+  }
+}
 function verifyRoot(
   io: NfsWorkerIo,
   source: NfsReaderSource,
@@ -315,23 +358,8 @@ function verifyRoot(
   if (root.snapshot.handleSha256 !== source.rootHandleSha256) unavailable();
   // V3 source authority includes its private stage and only approved target.
   // Never infer identity from their pathname or expose stage descendants.
-  if (source.version === 3) {
-    for (const [name, fh] of [
-      [NFS_APPEND_STAGING, source.stagingHandleSha256],
-      [source.uploadDirectory, source.uploadHandleSha256],
-    ]) {
-      const fd = io.openEntry(rootFd, name, true);
-      try {
-        if (
-          inspectDescriptor(io, source, mount, fd, "directory").snapshot
-            .handleSha256 !== fh
-        )
-          unavailable();
-      } finally {
-        io.close(fd);
-      }
-    }
-  }
+  if (source.version === 3)
+    verifyAppendAuthorityDirectories(io, source, mount, rootFd);
   // The marker is internal authority, never a path accepted by the user part parser.
   const markerFd = io.openEntry(rootFd, NFS_MARKER, false);
   let marker: Descriptor;
@@ -370,6 +398,10 @@ function verifyRoot(
   } finally {
     io.close(markerFd);
   }
+  // Marker proof can block: re-resolve both controlled directory names and
+  // prove their current FH+ownership+mode again before any data is accepted.
+  if (source.version === 3)
+    verifyAppendAuthorityDirectories(io, source, mount, rootFd);
   if (
     inspectDescriptor(io, source, mount, rootFd, "directory").identity !==
     root.identity

@@ -75,6 +75,56 @@ describe("NFS append v3 worker reader", () => {
       executeNfsWorkerRequest({ ...base, op: "probe" }, f.io),
     ).toThrow();
   });
+  it("refuses private-stage/target ownership or mode drift on the same FH", () => {
+    for (const [fd, change] of [
+      [3, { mode: 0o40755 }],
+      [3, { uid: 1002 }],
+      [3, { gid: 65532 }],
+      [4, { mode: 0o40775 }],
+      [4, { mode: 0o40757 }],
+      [4, { uid: 1002 }],
+      [4, { gid: 65532 }],
+    ] as const) {
+      const f = appendFixture();
+      f.nodes[fd] = { ...f.nodes[fd], ...change };
+      expect(() =>
+        executeNfsWorkerRequest({ ...base, op: "probe" }, f.io),
+      ).toThrow();
+    }
+  });
+  it("requires v3 ownership evidence even if the native metadata mask cannot provide it", () => {
+    const f = appendFixture(),
+      snapshot = f.io.snapshot;
+    f.io.snapshot = (fd) =>
+      fd === 3
+        ? { ...snapshot(fd), uid: undefined, gid: undefined }
+        : snapshot(fd);
+    expect(() =>
+      executeNfsWorkerRequest({ ...base, op: "probe" }, f.io),
+    ).toThrow();
+  });
+  it("rechecks protected names and permissions after marker content read, before any user read", () => {
+    const f = appendFixture(),
+      read = f.io.read;
+    f.io.read = (fd, offset, length) => {
+      const result = read(fd, offset, length);
+      if (fd === 2) f.nodes[3] = { ...f.nodes[3], mode: 0o40755 };
+      return result;
+    };
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "inspect",
+          parts: ["inbox", "report.txt"],
+          kind: "file",
+        },
+        f.io,
+      ),
+    ).toThrow();
+    expect(f.readCalls.every((fd) => fd === 2)).toBe(true);
+    expect(f.opened).not.toContain("report.txt");
+  });
   it("refuses wrong v2 or RW projection and v2 identity on v3", async () => {
     const f = appendFixture();
     f.setMount(mount.replace("ro,nosuid", "rw,nosuid"));

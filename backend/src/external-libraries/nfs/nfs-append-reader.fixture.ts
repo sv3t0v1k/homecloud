@@ -32,35 +32,38 @@ export const appendFixtureSource = parseNfsAppendProfile(rawAppend);
 export const appendFixtureMount =
   "43 19 0:54 / /external-libraries-append/append/export ro,nosuid,nodev,noexec - nfs4 10.77.0.2:/ rw,vers=4.2,hard,proto=tcp,sec=sys,lookupcache=none,addr=10.77.0.2";
 export function appendFixture() {
-  const d = (handle: string): NfsDescriptorSnapshot => ({
+  type OwnedSnapshot = NfsDescriptorSnapshot & { uid: number; gid: number };
+  const d = (handle: string): OwnedSnapshot => ({
     type: "directory",
     handleSha256: sha(handle),
     size: "4096",
     mtime: "1:0",
     ctime: "2:0",
     mode: 16877,
+    uid: 1001,
+    gid: 65533,
     nlink: 2,
     mountId: "43",
     devMajor: "0",
     devMinor: "54",
   });
-  const f = (h: string, n = 1): NfsDescriptorSnapshot => ({
+  const f = (h: string, n = 1): OwnedSnapshot => ({
     ...d(h),
     type: "file",
     size: "5",
     mode: 33188,
     nlink: n,
   });
-  const nodes: Record<number, NfsDescriptorSnapshot> = {
+  const nodes: Record<number, OwnedSnapshot> = {
     1: d("append-root"),
     2: f("marker"),
-    3: d("stage"),
+    3: { ...d("stage"), mode: 0o40700 },
     4: d("inbox"),
     5: f("normal"),
     6: f("pending"),
     7: f("link", 2),
     8: f("marker"),
-    9: d("stage"),
+    9: { ...d("stage"), mode: 0o40700 },
   };
   const names: Record<number, Record<string, number>> = {
     1: {
