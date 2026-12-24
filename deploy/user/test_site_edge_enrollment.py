@@ -562,6 +562,20 @@ networks:
         (context['profile']/'inner-overlay.yml').write_bytes(b'tampered')
         with self.assertRaises(worker.Refusal):worker.qualified_active_site_edge(self.config,deps=object())
 
+    def test_active_compose_is_same_qualified_overlay_for_live_and_staged_app(self):
+        root,intent,ops=self.active_fixture()
+        worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        context=worker.qualified_active_site_edge(self.config,deps=object())
+        base=['docker','compose','-f','legacy.yml']
+        with mock.patch.object(worker,'base_compose_command',side_effect=lambda *a,**kw:list(base)):
+            self.assertEqual(worker.qualified_compose_command(self.config,None,'config'),base+['-f',context['path'],'config'])
+            self.assertEqual(worker.qualified_compose_command(self.config,None,'config',include_site_edge=False),base+['config'])
+            # Exact order: signed base, SSD, external, then edge.
+            binding={'ssd':{'mode':'on'},'path':str(root/'external-libraries.compose.json')}
+            self.assertEqual(worker.qualified_compose_command(self.config,binding,'ps'),base+['-f',binding['path'],'-f',context['path'],'ps'])
+        self.assertEqual(worker.site_edge_expected_compose_labels(['legacy.yml',context['path']],context,'ingress'),('legacy.yml,'+context['path'],))
+        self.assertEqual(worker.site_edge_expected_compose_labels(['legacy.yml',context['path']],context,'db'),('legacy.yml,'+context['path'],'legacy.yml'))
+
     def test_retained_original_signature_and_manifest_are_verified_not_just_receipt(self):
         root,intent=self.setup_intent();lock=copy.deepcopy(self.lock)
         lock.pop('manifest_sha256');identity=hashlib.sha256(worker.canonical(lock).encode()).hexdigest()

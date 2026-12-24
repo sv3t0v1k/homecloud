@@ -1654,7 +1654,7 @@ def base_compose_command(config, *, upload_receipt=None):
     return base
 
 
-def qualified_compose_command(config, binding, *args, upload_receipt=None):
+def qualified_compose_command(config, binding, *args, upload_receipt=None, include_site_edge=True):
     if binding is not None:
         require(upload_receipt is None or upload_receipt == binding['ssd'],
                 'external and SSD authorities differ')
@@ -1664,12 +1664,15 @@ def qualified_compose_command(config, binding, *args, upload_receipt=None):
         require(binding['path'] == str(CONFIG_PATH.parent / EXTERNAL_OVERLAY_NAME),
                 'invalid external library overlay reference')
         base += ['-f', binding['path']]
+    if include_site_edge:
+        edge=qualified_active_site_edge(config)
+        if edge is not None: base+=['-f',edge['path']]
     return base + list(args)
 
 
-def compose_command(config, *args, upload_receipt=None):
+def compose_command(config, *args, upload_receipt=None, include_site_edge=True):
     return qualified_compose_command(config, qualified_external_compose(config),
-                                     *args, upload_receipt=upload_receipt)
+                                     *args, upload_receipt=upload_receipt,include_site_edge=include_site_edge)
 
 
 def compose(config, deps, *args):
@@ -9510,8 +9513,8 @@ def activate_external_libraries(deps, *, channel=None):
         ssd_raw = read_upload_config_bytes(Path(ssd['override']), 0o600, 16384)
         compatibility['without_qualified_upload'](
             comparison, json.loads(ssd_raw, object_pairs_hook=unique_upload_json)['services']['backend'])
-        baseline = json.loads(check_output(config, deps, base_compose_command(
-            config, upload_receipt=ssd) + ['config', '--format', 'json']))
+        baseline = json.loads(check_output(config, deps, qualified_compose_command(
+            config, None, 'config', '--format', 'json',upload_receipt=ssd)))
         roles = {'db', 'backend', 'frontend', 'ingress'}
         require(comparison == baseline and rendered.get('name') == project
                 and set(rendered['services']) in (roles, roles | {'preview-worker'}),
@@ -10582,7 +10585,7 @@ def require_site_edge_enrollment_idle():
     require(not journal_exists() and not any(os.path.lexists(path) for path in (
         checkpoint_intent(), BASE_DIR / 'status' / 'current.json',
         BASE_DIR / 'status' / 'archiving.json', BASE_DIR / 'inbox' / 'request.json',
-        site_edge_pending_path(),
+        site_edge_pending_path(), site_edge_active_path(),
     )), 'site edge enrollment requires archived idle generation')
 
 
@@ -11313,7 +11316,7 @@ class SignedSiteEdgeHandoff:
 
     def legacy_command(self,context):
         upload=read_upload_lifecycle_contract(self.config,context['installed'])
-        return compose_command(self.config,upload_receipt=upload)
+        return compose_command(self.config,upload_receipt=upload,include_site_edge=False)
 
     def private_command(self,context):
         legacy=self.legacy_command(context)
@@ -12334,6 +12337,17 @@ def verify_ssd_forward_service_state(config, deps, docker, container, role, *,
     return health['Status']
 
 
+def site_edge_expected_compose_labels(files,edge,role):
+    wanted=','.join(files)
+    if edge is None: return (wanted,)
+    require(files.count(edge['path'])==1 and files[-1]==edge['path'],'active site edge overlay file ordering differs')
+    if role=='ingress': return (wanted,)
+    # The first enrollment deliberately recreates only ingress. Other roles
+    # may keep their old ordered labels until their next ordinary recreate;
+    # they must still pass EXACT new config hash, image and mount verification.
+    return wanted,','.join(files[:-1])
+
+
 def _inspect_recovery_services(config, deps, installed, project, roles,
                                *, upload_receipt=None, prepared_backend=False,
                                forward_database=None, forward_service=None):
@@ -12362,6 +12376,7 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     compose_index = base.index('compose')
     files = [base[i + 1] for i in range(compose_index + 1, len(base) - 1) if base[i] == '-f']
     external = qualified_external_compose(config, installed)
+    active_edge=qualified_active_site_edge(config,deps=deps,verified_lock=installed)
 
     def readonly(*args):
         return check_output(config, deps, base + list(args))
@@ -12421,7 +12436,6 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         compatibility = load_signed_module(config, installed, 'update-compatibility.py')
         compatibility['without_preview'](rendered)
 
-    expected_files = ','.join(files)
     identities = set()
     evidence = {}
 
@@ -12502,9 +12516,10 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             'com.docker.compose.oneoff': 'False',
             'com.docker.compose.project.working_dir':
                 config['compose_project_dir'],
-            'com.docker.compose.project.config_files':
-                expected_files,
         }
+        require(labels.get('com.docker.compose.project.config_files') in
+                site_edge_expected_compose_labels(files,active_edge,role),
+                'recovery Compose label mismatch: '+role+': com.docker.compose.project.config_files')
 
         for key, expected in expected_labels.items():
             require(
@@ -12566,6 +12581,14 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             'recovery local image identity mismatch: ' + role,
         )
 
+        if active_edge is not None and role=='ingress':
+            require(not service.get('ports'),'active private ingress renders public ports')
+            for field in ('HostConfig.PortBindings','NetworkSettings.Ports'):
+                observed=json.loads(check_output(config,deps,docker+[
+                    'container','inspect','--format','{{json .'+field+'}}',container]))
+                require(not observed or (field=='NetworkSettings.Ports' and type(observed) is dict
+                                         and not any(observed.values())),
+                        'active private ingress publishes public ports')
         verify_recovery_mounts(
             config, deps, docker, role,
             container, service, runtime,
@@ -13846,8 +13869,12 @@ def replacement_runtime_inventory(config, deps, lock, project, upload, old, hist
     docker = replacement_docker_prefix(config)
     base = base_compose_command(config, upload_receipt=upload)
     files = [base[i+1] for i, flag in enumerate(base[:-1]) if flag == '-f']
-    active_files = ','.join((*files, old['path']))
+    active_edge=qualified_active_site_edge(config,deps=deps,verified_lock=lock)
+    active_files=[*files,old['path']]
     historic = [*base, '-f', str(historical_overlay)]
+    if active_edge is not None:
+        active_files.append(active_edge['path']);historic+=['-f',active_edge['path']]
+        base+=['-f',active_edge['path']]
     baseline = json.loads(check_output(config, deps, base + ['config', '--format', 'json']))
 
     def render(argv, authority):
@@ -13898,7 +13925,8 @@ def replacement_runtime_inventory(config, deps, lock, project, upload, old, hist
                 and labels.get('com.docker.compose.service') == role
                 and labels.get('com.docker.compose.oneoff') == 'False'
                 and labels.get('com.docker.compose.project.working_dir') == config['compose_project_dir']
-                and labels.get('com.docker.compose.project.config_files') == active_files
+                and labels.get('com.docker.compose.project.config_files') in
+                    site_edge_expected_compose_labels(active_files,active_edge,role)
                 and privileged is False,
                 'replacement role authority differs')
         actual_hash = labels.get('com.docker.compose.config-hash')
