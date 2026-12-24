@@ -10447,17 +10447,7 @@ SITE_EDGE_EMBEDDED_B64 = {
 # END GENERATED SITE EDGE CAPSULE
 
 
-def site_edge_signed_ingress(lock, reference, image_id):
-    """Bind enrollment to the specifically signed ingress artifact and assets.
-
-    Call only on a fully verified installed lock. Old releases without these
-    signed source hashes cannot authorize this topology. The activation stage
-    must ALSO inspect the asset bytes inside the exact edge image before use.
-    """
-    sources = lock.get('source_files')
-    require(type(sources) is dict and all(
-        type(sources.get(path)) is str and HASH.fullmatch(sources[path])
-        for path in SITE_EDGE_ENROLLMENT_ASSETS), 'site edge assets not signed')
+def site_edge_signed_ingress_artifact(lock):
     if lock.get('format') == 'homecloud-test-bundle-v1':
         runtime = lock.get('runtime')
     else:
@@ -10468,17 +10458,100 @@ def site_edge_signed_ingress(lock, reference, image_id):
         runtime = qualified.get('runtime')
     require(type(runtime) is dict and type(runtime.get('ingress')) is dict,
             'signed site edge ingress artifact missing')
-    ingress = runtime['ingress']
+    return runtime['ingress']
+
+
+def site_edge_manifest_descriptor(value, platform_digest):
+    """Canonical proof of one OCI manifest selected by the local engine."""
+    require(type(value) is dict and value.get('digest')==platform_digest
+            and type(platform_digest) is str and DIGEST.fullmatch(platform_digest)
+            and value.get('mediaType') in OCI_MANIFEST_TYPES
+            and type(value.get('size')) is int and 0<value['size']<=MAX_BODY
+            and type(value.get('platform')) is dict
+            and value['platform'].get('os')=='linux'
+            and value['platform'].get('architecture')=='amd64',
+            'site edge container manifest differs from signed qualification')
+    return {'digest':platform_digest,'mediaType':value['mediaType'],'size':value['size'],
+            'platform':{'os':'linux','architecture':'amd64'}}
+
+
+def site_edge_signed_ingress(lock, reference, image_id, *, manifest_descriptor=None):
+    """Bind enrollment to specifically signed ingress artifact and assets.
+
+    Classic Docker exposes the signed configuration Id. A containerd store
+    can instead expose the signed platform manifest Id. That path requires
+    durable canonical descriptor evidence captured from both local image and
+    container, never a digest-only fallback. All callers still verify the
+    exact signed capsule independently.
+    """
+    sources = lock.get('source_files')
+    require(type(sources) is dict and all(
+        type(sources.get(path)) is str and HASH.fullmatch(sources[path])
+        for path in SITE_EDGE_ENROLLMENT_ASSETS), 'site edge assets not signed')
+    ingress=site_edge_signed_ingress_artifact(lock)
     platform_digest = ingress.get('platform_digest')
     config_digest = ingress.get('config_digest')
     require(type(platform_digest) is str and DIGEST.fullmatch(platform_digest)
             and type(config_digest) is str and DIGEST.fullmatch(config_digest)
-            and reference == SITE_EDGE_INGRESS_REPOSITORY + '@' + platform_digest
-            and image_id == config_digest, 'site edge ingress differs from signed qualification')
+            and reference == SITE_EDGE_INGRESS_REPOSITORY + '@' + platform_digest,
+            'site edge ingress differs from signed qualification')
     if lock['format'] == 'homecloud-test-bundle-v1':
         require(ingress.get('reference') == reference, 'site edge TEST artifact differs')
+    if manifest_descriptor is not None:
+        require(site_edge_manifest_descriptor(manifest_descriptor,platform_digest)==manifest_descriptor,
+                'site edge retained manifest descriptor not canonical')
+    require(image_id==config_digest or (image_id==platform_digest and manifest_descriptor is not None),
+            'site edge ingress differs from signed qualification')
     return {path: sources[path] for path in SITE_EDGE_ENROLLMENT_ASSETS}
 
+
+def verify_site_edge_ingress_image_identity(lock, reference, image_id, container, image):
+    """Use the existing installer image verifier plus actual container evidence.
+
+    Docker 29/containerd may report the manifest digest for Image and Id. The
+    exact signed reference is resolved locally, its RepoDigests/descriptor
+    matched to that reference, and the actual container descriptor must bind
+    the very same linux/amd64 OCI manifest. Classic config-id proof remains.
+    """
+    artifact=site_edge_signed_ingress_artifact(lock)
+    check_image_qualification(image,artifact)
+    require(type(container) is dict and type(container.get('Config')) is dict
+            and container['Config'].get('Image')==reference
+            and container.get('Image')==image_id==image.get('Id'),
+            'site edge image reference or runtime identity changed')
+    platform=artifact['platform_digest'];configuration=artifact['config_digest']
+    observed=container.get('ImageManifestDescriptor');local=image.get('Descriptor')
+    needed=image_id==platform and image_id!=configuration
+    observed_descriptor=site_edge_manifest_descriptor(observed,platform) if observed is not None else None
+    descriptor=None
+    if needed or (observed is not None and local is not None):
+        require(observed_descriptor is not None,'site edge actual container manifest descriptor missing')
+        descriptor=observed_descriptor
+        require(type(local) is dict and all(local.get(key)==descriptor[key] for key in ('digest','mediaType','size')),
+                'site edge local image manifest differs from container')
+        require(type(image.get('RepoDigests')) is list and reference in image['RepoDigests'],
+                'site edge local repository digest differs from signed reference')
+    site_edge_signed_ingress(lock,reference,image_id,manifest_descriptor=descriptor)
+    return descriptor
+
+
+def observe_site_edge_ingress_identity(config,deps,lock,reference,container_id,image_id):
+    artifact=site_edge_signed_ingress_artifact(lock)
+    require(type(artifact.get('platform_digest')) is str and DIGEST.fullmatch(artifact['platform_digest'])
+            and reference==SITE_EDGE_INGRESS_REPOSITORY+'@'+artifact['platform_digest'],
+            'unqualified site edge local image reference')
+    require(type(container_id) is str and HASH.fullmatch(container_id),'invalid site edge ingress container identity')
+    container=json.loads(check_output(config,deps,docker_prefix(config)+[
+        'container','inspect','--format','{{json .}}',container_id]),object_pairs_hook=unique_upload_json)
+    require(type(container) is dict and container.get('Id')==container_id,'site edge ingress container changed')
+    image=inspect_candidate_image(config,deps,reference)
+    return verify_site_edge_ingress_image_identity(lock,reference,image_id,container,image)
+
+
+def verify_site_edge_container_manifest_descriptor(container, expected):
+    if expected is not None:
+        require(site_edge_manifest_descriptor(container.get('ImageManifestDescriptor'),expected['digest'])==expected,
+                'site edge actual container manifest descriptor changed')
 
 
 def verify_site_edge_asset_bytes(signed_hashes, assets):
@@ -10561,7 +10634,8 @@ def materialize_site_edge_capsule(config, deps, lock_fds, proof):
             and proof.get('manifest_sha256') == identity, 'site edge materialization proof is stale')
     ingress = proof.get('legacy_ingress')
     require(type(ingress) is dict, 'site edge materialization legacy proof missing')
-    signed_hashes = site_edge_signed_ingress(installed, ingress.get('image_ref'), ingress.get('image_id'))
+    signed_hashes = site_edge_signed_ingress(installed, ingress.get('image_ref'), ingress.get('image_id'),
+                                             manifest_descriptor=ingress.get('manifest_descriptor'))
     require(proof.get('assets') == signed_hashes, 'site edge materialization asset authority changed')
     assets = site_edge_embedded_capsule(signed_hashes)
     root = CONFIG_PATH.parent / 'site-edge'
@@ -10934,12 +11008,13 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
     ingress = rendered['services']['ingress']
     container = proof['containers']['ingress']
     reference = ingress.get('image')
-    assets = site_edge_signed_ingress(installed, reference, container['image_id'])
     expected = site_edge_legacy_bindings(config, runtime, ingress.get('ports'))
     base = compose_command(config, upload_receipt=proof['upload'])
     docker = base[:base.index('compose')]
     container_id = container.get('container_id')
     require(type(container_id) is str and HASH.fullmatch(container_id), 'invalid site edge legacy ingress identity')
+    manifest_descriptor=observe_site_edge_ingress_identity(config,deps,installed,reference,container_id,container['image_id'])
+    assets=site_edge_signed_ingress(installed,reference,container['image_id'],manifest_descriptor=manifest_descriptor)
 
     def prove_legacy_bindings():
         actual = []
@@ -10956,6 +11031,8 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
     require(qualify_upload_runtime(config, deps, installed, project) == proof,
             'site edge legacy runtime changed during qualification')
     prove_legacy_bindings()
+    require(observe_site_edge_ingress_identity(config,deps,installed,reference,container_id,container['image_id'])==manifest_descriptor,
+            'site edge ingress manifest identity changed during qualification')
     require(read_installed_lock() == (installed, signed_bytes), 'site edge installed generation changed')
     verify_ssd_rollback_locks(lock_fds)
     require_site_edge_enrollment_idle()
@@ -10964,7 +11041,8 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
             'project': project, 'assets': assets,
             'legacy_ingress': {'container_id': container_id, 'image_ref': reference,
                                'image_id': container['image_id'], 'config_hash': container['config_hash'],
-                               'bindings': expected}}
+                               'bindings': expected,
+                               **({'manifest_descriptor':manifest_descriptor} if manifest_descriptor is not None else {})}}
 
 
 SITE_EDGE_FORWARD_TRANSITIONS = {
@@ -11014,7 +11092,7 @@ def validate_site_edge_intent(receipt):
             and all(type(value) is str and HASH.fullmatch(value) for value in proof['assets'].values()),
             'invalid site edge enrollment asset binding')
     legacy = proof['legacy_ingress']
-    require(type(legacy) is dict and set(legacy) == {
+    require(type(legacy) is dict and set(legacy)-{'manifest_descriptor'} == {
         'container_id','image_ref','image_id','config_hash','bindings'}
         and all(type(legacy[k]) is str and HASH.fullmatch(legacy[k])
                 for k in ('container_id','config_hash'))
@@ -11023,6 +11101,9 @@ def validate_site_edge_intent(receipt):
         and legacy['image_ref'].startswith(SITE_EDGE_INGRESS_REPOSITORY + '@')
         and DIGEST.fullmatch(legacy['image_ref'].rsplit('@',1)[1]),
         'invalid site edge enrollment ingress binding')
+    if 'manifest_descriptor' in legacy:
+        require(site_edge_manifest_descriptor(legacy['manifest_descriptor'],legacy['image_ref'].rsplit('@',1)[1])
+                    ==legacy['manifest_descriptor'],'invalid site edge enrollment manifest descriptor')
     bindings = legacy['bindings']
     require(type(bindings) is dict and set(bindings) == {'80/tcp','443/tcp'}, 'invalid site edge port binding')
     hosts, ports = set(), set()
@@ -11182,13 +11263,18 @@ def verify_site_edge_rollback_restored(config,deps,lock_fds,receipt):
     rendered=render_release(config,deps,upload_receipt=observed['upload'])
     ingress=rendered['services']['ingress']
     require(ingress.get('image') == legacy['image_ref']
-            and site_edge_signed_ingress(installed,ingress['image'],ingress_proof['image_id']) == proof['assets']
+            and site_edge_signed_ingress(installed,ingress['image'],ingress_proof['image_id'],
+                                         manifest_descriptor=legacy.get('manifest_descriptor')) == proof['assets']
             and site_edge_legacy_bindings(config,runtime,ingress.get('ports')) == legacy['bindings'],
             'site edge rollback legacy Compose contract changed')
     command=compose_command(config,upload_receipt=observed['upload'])
     docker=command[:command.index('compose')]
 
     def prove_legacy_owners():
+        descriptor=observe_site_edge_ingress_identity(config,deps,installed,legacy['image_ref'],
+                                                     receipt['restored_ingress'],legacy['image_id'])
+        require(legacy.get('manifest_descriptor') is None or descriptor==legacy['manifest_descriptor'],
+                'site edge rollback manifest identity changed')
         bindings=[]
         for selector in ('{{json .HostConfig.PortBindings}}','{{json .NetworkSettings.Ports}}'):
             raw=check_output(config,deps,docker+['container','inspect','--format',selector,receipt['restored_ingress']])
@@ -11249,7 +11335,8 @@ def load_site_edge_handoff_profile(config,deps,lock_fds,receipt):
     require(project == proof['project'] and runtime_hash == proof['runtime_sha256'],
             'site edge handoff runtime authority changed')
     require(site_edge_signed_ingress(installed,proof['legacy_ingress']['image_ref'],
-                                    proof['legacy_ingress']['image_id']) == proof['assets'],
+                                    proof['legacy_ingress']['image_id'],
+                                    manifest_descriptor=proof['legacy_ingress'].get('manifest_descriptor')) == proof['assets'],
             'site edge handoff signed artifact changed')
     return site_edge_profile_context(config,installed,signed_bytes,receipt)
 
@@ -11345,7 +11432,8 @@ def verify_retained_site_edge_lock(config,deps,active):
     proof=active['intent']['enrollment']
     require(claimed==proof['manifest_sha256']==hashlib.sha256(canonical(identity).encode()).hexdigest()
             and site_edge_signed_ingress(lock,proof['legacy_ingress']['image_ref'],
-                                         proof['legacy_ingress']['image_id'])==proof['assets'],
+                                         proof['legacy_ingress']['image_id'],
+                                         manifest_descriptor=proof['legacy_ingress'].get('manifest_descriptor'))==proof['assets'],
             'site edge retained signed artifact differs')
     return lock
 
@@ -11471,7 +11559,8 @@ def site_edge_outer_plan(receipt,context):
                       'io.homecloud.site-edge.manifest':proof['manifest_sha256'],
                       'io.homecloud.site-edge.profile':receipt['profile_sha256']},
             'mounts':mounts,'bindings':legacy['bindings'],'reference':legacy['image_ref'],
-            'image_id':legacy['image_id'],'tmpfs':dict(SITE_EDGE_TMPFS)}
+            'image_id':legacy['image_id'],'manifest_descriptor':legacy.get('manifest_descriptor'),
+            'tmpfs':dict(SITE_EDGE_TMPFS)}
 
 
 def site_edge_outer_create_args(plan):
@@ -11509,6 +11598,7 @@ def verify_site_edge_outer_inspection(plan, inspected, *, running):
             and inspected.get('Image') == plan['image_id'] and config.get('Image') == plan['reference']
             and config.get('Entrypoint') == ['/bin/sh'] and config.get('Cmd') == ['/edge-startup.sh']
             and config.get('User') == '0:0', 'site edge container identity/profile differs')
+    verify_site_edge_container_manifest_descriptor(inspected,plan.get('manifest_descriptor'))
     def caps(values):
         require(type(values) is list and all(type(value) is str for value in values),'invalid site edge capabilities')
         return {value.removeprefix('CAP_') for value in values}
@@ -11670,6 +11760,7 @@ class SignedSiteEdgeHandoff:
                 and labels.get('com.docker.compose.project.working_dir')==self.config['compose_project_dir']
                 and actual.get('Image')==legacy['image_id'] and actual.get('Config',{}).get('Image')==legacy['image_ref'],
                 'unowned site edge ingress container')
+        verify_site_edge_container_manifest_descriptor(actual,legacy.get('manifest_descriptor'))
 
     def legacy_observation(self,receipt,context,identity,*,running,healthy=True):
         expected=receipt['enrollment']['legacy_ingress']

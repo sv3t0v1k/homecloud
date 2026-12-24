@@ -95,7 +95,7 @@ def main():
         hashes={path:hashlib.sha256((SOURCE/path).read_bytes()).hexdigest() for path in (*worker.SITE_EDGE_ENROLLMENT_ASSETS,*legacy_paths)}
         image_id=inspect(original)['Image'];unsigned={'format':'homecloud-ci-candidate-v1','source_files':hashes,
              'fixture_project':project,'fixture_generation':1,
-             'production_qualification':{'runtime':{'ingress':{'platform_digest':IMAGE.rsplit('@',1)[1],'config_digest':image_id}}}}
+             'production_qualification':{'runtime':{'ingress':{'platform_digest':IMAGE.rsplit('@',1)[1],'config_digest':'sha256:f3d1edf532955afec350ee54607b73577ca08e4e4a7b531fd34c1cd13429b56e'}}}}
         private_key=root/'fixture-signing.pem';public_key=root/'fixture-public.der'
         subprocess.run(['openssl','genpkey','-algorithm','ED25519','-out',str(private_key)],check=True,timeout=10)
         subprocess.run(['openssl','pkey','-in',str(private_key),'-pubout','-outform','DER','-out',str(public_key)],check=True,timeout=10)
