@@ -335,6 +335,22 @@ networks:
             intent=worker.begin_site_edge_enrollment_intent(self.config,object(),(3,4),proof)
         return root,intent
 
+    def test_nfs_and_site_edge_recovery_fences_cannot_bypass_each_other(self):
+        root,intent=self.setup_intent()
+        worker.assert_no_foreign_operation(site_edge_receipt=intent)
+        nfs=root/worker.EXTERNAL_NFS_ACTIVATION_NAME
+        nfs.symlink_to(root/'absent')
+        with self.assertRaises(worker.Refusal):
+            worker.assert_no_foreign_operation(site_edge_receipt=intent)
+        with self.assertRaises(worker.Refusal):
+            worker.assert_no_foreign_operation(allow_nfs_activation=True)
+        with self.assertRaises(worker.Refusal):
+            worker.assert_no_foreign_operation(allow_nfs_activation=True,site_edge_receipt=intent)
+        (root/'maintenance'/'site-edge.pending.json').unlink()
+        worker.assert_no_foreign_operation(allow_nfs_activation=True)
+        with self.assertRaises(worker.Refusal):
+            worker.assert_no_foreign_operation()
+
     def advance(self,intent,phase,**identities):
         return worker.advance_site_edge_enrollment_intent((3,4),intent,phase,**identities)
 
