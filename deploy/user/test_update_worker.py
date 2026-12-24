@@ -8955,7 +8955,8 @@ class UploadRollbackBindingTests(UploadLifecycleContractFixture):
         def observed(*_):
             if not profile.exists() and not overlay.exists():
                 return None
-            return {'authority_sha256': 'e' * 64 if profile.read_bytes() == b'fixture' else 'f' * 64}
+            return {'authority_sha256': 'e' * 64 if profile.read_bytes() == b'fixture' else 'f' * 64,
+                    'backend': {'environment': {'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES': '[]'}}}
 
         with mock.patch.object(worker, 'external_compose_pair', side_effect=observed), \
                 mock.patch.object(worker, 'compose') as compose:
