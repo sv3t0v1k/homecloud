@@ -556,6 +556,8 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, site_edge_receipt
     require(allow_nfs_activation or not _nfs_profile_present(
         CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
         'unfinished NFS activation requires exact signed replay')
+    require(not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'unfinished NFS append activation requires the signed v3 coordinator')
     root = CONFIG_PATH.parent / 'maintenance'
 
     verify_deployment_parents(root)
@@ -1504,6 +1506,11 @@ EXTERNAL_NFS_PENDING_NAME = 'external-libraries-nfs.pending.json'
 EXTERNAL_NFS_ACTIVATION_NAME = 'external-libraries-nfs.activation.json'
 EXTERNAL_NFS_PROBE_LOCK = 'external-nfs-probe.lock'
 EXTERNAL_NFS_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
+# Draft v3 host planner cannot be activated by old v2 maintenance/restore
+# paths; the complete signed drain+writer compatibility gate must opt in.
+EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = 'external-nfs-appendonly-v3'
+EXTERNAL_NFS_APPEND_PROFILE_NAME = 'external-libraries-nfs-append.json'
+EXTERNAL_NFS_APPEND_ACTIVATION_NAME = 'external-libraries-nfs-append.activation.json'
 
 
 def _nfs_profile_present(path):
@@ -1518,6 +1525,9 @@ def _nfs_profile_present(path):
 def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False):
     """Use only the exact root-managed fragment produced by signed preflight."""
     root = CONFIG_PATH.parent
+    require(not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_PROFILE_NAME)
+            and not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'NFS append requires complete signed writer and reference-only drain qualification')
     require(not (enrollment and nfs_enrollment), 'ambiguous external enrollment')
     profile = root / (EXTERNAL_PENDING_NAME if enrollment else EXTERNAL_PROFILE_NAME)
     nfs_profile = root / (EXTERNAL_NFS_PENDING_NAME if nfs_enrollment else EXTERNAL_NFS_PROFILE_NAME)

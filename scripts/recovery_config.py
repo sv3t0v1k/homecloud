@@ -650,7 +650,113 @@ def load_signed_recovery_preflight(storage, root, manifest):
     return preflight
 
 
+# Draft v3 recovery evidence. This does not acquire a host/DB fence or grant
+# recovery authority. Only the future signed coordinator can supply a
+# verified, quiescent writer-generation receipt; never accept it from archive
+# or an untrusted request. Until that coordinator is wired every ordinary
+# legacy path refuses a v3 binding instead of treating its wrappers as bytes.
+_APPEND_ENV='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
+_APPEND_WRITER_ENV='HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
+_APPEND_PROFILE_FIELDS=("version","kind","key","server","exportPath","filesystemRoot",
+    "minor","security","rootHandleSha256","markerHandleSha256","markerSha256",
+    "stagingHandleSha256","uploadDirectory","uploadHandleSha256")
+
+
+def _ordinary_reject_unwired_append(external):
+    if external is not None and ('append_writer' in external or _APPEND_ENV in external['backend']['environment']):
+        raise ConfigError('ordinary recovery requires signed drained NFS append reference-only coordinator')
+
+
+def _ordinary_append_identity(profile):
+    import ipaddress
+    if (type(profile) is not dict or set(profile)!=set(_APPEND_PROFILE_FIELDS)
+            or type(profile['version']) is not int or profile['version']!=3
+            or profile['kind']!='nfs4-appendonly' or type(profile['minor']) is not int or profile['minor']!=2
+            or profile['security']!='sys' or type(profile['key']) is not str
+            or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',profile['key'])
+            or type(profile['server']) is not str or str(ipaddress.IPv4Address(profile['server']))!=profile['server']
+            or int(profile['server'].split('.')[0]) in (0,127) or int(profile['server'].split('.')[0])>=224):
+        raise ValueError()
+    for field in ('exportPath','filesystemRoot'):
+        value=profile[field]
+        if (type(value) is not str or len(value)>255 or not re.fullmatch(r'/(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?',value)
+                or any(part in ('.','..') for part in value.split('/'))):
+            raise ValueError()
+    handles=('rootHandleSha256','markerHandleSha256','stagingHandleSha256','uploadHandleSha256')
+    if (any(type(profile[field]) is not str or not re.fullmatch(r'[a-f0-9]{64}',profile[field]) for field in handles+('markerSha256',))
+            or len({profile[field] for field in handles})!=4):
+        raise ValueError()
+    name=profile['uploadDirectory']
+    if (type(name) is not str or not name or len(name.encode('utf-8'))>255 or '/' in name or chr(92) in name
+            or name in ('.','..','.homecloud-nfs-source','.homecloud-nfs-staging')
+            or any(ord(char)<32 or ord(char)==127 for char in name)):
+        raise ValueError()
+    stable=['nfs-append-v1']+[profile[field] for field in _APPEND_PROFILE_FIELDS]+['.homecloud-nfs-staging',1001,65533]
+    return 'nfs-append-v1:'+hashlib.sha256(json.dumps(stable,separators=(',',':'),ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def ordinary_ssd_append_reference_plan(external,write_fence):
+    """Reference inventory from exact signed projection and verified closed writer.
+    No NFS mount, stat, traversal, or NAS byte archive. Caller must first prove
+    durable writer admission closed, retired generation cannot launch again,
+    every child reaped and zero unresolved operations under trusted host locks.
+    """
+    if external is None:return None
+    try:
+        backend=external['backend'];env=backend['environment']
+        if _APPEND_ENV not in env:
+            if 'append_writer' in external:raise ValueError()
+            return None
+        raw=env[_APPEND_ENV]
+        if type(raw) is not str or not 0<len(raw)<=16384:raise ValueError()
+        profiles=json.loads(raw)
+        if (type(profiles) is not list or len(profiles)!=1
+                or json.dumps(profiles,sort_keys=True,separators=(',',':'),ensure_ascii=True)!=raw):raise ValueError()
+        profile=profiles[0];identity=_ordinary_append_identity(profile);key=profile['key']
+        authority=external['authority_sha256']
+        if type(authority) is not str or not re.fullmatch(r'[a-f0-9]{64}',authority):raise ValueError()
+        f=write_fence
+        if (type(f) is not dict or set(f)!={'format','authority_sha256','source_identity','writer_generation',
+                'admission_closed','generation_retired','all_children_reaped','unresolved_operations'}
+                or f['format']!='homecloud-nfs-append-drain-v1' or f['authority_sha256']!=authority or f['source_identity']!=identity
+                or type(f['writer_generation']) is not str or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',f['writer_generation'])
+                or any(f[k] is not True for k in ('admission_closed','generation_retired','all_children_reaped'))
+                or type(f['unresolved_operations']) is not int or f['unresolved_operations']!=0):raise ValueError()
+        rw='/mnt/homecloud-external-rw/'+key;ro='/mnt/homecloud-external-append-read/'+key;ipc='/run/homecloud-nfs-append/transport'
+        target='/run/homecloud-nfs-append'
+        def bind(source,target,readonly):
+            return {'type':'bind','source':source,'target':target,'read_only':readonly,'bind':{'create_host_path':False}}
+        expected_writer={'image':'${RELEASE_BACKEND_IMAGE}','entrypoint':['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'],
+            'command':[],'user':'1001:65533','network_mode':'none','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],
+            'restart':'unless-stopped','environment':{_APPEND_WRITER_ENV:raw},
+            'volumes':[bind(rw,'/external-libraries-rw/'+key,False),bind(ipc,target,False)]}
+        if external['append_writer']!=expected_writer:raise ValueError()
+        expected_reader=[bind(ro,'/external-libraries-append/'+key,True),bind(ipc,target,True)]
+        mounts=backend['volumes']
+        if type(mounts) is not list or any(mounts.count(item)!=1 for item in expected_reader):raise ValueError()
+        old=[]
+        def overlaps(a,b):return a==b or a.startswith(b.rstrip('/')+'/') or b.startswith(a.rstrip('/')+'/')
+        for m in mounts:
+            if m in expected_reader:continue
+            if (type(m) is not dict or m.get('type')!='bind' or type(m.get('source')) is not str or type(m.get('target')) is not str
+                    or any(overlaps(m['source'],path) for path in (rw,ro,ipc))
+                    or any(overlaps(m['target'],path) for path in ('/external-libraries-rw','/external-libraries-append',target))):raise ValueError()
+            old.append(m)
+        legacy={'authority_sha256':authority,'backend':{'environment':{k:v for k,v in env.items() if k!=_APPEND_ENV},'volumes':old}}
+        nfs=ordinary_ssd_nfs_references(legacy)
+        local=json.loads(env['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'])
+        if type(local) is not list:raise ValueError()
+        entries=ordinary_ssd_external_entries(legacy) if local or nfs is not None else []
+        previous=nfs['nfs_sources'] if nfs is not None else []
+        if key in {row['key'] for row in entries}|{row['source_key'] for row in previous} or len(entries)+len(previous)+1>16:raise ValueError()
+        return {'reference':{'nfs_authority_sha256':authority,'nfs_sources':previous,
+                            'nfs_append_sources':[{'source_key':key,'source_identity':identity,'contents':'reference-only'}]},
+                'nas_wrapper_paths':sorted([ro,rw]),'ipc_path':ipc}
+    except (ValueError,TypeError,KeyError,RecursionError,UnicodeError):
+        raise ConfigError('NFS append reference-only writer fence or paired projection unavailable') from None
+
 def ordinary_ssd_external_paths(external):
+    _ordinary_reject_unwired_append(external)
     roots = set()
     if external is not None:
         volumes = external['backend']['volumes']
@@ -668,6 +774,7 @@ def ordinary_ssd_nfs_references(external):
     No remote path, mount state or bytes are consulted; the worker's combined
     authority binds the exact raw NFS profile and canonical Compose overlay.
     """
+    _ordinary_reject_unwired_append(external)
     if external is None:
         return None
     env = external['backend']['environment']

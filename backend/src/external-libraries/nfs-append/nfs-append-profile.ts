@@ -42,6 +42,7 @@ export interface NfsAppendProfileV3 {
 }
 export interface NfsAppendSource extends NfsAppendProfileV3 {
   readonly root: string;
+  readonly readRoot: string;
   readonly identity: string;
 }
 function invalid(): never {
@@ -133,7 +134,12 @@ export function parseNfsAppendProfile(input: unknown): NfsAppendSource {
         ]),
       )
       .digest("hex");
-  return Object.freeze({ ...profile, root, identity });
+  return Object.freeze({
+    ...profile,
+    root,
+    identity,
+    readRoot: `/external-libraries-append/${profile.key}/export`,
+  });
 }
 function unsigned(value: unknown, max: bigint): value is string {
   return (
@@ -153,13 +159,16 @@ function options(value: string): Map<string, string | true> {
   }
   return m;
 }
-// RW-only verifier, intentionally separate from v2 RO and any future read
-// projection. Must be paired with actual fresh root FD id/device/FH verification.
-export function verifyNfsAppendWriterMount(
+// Separate v3 VFS bind contracts over one RW export. v2 RO requires a RO
+// superblock and remains unchanged. Both must pair with fresh descriptor proof.
+function verifyNfsAppendMount(
   profile: NfsAppendSource,
   table: string,
   runtimeMountId: string,
+  reader: boolean,
 ): NfsMountSnapshot {
+  const root = reader ? profile.readRoot : profile.root;
+  const mode = reader ? "ro" : "rw";
   if (
     typeof table !== "string" ||
     Buffer.byteLength(table) > 256 * 1024 ||
@@ -171,8 +180,8 @@ export function verifyNfsAppendWriterMount(
   for (const line of table.split("\n")) {
     if (!line) continue;
     const fields = line.split(" ");
-    if (fields[4] !== profile.root) {
-      if (fields[4]?.startsWith(profile.root + "/")) invalid();
+    if (fields[4] !== root) {
+      if (fields[4]?.startsWith(root + "/")) invalid();
       continue;
     }
     const sep = fields.indexOf("-");
@@ -196,10 +205,10 @@ export function verifyNfsAppendWriterMount(
     const vfs = options(fields[5]),
       superblock = options(fields[sep + 3]);
     if (
-      !["rw", "nosuid", "nodev", "noexec"].every(
+      ![mode, "nosuid", "nodev", "noexec"].every(
         (flag) => vfs.get(flag) === true,
       ) ||
-      vfs.has("ro") ||
+      vfs.has(reader ? "rw" : "ro") ||
       superblock.get("rw") !== true ||
       superblock.has("ro") ||
       superblock.get("hard") !== true ||
@@ -217,4 +226,19 @@ export function verifyNfsAppendWriterMount(
   }
   if (!mount) invalid();
   return mount;
+}
+
+export function verifyNfsAppendWriterMount(
+  profile: NfsAppendSource,
+  table: string,
+  runtimeMountId: string,
+): NfsMountSnapshot {
+  return verifyNfsAppendMount(profile, table, runtimeMountId, false);
+}
+export function verifyNfsAppendReaderMount(
+  profile: NfsAppendSource,
+  table: string,
+  runtimeMountId: string,
+): NfsMountSnapshot {
+  return verifyNfsAppendMount(profile, table, runtimeMountId, true);
 }
