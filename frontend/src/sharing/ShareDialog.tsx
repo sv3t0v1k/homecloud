@@ -7,6 +7,7 @@ import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { QrCodeImage } from '../ui/QrCodeImage'
 import { FileThumbnail } from '../files/FileThumbnail'
+import { FileFormatIcon } from '../files/FileFormatIcon'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { createShare, listShares, publicShareUrl, revokeShare, type OwnerShare, type ShareTarget } from './api'
 import { prepareShareCover, SHARE_COVER_ACCEPT, ShareCoverImageError } from './shareCoverImage'
@@ -270,22 +271,11 @@ export function ShareDialog({ target, onClose }: {
               <FileThumbnail
                 key={`${target.fileId}:${target.updatedAt ?? ''}`}
                 fileId={target.fileId}
+                name={target.name}
+                mimeType={target.mimeType}
               />
             ) : (
-              <span
-                aria-hidden="true"
-                className={`share-target-icon${target.isFolder ? ' is-folder' : ''}`}
-              >
-                <Icon
-                  name={target.isFolder
-                    ? 'folder'
-                    : image
-                      ? 'image'
-                      : target.mimeType?.startsWith('text/')
-                        ? 'text'
-                        : 'file'}
-                />
-              </span>
+              <FileFormatIcon name={target.name} mimeType={target.mimeType} isFolder={target.isFolder} className={`share-target-icon${target.isFolder ? ' is-folder' : ''}`} />
             )}
 
             <div className="share-target-details">

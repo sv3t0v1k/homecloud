@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type ComponentProps, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Ellipsis, EyeOff, ShieldCheck } from 'lucide-react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { PublicShareCover } from './PublicShareCover'
 import './PublicShareCover.css'
 import { PublicUploadPanel } from './PublicUploadPanel'
 import { Icon } from '../ui/Icon'
+import { FileFormatIcon } from '../files/FileFormatIcon'
 import { HolidayDecorAuto, HolidayGarlandFrame, HolidayLogoDecor } from '../holidays/HolidayDecor'
 import { useHolidayTheme } from '../holidays/useHolidayTheme'
 import { formatBytes } from '../ui/formatBytes'
@@ -200,7 +201,7 @@ function PublicShareContent({ token }: { token: string }) {
         </form> : null}
         {share && verifiedPassword !== null ? <>
           {share.isFolder ? null : <div className="public-share-panel-copy">
-            <div className="public-share-feature-icon"><Icon name={fileAppearance(share.resource?.name ?? '').icon} width={34} height={34} /></div>
+            <FileFormatIcon name={share.resource?.name ?? ''} mimeType={share.resource?.mimeType} className="public-share-feature-icon" size={34} />
             <h2>{share.resource?.mimeType ? fileTypeLabel(share.resource.mimeType) : 'Файл'}</h2>
             {share.resource ? <p className="muted public-share-size">{share.resource.size !== null ? formatBytes(share.resource.size) : 'Размер не указан'}</p> : null}
           </div>}
@@ -247,10 +248,9 @@ function PublicShareContent({ token }: { token: string }) {
               {children?.items.length === 0 ? <p className="muted public-share-empty">Папка пуста.</p> : null}
               {children?.items.length ? <ul className="public-share-file-list" data-layout={fileView}>{children.items.map((item) => {
                 const folder = item.kind === 'folder'
-                const appearance = folder ? { icon: 'folder' as const, type: 'folder' } : fileAppearance(item.name)
                 const pending = downloadTarget === item.id
                 return <li key={item.kind + '-' + item.id} className="public-share-file-row">
-                  <span className="public-share-file-icon" data-type={appearance.type}><Icon name={appearance.icon} width={23} height={23} /></span>
+                  <FileFormatIcon name={item.name} isFolder={folder} className="public-share-file-icon" size={23} />
                   <div className="public-share-file-copy"><span title={item.name}>{item.name}</span><small>{folder ? 'Папка' : item.size === null ? 'Размер не указан' : formatBytes(item.size)}</small></div>
                   {folder ? <button className="public-share-util public-share-file-action" aria-label={'Открыть ' + item.name} title={'Открыть ' + item.name} type="button" disabled={busy || listingBusy}
                     onClick={() => changeFolder([...trail, { id: item.id, name: item.name }])}><Icon name="chevron" /></button>
@@ -274,15 +274,6 @@ function PublicShareContent({ token }: { token: string }) {
     <footer className="public-share-cover-footer"><ShieldCheck size={17} aria-hidden="true" strokeWidth={1.6} />Безопасный доступ через HomeCloud</footer>
   </main>
 }
-
-function fileAppearance(name: string): { icon: ComponentProps<typeof Icon>['name']; type: string } {
-  if (/\.(jpe?g|png|gif|webp|tiff?|heic|avif)$/i.test(name)) return { icon: 'image', type: 'image' }
-  if (/\.pdf$/i.test(name)) return { icon: 'text', type: 'pdf' }
-  if (/\.(wav|mp3|m4a|aac|ogg|flac)$/i.test(name)) return { icon: 'file', type: 'audio' }
-  if (/\.(txt|md|log|csv)$/i.test(name)) return { icon: 'text', type: 'text' }
-  return { icon: 'file', type: 'file' }
-}
-
 
 function publicError(cause: unknown): string {
   if (cause instanceof ApiError) {

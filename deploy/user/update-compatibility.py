@@ -390,6 +390,7 @@ def without_qualified_external(project, external_backend):
     source_key = 'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'
     writer_key = 'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS'
     registry_key = 'HOMECLOUD_EXTERNAL_LINK_REGISTRY'
+    nfs_key = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
     key_pattern = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 
     def external_env(key):
@@ -422,13 +423,14 @@ def without_qualified_external(project, external_backend):
                 and set(external_backend) == {'environment', 'volumes'}, code)
         env = external_backend['environment']
         require(type(env) is dict and set(env) in (
-            {source_key, writer_key}, {source_key, writer_key, registry_key})
+            {source_key, writer_key}, {source_key, writer_key, registry_key},
+            {source_key, writer_key, nfs_key}, {source_key, writer_key, registry_key, nfs_key})
             and all(type(value) is str and len(value) <= 16 * 1024 for value in env.values()), code)
         try:
             sources = json.loads(env[source_key])
         except (ValueError, RecursionError):
             raise Incompatible(code) from None
-        require(type(sources) is list and 1 <= len(sources) <= 16, code)
+        require(type(sources) is list and (0 if nfs_key in env else 1) <= len(sources) <= 16, code)
         keys = set()
         for source in sources:
             require(type(source) is dict, code)
@@ -438,13 +440,64 @@ def without_qualified_external(project, external_backend):
             keys.add(key)
             target = read_root + '/' + key
             targets[target] = mount(host_root + '/' + key, target, True)
+        local_keys = set(keys)
+        if nfs_key in env:
+            import ipaddress
+            nfs_fields = {'version','kind','key','server','exportPath','filesystemRoot',
+                          'minor','security','rootHandleSha256','markerSha256'}
+            def unique_object(pairs):
+                result = {}
+                for name, value in pairs:
+                    require(name not in result, code)
+                    result[name] = value
+                return result
+            def nfs_path(value):
+                return (type(value) is str and len(value) <= 255
+                        and re.fullmatch(r'/(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?',value)
+                        and not any(part in ('.','..') for part in value.split('/')))
+            try:
+                network_sources = json.loads(env[nfs_key],object_pairs_hook=unique_object)
+            except (ValueError, RecursionError):
+                raise Incompatible(code) from None
+            require(type(network_sources) is list and 1 <= len(network_sources)
+                    and len(network_sources)+len(local_keys) <= 16, code)
+            nfs_keys = []
+            prior = []
+            for source in network_sources:
+                require(type(source) is dict and set(source) == nfs_fields
+                        and type(source['version']) is int and source['version'] == 2
+                        and source['kind'] == 'nfs4-readonly' and type(source['minor']) is int and source['minor'] == 2
+                        and source['security'] == 'sys' and type(source['key']) is str
+                        and key_pattern.fullmatch(source['key']) and source['key'] not in keys
+                        and type(source['server']) is str and nfs_path(source['exportPath'])
+                        and nfs_path(source['filesystemRoot'])
+                        and all(type(source[field]) is str and re.fullmatch(r'[a-f0-9]{64}',source[field])
+                                for field in ('rootHandleSha256','markerSha256')), code)
+                try:
+                    address = ipaddress.IPv4Address(source['server'])
+                except ipaddress.AddressValueError:
+                    raise Incompatible(code) from None
+                require(str(address) == source['server'] and address.packed[0] not in (0,127) and address.packed[0] < 224, code)
+                for previous in prior:
+                    require(source['markerSha256'] != previous['markerSha256'] and
+                            (source['server'] != previous['server'] or
+                             (not overlaps(source['exportPath'],previous['exportPath'])
+                              and source['rootHandleSha256'] != previous['rootHandleSha256'])),code)
+                prior.append(source)
+                key = source['key']
+                keys.add(key);nfs_keys.append(key)
+                # Bind exactly the local root-owned wrapper, not arbitrary
+                # network source/export or the writable delivery namespace.
+                target = read_root + '/' + key
+                targets[target] = mount(host_root + '/' + key,target,True)
+            require(nfs_keys == sorted(nfs_keys),code)
         writers = env[writer_key].split(',') if env[writer_key] else []
-        require(len(writers) == len(set(writers)) and set(writers) <= keys, code)
+        require(len(writers) == len(set(writers)) and set(writers) <= local_keys, code)
         for key in writers:
             target = write_root + '/' + key
             targets[target] = mount(host_root + '/' + key, target, False)
         if registry_key in env:
-            require(bool(env[registry_key]), code)
+            require(bool(env[registry_key]) and bool(local_keys), code)
             targets[registry] = mount(host_registry, registry, False)
         planned = index_mounts(external_backend['volumes'])
         require(planned == targets and all(

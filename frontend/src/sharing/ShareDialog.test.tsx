@@ -32,6 +32,7 @@ describe('ShareDialog', () => {
 
     render(<ShareDialog onClose={vi.fn()} target={{ fileId: 12, name: 'photo.png', isFolder: false }} />)
     await screen.findByText('Для этого объекта пока нет ссылок.')
+    expect(document.querySelector('.share-target-icon[data-file-kind]')).toHaveAttribute('data-file-kind', 'image')
     const create = screen.getByRole('button', { name: 'Создать ссылку' })
     const input = screen.getByLabelText('Своя обложка (необязательно)')
     await userEvent.upload(input, new File([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], 'cover.jpg', { type: 'image/jpeg' }))

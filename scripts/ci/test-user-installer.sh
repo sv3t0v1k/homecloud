@@ -37,7 +37,7 @@ TOTAL=0
 run_tests() {
   local output count
 
-  if ! output=$(python3 -B "$1" 2>&1); then
+  if ! output=$(python3 -B "$@" 2>&1); then
     printf '%s\n' "$output"
     return 1
   fi
@@ -71,6 +71,10 @@ sh -n deploy/user/install.sh
 ruby scripts/ci/test-signing-workflows.rb
 
 run_tests deploy/user/test_update_worker.py
+run_tests deploy/user/test_nfs_update_worker.py
+run_tests deploy/user/test_site_edge_enrollment.py --fast
+run_tests deploy/site-edge/test_maintenance_contract.py
+python3 -B scripts/ci/generate-site-edge-capsule.py
 run_tests deploy/user/test_release_catalog.py
 run_tests deploy/user/test_update_compatibility.py
 run_tests deploy/user/test_preview_transition.py
@@ -90,7 +94,11 @@ fi
 run_tests deploy/linux/test_preflight.py
 run_tests deploy/linux/test_upload_ssd.py
 run_tests deploy/linux/test-external-libraries-plan.py
+run_tests deploy/linux/test-nfs-profile.py
+run_tests deploy/linux/test-nfs-host-probe.py
 run_tests scripts/tests/test-external-library-nginx.py
+run_tests scripts/tests/test-nfs-ordinary-recovery.py
+run_tests scripts/tests/test-ordinary-restore-coordinator.py
 run_tests scripts/ci/test-release.py
 run_tests scripts/ci/test-qualify-channel-payload.py
 run_tests scripts/ci/test-release-sign.py

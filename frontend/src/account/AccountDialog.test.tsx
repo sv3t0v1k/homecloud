@@ -43,18 +43,54 @@ describe('AccountDialog', () => {
     let paused = false
     const changes: boolean[] = []
     apiClient.defaults.adapter = async (config) => {
+      if (config.url === '/admin/site-maintenance') return { data: { success: true, data: { available: false, closed: false, hostInhibited: false, coordinationBusy: false, pending: 2 } }, status: 200, statusText: 'OK', headers: {}, config }
       expect(config.url).toBe('/admin/upload-maintenance')
       if (config.method === 'put') { paused = JSON.parse(config.data as string).paused; changes.push(paused) }
       return { data: { success: true, data: { manualPaused: paused, hostInhibited: false, coordinationBusy: false, pending: 2 } }, status: 200, statusText: 'OK', headers: {}, config }
     }
     render(<AccountDialog onClose={vi.fn()} />)
     await user.click(screen.getByRole('button', { name: 'Обслуживание' }))
+    expect(await screen.findByRole('heading', { name: 'Обслуживание сайта' })).toBeInTheDocument()
     expect(await screen.findByText('Приём открыт')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Приостановить новые загрузки' }))
     expect(await screen.findByText('Ожидаем завершения загрузок')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Снять ручную паузу' }))
     expect(await screen.findByText('Приём открыт')).toBeInTheDocument()
     expect(changes).toEqual([true, false])
+  })
+  it('keeps global closure and upload-only pause mutually exclusive while either server write is pending', async () => {
+    session.user.role = 'ADMIN'
+    const user = userEvent.setup()
+    const close = vi.fn()
+    const writes: [string | undefined, unknown][] = []
+    let finish!: () => void
+    const site = { available: true, closed: false, hostInhibited: false, coordinationBusy: false, pending: 0 }
+    const upload = { manualPaused: false, hostInhibited: false, coordinationBusy: false, pending: 0 }
+    apiClient.defaults.adapter = async config => {
+      const isSite = config.url === '/admin/site-maintenance'
+      const wrap = (data: unknown): AxiosResponse => ({ data: { success: true, data }, status: 200, statusText: 'OK', headers: {}, config })
+      if (config.method === 'put') {
+        writes.push([config.url, JSON.parse(config.data as string)])
+        return await new Promise(resolve => { finish = () => resolve(wrap(isSite ? { ...site, closed: true } : { ...upload, manualPaused: true })) })
+      }
+      return wrap(isSite ? site : upload)
+    }
+    render(<AccountDialog onClose={close} />)
+    await user.click(screen.getByRole('button', { name: 'Обслуживание' }))
+    await user.click(await screen.findByRole('button', { name: 'Приостановить новые загрузки' }))
+    expect(screen.getByRole('button', { name: 'Закрыть сайт' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Профиль' })).toBeDisabled()
+    finish()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Закрыть сайт' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'Закрыть сайт' }))
+    await user.click(screen.getByRole('button', { name: 'Подтвердить закрытие сайта' }))
+    expect(screen.getByRole('button', { name: 'Снять ручную паузу' })).toBeDisabled()
+    await user.keyboard('{Escape}')
+    expect(close).not.toHaveBeenCalled()
+    expect(writes).toEqual([['/admin/upload-maintenance', { paused: true }], ['/admin/site-maintenance', { closed: true }]])
+    finish()
+    expect(await screen.findByText('Сайт закрыт вручную')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /восстановления доступа/i })).toHaveAttribute('href', '/maintenance-admin')
   })
   it('shows users to an admin independently of updates access', async () => {
     session.user.role = 'ADMIN'

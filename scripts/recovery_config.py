@@ -428,6 +428,7 @@ def verified_user_recovery_root(environment=None):
 
 
 _ORDINARY_COMMANDS = ContextVar('homecloud_ordinary_commands', default=None)
+_ORDINARY_REFERENCE_SCOPE = ContextVar('ordinary_reference_scope',default=())
 
 
 @contextmanager
@@ -446,10 +447,13 @@ def ordinary_recovery_commands(environment, expected, *, action, generation):
         raise ConfigError('ordinary recovery command authority refused')
     descriptors = storage.verify_user_recovery_locks(environment)
     scope = (dict(environment),descriptors,tuple(expected['compose_argv']))
+    wrappers = tuple(Path(storage.clean_path(path)) for path in expected.get('plan',{}).get('manual_nfs_wrapper_paths',()))
     token = _ORDINARY_COMMANDS.set(scope)
+    reference_token = _ORDINARY_REFERENCE_SCOPE.set(wrappers)
     try:
         yield
     finally:
+        _ORDINARY_REFERENCE_SCOPE.reset(reference_token)
         _ORDINARY_COMMANDS.reset(token)
 
 
@@ -466,6 +470,13 @@ def checked_ordinary_command_scope():
     return argv
 
 
+def checked_ordinary_reference_scope():
+    wrappers = _ORDINARY_REFERENCE_SCOPE.get()
+    if wrappers and checked_ordinary_command_scope() is None:
+        raise ConfigError('ordinary NFS reference scope changed')
+    return wrappers
+
+
 def docker_command(*args):
     if checked_ordinary_command_scope() is not None:
         return user_docker_command(*args)
@@ -476,6 +487,63 @@ def docker_command(*args):
         return user_docker_command(*args)
 
     return ['docker', *args]
+
+
+def qualified_recovery_site_edge(environment, *, worker=None, manifest=None, root=None):
+    """Use the already signed worker's exact active overlay; no ambient path.
+
+    This is also the close-gate authority for all existing signed recovery
+    intake paths. Legacy installations have no active receipt or extra args.
+    """
+    import recovery_storage as storage
+    config_dir=storage.RELEASE_MAINTENANCE_ROOT.parent
+    active=config_dir/'site-edge'/'active.json'
+    if not os.path.lexists(active): return None
+    try:
+        runtime,verified=storage.verify_user_recovery_identity(environment,include_manifest=True)
+        verified_root=storage.user_recovery_runtime_root(environment)
+        descriptors=storage.verify_user_recovery_locks(environment)
+        if manifest is not None and manifest!=verified or root is not None and root!=verified_root:
+            raise ConfigError('site edge recovery signed authority changed')
+        if worker is None:
+            relative='deploy/user/update-worker.py'
+            raw=signed_recovery_source(storage,verified_root,verified,relative)
+            worker={'__name__':'homecloud_signed_site_edge_recovery','__file__':str(verified_root/relative)}
+            exec(compile(raw,str(verified_root/relative),'exec'),worker)
+        required=('qualified_active_site_edge','close_active_site_edge','load_config','Deps')
+        if (worker.get('CONFIG_PATH')!=config_dir/'update-worker.json'
+                or not all(callable(worker.get(name)) for name in required)
+                or not isinstance(worker.get('Refusal'),type) or not issubclass(worker['Refusal'],Exception)):
+            raise ConfigError('signed recovery lacks active site edge capability')
+        try:
+            config=worker['load_config']()
+            if config.get('compose_project_dir')!=str(verified_root) or config.get('runtime_env')!=USER_RUNTIME_ENV:
+                raise ConfigError('site edge recovery worker root differs')
+            edge=worker['qualified_active_site_edge'](config,verified_lock=verified)
+        except worker['Refusal']:
+            raise ConfigError('site edge recovery authority refused') from None
+        if (type(edge) is not dict or not isinstance(edge.get('path'),str)
+                or Path(edge['path']).parent.parent!=config_dir/'site-edge'/'profiles'
+                or Path(edge['path']).name!='inner-overlay.yml'
+                or storage.verify_user_recovery_locks(environment)!=descriptors
+                or storage.verify_user_recovery_identity(environment,include_manifest=True)!=(runtime,verified)):
+            raise ConfigError('site edge recovery authority differs')
+        return worker,config,descriptors,edge
+    except (OSError,ValueError,TypeError,KeyError,SyntaxError) as error:
+        if isinstance(error,ConfigError):raise
+        raise ConfigError('site edge recovery refused') from None
+
+
+def close_signed_active_site_edge_for_recovery(environment):
+    qualified=qualified_recovery_site_edge(environment)
+    if qualified is None:return False
+    worker,config,descriptors,_=qualified
+    try:
+        if worker['close_active_site_edge'](config,worker['Deps'](),lock_fds=descriptors) is not True:
+            raise ConfigError('active site edge closure was not verified')
+    except worker['Refusal']:
+        raise ConfigError('active site edge closure refused') from None
+    return True
 
 
 def compose_command():
@@ -489,8 +557,13 @@ def compose_command():
         if 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
             return qualify_user_upload_recovery_config(
                 os.environ)['compose_argv']
-        return user_compose_command(root)
+        command=user_compose_command(root)
+        edge=qualified_recovery_site_edge(os.environ,root=root)
+        if edge is not None:command+=['-f',edge[3]['path']]
+        return command
 
+    if qualified_recovery_site_edge(os.environ) is not None:
+        raise ConfigError('active site edge requires signed recovery authority')
     return ['docker', 'compose', '--env-file', '/dev/null']
 
 
@@ -589,9 +662,94 @@ def ordinary_ssd_external_paths(external):
         roots.update(bind['source'] for bind in volumes)
     return sorted(roots)
 
+def ordinary_ssd_nfs_references(external):
+    """Derive reference-only evidence from the signed qualified projection.
+
+    No remote path, mount state or bytes are consulted; the worker's combined
+    authority binds the exact raw NFS profile and canonical Compose overlay.
+    """
+    if external is None:
+        return None
+    env = external['backend']['environment']
+    if 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES' not in env:
+        return None
+    raw = env['HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES']
+    try:
+        if type(raw) is not str or not 0 < len(raw) <= 16 * 1024:
+            raise ValueError()
+        profiles = json.loads(raw)
+        if (type(profiles) is not list or not 1 <= len(profiles) <= 16
+                or json.dumps(profiles,sort_keys=True,separators=(',',':'),ensure_ascii=True) != raw):
+            raise ValueError()
+        authority = external['authority_sha256']
+        if type(authority) is not str or not re.fullmatch(r'[a-f0-9]{64}',authority):
+            raise ValueError()
+        references = []
+        previous = ''
+        import ipaddress
+        for profile in profiles:
+            if (type(profile) is not dict or set(profile) != {
+                    'version','kind','key','server','exportPath','filesystemRoot','minor',
+                    'security','rootHandleSha256','markerSha256'}
+                    or type(profile['version']) is not int or profile['version'] != 2
+                    or profile['kind'] != 'nfs4-readonly'
+                    or type(profile['minor']) is not int or profile['minor'] != 2
+                    or profile['security'] != 'sys'
+                    or type(profile['key']) is not str
+                    or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',profile['key'])
+                    or profile['key'] <= previous
+                    or type(profile['server']) is not str
+                    or str(ipaddress.IPv4Address(profile['server'])) != profile['server']
+                    or int(profile['server'].split('.')[0]) in (0,127)
+                    or int(profile['server'].split('.')[0]) >= 224):
+                raise ValueError()
+            for field in ('exportPath','filesystemRoot'):
+                value = profile[field]
+                if (type(value) is not str or len(value) > 255
+                        or not re.fullmatch(r'/(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?',value)
+                        or any(part in ('.','..') for part in value.split('/'))):
+                    raise ValueError()
+            for field in ('rootHandleSha256','markerSha256'):
+                if type(profile[field]) is not str or not re.fullmatch(r'[a-f0-9]{64}',profile[field]):
+                    raise ValueError()
+            stable = ['nfs-v1',profile['key'],profile['server'],profile['exportPath'],
+                      profile['filesystemRoot'],profile['minor'],profile['security'],
+                      profile['rootHandleSha256'],profile['markerSha256']]
+            source_identity = 'nfs-v1:' + hashlib.sha256(
+                json.dumps(stable,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
+            references.append({'source_key':profile['key'],'source_identity':source_identity,
+                               'contents':'reference-only'})
+            previous = profile['key']
+        return {'nfs_authority_sha256':authority,'nfs_sources':references}
+    except (ValueError,TypeError,KeyError,RecursionError):
+        raise ConfigError('invalid signed ordinary NFS reference inventory') from None
+
+
+def ordinary_ssd_nfs_wrapper_paths(external):
+    """Pin only the local signed wrapper, never its NFS export child."""
+    evidence = ordinary_ssd_nfs_references(external)
+    if evidence is None:
+        return []
+    all_paths = ordinary_ssd_external_paths(external)
+    wrappers = []
+    for item in evidence['nfs_sources']:
+        key = item['source_key']
+        wrapper = '/mnt/homecloud-external/' + key
+        target = '/external-libraries/' + key
+        rows = [bind for bind in external['backend']['volumes']
+                if bind.get('source') == wrapper or bind.get('target') == target]
+        if (len(rows) != 1 or rows[0].get('source') != wrapper
+                or rows[0].get('target') != target or rows[0].get('read_only') is not True
+                or any(path != wrapper and (path.startswith(wrapper+'/') or wrapper.startswith(path+'/'))
+                       for path in all_paths)):
+            raise ConfigError('ordinary recovery NFS wrapper differs from signed readonly bind')
+        wrappers.append(wrapper)
+    return wrappers
+
+
 def ordinary_ssd_data_roots(inventory, external):
     roots = {inventory[role][key] for role in ('ssd','hdd','upload') for key in ('mount','data')}
-    roots.update(ordinary_ssd_external_paths(external))
+    roots.update(set(ordinary_ssd_external_paths(external)) - set(ordinary_ssd_nfs_wrapper_paths(external)))
     return sorted(roots)
 
 
@@ -602,7 +760,8 @@ def ordinary_ssd_external_entries(external):
     if type(raw) is not str or not 0 < len(raw) <= 16 * 1024:
         raise ConfigError('invalid signed ordinary external source inventory')
     entries = json.loads(raw)
-    if (type(entries) is not list or not 1 <= len(entries) <= 16
+    nfs = ordinary_ssd_nfs_references(external)
+    if (type(entries) is not list or not (0 if nfs else 1) <= len(entries) <= 16
             or any(type(entry) is not dict or set(entry) != {
                 'key','root','source','filesystemType','filesystemRoot','filesystemUuid',
                 'device','inode','birthtimeNs',
@@ -610,7 +769,8 @@ def ordinary_ssd_external_entries(external):
                 or entry['root'] != '/external-libraries/' + entry['key'] for entry in entries)):
         raise ConfigError('invalid signed ordinary external source inventory')
     keys = [entry['key'] for entry in entries]
-    if keys != sorted(set(keys)):
+    if (keys != sorted(set(keys)) or (nfs is not None and (len(keys)+len(nfs['nfs_sources']) > 16
+            or set(keys) & {item['source_key'] for item in nfs['nfs_sources']}))):
         raise ConfigError('ordinary external source keys are not canonical')
     return entries
 
@@ -741,7 +901,8 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
         authority_key = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
         fixed_path = config_dir / 'external-libraries.compose.json'
         expected_external = manual['external'] if manual is not None else None
-        profile_present = (os.path.lexists(fixed_path) or os.path.lexists(config_dir / 'external-libraries.json'))
+        profile_present = (os.path.lexists(fixed_path) or os.path.lexists(config_dir / 'external-libraries.json')
+                           or os.path.lexists(config_dir / 'external-libraries-nfs.json'))
         if manual is not None and profile_present and expected_external is None:
             raise ConfigError('manual SSD recovery omits the locally enrolled external library')
         if (expected_external is not None or external_key in environment or authority_key in environment
@@ -764,6 +925,9 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 raise ConfigError('external library handoff differs from signed authority' if manual is not None
                                   else 'external library checkpoint handoff differs from signed authority')
             argv.extend(('-f', str(fixed_path)))
+
+        site_edge=qualified_recovery_site_edge(environment,worker=worker,manifest=manifest,root=root)
+        if site_edge is not None:argv.extend(('-f',site_edge[3]['path']))
 
         # Re-read local authority after the signed Compose files and the plan
         # have been checked. No Compose or host mutation is performed here.
@@ -800,7 +964,12 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             plan['manual_ssd_intent'] = manual
             if manual['action'] != 'admission':
                 plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
-                plan['manual_external_paths'] = ordinary_ssd_external_paths(external)
+                nfs = ordinary_ssd_nfs_references(external)
+                wrappers = ordinary_ssd_nfs_wrapper_paths(external)
+                plan['manual_external_paths'] = sorted(set(ordinary_ssd_external_paths(external))-set(wrappers))
+                if nfs is not None:
+                    plan['manual_nfs_reference'] = nfs
+                    plan['manual_nfs_wrapper_paths'] = wrappers
                 plan['manual_external_entries'] = ordinary_ssd_external_entries(external)
                 plan['manual_live_sources'] = ordinary_ssd_live_sources(external,plan['manual_external_entries'])
         return plan
@@ -959,12 +1128,15 @@ def load_ordinary_ssd_recovery_config(environment, *, action, generation):
         raw = read_policy()
         policy = parse_user_backup_policy(raw, ordinary_ssd=True)
 
+        wrappers = tuple(Path(storage.clean_path(path)) for path in plan.get('manual_nfs_wrapper_paths',()))
+
         def canonical_path(value):
             if type(value) is not str or os.path.normpath(value) != value:
                 raise ConfigError('noncanonical ordinary recovery path')
             path = Path(value)
             if (not path.is_absolute() or path == Path('/') or '..' in path.parts
-                    or path.resolve(strict=False) != path):
+                    or (storage.reference_safe_writer_path(value,wrappers) if wrappers
+                        else path.resolve(strict=False)) != path):
                 raise ConfigError('noncanonical ordinary recovery path')
             return path
 
@@ -978,7 +1150,8 @@ def load_ordinary_ssd_recovery_config(environment, *, action, generation):
         if any(canonical_path(runtime[key]) not in data for key in ('SSD_DB_DIR','HDD_STORAGE_DIR')):
             raise ConfigError('ordinary recovery data roots differ from signed runtime')
         protected = (root, storage.RELEASE_MAINTENANCE_ROOT.parent,
-                     storage.RELEASE_UPDATER_ROOT, *data)
+                     storage.RELEASE_UPDATER_ROOT, *data,
+                     *wrappers)
         if ((remote != mount and mount not in remote.parents) or overlaps(local, mount)
                 or any(overlaps(destination, hidden) for destination in (local, mount)
                        for hidden in protected)):
@@ -987,7 +1160,8 @@ def load_ordinary_ssd_recovery_config(environment, *, action, generation):
             'BACKUP_AGE_RECIPIENTS_FILE', 'BACKUP_AGE_IDENTITY_FILE'))
         if (key_paths[0] == key_paths[1]
                 or any(overlaps(key, hidden) for key in key_paths
-                       for hidden in (local, mount, root, storage.RELEASE_UPDATER_ROOT, *data))):
+                       for hidden in (local, mount, root, storage.RELEASE_UPDATER_ROOT, *data,
+                                      *wrappers))):
             raise ConfigError('ordinary recovery keys overlap protected data')
 
         preflight = load_signed_recovery_preflight(storage, root, manifest)
@@ -1730,6 +1904,8 @@ def shell_docker_command(args):
 def exec_shell_docker(args):
     try:
         command = shell_docker_command(args)
+        if len(args)>=2 and args[0]=='compose' and args[1] in ('stop','down'):
+            close_signed_active_site_edge_for_recovery(os.environ)
     except (ConfigError, OSError):
         print(
             'ERROR: recovery Docker authority refused',

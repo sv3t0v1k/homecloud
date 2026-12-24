@@ -1,6 +1,6 @@
 /**
  * Оценка скорости загрузки и оставшегося времени по скользящему окну сэмплов.
- * Сэмпл — пара (время, подтверждённые байты). Чистый модуль без React,
+ * Сэмпл — пара (время, новый измеренный прогресс полезной нагрузки). Чистый модуль без React,
  * чтобы логику можно было проверять unit-тестами.
  */
 
@@ -23,7 +23,7 @@ const MIN_ETA_SECONDS = 5
 export class UploadSpeedTracker {
   private samples: SpeedSample[] = []
 
-  /** Фиксирует подтверждённые байты. Падение счётчика (перезапуск сессии) сбрасывает окно. */
+  /** Фиксирует новые измеренные байты. Падение счётчика (перезапуск сессии) сбрасывает окно. */
   record(bytes: number, at: number): void {
     const last = this.samples[this.samples.length - 1]
     if (last && bytes < last.bytes) this.samples = []
@@ -73,9 +73,25 @@ export function formatEta(seconds: number): string {
   return rest ? `≈ ${hours} ч ${rest} мин` : `≈ ${hours} ч`
 }
 
-type Transfer = Pick<import('./uploadQueue').UploadQueueItem, 'id' | 'state' | 'size' | 'committedBytes'>
+type Transfer = Pick<import('./uploadQueue').UploadQueueItem, 'id' | 'state' | 'size' | 'committedBytes' | 'liveBytes' | 'measuredBytes'>
 
-// Count only new confirmations, never bytes recovered from earlier sessions.
+// Count only new payload progress, never bytes recovered from earlier sessions.
+export function liveUploadBytes(item: Pick<Transfer,'size'|'committedBytes'|'liveBytes'>) {
+  return Math.max(0, Math.min(item.size, item.liveBytes ?? item.committedBytes))
+}
+
+export function uploadTotals(items: readonly Pick<Transfer,'state'|'size'|'committedBytes'|'liveBytes'>[]) {
+  let complete = true, size = 0n, sent = 0n, received = 0n
+  for (const item of items) {
+    if (item.state === 'cancelled' || item.state === 'unavailable' || !Number.isSafeInteger(item.size) || item.size <= 0) continue
+    size += BigInt(item.size)
+    sent += BigInt(liveUploadBytes(item))
+    received += BigInt(Math.max(0, Math.min(item.size, item.committedBytes)))
+    complete &&= item.state === 'completed'
+  }
+  return {size, sent, received, percent:size>0n ? (complete ? 100 : Math.min(99, Number(100n*sent/size))) : null}
+}
+
 export class QueueEta {
   private tracker = new UploadSpeedTracker()
   private active = new Map<string, number>()
@@ -86,11 +102,12 @@ export class QueueEta {
     let remaining = 0
     for (const item of items) {
       if (['queued', 'preparing', 'hashing', 'uploading', 'retrying'].includes(item.state)) {
-        remaining += Math.max(0, item.size - item.committedBytes)
+        remaining += Math.max(0, item.size - liveUploadBytes(item))
       }
+      const measured = item.measuredBytes ?? item.committedBytes
       const previous = this.active.get(item.id)
-      if (previous !== undefined) this.transferred += Math.max(0, item.committedBytes - previous)
-      if (item.state === 'uploading') next.set(item.id, item.committedBytes)
+      if (previous !== undefined) this.transferred += Math.max(0, measured - previous)
+      if (item.state === 'uploading') next.set(item.id, measured)
     }
     this.active = next
     if (!next.size) {

@@ -19,7 +19,7 @@ import restore_maintenance as restore
 
 
 class RestoreCoordinatorTests(unittest.TestCase):
-    def exercise(self, *, reject=None):
+    def exercise(self, *, reject=None, nfs=False, local=True):
         trace=[]
         generation='hc_20261222T123456Z_'+'a'*16
         environment={'HOMECLOUD_ORDINARY_DRAIN_FD':'16'}
@@ -30,8 +30,13 @@ class RestoreCoordinatorTests(unittest.TestCase):
         def event(phase):
             trace.append(phase)
             if reject == phase: raise host.StorageError('fixture '+phase)
+        reference={'sources':[{}] if local else []}
+        if nfs:
+            reference.update({'format':backup.APP_NFS_REFERENCE_FORMAT,'nfs_authority_sha256':'8'*64,
+                              'nfs_sources':[{'source_key':'nas','source_identity':'nfs-v1:'+'8'*64,
+                                              'contents':'reference-only'}]})
         prepared={'approved':approved,'metadata':metadata,'receipt':{
-                      'application_cipher':{'sha256':'7'*64},'reference':{'sources':[{}]}},
+                      'application_cipher':{'sha256':'7'*64},'reference':reference},
                   'confirm':lambda:event('confirm-archive'),
                   'check_archive':lambda fd:self.assertEqual(fd,14),
                   'check_dump':lambda fd:self.assertEqual(fd,15),
@@ -103,10 +108,15 @@ def receive_ssd_drain_channel(fd,descriptors,*,ack_timeout):
                     'original-services-healthy','confirm-archive'])
                 self.assertEqual(result,{'format':'homecloud-ordinary-archive-restore-v1','channel':'test',
                     'manifest_sha256':'9'*64,'generation':generation,'restored':True,
-                    'guest_registry_rewritten':False,'external_reindex_required':True,'verified_sources':1})
+                    'guest_registry_rewritten':False,'external_reindex_required':True,'verified_sources':int(local),
+                    **({'reference_only_nfs_sources':1,'nfs_contents_included':False} if nfs else {})})
 
     def test_application_receipt_is_not_published_before_preflight_reconciliation_and_health(self):
         self.exercise()
+
+    def test_nfs_only_or_mixed_restore_reports_reference_not_remote_contents(self):
+        for local in (False,True):
+            with self.subTest(local=local): self.exercise(nfs=True,local=local)
 
     def test_failure_does_not_skip_to_the_next_destructive_phase(self):
         for phase in ('isolated-sql-preflight','staged-storage','durable-commit','quarantine-and-reconcile'):

@@ -41,6 +41,58 @@ describe('incremental whole-file SHA-256', () => {
     expect(progress.every((value, index) => index === 0 || value > progress[index - 1])).toBe(true)
   })
 
+  it('uses native WebCrypto only for one bounded small-file slice, never for a large file', async () => {
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest')
+    const small = new Blob([new Uint8Array(SHA256_READ_BYTES)])
+    const wholeRead = vi.spyOn(small, 'arrayBuffer')
+    const slice = vi.spyOn(small, 'slice')
+    expect(await hashFileSha256(small)).toBe(createHash('sha256').update(new Uint8Array(small.size)).digest('hex'))
+    expect(digest).toHaveBeenCalledTimes(1)
+    expect(digest.mock.calls[0][0]).toBe('SHA-256')
+    expect((digest.mock.calls[0][1] as ArrayBuffer).byteLength).toBe(SHA256_READ_BYTES)
+    expect(wholeRead).not.toHaveBeenCalled()
+    expect(slice).toHaveBeenCalledWith(0, SHA256_READ_BYTES)
+    const larger = new Blob([new Uint8Array(SHA256_READ_BYTES + 1)])
+    expect(await hashFileSha256(larger)).toBe(createHash('sha256').update(new Uint8Array(larger.size)).digest('hex'))
+    expect(digest).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls back to the existing incremental algorithm on a native digest failure without another read', async () => {
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest').mockRejectedValueOnce(new DOMException('Unavailable', 'NotSupportedError'))
+    const file = new Blob([new Uint8Array(SHA256_READ_BYTES)])
+    const slice = vi.spyOn(file, 'slice')
+    const progress: number[] = []
+    expect(await hashFileSha256(file, { onProgress: (bytes) => progress.push(bytes) }))
+      .toBe(createHash('sha256').update(new Uint8Array(file.size)).digest('hex'))
+    expect(digest).toHaveBeenCalledTimes(1)
+    expect(slice).toHaveBeenCalledTimes(1)
+    expect(progress[0]).toBe(0)
+    expect(progress[progress.length - 1]).toBe(file.size)
+    expect(progress.every((value, index) => index === 0 || value > progress[index - 1])).toBe(true)
+  })
+
+  it('rejects promptly while the bounded native digest is pending, with no late progress or fallback', async () => {
+    const control = new AbortController()
+    let release!: (value: ArrayBuffer) => void
+    let started!: () => void
+    const entered = new Promise<void>((resolve) => { started = resolve })
+    vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementationOnce(() => {
+      started()
+      return new Promise<ArrayBuffer>((resolve) => { release = resolve })
+    })
+    const file = new Blob(['abc'])
+    const slice = vi.spyOn(file, 'slice')
+    const progress: number[] = []
+    const hashing = hashFileSha256(file, { signal: control.signal, onProgress: (bytes) => progress.push(bytes) })
+    expect(await Promise.race([entered.then(() => 'entered'), hashing.then(() => 'resolved', () => 'rejected')])).toBe('entered')
+    control.abort()
+    await expect(hashing).rejects.toMatchObject({ name: 'AbortError' })
+    release(new ArrayBuffer(32))
+    await Promise.resolve()
+    expect(progress).toEqual([0])
+    expect(slice).toHaveBeenCalledTimes(1)
+  })
+
   it('reads only bounded, sequential slices and yields to another task', async () => {
     const size = SHA256_READ_BYTES * 3 + 7
     const reads: [number, number][] = []

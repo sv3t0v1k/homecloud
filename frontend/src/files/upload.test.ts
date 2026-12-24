@@ -14,18 +14,97 @@ describe('adaptive SSD lanes', () => {
   it.each([[100, 4], [150, 2]])('uses %i ms four-lane probe to select %i lanes for remaining chunks', async (probeMs, expected) => {
     const clock = [0, 150, 150, 150 + probeMs]
     let active = 0
-    const peaks = [0, 0, 0]
+    let peak = 0
+    let steadyPeak = 0
     const seen: number[] = []
-    await runAdaptiveSsdChunkPipeline(13, 4, async (index) => {
+    await runAdaptiveSsdChunkPipeline(21, 4, async (index) => {
       active++
       seen.push(index)
-      const phase = index <= 4 ? 0 : index <= 8 ? 1 : 2
-      peaks[phase] = Math.max(peaks[phase], active)
+      peak = Math.max(peak, active)
+      // Once both rolling windows have been measured, only NEW admissions
+      // obey the selected lane count; old in-flight work is never cancelled.
+      if (clock.length === 0) steadyPeak = Math.max(steadyPeak, active)
       await Promise.resolve()
       active--
     }, undefined, new Set([0]), () => clock.shift()!)
-    expect(seen).toEqual(Array.from({ length: 12 }, (_, i) => i + 1))
-    expect(peaks).toEqual([2, 4, expected])
+    expect(seen).toEqual(Array.from({ length: 20 }, (_, i) => i + 1))
+    expect(clock).toEqual([])
+    expect(peak).toBe(4)
+    expect(steadyPeak).toBe(expected)
+  })
+
+  it('keeps sending pending parts when one leading part is slow, without a batch barrier', async () => {
+    const active = new Map<number, () => void>()
+    const seen: number[] = []
+    const control = new AbortController()
+    const running = runAdaptiveSsdChunkPipeline(14, 4, (index) => new Promise<void>((resolve) => {
+      active.set(index, resolve)
+      seen.push(index)
+    }), control.signal)
+    function acknowledge(index: number) {
+      active.get(index)!()
+      active.delete(index)
+    }
+    async function flush() { for (let i = 0; i < 8; i++) await Promise.resolve() }
+    try {
+      expect(seen).toEqual([0, 1])
+      acknowledge(0)
+      await flush()
+      acknowledge(2)
+      await flush()
+      acknowledge(3)
+      await flush()
+      // Part 1 still holds one lane. Do not idle the other slot at index 3.
+      expect(seen).toContain(4)
+      acknowledge(4)
+      await flush()
+      // The four-lane probe starts immediately even though old part 1 is in flight.
+      expect(active.size).toBe(4)
+      expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7])
+    } finally {
+      control.abort()
+      for (const resolve of active.values()) resolve()
+      await running
+    }
+  })
+
+  it('measures confirmed throughput across the rolling boundary without penalizing an equal-latency probe', async () => {
+    vi.useFakeTimers()
+    const started = Date.now()
+    let completed = 0
+    try {
+      const running = runAdaptiveSsdChunkPipeline(20, 4, () => new Promise<void>((resolve) => {
+        setTimeout(resolve, 20)
+      }), undefined, new Set(), () => Date.now()).then(() => { completed = Date.now() })
+      await vi.runAllTimersAsync()
+      await running
+      // Two initial waves at 2 lanes, then 4 lanes genuinely double throughput.
+      // A carry-over ACK belongs to the interval in which bytes are confirmed,
+      // not a later attribution which would add an artificial extra probe wave.
+      expect(completed - started).toBeLessThanOrEqual(120)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('stops scheduling on a failed part but drains already started requests', async () => {
+    let fail!: (error: Error) => void
+    let release!: () => void
+    let settled = false
+    const started: number[] = []
+    const expected = new Error('test part failed')
+    const running = runAdaptiveSsdChunkPipeline(14, 4, (index) => new Promise<void>((resolve, reject) => {
+      started.push(index)
+      if (index === 0) fail = reject
+      else release = resolve
+    })).finally(() => { settled = true })
+    const rejected = expect(running).rejects.toBe(expected)
+    fail(expected)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    expect(started).toEqual([0, 1])
+    release()
+    await rejected
+    expect(started).toEqual([0, 1])
   })
 
   it('uses two lanes without a speculative four-lane probe for a short remaining upload', async () => {

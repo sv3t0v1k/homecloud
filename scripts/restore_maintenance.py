@@ -478,6 +478,7 @@ def begin(snapshot, state, lock, operation_fd, token, *, drain_handoff=None):
     require(
         missing(state / RECEIPT)
         and missing(state / storage.MAINTENANCE_MARKER)
+        and missing(state / "site-edge.pending.json")
         and not list(state.glob("restore-migration.*")),
         "Existing maintenance requires operator review",
     )
@@ -591,7 +592,8 @@ def verify_ordinary_restore_inhibition(snapshot,state,lock,operation_fd,token,ap
     plan = approved["plan"]
     upload = Path(storage.clean_path(plan["upload_mount"])) / "homecloud-upload"
     external = tuple(Path(storage.clean_path(path)) for path in plan["manual_external_paths"])
-    backend = storage.verify_backup_writers(snapshot,upload_root=upload,external_roots=external)
+    backend = storage.verify_backup_writers(snapshot,upload_root=upload,external_roots=external,
+                                            **storage.ordinary_reference_writer_scope(plan))
     storage.verify_backup_inhibitor(snapshot,backend,expected_identity=receipt["marker_identity"])
     require(read_receipt(state,snapshot,token) == receipt,
             "Ordinary restore receipt changed during inhibition proof")
@@ -1377,6 +1379,7 @@ def finish_ordinary_restore_activation(snapshot,state,lock,operation_fd,token,ap
     backend = storage.verify_backup_writers(
         snapshot,upload_root=Path(storage.clean_path(plan["upload_mount"]))/"homecloud-upload",
         external_roots=tuple(Path(storage.clean_path(path)) for path in plan["manual_external_paths"]),
+        **storage.ordinary_reference_writer_scope(plan),
     )
     receipt["phase"] = "READY"
     write_receipt(state,receipt)

@@ -3,7 +3,7 @@ import { useParams } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { ApiError } from '../api/errors'
 import { nativeDownloadUrl } from '../files/download'
-import { Icon } from '../ui/Icon'
+import { FileFormatIcon } from '../files/FileFormatIcon'
 import { LibraryUpload } from './LibraryUpload'
 import './external-libraries.css'
 
@@ -73,8 +73,8 @@ export function LibraryGuestPage() {
         {trail.map((item,index)=><button key={item.id} className="button button--ghost" type="button" onClick={()=>{setTrail(trail.slice(0,index+1));setOffset(0);setDirectory(null)}} disabled={index===trail.length-1&&offset===0}>{item.name}</button>)}
       </nav>
       {directory.entries.map((item) => item.kind==='folder'
-        ? <button className="external-libraries__row" type="button" key={item.id} onClick={()=>{setTrail([...trail,item]);setOffset(0);setDirectory(null)}}><Icon name="folder" /><span>{item.name}</span></button>
-        : <a className="external-libraries__row" key={item.id} href={nativeDownloadUrl(`${base}/files/${item.id}`)} rel="noreferrer"><Icon name="file" /><span>{item.name}</span></a>)}
+        ? <button className="external-libraries__row" type="button" key={item.id} onClick={()=>{setTrail([...trail,item]);setOffset(0);setDirectory(null)}}><FileFormatIcon name={item.name} isFolder className="external-libraries__row-icon" /><span>{item.name}</span></button>
+        : <a className="external-libraries__row" key={item.id} href={nativeDownloadUrl(`${base}/files/${item.id}`)} rel="noreferrer"><FileFormatIcon name={item.name} className="external-libraries__row-icon" /><span>{item.name}</span></a>)}
       {directory.entries.length===0?<p>В папке пока нет файлов.</p>:null}
       <div className="external-libraries__actions">
         {offset>0?<button className="button button--ghost" type="button" onClick={()=>{setOffset(Math.max(0,offset-100));setDirectory(null)}}>Назад</button>:null}

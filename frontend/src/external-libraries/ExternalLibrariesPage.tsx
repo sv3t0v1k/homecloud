@@ -8,8 +8,8 @@ import './external-libraries.css'
 
 const endpoint = '/external-libraries'
 type AdminPanel = {
-  sources: { key: string; available: boolean; registered: boolean }[]
-  libraries: { id: string; name: string; indexed: boolean; scanning: boolean }[]
+  sources: { key: string; available: boolean; registered: boolean; readOnly?: boolean }[]
+  libraries: { id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean }[]
 }
 type Folder = {
   id: string; path: string[]; identity: string; replaced: boolean;
@@ -129,15 +129,15 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
     {status ? <p role="status">{status}</p> : null}
     {panel?.sources.length === 0 ? <p>Нет дисков, подготовленных оператором сервера.</p> : null}
     {panel && panel.sources.length > 0 ? <form className="external-libraries__form" onSubmit={enroll}>
-      <label>Диск<select value={key} onChange={(event) => setKey(event.currentTarget.value)}>
-        <option value="">Выбрать диск</option>
-        {panel.sources.map((source) => <option key={source.key} value={source.key} disabled={!source.available || source.registered}>{source.key}</option>)}
+      <label>Источник<select value={key} onChange={(event) => setKey(event.currentTarget.value)}>
+        <option value="">Выбрать источник</option>
+        {panel.sources.map((source) => <option key={source.key} value={source.key} disabled={!source.available || source.registered}>{source.key}{source.readOnly ? ' · NFS, только чтение' : ''}</option>)}
       </select></label>
       <label>Название<input value={name} onChange={(event) => setName(event.currentTarget.value)} maxLength={120} required /></label>
       <button className="button button--primary" disabled={busy || !key || !name.trim()} type="submit">Подключить</button>
     </form> : null}
     {panel?.libraries.map((library) => <div key={library.id} className="external-libraries__admin-row">
-      <strong>{library.name}</strong>
+      <strong>{library.name}{library.readOnly ? ' · NFS, только чтение' : ''}</strong>
       <button className="button button--ghost" disabled={busy || library.scanning} type="button" onClick={() => void perform(
         () => apiRequest({ method: 'POST', url: `${endpoint}/admin/${library.id}/scan` }), 'Индекс обновлён.',
       )}>{library.indexed ? 'Обновить индекс' : 'Индексировать'}</button>
@@ -151,14 +151,14 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
       {folderOffset > 0 ? <button className="button button--ghost" type="button" onClick={() => { setFolder(null); setFolderOffset(Math.max(0, folderOffset - 100)) }}>Предыдущие папки</button> : null}
       {folderNext !== null ? <button className="button button--ghost" type="button" onClick={() => { setFolder(null); setFolderOffset(folderNext) }}>Следующие папки</button> : null}
     </> : null}
-    {folder ? <FolderPolicy key={folder.id + folder.identity} folder={folder} busy={busy} save={(data) => void perform(
+    {folder ? <FolderPolicy key={folder.id + folder.identity} folder={folder} busy={busy} readOnly={panel?.libraries.find(library => library.id === id)?.readOnly === true} save={(data) => void perform(
       () => apiRequest({ method: 'PUT', url: `${endpoint}/admin/${id}/folders/${folder.id}/policy`, data }), 'Права сохранены.',
     )} /> : null}
   </div>
 }
 
-function FolderPolicy({ folder, busy, save }: {
-  folder: Folder; busy: boolean;
+function FolderPolicy({ folder, busy, readOnly, save }: {
+  folder: Folder; busy: boolean; readOnly: boolean;
   save(data: { expectedIdentity: string; readMode: Folder['readMode']; readUsers: number[] | null; uploadUsers: number[] | null; publishUsers: number[] | null }): void
 }) {
   const [users, setUsers] = useState<AdminUser[]>([])
@@ -190,7 +190,7 @@ function FolderPolicy({ folder, busy, save }: {
   return <form className="external-libraries__policy" onSubmit={(event) => {
     event.preventDefault()
     if (folder.replaced && !confirmed) return
-    save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers, publishUsers })
+    save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers: readOnly ? null : uploadUsers, publishUsers: readOnly ? null : publishUsers })
   }}>
     {loadError ? <p role="alert">Список пользователей не удалось загрузить.</p> : null}
     {folder.replaced ? <label><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.currentTarget.checked)} /> Применить настройки к новой папке</label> : null}
@@ -198,6 +198,7 @@ function FolderPolicy({ folder, busy, save }: {
       <option value="">Наследовать</option><option value="closed">Запретить</option><option value="all">Всем вошедшим</option><option value="users">Выбранным пользователям</option>
     </select></label>
     {readMode === 'users' ? selectUsers(readUsers, setReadUsers, 'Кто может читать') : null}
+    {readOnly ? <p className="muted">NFS доступна только для чтения. Загрузка и гостевые ссылки отключены.</p> : <>
     <label>Загрузка<select value={uploadUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setUploadUsers(event.currentTarget.value === 'inherit' ? null : [])}>
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>
@@ -206,6 +207,7 @@ function FolderPolicy({ folder, busy, save }: {
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>
     {publishUsers !== null ? selectUsers(publishUsers, setPublishUsers, 'Кто может публиковать') : null}
+    </>}
     <button className="button button--primary" disabled={busy || loadError || (folder.replaced && !confirmed)} type="submit">Сохранить права</button>
   </form>
 }

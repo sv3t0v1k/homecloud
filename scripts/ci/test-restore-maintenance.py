@@ -412,6 +412,18 @@ python3() {
                     else:
                         journal.unlink()
 
+    def test_release_restore_refuses_foreign_site_edge_intent_before_writer_stop(self):
+        self.snapshot["project"] = "homecloud-release"
+        pending = self.state / "site-edge.pending.json"
+        pending.symlink_to(self.state / "missing")
+        with patch.object(storage, "RELEASE_MAINTENANCE_ROOT", self.state), patch.object(storage, "qualified_state_path"):
+            with self.assertRaisesRegex(storage.StorageError, "Unfinished site edge enrollment"):
+                self.begin()
+        self.assertTrue(pending.is_symlink())
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.state / maintenance.RECEIPT).exists())
+        self.stop.assert_not_called()
+
     def test_release_restore_refuses_transition_receipt(self):
         self.snapshot["project"] = "homecloud-release"
 

@@ -21,6 +21,7 @@ export class SqlLibrarySnapshotStore implements LibrarySnapshotStore {
   constructor(
     private readonly db: DataSource,
     baseline: LibraryScanBaseline,
+    private readonly beforePublish?: (manager: EntityManager) => Promise<void>,
   ) {
     this.baseline = { ...baseline };
   }
@@ -45,6 +46,7 @@ export class SqlLibrarySnapshotStore implements LibrarySnapshotStore {
 
     const next = randomUUID();
     await this.db.transaction(async (manager) => {
+      await this.beforePublish?.(manager);
       const updated: unknown[] = await manager.query(
         `WITH published AS (
            UPDATE external_libraries SET generation = $1::uuid

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { Icon } from '../ui/Icon'
+import { FileFormatIcon } from './FileFormatIcon'
 import type { TrashContents } from '../types/files'
 import { emptyTrash, getTrash, permanentlyDelete, restoreTrashItem } from './api'
 import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from './fileBatch'
@@ -151,7 +152,7 @@ export function TrashPage({
           const key = `${item.kind}:${item.id}`
           return <li className="trash-card" key={key}>
             <input aria-label={`Выбрать ${item.name}`} type="checkbox" disabled={pending !== null} checked={selected.has(key)} onChange={() => setSelected((previous) => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next })} />
-            <span className="item-icon"><Icon name={item.kind === 'folder' ? 'folder' : 'file'} /></span>
+            <FileFormatIcon name={item.name} mimeType={item.kind === 'file' ? item.mimeType : undefined} isFolder={item.kind === 'folder'} className="item-icon" />
             <div className="trash-details">
               <h3 className="item-name">{item.name}</h3>
               <p className="muted">{item.kind === 'folder' ? 'Папка' : 'Файл'} · Удалено: <span className="mono">{item.deletedAt ? new Date(item.deletedAt).toLocaleString('ru-RU') : 'Дата неизвестна'}</span></p>

@@ -18,14 +18,14 @@ load=support['load']
 manager=load('release_manager','managed-signed-job.py')
 probe=load('release_probe','../signed-update-host-probe.py')
 MODE='guest-release-ui'
-A='9f76b4b71fed2af1cb4ba562511b145e604424cf'
-A_ID='080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe'
-T={'tag':'v1.0.7','commit':'d'*40,'manifest':'e'*64,'tag_object':'f'*40}
+A='41281ad0b0289e4eaf5cfb5788381184cbbb402c'
+A_ID='4f50cc1d53d891418ad3698d1049d3c1c32800ee792a652d7de39c2b9b1a47ed'
+T={'tag':'v1.0.9','commit':'d'*40,'manifest':'e'*64,'tag_object':'f'*40}
 FIXTURE='0123456789ab'
 BOOT='01234567-89ab-cdef-0123-456789abcdef'
 DOMAIN='hc-ui-update-'+FIXTURE+'.example.test'
 SOURCE={'origin':'https://'+DOMAIN+':8443','fixtureId':FIXTURE,'channel':'release',
-        'baseline':{'version':'v1.0.6','commit':A,'manifestSha256':A_ID}}
+        'baseline':{'version':'v1.0.8','commit':A,'manifestSha256':A_ID}}
 FILES='STOCK_FILE_CONTINUITY_VERIFIED'
 ENV={'GITHUB_ACTIONS':'true','CI_RUNNER_KIND':'github-hosted','RUNNER_OS':'Linux','RUNNER_ARCH':'X64',
      'GITHUB_REPOSITORY':'sv3t0v1k/homecloud','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_ACTOR':'sv3t0v1k',
@@ -34,7 +34,7 @@ ENV={'GITHUB_ACTIONS':'true','CI_RUNNER_KIND':'github-hosted','RUNNER_OS':'Linux
 
 def proof(*, installed=False, busy=False):
     lock=dict(format='homecloud-ci-candidate-v1',repository='sv3t0v1k/homecloud',
-              tag=T['tag'] if installed else 'v1.0.6',commit=T['commit'] if installed else A,
+              tag=T['tag'] if installed else 'v1.0.8',commit=T['commit'] if installed else A,
               manifest_sha256=T['manifest'] if installed else A_ID)
     candidate=dict(format='homecloud-release-candidate-v1',channel='release',installedManifestSha256=A_ID,
                    status='available',expiresAt=int(time.time())+60,
@@ -45,13 +45,15 @@ def proof(*, installed=False, busy=False):
 
 class ReleaseUi(unittest.TestCase):
     def test_absent_pins_refuse_before_runner_or_external_access(self):
-        with patch.dict(os.environ,ENV,clear=True),patch.object(h.host,'image') as provision, \
+        with patch.dict(h.merge.__dict__,RELEASE_TARGET=None), \
+             patch.dict(os.environ,ENV,clear=True),patch.object(h.host,'image') as provision, \
              self.assertRaisesRegex(ValueError,'signed RELEASE target is not pinned'):
             h.run(MODE)
         provision.assert_not_called()
 
     def test_no_supervisor_or_authority_fallback_with_unset_pins(self):
-        with patch.dict(os.environ,ENV,clear=True),patch.object(manager,'location') as location, \
+        with patch.dict(manager.outer.merge.__dict__,RELEASE_TARGET=None), \
+             patch.dict(os.environ,ENV,clear=True),patch.object(manager,'location') as location, \
              patch.object(manager,'launch') as launch,self.assertRaisesRegex(ValueError,'not pinned'):
             manager.entry(['launch',MODE])
         location.assert_not_called();launch.assert_not_called()
@@ -62,7 +64,7 @@ class ReleaseUi(unittest.TestCase):
             with self.assertRaises(ValueError):h.guard(changed,MODE)
 
     def test_only_exact_new_stable_pins_can_be_admitted(self):
-        for target in (T,dict(T,tag='v1.0.7-beta.1'),dict(T,tag='v1.0.6'),
+        for target in (T,dict(T,tag='v1.0.9-beta.1'),dict(T,tag='v1.0.8'),
                        dict(T,manifest=A_ID),dict(T,commit=g.MERGE.PUBLISHED_B),dict(T,tag_object=T['commit'])):
             with patch.dict(h.merge.__dict__,RELEASE_TARGET=target):
                 if target==T:self.assertEqual(h.merge.approved_release_target(),T)
@@ -74,7 +76,7 @@ class ReleaseUi(unittest.TestCase):
             p=h.plan(FIXTURE,MODE,A);g.validate_plan(p)
             self.assertEqual(p['target'],T['commit'])
             argv=g.release_source_command(p)
-            self.assertEqual(argv[-3:],('v1.0.6',A_ID,'/opt/hc-ui-update-'+FIXTURE+'/repo'))
+            self.assertEqual(argv[-3:],('v1.0.8',A_ID,'/opt/hc-ui-update-'+FIXTURE+'/repo'))
             self.assertIn("m['fetch_signed']",argv[4])
             self.assertIn("require_upgrade=True",argv[4])
             self.assertNotIn('--latest-release',argv)

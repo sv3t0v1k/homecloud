@@ -40,7 +40,7 @@ class MaintenanceTests(unittest.TestCase):
         self.allowed()
 
     def test_ready_receipt_or_stale_permit_blocks_new_operation(self):
-        for name in ("restore.pending.json", "restore-migration." + "a" * 32):
+        for name in ("restore.pending.json", "site-edge.pending.json", "restore-migration." + "a" * 32):
             with self.subTest(name=name):
                 path = Path(self.root) / name
                 path.symlink_to(Path(self.root) / "missing")

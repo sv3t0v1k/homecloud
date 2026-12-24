@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 
 import { tokenStorage } from '../auth/tokenStorage'
-import { Icon } from '../ui/Icon'
+import { FileFormatGlyph } from './FileFormatIcon'
+import { classifyFileFormat } from './fileFormat'
 import {
   retainThumbnailUrl,
   type ThumbnailUrlLease,
@@ -13,7 +14,8 @@ import {
   ThumbnailQueuePressureError,
 } from './thumbnailQueue'
 
-export function FileThumbnail({ fileId }: { fileId: number }) {
+export function FileThumbnail({ fileId, name, mimeType }: { fileId: number; name?: string; mimeType?: string | null }) {
+  const kind = name !== undefined || mimeType ? classifyFileFormat(name, mimeType) : 'image'
   const element = useRef<HTMLSpanElement>(null)
   const objectUrl = useRef<ThumbnailUrlLease | null>(null)
   const inViewport = useRef(false)
@@ -197,7 +199,9 @@ export function FileThumbnail({ fileId }: { fileId: number }) {
 
   return (
     <span
-      className="file-icon file-icon-image file-thumbnail"
+      className={`file-icon file-icon-${kind} file-thumbnail file-format-icon`}
+      data-file-kind={kind}
+      aria-hidden="true"
       data-thumbnail-status={url ? 'ready' : 'placeholder'}
       ref={element}
     >
@@ -214,7 +218,7 @@ export function FileThumbnail({ fileId }: { fileId: number }) {
           }}
         />
       ) : (
-        <Icon name="image" />
+        <FileFormatGlyph kind={kind} />
       )}
     </span>
   )

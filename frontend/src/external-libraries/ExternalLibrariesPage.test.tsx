@@ -22,6 +22,19 @@ it('lists allowed library content without showing admin controls to a regular us
   expect(screen.queryByRole('button', { name: 'Подключить' })).toBeNull()
 })
 
+it('labels a prepared NFS resource as read-only and never exposes upload/publish actions', async () => {
+  vi.mocked(apiRequest).mockImplementation(async cfg => cfg.url === '/external-libraries'
+    ? [{ id:'library', name:'NAS', available:true, readOnly:true }] as never
+    : { name:'NAS', readOnly:true, canUpload:true, canPublish:true, nextOffset:null,
+      entries:[{ id:'folder', name:'Фото', kind:'folder', bytes:null, canUpload:true, canPublish:true }] } as never)
+  render(<MemoryRouter><ExternalLibrariesPage libraryId="library" /></MemoryRouter>)
+  expect(await screen.findByText('NFS · Только чтение')).toBeVisible()
+  fireEvent.click(await screen.findByRole('button',{name:'Действия: Фото'}))
+  expect(screen.queryByRole('menuitem',{name:'Загрузить'})).toBeNull()
+  expect(screen.queryByRole('menuitem',{name:'Поделиться'})).toBeNull()
+  expect(screen.getByRole('menuitem',{name:'Открыть'})).toBeVisible()
+})
+
 it('shows offline libraries but does not open them', async () => {
   vi.mocked(apiRequest).mockResolvedValue([{ id: 'library', name: 'Семейный архив', available: false }])
   render(<MemoryRouter><LibraryShelf /></MemoryRouter>)

@@ -1,0 +1,30 @@
+/* The graphite surfaces remain unchanged; a subdued format tone and a
+   distinguishable silhouette identify the file even when colour is unavailable. */
+.file-format-icon {
+  --file-format-tone: var(--text-secondary);
+  flex-shrink: 0;
+}
+.file-format-icon[data-file-kind="folder"] { --file-format-tone: var(--accent); }
+.file-format-icon[data-file-kind="document"] { --file-format-tone: var(--info); }
+.file-format-icon[data-file-kind="pdf"] { --file-format-tone: #e9a687; }
+.file-format-icon[data-file-kind="spreadsheet"] { --file-format-tone: var(--success); }
+.file-format-icon[data-file-kind="presentation"] { --file-format-tone: var(--warning); }
+.file-format-icon[data-file-kind="archive"] { --file-format-tone: #d3b59b; }
+.file-format-icon[data-file-kind="audio"] { --file-format-tone: #c2b0e5; }
+.file-format-icon[data-file-kind="video"] { --file-format-tone: #ecb4d2; }
+.file-format-icon[data-file-kind="image"] { --file-format-tone: #91c9bd; }
+.file-format-icon[data-file-kind="code"] { --file-format-tone: #a6c5e1; }
+.file-format-icon[data-file-kind="cad"] { --file-format-tone: #9fcbdc; }
+
+.file-format-icon > svg { color: var(--file-format-tone); }
+
+/* Loaded thumbnails and format placeholders occupy the same surface.
+   Match the existing large non-thumbnail glyph in the tile layout. */
+.files-page .directory-grid .file-name-cell .file-thumbnail[data-thumbnail-status="placeholder"] > svg {
+  width: 44px;
+  height: 44px;
+}
+
+@media (forced-colors: active) {
+  .file-format-icon > svg { color: CanvasText; }
+}

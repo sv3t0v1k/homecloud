@@ -26,7 +26,7 @@ INSTALL = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('install
 PIN = {
     'bootstrap.py': '1f9bc85a796d74d0d5eadc7a82e7d7be3caf024883335612ccfeae1fb72aa66f',
     'release-catalog.py': '02b5ce09df6123277ca6c1e5f37505254e2a82e1b23681f2c3adc9f7c7537284',
-    'browser.cjs': 'e5d19d2f1778985cae231e07e362ec999745087cdbf0388a4c2ea7b0502d88fa',
+    'browser.cjs': '167c5b2655d992dc9514d2e8a7ba3c1b957f0a95c67d6ca98f05ecdfba2b3c9f',
     'signed-update-file-canary.cjs': '8bbedcbde16440132370ccae62851c20b402b6828a7071ff7c349f1953ff56b9',
     'observe-source.cjs': 'fb28a440e1f4fd079b562779b9c67a8eeb99e09adee227a9e4d13737363c9c8a',
     'host-probe.py': '76b48a7bbc795957ba1dd23f270a6c3c227c036fa5cc9e27a5e8414967aa1e3e',
@@ -78,7 +78,7 @@ def validate_plan(p):
                 and p['target'] == MERGE.approved_next_test_target()['commit'],
                 'wrong next signed TEST pair')
     elif p['mode'] == MERGE.RELEASE_MODE:
-        require(p['source'] == MERGE.PUBLIC and p['target'] == MERGE.approved_release_target()['commit'] and p['ssd'],
+        require(p['source'] == MERGE.RELEASE_BASELINE_COMMIT and p['target'] == MERGE.approved_release_target()['commit'] and p['ssd'],
                 'wrong historical RELEASE pair')
     else:
         require(p['target'] == (MERGE.PUBLISHED_B if historical_install else MERGE.B_HEAD)
@@ -940,7 +940,7 @@ def issue_release_install_permit(p, boot_id):
     target = MERGE.approved_release_target()
     create_install_permit(RELEASE_PERMIT,
         {'format':'homecloud-ci-release-install-v1','fixtureId':p['id'],'bootId':boot_id,
-         'source':MERGE.PUBLIC,'sourceId':MERGE.RELEASE_BASELINE_MANIFEST,'target':target['commit'],
+         'source':MERGE.RELEASE_BASELINE_COMMIT,'sourceId':MERGE.RELEASE_BASELINE_MANIFEST,'target':target['commit'],
          'targetId':target['manifest'],'targetTag':target['tag']})
 
 
@@ -1083,7 +1083,7 @@ def install_release_ui(p, readonly, ident, pwd, proof, boot_id):
     global STAGE
     validate_plan(p)
     target = MERGE.approved_release_target()
-    a, b, tag = MERGE.PUBLIC, target['commit'], target['tag']
+    a, b, tag = MERGE.RELEASE_BASELINE_COMMIT, target['commit'], target['tag']
     start_tag = MERGE.RELEASE_BASELINE_TAG
     require(p['mode'] == MERGE.RELEASE_MODE and ident == MERGE.RELEASE_BASELINE_MANIFEST
             and readonly == {'origin':fixture_origin(p),'fixtureId':p['id'],'channel':'release',

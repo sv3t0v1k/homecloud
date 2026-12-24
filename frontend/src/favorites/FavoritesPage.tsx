@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent, type KeyboardEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Icon } from '../ui/Icon'
+import { FileFormatIcon } from '../files/FileFormatIcon'
 import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
 import { ActionMenu } from '../ui/ActionMenu'
 import { useToast } from '../ui/toastContext'
@@ -82,7 +83,7 @@ export function FavoritesPage() {
     {!opening && favorites?.status === 'ready' && !favorites.items.length ? <div className="empty-state"><Icon name="star" /><h3>Сохраните нужное под рукой</h3><p>Откройте меню файла или папки и выберите «В избранное».</p><Link className="text-link" to="/files">К моим файлам</Link></div> : null}
     {!opening && favorites?.status === 'ready' && favorites.items.length > 0 ? <ul className="favorites-list" aria-label="Избранные объекты">
       {favorites.items.map(item => <li className="directory-row favorite-row" key={item.key} onContextMenu={event=>showMenu(event,item)} onKeyDown={event=>{ if(event.key==="ContextMenu"||(event.shiftKey&&event.key==="F10")) showMenu(event,item) }}>
-        <span className={`file-icon ${item.kind==='folder'?'file-icon-folder':''}`}><Icon name={item.kind==='folder'?'folder':'file'} /></span>
+        <FileFormatIcon name={item.name} mimeType={item.mimeType} isFolder={item.kind==='folder'} />
         <div className="favorite-label"><ObjectName name={item.name} onOpen={()=>open(item)} /><small className="muted">{item.source==='external'?'Внешняя библиотека':'Мои файлы'}{item.kind==='file' && item.size!==null ? ' · '+formatBytes(item.size) : ''}</small></div>
         <div className="file-actions">
           <OpenObjectButton icon={item.kind==='folder'?'chevron':'preview'} label={`${item.kind==='folder'?'Открыть':'Просмотреть'} ${item.name}`} onOpen={()=>open(item)} />
