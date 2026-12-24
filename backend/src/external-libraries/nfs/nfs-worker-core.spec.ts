@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { deriveNfsNodeIdentity, parseNfsReadOnlyProfile } from "./nfs-profile";
 import {
   executeNfsWorkerRequest,
   type NfsWorkerIo,
@@ -218,6 +219,127 @@ describe("NFS worker source and bounded read authority (no DB/API)", () => {
     expect(() => executeNfsWorkerRequest(request, h.io)).toThrow(
       /NFS source unavailable/i,
     );
+  });
+  it("discards read when an ancestor overmount hides the root despite live old descriptor and mountinfo row", () => {
+    const f = fixture();
+    const parent =
+      "19 1 8:1 / /external-libraries/one ro,nosuid,nodev,noexec - ext4 /dev/fixture ro\n";
+    f.setMountInfo(parent + mount);
+    const indexed = executeNfsWorkerRequest(inspect, f.io);
+    if (indexed.op !== "inspect") throw new Error("bad fixture");
+    let shadow = false;
+    f.records[200] = {
+      ...f.records[100],
+      mountId: "99",
+      devMajor: "8",
+      devMinor: "2",
+      handleSha256: digest("shadow-root"),
+    };
+    f.io.openRoot = () => (shadow ? 200 : 100);
+    const read = f.io.read;
+    f.io.read = (fd, offset, length) => {
+      const bytes = read(fd, offset, length);
+      if (fd === 103) {
+        shadow = true;
+        f.setMountInfo(
+          parent +
+            mount +
+            "\n99 19 8:2 / /external-libraries/one ro,nosuid,nodev,noexec - ext4 /dev/fixture2 ro",
+        );
+      }
+      return bytes;
+    };
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "read",
+          parts: ["folder", "file"],
+          expectedIdentity: indexed.identity,
+          expectedAncestors: indexed.ancestors,
+          offset: 0,
+          length: 8,
+        },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+  });
+  it("discards read when the final marker path was replaced after its pinned fd opened", () => {
+    const f = fixture();
+    const indexed = executeNfsWorkerRequest(inspect, f.io);
+    if (indexed.op !== "inspect") throw new Error("bad fixture");
+    f.records[104] = {
+      ...f.records[101],
+      handleSha256: digest("replacement-marker"),
+    };
+    f.bodies[104] = Buffer.from("wrong-marker!");
+    let afterRead = false,
+      swapped = false;
+    const open = f.io.openEntry,
+      read = f.io.read;
+    f.io.read = (fd, offset, length) => {
+      const bytes = read(fd, offset, length);
+      if (fd === 103) afterRead = true;
+      return bytes;
+    };
+    f.io.openEntry = (parent, key, directory) => {
+      if (afterRead && parent === 100 && key === ".homecloud-nfs-source") {
+        if (!swapped) {
+          swapped = true;
+          return 101;
+        }
+        return 104;
+      }
+      return open(parent, key, directory);
+    };
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "read",
+          parts: ["folder", "file"],
+          expectedIdentity: indexed.identity,
+          expectedAncestors: indexed.ancestors,
+          offset: 0,
+          length: 8,
+        },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+  });
+  it("never admits an alias of the verified marker FH as a regular file even with one link", () => {
+    const f = fixture();
+    f.records[105] = { ...f.records[101], nlink: 1 };
+    f.bodies[105] = Buffer.from("source-marker");
+    const open = f.io.openEntry;
+    f.io.openEntry = (parent, key, directory) =>
+      parent === 100 && key === "alias" && !directory
+        ? 105
+        : open(parent, key, directory);
+    const source = parseNfsReadOnlyProfile(profile);
+    const id = deriveNfsNodeIdentity(source.identity, f.records[105]);
+    const ancestor = deriveNfsNodeIdentity(source.identity, f.records[100]);
+    expect(() =>
+      executeNfsWorkerRequest(
+        { ...base, op: "inspect", parts: ["alias"], kind: "file" },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "read",
+          parts: ["alias"],
+          expectedIdentity: id,
+          expectedAncestors: [ancestor],
+          offset: 0,
+          length: 13,
+        },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+    expect(f.reads).not.toContain(105);
   });
   it("rejects malformed, excessive or reserved-key requests before I/O", () => {
     const f = fixture();

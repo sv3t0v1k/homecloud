@@ -184,30 +184,77 @@ function verifyLiveMount(
   )
     unavailable();
 }
+interface RootProof {
+  readonly rootIdentity: string;
+  readonly markerHandleSha256: string;
+  readonly markerIdentity: string;
+}
+function readMarkerDescriptor(
+  io: NfsWorkerIo,
+  source: NfsReadOnlySource,
+  mount: NfsMountSnapshot,
+  fd: number,
+): Descriptor {
+  const before = inspectDescriptor(io, source, mount, fd, "file");
+  const length = Number(before.snapshot.size);
+  if (!Number.isSafeInteger(length) || length < 1 || length > 128)
+    unavailable();
+  const bytes = io.read(fd, 0, length);
+  if (
+    bytes.length !== length ||
+    sha(bytes) !== source.markerSha256 ||
+    inspectDescriptor(io, source, mount, fd, "file").identity !==
+      before.identity
+  )
+    unavailable();
+  return before;
+}
+function sameRootProof(a: RootProof, b: RootProof): boolean {
+  return (
+    a.rootIdentity === b.rootIdentity &&
+    a.markerHandleSha256 === b.markerHandleSha256 &&
+    a.markerIdentity === b.markerIdentity
+  );
+}
 function verifyRoot(
   io: NfsWorkerIo,
   source: NfsReadOnlySource,
   mount: NfsMountSnapshot,
   rootFd: number,
-): string {
+): RootProof {
   verifyLiveMount(io, source, mount);
   const root = inspectDescriptor(io, source, mount, rootFd, "directory");
   if (root.snapshot.handleSha256 !== source.rootHandleSha256) unavailable();
   // The marker is internal authority, never a path accepted by the user part parser.
   const markerFd = io.openEntry(rootFd, NFS_MARKER, false);
+  let marker: Descriptor;
   try {
-    const before = inspectDescriptor(io, source, mount, markerFd, "file");
-    const length = Number(before.snapshot.size);
-    if (!Number.isSafeInteger(length) || length < 1 || length > 128)
-      unavailable();
-    const bytes = io.read(markerFd, 0, length);
-    if (
-      bytes.length !== length ||
-      sha(bytes) !== source.markerSha256 ||
-      inspectDescriptor(io, source, mount, markerFd, "file").identity !==
-        before.identity
-    )
-      unavailable();
+    marker = readMarkerDescriptor(io, source, mount, markerFd);
+    // A verified, pinned marker may no longer be reachable at its approved
+    // name. Re-resolve the path, read and verify the same object and then
+    // check the visible mapping again after that read.
+    const freshFd = io.openEntry(rootFd, NFS_MARKER, false);
+    try {
+      const fresh = readMarkerDescriptor(io, source, mount, freshFd);
+      if (
+        fresh.identity !== marker.identity ||
+        fresh.snapshot.handleSha256 !== marker.snapshot.handleSha256
+      )
+        unavailable();
+      const visibleFd = io.openEntry(rootFd, NFS_MARKER, false);
+      try {
+        const visible = inspectDescriptor(io, source, mount, visibleFd, "file");
+        if (
+          visible.identity !== marker.identity ||
+          visible.snapshot.handleSha256 !== marker.snapshot.handleSha256
+        )
+          unavailable();
+      } finally {
+        io.close(visibleFd);
+      }
+    } finally {
+      io.close(freshFd);
+    }
   } finally {
     io.close(markerFd);
   }
@@ -217,7 +264,51 @@ function verifyRoot(
   )
     unavailable();
   verifyLiveMount(io, source, mount);
-  return root.identity;
+  return {
+    rootIdentity: root.identity,
+    markerHandleSha256: marker.snapshot.handleSha256,
+    markerIdentity: marker.identity,
+  };
+}
+function withVisibleRoot<T>(
+  io: NfsWorkerIo,
+  source: NfsReadOnlySource,
+  mount: NfsMountSnapshot,
+  proof: RootProof,
+  use: (freshRootFd: number) => T,
+): T {
+  verifyLiveMount(io, source, mount);
+  // Mountinfo can retain an underlying NFS row when an ancestor is
+  // overmounted. Only a fresh absolute open proves the currently visible root.
+  const freshFd = io.openRoot(source.root);
+  try {
+    const fresh = inspectDescriptor(io, source, mount, freshFd, "directory");
+    if (
+      fresh.identity !== proof.rootIdentity ||
+      fresh.snapshot.handleSha256 !== source.rootHandleSha256
+    )
+      unavailable();
+    verifyLiveMount(io, source, mount);
+    return use(freshFd);
+  } finally {
+    io.close(freshFd);
+  }
+}
+function verifyFreshAuthority(
+  io: NfsWorkerIo,
+  source: NfsReadOnlySource,
+  mount: NfsMountSnapshot,
+  proof: RootProof,
+  verifyRelative?: (freshRootFd: number) => void,
+): void {
+  withVisibleRoot(io, source, mount, proof, (freshRootFd) => {
+    verifyRelative?.(freshRootFd);
+    if (!sameRootProof(verifyRoot(io, source, mount, freshRootFd), proof))
+      unavailable();
+  });
+  // Check visibility once more *after* the ordered chain and marker reads;
+  // do not rely on a previously pinned absolute descriptor at the boundary.
+  withVisibleRoot(io, source, mount, proof, () => undefined);
 }
 function openChain(
   io: NfsWorkerIo,
@@ -291,14 +382,26 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
   };
   const rootFd = io.openRoot(source.root);
   try {
-    const rootIdentity = verifyRoot(io, source, mount, rootFd);
-    if (request.op === "probe") return { ...resultBase, op: "probe" };
+    const rootProof = verifyRoot(io, source, mount, rootFd);
+    if (request.op === "probe") {
+      verifyFreshAuthority(io, source, mount, rootProof);
+      return { ...resultBase, op: "probe" };
+    }
     const kind = request.op === "read" ? "file" : request.kind;
     const chain = openChain(io, source, mount, rootFd, request.parts, kind);
     try {
+      // A server-side alias can expose the same marker handle with a single
+      // link and an ordinary name. The reserved path alone is insufficient.
+      if (
+        chain.some(
+          (entry) =>
+            entry.snapshot.handleSha256 === rootProof.markerHandleSha256,
+        )
+      )
+        unavailable();
       const leaf = chain[chain.length - 1];
       const ancestors = [
-        rootIdentity,
+        rootProof.rootIdentity,
         ...chain.slice(0, -1).map((entry) => entry.identity),
       ];
       let result: NfsWorkerResult;
@@ -330,8 +433,9 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
           bytes: bytes.toString("base64"),
         };
       }
-      verifyChain(io, source, mount, rootFd, request.parts, kind, chain);
-      if (verifyRoot(io, source, mount, rootFd) !== rootIdentity) unavailable();
+      verifyFreshAuthority(io, source, mount, rootProof, (freshRootFd) => {
+        verifyChain(io, source, mount, freshRootFd, request.parts, kind, chain);
+      });
       return result;
     } finally {
       closeAll(
