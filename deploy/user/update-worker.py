@@ -1755,7 +1755,7 @@ def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allo
     """
     require(type(binding) is dict and 'append_writer' in binding,'NFS append writer not approved')
     command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
-    docker=docker_prefix(config)
+    docker=command[:command.index('compose')]
     rendered=json.loads(check_output(config,deps,command+['config','--format','json'],timeout=15))
     compat=load_signed_module(config,installed,'update-compatibility.py')
     normalize_external_compose(compat,rendered,binding)
@@ -1780,6 +1780,11 @@ def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allo
     require(all(host.get(k)==v for k,v in expected.items()) and not any(host.get(k) for k in ('CapAdd','Privileged','Devices','Links','ExtraHosts','VolumesFrom','DeviceRequests','PortBindings')),
             'untrusted NFS append writer sandbox')
     require(host.get('RestartPolicy')=={'Name':'unless-stopped','MaximumRetryCount':0},'invalid writer restart policy')
+    health=actual.get('Healthcheck');require(type(health) is dict and health.get('Test')==rendered_service['healthcheck']['test']
+            and health.get('Interval')==5000000000 and health.get('Timeout')==3000000000 and health.get('Retries')==5
+            and health.get('StartPeriod',0)==0 and not health.get('Disable',False),'untrusted NFS append writer readiness command')
+    require(type(item.get('Mounts')) is list and all(m.get('Type')=='bind' and m.get('Propagation')=='rprivate' for m in item['Mounts']),
+            'untrusted writer mount propagation')
     env={}
     for value in actual.get('Env',[]):
         k,sep,v=value.partition('=');require(sep and k not in env,'invalid writer environment');env[k]=v
@@ -9930,7 +9935,7 @@ def activate_external_nfs_append_libraries(deps,*,channel=None):
         project,_=verify_recovery_runtime(config,key,signed_updates=True);ssd=read_upload_lifecycle_contract(config,installed)
         require(ssd['mode']=='on','NFS append enrollment requires SSD ON')
         inventory=read_upload_lifecycle_inventory()[2];snapshot=append_activation_snapshot(root)
-        docker=docker_prefix(config);listed=check_output(config,deps,docker+['ps','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project])
+        base=base_compose_command(config,upload_receipt=ssd);docker=base[:base.index('compose')];listed=check_output(config,deps,docker+['ps','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project])
         require(not listed,'stop the verified stack before NFS append enrollment')
         journal=root/EXTERNAL_NFS_APPEND_ACTIVATION_NAME;proof={}
         if not _nfs_profile_present(journal):
