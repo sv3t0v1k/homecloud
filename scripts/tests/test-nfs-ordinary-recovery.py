@@ -61,6 +61,13 @@ def receipt(ref):
                        'reference':ref},sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n'
 
 class NfsRecoveryReferenceTests(unittest.TestCase):
+    def setUp(self):
+        # Linux mount table fixture for portable tests. The alternate mount
+        # test replaces it, and Linux integration uses the actual kernel table.
+        guard=patch.object(storage,'reference_mountinfo',return_value='1 0 8:1 / / rw - ext4 /dev/fixture rw\n')
+        guard.start()
+        self.addCleanup(guard.stop)
+
     def validate(self, ref, expected=NFS, *, local=False):
         return backup.parse_ordinary_verification_receipt(
             receipt(ref),channel='test',project=PROJECT,generation=GENERATION,
@@ -157,6 +164,75 @@ class NfsRecoveryReferenceTests(unittest.TestCase):
             with patch.object(Path,'lstat',checked_lstat), self.assertRaises(storage.StorageError):
                 storage.reference_safe_writer_path(source,(wrapper,))
             self.assertNotEqual(storage.reference_safe_writer_path(str(root/'unrelated'),(wrapper,)),wrapper)
+
+    def test_alternate_nfs_mount_alias_fails_before_remote_metadata(self):
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work).resolve()
+            wrapper=root/'wrapper'; wrapper.mkdir()
+            alias=root/'nas-alias'; alias.mkdir()
+            original=Path.lstat
+            def checked_lstat(path,*args,**kwargs):
+                if path == alias or alias in path.parents:
+                    raise AssertionError('remote alias accessed')
+                return original(path,*args,**kwargs)
+            inventory=('1 0 8:1 / / rw - ext4 /dev/fixture rw\n'
+                       f'9 1 0:54 / {alias} rw - nfs4 10.77.0.1:/ rw,vers=4.2,hard\n')
+            with patch.object(storage,'reference_mountinfo',create=True,return_value=inventory), \
+                 patch.object(Path,'lstat',checked_lstat), self.assertRaises(storage.StorageError):
+                storage.reference_safe_writer_path(str(alias/'file'),(wrapper,))
+
+    def test_mountinfo_strict_paths_autofs_and_stacked_remote_alias(self):
+        local='1 0 8:1 / / rw - ext4 /dev/fixture rw\n'
+        # Kernel path escaping must not hide an alternate bind, including
+        # a stacked local mount at the same path or an automount trigger.
+        remote='9 1 0:54 / /mnt/nas\\040alias rw - nfs4 10.77.0.1:/ rw,hard\n'
+        top='10 9 8:1 / /mnt/nas\\040alias rw - ext4 /dev/fixture rw\n'
+        trigger='11 1 0:55 / /mnt/auto rw - autofs systemd-1 rw\n'
+        blocked=storage.reference_blocked_mounts(local+remote+top+trigger)
+        self.assertEqual(blocked,{Path('/mnt/nas alias'),Path('/mnt/auto')})
+        storage.reference_require_local(Path('/mnt/other'),blocked)
+        for path in ('/mnt/nas alias/file','/mnt/auto/export'):
+            with self.subTest(path=path),self.assertRaises(storage.StorageError):
+                storage.reference_require_local(Path(path),blocked)
+        for invalid in ('','no mount table',remote,local+remote+remote,
+                        local+remote.replace('\\040','\\777')):
+            with self.subTest(invalid=invalid),self.assertRaises(storage.StorageError):
+                storage.reference_blocked_mounts(invalid)
+
+    def test_nested_writer_check_inherits_reference_scope_and_does_not_stat_alias(self):
+        import os
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work).resolve()
+            data=root/'data'; data.mkdir()
+            wrapper=root/'wrapper'; wrapper.mkdir()
+            alias=root/'nas-alias'; alias.mkdir()
+            backend={'Id':'5'*64,'Image':'6'*64,
+                     'State':{'Running':False,'Restarting':False,'Paused':False,'Status':'exited'}}
+            writer={'Id':'7'*64,'Config':{'Labels':{}},
+                    'Mounts':[{'Type':'bind','RW':True,'Source':str(alias/'file')}]}
+            snapshot={'container_id':'5'*64,'image_id':'6'*64,'project':PROJECT,'source':str(data)}
+            inventory=('1 0 8:1 / / rw - ext4 /dev/fixture rw\n'
+                       f'9 1 0:54 / {alias} rw - nfs4 10.77.0.1:/ rw,hard\n')
+            approved={'compose_argv':['signed-compose'],'plan':{'manual_nfs_wrapper_paths':[str(wrapper)]}}
+            original=Path.lstat
+            def checked_lstat(path,*args,**kwargs):
+                if path == alias or alias in path.parents:
+                    raise AssertionError('remote alias accessed')
+                return original(path,*args,**kwargs)
+            with patch.dict(os.environ,{},clear=True), \
+                 patch.object(config,'load_ordinary_ssd_recovery_config',return_value=approved), \
+                 patch.object(storage,'verify_user_recovery_locks',return_value=(11,12)), \
+                 patch.object(storage,'query',side_effect=[[backend],writer['Id'],[writer]]), \
+                 patch.object(storage,'verify_backup_inhibitor'), \
+                 patch.object(storage,'docker_command',return_value=['docker']), \
+                 patch.object(storage,'reference_mountinfo',return_value=inventory), \
+                 patch.object(Path,'lstat',checked_lstat):
+                with config.ordinary_recovery_commands({},approved,action='backup',generation=None):
+                    self.assertEqual(config.checked_ordinary_reference_scope(),(wrapper,))
+                    # Existing nested completion helpers call the old shape.
+                    with self.assertRaises(storage.StorageError):
+                        storage.verify_backup_writers(snapshot)
+                self.assertEqual(config.checked_ordinary_reference_scope(),())
 
     def test_nfs_only_capture_never_selects_external_byte_receipts(self):
         plan={'manual_external_entries':[],'manual_nfs_reference':NFS}

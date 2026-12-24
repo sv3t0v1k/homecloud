@@ -428,6 +428,7 @@ def verified_user_recovery_root(environment=None):
 
 
 _ORDINARY_COMMANDS = ContextVar('homecloud_ordinary_commands', default=None)
+_ORDINARY_REFERENCE_SCOPE = ContextVar('ordinary_reference_scope',default=())
 
 
 @contextmanager
@@ -446,10 +447,13 @@ def ordinary_recovery_commands(environment, expected, *, action, generation):
         raise ConfigError('ordinary recovery command authority refused')
     descriptors = storage.verify_user_recovery_locks(environment)
     scope = (dict(environment),descriptors,tuple(expected['compose_argv']))
+    wrappers = tuple(Path(storage.clean_path(path)) for path in expected.get('plan',{}).get('manual_nfs_wrapper_paths',()))
     token = _ORDINARY_COMMANDS.set(scope)
+    reference_token = _ORDINARY_REFERENCE_SCOPE.set(wrappers)
     try:
         yield
     finally:
+        _ORDINARY_REFERENCE_SCOPE.reset(reference_token)
         _ORDINARY_COMMANDS.reset(token)
 
 
@@ -464,6 +468,13 @@ def checked_ordinary_command_scope():
             or storage.verify_user_recovery_locks(environment) != descriptors):
         raise ConfigError('ordinary recovery command scope changed')
     return argv
+
+
+def checked_ordinary_reference_scope():
+    wrappers = _ORDINARY_REFERENCE_SCOPE.get()
+    if wrappers and checked_ordinary_command_scope() is None:
+        raise ConfigError('ordinary NFS reference scope changed')
+    return wrappers
 
 
 def docker_command(*args):

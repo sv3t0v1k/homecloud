@@ -570,6 +570,68 @@ def verify_backup_inhibitor(
         os.close(directory)
 
 
+# Only recognized local/kernel filesystems may be traversed during an NFS
+# reference-only recovery. In particular nfs4 bind aliases and automounters
+# can block on remote metadata even before a directory is opened.
+REFERENCE_LOCAL_FILESYSTEMS = frozenset((
+    'ext2','ext3','ext4','xfs','btrfs','zfs','f2fs','overlay','tmpfs','devtmpfs',
+    'ramfs','squashfs','proc','sysfs','devpts','cgroup','cgroup2','securityfs',
+    'debugfs','tracefs','pstore','mqueue','hugetlbfs','nsfs','efivarfs','configfs',
+))
+
+
+def reference_mountinfo():
+    try:
+        with open('/proc/self/mountinfo','rb') as stream:
+            return stream.read(256 * 1024 + 1).decode('utf-8','surrogateescape')
+    except OSError:
+        raise StorageError('NFS reference mount inventory unavailable') from None
+
+
+def reference_blocked_mounts(inventory):
+    """Parse only the local kernel table. Never inspect a mounted object."""
+    from restore_storage import mount_path
+
+    try:
+        if type(inventory) is not str or not 1 <= len(inventory.encode('utf-8','surrogateescape')) <= 256 * 1024:
+            raise ValueError()
+        ids = set()
+        roots = set()
+        blocked = set()
+        for line in inventory.splitlines():
+            left, right = line.split(' - ',1)
+            fields, fs = left.split(' '),right.split(' ')
+            if (len(fields) < 6 or len(fs) != 3 or not all(fields) or not all(fs)
+                    or not re.fullmatch(r'[1-9][0-9]*',fields[0]) or fields[0] in ids
+                    or not re.fullmatch(r'(?:0|[1-9][0-9]*)',fields[1])
+                    or not re.fullmatch(r'[0-9]+:[0-9]+',fields[2])
+                    or not re.fullmatch(r'[A-Za-z0-9_.+-]+',fs[0])):
+                raise ValueError()
+            ids.add(fields[0])
+            for encoded in fields[3:5]:
+                if re.search(r'\\(?!040|011|012|134)',encoded):
+                    raise ValueError()
+                value = mount_path(encoded)
+                if (not value.startswith('/') or str(PurePosixPath(value)) != value
+                        or '..' in PurePosixPath(value).parts or '\x00' in value):
+                    raise ValueError()
+            point = Path(mount_path(fields[4]))
+            if point == Path('/'):
+                roots.add(point)
+            if fs[0] not in REFERENCE_LOCAL_FILESYSTEMS:
+                blocked.add(point)
+        if not roots:
+            raise ValueError()
+        return frozenset(blocked)
+    except (ValueError,TypeError,UnicodeError):
+        raise StorageError('NFS reference mount inventory refused') from None
+
+
+def reference_require_local(path, blocked):
+    backup_require(not any(path == mount or mount in path.parents for mount in blocked),
+                   'Nonlocal filesystem refused during NFS reference recovery')
+
+
 def reference_safe_writer_path(source, wrappers):
     """Resolve local aliases without descending into a protected NFS wrapper.
 
@@ -581,6 +643,7 @@ def reference_safe_writer_path(source, wrappers):
                    for wrapper in wrappers)
 
     path = Path(clean_path(source))
+    blocked = reference_blocked_mounts(reference_mountinfo())
     for _ in range(41):
         backup_require(path.is_absolute() and not overlaps(path),
                        'Writable container overlaps NFS reference wrapper')
@@ -593,6 +656,7 @@ def reference_safe_writer_path(source, wrappers):
             current = current / part
             backup_require(not any(current == wrapper or wrapper in current.parents for wrapper in wrappers),
                            'Writable container overlaps NFS reference wrapper')
+            reference_require_local(current,blocked)
             if stat.S_ISLNK(current.lstat().st_mode):
                 link = Path(os.readlink(current))
                 destination = link if link.is_absolute() else current.parent / link
@@ -600,11 +664,23 @@ def reference_safe_writer_path(source, wrappers):
                 break
         else:
             backup_require(not overlaps(current),'Writable container overlaps NFS reference wrapper')
+            reference_require_local(current,reference_blocked_mounts(reference_mountinfo()))
             return current
     raise StorageError('Writable container source alias depth exceeded')
 
 
 def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), reference_external_roots=()):
+    from recovery_config import checked_ordinary_reference_scope
+    inherited_wrappers = checked_ordinary_reference_scope()
+    wrappers = tuple(Path(allowed) for allowed in reference_external_roots) or inherited_wrappers
+    if inherited_wrappers:
+        backup_require(wrappers == inherited_wrappers,'NFS reference writer scope changed')
+
+    def check_local(path):
+        if wrappers:
+            backup_require(reference_safe_writer_path(str(path),()) == path,
+                           'NFS reference recovery path is not canonical')
+
     backend = only(
         query([
             *docker_command(), "inspect",
@@ -634,6 +710,7 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), refe
     # Inspect all running containers, not merely containers
     # with this project's backend label.
     root = Path(snapshot["source"])
+    check_local(root)
     root_id = inode_identity(root.stat())
     root_ancestors = {
         inode_identity(path.stat())
@@ -643,6 +720,7 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), refe
     upload_identity = None
     if upload_root is not None:
         upload_root = Path(upload_root)
+        check_local(upload_root)
         upload_identity = inode_identity(upload_root.stat())
         upload_ancestors = {
             inode_identity(path.stat())
@@ -669,9 +747,9 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), refe
             )
 
     protected_external = {}
-    wrappers = tuple(Path(allowed) for allowed in reference_external_roots)
     for allowed in (*external_roots,*wrappers):
         path = Path(allowed)
+        check_local(path)
         backup_require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
                        'External writer fence root changed')
         info = path.stat()
@@ -748,6 +826,8 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), refe
             # Compare filesystem identities as well as paths.
             # A bind alias of the root or its parent must not
             # hide a writable storage mount.
+            if wrappers:
+                reference_require_local(path,reference_blocked_mounts(reference_mountinfo()))
             source_id = inode_identity(path.stat())
             source_ancestors = {
                 inode_identity(parent.stat())
