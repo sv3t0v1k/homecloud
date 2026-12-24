@@ -16,6 +16,8 @@
     .dot { width: 8px; height: 8px; border-radius: 100%; background: currentColor; }
     h1 { font-size: clamp(25px, 6vw, 32px); line-height: 1.15; letter-spacing: -.035em; margin: 12px 0; font-weight: 650; }
     p { color: #c1c1b5; margin: 0 0 24px; line-height: 1.6; font-size: 14px; }
+    .admin-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 4px; color: #9fbe63; text-underline-offset: 3px; font-size: 13px; }
+    .admin-link:focus-visible { outline: 2px solid #9fbe63; outline-offset: 3px; }
     .help { padding-top: 20px; border-top: 1px solid #36382f; margin-bottom: 0; color: #a3a598; font-size: 13px; }
   </style>
 </head>
@@ -26,6 +28,7 @@
     <h1>Сервис на обслуживании</h1>
     <p>Мы временно приостановили доступ к HomeCloud. Как только обслуживание завершится, сервис снова будет доступен.</p>
     <p class="help">Попробуйте обновить эту страницу через минуту.</p>
+    <a class="admin-link" href="/maintenance-admin">Администратор: управление ручным режимом</a>
   </main>
 </body>
 </html>
