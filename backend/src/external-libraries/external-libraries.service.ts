@@ -483,9 +483,7 @@ export class ExternalLibrariesService {
 
   async openAuthorizedDownload(
     target: string,
-    authorize: (
-      manager: EntityManager,
-    ) =>
+    authorize: (manager: EntityManager) =>
       | {
           actor: UserInfo;
           id: string;
@@ -513,8 +511,12 @@ export class ExternalLibrariesService {
           await authorize(manager);
         requireLibraryId(id);
         const actorRows = await manager.query<unknown[]>(
-          'SELECT id FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2',
-          [actor.userId, actor.sessionVersion],
+          favoriteVersion === undefined
+            ? 'SELECT id FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2'
+            : 'SELECT id FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2 AND ($3::boolean OR NOT "legacyAccessRevoked")',
+          favoriteVersion === undefined
+            ? [actor.userId, actor.sessionVersion]
+            : [actor.userId, actor.sessionVersion, Boolean(actor.authFamilyId)],
         );
         if (
           !actorRows.length ||

@@ -91,8 +91,8 @@ export class FavoritesService {
     await manager.query("SET LOCAL lock_timeout='1500ms'");
     await manager.query("SET LOCAL statement_timeout='2500ms'");
     const rows = await manager.query(
-      `SELECT 1 FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2 FOR ${update ? "UPDATE" : "SHARE"}`,
-      [actor.userId, actor.sessionVersion],
+      `SELECT 1 FROM users WHERE id=$1 AND "isActive" AND "sessionVersion"=$2 AND ($3::boolean OR NOT "legacyAccessRevoked") FOR ${update ? "UPDATE" : "SHARE"}`,
+      [actor.userId, actor.sessionVersion, Boolean(actor.authFamilyId)],
     );
     if (
       !rows.length ||

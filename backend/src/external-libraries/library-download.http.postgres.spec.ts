@@ -95,7 +95,7 @@ postgres("external library original download over HTTP", () => {
     await dataSource.query(`CREATE SCHEMA "${schema}"`);
     await dataSource.transaction(async (manager) => {
       await manager.query(
-        'CREATE TABLE users (id integer PRIMARY KEY,email text NOT NULL,"sessionVersion" bigint NOT NULL,"isActive" boolean NOT NULL,role text NOT NULL)',
+        'CREATE TABLE users (id integer PRIMARY KEY,email text NOT NULL,"sessionVersion" bigint NOT NULL,"isActive" boolean NOT NULL,role text NOT NULL,"legacyAccessRevoked" boolean NOT NULL DEFAULT false)',
       );
       await createLibraryTables(manager);
       await manager.query(
@@ -105,7 +105,7 @@ postgres("external library original download over HTTP", () => {
     const readerEmail = "reader@example.test";
     const adminEmail = "admin@example.test";
     await dataSource.query(
-      "INSERT INTO users VALUES (1,$1,1,true,'USER'), (2,$2,1,true,'ADMIN')",
+      "INSERT INTO users(id,email,\"sessionVersion\",\"isActive\",role) VALUES (1,$1,1,true,'USER'), (2,$2,1,true,'ADMIN')",
       [readerEmail, adminEmail],
     );
     await dataSource.query(
@@ -150,7 +150,7 @@ postgres("external library original download over HTTP", () => {
       {
         async findOne({ where }: { where: { id: number; isActive: boolean } }) {
           const [user] = await dataSource.query(
-            'SELECT id,email,"sessionVersion" FROM users WHERE id=$1 AND "isActive"=$2',
+            'SELECT id,email,"sessionVersion","legacyAccessRevoked" FROM users WHERE id=$1 AND "isActive"=$2',
             [where.id, where.isActive],
           );
           return user ?? null;
@@ -249,6 +249,36 @@ postgres("external library original download over HTTP", () => {
     expect(denied.headers["content-disposition"]).toBeUndefined();
     expect(denied.text).not.toContain(contents.toString().trim());
     await prepare().expect(404);
+  });
+  it("refuses a favorite ticket from a legacy session after bulk revocation", async () => {
+    await writePolicy("users");
+    const file = join(directory!, fixtureName);
+    const identity = JSON.stringify([
+      sourceIdentity,
+      libraryDescriptorIdentity(statSync(file, { bigint: true }), "file"),
+    ]);
+    const version = createHash("sha256").update(identity).digest("hex");
+    const key = `l-${libraryId}-${fileId}`;
+    await db!.query("INSERT INTO user_favorites VALUES(1,$1,$2)", [
+      key,
+      identity,
+    ]);
+    try {
+      const prepared = await prepare()
+        .query({ favoriteVersion: version })
+        .expect(200);
+      await db!.query('UPDATE users SET "legacyAccessRevoked"=true WHERE id=1');
+      await http()
+        .get("/api/v1" + prepared.body.downloadPath)
+        .set("Cookie", prepared.headers["set-cookie"][0].split(";", 1)[0])
+        .expect(404);
+      await prepare().query({ favoriteVersion: version }).expect(401);
+    } finally {
+      await db!.query(
+        'UPDATE users SET "legacyAccessRevoked"=false WHERE id=1',
+      );
+      await db!.query("DELETE FROM user_favorites WHERE target_key=$1", [key]);
+    }
   });
   it("binds a favorite preview/download to its original pin, including a replacement after preparing the ticket", async () => {
     await writePolicy("users");

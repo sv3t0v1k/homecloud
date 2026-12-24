@@ -53,7 +53,7 @@ postgres("Личные закладки: PostgreSQL и HTTP", () => {
       extra: { options: `-c search_path=${schema}` },
     }).initialize();
     await db.query(`
-      CREATE TABLE users(id integer PRIMARY KEY,"isActive" boolean NOT NULL,"sessionVersion" bigint NOT NULL);
+      CREATE TABLE users(id integer PRIMARY KEY,"isActive" boolean NOT NULL,"sessionVersion" bigint NOT NULL, "legacyAccessRevoked" boolean NOT NULL DEFAULT false);
       CREATE TABLE folders(id integer PRIMARY KEY,"userId" integer,"parentId" integer,"isDeleted" boolean,name text);
       CREATE TABLE files(id integer PRIMARY KEY,"userId" integer,"parentId" integer,"folderId" integer,"isFolder" boolean,"isDeleted" boolean,
         name text, size bigint, "mimeType" text, "updatedAt" timestamp);
@@ -105,7 +105,7 @@ postgres("Личные закладки: PostgreSQL и HTTP", () => {
       "TRUNCATE user_favorites, external_library_acl, external_library_nodes, external_libraries, files, folders, users CASCADE",
     );
     await db.query(`
-      INSERT INTO users VALUES (1,true,1),(2,true,1);
+      INSERT INTO users(id,"isActive","sessionVersion") VALUES (1,true,1),(2,true,1);
       INSERT INTO folders VALUES(10,1,NULL,false,'Folder');
       INSERT INTO files VALUES (100,1,NULL,10,true,false,'Folder',0,NULL,NOW()),
        (101,1,10,NULL,false,false,'Own.txt',12,'text/plain',NOW()),(201,2,NULL,NULL,false,false,'Foreign.txt',2,'text/plain',NOW());
@@ -219,6 +219,18 @@ postgres("Личные закладки: PostgreSQL и HTTP", () => {
     await call("put", external).expect(404);
     await call("delete", external).expect(200);
     expect(await db.query("SELECT * FROM user_favorites")).toEqual([]);
+  });
+  it("refuses an in-flight legacy principal after bulk session revocation without changing its version", async () => {
+    await call("put", "f-101").expect(200);
+    await db.query('UPDATE users SET "legacyAccessRevoked"=true WHERE id=1');
+    await call("get").expect(404);
+    await call("get", "f-101").expect(404);
+    await call("put", "f-100").expect(404);
+    await call("delete", "f-101").expect(404);
+    expect(
+      await db.query("SELECT target_key FROM user_favorites WHERE user_id=1"),
+    ).toEqual([{ target_key: "f-101" }]);
+    await call("get", "", 2).expect(200);
   });
   it("refuses inactive or revoked users, and drops preferences on user deletion", async () => {
     await call("put", "f-101").expect(200);
