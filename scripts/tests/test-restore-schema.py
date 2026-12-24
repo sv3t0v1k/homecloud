@@ -193,7 +193,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_EXTERNAL_DELIVERY_CATALOG=EXTERNAL_DELIVERY_CATALOG if delivery_catalog else 'wrong',
                    TEST_NATIVE_CATALOG='t' if native_catalog else 'f',
                    TEST_SESSION_CATALOG='t' if session_catalog else 'f',
-                   TEST_NFS_APPEND_CATALOG='eb724a1c4b51744690c2779509012b16f92da232f975cbe8ec1377e0e527b046' if append_catalog else 'invalid',
+                   TEST_NFS_APPEND_CATALOG='06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514' if append_catalog else 'invalid',
                    TEST_FAVORITES_CATALOG='758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590' if favorites_catalog else 'invalid',
                    TEST_MAINTENANCE_CATALOG='eb8c4d756d1f2584b8e76937409b7679833d252074de0a5ca652f86b9d4896c2' if maintenance_catalog else 'wrong',
                    TEST_MAINTENANCE_ROW='t' if maintenance_row else 'f',

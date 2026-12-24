@@ -52,4 +52,14 @@ class AppendGuardPostgresTest(unittest.TestCase):
     def test_other_source_reserved_operation_blocks(self):self.sql(self.ddl+self.reservation('reserved',True),False)
     def test_cancelled_terminal_is_safe(self):self.sql(self.ddl+self.reservation('cancelled',False),True)
 
+    def discarded_conflict(self,phase):
+        operation=str(uuid.uuid4());owner='7';source='nfs-append-v1:'+'b'*64;stage='hc-'+'a'*32
+        reservation={'operationId':operation,'ownerId':owner,'sourceIdentity':source,'stageName':stage}
+        prepared={'reservation':reservation,'stageHandleSha256':'a'*64}
+        intent={'prepared':prepared}
+        return (f"INSERT INTO public.nfs_append_operations(operation_id,owner_id,source_identity,stage_name,reservation,prepared,intent,admission,phase,stage_allowed,conflict_final_handle_sha256,conflict_discard_approved) VALUES ('{operation}',{owner},'{source}','{stage}','{json.dumps(reservation)}'::jsonb,'{json.dumps(prepared)}'::jsonb,'{json.dumps(intent)}'::jsonb,'{{}}'::jsonb,'{phase}',false,'{'c'*64}',true);\n").encode()
+
+    def test_exact_discarded_conflict_tombstone_is_terminal(self):self.sql(self.ddl+self.discarded_conflict('cancelled'),True)
+    def test_approved_but_unresolved_discard_conflict_blocks(self):self.sql(self.ddl+self.discarded_conflict('publishing'),False)
+
 if __name__=='__main__':unittest.main()
