@@ -36,6 +36,7 @@ import {
   NfsLibraryRegistry,
   NfsLibraryScan,
   isNfsSourceIdentity,
+  isNfsAppendSourceIdentity,
   assertNfsActor,
   readNfsGeneration,
   readNfsBinding,
@@ -44,9 +45,12 @@ import {
   nfsBindingVersion,
   nfsIo,
   type NfsNodeBinding,
+  type AppendVisibilityCut,
   type NfsLibraryGeneration,
 } from "./nfs/nfs-library-adapter";
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
+import { AppendOperationRepository } from "./nfs-append/nfs-append-operations";
+import type { LibrarySnapshotStore } from "./library-index";
 import {
   SqlLibrarySnapshotStore,
   libraryPathKey,
@@ -189,6 +193,9 @@ export class ExternalLibrariesService {
     this.nfsRegistry = new NfsLibraryRegistry(
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES"),
       new Set(this.sources.keys()),
+      undefined,
+      config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES"),
+      new AppendOperationRepository(this.db),
     );
     this.writeKeys = parseWriterKeys(
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_WRITERS"),
@@ -214,14 +221,15 @@ export class ExternalLibrariesService {
     id: string,
     key: string,
     kind?: "file" | "folder",
+    cuts?: Map<string, AppendVisibilityCut>,
   ) {
-    return readNfsBinding(
-      manager,
-      this.nfsRegistry,
-      await readNfsGeneration(manager, id),
-      key,
-      kind,
-    );
+    const library = await readNfsGeneration(manager, id);
+    let cut = cuts?.get(library.source_identity);
+    if (cuts && !cut && isNfsAppendSourceIdentity(library.source_identity)) {
+      cut = await this.nfsRegistry.visibility(library.source_identity, manager);
+      if (cut) cuts.set(library.source_identity, cut);
+    }
+    return readNfsBinding(manager, this.nfsRegistry, library, key, kind, cut);
   }
 
   verifyNfs(binding: NfsNodeBinding, signal?: AbortSignal) {
@@ -269,6 +277,7 @@ export class ExternalLibrariesService {
       await assertNfsActor(manager, actor);
       await this.assertNfsGeneration(manager, binding.library);
       await this.assertNfsFavorite(manager, actor, binding, favoriteVersion);
+      await this.nfsRegistry.assertVisible(manager, binding);
     });
   }
 
@@ -466,6 +475,12 @@ export class ExternalLibrariesService {
               ? view.entries.filter((e) => e.kind === "folder").map((e) => e.id)
               : [parent];
           const bindings: NfsNodeBinding[] = [];
+          const cut = isNfsAppendSourceIdentity(baseline.source_identity)
+            ? await this.nfsRegistry.visibility(
+                baseline.source_identity,
+                manager,
+              )
+            : undefined;
           for (const key of keys)
             bindings.push(
               await readNfsBinding(
@@ -474,6 +489,7 @@ export class ExternalLibrariesService {
                 baseline,
                 key,
                 "folder",
+                cut,
               ),
             );
           return { view, baseline, bindings };
@@ -486,16 +502,56 @@ export class ExternalLibrariesService {
       if (!bindings.length)
         await this.probeNfs(baseline.source_identity, signal);
       for (const binding of bindings) await this.verifyNfs(binding, signal);
-      await this.db.transaction(async (manager) => {
-        await assertNfsActor(manager, actor);
-        await this.assertNfsGeneration(manager, baseline);
-      });
+      const currentView = await this.db.transaction(
+        isNfsAppendSourceIdentity(baseline.source_identity)
+          ? "REPEATABLE READ"
+          : "READ COMMITTED",
+        async (manager) => {
+          await assertNfsActor(manager, actor);
+          await this.assertNfsGeneration(manager, baseline);
+          if (!isNfsAppendSourceIdentity(baseline.source_identity)) return view;
+          // The catalogue is only a cache: after descriptor proof use a single
+          // new ACL/generation/pending cut before publishing any indexed names.
+          const cut = await this.nfsRegistry.visibility(
+            baseline.source_identity,
+            manager,
+          );
+          for (const binding of bindings)
+            await this.nfsRegistry.assertVisible(manager, binding, cut);
+          const fresh = await readNavigationSnapshot(
+            manager,
+            id,
+            String(actor.userId),
+            parent,
+            offset,
+          );
+          if (!fresh) throw new NotFoundException();
+          const entries: (typeof fresh.entries)[number][] = [];
+          for (const entry of fresh.entries) {
+            try {
+              await readNfsBinding(
+                manager,
+                this.nfsRegistry,
+                baseline,
+                entry.id,
+                entry.kind,
+                cut,
+              );
+              entries.push(entry);
+            } catch (error) {
+              if (!(error instanceof NotFoundException)) throw error;
+            }
+          }
+          // Keep the underlying page cursor, even when protected items are omitted.
+          return { ...fresh, entries };
+        },
+      );
       return {
-        ...view,
+        ...currentView,
         readOnly: true,
         canUpload: false,
         canPublish: false,
-        entries: view.entries.map((entry) =>
+        entries: currentView.entries.map((entry) =>
           entry.kind === "folder"
             ? { ...entry, canUpload: false, canPublish: false }
             : entry,
@@ -626,18 +682,33 @@ export class ExternalLibrariesService {
         );
       }
       const signal = AbortSignal.timeout(120_000);
-      const store = new SqlLibrarySnapshotStore(
-        this.db,
-        row,
-        nfs && actor
-          ? (manager) => assertNfsActor(manager, actor, true)
-          : undefined,
-      );
+      const append = isNfsAppendSourceIdentity(row.source_identity);
+      const store: LibrarySnapshotStore = {
+        publish: (libraryId, snapshot) =>
+          new SqlLibrarySnapshotStore(
+            this.db,
+            row,
+            nfs && actor
+              ? async (manager) => {
+                  await assertNfsActor(manager, actor, true);
+                  if (append)
+                    await this.nfsRegistry.assertSnapshotVisible(
+                      manager,
+                      row.source_identity,
+                      snapshot.entries,
+                    );
+                }
+              : undefined,
+          ).publish(libraryId, snapshot),
+      };
       const scan = nfs
         ? new NfsLibraryScan(
             row.source_identity,
             this.nfsRegistry.client(row.source_identity),
             signal,
+            append
+              ? { registry: this.nfsRegistry, manager: this.db.manager }
+              : undefined,
           )
         : DescriptorLibraryScan.fromSource(
             row.source_identity,
@@ -697,13 +768,42 @@ export class ExternalLibrariesService {
       ORDER BY d.path,d.path_key LIMIT 101 OFFSET $3`,
       [id, libraryPathKey([]), offset],
     );
-    if (nfs)
-      await this.db.transaction(async (manager) => {
-        await assertNfsActor(manager, actor, true);
-        await this.assertNfsGeneration(manager, library);
-      });
+    const entries = nfs
+      ? await this.db.transaction(
+          isNfsAppendSourceIdentity(library.source_identity)
+            ? "REPEATABLE READ"
+            : "READ COMMITTED",
+          async (manager) => {
+            await assertNfsActor(manager, actor, true);
+            await this.assertNfsGeneration(manager, library);
+            if (!isNfsAppendSourceIdentity(library.source_identity))
+              return folders.slice(0, 100);
+            const cut = await this.nfsRegistry.visibility(
+              library.source_identity,
+              manager,
+            );
+            const visible: typeof folders = [];
+            for (const folder of folders.slice(0, 100)) {
+              try {
+                const binding = await readNfsBinding(
+                  manager,
+                  this.nfsRegistry,
+                  library,
+                  folder.id,
+                  "folder",
+                  cut,
+                );
+                if (binding.identity === folder.identity) visible.push(folder);
+              } catch (error) {
+                if (!(error instanceof NotFoundException)) throw error;
+              }
+            }
+            return visible;
+          },
+        )
+      : folders.slice(0, 100);
     return {
-      entries: folders.slice(0, 100),
+      entries,
       nextOffset: folders.length > 100 ? offset + 100 : null,
     };
   }
@@ -745,6 +845,7 @@ export class ExternalLibrariesService {
       if (isNfsSourceIdentity(library.source_identity)) {
         if (!nfsBinding || !sameNfsGeneration(library, nfsBinding.library))
           throw new ConflictException("Folder changed; reload its settings");
+        await this.nfsRegistry.assertVisible(manager, nfsBinding);
       } else {
         if (nfsBinding)
           throw new ConflictException("Folder changed; reload its settings");

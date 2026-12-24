@@ -6,22 +6,34 @@ import type { UserInfo } from "../../auth/jwt.strategy";
 import { hasActiveAuthFamily } from "../../auth/auth-family";
 import { libraryPathKey } from "../library-store";
 import type { LibraryScan } from "../library-index";
+import { parseNfsReadOnlyProfile } from "./nfs-profile";
 import {
-  parseNfsReadOnlyProfile,
-  verifyNfsMount,
-  nfsRootDirectoryIdentity,
-  canonicalNfsParts,
-  type NfsReadOnlySource,
-  type NfsReadOnlyProfileV2,
-} from "./nfs-profile";
+  parseNfsAppendProfile,
+  type NfsAppendSource,
+} from "../nfs-append/nfs-append-profile";
+import type { AppendOperationRepository } from "../nfs-append/nfs-append-operations";
+import {
+  NFS_APPEND_PENDING_READ_LIMIT,
+  visibleNfsAppendEntry,
+} from "../nfs-append/nfs-append-read-policy";
+import {
+  type NfsReaderSource,
+  readerRoot,
+  readerRootIdentity,
+  readerParts,
+  verifyReaderMount,
+  validReaderIdentity,
+  appendHandleFromIdentity,
+} from "./nfs-reader-profile";
 import { NfsReadOnlyWorkerClient } from "./nfs-worker-client";
 import { NfsWorkerError } from "./nfs-supervisor";
 
 export const isNfsSourceIdentity = (identity: string) =>
-  identity.startsWith("nfs-v1:");
+  identity.startsWith("nfs-v1:") || identity.startsWith("nfs-append-v1:");
+export const isNfsAppendSourceIdentity = (identity: string) =>
+  identity.startsWith("nfs-append-v1:");
 const unavailable = () =>
   new ServiceUnavailableException("External NFS library unavailable");
-const nodePattern = /^nfs-node-v1:[0-9a-f]{64}$/;
 export function readLocalMountInfo(): string {
   // procfs only, no stat/open/read on the NFS mount in the API process.
   const fd = openSync("/proc/self/mountinfo", "r");
@@ -43,7 +55,7 @@ export function readLocalMountInfo(): string {
 export interface RegisteredNfsLibrary {
   key: string;
   identity: string;
-  source: NfsReadOnlySource;
+  source: NfsReaderSource;
   client?: NfsReadOnlyWorkerClient;
 }
 export class NfsLibraryRegistry {
@@ -54,42 +66,67 @@ export class NfsLibraryRegistry {
     input: unknown,
     localKeys: ReadonlySet<string>,
     mountInfo = readLocalMountInfo,
+    appendInput?: unknown,
+    private readonly operations?: Pick<
+      AppendOperationRepository,
+      "pendingVisibility"
+    >,
   ) {
-    if (input === undefined || input === "") return;
-    if (typeof input !== "string" || Buffer.byteLength(input) > 16 * 1024)
-      throw new Error("Invalid NFS library enrollment");
-    let raws: unknown;
-    try {
-      raws = JSON.parse(input) as unknown;
-    } catch {
-      throw new Error("Invalid NFS library enrollment");
+    function decode(input: unknown): unknown[] {
+      if (input === undefined || input === "") return [];
+      if (typeof input !== "string" || Buffer.byteLength(input) > 16 * 1024)
+        throw Error("Invalid NFS library enrollment");
+      let raws: unknown;
+      try {
+        raws = JSON.parse(input);
+      } catch {
+        throw Error("Invalid NFS library enrollment");
+      }
+      if (!Array.isArray(raws)) throw Error("Invalid NFS library enrollment");
+      return raws;
     }
-    if (!Array.isArray(raws) || raws.length + localKeys.size > 16)
-      throw new Error("Invalid NFS library enrollment");
+    const v2 = decode(input).map((raw) => ({
+      raw,
+      source: parseNfsReadOnlyProfile(raw),
+    }));
+    const v3 = decode(appendInput).map((raw) => ({
+      raw,
+      source: parseNfsAppendProfile(raw),
+    }));
+    const raws = [...v2, ...v3];
+    if (raws.length + localKeys.size > 16 || v3.length > 1)
+      throw Error("Invalid NFS library enrollment");
+    for (const { source } of v3)
+      if (
+        v2.some(
+          (previous) =>
+            previous.source.server === source.server ||
+            previous.source.rootHandleSha256 === source.rootHandleSha256 ||
+            previous.source.markerSha256 === source.markerSha256,
+        )
+      )
+        throw Error("NFS append projection overlaps read-only source");
+    if (!raws.length) return;
     let mount = "";
     try {
       mount = mountInfo();
     } catch {
       /* Offline at startup remains offline. */
     }
-    for (const raw of raws as unknown[]) {
-      const source = parseNfsReadOnlyProfile(raw);
+    for (const { raw, source } of raws) {
       if (localKeys.has(source.key) || this.sources.has(source.key))
         throw new Error("Duplicate external library source");
       let client: NfsReadOnlyWorkerClient | undefined;
       try {
         const ids = mount
           .split("\n")
-          .filter((line) => line.split(" ")[4] === source.root)
+          .filter((line) => line.split(" ")[4] === readerRoot(source))
           .map((line) => line.split(" ")[0]);
         if (ids.length !== 1) throw unavailable();
-        verifyNfsMount(source, mount, ids[0]);
+        verifyReaderMount(source, mount, ids[0]);
         // Pin only the exact container mount ID observed at startup. Never
         // adopt a remount or an underlay merely because a path now exists.
-        client = new NfsReadOnlyWorkerClient(
-          raw as NfsReadOnlyProfileV2,
-          ids[0],
-        );
+        client = new NfsReadOnlyWorkerClient(raw, ids[0]);
       } catch {
         /* valid signed profile, currently offline */
       }
@@ -115,7 +152,111 @@ export class NfsLibraryRegistry {
   rootIdentity(identity: string) {
     const registered = this.registered(identity);
     if (!registered) throw unavailable();
-    return nfsRootDirectoryIdentity(registered.source);
+    return readerRootIdentity(registered.source);
+  }
+  source(identity: string): NfsReaderSource {
+    const source = this.registered(identity)?.source;
+    if (!source) throw unavailable();
+    return source;
+  }
+  async visibility(
+    identity: string,
+    manager: EntityManager,
+  ): Promise<AppendVisibilityCut | undefined> {
+    const source = this.source(identity);
+    if (source.version !== 3) return undefined;
+    if (!this.operations) throw unavailable();
+    let evidence: Awaited<
+      ReturnType<AppendOperationRepository["pendingVisibility"]>
+    >;
+    try {
+      evidence = await this.operations.pendingVisibility(source, manager);
+    } catch {
+      throw unavailable();
+    }
+    if (
+      evidence.sourceIdentity !== identity ||
+      evidence.complete !== true ||
+      !Array.isArray(evidence.handles) ||
+      evidence.handles.length > NFS_APPEND_PENDING_READ_LIMIT ||
+      !evidence.handles.every(
+        (h) => typeof h === "string" && /^[a-f0-9]{64}$/.test(h),
+      )
+    )
+      throw unavailable();
+    const handles = new Set(evidence.handles);
+    if (handles.size !== evidence.handles.length) throw unavailable();
+    return { sourceIdentity: identity, handles };
+  }
+  visibleNode(
+    identity: string,
+    path: readonly string[],
+    nodeIdentity: string,
+    ancestors: readonly string[],
+    kind: "file" | "folder",
+    cut: AppendVisibilityCut | undefined,
+  ): boolean {
+    const source = this.source(identity);
+    if (source.version === 2) return true;
+    if (!cut || cut.sourceIdentity !== identity) throw unavailable();
+    if (!path.length)
+      return (
+        kind === "folder" &&
+        (nodeIdentity === identity ||
+          nodeIdentity === readerRootIdentity(source)) &&
+        !ancestors.length &&
+        !cut.handles.has(source.rootHandleSha256)
+      );
+    return visibleAppendNode(source, path, nodeIdentity, ancestors, kind, cut);
+  }
+  async assertVisible(
+    manager: EntityManager,
+    binding: NfsNodeBinding,
+    cut?: AppendVisibilityCut,
+  ): Promise<void> {
+    if (!isNfsAppendSourceIdentity(binding.library.source_identity)) return;
+    if (
+      !this.visibleNode(
+        binding.library.source_identity,
+        binding.path,
+        binding.identity,
+        binding.ancestors,
+        binding.kind,
+        cut ??
+          (await this.visibility(binding.library.source_identity, manager)),
+      )
+    )
+      throw new NotFoundException();
+  }
+  async assertSnapshotVisible(
+    manager: EntityManager,
+    identity: string,
+    entries: import("../library-index").LibrarySnapshot["entries"],
+  ): Promise<void> {
+    if (!isNfsAppendSourceIdentity(identity)) return;
+    const cut = await this.visibility(identity, manager);
+    // LibraryIndexer produces parent before child. Cache verified ancestry
+    // once per folder rather than re-hashing every path prefix in the SQL txn.
+    const folders = new Map<string, readonly string[]>([
+      ["[]", [this.rootIdentity(identity)]],
+    ]);
+    for (const entry of entries) {
+      const ancestors = folders.get(JSON.stringify(entry.path.slice(0, -1)));
+      if (
+        !ancestors ||
+        !this.visibleNode(
+          identity,
+          entry.path,
+          entry.identity,
+          ancestors,
+          entry.kind,
+          cut,
+        )
+      )
+        throw unavailable();
+      if (entry.kind === "folder")
+        folders.set(JSON.stringify(entry.path), [...ancestors, entry.identity]);
+    }
   }
   acquire(identity: string): () => void {
     this.client(identity);
@@ -135,6 +276,44 @@ export class NfsLibraryRegistry {
   }
 }
 
+export interface AppendVisibilityCut {
+  readonly sourceIdentity: string;
+  readonly handles: ReadonlySet<string>;
+}
+function visibleAppendNode(
+  source: NfsAppendSource,
+  path: readonly string[],
+  identity: string,
+  ancestors: readonly string[],
+  kind: "file" | "folder",
+  cut: AppendVisibilityCut,
+): boolean {
+  try {
+    const handleSha256 = appendHandleFromIdentity(identity);
+    const ancestorHandles = ancestors.map(appendHandleFromIdentity);
+    // Evaluate the existing fail-closed policy with the complete cut's
+    // relevant handles. This avoids rebuilding a 50k-element set for every
+    // file in a 50k-entry scan. Only exact handle intersections can deny.
+    const handles = [
+      ...new Set(
+        [handleSha256, ...ancestorHandles].filter((h) => cut.handles.has(h)),
+      ),
+    ];
+    return visibleNfsAppendEntry(
+      source,
+      {
+        parts: [...path],
+        ancestorHandles,
+        handleSha256,
+        type: kind === "file" ? "file" : "directory",
+        nlink: kind === "file" ? 1 : 2,
+      },
+      { sourceIdentity: cut.sourceIdentity, complete: true, handles },
+    );
+  } catch {
+    return false;
+  }
+}
 /** Short bounded contention retry only. Never retry a failed live identity,
  * timeout, or incomplete read. Worker occupancy survives hard-NFS deadline. */
 export async function nfsIo<T>(
@@ -235,13 +414,15 @@ export async function readNfsBinding(
   library: NfsLibraryGeneration,
   key: string,
   expectedKind?: "file" | "folder",
+  cut?: AppendVisibilityCut,
 ): Promise<NfsNodeBinding> {
   if (!library.generation || !/^[a-f0-9]{64}$/.test(key))
     throw new NotFoundException();
+  const source = registry.source(library.source_identity);
   const root = registry.rootIdentity(library.source_identity);
   if (key === libraryPathKey([])) {
     if (expectedKind === "file") throw new NotFoundException();
-    return {
+    const binding: NfsNodeBinding = {
       library,
       key,
       kind: "folder",
@@ -250,6 +431,8 @@ export async function readNfsBinding(
       ancestors: [],
       size: null,
     };
+    await registry.assertVisible(manager, binding, cut);
+    return binding;
   }
   const [row] = await manager.query<
     {
@@ -267,10 +450,10 @@ export async function readNfsBinding(
   if (
     !row ||
     (expectedKind && row.kind !== expectedKind) ||
-    !nodePattern.test(row.identity)
+    !validReaderIdentity(source, row.identity)
   )
     throw new NotFoundException();
-  const path = canonicalNfsParts(row.node_path);
+  const path = readerParts(source, row.node_path);
   if (
     libraryPathKey(path) !== key ||
     row.parent_id !== libraryPathKey(path.slice(0, -1))
@@ -303,7 +486,7 @@ export async function readNfsBinding(
       const parent = byKey.get(keys[i]);
       if (
         !parent ||
-        !nodePattern.test(parent.identity) ||
+        !validReaderIdentity(source, parent.identity) ||
         JSON.stringify(parent.node_path) !== JSON.stringify(prefix) ||
         parent.parent_key !== (i === 0 ? libraryPathKey([]) : keys[i - 1])
       )
@@ -320,7 +503,7 @@ export async function readNfsBinding(
       String(size) !== row.bytes)
   )
     throw new NotFoundException();
-  return {
+  const binding: NfsNodeBinding = {
     library,
     key,
     kind: row.kind,
@@ -329,6 +512,8 @@ export async function readNfsBinding(
     ancestors,
     size: row.bytes,
   };
+  await registry.assertVisible(manager, binding, cut);
+  return binding;
 }
 
 export async function verifyNfsBinding(
@@ -384,6 +569,10 @@ export class NfsLibraryScan implements LibraryScan {
     readonly sourceIdentity: string,
     private readonly client: NfsReadOnlyWorkerClient,
     private readonly signal?: AbortSignal,
+    private readonly projection?: {
+      registry: NfsLibraryRegistry;
+      manager: EntityManager;
+    },
   ) {
     this.folders.set("[]", { identity: client.rootIdentity, ancestors: [] });
   }
@@ -414,8 +603,25 @@ export class NfsLibraryScan implements LibraryScan {
         signal,
       );
       version = page.directoryVersion;
+      // Post-I/O cut; the child never reads PostgreSQL while touching NFS.
+      const cut = await this.projection?.registry.visibility(
+        this.sourceIdentity,
+        this.projection.manager,
+      );
       for (const item of page.entries) {
         signal?.throwIfAborted();
+        if (
+          this.projection &&
+          !this.projection.registry.visibleNode(
+            this.sourceIdentity,
+            [...path, item.name],
+            item.identity,
+            [...folder.ancestors, folder.identity],
+            item.kind === "file" ? "file" : "folder",
+            cut,
+          )
+        )
+          continue;
         if (item.kind === "directory") {
           this.folders.set(JSON.stringify([...path, item.name]), {
             identity: item.identity,

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync, opendirSync } from "node:fs";
+import { closeSync, openSync, readSync, opendirSync, lstatSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
@@ -70,6 +70,23 @@ export function linuxNfsWorkerIo(): NfsWorkerIo {
     readMountInfo: readLocalMountInfo,
     openRoot: native.openRoot,
     openEntry: native.openEntry,
+    linkedFile(parent, name) {
+      // Only a skip hint for v3 listing: a hardlinked file cannot be
+      // published. Native open+snapshot still proves nlink=1 before bytes.
+      // Parent FD and canonical single component were already verified.
+      if (
+        !Number.isInteger(parent) ||
+        parent < 0 ||
+        !name ||
+        name.includes("/") ||
+        name.includes("\0") ||
+        name === "." ||
+        name === ".."
+      )
+        throw new Error("NFS entry unavailable");
+      const st = lstatSync(`/proc/self/fd/${parent}/${name}`);
+      return st.isFile() && st.nlink !== 1;
+    },
     snapshot(fd) {
       const { handleType, handle, ...metadata } = identity.snapshot(fd);
       return { ...metadata, handleSha256: hashNfsHandle(handleType, handle) };

@@ -44,7 +44,7 @@ static napi_value snapshot(napi_env env,napi_callback_info info){
   if(napi_get_cb_info(env,info,&argc,args,NULL,NULL)!=napi_ok||argc!=1||(fd=number_fd(env,args[0]))<0)return rejected(env);
   unsigned mask=STATX_TYPE|STATX_MODE|STATX_NLINK|STATX_SIZE|STATX_MTIME|STATX_CTIME|STATX_MNT_ID;
   if(fstatfs(fd,&fs)<0||fs.f_type!=NFS_SUPER_MAGIC||fstatvfs(fd,&vfs)<0||!(vfs.f_flag&ST_RDONLY)||
-     statx(fd,"",AT_EMPTY_PATH|AT_STATX_FORCE_SYNC,mask,&st)<0||(st.stx_mask&mask)!=mask||!st.stx_mnt_id||
+     statx(fd,"",AT_EMPTY_PATH|AT_STATX_FORCE_SYNC,mask|STATX_UID|STATX_GID,&st)<0||(st.stx_mask&mask)!=mask||!st.stx_mnt_id||
      !(S_ISDIR(st.stx_mode)||(S_ISREG(st.stx_mode)&&st.stx_nlink==1)))return rejected(env);
   struct nfs_handle h={.handle_bytes=HANDLE_LIMIT};int mount_id=0;
   // Use the kernel UAPI layout directly for both glibc and musl.
@@ -58,6 +58,10 @@ static napi_value snapshot(napi_env env,napi_callback_info info){
      napi_create_buffer_copy(env,h.handle_bytes,h.bytes,NULL,&handle_value)!=napi_ok||
      napi_create_int32(env,h.handle_type,&handle_type)!=napi_ok||
      napi_set_named_property(env,result,"handle",handle_value)!=napi_ok||napi_set_named_property(env,result,"handleType",handle_type)!=napi_ok)return rejected(env);
+  // Keep the historical v2 required mask. V3 rejects missing optional
+  // ownership evidence when qualifying its two controlled directories.
+  if((st.stx_mask&(STATX_UID|STATX_GID))==(STATX_UID|STATX_GID) &&
+     (!set_u32(env,result,"uid",st.stx_uid)||!set_u32(env,result,"gid",st.stx_gid)))return rejected(env);
   return result;
 }
 NAPI_MODULE_INIT(){

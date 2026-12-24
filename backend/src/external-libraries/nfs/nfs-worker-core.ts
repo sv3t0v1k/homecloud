@@ -1,24 +1,43 @@
 import { createHash } from "node:crypto";
 import {
-  canonicalNfsParts,
-  deriveNfsNodeIdentity,
   NFS_MARKER,
-  parseNfsReadOnlyProfile,
-  verifyNfsMount,
   type NfsMountSnapshot,
   type NfsNodeMetadata,
-  type NfsReadOnlySource,
 } from "./nfs-profile";
+import {
+  NFS_APPEND_STAGING,
+  NFS_APPEND_UID,
+  NFS_APPEND_GID,
+  type NfsAppendSource,
+} from "../nfs-append/nfs-append-profile";
+import {
+  parseNfsReaderProfile,
+  readerRoot,
+  readerParts,
+  verifyReaderMount,
+  deriveReaderIdentity,
+  validReaderIdentity,
+  protectedAppendHandle,
+  appendHandleFromIdentity,
+  type NfsReaderSource,
+} from "./nfs-reader-profile";
 
 // All methods may block on a hard NFS mount, including close. Only the child
 // entrypoint is allowed to supply real filesystem IO; never call it in Nest.
 export interface NfsDescriptorSnapshot
-  extends NfsNodeMetadata, NfsMountSnapshot {}
+  extends NfsNodeMetadata, NfsMountSnapshot {
+  // Native reader proves service ownership for the two v3 authority dirs.
+  // Optional for v2 metadata fixtures; a missing field is refusal for v3.
+  readonly uid?: number;
+  readonly gid?: number;
+}
 export interface NfsWorkerIo {
   readMountInfo(): string;
   openRoot(root: string): number;
   openEntry(parent: number, key: string, directory: boolean): number;
   snapshot(fd: number): NfsDescriptorSnapshot;
+  /** Optional v3 enumeration-only precheck. Native fd opens remain strict. */
+  linkedFile?(parent: number, name: string): boolean;
   read(fd: number, offset: number, length: number): Buffer;
   entries(
     fd: number,
@@ -47,7 +66,6 @@ export type NfsListEntry = {
   identity: string;
   size: string | null;
 };
-const nodeId = /^nfs-node-v1:[0-9a-f]{64}$/;
 interface ResultBase {
   readonly sourceIdentity: string;
   readonly mountId: string;
@@ -78,16 +96,16 @@ export type NfsWorkerResult =
     });
 
 type ParsedRequest =
-  | { source: NfsReadOnlySource; runtimeMountId: string; op: "probe" }
+  | { source: NfsReaderSource; runtimeMountId: string; op: "probe" }
   | {
-      source: NfsReadOnlySource;
+      source: NfsReaderSource;
       runtimeMountId: string;
       op: "inspect";
       parts: string[];
       kind: "file" | "directory";
     }
   | {
-      source: NfsReadOnlySource;
+      source: NfsReaderSource;
       runtimeMountId: string;
       op: "list";
       parts: string[];
@@ -97,7 +115,7 @@ type ParsedRequest =
       directoryVersion: string | null;
     }
   | {
-      source: NfsReadOnlySource;
+      source: NfsReaderSource;
       runtimeMountId: string;
       op: "read";
       parts: string[];
@@ -108,9 +126,6 @@ type ParsedRequest =
     };
 function unavailable(): never {
   throw new Error("NFS source unavailable");
-}
-function isNodeId(value: unknown): value is string {
-  return typeof value === "string" && nodeId.test(value);
 }
 function parseRequest(input: unknown): ParsedRequest {
   if (!input || typeof input !== "object" || Array.isArray(input))
@@ -146,23 +161,23 @@ function parseRequest(input: unknown): ParsedRequest {
     typeof r.runtimeMountId !== "string"
   )
     unavailable();
-  const source = parseNfsReadOnlyProfile(r.profile);
+  const source = parseNfsReaderProfile(r.profile);
   const runtimeMountId = r.runtimeMountId;
   if (r.op === "probe") return { source, runtimeMountId, op: "probe" };
   const parts =
     r.op === "list" && Array.isArray(r.parts) && r.parts.length === 0
       ? []
-      : canonicalNfsParts(r.parts);
+      : readerParts(source, r.parts);
   if (r.op === "inspect") {
     if (r.kind !== "file" && r.kind !== "directory") unavailable();
     return { source, runtimeMountId, op: "inspect", parts, kind: r.kind };
   }
   if (r.op === "list") {
     if (
-      !isNodeId(r.expectedIdentity) ||
+      !validReaderIdentity(source, r.expectedIdentity) ||
       !Array.isArray(r.expectedAncestors) ||
       r.expectedAncestors.length !== parts.length ||
-      !r.expectedAncestors.every(isNodeId) ||
+      !r.expectedAncestors.every((id) => validReaderIdentity(source, id)) ||
       !Number.isSafeInteger(r.offset) ||
       typeof r.offset !== "number" ||
       r.offset < 0 ||
@@ -185,10 +200,10 @@ function parseRequest(input: unknown): ParsedRequest {
     };
   }
   if (
-    !isNodeId(r.expectedIdentity) ||
+    !validReaderIdentity(source, r.expectedIdentity) ||
     !Array.isArray(r.expectedAncestors) ||
     r.expectedAncestors.length !== parts.length ||
-    !r.expectedAncestors.every(isNodeId) ||
+    !r.expectedAncestors.every((id) => validReaderIdentity(source, id)) ||
     typeof r.offset !== "number" ||
     typeof r.length !== "number" ||
     !Number.isSafeInteger(r.offset) ||
@@ -230,7 +245,7 @@ interface Descriptor {
 }
 function inspectDescriptor(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   fd: number,
   kind: "file" | "directory",
@@ -240,7 +255,7 @@ function inspectDescriptor(
   return {
     fd,
     snapshot,
-    identity: deriveNfsNodeIdentity(source.identity, snapshot),
+    identity: deriveReaderIdentity(source, snapshot),
   };
 }
 function closeAll(io: NfsWorkerIo, fds: readonly number[]): void {
@@ -256,11 +271,14 @@ function closeAll(io: NfsWorkerIo, fds: readonly number[]): void {
 }
 function verifyLiveMount(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
 ): void {
   if (
-    !sameMount(verifyNfsMount(source, io.readMountInfo(), mount.mountId), mount)
+    !sameMount(
+      verifyReaderMount(source, io.readMountInfo(), mount.mountId),
+      mount,
+    )
   )
     unavailable();
 }
@@ -271,7 +289,7 @@ interface RootProof {
 }
 function readMarkerDescriptor(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   fd: number,
 ): Descriptor {
@@ -296,20 +314,62 @@ function sameRootProof(a: RootProof, b: RootProof): boolean {
     a.markerIdentity === b.markerIdentity
   );
 }
+function verifyAppendAuthorityDirectories(
+  io: NfsWorkerIo,
+  source: NfsAppendSource,
+  mount: NfsMountSnapshot,
+  rootFd: number,
+): void {
+  for (const [name, fh, stage] of [
+    [NFS_APPEND_STAGING, source.stagingHandleSha256, true],
+    [source.uploadDirectory, source.uploadHandleSha256, false],
+  ] as const) {
+    const fd = io.openEntry(rootFd, name, true);
+    try {
+      const observed = inspectDescriptor(
+        io,
+        source,
+        mount,
+        fd,
+        "directory",
+      ).snapshot;
+      if (
+        observed.handleSha256 !== fh ||
+        observed.uid !== NFS_APPEND_UID ||
+        observed.gid !== NFS_APPEND_GID ||
+        (stage
+          ? (observed.mode & 0o7777) !== 0o700
+          : (observed.mode & 0o022) !== 0)
+      )
+        unavailable();
+    } finally {
+      io.close(fd);
+    }
+  }
+}
 function verifyRoot(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   rootFd: number,
 ): RootProof {
   verifyLiveMount(io, source, mount);
   const root = inspectDescriptor(io, source, mount, rootFd, "directory");
   if (root.snapshot.handleSha256 !== source.rootHandleSha256) unavailable();
+  // V3 source authority includes its private stage and only approved target.
+  // Never infer identity from their pathname or expose stage descendants.
+  if (source.version === 3)
+    verifyAppendAuthorityDirectories(io, source, mount, rootFd);
   // The marker is internal authority, never a path accepted by the user part parser.
   const markerFd = io.openEntry(rootFd, NFS_MARKER, false);
   let marker: Descriptor;
   try {
     marker = readMarkerDescriptor(io, source, mount, markerFd);
+    if (
+      source.version === 3 &&
+      marker.snapshot.handleSha256 !== source.markerHandleSha256
+    )
+      unavailable();
     // A verified, pinned marker may no longer be reachable at its approved
     // name. Re-resolve the path, read and verify the same object and then
     // check the visible mapping again after that read.
@@ -338,6 +398,10 @@ function verifyRoot(
   } finally {
     io.close(markerFd);
   }
+  // Marker proof can block: re-resolve both controlled directory names and
+  // prove their current FH+ownership+mode again before any data is accepted.
+  if (source.version === 3)
+    verifyAppendAuthorityDirectories(io, source, mount, rootFd);
   if (
     inspectDescriptor(io, source, mount, rootFd, "directory").identity !==
     root.identity
@@ -352,7 +416,7 @@ function verifyRoot(
 }
 function withVisibleRoot<T>(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   proof: RootProof,
   use: (freshRootFd: number) => T,
@@ -360,7 +424,7 @@ function withVisibleRoot<T>(
   verifyLiveMount(io, source, mount);
   // Mountinfo can retain an underlying NFS row when an ancestor is
   // overmounted. Only a fresh absolute open proves the currently visible root.
-  const freshFd = io.openRoot(source.root);
+  const freshFd = io.openRoot(readerRoot(source));
   try {
     const fresh = inspectDescriptor(io, source, mount, freshFd, "directory");
     if (
@@ -376,7 +440,7 @@ function withVisibleRoot<T>(
 }
 function verifyFreshAuthority(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   proof: RootProof,
   verifyRelative?: (freshRootFd: number) => void,
@@ -392,7 +456,7 @@ function verifyFreshAuthority(
 }
 function openChain(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   rootFd: number,
   parts: readonly string[],
@@ -406,7 +470,18 @@ function openChain(
       const type = i < parts.length - 1 ? "directory" : kind;
       const fd = io.openEntry(parent, parts[i], type === "directory");
       fds.push(fd);
-      chain.push(inspectDescriptor(io, source, mount, fd, type));
+      const entry = inspectDescriptor(io, source, mount, fd, type);
+      if (
+        source.version === 3 &&
+        (protectedAppendHandle(source, entry.snapshot.handleSha256) ||
+          entry.snapshot.handleSha256 === source.rootHandleSha256 ||
+          chain.some(
+            (previous) =>
+              previous.snapshot.handleSha256 === entry.snapshot.handleSha256,
+          ))
+      )
+        unavailable();
+      chain.push(entry);
       parent = fd;
     }
     return chain;
@@ -417,7 +492,7 @@ function openChain(
 }
 function verifyChain(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   rootFd: number,
   parts: readonly string[],
@@ -463,7 +538,7 @@ function directoryVersion(entry: Descriptor): string {
 
 function listDirectory(
   io: NfsWorkerIo,
-  source: NfsReadOnlySource,
+  source: NfsReaderSource,
   mount: NfsMountSnapshot,
   request: Extract<ParsedRequest, { op: "list" }>,
   directory: Descriptor,
@@ -497,12 +572,38 @@ function listDirectory(
     }
     if (!Buffer.isBuffer(raw.name) || raw.name.length > 255) unavailable();
     const name = decoder.decode(raw.name);
-    if (name === NFS_MARKER || raw.kind === "unsupported") continue;
-    canonicalNfsParts([...request.parts, name]);
+    if (
+      name === NFS_MARKER ||
+      raw.kind === "unsupported" ||
+      (source.version === 3 && name === NFS_APPEND_STAGING)
+    )
+      continue;
+    readerParts(source, [...request.parts, name]);
+    if (
+      source.version === 3 &&
+      raw.kind === "file" &&
+      io.linkedFile?.(directory.fd, name)
+    )
+      continue;
     if (names.has(name)) unavailable();
     names.add(name);
     const fd = io.openEntry(directory.fd, name, raw.kind === "directory");
     try {
+      if (source.version === 3) {
+        const observed = io.snapshot(fd);
+        if (!sameMount(observed, mount) || observed.type !== raw.kind)
+          unavailable();
+        if (
+          protectedAppendHandle(source, observed.handleSha256) ||
+          observed.handleSha256 === source.rootHandleSha256 ||
+          observed.handleSha256 === directory.snapshot.handleSha256 ||
+          ancestors.some(
+            (id) => appendHandleFromIdentity(id) === observed.handleSha256,
+          ) ||
+          (observed.type === "file" && observed.nlink !== 1)
+        )
+          continue;
+      }
       const item = inspectDescriptor(io, source, mount, fd, raw.kind);
       if (item.snapshot.handleSha256 === rootProof.markerHandleSha256)
         unavailable();
@@ -537,7 +638,7 @@ function listDirectory(
 function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
   const request = parseRequest(input);
   const { source } = request;
-  const mount = verifyNfsMount(
+  const mount = verifyReaderMount(
     source,
     io.readMountInfo(),
     request.runtimeMountId,
@@ -546,7 +647,7 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
     sourceIdentity: source.identity,
     mountId: mount.mountId,
   };
-  const rootFd = io.openRoot(source.root);
+  const rootFd = io.openRoot(readerRoot(source));
   try {
     const rootProof = verifyRoot(io, source, mount, rootFd);
     if (request.op === "probe") {
