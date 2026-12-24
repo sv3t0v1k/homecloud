@@ -105,6 +105,19 @@ class MaintenanceContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.contract.render_private_transport(changed)
 
+    def test_per_start_gate_scripts_require_ephemeral_root_owned_state_and_nonce(self):
+        startup, control = self.contract.render_edge_boot_scripts()
+        for script in (startup, control):
+            self.assertIn('stat -f -c %T "$state"',script)
+            self.assertIn('0:0:755',script)
+            self.assertIn('test "$(id -u)" = 0',script)
+        self.assertIn('rm -f -- "$state/READY" "$state/START"',startup)
+        self.assertIn('/dev/urandom',startup)
+        self.assertIn('exec /usr/sbin/nginx -g',startup)
+        self.assertIn('test "$(cat "$state/START")" = "$expected"',control)
+        self.assertIn('chmod 644 "$temporary"',control)
+        self.assertIn('mv -f -- "$temporary" "$state/READY"',control)
+
     def proof(self, **kw):
         values = dict(manifest=GOOD_MANIFEST, edge_instance=GOOD_EDGE_INSTANCE,
                       start=GOOD_START, private_smoke_ok=True)

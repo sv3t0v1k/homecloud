@@ -134,6 +134,64 @@ def render_private_transport(legacy_template: str):
     return maps, outer, inner
 
 
+def render_edge_boot_scripts():
+    """Fixed root-only scripts for the exact standalone edge container.
+
+    READY is deliberately ephemeral in root-owned tmpfs. Even the same Docker
+    container ID needs a fresh start nonce after a restart. The host checks
+    signed generation, exact ownership, actual health and both maintenance
+    causes before calling the gate script; nonce checking inside the container
+    closes the host-check/exec race. This is not an app/admin command interface.
+    """
+    common = r'''#!/bin/sh
+set -eu
+state=/run/homecloud-site-edge
+test "$(id -u)" = 0
+test -d "$state" && test ! -L "$state"
+test "$(stat -c '%u:%g:%a' "$state")" = '0:0:755'
+test "$(stat -f -c %T "$state")" = tmpfs
+valid_nonce() {
+    test "${#1}" = 32 || return 1
+    case "$1" in *[!0-9a-f]*) return 1;; esac
+}
+'''
+    startup = common + r'''umask 077
+rm -f -- "$state/READY" "$state/START"
+nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+valid_nonce "$nonce"
+printf '%s\n' "$nonce" > "$state/START"
+exec /usr/sbin/nginx -g 'daemon off;'
+'''
+    control = common + r'''test "$#" = 2
+operation=$1
+expected=$2
+valid_nonce "$expected"
+test -f "$state/START" && test ! -L "$state/START"
+test "$(stat -c '%u:%g:%a' "$state/START")" = '0:0:600'
+test "$(cat "$state/START")" = "$expected"
+case "$operation" in
+    close)
+        rm -f -- "$state/READY"
+        test ! -e "$state/READY" && test ! -L "$state/READY"
+        ;;
+    open)
+        if test -e "$state/READY" || test -L "$state/READY"; then
+            test -f "$state/READY" && test ! -L "$state/READY"
+            test "$(stat -c '%u:%g:%a' "$state/READY")" = '0:0:644'
+        fi
+        umask 077
+        temporary=$(mktemp "$state/.READY-XXXXXX")
+        trap 'rm -f -- "$temporary"' EXIT
+        printf '%s\n' "$expected" > "$temporary"
+        chmod 644 "$temporary"
+        mv -f -- "$temporary" "$state/READY"
+        ;;
+    *) exit 1;;
+esac
+'''
+    return startup, control
+
+
 @dataclass(frozen=True)
 class ReadinessProof:
     manifest: str
