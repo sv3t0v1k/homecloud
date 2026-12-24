@@ -80,8 +80,8 @@ server {{
         nonce=value.stdout.decode().strip(); self.assertRegex(nonce,r'^[0-9a-f]{32}$')
         return nonce
 
-    def control(self,operation,nonce):
-        return self.exec('/bin/sh','/edge-control.sh',operation,nonce)
+    def control(self,operation,nonce,generation='a'*64):
+        return self.exec('/bin/sh','/edge-control.sh',operation,nonce,*([generation] if operation=='open' else []))
 
     def assert_open(self):
         response=self.exec('wget','-S','-O-','--timeout=2','http://127.0.0.1:8080/')
@@ -94,7 +94,10 @@ server {{
         wrong='f'*32 if start!='f'*32 else 'e'*32
         self.assertNotEqual(self.control('open',wrong).returncode,0)
         self.wait_503()
+        self.assertNotEqual(self.control('open',start,'bad').returncode,0)
+        self.wait_503()
         self.assertEqual(self.control('open',start).returncode,0)
+        self.assertEqual(self.exec('cat','/run/homecloud-site-edge/READY').stdout.decode().strip(),start+' '+'a'*64)
         self.assert_open()
         self.assertEqual(self.control('close',start).returncode,0)
         self.wait_503()

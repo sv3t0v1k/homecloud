@@ -576,6 +576,49 @@ networks:
         self.assertEqual(worker.site_edge_expected_compose_labels(['legacy.yml',context['path']],context,'ingress'),('legacy.yml,'+context['path'],))
         self.assertEqual(worker.site_edge_expected_compose_labels(['legacy.yml',context['path']],context,'db'),('legacy.yml,'+context['path'],'legacy.yml'))
 
+    def test_active_host_gate_closes_exact_outer_and_opens_only_proved_generation(self):
+        root,intent,ops=self.active_fixture();worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        context=worker.qualified_active_site_edge(self.config,deps=object())
+        self.stack.enter_context(mock.patch.object(worker,'qualified_active_site_edge',return_value=context))
+        handler=mock.Mock();handler.outer_if_present.return_value={'Id':intent['edge_container'],'State':{'Running':True}}
+        # The boot nonce is stable through verification. Public smoke is 200
+        # only after the actual script command; private probe stays distinct.
+        start='3'*32;ready=start+' '+MANIFEST
+        opened=False
+        def gate_command(*args,**kw):
+            nonlocal opened
+            if args[-1]=='/run/homecloud-site-edge/START':return start
+            if args[-1]=='/run/homecloud-site-edge/READY':return ready if opened else ''
+            if 'open' in args:opened=True
+            return ''
+        handler.docker.side_effect=gate_command
+        deps=mock.Mock();deps.smoke_get.return_value=200
+        self.mocks['qualify_upload_runtime'].return_value={**self.runtime_proof,'containers':{'ingress':{'container_id':intent['private_ingress']}}}
+        with mock.patch.object(worker,'SignedSiteEdgeHandoff',return_value=handler),mock.patch.object(worker,'site_edge_private_probe') as private:
+            self.assertTrue(worker.close_active_site_edge(self.config,deps,lock_fds=(3,4)))
+            handler.close_outer_and_probe.assert_called_once()
+            self.assertTrue(worker.open_active_site_edge(self.config,deps,(3,4)))
+            handler.docker.assert_any_call('exec',intent['edge_container'],'/bin/sh','/edge-control.sh','open',start,MANIFEST)
+            private.assert_called();self.mocks['verify_ssd_rollback_locks'].assert_called()
+            marker=worker.site_edge_pending_path();marker.symlink_to(root/'absent')
+            self.mocks['assert_no_foreign_operation'].side_effect=worker.Refusal('fixture host cause')
+            with self.assertRaises(worker.Refusal):worker.open_active_site_edge(self.config,deps,(3,4))
+            self.assertEqual(len([c for c in handler.docker.call_args_list if 'open' in c.args]),1)
+
+    def test_active_smoke_checks_private_application_not_public_maintenance_503(self):
+        _,intent,ops=self.active_fixture();worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        context=worker.qualified_active_site_edge(self.config,deps=object())
+        handler=mock.Mock();handler.outer_if_present.return_value={'Id':intent['edge_container'],'State':{'Running':True}}
+        deps=mock.Mock();deps.smoke_get.return_value=503
+        # Setup_qualification stubs smoke_https itself; call the saved real function.
+        actual=self.original_smoke_https
+        with mock.patch.object(worker,'qualified_active_site_edge',return_value=context),mock.patch.object(worker,'SignedSiteEdgeHandoff',return_value=handler),mock.patch.object(worker,'site_edge_private_probe') as private:
+            actual(self.config,deps)
+            private.assert_called_once_with(context['private'],self.config['public_host'])
+            deps.smoke_get.assert_not_called()
+            private.side_effect=worker.Refusal('private app down')
+            with self.assertRaises(worker.Refusal):actual(self.config,deps)
+
     def test_retained_original_signature_and_manifest_are_verified_not_just_receipt(self):
         root,intent=self.setup_intent();lock=copy.deepcopy(self.lock)
         lock.pop('manifest_sha256');identity=hashlib.sha256(worker.canonical(lock).encode()).hexdigest()
@@ -773,6 +816,7 @@ networks:
                               'containers': {'ingress': {'container_id': CONTAINER,
                                                         'image_id': CONFIG_IMAGE,
                                                         'config_hash':'8'*64}}}
+        self.original_smoke_https=worker.smoke_https
         self.mocks = {}
         for name, result in dict(
             verify_ssd_rollback_locks=None, assert_no_foreign_operation=None,

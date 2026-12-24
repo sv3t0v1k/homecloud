@@ -1676,6 +1676,8 @@ def compose_command(config, *args, upload_receipt=None, include_site_edge=True):
 
 
 def compose(config, deps, *args):
+    if args and args[0] in ('stop','down'):
+        close_active_site_edge(config,deps)
     result = deps.run(compose_command(config, *args), env=compose_env(config), timeout=900)
     require(result.returncode == 0, 'compose failed: ' + ' '.join(args[:1]))
 
@@ -1754,6 +1756,17 @@ def smoke(config, deps, lock):
 
 
 def smoke_https(config, deps):
+    edge=qualified_active_site_edge(config,deps=deps)
+    if edge is not None:
+        intent=edge['intent']
+        handler=SignedSiteEdgeHandoff(config,deps,None)
+        actual=handler.outer_if_present(intent,edge)
+        require(actual is not None and actual['State']['Running'] is True,
+                'active site edge public owner is not running')
+        # Do not mistake the expected public 503 for healthy application. The
+        # private ingress is separately checked during storage/update lifecycle.
+        site_edge_private_probe(edge['private'],config['public_host'])
+        return
     values = read_runtime_values(config)
 
     bind = ipaddress.IPv4Address(
@@ -10154,42 +10167,44 @@ SITE_EDGE_EMBEDDED_B64 = {
         'IGNvbW1vbiArIHInJyd1bWFzayAwNzcKcm0gLWYgLS0gIiRzdGF0ZS9SRUFEWSIgIiRzdGF0ZS9TVEFSVCIKbm9u'
         'Y2U9JChvZCAtQW4gLU4xNiAtdHgxIC9kZXYvdXJhbmRvbSB8IHRyIC1kICcgXG4nKQp2YWxpZF9ub25jZSAiJG5v'
         'bmNlIgpwcmludGYgJyVzXG4nICIkbm9uY2UiID4gIiRzdGF0ZS9TVEFSVCIKZXhlYyAvdXNyL3NiaW4vbmdpbngg'
-        'LWcgJ2RhZW1vbiBvZmY7JwonJycKICAgIGNvbnRyb2wgPSBjb21tb24gKyByJycndGVzdCAiJCMiID0gMgpvcGVy'
-        'YXRpb249JDEKZXhwZWN0ZWQ9JDIKdmFsaWRfbm9uY2UgIiRleHBlY3RlZCIKdGVzdCAtZiAiJHN0YXRlL1NUQVJU'
-        'IiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9TVEFSVCIKdGVzdCAiJChzdGF0IC1jICcldTolZzolYScgIiRzdGF0ZS9T'
-        'VEFSVCIpIiA9ICcwOjA6NjAwJwp0ZXN0ICIkKGNhdCAiJHN0YXRlL1NUQVJUIikiID0gIiRleHBlY3RlZCIKY2Fz'
-        'ZSAiJG9wZXJhdGlvbiIgaW4KICAgIGNsb3NlKQogICAgICAgIHJtIC1mIC0tICIkc3RhdGUvUkVBRFkiCiAgICAg'
-        'ICAgdGVzdCAhIC1lICIkc3RhdGUvUkVBRFkiICYmIHRlc3QgISAtTCAiJHN0YXRlL1JFQURZIgogICAgICAgIDs7'
-        'CiAgICBvcGVuKQogICAgICAgIGlmIHRlc3QgLWUgIiRzdGF0ZS9SRUFEWSIgfHwgdGVzdCAtTCAiJHN0YXRlL1JF'
-        'QURZIjsgdGhlbgogICAgICAgICAgICB0ZXN0IC1mICIkc3RhdGUvUkVBRFkiICYmIHRlc3QgISAtTCAiJHN0YXRl'
-        'L1JFQURZIgogICAgICAgICAgICB0ZXN0ICIkKHN0YXQgLWMgJyV1OiVnOiVhJyAiJHN0YXRlL1JFQURZIikiID0g'
-        'JzA6MDo2NDQnCiAgICAgICAgZmkKICAgICAgICB1bWFzayAwNzcKICAgICAgICB0ZW1wb3Jhcnk9JChta3RlbXAg'
-        'IiRzdGF0ZS8uUkVBRFktWFhYWFhYIikKICAgICAgICB0cmFwICdybSAtZiAtLSAiJHRlbXBvcmFyeSInIEVYSVQK'
-        'ICAgICAgICBwcmludGYgJyVzXG4nICIkZXhwZWN0ZWQiID4gIiR0ZW1wb3JhcnkiCiAgICAgICAgY2htb2QgNjQ0'
-        'ICIkdGVtcG9yYXJ5IgogICAgICAgIG12IC1mIC0tICIkdGVtcG9yYXJ5IiAiJHN0YXRlL1JFQURZIgogICAgICAg'
-        'IDs7CiAgICAqKSBleGl0IDE7Owplc2FjCicnJwogICAgcmV0dXJuIHN0YXJ0dXAsIGNvbnRyb2wKCgpAZGF0YWNs'
-        'YXNzKGZyb3plbj1UcnVlKQpjbGFzcyBSZWFkaW5lc3NQcm9vZjoKICAgIG1hbmlmZXN0OiBzdHIKICAgIGVkZ2Vf'
-        'aW5zdGFuY2U6IHN0cgogICAgc3RhcnQ6IHN0cgogICAgcHJpdmF0ZV9zbW9rZV9vazogYm9vbAoKCmRlZiBvcGVu'
-        'X3Blcm1pdHRlZCgqLCBob3N0X2Nsb3NlZDogYm9vbCwgbWFudWFsX2Nsb3NlZDogYm9vbCwKICAgICAgICAgICAg'
-        'ICAgICAgIGFjdGl2YXRpb25fY29tcGxldGU6IGJvb2wsIG1hbmlmZXN0OiBzdHIsIGVkZ2VfaW5zdGFuY2U6IHN0'
-        'ciwKICAgICAgICAgICAgICAgICAgIGN1cnJlbnRfc3RhcnQ6IHN0ciwgcHJvb2Y6IE9wdGlvbmFsW1JlYWRpbmVz'
-        'c1Byb29mXSkgLT4gYm9vbDoKICAgICIiIkNvbnNlcnZhdGl2ZSBwdXJlIGdhdGUgZGVjaXNpb24gdW5kZXIgYWxy'
-        'ZWFkeSB2ZXJpZmllZCBob3N0IGF1dGhvcml0eS4KCiAgICBVbmtub3duLCBwYXJ0aWFsIG9yIHN0YWxlIGV2aWRl'
-        'bmNlIGNhbm5vdCBncmFudCByZWFkaW5lc3MuIEFjdHVhbCBsaWZlY3ljbGUKICAgIGNvZGUgbXVzdCBhY3F1aXJl'
-        'IGV4aXN0aW5nIG9wZXJhdGlvbiBsb2NrcywgaW5kZXBlbmRlbnRseSBiaW5kIHNpZ25hdHVyZSwKICAgIGpvdXJu'
-        'YWwsIGVkZ2UgcHJvY2Vzcy9zdGFydCBub25jZSwgc21va2UgcHJvb2YgYW5kIGF0b21pYyBnYXRlIG11dGF0aW9u'
-        'LiBUaGlzCiAgICBwcmVkaWNhdGUgaXMgbm90IGl0c2VsZiBhdXRoZW50aWNhdGlvbiBvciBhdXRob3JpdHkgdG8g'
-        'd3JpdGUgUkVBRFkuCiAgICAiIiIKICAgIGlmIChob3N0X2Nsb3NlZCBpcyBub3QgRmFsc2Ugb3IgbWFudWFsX2Ns'
-        'b3NlZCBpcyBub3QgRmFsc2UKICAgICAgICAgICAgb3IgYWN0aXZhdGlvbl9jb21wbGV0ZSBpcyBub3QgVHJ1ZSBv'
-        'ciB0eXBlKHByb29mKSBpcyBub3QgUmVhZGluZXNzUHJvb2YpOgogICAgICAgIHJldHVybiBGYWxzZQogICAgaWYg'
-        'bm90IGFsbCh0eXBlKHZhbHVlKSBpcyBzdHIgYW5kIHBhdHRlcm4uZnVsbG1hdGNoKHZhbHVlKSBmb3IgdmFsdWUs'
-        'IHBhdHRlcm4gaW4gKAogICAgICAgIChtYW5pZmVzdCwgSEVYNjQpLCAoZWRnZV9pbnN0YW5jZSwgSEVYNjQpLCAo'
-        'Y3VycmVudF9zdGFydCwgSEVYMzIpLAogICAgKSk6CiAgICAgICAgcmV0dXJuIEZhbHNlCiAgICByZXR1cm4gKHBy'
-        'b29mLnByaXZhdGVfc21va2Vfb2sgaXMgVHJ1ZSBhbmQgdHlwZShwcm9vZi5tYW5pZmVzdCkgaXMgc3RyCiAgICAg'
-        'ICAgICAgIGFuZCB0eXBlKHByb29mLmVkZ2VfaW5zdGFuY2UpIGlzIHN0ciBhbmQgdHlwZShwcm9vZi5zdGFydCkg'
-        'aXMgc3RyCiAgICAgICAgICAgIGFuZCBwcm9vZi5tYW5pZmVzdCA9PSBtYW5pZmVzdCBhbmQgcHJvb2YuZWRnZV9p'
-        'bnN0YW5jZSA9PSBlZGdlX2luc3RhbmNlCiAgICAgICAgICAgIGFuZCBwcm9vZi5zdGFydCA9PSBjdXJyZW50X3N0'
-        'YXJ0KQo='
+        'LWcgJ2RhZW1vbiBvZmY7JwonJycKICAgIGNvbnRyb2wgPSBjb21tb24gKyByJycndGVzdCAiJCMiIC1nZSAyCm9w'
+        'ZXJhdGlvbj0kMQpleHBlY3RlZD0kMgp2YWxpZF9ub25jZSAiJGV4cGVjdGVkIgp0ZXN0IC1mICIkc3RhdGUvU1RB'
+        'UlQiICYmIHRlc3QgISAtTCAiJHN0YXRlL1NUQVJUIgp0ZXN0ICIkKHN0YXQgLWMgJyV1OiVnOiVhJyAiJHN0YXRl'
+        'L1NUQVJUIikiID0gJzA6MDo2MDAnCnRlc3QgIiQoY2F0ICIkc3RhdGUvU1RBUlQiKSIgPSAiJGV4cGVjdGVkIgpj'
+        'YXNlICIkb3BlcmF0aW9uIiBpbgogICAgY2xvc2UpCiAgICAgICAgdGVzdCAiJCMiID0gMgogICAgICAgIHJtIC1m'
+        'IC0tICIkc3RhdGUvUkVBRFkiCiAgICAgICAgdGVzdCAhIC1lICIkc3RhdGUvUkVBRFkiICYmIHRlc3QgISAtTCAi'
+        'JHN0YXRlL1JFQURZIgogICAgICAgIDs7CiAgICBvcGVuKQogICAgICAgIHRlc3QgIiQjIiA9IDMKICAgICAgICBn'
+        'ZW5lcmF0aW9uPSQzCiAgICAgICAgdGVzdCAiJHsjZ2VuZXJhdGlvbn0iID0gNjQKICAgICAgICBjYXNlICIkZ2Vu'
+        'ZXJhdGlvbiIgaW4gKlshMC05YS1mXSopIGV4aXQgMTs7IGVzYWMKICAgICAgICBpZiB0ZXN0IC1lICIkc3RhdGUv'
+        'UkVBRFkiIHx8IHRlc3QgLUwgIiRzdGF0ZS9SRUFEWSI7IHRoZW4KICAgICAgICAgICAgdGVzdCAtZiAiJHN0YXRl'
+        'L1JFQURZIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9SRUFEWSIKICAgICAgICAgICAgdGVzdCAiJChzdGF0IC1jICcl'
+        'dTolZzolYScgIiRzdGF0ZS9SRUFEWSIpIiA9ICcwOjA6NjQ0JwogICAgICAgIGZpCiAgICAgICAgdW1hc2sgMDc3'
+        'CiAgICAgICAgdGVtcG9yYXJ5PSQobWt0ZW1wICIkc3RhdGUvLlJFQURZLVhYWFhYWCIpCiAgICAgICAgdHJhcCAn'
+        'cm0gLWYgLS0gIiR0ZW1wb3JhcnkiJyBFWElUCiAgICAgICAgcHJpbnRmICclcyAlc1xuJyAiJGV4cGVjdGVkIiAi'
+        'JGdlbmVyYXRpb24iID4gIiR0ZW1wb3JhcnkiCiAgICAgICAgY2htb2QgNjQ0ICIkdGVtcG9yYXJ5IgogICAgICAg'
+        'IG12IC1mIC0tICIkdGVtcG9yYXJ5IiAiJHN0YXRlL1JFQURZIgogICAgICAgIDs7CiAgICAqKSBleGl0IDE7Owpl'
+        'c2FjCicnJwogICAgcmV0dXJuIHN0YXJ0dXAsIGNvbnRyb2wKCgpAZGF0YWNsYXNzKGZyb3plbj1UcnVlKQpjbGFz'
+        'cyBSZWFkaW5lc3NQcm9vZjoKICAgIG1hbmlmZXN0OiBzdHIKICAgIGVkZ2VfaW5zdGFuY2U6IHN0cgogICAgc3Rh'
+        'cnQ6IHN0cgogICAgcHJpdmF0ZV9zbW9rZV9vazogYm9vbAoKCmRlZiBvcGVuX3Blcm1pdHRlZCgqLCBob3N0X2Ns'
+        'b3NlZDogYm9vbCwgbWFudWFsX2Nsb3NlZDogYm9vbCwKICAgICAgICAgICAgICAgICAgIGFjdGl2YXRpb25fY29t'
+        'cGxldGU6IGJvb2wsIG1hbmlmZXN0OiBzdHIsIGVkZ2VfaW5zdGFuY2U6IHN0ciwKICAgICAgICAgICAgICAgICAg'
+        'IGN1cnJlbnRfc3RhcnQ6IHN0ciwgcHJvb2Y6IE9wdGlvbmFsW1JlYWRpbmVzc1Byb29mXSkgLT4gYm9vbDoKICAg'
+        'ICIiIkNvbnNlcnZhdGl2ZSBwdXJlIGdhdGUgZGVjaXNpb24gdW5kZXIgYWxyZWFkeSB2ZXJpZmllZCBob3N0IGF1'
+        'dGhvcml0eS4KCiAgICBVbmtub3duLCBwYXJ0aWFsIG9yIHN0YWxlIGV2aWRlbmNlIGNhbm5vdCBncmFudCByZWFk'
+        'aW5lc3MuIEFjdHVhbCBsaWZlY3ljbGUKICAgIGNvZGUgbXVzdCBhY3F1aXJlIGV4aXN0aW5nIG9wZXJhdGlvbiBs'
+        'b2NrcywgaW5kZXBlbmRlbnRseSBiaW5kIHNpZ25hdHVyZSwKICAgIGpvdXJuYWwsIGVkZ2UgcHJvY2Vzcy9zdGFy'
+        'dCBub25jZSwgc21va2UgcHJvb2YgYW5kIGF0b21pYyBnYXRlIG11dGF0aW9uLiBUaGlzCiAgICBwcmVkaWNhdGUg'
+        'aXMgbm90IGl0c2VsZiBhdXRoZW50aWNhdGlvbiBvciBhdXRob3JpdHkgdG8gd3JpdGUgUkVBRFkuCiAgICAiIiIK'
+        'ICAgIGlmIChob3N0X2Nsb3NlZCBpcyBub3QgRmFsc2Ugb3IgbWFudWFsX2Nsb3NlZCBpcyBub3QgRmFsc2UKICAg'
+        'ICAgICAgICAgb3IgYWN0aXZhdGlvbl9jb21wbGV0ZSBpcyBub3QgVHJ1ZSBvciB0eXBlKHByb29mKSBpcyBub3Qg'
+        'UmVhZGluZXNzUHJvb2YpOgogICAgICAgIHJldHVybiBGYWxzZQogICAgaWYgbm90IGFsbCh0eXBlKHZhbHVlKSBp'
+        'cyBzdHIgYW5kIHBhdHRlcm4uZnVsbG1hdGNoKHZhbHVlKSBmb3IgdmFsdWUsIHBhdHRlcm4gaW4gKAogICAgICAg'
+        'IChtYW5pZmVzdCwgSEVYNjQpLCAoZWRnZV9pbnN0YW5jZSwgSEVYNjQpLCAoY3VycmVudF9zdGFydCwgSEVYMzIp'
+        'LAogICAgKSk6CiAgICAgICAgcmV0dXJuIEZhbHNlCiAgICByZXR1cm4gKHByb29mLnByaXZhdGVfc21va2Vfb2sg'
+        'aXMgVHJ1ZSBhbmQgdHlwZShwcm9vZi5tYW5pZmVzdCkgaXMgc3RyCiAgICAgICAgICAgIGFuZCB0eXBlKHByb29m'
+        'LmVkZ2VfaW5zdGFuY2UpIGlzIHN0ciBhbmQgdHlwZShwcm9vZi5zdGFydCkgaXMgc3RyCiAgICAgICAgICAgIGFu'
+        'ZCBwcm9vZi5tYW5pZmVzdCA9PSBtYW5pZmVzdCBhbmQgcHJvb2YuZWRnZV9pbnN0YW5jZSA9PSBlZGdlX2luc3Rh'
+        'bmNlCiAgICAgICAgICAgIGFuZCBwcm9vZi5zdGFydCA9PSBjdXJyZW50X3N0YXJ0KQo='
     ),
     'deploy/site-edge/maintenance.html': (
         'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9InJ1Ij4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0idXRmLTgiPgog'
@@ -11574,6 +11589,110 @@ class SignedSiteEdgeHandoff:
         smoke_https(self.config,self.deps)
         require(self.outer_if_present(receipt,context) is None,'outer unexpectedly reappeared during rollback')
         return identity
+
+def start_active_site_edge(config,deps,edge,handler):
+    intent=edge['intent'];actual=handler.outer_if_present(intent,edge)
+    require(actual is not None,'active site edge exact owner missing')
+    if not actual['State']['Running']:
+        # This precise signed standalone edge is expected to survive restarts.
+        # Starting it cannot publish READY: its startup always clears the nonce.
+        handler.docker('container','start',actual['Id'])
+        actual=handler.outer_if_present(intent,edge)
+    require(actual is not None and actual['Id']==intent['edge_container'] and actual['State']['Running'] is True,
+            'active site edge exact public owner unavailable')
+    return actual
+
+
+def close_active_site_edge(config,deps,*,lock_fds=None):
+    """Signed host-only fail-closed barrier before an application stop.
+
+    Never stop/remove the edge. Closing is safe/idempotent even during rollback;
+    it cannot authorize a storage mutation or reopen admission. A failed gate
+    prevents the ordinary stop path from proceeding.
+    """
+    edge=qualified_active_site_edge(config,deps=deps)
+    if edge is None: return False
+    if lock_fds is not None: verify_ssd_rollback_locks(lock_fds)
+    handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
+    actual=start_active_site_edge(config,deps,edge,handler)
+    handler.close_outer_and_probe(edge['intent'],edge,actual)
+    return True
+
+
+def require_site_edge_host_idle(lock_fds):
+    verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation()
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(),BASE_DIR/'status'/'archiving.json',site_edge_pending_path(),
+    )), 'site edge host maintenance remains active')
+    path=BASE_DIR/'status'/'current.json'
+    if os.path.lexists(path):
+        status=read_json_root(path,0o640,GID,4096,(1,2))
+        require(status.get('format')==STATUS_FORMAT and (status.get('status')=='STOP'
+                or (status.get('status'),status.get('phase'))==('INSTALLED','COMPLETE')),
+                'site edge current update is not terminal')
+
+
+def site_edge_verify_public_after_open(config,deps,edge):
+    binding=edge['intent']['enrollment']['legacy_ingress']['bindings']['443/tcp'][0]
+    bind=ipaddress.IPv4Address(binding['HostIp']);address='127.0.0.1' if bind.is_unspecified else str(bind)
+    status=deps.smoke_get('https://'+address+':'+binding['HostPort']+'/',config['public_host'])
+    require(status==200,'site edge public endpoint did not resume')
+
+
+def open_active_site_edge(config,deps,lock_fds):
+    """Open the host READY gate only for exact signed, healthy current boot.
+
+    Manual closure is independent at the outer request gate; the host never
+    resets it when opening READY. The generation/nonce record is ephemeral.
+    """
+    edge=qualified_active_site_edge(config,deps=deps)
+    if edge is None: return False
+    require_site_edge_host_idle(lock_fds)
+    installed,payload=read_installed_lock()
+    require(edge['installed']==installed and verify_local_deployment(config,deps,load_public_key())==(installed,payload),
+            'site edge installed authority differs from active application')
+    manifest=installed['manifest_sha256'];intent=edge['intent'];handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
+    actual=start_active_site_edge(config,deps,edge,handler);identity=actual['Id']
+    start=handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')
+    require(re.fullmatch(r'[0-9a-f]{32}',start),'invalid active site edge boot nonce')
+    project,runtime_hash=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+    require(project==intent['enrollment']['project'],'site edge active app project changed')
+    proof=qualify_upload_runtime(config,deps,installed,project)
+    require(proof['manifest_sha256']==manifest and proof['runtime_sha256']==runtime_hash,
+            'site edge application health differs from generation')
+    verify_database_migrations(config,deps,installed)
+    site_edge_private_probe(edge['private'],config['public_host'])
+    require(qualify_upload_runtime(config,deps,installed,project)==proof
+            and read_installed_lock()==(installed,payload)
+            and qualified_active_site_edge(config,deps=deps)==edge,
+            'site edge signed application authority changed during health check')
+    require_site_edge_host_idle(lock_fds)
+    require(handler.outer_if_present(intent,edge)['Id']==identity
+            and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
+            'site edge active boot changed during private smoke')
+    marker=start+' '+manifest
+    try:
+        # Reading the existing positive record avoids rewriting at every timer
+        # tick; a missing/invalid record is not an open permission.
+        observed=handler.docker('exec',identity,'cat','/run/homecloud-site-edge/READY')
+    except (Refusal,OSError,subprocess.SubprocessError): observed=''
+    try:
+        if observed != marker:
+            handler.docker('exec',identity,'/bin/sh','/edge-control.sh','open',start,manifest)
+        require(handler.docker('exec',identity,'cat','/run/homecloud-site-edge/READY')==marker
+                and handler.outer_if_present(intent,edge)['Id']==identity
+                and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
+                'site edge READY generation or boot differs')
+        site_edge_verify_public_after_open(config,deps,edge)
+        require_site_edge_host_idle(lock_fds)
+    except (Refusal,OSError,subprocess.SubprocessError):
+        # If the boot already changed, its independent startup closes READY.
+        # Never pass a fresh unverified nonce in a failed readiness operation.
+        try: handler.docker('exec',identity,'/bin/sh','/edge-control.sh','close',start)
+        except (Refusal,OSError,subprocess.SubprocessError): pass
+        raise
+    return True
+
 
 def request_site_edge_rollback(lock_fds, receipt, operations):
     """Record rollback including exactly re-observed, previously uncertain IDs."""

@@ -180,7 +180,7 @@ valid_nonce "$nonce"
 printf '%s\n' "$nonce" > "$state/START"
 exec /usr/sbin/nginx -g 'daemon off;'
 '''
-    control = common + r'''test "$#" = 2
+    control = common + r'''test "$#" -ge 2
 operation=$1
 expected=$2
 valid_nonce "$expected"
@@ -189,10 +189,15 @@ test "$(stat -c '%u:%g:%a' "$state/START")" = '0:0:600'
 test "$(cat "$state/START")" = "$expected"
 case "$operation" in
     close)
+        test "$#" = 2
         rm -f -- "$state/READY"
         test ! -e "$state/READY" && test ! -L "$state/READY"
         ;;
     open)
+        test "$#" = 3
+        generation=$3
+        test "${#generation}" = 64
+        case "$generation" in *[!0-9a-f]*) exit 1;; esac
         if test -e "$state/READY" || test -L "$state/READY"; then
             test -f "$state/READY" && test ! -L "$state/READY"
             test "$(stat -c '%u:%g:%a' "$state/READY")" = '0:0:644'
@@ -200,7 +205,7 @@ case "$operation" in
         umask 077
         temporary=$(mktemp "$state/.READY-XXXXXX")
         trap 'rm -f -- "$temporary"' EXIT
-        printf '%s\n' "$expected" > "$temporary"
+        printf '%s %s\n' "$expected" "$generation" > "$temporary"
         chmod 644 "$temporary"
         mv -f -- "$temporary" "$state/READY"
         ;;
