@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { Writable } from "node:stream";
 import { isAbsolute } from "node:path";
-// Only internal metadata transport and process lifetime contract, no routes,
-// driver registration or streaming body support in this isolated slice.
+// Internal process lifetime contract. No route or driver registration.
 export type AppendWorkerAction = "stage" | "inspect" | "link" | "reconcile";
 export interface AppendWorkerClaim {
   readonly claimId: string;
@@ -18,6 +18,18 @@ export interface AppendChildSpec {
   readonly file: string;
   readonly args: readonly string[];
   readonly input?: Buffer;
+}
+export interface AppendChildStream {
+  readonly body: AsyncIterable<Buffer>;
+  readonly bytes: number;
+  readonly idleMs: number;
+  readonly signal: AbortSignal;
+}
+function fingerprint(claim: AppendWorkerClaim): string {
+  return createHash("sha256").update(JSON.stringify(claim)).digest("hex");
+}
+function writeOnce(w: Writable, b: Buffer): Promise<void> {
+  return new Promise((ok, no) => w.write(b, (err) => (err ? no(err) : ok())));
 }
 export interface ReapedAppendChild {
   readonly claim: AppendWorkerClaim;
@@ -102,18 +114,47 @@ export class NfsAppendChildSupervisor {
     return this.#generationId;
   }
   readonly #active = new Set<string>();
-  readonly #spentClaims = new Set<string>();
+  // null while spent but not yet observed closed. Keep only a fixed-size
+  // binding after close, never file bytes or an unbounded receipt journal.
+  readonly #spentClaims = new Map<string, string | null>();
   readonly #highWater = new Map<string, bigint>();
   // Bound memory without forgetting spent receipts. A future host must
   // drain/retire this generation before the bound, never evict a live fence.
   readonly #maxClaims = 100_000;
+  // Preclaim socket slots conservatively reserve generation capacity too.
+  // Never evict a spent claim to accept a new write when a generation is full.
+  hasCapacity(reserved: number): boolean {
+    return (
+      Number.isInteger(reserved) &&
+      reserved >= 0 &&
+      this.#spentClaims.size + reserved < this.#maxClaims
+    );
+  }
   hasActive(operationId: string): boolean {
     return this.#active.has(operationId);
+  }
+  lostAfterClose(input: AppendWorkerClaim): ReapedAppendChild {
+    const claim = parseAppendWorkerClaim(input);
+    if (
+      claim.generationId !== this.generationId ||
+      this.#spentClaims.get(claim.claimId) !== fingerprint(claim)
+    )
+      invalid();
+    // Existing actual-close tombstone can release the exact claim to
+    // *uncertain* only. It never substitutes a positive worker result.
+    return witness({
+      claim,
+      exitCode: null,
+      signal: null,
+      failure: "io",
+      stdout: "",
+    });
   }
   async run(
     input: AppendWorkerClaim,
     spec: AppendChildSpec,
     timeoutMs: number,
+    stream?: AppendChildStream,
   ): Promise<ReapedAppendChild> {
     const claim = parseAppendWorkerClaim(input);
     if (
@@ -123,6 +164,13 @@ export class NfsAppendChildSupervisor {
       (this.#highWater.get(claim.operationId) ?? 0n) >=
         BigInt(claim.revision) ||
       this.#spentClaims.size >= this.#maxClaims ||
+      (stream !== undefined &&
+        (!Number.isSafeInteger(stream.bytes) ||
+          stream.bytes < 0 ||
+          !Number.isInteger(stream.idleMs) ||
+          stream.idleMs < 1 ||
+          stream.idleMs > timeoutMs ||
+          stream.signal.aborted)) ||
       !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 1 ||
       timeoutMs > 300_000 ||
@@ -138,7 +186,7 @@ export class NfsAppendChildSupervisor {
       invalid();
     // Claimed in the durable repository BEFORE entering here. No elapsed time
     // alone clears this in-memory slot, nor produces a reaped witness.
-    this.#spentClaims.add(claim.claimId);
+    this.#spentClaims.set(claim.claimId, null);
     this.#highWater.set(claim.operationId, BigInt(claim.revision));
     this.#active.add(claim.operationId);
     let child: ChildProcessWithoutNullStreams;
@@ -152,19 +200,22 @@ export class NfsAppendChildSupervisor {
       // A synchronous spawn setup failure creates no accessible child. The
       // caller receives lost outcome; never treat it as successful operation.
       this.#active.delete(claim.operationId);
-      return witness({
-        claim,
-        exitCode: null,
-        signal: null,
-        failure: "spawn",
-        stdout: "",
-      });
+      return invalid(); // No observed close: no witness or collectible tombstone.
     }
     return new Promise((resolve) => {
       let failure: ReapedAppendChild["failure"] = null;
       const chunks: Buffer[] = [];
       let bytes = 0;
+      let completeInput = !stream,
+        closed = false;
+      let idle: ReturnType<typeof setTimeout> | undefined;
+      const resetIdle = () => {
+        clearTimeout(idle);
+        if (stream) idle = setTimeout(() => fail("timeout"), stream.idleMs);
+      };
+      const abort = () => fail("io");
       function fail(reason: NonNullable<ReapedAppendChild["failure"]>) {
+        if (closed) return;
         if (!failure) failure = reason;
         try {
           child.kill("SIGKILL");
@@ -193,7 +244,12 @@ export class NfsAppendChildSupervisor {
         // Node close is emitted after process exit (or failed spawn) AND
         // stdio closes; a killed but uninterruptible NFS child never produces
         // this witness early. Its durable claim and slot remain occupied.
+        closed = true;
         clearTimeout(timer);
+        clearTimeout(idle);
+        stream?.signal.removeEventListener("abort", abort);
+        if (!completeInput && !failure) failure = "io";
+        this.#spentClaims.set(claim.claimId, fingerprint(claim));
         this.#active.delete(claim.operationId);
         resolve(
           witness({
@@ -208,7 +264,44 @@ export class NfsAppendChildSupervisor {
           }),
         );
       });
-      child.stdin.end(spec.input);
+      if (!stream) {
+        child.stdin.end(spec.input);
+        return;
+      }
+      stream.signal.addEventListener("abort", abort, { once: true });
+      if (stream.signal.aborted) {
+        abort();
+        return;
+      }
+      resetIdle();
+      // One in-flight write, at most one bounded input view. A blocked kernel
+      // process may outlive kill; neither timer nor aborted socket frees slot.
+      void (async () => {
+        try {
+          if (spec.input) await writeOnce(child.stdin, spec.input);
+          let sent = 0;
+          for await (const part of stream.body) {
+            if (failure || closed) return;
+            if (
+              !Buffer.isBuffer(part) ||
+              !part.length ||
+              part.length > 2 * 1024 * 1024 ||
+              part.length > stream.bytes - sent
+            )
+              throw Error();
+            await writeOnce(child.stdin, part);
+            sent += part.length;
+            resetIdle();
+          }
+          if (failure || closed) return;
+          if (sent !== stream.bytes) throw Error();
+          completeInput = true;
+          clearTimeout(idle);
+          child.stdin.end();
+        } catch {
+          fail("io");
+        }
+      })();
     });
   }
 }
