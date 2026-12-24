@@ -107,6 +107,9 @@ class MaintenanceContractTest(unittest.TestCase):
 
     def test_per_start_gate_scripts_require_ephemeral_root_owned_state_and_nonce(self):
         startup, control = self.contract.render_edge_boot_scripts()
+        main = self.contract.render_edge_main_config()
+        self.assertIn('pid /run/homecloud-site-edge/nginx.pid;', main)
+        self.assertNotIn('/var/run/', main)
         for script in (startup, control):
             self.assertIn('stat -f -c %T "$state"',script)
             self.assertIn('0:0:755',script)

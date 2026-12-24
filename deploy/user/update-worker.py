@@ -10128,58 +10128,65 @@ SITE_EDGE_EMBEDDED_B64 = {
         'ICAgICAnbGlzdGVuIDEyNy4wLjAuMTo0NDMgc3NsO1xuICBsaXN0ZW4gdW5peDonICsgUFJJVkFURV9JTkdSRVNT'
         'X1NPQ0tFVCArICc7XG4nCiAgICAgICAgICAgICAgICAgICAgICAgICAgJyAgc2V0X3JlYWxfaXBfZnJvbSB1bml4'
         'OjtcbiAgcmVhbF9pcF9oZWFkZXIgWC1Gb3J3YXJkZWQtRm9yO1xuICByZWFsX2lwX3JlY3Vyc2l2ZSBvZmY7JykK'
-        'ICAgIHJldHVybiBtYXBzLCBvdXRlciwgaW5uZXIKCgpkZWYgcmVuZGVyX2VkZ2VfYm9vdF9zY3JpcHRzKCk6CiAg'
-        'ICAiIiJGaXhlZCByb290LW9ubHkgc2NyaXB0cyBmb3IgdGhlIGV4YWN0IHN0YW5kYWxvbmUgZWRnZSBjb250YWlu'
-        'ZXIuCgogICAgUkVBRFkgaXMgZGVsaWJlcmF0ZWx5IGVwaGVtZXJhbCBpbiByb290LW93bmVkIHRtcGZzLiBFdmVu'
-        'IHRoZSBzYW1lIERvY2tlcgogICAgY29udGFpbmVyIElEIG5lZWRzIGEgZnJlc2ggc3RhcnQgbm9uY2UgYWZ0ZXIg'
-        'YSByZXN0YXJ0LiBUaGUgaG9zdCBjaGVja3MKICAgIHNpZ25lZCBnZW5lcmF0aW9uLCBleGFjdCBvd25lcnNoaXAs'
-        'IGFjdHVhbCBoZWFsdGggYW5kIGJvdGggbWFpbnRlbmFuY2UKICAgIGNhdXNlcyBiZWZvcmUgY2FsbGluZyB0aGUg'
-        'Z2F0ZSBzY3JpcHQ7IG5vbmNlIGNoZWNraW5nIGluc2lkZSB0aGUgY29udGFpbmVyCiAgICBjbG9zZXMgdGhlIGhv'
-        'c3QtY2hlY2svZXhlYyByYWNlLiBUaGlzIGlzIG5vdCBhbiBhcHAvYWRtaW4gY29tbWFuZCBpbnRlcmZhY2UuCiAg'
-        'ICAiIiIKICAgIGNvbW1vbiA9IHInJycjIS9iaW4vc2gKc2V0IC1ldQpzdGF0ZT0vcnVuL2hvbWVjbG91ZC1zaXRl'
-        'LWVkZ2UKdGVzdCAiJChpZCAtdSkiID0gMAp0ZXN0IC1kICIkc3RhdGUiICYmIHRlc3QgISAtTCAiJHN0YXRlIgp0'
-        'ZXN0ICIkKHN0YXQgLWMgJyV1OiVnOiVhJyAiJHN0YXRlIikiID0gJzA6MDo3NTUnCnRlc3QgIiQoc3RhdCAtZiAt'
-        'YyAlVCAiJHN0YXRlIikiID0gdG1wZnMKdmFsaWRfbm9uY2UoKSB7CiAgICB0ZXN0ICIkeyMxfSIgPSAzMiB8fCBy'
-        'ZXR1cm4gMQogICAgY2FzZSAiJDEiIGluICpbITAtOWEtZl0qKSByZXR1cm4gMTs7IGVzYWMKfQonJycKICAgIHN0'
-        'YXJ0dXAgPSBjb21tb24gKyByJycndW1hc2sgMDc3CnJtIC1mIC0tICIkc3RhdGUvUkVBRFkiICIkc3RhdGUvU1RB'
-        'UlQiCm5vbmNlPSQob2QgLUFuIC1OMTYgLXR4MSAvZGV2L3VyYW5kb20gfCB0ciAtZCAnIFxuJykKdmFsaWRfbm9u'
-        'Y2UgIiRub25jZSIKcHJpbnRmICclc1xuJyAiJG5vbmNlIiA+ICIkc3RhdGUvU1RBUlQiCmV4ZWMgL3Vzci9zYmlu'
-        'L25naW54IC1nICdkYWVtb24gb2ZmOycKJycnCiAgICBjb250cm9sID0gY29tbW9uICsgcicnJ3Rlc3QgIiQjIiA9'
-        'IDIKb3BlcmF0aW9uPSQxCmV4cGVjdGVkPSQyCnZhbGlkX25vbmNlICIkZXhwZWN0ZWQiCnRlc3QgLWYgIiRzdGF0'
-        'ZS9TVEFSVCIgJiYgdGVzdCAhIC1MICIkc3RhdGUvU1RBUlQiCnRlc3QgIiQoc3RhdCAtYyAnJXU6JWc6JWEnICIk'
-        'c3RhdGUvU1RBUlQiKSIgPSAnMDowOjYwMCcKdGVzdCAiJChjYXQgIiRzdGF0ZS9TVEFSVCIpIiA9ICIkZXhwZWN0'
-        'ZWQiCmNhc2UgIiRvcGVyYXRpb24iIGluCiAgICBjbG9zZSkKICAgICAgICBybSAtZiAtLSAiJHN0YXRlL1JFQURZ'
-        'IgogICAgICAgIHRlc3QgISAtZSAiJHN0YXRlL1JFQURZIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9SRUFEWSIKICAg'
-        'ICAgICA7OwogICAgb3BlbikKICAgICAgICBpZiB0ZXN0IC1lICIkc3RhdGUvUkVBRFkiIHx8IHRlc3QgLUwgIiRz'
-        'dGF0ZS9SRUFEWSI7IHRoZW4KICAgICAgICAgICAgdGVzdCAtZiAiJHN0YXRlL1JFQURZIiAmJiB0ZXN0ICEgLUwg'
-        'IiRzdGF0ZS9SRUFEWSIKICAgICAgICAgICAgdGVzdCAiJChzdGF0IC1jICcldTolZzolYScgIiRzdGF0ZS9SRUFE'
-        'WSIpIiA9ICcwOjA6NjQ0JwogICAgICAgIGZpCiAgICAgICAgdW1hc2sgMDc3CiAgICAgICAgdGVtcG9yYXJ5PSQo'
-        'bWt0ZW1wICIkc3RhdGUvLlJFQURZLVhYWFhYWCIpCiAgICAgICAgdHJhcCAncm0gLWYgLS0gIiR0ZW1wb3Jhcnki'
-        'JyBFWElUCiAgICAgICAgcHJpbnRmICclc1xuJyAiJGV4cGVjdGVkIiA+ICIkdGVtcG9yYXJ5IgogICAgICAgIGNo'
-        'bW9kIDY0NCAiJHRlbXBvcmFyeSIKICAgICAgICBtdiAtZiAtLSAiJHRlbXBvcmFyeSIgIiRzdGF0ZS9SRUFEWSIK'
-        'ICAgICAgICA7OwogICAgKikgZXhpdCAxOzsKZXNhYwonJycKICAgIHJldHVybiBzdGFydHVwLCBjb250cm9sCgoK'
-        'QGRhdGFjbGFzcyhmcm96ZW49VHJ1ZSkKY2xhc3MgUmVhZGluZXNzUHJvb2Y6CiAgICBtYW5pZmVzdDogc3RyCiAg'
-        'ICBlZGdlX2luc3RhbmNlOiBzdHIKICAgIHN0YXJ0OiBzdHIKICAgIHByaXZhdGVfc21va2Vfb2s6IGJvb2wKCgpk'
-        'ZWYgb3Blbl9wZXJtaXR0ZWQoKiwgaG9zdF9jbG9zZWQ6IGJvb2wsIG1hbnVhbF9jbG9zZWQ6IGJvb2wsCiAgICAg'
-        'ICAgICAgICAgICAgICBhY3RpdmF0aW9uX2NvbXBsZXRlOiBib29sLCBtYW5pZmVzdDogc3RyLCBlZGdlX2luc3Rh'
-        'bmNlOiBzdHIsCiAgICAgICAgICAgICAgICAgICBjdXJyZW50X3N0YXJ0OiBzdHIsIHByb29mOiBPcHRpb25hbFtS'
-        'ZWFkaW5lc3NQcm9vZl0pIC0+IGJvb2w6CiAgICAiIiJDb25zZXJ2YXRpdmUgcHVyZSBnYXRlIGRlY2lzaW9uIHVu'
-        'ZGVyIGFscmVhZHkgdmVyaWZpZWQgaG9zdCBhdXRob3JpdHkuCgogICAgVW5rbm93biwgcGFydGlhbCBvciBzdGFs'
-        'ZSBldmlkZW5jZSBjYW5ub3QgZ3JhbnQgcmVhZGluZXNzLiBBY3R1YWwgbGlmZWN5Y2xlCiAgICBjb2RlIG11c3Qg'
-        'YWNxdWlyZSBleGlzdGluZyBvcGVyYXRpb24gbG9ja3MsIGluZGVwZW5kZW50bHkgYmluZCBzaWduYXR1cmUsCiAg'
-        'ICBqb3VybmFsLCBlZGdlIHByb2Nlc3Mvc3RhcnQgbm9uY2UsIHNtb2tlIHByb29mIGFuZCBhdG9taWMgZ2F0ZSBt'
-        'dXRhdGlvbi4gVGhpcwogICAgcHJlZGljYXRlIGlzIG5vdCBpdHNlbGYgYXV0aGVudGljYXRpb24gb3IgYXV0aG9y'
-        'aXR5IHRvIHdyaXRlIFJFQURZLgogICAgIiIiCiAgICBpZiAoaG9zdF9jbG9zZWQgaXMgbm90IEZhbHNlIG9yIG1h'
-        'bnVhbF9jbG9zZWQgaXMgbm90IEZhbHNlCiAgICAgICAgICAgIG9yIGFjdGl2YXRpb25fY29tcGxldGUgaXMgbm90'
-        'IFRydWUgb3IgdHlwZShwcm9vZikgaXMgbm90IFJlYWRpbmVzc1Byb29mKToKICAgICAgICByZXR1cm4gRmFsc2UK'
-        'ICAgIGlmIG5vdCBhbGwodHlwZSh2YWx1ZSkgaXMgc3RyIGFuZCBwYXR0ZXJuLmZ1bGxtYXRjaCh2YWx1ZSkgZm9y'
-        'IHZhbHVlLCBwYXR0ZXJuIGluICgKICAgICAgICAobWFuaWZlc3QsIEhFWDY0KSwgKGVkZ2VfaW5zdGFuY2UsIEhF'
-        'WDY0KSwgKGN1cnJlbnRfc3RhcnQsIEhFWDMyKSwKICAgICkpOgogICAgICAgIHJldHVybiBGYWxzZQogICAgcmV0'
-        'dXJuIChwcm9vZi5wcml2YXRlX3Ntb2tlX29rIGlzIFRydWUgYW5kIHR5cGUocHJvb2YubWFuaWZlc3QpIGlzIHN0'
-        'cgogICAgICAgICAgICBhbmQgdHlwZShwcm9vZi5lZGdlX2luc3RhbmNlKSBpcyBzdHIgYW5kIHR5cGUocHJvb2Yu'
-        'c3RhcnQpIGlzIHN0cgogICAgICAgICAgICBhbmQgcHJvb2YubWFuaWZlc3QgPT0gbWFuaWZlc3QgYW5kIHByb29m'
-        'LmVkZ2VfaW5zdGFuY2UgPT0gZWRnZV9pbnN0YW5jZQogICAgICAgICAgICBhbmQgcHJvb2Yuc3RhcnQgPT0gY3Vy'
-        'cmVudF9zdGFydCkK'
+        'ICAgIHJldHVybiBtYXBzLCBvdXRlciwgaW5uZXIKCgpkZWYgcmVuZGVyX2VkZ2VfbWFpbl9jb25maWcoKToKICAg'
+        'ICIiIkV4cGxpY2l0IG1haW4gY29uZmlnIGF2b2lkcyBvdmVybGFwcGluZyAvdmFyL3J1buKGki9ydW4gdG1wZnMg'
+        'bW91bnRzLiIiIgogICAgcmV0dXJuICIiInVzZXIgbmdpbng7Cndvcmtlcl9wcm9jZXNzZXMgYXV0bzsKZXJyb3Jf'
+        'bG9nIHN0ZGVyciBub3RpY2U7CnBpZCAvcnVuL2hvbWVjbG91ZC1zaXRlLWVkZ2UvbmdpbngucGlkOwpldmVudHMg'
+        'eyB3b3JrZXJfY29ubmVjdGlvbnMgMTAyNDsgfQpodHRwIHsKICAgIGluY2x1ZGUgL2V0Yy9uZ2lueC9taW1lLnR5'
+        'cGVzOwogICAgZGVmYXVsdF90eXBlIGFwcGxpY2F0aW9uL29jdGV0LXN0cmVhbTsKICAgIGFjY2Vzc19sb2cgb2Zm'
+        'OwogICAgc2VuZGZpbGUgb247CiAgICBrZWVwYWxpdmVfdGltZW91dCA2NTsKICAgIGluY2x1ZGUgL2V0Yy9uZ2lu'
+        'eC9jb25mLmQvKi5jb25mOwp9CiIiIgoKCmRlZiByZW5kZXJfZWRnZV9ib290X3NjcmlwdHMoKToKICAgICIiIkZp'
+        'eGVkIHJvb3Qtb25seSBzY3JpcHRzIGZvciB0aGUgZXhhY3Qgc3RhbmRhbG9uZSBlZGdlIGNvbnRhaW5lci4KCiAg'
+        'ICBSRUFEWSBpcyBkZWxpYmVyYXRlbHkgZXBoZW1lcmFsIGluIHJvb3Qtb3duZWQgdG1wZnMuIEV2ZW4gdGhlIHNh'
+        'bWUgRG9ja2VyCiAgICBjb250YWluZXIgSUQgbmVlZHMgYSBmcmVzaCBzdGFydCBub25jZSBhZnRlciBhIHJlc3Rh'
+        'cnQuIFRoZSBob3N0IGNoZWNrcwogICAgc2lnbmVkIGdlbmVyYXRpb24sIGV4YWN0IG93bmVyc2hpcCwgYWN0dWFs'
+        'IGhlYWx0aCBhbmQgYm90aCBtYWludGVuYW5jZQogICAgY2F1c2VzIGJlZm9yZSBjYWxsaW5nIHRoZSBnYXRlIHNj'
+        'cmlwdDsgbm9uY2UgY2hlY2tpbmcgaW5zaWRlIHRoZSBjb250YWluZXIKICAgIGNsb3NlcyB0aGUgaG9zdC1jaGVj'
+        'ay9leGVjIHJhY2UuIFRoaXMgaXMgbm90IGFuIGFwcC9hZG1pbiBjb21tYW5kIGludGVyZmFjZS4KICAgICIiIgog'
+        'ICAgY29tbW9uID0gcicnJyMhL2Jpbi9zaApzZXQgLWV1CnN0YXRlPS9ydW4vaG9tZWNsb3VkLXNpdGUtZWRnZQp0'
+        'ZXN0ICIkKGlkIC11KSIgPSAwCnRlc3QgLWQgIiRzdGF0ZSIgJiYgdGVzdCAhIC1MICIkc3RhdGUiCnRlc3QgIiQo'
+        'c3RhdCAtYyAnJXU6JWc6JWEnICIkc3RhdGUiKSIgPSAnMDowOjc1NScKdGVzdCAiJChzdGF0IC1mIC1jICVUICIk'
+        'c3RhdGUiKSIgPSB0bXBmcwp2YWxpZF9ub25jZSgpIHsKICAgIHRlc3QgIiR7IzF9IiA9IDMyIHx8IHJldHVybiAx'
+        'CiAgICBjYXNlICIkMSIgaW4gKlshMC05YS1mXSopIHJldHVybiAxOzsgZXNhYwp9CicnJwogICAgc3RhcnR1cCA9'
+        'IGNvbW1vbiArIHInJyd1bWFzayAwNzcKcm0gLWYgLS0gIiRzdGF0ZS9SRUFEWSIgIiRzdGF0ZS9TVEFSVCIKbm9u'
+        'Y2U9JChvZCAtQW4gLU4xNiAtdHgxIC9kZXYvdXJhbmRvbSB8IHRyIC1kICcgXG4nKQp2YWxpZF9ub25jZSAiJG5v'
+        'bmNlIgpwcmludGYgJyVzXG4nICIkbm9uY2UiID4gIiRzdGF0ZS9TVEFSVCIKZXhlYyAvdXNyL3NiaW4vbmdpbngg'
+        'LWcgJ2RhZW1vbiBvZmY7JwonJycKICAgIGNvbnRyb2wgPSBjb21tb24gKyByJycndGVzdCAiJCMiID0gMgpvcGVy'
+        'YXRpb249JDEKZXhwZWN0ZWQ9JDIKdmFsaWRfbm9uY2UgIiRleHBlY3RlZCIKdGVzdCAtZiAiJHN0YXRlL1NUQVJU'
+        'IiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9TVEFSVCIKdGVzdCAiJChzdGF0IC1jICcldTolZzolYScgIiRzdGF0ZS9T'
+        'VEFSVCIpIiA9ICcwOjA6NjAwJwp0ZXN0ICIkKGNhdCAiJHN0YXRlL1NUQVJUIikiID0gIiRleHBlY3RlZCIKY2Fz'
+        'ZSAiJG9wZXJhdGlvbiIgaW4KICAgIGNsb3NlKQogICAgICAgIHJtIC1mIC0tICIkc3RhdGUvUkVBRFkiCiAgICAg'
+        'ICAgdGVzdCAhIC1lICIkc3RhdGUvUkVBRFkiICYmIHRlc3QgISAtTCAiJHN0YXRlL1JFQURZIgogICAgICAgIDs7'
+        'CiAgICBvcGVuKQogICAgICAgIGlmIHRlc3QgLWUgIiRzdGF0ZS9SRUFEWSIgfHwgdGVzdCAtTCAiJHN0YXRlL1JF'
+        'QURZIjsgdGhlbgogICAgICAgICAgICB0ZXN0IC1mICIkc3RhdGUvUkVBRFkiICYmIHRlc3QgISAtTCAiJHN0YXRl'
+        'L1JFQURZIgogICAgICAgICAgICB0ZXN0ICIkKHN0YXQgLWMgJyV1OiVnOiVhJyAiJHN0YXRlL1JFQURZIikiID0g'
+        'JzA6MDo2NDQnCiAgICAgICAgZmkKICAgICAgICB1bWFzayAwNzcKICAgICAgICB0ZW1wb3Jhcnk9JChta3RlbXAg'
+        'IiRzdGF0ZS8uUkVBRFktWFhYWFhYIikKICAgICAgICB0cmFwICdybSAtZiAtLSAiJHRlbXBvcmFyeSInIEVYSVQK'
+        'ICAgICAgICBwcmludGYgJyVzXG4nICIkZXhwZWN0ZWQiID4gIiR0ZW1wb3JhcnkiCiAgICAgICAgY2htb2QgNjQ0'
+        'ICIkdGVtcG9yYXJ5IgogICAgICAgIG12IC1mIC0tICIkdGVtcG9yYXJ5IiAiJHN0YXRlL1JFQURZIgogICAgICAg'
+        'IDs7CiAgICAqKSBleGl0IDE7Owplc2FjCicnJwogICAgcmV0dXJuIHN0YXJ0dXAsIGNvbnRyb2wKCgpAZGF0YWNs'
+        'YXNzKGZyb3plbj1UcnVlKQpjbGFzcyBSZWFkaW5lc3NQcm9vZjoKICAgIG1hbmlmZXN0OiBzdHIKICAgIGVkZ2Vf'
+        'aW5zdGFuY2U6IHN0cgogICAgc3RhcnQ6IHN0cgogICAgcHJpdmF0ZV9zbW9rZV9vazogYm9vbAoKCmRlZiBvcGVu'
+        'X3Blcm1pdHRlZCgqLCBob3N0X2Nsb3NlZDogYm9vbCwgbWFudWFsX2Nsb3NlZDogYm9vbCwKICAgICAgICAgICAg'
+        'ICAgICAgIGFjdGl2YXRpb25fY29tcGxldGU6IGJvb2wsIG1hbmlmZXN0OiBzdHIsIGVkZ2VfaW5zdGFuY2U6IHN0'
+        'ciwKICAgICAgICAgICAgICAgICAgIGN1cnJlbnRfc3RhcnQ6IHN0ciwgcHJvb2Y6IE9wdGlvbmFsW1JlYWRpbmVz'
+        'c1Byb29mXSkgLT4gYm9vbDoKICAgICIiIkNvbnNlcnZhdGl2ZSBwdXJlIGdhdGUgZGVjaXNpb24gdW5kZXIgYWxy'
+        'ZWFkeSB2ZXJpZmllZCBob3N0IGF1dGhvcml0eS4KCiAgICBVbmtub3duLCBwYXJ0aWFsIG9yIHN0YWxlIGV2aWRl'
+        'bmNlIGNhbm5vdCBncmFudCByZWFkaW5lc3MuIEFjdHVhbCBsaWZlY3ljbGUKICAgIGNvZGUgbXVzdCBhY3F1aXJl'
+        'IGV4aXN0aW5nIG9wZXJhdGlvbiBsb2NrcywgaW5kZXBlbmRlbnRseSBiaW5kIHNpZ25hdHVyZSwKICAgIGpvdXJu'
+        'YWwsIGVkZ2UgcHJvY2Vzcy9zdGFydCBub25jZSwgc21va2UgcHJvb2YgYW5kIGF0b21pYyBnYXRlIG11dGF0aW9u'
+        'LiBUaGlzCiAgICBwcmVkaWNhdGUgaXMgbm90IGl0c2VsZiBhdXRoZW50aWNhdGlvbiBvciBhdXRob3JpdHkgdG8g'
+        'd3JpdGUgUkVBRFkuCiAgICAiIiIKICAgIGlmIChob3N0X2Nsb3NlZCBpcyBub3QgRmFsc2Ugb3IgbWFudWFsX2Ns'
+        'b3NlZCBpcyBub3QgRmFsc2UKICAgICAgICAgICAgb3IgYWN0aXZhdGlvbl9jb21wbGV0ZSBpcyBub3QgVHJ1ZSBv'
+        'ciB0eXBlKHByb29mKSBpcyBub3QgUmVhZGluZXNzUHJvb2YpOgogICAgICAgIHJldHVybiBGYWxzZQogICAgaWYg'
+        'bm90IGFsbCh0eXBlKHZhbHVlKSBpcyBzdHIgYW5kIHBhdHRlcm4uZnVsbG1hdGNoKHZhbHVlKSBmb3IgdmFsdWUs'
+        'IHBhdHRlcm4gaW4gKAogICAgICAgIChtYW5pZmVzdCwgSEVYNjQpLCAoZWRnZV9pbnN0YW5jZSwgSEVYNjQpLCAo'
+        'Y3VycmVudF9zdGFydCwgSEVYMzIpLAogICAgKSk6CiAgICAgICAgcmV0dXJuIEZhbHNlCiAgICByZXR1cm4gKHBy'
+        'b29mLnByaXZhdGVfc21va2Vfb2sgaXMgVHJ1ZSBhbmQgdHlwZShwcm9vZi5tYW5pZmVzdCkgaXMgc3RyCiAgICAg'
+        'ICAgICAgIGFuZCB0eXBlKHByb29mLmVkZ2VfaW5zdGFuY2UpIGlzIHN0ciBhbmQgdHlwZShwcm9vZi5zdGFydCkg'
+        'aXMgc3RyCiAgICAgICAgICAgIGFuZCBwcm9vZi5tYW5pZmVzdCA9PSBtYW5pZmVzdCBhbmQgcHJvb2YuZWRnZV9p'
+        'bnN0YW5jZSA9PSBlZGdlX2luc3RhbmNlCiAgICAgICAgICAgIGFuZCBwcm9vZi5zdGFydCA9PSBjdXJyZW50X3N0'
+        'YXJ0KQo='
     ),
     'deploy/site-edge/maintenance.html': (
         'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9InJ1Ij4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0idXRmLTgiPgog'
@@ -10372,7 +10379,7 @@ def materialize_site_edge_capsule(config, deps, lock_fds, proof):
             fsync_dir(capsules)
 
 
-SITE_EDGE_PROFILE_FILES = ('outer.conf','inner.conf.template','maps.conf','upgrade.conf',
+SITE_EDGE_PROFILE_FILES = ('outer-main.conf','outer.conf','inner.conf.template','maps.conf','upgrade.conf',
                            'startup.sh','control.sh','inner-overlay.yml')
 
 
@@ -10439,9 +10446,10 @@ def render_site_edge_profile_files(config, installed, proof, capsule, profile, s
                      'signed-site-edge-capsule', 'exec'), module.__dict__)
         maps, outer, inner = module.render_private_transport(legacy.decode('utf-8'))
         startup, control = module.render_edge_boot_scripts()
+        main_config = module.render_edge_main_config()
     finally:
         del sys.modules[name]
-    result = {'outer.conf':outer.replace('${PUBLIC_HOST}',host).encode(),
+    result = {'outer-main.conf':main_config.encode(), 'outer.conf':outer.replace('${PUBLIC_HOST}',host).encode(),
               'inner.conf.template':inner.encode(), 'maps.conf':maps.encode(),
               'upgrade.conf':upgrade, 'startup.sh':startup.encode(),
               'control.sh':control.encode(),
@@ -10468,6 +10476,16 @@ def verify_site_edge_profile_layout(directory, receipt):
     return receipt
 
 
+def site_edge_profile_path(proof):
+    identity=proof['manifest_sha256'];legacy=proof['legacy_ingress']['container_id']
+    require(all(type(value) is str and HASH.fullmatch(value) for value in (identity,legacy)),
+            'invalid site edge immutable profile identity')
+    # A rollback that recreates the legacy ingress gives it a new ID. Keep the
+    # old attempt profile; a later retry can prepare new exact evidence without
+    # overwriting it, while the signed content capsule stays manifest-scoped.
+    return CONFIG_PATH.parent/'site-edge'/'profiles'/(identity+'-'+legacy)
+
+
 def materialize_site_edge_profile(config, deps, lock_fds, proof):
     """Atomically prepare the exact private/outer config; never switch ports."""
     capsule=materialize_site_edge_capsule(config,deps,lock_fds,proof)
@@ -10478,7 +10496,7 @@ def materialize_site_edge_profile(config, deps, lock_fds, proof):
     root=CONFIG_PATH.parent/'site-edge'
     profiles=root/'profiles'
     ensure_site_edge_private_directory(profiles)
-    destination=profiles/proof['manifest_sha256']
+    destination=site_edge_profile_path(proof)
     # Validate signed input before creating the socket directory.
     site_edge_signed_legacy_file(config,installed,'deploy/ingress/default.conf.template')
     socket_directory,socket_identity=site_edge_socket_directory()
@@ -10630,11 +10648,12 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
 
 
 SITE_EDGE_FORWARD_TRANSITIONS = {
-    'ADMISSION_CLOSED':'LEGACY_STOP_INTENT',
-    'LEGACY_STOP_INTENT':'LEGACY_STOPPED',
-    'LEGACY_STOPPED':'EDGE_CREATE_INTENT',
+    # Create and verify the stopped outer while legacy still owns its ports.
+    'ADMISSION_CLOSED':'EDGE_CREATE_INTENT',
     'EDGE_CREATE_INTENT':'EDGE_CREATED',
-    'EDGE_CREATED':'EDGE_START_INTENT',
+    'EDGE_CREATED':'LEGACY_STOP_INTENT',
+    'LEGACY_STOP_INTENT':'LEGACY_STOPPED',
+    'LEGACY_STOPPED':'EDGE_START_INTENT',
     'EDGE_START_INTENT':'EDGE_CLOSED',
     'EDGE_CLOSED':'PRIVATE_START_INTENT',
     'PRIVATE_START_INTENT':'PRIVATE_READY',
@@ -10707,9 +10726,9 @@ def validate_site_edge_intent(receipt):
             and legacy['container_id'] not in (edge,private)
             and (private is None or edge is not None), 'invalid site edge observed container IDs')
     phase=receipt['phase']
-    if phase in ('ADMISSION_CLOSED','LEGACY_STOP_INTENT','LEGACY_STOPPED','EDGE_CREATE_INTENT'):
+    if phase in ('ADMISSION_CLOSED','EDGE_CREATE_INTENT'):
         require(not observed,'premature site edge ownership evidence')
-    elif phase in ('EDGE_CREATED','EDGE_START_INTENT','EDGE_CLOSED','PRIVATE_START_INTENT'):
+    elif phase in ('EDGE_CREATED','LEGACY_STOP_INTENT','LEGACY_STOPPED','EDGE_START_INTENT','EDGE_CLOSED','PRIVATE_START_INTENT'):
         require(edge is not None and private is None and restored is None,'invalid created edge evidence')
     elif phase == 'PRIVATE_READY':
         require(edge is not None and private is not None and restored is None,'invalid private ingress evidence')
@@ -10894,6 +10913,499 @@ def retire_site_edge_rollback(config,deps,lock_fds,receipt):
     fsync_dir(path.parent)
     return outcome
 
+
+
+
+def load_site_edge_handoff_profile(config,deps,lock_fds,receipt):
+    """Re-derive exact immutable profile under the owned pending transaction."""
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    proof=receipt['enrollment'];identity=proof['manifest_sha256']
+    installed,signed_bytes=read_installed_lock()
+    key=load_public_key()
+    require(installed.get('manifest_sha256') == identity
+            and verify_local_deployment(config,deps,key) == (installed,signed_bytes),
+            'site edge handoff signed generation changed')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    require(project == proof['project'] and runtime_hash == proof['runtime_sha256'],
+            'site edge handoff runtime authority changed')
+    require(site_edge_signed_ingress(installed,proof['legacy_ingress']['image_ref'],
+                                    proof['legacy_ingress']['image_id']) == proof['assets'],
+            'site edge handoff signed artifact changed')
+    root=CONFIG_PATH.parent/'site-edge'
+    capsule=root/'capsules'/identity;profile=site_edge_profile_path(proof)
+    verify_deployment_parents(profile)
+    verify_deployment_directory(profile,evidence=True)
+    raw=read_upload_config_bytes(profile/'profile.json',0o600,16384)
+    require(hashlib.sha256(raw).hexdigest() == receipt['profile_sha256'], 'site edge handoff profile receipt changed')
+    profile_receipt=json.loads(raw,object_pairs_hook=unique_upload_json)
+    require(type(profile_receipt) is dict and set(profile_receipt) == {
+        'format','manifest_sha256','enrollment','socket_identity','files'}
+        and profile_receipt['format'] == 'homecloud-site-edge-profile-v1'
+        and profile_receipt['manifest_sha256'] == identity and profile_receipt['enrollment'] == proof,
+        'site edge profile identity differs from enrollment')
+    private=root/'private-socket'
+    verify_deployment_parents(private);verify_deployment_directory(private)
+    info=private.lstat()
+    require(info.st_gid == ROOT_GID and stat.S_IMODE(info.st_mode) == 0o755
+            and profile_receipt['socket_identity'] == [info.st_dev,info.st_ino],
+            'site edge private socket identity changed')
+    files=render_site_edge_profile_files(config,installed,proof,capsule,profile,private)
+    require(profile_receipt['files'] == {name:hashlib.sha256(payload).hexdigest() for name,payload in files.items()},
+            'site edge profile not derivable from signed generation')
+    verify_site_edge_profile_layout(profile,profile_receipt)
+    return {'profile':profile,'capsule':capsule,'private':private,'profile_receipt':profile_receipt,
+            'installed':installed,'runtime':read_runtime_values(config),'signed_bytes':signed_bytes}
+
+
+SITE_EDGE_TMPFS = {
+    '/run/homecloud-site-edge':'rw,nosuid,nodev,noexec,size=1048576,mode=0755',
+    '/var/cache/nginx':'rw,nosuid,nodev,noexec,size=67108864,mode=0755',
+}
+SITE_EDGE_CAPABILITIES = ('CHOWN','DAC_OVERRIDE','SETUID','SETGID','NET_BIND_SERVICE')
+SITE_EDGE_MEMORY = 128 * MIB
+SITE_EDGE_PIDS = 128
+
+
+def site_edge_outer_plan(receipt,context):
+    """Fixed outer container contract; no Docker socket or app-network peer.
+
+    Call only after load_site_edge_handoff_profile, which rebinds the signed
+    generation and immutable profile. The outer private socket is read-only.
+    """
+    validate_site_edge_intent(receipt)
+    proof=receipt['enrollment'];legacy=proof['legacy_ingress']
+    profile=context['profile'];capsule=context['capsule'];runtime=context['runtime']
+    mount_pairs=(
+        (profile/'outer-main.conf','/etc/nginx/nginx.conf'),
+        (profile/'outer.conf','/etc/nginx/conf.d/default.conf'),
+        (profile/'maps.conf','/etc/nginx/conf.d/00-site-edge-maps.conf'),
+        (profile/'upgrade.conf','/etc/nginx/conf.d/upgrade.conf'),
+        (profile/'startup.sh','/edge-startup.sh'),
+        (profile/'control.sh','/edge-control.sh'),
+        (capsule/'maintenance.html','/usr/share/homecloud-site-edge/maintenance.html'),
+        (capsule/'maintenance.json','/usr/share/homecloud-site-edge/maintenance.json'),
+        (context['private'],'/run/homecloud-site-private'),
+        (runtime.get('TLS_CERT_DIR'),'/etc/nginx/tls'),
+        (runtime.get('ACME_WEBROOT_DIR'),'/var/www/acme'),
+    )
+    mounts=[]
+    for source,destination in mount_pairs:
+        require(isinstance(source,(str,Path)) and os.path.isabs(str(source))
+                and os.path.normpath(str(source)) == str(source)
+                and not any(ch in str(source) for ch in (',','\n','\r','\x00')),
+                'unsupported site edge bind path')
+        mounts.append({'source':str(source),'destination':destination,'readonly':True})
+    return {'name':site_edge_outer_name(proof['project']),'network':'bridge',
+            'labels':{SITE_EDGE_OPERATION_LABEL:receipt['operation'],
+                      'io.homecloud.site-edge.manifest':proof['manifest_sha256'],
+                      'io.homecloud.site-edge.profile':receipt['profile_sha256']},
+            'mounts':mounts,'bindings':legacy['bindings'],'reference':legacy['image_ref'],
+            'image_id':legacy['image_id'],'tmpfs':dict(SITE_EDGE_TMPFS)}
+
+
+def site_edge_outer_create_args(plan):
+    """Exactly the reviewed container profile, not a user-provided command."""
+    args=['create','--name',plan['name'],'--platform','linux/amd64','--network',plan['network'],
+          '--restart','unless-stopped','--read-only','--user','0:0','--cap-drop','ALL',
+          '--security-opt','no-new-privileges:true','--memory',str(SITE_EDGE_MEMORY),
+          '--pids-limit',str(SITE_EDGE_PIDS),'--log-driver','json-file','--log-opt','max-size=10m',
+          '--log-opt','max-file=3']
+    for capability in SITE_EDGE_CAPABILITIES:
+        args+=['--cap-add',capability]
+    for key,value in plan['labels'].items():
+        args+=['--label',key+'='+value]
+    for port,items in plan['bindings'].items():
+        require(len(items)==1,'invalid site edge publish profile')
+        item=items[0]
+        args+=['--publish',item['HostIp']+':'+item['HostPort']+':'+port]
+    for mount in plan['mounts']:
+        args+=['--mount','type=bind,src='+mount['source']+',dst='+mount['destination']+',readonly']
+    for target,options in plan['tmpfs'].items():
+        args+=['--tmpfs',target+':'+options]
+    return args+['--entrypoint','/bin/sh',plan['reference'],'/edge-startup.sh']
+
+
+def verify_site_edge_outer_inspection(plan, inspected, *, running):
+    """Prove ownership, read-only mounts, exact digest/ports and boot profile."""
+    require((running is None or type(running) is bool) and type(inspected) is dict,'invalid site edge container evidence')
+    config=inspected.get('Config');host=inspected.get('HostConfig');state=inspected.get('State')
+    require(all(type(item) is dict for item in (config,host,state)), 'incomplete site edge container evidence')
+    labels=config.get('Labels')
+    require(type(labels) is dict and all(labels.get(key)==value for key,value in plan['labels'].items())
+            and not any(key.startswith('com.docker.compose.') for key in labels)
+            and inspected.get('Name') == '/'+plan['name']
+            and type(inspected.get('Id')) is str and HASH.fullmatch(inspected['Id'])
+            and inspected.get('Image') == plan['image_id'] and config.get('Image') == plan['reference']
+            and config.get('Entrypoint') == ['/bin/sh'] and config.get('Cmd') == ['/edge-startup.sh']
+            and config.get('User') == '0:0', 'site edge container identity/profile differs')
+    def caps(values):
+        require(type(values) is list and all(type(value) is str for value in values),'invalid site edge capabilities')
+        return {value.removeprefix('CAP_') for value in values}
+    require(host.get('NetworkMode') == plan['network'] and host.get('ReadonlyRootfs') is True
+            and host.get('Privileged') is False and host.get('Memory') == SITE_EDGE_MEMORY
+            and host.get('PidsLimit') == SITE_EDGE_PIDS
+            and caps(host.get('CapDrop')) == {'ALL'} and caps(host.get('CapAdd')) == set(SITE_EDGE_CAPABILITIES)
+            and host.get('SecurityOpt') == ['no-new-privileges:true']
+            and host.get('RestartPolicy',{}).get('Name') == 'unless-stopped'
+            and (host.get('PortBindings') or {}) == plan['bindings'] and host.get('Tmpfs') == plan['tmpfs']
+            and host.get('LogConfig') == {'Type':'json-file','Config':{'max-size':'10m','max-file':'3'}},
+            'site edge Docker security/runtime profile differs')
+    expected={mount['destination']:{'source':mount['source'],'readonly':True} for mount in plan['mounts']}
+    actual={}
+    mounts=inspected.get('Mounts')
+    require(type(mounts) is list,'site edge bind mount inspection missing')
+    for mount in mounts:
+        require(type(mount) is dict and type(mount.get('Destination')) is str,'invalid site edge mount')
+        if mount.get('Type') == 'tmpfs' and mount['Destination'] in plan['tmpfs']:
+            continue
+        require(mount.get('Type') == 'bind' and mount['Destination'] not in actual,
+                'unexpected site edge mount')
+        actual[mount['Destination']]={'source':mount.get('Source'),'readonly':mount.get('RW') is False}
+    require(actual == expected,'site edge bind mount contract differs')
+    if running is None:
+        # Ownership alone is enough to stop this exact failed/restarting edge
+        # during rollback, never enough to grant readiness or bind proof.
+        return inspected['Id']
+    require(state.get('Paused') is False and state.get('Restarting') is False and state.get('Dead') is False,
+            'unqualified site edge container state')
+    if running:
+        require(state.get('Running') is True and state.get('Status') == 'running', 'site edge is not running')
+        network=inspected.get('NetworkSettings',{})
+        require(network.get('Ports') == plan['bindings'] and set(network.get('Networks',{})) == {plan['network']},
+                'site edge actual public port or network ownership differs')
+    else:
+        require(state.get('Running') is False and state.get('Status') in ('created','exited'),
+                'site edge is not stopped')
+    return inspected['Id']
+
+
+
+def site_edge_verify_private_compose(before, after, profile, private):
+    """Only the exact prepared ingress port/template/socket delta may apply."""
+    require(type(before) is dict and type(after) is dict
+            and {k:v for k,v in before.items() if k != 'services'} == {k:v for k,v in after.items() if k != 'services'}
+            and {k:v for k,v in before['services'].items() if k != 'ingress'} ==
+                {k:v for k,v in after['services'].items() if k != 'ingress'}, 'site edge private Compose resources changed')
+    original=before['services']['ingress']; candidate=after['services']['ingress']
+    require(not candidate.get('ports') and {k:v for k,v in original.items() if k not in ('ports','volumes')} ==
+            {k:v for k,v in candidate.items() if k not in ('ports','volumes')}, 'site edge private ingress settings changed')
+    old={item['target']:item for item in original['volumes']}
+    new={item['target']:item for item in candidate['volumes']}
+    target='/etc/nginx/templates/default.conf.template'; socket_target='/run/homecloud-site-private'
+    require(len(old)==len(original['volumes']) and len(new)==len(candidate['volumes'])
+            and target in old and socket_target not in old and set(new)==set(old)|{socket_target}
+            and all(new[key]==value for key,value in old.items() if key != target), 'site edge private mount set changed')
+    for key,source,readonly in ((target,profile/'inner.conf.template',True),(socket_target,private,False)):
+        mount=new[key]
+        require(set(mount) <= {'type','target','source','read_only','bind'}
+                and mount.get('type')=='bind' and mount.get('source')==str(source)
+                and mount.get('read_only',False) is readonly
+                and mount.get('bind')=={'create_host_path':False}, 'site edge private mount authority changed')
+    return candidate
+
+
+def site_edge_https_closed_probe(bindings, host, expected_sha):
+    """Local same-endpoint TLS probe; never trust a bare unrelated 503."""
+    import http.client
+    endpoint=bindings['443/tcp'][0]
+    address='127.0.0.1' if endpoint['HostIp']=='0.0.0.0' else endpoint['HostIp']
+    connection=http.client.HTTPSConnection(address,int(endpoint['HostPort']),timeout=3,
+                                           context=ssl._create_unverified_context())
+    try:
+        connection.request('GET','/',headers={'Host':host,'Accept':'text/html'})
+        response=connection.getresponse();body=response.read(65537)
+        require(response.status==503 and response.getheader('Retry-After')=='60'
+                and response.getheader('Cache-Control')=='no-store'
+                and (response.getheader('Content-Type') or '').startswith('text/html')
+                and hashlib.sha256(body).hexdigest()==expected_sha, 'site edge closed public smoke differs')
+    finally:
+        connection.close()
+
+
+def site_edge_private_probe(socket_directory,host):
+    """Direct host-only Unix probe; never install a public health bypass."""
+    import http.client
+    import socket
+    path=socket_directory/'ingress.sock'
+    info=path.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid==ROOT_UID,'unqualified site edge private socket')
+    class PrivateHTTP(http.client.HTTPConnection):
+        def connect(self):
+            self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout);self.sock.connect(str(path))
+    connection=PrivateHTTP(host,timeout=3)
+    try:
+        connection.request('GET','/',headers={'Host':host,'Accept':'text/html'})
+        response=connection.getresponse()
+        require(response.status==200,'site edge private application smoke differs')
+    finally:
+        connection.close()
+    require(os.path.samestat(info,path.lstat()),'site edge private probe socket changed')
+
+
+class SignedSiteEdgeHandoff:
+    """Operation adapter for the durable edge enrollment driver.
+
+    Intentionally not wired to archive or CLI. The forward boundary is CLOSED
+    PRIVATE_READY. This adapter does not publish an active app profile or open
+    READY. All mutating Docker commands are scoped to exact ingress/edge only.
+    """
+    def __init__(self,config,deps,lock_fds):
+        self.config=config;self.deps=deps;self.locks=lock_fds
+
+    def context(self,receipt):
+        return load_site_edge_handoff_profile(self.config,self.deps,self.locks,receipt)
+
+    def output(self,args,timeout=60):
+        return check_output(self.config,self.deps,args,timeout=timeout)
+
+    def docker(self,*args,timeout=60):
+        return self.output(docker_prefix(self.config)+list(args),timeout)
+
+    def inspect(self,identity):
+        require(type(identity) is str and HASH.fullmatch(identity),'unqualified site edge container ID')
+        value=json.loads(self.docker('container','inspect','--format','{{json .}}',identity),object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and value.get('Id')==identity,'site edge container identity changed')
+        return value
+
+    def legacy_command(self,context):
+        upload=read_upload_lifecycle_contract(self.config,context['installed'])
+        return compose_command(self.config,upload_receipt=upload)
+
+    def private_command(self,context):
+        legacy=self.legacy_command(context)
+        cmd=legacy+['-f',str(context['profile']/'inner-overlay.yml')]
+        before=json.loads(self.output(legacy+['config','--format','json']),object_pairs_hook=unique_upload_json)
+        after=json.loads(self.output(cmd+['config','--format','json']),object_pairs_hook=unique_upload_json)
+        candidate=site_edge_verify_private_compose(before,after,context['profile'],context['private'])
+        return cmd,candidate
+
+    def ingress_id(self,command):
+        value=self.output(command+['ps','--all','-q','ingress'])
+        require(not value or HASH.fullmatch(value),'ambiguous site edge ingress identity')
+        return value or None
+
+    def config_hash(self,command):
+        fields=self.output(command+['config','--hash','ingress']).split()
+        require(len(fields)==2 and fields[0]=='ingress' and HASH.fullmatch(fields[1]),'invalid site edge Compose hash')
+        return fields[1]
+
+    def check_ingress_owner(self,receipt,actual,config_hash):
+        proof=receipt['enrollment']; legacy=proof['legacy_ingress']
+        labels=actual.get('Config',{}).get('Labels',{})
+        require(type(labels) is dict and labels.get('com.docker.compose.project')==proof['project']
+                and labels.get('com.docker.compose.service')=='ingress'
+                and labels.get('com.docker.compose.config-hash')==config_hash
+                and labels.get('com.docker.compose.project.working_dir')==self.config['compose_project_dir']
+                and actual.get('Image')==legacy['image_id'] and actual.get('Config',{}).get('Image')==legacy['image_ref'],
+                'unowned site edge ingress container')
+
+    def legacy_observation(self,receipt,context,identity,*,running):
+        expected=receipt['enrollment']['legacy_ingress']
+        actual=self.inspect(identity);self.check_ingress_owner(receipt,actual,expected['config_hash'])
+        configured=actual['HostConfig'].get('PortBindings'); live=actual['NetworkSettings'].get('Ports')
+        require(configured==expected['bindings'],'legacy site edge ingress configured ports differ')
+        if running:
+            require(actual['State'].get('Running') is True and actual['State'].get('Status')=='running'
+                    and actual['State'].get('Health',{}).get('Status')=='healthy','legacy site edge ingress not healthy')
+            verify_site_edge_legacy_bindings(expected['bindings'],configured,live)
+        else:
+            require(actual['State'].get('Running') is False and actual['State'].get('Status') in ('created','exited')
+                    and not any(live.values() if type(live) is dict else ()), 'legacy site edge ingress not stopped')
+        return actual
+
+    def outer_if_present(self,receipt,context,*,ownership_only=False):
+        plan=site_edge_outer_plan(receipt,context)
+        results=[]
+        for selector in ('label='+SITE_EDGE_OPERATION_LABEL+'='+receipt['operation'],'name=^/'+plan['name']+'$'):
+            value=self.docker('ps','--all','--no-trunc','--filter',selector,'--format','{{.ID}}')
+            require(not value or HASH.fullmatch(value),'ambiguous reserved site edge owner')
+            results.append(value)
+        require(results[0]==results[1],'reserved site edge container not owned by operation')
+        if not results[0]: return None
+        actual=self.inspect(results[0]);running=actual['State'].get('Running')
+        identity=verify_site_edge_outer_inspection(plan,actual,running=None if ownership_only else running)
+        require(receipt['edge_container'] is None or receipt['edge_container']==identity,'site edge recorded owner changed')
+        return actual
+
+    def owned_edge_if_present(self,receipt):
+        # Discovery for rollback only: exact static ownership may be established
+        # even when the process failed or is restarting. Not a readiness proof.
+        actual=self.outer_if_present(receipt,self.context(receipt),ownership_only=True)
+        return actual['Id'] if actual else None
+
+    def prove_prepared(self,receipt):
+        context=self.context(receipt);old=receipt['enrollment']['legacy_ingress']['container_id']
+        require(self.ingress_id(self.legacy_command(context))==old,'legacy site edge owner changed')
+        self.legacy_observation(receipt,context,old,running=True)
+        require(self.outer_if_present(receipt,context) is None,'unexpected outer before create intent')
+        self.private_command(context)  # real Compose render before any stop
+        require(not list(context['private'].iterdir()),'private socket directory not vacant')
+        return True
+
+    def create_edge(self,receipt):
+        context=self.context(receipt);actual=self.outer_if_present(receipt,context)
+        if actual is None:
+            plan=site_edge_outer_plan(receipt,context)
+            identity=self.docker(*site_edge_outer_create_args(plan),timeout=120)
+            require(type(identity) is str and HASH.fullmatch(identity),'invalid created site edge identity')
+            actual=self.outer_if_present(receipt,context)
+            require(actual is not None and actual['Id']==identity,'created site edge owner differs')
+        require(actual['State']['Status']=='created' and actual['State']['Running'] is False,
+                'outer must be verified created and stopped before legacy stop')
+        return actual['Id']
+
+    def stop_legacy(self,receipt):
+        context=self.context(receipt);outer=self.outer_if_present(receipt,context)
+        require(outer is not None and outer['Id']==receipt['edge_container']
+                and outer['State']['Status']=='created' and outer['State']['Running'] is False,
+                'verified stopped outer missing before legacy stop')
+        old=receipt['enrollment']['legacy_ingress']['container_id']
+        require(self.ingress_id(self.legacy_command(context))==old,'legacy site edge owner changed')
+        state=self.inspect(old)['State']['Running']
+        require(type(state) is bool,'invalid legacy site edge state')
+        self.legacy_observation(receipt,context,old,running=state)
+        if state: self.docker('container','stop','--time','60',old,timeout=90)
+        self.legacy_observation(receipt,context,old,running=False)
+        return True
+
+    def close_outer_and_probe(self,receipt,context,actual):
+        require(actual['State']['Running'] is True,'outer not running for maintenance smoke')
+        identity=actual['Id']
+        deadline=time.monotonic()+15
+        while True:
+            try:
+                start=self.docker('exec',identity,'cat','/run/homecloud-site-edge/START')
+                require(re.fullmatch(r'[0-9a-f]{32}',start),'invalid outer start nonce')
+                break
+            except (Refusal,OSError,subprocess.SubprocessError):
+                require(time.monotonic()<deadline,'site edge start nonce unavailable')
+                require(self.outer_if_present(receipt,context)['Id']==identity,'outer changed before startup')
+                time.sleep(.2)
+        self.docker('exec',identity,'/bin/sh','/edge-control.sh','close',start)
+        require(self.outer_if_present(receipt,context)['Id']==identity,'outer changed during gate closure')
+        while True:
+            try:
+                site_edge_https_closed_probe(receipt['enrollment']['legacy_ingress']['bindings'],
+                    self.config['public_host'],receipt['enrollment']['assets']['deploy/site-edge/maintenance.html'])
+                break
+            except OSError:
+                require(time.monotonic()<deadline,'site edge closed listener unavailable')
+                time.sleep(.2)
+        require(self.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
+                'outer restarted during closed smoke')
+
+    def start_closed_edge(self,receipt):
+        context=self.context(receipt);old=receipt['enrollment']['legacy_ingress']['container_id']
+        self.legacy_observation(receipt,context,old,running=False)
+        actual=self.outer_if_present(receipt,context)
+        require(actual is not None and actual['Id']==receipt['edge_container'],'recorded site edge owner unavailable')
+        if not actual['State']['Running']:
+            self.docker('container','start',actual['Id'])
+            actual=self.outer_if_present(receipt,context)
+        self.close_outer_and_probe(receipt,context,actual)
+        return True
+
+    def private_observation(self,receipt,context,command,candidate,identity,*,healthy=False):
+        actual=self.inspect(identity);self.check_ingress_owner(receipt,actual,self.config_hash(command))
+        require(identity!=receipt['enrollment']['legacy_ingress']['container_id']
+                and not actual['HostConfig'].get('PortBindings')
+                and not any((actual['NetworkSettings'].get('Ports') or {}).values()),'private ingress has a public port')
+        expected={item['target']:(item['source'],not item.get('read_only',False)) for item in candidate['volumes']}
+        mounts=actual.get('Mounts')
+        require(type(mounts) is list and all(item.get('Type')=='bind' for item in mounts)
+                and len(mounts)==len(expected) and {item['Destination']:(item['Source'],item['RW']) for item in mounts}==expected,
+                'private ingress mount authority changed')
+        if healthy:
+            require(actual['State'].get('Running') is True and actual['State'].get('Health',{}).get('Status')=='healthy',
+                    'private ingress is not healthy')
+        return actual
+
+    def private_if_present(self,receipt):
+        context=self.context(receipt);cmd,candidate=self.private_command(context);identity=self.ingress_id(cmd)
+        if identity is None or identity==receipt['enrollment']['legacy_ingress']['container_id']: return None
+        self.private_observation(receipt,context,cmd,candidate,identity)
+        require(receipt['private_ingress'] is None or receipt['private_ingress']==identity,'private ingress owner changed')
+        return identity
+
+    def wait_healthy(self,identity):
+        deadline=time.monotonic()+60
+        while time.monotonic()<deadline:
+            state=self.inspect(identity)['State']
+            require(state.get('Running') is True and state.get('Status')=='running','site edge ingress failed to start')
+            if state.get('Health',{}).get('Status')=='healthy': return
+            time.sleep(1)
+        raise Refusal('site edge ingress health expired')
+
+    def start_private_ingress(self,receipt):
+        context=self.context(receipt);outer=self.outer_if_present(receipt,context)
+        require(outer is not None,'site edge outer missing')
+        self.close_outer_and_probe(receipt,context,outer)
+        cmd,candidate=self.private_command(context);identity=self.ingress_id(cmd)
+        old=receipt['enrollment']['legacy_ingress']['container_id']
+        if identity==old:
+            self.legacy_observation(receipt,context,old,running=False)
+            self.output(cmd+['up','--detach','--no-build','--no-deps','--force-recreate','ingress'],timeout=120)
+            identity=self.ingress_id(cmd)
+        require(identity is not None and identity!=old,'site edge private ingress not created')
+        self.private_observation(receipt,context,cmd,candidate,identity)
+        self.wait_healthy(identity)
+        self.private_observation(receipt,context,cmd,candidate,identity,healthy=True)
+        site_edge_private_probe(context['private'],self.config['public_host'])
+        self.close_outer_and_probe(receipt,context,self.outer_if_present(receipt,context))
+        return identity
+
+    def remove_owned_edge(self,receipt):
+        context=self.context(receipt);actual=self.outer_if_present(receipt,context,ownership_only=True)
+        if actual is None: return True
+        identity=actual['Id']
+        if actual['State']['Running'] or actual['State'].get('Restarting'):
+            # Closing the exact owned edge is preferred, but an unhealthy or
+            # restarting owned edge must not prevent restoring legacy. The
+            # durable admission fence stays in force. Reverify static ownership
+            # before stopping the exact ID even if healthy close/probe fails.
+            if actual['State']['Running'] and not actual['State'].get('Restarting'):
+                try:
+                    self.close_outer_and_probe(receipt,context,actual)
+                except (Refusal,OSError,subprocess.SubprocessError):
+                    pass
+            observed=self.outer_if_present(receipt,context,ownership_only=True)
+            require(observed is not None and observed['Id']==identity,'edge rollback ownership changed before stop')
+            self.docker('container','stop','--time','10',identity,timeout=30)
+        actual=self.outer_if_present(receipt,context,ownership_only=True)
+        require(actual is not None and actual['Id']==identity and actual['State']['Running'] is False
+                and actual['State'].get('Restarting') is False,
+                'site edge stop not verified before removal')
+        self.docker('container','rm',identity)
+        require(self.outer_if_present(receipt,context,ownership_only=True) is None,'site edge outer removal not verified')
+        return True
+
+    def restore_legacy(self,receipt):
+        context=self.context(receipt)
+        require(self.outer_if_present(receipt,context) is None,'outer still owns site edge endpoint')
+        cmd=self.legacy_command(context);identity=self.ingress_id(cmd)
+        old=receipt['enrollment']['legacy_ingress']['container_id']
+        if identity==old:
+            state=self.inspect(old)['State']['Running']
+            require(type(state) is bool,'invalid legacy restore state')
+            self.legacy_observation(receipt,context,old,running=state)
+            if not state:
+                self.docker('container','start',old)
+                self.wait_healthy(old)
+        else:
+            if identity is not None:
+                private,candidate=self.private_command(context)
+                self.private_observation(receipt,context,private,candidate,identity)
+                require(receipt['private_ingress'] is None or receipt['private_ingress']==identity,
+                        'rollback private ingress owner changed')
+            self.output(cmd+['up','--detach','--no-build','--no-deps','--force-recreate','ingress'],timeout=120)
+            identity=self.ingress_id(cmd)
+            require(identity is not None,'legacy ingress not recreated')
+            self.wait_healthy(identity)
+        self.legacy_observation(receipt,context,identity,running=True)
+        smoke_https(self.config,self.deps)
+        require(self.outer_if_present(receipt,context) is None,'outer unexpectedly reappeared during rollback')
+        return identity
 
 def request_site_edge_rollback(lock_fds, receipt, operations):
     """Record rollback including exactly re-observed, previously uncertain IDs."""

@@ -1,6 +1,7 @@
 """Read-only qualification for first standalone edge enrollment after upgrade."""
 from contextlib import ExitStack, contextmanager
 import hashlib
+import copy
 import importlib.util
 import json
 import os
@@ -156,11 +157,11 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
     def test_immutable_profile_derived_from_exact_signed_capsule_and_legacy_template(self):
         root,_,proof=self.setup_materialization()
         profile,receipt=worker.materialize_site_edge_profile(self.config,object(),(3,4),proof)
-        self.assertEqual(profile,root/'site-edge'/'profiles'/MANIFEST)
+        self.assertEqual(profile,root/'site-edge'/'profiles'/(MANIFEST+'-'+CONTAINER))
         self.assertEqual(receipt['manifest_sha256'],MANIFEST)
         self.assertEqual(receipt['enrollment'],proof)
         files=receipt['files']
-        self.assertEqual(set(files),{'outer.conf','inner.conf.template','maps.conf','upgrade.conf',
+        self.assertEqual(set(files),{'outer-main.conf','outer.conf','inner.conf.template','maps.conf','upgrade.conf',
                                      'startup.sh','control.sh','inner-overlay.yml'})
         for name,digest in files.items():
             self.assertEqual(hashlib.sha256((profile/name).read_bytes()).hexdigest(),digest)
@@ -185,7 +186,7 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         self.lock['source_files']['deploy/ingress/default.conf.template']='0'*64
         with self.assertRaises(worker.Refusal):
             worker.materialize_site_edge_profile(self.config,object(),(3,4),proof)
-        self.assertFalse((root/'site-edge'/'profiles'/MANIFEST).exists())
+        self.assertFalse((root/'site-edge'/'profiles'/(MANIFEST+'-'+CONTAINER)).exists())
 
     @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_COMPOSE_FIXTURE')=='1',
                          'explicit read-only Compose render fixture required')
@@ -342,13 +343,13 @@ networks:
         with self.assertRaises(worker.Refusal): self.advance(intent,'LEGACY_STOPPED')
         unchanged=worker.read_site_edge_enrollment_intent()
         self.assertEqual(unchanged,intent)
-        stopped_intent=self.advance(intent,'LEGACY_STOP_INTENT')
-        with self.assertRaises(worker.Refusal): self.advance(intent,'LEGACY_STOP_INTENT') # stale receipt
-        stopped=self.advance(stopped_intent,'LEGACY_STOPPED')
-        create_intent=self.advance(stopped,'EDGE_CREATE_INTENT')
+        create_intent=self.advance(intent,'EDGE_CREATE_INTENT')
+        with self.assertRaises(worker.Refusal): self.advance(intent,'EDGE_CREATE_INTENT') # stale receipt
         with self.assertRaises(worker.Refusal): self.advance(create_intent,'EDGE_CREATED')
         edge=self.advance(create_intent,'EDGE_CREATED',edge_container='2'*64)
-        started=self.advance(edge,'EDGE_START_INTENT')
+        stopped_intent=self.advance(edge,'LEGACY_STOP_INTENT')
+        stopped=self.advance(stopped_intent,'LEGACY_STOPPED')
+        started=self.advance(stopped,'EDGE_START_INTENT')
         with self.assertRaises(worker.Refusal): self.advance(started,'EDGE_CLOSED',edge_container='3'*64)
         closed=self.advance(started,'EDGE_CLOSED')
         private_intent=self.advance(closed,'PRIVATE_START_INTENT')
@@ -361,7 +362,7 @@ networks:
 
     def test_rollback_cannot_clear_durable_intent_until_exact_legacy_200_and_no_owned_edge(self):
         root,intent=self.setup_intent()
-        state=self.advance(intent,'LEGACY_STOP_INTENT')
+        state=self.advance(intent,'EDGE_CREATE_INTENT')
         state=self.advance(state,'ROLLBACK_INTENT')
         with self.assertRaises(worker.Refusal): self.advance(state,'LEGACY_RESTORED',restored_ingress=CONTAINER)
         state=self.advance(state,'EDGE_RELEASED')
@@ -417,7 +418,7 @@ networks:
             getattr(ops,name).side_effect=side_effect
         ready=self.drive(ops)
         self.assertEqual(ready['phase'],'PRIVATE_READY')
-        self.assertEqual(observed,['prove_prepared','stop_legacy','create_edge','start_closed_edge','start_private_ingress'])
+        self.assertEqual(observed,['prove_prepared','create_edge','stop_legacy','start_closed_edge','start_private_ingress'])
         self.assertTrue((root/'maintenance'/'site-edge.pending.json').exists())
         ops.remove_owned_edge.assert_not_called()
         outcome=self.drive(ops,rollback=True)
@@ -451,6 +452,7 @@ networks:
         outcome=self.drive(ops)
         self.assertEqual(outcome['outcome'],'ROLLED_BACK')
         self.assertFalse((root/'maintenance'/'site-edge.pending.json').exists())
+        ops.stop_legacy.assert_not_called()
         ops.start_closed_edge.assert_not_called()
         ops.start_private_ingress.assert_not_called()
 
@@ -462,6 +464,101 @@ networks:
         self.assertEqual(worker.read_site_edge_enrollment_intent()['phase'],'EDGE_CREATE_INTENT')
         self.assertTrue((root/'maintenance'/'site-edge.pending.json').exists())
         ops.remove_owned_edge.assert_not_called();ops.restore_legacy.assert_not_called()
+
+    def test_profile_at_handoff_is_rederived_from_exact_signed_source(self):
+        root,intent=self.setup_intent()
+        context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
+        self.assertEqual(context['profile'],root/'site-edge'/'profiles'/(MANIFEST+'-'+CONTAINER))
+        self.assertEqual(context['capsule'],root/'site-edge'/'capsules'/MANIFEST)
+        self.assertEqual(context['runtime'],VALUES)
+        (context['profile']/'inner-overlay.yml').write_bytes(b'changed')
+        with self.assertRaises(worker.Refusal):
+            worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
+
+    def test_outer_plan_has_no_app_network_credentials_or_writable_host_mounts(self):
+        root,intent=self.setup_intent()
+        context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
+        tls=root/'fixture-tls';tls.mkdir();acme=root/'fixture-acme';acme.mkdir()
+        context['runtime']={**context['runtime'],'TLS_CERT_DIR':str(tls),'ACME_WEBROOT_DIR':str(acme)}
+        plan=worker.site_edge_outer_plan(intent,context)
+        self.assertEqual(plan['network'],'bridge')
+        self.assertEqual(plan['bindings'],BINDINGS)
+        self.assertEqual(plan['labels']['io.homecloud.site-edge.operation'],intent['operation'])
+        self.assertTrue(all(mount['readonly'] for mount in plan['mounts']))
+        self.assertEqual({mount['destination'] for mount in plan['mounts']}, {
+            '/etc/nginx/nginx.conf','/etc/nginx/conf.d/default.conf','/etc/nginx/conf.d/00-site-edge-maps.conf',
+            '/etc/nginx/conf.d/upgrade.conf','/edge-startup.sh','/edge-control.sh',
+            '/usr/share/homecloud-site-edge/maintenance.html','/usr/share/homecloud-site-edge/maintenance.json',
+            '/run/homecloud-site-private','/etc/nginx/tls','/var/www/acme'})
+        args=worker.site_edge_outer_create_args(plan)
+        self.assertIn('--read-only',args);self.assertIn('--cap-drop',args)
+        self.assertNotIn('--privileged',args);self.assertNotIn('--env',args)
+        self.assertEqual(args[-2:],[REF,'/edge-startup.sh'])
+        context['runtime']['TLS_CERT_DIR']=str(tls)+',dst=/var/run/docker.sock'
+        with self.assertRaises(worker.Refusal):worker.site_edge_outer_plan(intent,context)
+
+    @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_DOCKER_FIXTURE')=='1',
+                         'explicit disposable Docker create/start fixture required')
+    def test_real_outer_docker_create_matches_plan_and_closed_start_is_unprivileged_readonly(self):
+        root,intent=self.setup_intent()
+        context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
+        tls=root/'fixture-tls';tls.mkdir();(tls/'current').mkdir();acme=root/'fixture-acme';acme.mkdir()
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=hc.example',
+                        '-keyout',str(tls/'current'/'privkey.pem'),'-out',str(tls/'current'/'fullchain.pem')],
+                        check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+        context['runtime']={**context['runtime'],'TLS_CERT_DIR':str(tls),'ACME_WEBROOT_DIR':str(acme)}
+        fixture=copy.deepcopy(intent)
+        fixture['enrollment']['project']='hc-edge-fixture-'+__import__('uuid').uuid4().hex[:8]
+        ref='ghcr.io/sv3t0v1k/homecloud-sec03-ingress@sha256:a293144287ad2034ed93a5e0b81f68ff2c6aae913a72dffd5516164db63909c2'
+        image_id=subprocess.check_output(['docker','image','inspect','--format','{{.Id}}',ref],timeout=10).decode().strip()
+        fixture['enrollment']['legacy_ingress'].update(image_ref=ref,image_id=image_id)
+        plan=worker.site_edge_outer_plan(fixture,context)
+        argv=worker.site_edge_outer_create_args(plan)
+        def create(args):
+            cid=subprocess.check_output(['docker',*args],timeout=30).decode().strip()
+            self.assertRegex(cid,r'^[0-9a-f]{64}$')
+            self.addCleanup(subprocess.run,['docker','rm','-f','-v',cid],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+            return cid
+        cid=create(argv)
+        inspected=json.loads(subprocess.check_output(['docker','container','inspect',cid],timeout=10))[0]
+        self.assertEqual(inspected['State']['Status'],'created') # no published live listener
+        if inspected['HostConfig']['PortBindings'] == plan['bindings']:
+            worker.verify_site_edge_outer_inspection(plan,inspected,running=False)
+        else:
+            # Some desktop sandboxes intentionally rewrite requested public
+            # bindings to ephemeral loopback. Never weaken the production proof
+            # or bypass that protection: demonstrate that the plan refuses.
+            with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(plan,inspected,running=False)
+            print('SITE_EDGE_FIXTURE_PUBLIC_BINDING_REWRITTEN_REFUSED')
+        subprocess.check_call(['docker','rm',cid],stdout=subprocess.DEVNULL,timeout=15)
+        # Same real pinned container spec, but strip publications and use network
+        # none for startup qualification on this host. Never expose a port.
+        fixture_args=[];i=0
+        while i<len(argv):
+            if argv[i]=='--publish': i+=2;continue
+            if argv[i]=='--network':fixture_args.extend(('--network','none'));i+=2;continue
+            fixture_args.append(argv[i]);i+=1
+        cid=create(fixture_args)
+        fixture_plan={**plan,'bindings':{},'network':'none'}
+        inspected=json.loads(subprocess.check_output(['docker','container','inspect',cid],timeout=10))[0]
+        worker.verify_site_edge_outer_inspection(fixture_plan,inspected,running=False)
+        altered=copy.deepcopy(inspected);altered['HostConfig']['Privileged']=True
+        with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(fixture_plan,altered,running=False)
+        with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(fixture_plan,altered,running=None)
+        restarting=copy.deepcopy(inspected)
+        restarting['State'].update(Status='restarting',Running=True,Restarting=True)
+        self.assertEqual(worker.verify_site_edge_outer_inspection(fixture_plan,restarting,running=None),cid)
+        with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(fixture_plan,restarting,running=True)
+        subprocess.check_call(['docker','start',cid],stdout=subprocess.DEVNULL,timeout=20)
+        import time
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            probe=subprocess.run(['docker','exec',cid,'wget','-S','-O-','--timeout=2','--no-check-certificate',
+                                  '--header','Host: hc.example','https://127.0.0.1/'],capture_output=True,timeout=3)
+            if b'HTTP/1.1 503' in probe.stderr: break
+            time.sleep(.2)
+        else:
+            self.fail(subprocess.run(['docker','logs',cid],capture_output=True,timeout=10).stderr.decode()[-1500:])
 
     @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_DRAIN_FIXTURE'),
                          'explicit disposable PostgreSQL fixture required')

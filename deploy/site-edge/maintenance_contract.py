@@ -134,6 +134,24 @@ def render_private_transport(legacy_template: str):
     return maps, outer, inner
 
 
+def render_edge_main_config():
+    """Explicit main config avoids overlapping /var/run→/run tmpfs mounts."""
+    return """user nginx;
+worker_processes auto;
+error_log stderr notice;
+pid /run/homecloud-site-edge/nginx.pid;
+events { worker_connections 1024; }
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log off;
+    sendfile on;
+    keepalive_timeout 65;
+    include /etc/nginx/conf.d/*.conf;
+}
+"""
+
+
 def render_edge_boot_scripts():
     """Fixed root-only scripts for the exact standalone edge container.
 
