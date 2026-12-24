@@ -11993,6 +11993,38 @@ class OrdinarySSDWriterDrainTests(unittest.TestCase):
         self.assertEqual(events.count('pg-closed'),1)
         with self.assertRaises(worker.Refusal): phase('writers-fenced')
 
+    def test_append_retirement_holds_lease_and_fourth_phase_restarts_under_owned_inhibit(self):
+        events,opener,runtime,verify=self.prepare()
+        def retire(confirm_idle):
+            self.assertNotIn('pg-closed',events)
+            self.assertEqual(events.count('owned-pre-stop'),1)
+            confirm_idle()
+            events.append('retire')
+        def restart():
+            self.assertIn('retire',events)
+            self.assertEqual(events.count('pg-closed'),1)
+            self.assertEqual(events[-1],'owned-before-restart')
+            events.append('restart')
+        with self.run_scope(opener,runtime,verify,retire_append=retire,restart_append=restart) as phase:
+            phase('before-intent');phase('before-stop');phase('writers-fenced')
+            self.assertNotIn('restart',events)
+            phase('before-restart')
+            self.assertEqual(events[-3:],['owned-before-restart','restart','owned-before-restart'])
+        self.assertEqual(events.count('retire'),1)
+        self.assertEqual(events.count('restart'),1)
+        with self.assertRaises(worker.Refusal):phase('before-restart')
+
+    def test_append_retirement_refusal_never_acknowledges_capture_or_restarts(self):
+        events,opener,runtime,verify=self.prepare()
+        def refuse(confirm_idle):
+            confirm_idle();raise worker.Refusal('unproved retirement')
+        with self.assertRaisesRegex(worker.Refusal,'unproved retirement'):
+            with self.run_scope(opener,runtime,verify,retire_append=refuse,restart_append=lambda:events.append('restart')) as phase:
+                phase('before-intent');phase('before-stop');phase('writers-fenced')
+        self.assertNotIn('owned-stopped',events)
+        self.assertNotIn('restart',events)
+        self.assertEqual(events.count('pg-closed'),1)
+
     def test_early_return_or_invalid_phase_refuses_and_drops_only_own_session(self):
         for rejected in ('early','out-of-order','duplicate'):
             events,opener,runtime,verify=self.prepare()
