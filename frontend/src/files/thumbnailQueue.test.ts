@@ -149,6 +149,20 @@ describe('Bounded thumbnail queue', () => {
     await Promise.all([...requests, prefetch, visible])
   })
 
+  it('keeps queue promotion separate from the live viewport predicate for video', async () => {
+    let finish!: (value: Blob) => void
+    load.mockImplementationOnce(() => new Promise<Blob>(resolve => { finish = resolve }))
+    let visible = false
+    const pending = queueThumbnail(57, new AbortController().signal, 'prefetch', () => visible)
+    const predicate = load.mock.calls[0][2]!
+    expect(predicate()).toBe(false)
+    visible = true; promoteThumbnail(57)
+    expect(predicate()).toBe(true)
+    visible = false
+    expect(predicate()).toBe(false)
+    finish(blob()); await pending
+  })
+
   it('evicts an old prefetch when a visible request arrives at capacity', async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AxiosError,
   AxiosHeaders,
   type AxiosResponse,
   type InternalAxiosRequestConfig,
@@ -9,6 +10,7 @@ import { apiClient } from '../api/client'
 import { tokenStorage } from '../auth/tokenStorage'
 import { pngBytes } from './previewFixtures.test-support'
 import { fetchFileThumbnail } from './thumbnailApi'
+import * as viewer from './viewerSession'
 
 function response(
   config: InternalAxiosRequestConfig,
@@ -56,6 +58,24 @@ describe('thumbnail API', () => {
       'Bearer owner-secret',
     )
     expect(request?.url).not.toContain('secret')
+  })
+
+  it('only attempts the scoped viewer for the exact authorized large-video signal', async () => {
+    const open = vi.spyOn(viewer, 'openViewerSession').mockRejectedValue(new Error('viewer unavailable'))
+    const status = (config: InternalAxiosRequestConfig, code: string, value: number) => new AxiosError('request failed', '', config, undefined, {
+      ...response(config, new Blob([JSON.stringify({code})], {type:'application/json'})), status:value,
+    })
+    apiClient.defaults.adapter = async config => { throw status(config, 'VIDEO_THUMBNAIL_RANGE_REQUIRED', 400) }
+    await expect(fetchFileThumbnail(42)).rejects.toThrow('viewer unavailable')
+    expect(open).toHaveBeenCalledTimes(1)
+    await expect(fetchFileThumbnail(42, undefined, () => false)).rejects.toThrow('request failed')
+    expect(open).toHaveBeenCalledTimes(1)
+    apiClient.defaults.adapter = async config => { throw status(config, 'OTHER_FAILURE', 400) }
+    await expect(fetchFileThumbnail(42)).rejects.toThrow('request failed')
+    expect(open).toHaveBeenCalledTimes(1)
+    apiClient.defaults.adapter = async config => { throw status(config, 'VIDEO_THUMBNAIL_RANGE_REQUIRED', 403) }
+    await expect(fetchFileThumbnail(42)).rejects.toThrow('request failed')
+    expect(open).toHaveBeenCalledTimes(1)
   })
 
   it.each([0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(

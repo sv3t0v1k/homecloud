@@ -50,7 +50,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     // Forward only explicitly approved status/code combinations.
     // Never forward arbitrary metadata, credentials or internal codes.
     const allowedCodes: Readonly<Record<number, readonly string[]>> = {
-      [HttpStatus.BAD_REQUEST]: ["VALIDATION_ERROR", "INVALID_QUOTA"],
+      [HttpStatus.BAD_REQUEST]: ["VALIDATION_ERROR", "INVALID_QUOTA", "VIDEO_THUMBNAIL_RANGE_REQUIRED"],
       [HttpStatus.UNAUTHORIZED]: ["UNAUTHORIZED"],
       [HttpStatus.FORBIDDEN]: ["REGISTRATION_DISABLED", "ADMIN_REQUIRED"],
       [HttpStatus.NOT_FOUND]: ["USER_NOT_FOUND"],

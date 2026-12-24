@@ -18,6 +18,7 @@ type Subscriber = {
   resolve(value: Blob): void
   reject(reason: unknown): void
   onAbort(): void
+  isVisible(): boolean
 }
 
 type Job = {
@@ -118,7 +119,7 @@ function pump() {
     active += 1
 
     // A cancelled network request retains capacity until it settles.
-    void fetchFileThumbnail(job.fileId, job.controller.signal)
+    void fetchFileThumbnail(job.fileId, job.controller.signal, () => [...job.subscribers].some(item => !item.signal.aborted && item.isVisible()))
       .then(
         (blob) => finish(job, { blob }),
         (error: unknown) => finish(job, { error }),
@@ -135,13 +136,14 @@ function pump() {
 export function promoteThumbnail(fileId: number) {
   const key = `${tokenStorage.getOwnerGeneration()}:${fileId}`
   const job = jobs.get(key)
-  if (job?.state === 'queued') job.priority = 'visible'
+  if (job && job.state !== 'finished') job.priority = 'visible'
 }
 
 export function queueThumbnail(
   fileId: number,
   signal: AbortSignal,
   priority: ThumbnailPriority = 'visible',
+  isCurrentlyVisible?: () => boolean,
 ): Promise<Blob> {
   if (signal.aborted) return Promise.reject(abortError())
 
@@ -187,7 +189,7 @@ export function queueThumbnail(
     }
     jobs.set(key, job)
     pending.push(job)
-  } else if (priority === 'visible' && job.state === 'queued') {
+  } else if (priority === 'visible' && job.state !== 'finished') {
     job.priority = 'visible'
   }
 
@@ -198,6 +200,9 @@ export function queueThumbnail(
       signal,
       resolve,
       reject,
+      // Promotion is sticky for ordinary queue ordering; native video decoding
+      // separately consults each live observer, including when a row scrolls away.
+      isVisible: isCurrentlyVisible ?? (() => target.priority === 'visible'),
       onAbort() {
         if (!target.subscribers.delete(subscriber)) return
 

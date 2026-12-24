@@ -64,6 +64,19 @@ describe("Thumbnail source limits and isolated output admission", () => {
     expect(render).not.toHaveBeenCalled();
   });
 
+  it.each(["video/mp4", "video/webm"])("offers bounded viewer thumbnail only to an authorized oversized %s", async mimeType => {
+    fs.truncateSync(imagePath, 5 * 1024 * 1024 + 1);
+    file.size = fs.statSync(imagePath).size;
+    file.mimeType = mimeType;
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toMatchObject({
+      response: { code: "VIDEO_THUMBNAIL_RANGE_REQUIRED" },
+    });
+    expect(render).not.toHaveBeenCalled();
+    await expect(service.getThumbnail(2, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+    file.parentId = 42; ancestorsVisible = false;
+    await expect(service.getThumbnail(1, 1, undefined, "1")).rejects.toBeInstanceOf(NotFoundException);
+  });
+
   it("returns only validated bounded PNG bytes from the renderer", async () => {
     const output = await service.getThumbnail(1, 1, undefined, "1");
     expect(await sharp(output).metadata()).toMatchObject({ format: "png", width: 20, height: 12 });
