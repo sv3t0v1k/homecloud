@@ -852,9 +852,9 @@ function DirectoryTable({
       return new Set([key])
     })
   }
-  const [menuState, setMenuState] = useState<{ x: number; y: number; key: string } | null>(null)
+  const [menuState, setMenuState] = useState<{ x: number; y: number; key: string; name: string } | null>(null)
   const menuReturnFocus = useRef<HTMLElement | null>(null)
-  function contextMenu(event: React.MouseEvent<HTMLTableRowElement>, key: string) {
+  function contextMenu(event: React.MouseEvent<HTMLTableRowElement>, key: string, name: string) {
     if ((event.target as HTMLElement).closest('.file-actions, input, label')) return
     event.preventDefault()
     if (!selection.has(key)) {
@@ -862,7 +862,8 @@ function DirectoryTable({
       setSelection(new Set([key]))
     }
     menuReturnFocus.current = event.currentTarget.querySelector<HTMLElement>('.file-name')
-    setMenuState({ x: event.clientX, y: event.clientY, key })
+    menuReturnFocus.current?.focus({ preventScroll: true })
+    setMenuState({ x: event.clientX, y: event.clientY, key, name })
   }
   function closeContextMenu() {
     setMenuState(null)
@@ -1251,10 +1252,10 @@ function DirectoryTable({
             <th scope="col"><span className="sr-only">Действия</span></th>
           </tr></thead>
           <tbody>
-            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${highlightedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
+            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${highlightedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`, folder.name)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
               <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${folder.name}`} type="checkbox" checked={selection.has(`folder:${folder.id}`)} onChange={() => {}} onClick={(event) => select(`folder:${folder.id}`, event, true)} /></label><span className="file-icon file-icon-folder"><Icon name="folder" /></span><ObjectName name={folder.name} onOpen={() => onOpenFolder(folder)} /></td>
               <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
-              <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
+              <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu objectName={folder.name} label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
         ...favoriteItems(folder.shareFileId),
                 { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
@@ -1263,7 +1264,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1285,6 +1286,7 @@ function DirectoryTable({
       {menuState ? (
         <ContextMenu
           items={contextMenuItems(menuState.key)}
+          objectName={menuState.name}
           label="Действия с объектом"
           onClose={closeContextMenu}
           x={menuState.x}
@@ -1317,7 +1319,7 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
-    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
+    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu objectName={file.name} label={`Действия: ${file.name}`} disabled={disabled} items={[
       { label: 'Просмотр', icon: 'file', onSelect: onPreview },
       ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },

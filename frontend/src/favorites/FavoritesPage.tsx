@@ -42,6 +42,7 @@ export function FavoritesPage() {
     event.preventDefault()
     const trigger = event.currentTarget.querySelector<HTMLElement>('.file-name')
     opener.current = trigger
+    trigger?.focus({ preventScroll: true })
     const box = (trigger ?? event.currentTarget).getBoundingClientRect()
     setMenu({key:item.key,x:'clientX' in event ? event.clientX : box.left,y:'clientY' in event ? event.clientY : box.bottom})
   }
@@ -85,11 +86,11 @@ export function FavoritesPage() {
         <div className="favorite-label"><ObjectName name={item.name} onOpen={()=>open(item)} /><small className="muted">{item.source==='external'?'Внешняя библиотека':'Мои файлы'}{item.kind==='file' && item.size!==null ? ' · '+formatBytes(item.size) : ''}</small></div>
         <div className="file-actions">
           <OpenObjectButton icon={item.kind==='folder'?'chevron':'preview'} label={`${item.kind==='folder'?'Открыть':'Просмотреть'} ${item.name}`} onOpen={()=>open(item)} />
-          <ActionMenu label={`Действия: ${item.name}`} items={actions(item)} />
+          <ActionMenu objectName={item.name} label={`Действия: ${item.name}`} items={actions(item)} />
         </div>
       </li>)}
     </ul> : null}
-    {menu && menuItem ? <ContextMenu x={menu.x} y={menu.y} label={`Действия: ${menuItem.name}`} items={actions(menuItem)} onClose={closeMenu} /> : null}
+    {menu && menuItem ? <ContextMenu x={menu.x} y={menu.y} objectName={menuItem.name} label={`Действия: ${menuItem.name}`} items={actions(menuItem)} onClose={closeMenu} /> : null}
     {preview?.source==='owner'  && preview.fileId ? <PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType??null,size:preview.size??0,updatedAt:preview.updatedAt}} onClose={()=>setPreviewItem(null)} /> : null}
     {preview?.source==='external' && preview.libraryId && preview.nodeId ? <LibraryPreviewDialog libraryId={preview.libraryId} favoriteVersion={preview.pinVersion} node={{id:preview.nodeId,name:preview.name,bytes:preview.size}} onClose={()=>setPreviewItem(null)} /> : null}
   </section>
