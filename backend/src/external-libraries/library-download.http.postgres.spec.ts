@@ -268,10 +268,12 @@ postgres("external library original download over HTTP", () => {
         .query({ favoriteVersion: version })
         .expect(200);
       await db!.query('UPDATE users SET "legacyAccessRevoked"=true WHERE id=1');
-      await http()
+      const denied = await http()
         .get("/api/v1" + prepared.body.downloadPath)
         .set("Cookie", prepared.headers["set-cookie"][0].split(";", 1)[0])
         .expect(404);
+      expect(denied.headers["content-disposition"]).toBeUndefined();
+      expect(denied.text).not.toContain(contents.toString().trim());
       await prepare().query({ favoriteVersion: version }).expect(401);
     } finally {
       await db!.query(
