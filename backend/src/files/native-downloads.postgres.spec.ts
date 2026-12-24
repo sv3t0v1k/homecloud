@@ -3,7 +3,7 @@ import { randomUUID, createHash } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { DataSource } from "typeorm";
+import { DataSource, EntityManager } from "typeorm";
 import { Test } from "@nestjs/testing";
 import { ConfigService } from "@nestjs/config";
 import {
@@ -19,6 +19,7 @@ import { FilesService } from "./files.service";
 import { StorageService } from "../storage/storage.service";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { CreateDownloadCapabilities1746825140000 } from "../migrations/1746825140000-CreateDownloadCapabilities";
+import { NativeDownloadContinuation1792833100000 } from "../migrations/1792833100000-NativeDownloadContinuation";
 import { assertVisibleAncestors } from "./file-visibility";
 
 const databaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -26,6 +27,8 @@ const describeDatabase = databaseUrl ? describe : describe.skip;
 describeDatabase(
   "Native download capability: real PostgreSQL and HTTP streaming",
   () => {
+    const family = randomUUID();
+    let includeFamily = false;
     const schema = `download_${randomUUID().replace(/-/g, "")}`;
     let admin: DataSource;
     let db: DataSource;
@@ -45,7 +48,7 @@ describeDatabase(
       });
       await db.initialize();
       await db.query(
-        `CREATE TABLE users (id INTEGER PRIMARY KEY, "isActive" BOOLEAN NOT NULL)`,
+        `CREATE TABLE users (id INTEGER PRIMARY KEY, "isActive" BOOLEAN NOT NULL, "sessionVersion" bigint NOT NULL DEFAULT 1)`,
       );
       await db.query(
         `CREATE TABLE files (
@@ -67,7 +70,9 @@ describeDatabase(
       );
       const runner = db.createQueryRunner();
       await new CreateDownloadCapabilities1746825140000().up(runner);
+      await new NativeDownloadContinuation1792833100000().up(runner);
       await runner.release();
+      await db.query('CREATE TABLE refresh_tokens (user_id integer, "authFamilyId" uuid, revoked boolean, expires_at timestamptz)');
       root = fs.realpathSync(
         fs.mkdtempSync(path.join(os.tmpdir(), "hc-native-pg-")),
       );
@@ -103,7 +108,7 @@ describeDatabase(
               withVisibleContentFile: async (
                 userId: number,
                 id: number,
-                access: (file: any) => Promise<unknown> | unknown,
+                access: (file: any, manager: EntityManager) => Promise<unknown> | unknown,
               ) => db.transaction(async (manager) => {
                 const owner = await manager.query(
                   'SELECT id FROM users WHERE id=$1 AND "isActive"=TRUE FOR SHARE',
@@ -135,7 +140,7 @@ describeDatabase(
                   relativeObjectKey: "fixture.bin",
                   size: fs.statSync(fixture).size,
                   mimeType: "application/octet-stream",
-                });
+                }, manager);
               }),
             },
           },
@@ -147,7 +152,7 @@ describeDatabase(
             const req = context.switchToHttp().getRequest();
             if (req.headers.authorization !== "Bearer owner")
               throw new UnauthorizedException();
-            req.user = { userId: 1 };
+            req.user = includeFamily ? { userId: 1, authFamilyId: family, sessionVersion: "1" } : { userId: 1 };
             return true;
           },
         })
@@ -166,7 +171,9 @@ describeDatabase(
       }
     });
     beforeEach(async () => {
-      await db.query(`TRUNCATE download_capabilities, files, folders, users CASCADE`);
+      includeFamily = false;
+      await db.query(`TRUNCATE download_capabilities, files, folders, users, refresh_tokens CASCADE`);
+      await db.query(`INSERT INTO refresh_tokens VALUES (1,$1,false,now()+interval '1 hour')`, [family]);
       await db.query(`INSERT INTO users VALUES (1, TRUE), (2, TRUE)`);
       await db.query(
         `INSERT INTO files (id, "userId", "isDeleted", "isFolder") VALUES (7, 1, FALSE, FALSE), (8, 2, FALSE, FALSE)`,
@@ -204,6 +211,96 @@ describeDatabase(
       expect(JSON.stringify(res.body)).not.toContain(cookie.split("=")[1]);
       return cookie;
     };
+    const fetchRange = (cookie: string, range?: string, tag?: string) => {
+      const req = request(app.getHttpServer()).get("/api/v1/native-downloads/7").set("Cookie", cookie);
+      if (range) req.set("Range", range);
+      if (tag) req.set("If-Range", tag);
+      return req.buffer(true);
+    };
+    async function beginResumable() {
+      includeFamily = true;
+      const ticket = await prepare();
+      const first = await fetchRange(ticket, "bytes=0-5").expect(206);
+      const tag = first.headers.etag as string;
+      expect(tag).toMatch(/^"[0-9a-f]{64}"$/);
+      const rawCookie = (first.headers["set-cookie"] as unknown as string[]).find(s => s.startsWith("hc_native_resume="));
+      expect(rawCookie).toMatch(/HttpOnly/);
+      expect(rawCookie).toMatch(/SameSite=Strict/);
+      return { cookie: rawCookie!.split(";")[0], tag, ticket, first };
+    }
+    it("combines original and resumed bytes after consuming the bootstrap cookie", async () => {
+      const { cookie, tag, ticket, first } = await beginResumable();
+      await fetchRange(ticket, "bytes=6-", tag).expect(404);
+      const remaining = await fetchRange(cookie, "bytes=6-", tag).expect(206);
+      expect(remaining.headers["content-range"]).toBe("bytes 6-18/19");
+      expect(remaining.headers.etag).toBe(tag);
+      expect(Buffer.concat([first.body,remaining.body])).toEqual(Buffer.from("native-stream-proof"));
+    });
+    it("rejects continuation for full replay, absent/wrong validator, zero range or a different resource", async () => {
+      const { cookie, tag } = await beginResumable();
+      for (const [range, validator] of [[undefined,tag], ["bytes=0-",tag], ["bytes=1-",undefined], ["bytes=1-",'"other"'], ["bytes=1-2,4-5",tag]]) {
+        await fetchRange(cookie, range, validator).expect(404);
+      }
+      await fetchRange(cookie.replace(/.$/,"X"), "bytes=2-", tag).expect(404);
+      await request(app.getHttpServer()).get("/api/v1/native-downloads/8").set("Cookie",cookie).set("Range","bytes=1-").set("If-Range",tag).expect(404);
+      const empty = await fetchRange(cookie,"bytes=999-",tag).expect(416);
+      expect(empty.headers["content-range"]).toBe("bytes */19");
+    });
+    it.each(["family", "version", "owner", "hidden", "expiry", "representation"])("refuses continuation after a change to %s", async change => {
+      const { cookie, tag } = await beginResumable();
+      if(change === "family") await db.query('UPDATE refresh_tokens SET revoked=true');
+      if(change === "version") await db.query('UPDATE users SET "sessionVersion"=2 WHERE id=1');
+      if(change === "owner") await db.query('UPDATE files SET "userId"=2 WHERE id=7');
+      if(change === "hidden") await db.query('UPDATE files SET "isDeleted"=true WHERE id=7');
+      if(change === "expiry") await db.query(`UPDATE download_capabilities SET "expiresAt"=NOW()-interval '1 second'`);
+      if(change === "representation") fs.writeFileSync(fixture, "native-stream-CHANG");
+      try { await fetchRange(cookie,"bytes=2-",tag).expect(404); }
+      finally { if(change === "representation") fs.writeFileSync(fixture,"native-stream-proof"); }
+    });
+    it("at most one simultaneous GET exchanges a bootstrap ticket; HEAD and old secrets do not grant full replay", async () => {
+      includeFamily = true;
+      const ticket = await prepare();
+      const head = await request(app.getHttpServer()).head("/api/v1/native-downloads/7").set("Cookie",ticket).expect(200);
+      expect(head.headers.etag).toMatch(/^"[0-9a-f]{64}"$/);
+      expect(head.headers["set-cookie"]).toBeUndefined();
+      const attempts = await Promise.all(Array.from({length:6}, () => fetchRange(ticket, "bytes=0-4")));
+      expect(attempts.map(x => x.status).sort()).toEqual([206,404,404,404,404,404]);
+      const row = (await db.query("SELECT * FROM download_capabilities"))[0];
+      const rawCookie = (attempts.find(x=>x.status===206)!.headers["set-cookie"] as unknown as string[]).find(x=>x.startsWith("hc_native_resume="))!;
+      const secret = rawCookie.split(";")[0].split("=")[1];
+      expect(JSON.stringify(row)).not.toContain(secret);
+      expect(row.tokenHash).not.toBe(createHash("sha256").update(secret).digest("hex"));
+      await fetchRange("hc_native_download="+secret).expect(404);
+    });
+    it("on an authorized initial GET, If-Range mismatch sends the current complete representation", async () => {
+      const res = await fetchRange(await prepare(),"bytes=2-",'"outdated"').expect(200);
+      expect(res.body).toEqual(Buffer.from("native-stream-proof"));
+      expect(res.headers["content-range"]).toBeUndefined();
+    });
+    it("denies continuation on a different site, after account disable, after ancestor deletion or a new ticket", async () => {
+      await createNestedFile();
+      const { cookie, tag } = await beginResumable();
+      await fetchRange(cookie,"bytes=3-",tag).set("Sec-Fetch-Site","cross-site").expect(404);
+      await db.query('UPDATE users SET "isActive"=false WHERE id=1');
+      await fetchRange(cookie,"bytes=3-",tag).expect(404);
+      await db.query('UPDATE users SET "isActive"=true WHERE id=1');
+      await db.query('UPDATE folders SET "isDeleted"=true WHERE id=50');
+      await fetchRange(cookie,"bytes=3-",tag).expect(404);
+      await db.query('UPDATE folders SET "isDeleted"=false WHERE id=50');
+      await prepare();
+      await fetchRange(cookie,"bytes=3-",tag).expect(404);
+    });
+    it("discards scoped authorizations on downgrade and does not restore them on replay", async () => {
+      await beginResumable();
+      const runner = db.createQueryRunner(); await runner.connect(); await runner.startTransaction();
+      try {
+        const migration = new NativeDownloadContinuation1792833100000();
+        await migration.down(runner);
+        expect(await runner.query('SELECT * FROM download_capabilities')).toEqual([]);
+        await migration.up(runner);
+        expect(await runner.query('SELECT * FROM download_capabilities')).toEqual([]);
+      } finally { await runner.rollbackTransaction(); await runner.release(); }
+    });
     it("requires issuance authorization and denies another owner's resource", async () => {
       const unauthenticated = await request(app.getHttpServer())
         .post("/api/v1/native-downloads/7/prepare")

@@ -146,6 +146,8 @@ postgres("Public SSD cancellation guards", () => {
   }
 
   async function moveToOwnerAdmissionRollbackBoundary() {
+    expect(await newestMigration()).toBe("NativeDownloadContinuation1792833100000");
+    await db.undoLastMigration();
     expect(await newestMigration()).toBe("UploadAdmissionSettings1792833000000");
     await db.undoLastMigration();
     expect((await db.query("SELECT to_regclass('upload_admission_settings') AS settings"))[0].settings).toBeNull();
@@ -188,7 +190,7 @@ postgres("Public SSD cancellation guards", () => {
     await db.undoLastMigration();
     expect(await newestMigration()).toBe("ExternalLibraryDeliveries1792832800000");
     const applied = await db.runMigrations();
-    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000"]);
+    expect(applied.map(migration => migration.name)).toEqual(["OwnerAdmissionReceipts1792832900000", "UploadAdmissionSettings1792833000000", "NativeDownloadContinuation1792833100000"]);
     await expect(replay()).resolves.toBeUndefined();
     await record();
     await expect(replay()).resolves.toBe(1);
