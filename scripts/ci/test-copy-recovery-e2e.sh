@@ -930,7 +930,7 @@ validator_sql -c "
 test "$(validator_sql -c \
   "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
 
-echo "=== VALIDATOR CASE 2: CURRENT 20-TABLE SCHEMA ==="
+echo "=== VALIDATOR CASE 2: CURRENT 29-TABLE SCHEMA ==="
 
 validate_restored_database current
 
@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 48
+    "SELECT count(*) FROM migrations;")" = 51
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1464,7 +1464,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 48
+    'SELECT count(*) FROM public.migrations')" = 51
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1486,7 +1486,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_48_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_51_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1514,7 +1514,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 48
+  "SELECT count(*) FROM migrations")" = 51
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="
