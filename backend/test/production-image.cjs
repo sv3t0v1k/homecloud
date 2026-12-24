@@ -12,7 +12,7 @@ for (const name of [
   'dist/previews/isolated-preview/worker.js', 'dist/previews/isolated-preview/healthcheck.js',
   'dist/updates/host-test-candidate.js', 'dist/updates/test-build.js',
   'docker/entrypoint.sh', 'docker/copy-root-fence-supervisor.cjs', 'docker/healthcheck.cjs',
-  'native/secure-fs.node', 'native/nfs-identity.node', 'native/preview-decoder', 'node_modules/typeorm/cli.js',
+  'native/secure-fs.node', 'native/nfs-identity.node', 'native/nfs-append.node', 'dist/external-libraries/nfs-append/nfs-append-writer-entry.js', 'dist/external-libraries/nfs-append/nfs-append-writer-health.js', 'native/preview-decoder', 'node_modules/typeorm/cli.js',
 ]) {
   assert.ok(fs.statSync(name).isFile(), name);
 }

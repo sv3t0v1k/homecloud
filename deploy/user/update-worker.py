@@ -1510,6 +1510,8 @@ EXTERNAL_NFS_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
 # paths; the complete signed drain+writer compatibility gate must opt in.
 EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = 'external-nfs-appendonly-v3'
 EXTERNAL_NFS_APPEND_PROFILE_NAME = 'external-libraries-nfs-append.json'
+EXTERNAL_NFS_APPEND_PENDING_NAME = 'external-libraries-nfs-append.pending.json'
+EXTERNAL_NFS_APPEND_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
 EXTERNAL_NFS_APPEND_ACTIVATION_NAME = 'external-libraries-nfs-append.activation.json'
 
 
@@ -1522,13 +1524,21 @@ def _nfs_profile_present(path):
         return False
 
 
-def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False):
+def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False, append_qualification=False, append_enrollment=False):
     """Use only the exact root-managed fragment produced by signed preflight."""
     root = CONFIG_PATH.parent
-    require(not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_PROFILE_NAME)
-            and not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+    require(all(type(flag) is bool for flag in (enrollment,nfs_enrollment,append_qualification,append_enrollment))
+            and (not append_enrollment or append_qualification)
+            and sum((enrollment,nfs_enrollment,append_enrollment)) <= 1,
+            'ambiguous external enrollment')
+    append_profile = root / (EXTERNAL_NFS_APPEND_PENDING_NAME if append_enrollment else EXTERNAL_NFS_APPEND_PROFILE_NAME)
+    append_present = _nfs_profile_present(append_profile)
+    require(append_qualification or (not append_present and not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME)),
             'NFS append requires complete signed writer and reference-only drain qualification')
-    require(not (enrollment and nfs_enrollment), 'ambiguous external enrollment')
+    require(append_enrollment or not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'unfinished NFS append activation requires exact signed replay')
+    require(not append_enrollment or append_present, 'NFS append pending approval missing')
+    require(not append_present or not (enrollment or nfs_enrollment), 'existing NFS append authority cannot be changed by earlier enrollment')
     profile = root / (EXTERNAL_PENDING_NAME if enrollment else EXTERNAL_PROFILE_NAME)
     nfs_profile = root / (EXTERNAL_NFS_PENDING_NAME if nfs_enrollment else EXTERNAL_NFS_PROFILE_NAME)
     overlay = root / EXTERNAL_OVERLAY_NAME
@@ -1538,7 +1548,7 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
     has_nfs = _nfs_profile_present(nfs_profile)
     require(not nfs_enrollment or has_nfs, 'NFS pending approval missing')
     require(not (enrollment and has_nfs), 'local enrollment cannot change active NFS approval')
-    if not has_local and not has_nfs:
+    if not has_local and not has_nfs and not append_present:
         require(enrollment or not os.path.lexists(overlay), 'external library profile missing')
         return None
     configured_channel(config)
@@ -1549,13 +1559,20 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
             verify_deployment_parents(profile)
         if has_nfs:
             verify_deployment_parents(nfs_profile)
+        if append_present:
+            verify_deployment_parents(append_profile)
         verify_deployment_directory(root, evidence=True)
         if verified_lock is None:
             verified_lock, _ = verify_local_deployment(config, Deps(), load_public_key())
         require_clean_ssd_baseline(config, verified_lock)
         preflight = load_signed_module(config, verified_lock, 'preflight.py',
                                        directory='deploy/linux')
-        if has_nfs:
+        if append_present:
+            require(preflight.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL') == EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,
+                    'signed generation lacks NFS append profile support')
+            qualify=preflight.get('qualify_external_append_sources')
+            require(callable(qualify), 'signed generation lacks paired NFS append qualification')
+        elif has_nfs:
             require(preflight.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
                     'signed generation lacks NFS read-only profile support')
             qualify = preflight.get('qualify_external_sources')
@@ -1577,25 +1594,34 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
                     protected.append(Path(entry[field]))
         approval = read_upload_config_bytes(profile, 0o600, 16384) if has_local else None
         nfs_approval = read_upload_config_bytes(nfs_profile, 0o600, 16384) if has_nfs else None
-        planned = (qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
+        append_approval=read_upload_config_bytes(append_profile,0o600,16384) if append_present else None
+        planned = (qualify(profile,nfs_profile,append_profile,protected_paths=protected,enrollment=append_enrollment)
+                   if append_present else qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
                    if has_nfs else qualify(profile, protected_paths=protected))
         require(type(planned) is dict and set(planned) == {'services'}
-                and type(planned['services']) is dict and set(planned['services']) == {'backend'}
+                and type(planned['services']) is dict and set(planned['services']) == ({'backend','nfs-append-writer'} if append_present else {'backend'})
                 and type(planned['services']['backend']) is dict,
                 'invalid signed external library plan')
         wanted = (canonical(planned) + '\n').encode('ascii')
         require(len(wanted) <= 32768, 'external library overlay too large')
-        if not enrollment and not nfs_enrollment:
+        if not enrollment and not nfs_enrollment and not append_enrollment:
             require(read_upload_config_bytes(overlay, 0o600, 32768) == wanted,
                     'external library overlay does not match the current approved mount')
         require(read_upload_lifecycle_inventory()[2] == raw
                 and (read_upload_config_bytes(profile, 0o600, 16384) == approval if has_local
                      else not os.path.lexists(profile))
                 and (read_upload_config_bytes(nfs_profile, 0o600, 16384) == nfs_approval if has_nfs
-                     else not _nfs_profile_present(nfs_profile)),
+                     else not _nfs_profile_present(nfs_profile))
+                and (read_upload_config_bytes(append_profile,0o600,16384)==append_approval if append_present else not _nfs_profile_present(append_profile)),
                 'protected disks or approval changed during external library qualification')
         overlay_sha256 = hashlib.sha256(wanted).hexdigest()
-        if has_nfs:
+        if append_present:
+            authority={'format':'external-libraries-parity-v3',
+                       'local_profile_sha256':hashlib.sha256(approval).hexdigest() if has_local else None,
+                       'nfs_profile_sha256':hashlib.sha256(nfs_approval).hexdigest() if has_nfs else None,
+                       'nfs_append_profile_sha256':hashlib.sha256(append_approval).hexdigest(),
+                       'overlay_sha256':overlay_sha256}
+        elif has_nfs:
             authority = {'format': 'external-libraries-parity-v2',
                          'local_profile_sha256': hashlib.sha256(approval).hexdigest() if has_local else None,
                          'nfs_profile_sha256': hashlib.sha256(nfs_approval).hexdigest(),
@@ -1606,7 +1632,7 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
         return {'path': str(overlay), 'sha256': overlay_sha256,
                 'authority_sha256': hashlib.sha256(canonical(authority).encode('ascii')).hexdigest(),
                 'backend': planned['services']['backend'], 'payload': wanted,
-                'ssd': ssd}
+                'ssd': ssd, **({'append_writer':planned['services']['nfs-append-writer']} if append_present else {})}
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         raise Refusal('external library profile or mounts unavailable') from error
 
@@ -1627,6 +1653,10 @@ def require_external_checkpoint_helper(helper, *, nfs=False):
 
 
 def normalize_external_compose(compatibility, project, binding):
+    if binding is not None and 'append_writer' in binding:
+        helper=compatibility.get('without_qualified_append_external')
+        require(callable(helper),'signed generation cannot preserve NFS append projection')
+        return helper(project,binding['backend'],binding['append_writer'])
     helper = compatibility.get('without_qualified_external')
     if helper is None:
         require(binding is None, 'signed generation cannot preserve external libraries')

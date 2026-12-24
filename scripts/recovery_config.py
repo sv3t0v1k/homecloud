@@ -728,7 +728,9 @@ def ordinary_ssd_append_reference_plan(external,write_fence):
             return {'type':'bind','source':source,'target':target,'read_only':readonly,'bind':{'create_host_path':False}}
         expected_writer={'image':'${RELEASE_BACKEND_IMAGE}','entrypoint':['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'],
             'command':[],'user':'1001:65533','network_mode':'none','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],
-            'restart':'unless-stopped','environment':{_APPEND_WRITER_ENV:raw},
+            'restart':'unless-stopped','platform':'linux/amd64','init':True,'cpus':1.0,'mem_limit':'256m','memswap_limit':'256m','pids_limit':32,
+            'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},
+            'environment':{_APPEND_WRITER_ENV:raw},
             'volumes':[bind(rw,'/external-libraries-rw/'+key,False),bind(ipc,target,False)]}
         if external['append_writer']!=expected_writer:raise ValueError()
         expected_reader=[bind(ro,'/external-libraries-append/'+key,True),bind(ipc,target,True)]

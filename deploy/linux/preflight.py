@@ -1899,6 +1899,8 @@ def qualify_external_append_sources(local_profile,nfs_profile,append_profile,*,p
             "entrypoint":["/usr/local/bin/node","/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js"],
             "command":[],"user":"1001:65533","network_mode":"none","read_only":True,
             "cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"restart":"unless-stopped",
+            "platform":"linux/amd64","init":True,"cpus":1.0,"mem_limit":"256m","memswap_limit":"256m","pids_limit":32,
+            "healthcheck":{"test":["CMD","/usr/local/bin/node","/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js"],"interval":"5s","timeout":"3s","retries":5},
             "environment":{_EXT_APPEND_WRITER_ENV:serialized},
             "volumes":[_ext_bind(_EXT_APPEND_BASE/key,"/external-libraries-rw/"+key,False),
                        _ext_bind(_EXT_APPEND_IPC,"/run/homecloud-nfs-append",False)]}

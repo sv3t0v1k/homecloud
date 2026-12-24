@@ -31,7 +31,9 @@ def binding():
     ipc='/run/homecloud-nfs-append/transport';target='/run/homecloud-nfs-append'
     writer={'image':'${RELEASE_BACKEND_IMAGE}','entrypoint':['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'],
             'command':[],'user':'1001:65533','network_mode':'none','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],
-            'restart':'unless-stopped','environment':{'HOMECLOUD_NFS_APPEND_WRITER_SOURCES':RAW},
+            'restart':'unless-stopped','platform':'linux/amd64','init':True,'cpus':1.0,'mem_limit':'256m','memswap_limit':'256m','pids_limit':32,
+            'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},
+            'environment':{'HOMECLOUD_NFS_APPEND_WRITER_SOURCES':RAW},
             'volumes':[bind('/mnt/homecloud-external-rw/nas','/external-libraries-rw/nas',False),bind(ipc,target,False)]}
     return {'authority_sha256':AUTH,'backend':{'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]',
        'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'','HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES':RAW},
