@@ -21,7 +21,7 @@ import {
 } from "./nfs-append-profile";
 import {
   AppendOperationRepository,
-  createAppendOperationsDraft,
+  createNfsAppendOperationsSchema,
   type AppendOperation,
 } from "./nfs-append-operations";
 import { NfsAppendWriteService } from "./nfs-append-write-service";
@@ -104,7 +104,7 @@ integration(
         synchronize: false,
       });
       await db.initialize();
-      await createAppendOperationsDraft(db);
+      await createNfsAppendOperationsSchema(db);
     });
     beforeEach(() => {
       stagePermit = true;
@@ -115,7 +115,7 @@ integration(
         expect(m.queryRunner?.isTransactionActive).toBe(true);
         stageCount++;
         return stagePermit;
-      });
+      }, async () => true);
       service = new NfsAppendWriteService(repo, async (m) => {
         expect(m.queryRunner?.isTransactionActive).toBe(true);
         authCount++;
@@ -128,7 +128,7 @@ integration(
       jest.restoreAllMocks();
       await stop();
       if (db?.isInitialized) {
-        await db.query("DROP TABLE IF EXISTS nfs_append_operations_draft");
+        await db.query("DROP TABLE IF EXISTS nfs_append_operations");
         await db.destroy();
       }
       if (dir && /^\/tmp\/hc-nfs-writer-[A-Za-z0-9]+$/.test(dir))
@@ -139,7 +139,7 @@ integration(
       bytes: Buffer,
       name = "report-" + randomUUID() + ".bin",
     ) =>
-      repo.reserve(profile, randomUUID(), {
+      repo.reserve(profile, "17", {
         operationId: randomUUID(),
         finalName: name,
         size: String(bytes.length),
@@ -236,7 +236,7 @@ integration(
       expect(isWriterSocketReap({ ...close })).toBe(false);
       await expect(repo.finish(p, r, { ...close })).rejects.toThrow();
       await expect(
-        observeWriterClose({ ...held.claim!, ownerId: randomUUID() }),
+        observeWriterClose({ ...held.claim!, ownerId: "18" }),
       ).rejects.toThrow();
       const h = await service.collectLost(p, r, held.revision);
       expect(h.holdReason).toBe("uncertain");
@@ -294,7 +294,7 @@ integration(
         expect(held.claim?.action).toBe("stage");
         await db.transaction(async (m) => {
           const rows = await m.query(
-            "SELECT operation_id FROM nfs_append_operations_draft WHERE operation_id=$1 FOR UPDATE NOWAIT",
+            "SELECT operation_id FROM nfs_append_operations WHERE operation_id=$1 FOR UPDATE NOWAIT",
             [a.reservation.operationId],
           );
           expect(rows).toHaveLength(1);
@@ -320,7 +320,7 @@ integration(
         parts = 512,
         h = createHash("sha256");
       for (let i = 0; i < parts; i++) h.update(unit);
-      const o = await repo.reserve(p, randomUUID(), {
+      const o = await repo.reserve(p, "18", {
           operationId: randomUUID(),
           finalName: "stream-" + randomUUID() + ".bin",
           size: String(parts * unit.length),

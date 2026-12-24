@@ -31,7 +31,7 @@ const profile = parseNfsAppendProfile({
 });
 const request = {
   operationId: "00b571a9-db2d-42ea-b962-8b7b4abcf187",
-  ownerId: "171ab0b9-6278-4a02-ac40-0a690f26cd08",
+  ownerId: "17",
   finalName: "Отчёт.txt",
   sha256: hash(data),
   size: String(data.length),

@@ -32,7 +32,7 @@ const raw = {
   uploadHandleSha256: "5".repeat(64),
 };
 const p = parseNfsAppendProfile(raw);
-const ownerId = randomUUID(),
+const ownerId = "17",
   operationId = randomUUID(),
   sha = createHash("sha256").update("abc").digest("hex");
 const r = reserveAppend(p, {
@@ -59,7 +59,7 @@ describe("bounded product writer stream", () => {
     const c = request(new NfsAppendChildSupervisor());
     expect(checkedRequest(p, c, r).payload).toEqual(r);
     expect(() =>
-      checkedRequest(p, { ...c, ownerId: randomUUID() }, r),
+      checkedRequest(p, { ...c, ownerId: "18" }, r),
     ).toThrow();
     expect(() =>
       checkedRequest(p, { ...c, operationId: randomUUID() }, r),

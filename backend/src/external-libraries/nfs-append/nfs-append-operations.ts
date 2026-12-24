@@ -1,3 +1,4 @@
+import { isAppendOwnerId } from "./nfs-append-owner";
 import { randomUUID } from "node:crypto";
 import type { DataSource, EntityManager } from "typeorm";
 import {
@@ -21,9 +22,8 @@ import {
 import { isWriterSocketReap } from "./nfs-append-writer-client";
 import { NFS_APPEND_PENDING_READ_LIMIT } from "./nfs-append-read-policy";
 
-// Draft schema solely for the separately qualified durable operations block.
-// No production migration/registry or controller uses this table yet.
-const TABLE = "nfs_append_operations_draft";
+import { NFS_APPEND_OPERATIONS_TABLE as TABLE } from "./nfs-append-schema";
+export { createNfsAppendOperationsSchema } from "./nfs-append-schema";
 export type AppendPhase = "reserved" | "prepared" | "publishing" | "done";
 type HoldReason = "partial-stage" | "conflict" | "uncertain" | null;
 type Recovery =
@@ -57,6 +57,10 @@ export type AppendAuthorize = (
   op: AppendOperation,
 ) => Promise<Admission | null>;
 // Trusted DB-only owner/ACL/quota/maintenance guard at EVERY raw CREATE admission.
+export type AppendAuthorizeReserve = (
+  manager: EntityManager,
+  reservation: AppendReservation,
+) => Promise<boolean>;
 export type AppendAuthorizeStage = (
   manager: EntityManager,
   op: AppendOperation,
@@ -107,7 +111,7 @@ function record(
 }
 function reference(input: AppendOperationRef): AppendOperationRef {
   const r = record(input, ["operationId", "ownerId"]);
-  check(isUuid(r.operationId) && isUuid(r.ownerId));
+  check(isUuid(r.operationId) && isAppendOwnerId(r.ownerId));
   return { operationId: r.operationId, ownerId: r.ownerId };
 }
 function parseAdmission(input: unknown): Admission {
@@ -167,46 +171,6 @@ function sameClaim(a: AppendWorkerClaim, b: AppendWorkerClaim): boolean {
     a.intentDigest === b.intentDigest
   );
 }
-export async function createAppendOperationsDraft(
-  db: DataSource,
-): Promise<void> {
-  await db.query(`CREATE TABLE IF NOT EXISTS ${TABLE} (
-    operation_id uuid PRIMARY KEY,
-    owner_id uuid NOT NULL,
-    source_identity text NOT NULL CHECK (source_identity ~ '^nfs-append-v1:[0-9a-f]{64}$'),
-    stage_name text NOT NULL CHECK (stage_name ~ '^hc-[0-9a-f]{32}$'),
-    reservation jsonb NOT NULL,
-    prepared jsonb,
-    intent jsonb,
-    claim jsonb,
-    phase text NOT NULL DEFAULT 'reserved' CHECK (phase IN ('reserved','prepared','publishing','done')),
-    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    stage_allowed boolean NOT NULL DEFAULT true,
-    link_allowed boolean NOT NULL DEFAULT false,
-    hold_reason text CHECK (hold_reason IN ('partial-stage','conflict','uncertain')),
-    recovery text CHECK (recovery IN ('retry-exact-intent','conflict-keep-stage','uncertain')),
-    admission jsonb,
-    UNIQUE (source_identity,stage_name),
-    CHECK (jsonb_typeof(reservation) = 'object'
-      AND reservation->>'operationId' IS NOT DISTINCT FROM operation_id::text
-      AND reservation->>'ownerId' IS NOT DISTINCT FROM owner_id::text
-      AND reservation->>'sourceIdentity' IS NOT DISTINCT FROM source_identity
-      AND reservation->>'stageName' IS NOT DISTINCT FROM stage_name),
-    CHECK ((phase='reserved' AND prepared IS NULL AND intent IS NULL AND admission IS NULL)
-        OR (phase='prepared' AND prepared IS NOT NULL AND intent IS NULL AND admission IS NULL)
-        OR (phase IN ('publishing','done') AND prepared IS NOT NULL AND intent IS NOT NULL AND admission IS NOT NULL)),
-    CHECK (prepared IS NULL OR (jsonb_typeof(prepared)='object' AND prepared->'reservation' IS NOT DISTINCT FROM reservation)),
-    CHECK (intent IS NULL OR (jsonb_typeof(intent)='object' AND intent->'prepared' IS NOT DISTINCT FROM prepared)),
-    CHECK (claim IS NULL OR (jsonb_typeof(claim)='object'
-      AND claim->>'operationId' IS NOT DISTINCT FROM operation_id::text
-      AND claim->>'ownerId' IS NOT DISTINCT FROM owner_id::text
-      AND claim->>'sourceIdentity' IS NOT DISTINCT FROM source_identity
-      AND claim->>'revision' IS NOT DISTINCT FROM revision::text)),
-    CHECK (NOT stage_allowed OR (phase='reserved' AND claim IS NULL AND hold_reason IS NULL)),
-    CHECK (NOT link_allowed OR (phase='publishing' AND claim IS NULL AND hold_reason IS NULL)),
-    CHECK (phase<>'done' OR (claim IS NULL AND hold_reason IS NULL AND recovery IS NULL AND NOT stage_allowed AND NOT link_allowed))
-  )`);
-}
 function decode(
   profile: NfsAppendSource,
   row: Record<string, unknown>,
@@ -214,7 +178,7 @@ function decode(
   const reservation = parseAppendReservation(profile, row.reservation);
   check(
     row.operation_id === reservation.operationId &&
-      row.owner_id === reservation.ownerId &&
+      String(row.owner_id) === reservation.ownerId &&
       row.source_identity === reservation.sourceIdentity &&
       row.stage_name === reservation.stageName &&
       rev(row.revision),
@@ -321,6 +285,7 @@ export class AppendOperationRepository {
     private readonly db: DataSource,
     private readonly verifyGenerationReap?: AppendGenerationReapVerifier,
     private readonly authorizeStage?: AppendAuthorizeStage,
+    private readonly authorizeReserve?: AppendAuthorizeReserve,
   ) {}
   private async read(
     manager: EntityManager,
@@ -331,7 +296,7 @@ export class AppendOperationRepository {
     const r = reference(input);
     const rows: Record<string, unknown>[] = await manager.query(
       `SELECT * FROM ${TABLE}
-      WHERE operation_id=$1::uuid AND owner_id=$2::uuid AND source_identity=$3${lock ? " FOR UPDATE" : ""}`,
+      WHERE operation_id=$1::uuid AND owner_id=$2::integer AND source_identity=$3${lock ? " FOR UPDATE" : ""}`,
       [r.operationId, r.ownerId, profile.identity],
     );
     check(rows.length <= 1);
@@ -349,12 +314,12 @@ export class AppendOperationRepository {
     input: unknown,
   ): Promise<AppendOperation> {
     const data = record(input, ["operationId", "finalName", "sha256", "size"]);
-    check(isUuid(ownerId));
+    check(isAppendOwnerId(ownerId));
     const r = reserveAppend(profile, { ...data, ownerId });
     return this.db.transaction(async (m) => {
       await m.query(
         `INSERT INTO ${TABLE}(operation_id,owner_id,source_identity,stage_name,reservation)
-        VALUES($1::uuid,$2::uuid,$3,$4,$5::jsonb) ON CONFLICT DO NOTHING`,
+        VALUES($1::uuid,$2::integer,$3,$4,$5::jsonb) ON CONFLICT DO NOTHING`,
         [r.operationId, r.ownerId, r.sourceIdentity, r.stageName, json(r)],
       );
       const existing = await this.read(
@@ -364,6 +329,11 @@ export class AppendOperationRepository {
         true,
       );
       check(existing && sameReservation(existing.reservation, r));
+      // Same lock order as stage/LINK: operation, owner, library. The row is
+      // uncommitted until approval; a denied callback rolls back insertion.
+      check(
+        this.authorizeReserve && (await this.authorizeReserve(m, r)) === true,
+      );
       return existing;
     });
   }
@@ -392,7 +362,7 @@ export class AppendOperationRepository {
       `WITH changed AS (
       UPDATE ${TABLE} SET phase=$1,prepared=$2::jsonb,intent=$3::jsonb,admission=$4::jsonb,claim=$5::jsonb,
         stage_allowed=$6,link_allowed=$7,hold_reason=$8,recovery=$9,revision=revision+1
-      WHERE operation_id=$10::uuid AND owner_id=$11::uuid AND source_identity=$12 AND revision=$13::bigint RETURNING *
+      WHERE operation_id=$10::uuid AND owner_id=$11::integer AND source_identity=$12 AND revision=$13::bigint RETURNING *
     ) SELECT * FROM changed`,
       [
         n.phase,

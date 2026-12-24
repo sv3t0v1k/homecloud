@@ -8,7 +8,7 @@ import {
 } from "./nfs-append-supervision";
 import {
   AppendOperationRepository,
-  createAppendOperationsDraft,
+  createNfsAppendOperationsSchema,
   type AppendOperation,
 } from "./nfs-append-operations";
 import { visibleNfsAppendEntry } from "./nfs-append-read-policy";
@@ -119,16 +119,21 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
     await db.initialize();
   });
   beforeEach(async () => {
-    await db.query("DROP TABLE IF EXISTS nfs_append_operations_draft");
-    await createAppendOperationsDraft(db);
-    repo = new AppendOperationRepository(db, undefined, async (manager) => {
-      expect(manager.queryRunner?.isTransactionActive).toBe(true);
-      return true;
-    });
+    await db.query("DROP TABLE IF EXISTS nfs_append_operations");
+    await createNfsAppendOperationsSchema(db);
+    repo = new AppendOperationRepository(
+      db,
+      undefined,
+      async (manager) => {
+        expect(manager.queryRunner?.isTransactionActive).toBe(true);
+        return true;
+      },
+      async () => true,
+    );
   });
   afterAll(async () => {
     if (db?.isInitialized) {
-      await db.query("DROP TABLE IF EXISTS nfs_append_operations_draft");
+      await db.query("DROP TABLE IF EXISTS nfs_append_operations");
       await db.destroy();
     }
   });
@@ -139,7 +144,7 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
     size: "3",
   });
   async function reserve() {
-    return repo.reserve(p, randomUUID(), request());
+    return repo.reserve(p, "18", request());
   }
   async function stage(o: AppendOperation) {
     const c = await repo.claim(
@@ -156,7 +161,7 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
     );
   }
   it("reservation is idempotent and owner/source bound; concurrent different input cannot replace", async () => {
-    const owner = randomUUID(),
+    const owner = "17",
       r = request();
     const [a, b] = await Promise.all([
       repo.reserve(p, owner, r),
@@ -168,16 +173,22 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
     await expect(
       repo.reserve(p, owner, { ...r, finalName: "other" }),
     ).rejects.toThrow();
-    await expect(repo.reserve(p, randomUUID(), r)).rejects.toThrow();
+    await expect(repo.reserve(p, "18", r)).rejects.toThrow();
     await expect(repo.reserve(p2, owner, r)).rejects.toThrow();
     expect(
-      await repo.load(p, { operationId: r.operationId, ownerId: randomUUID() }),
+      await repo.load(p, { operationId: r.operationId, ownerId: "18" }),
     ).toBeNull();
     expect(
       await repo.load(p2, { operationId: r.operationId, ownerId: owner }),
     ).toBeNull();
   });
   it("CREATE admission is DB-only and mandatory even with intact reservation", async () => {
+    const noReserve = new AppendOperationRepository(db);
+    await expect(noReserve.reserve(p, "17", request())).rejects.toThrow();
+    const [{ n }] = await db.query(
+      "SELECT count(*)::int AS n FROM nfs_append_operations",
+    );
+    expect(n).toBe(0);
     const o = await reserve();
     const noAdmission = new AppendOperationRepository(db);
     await expect(

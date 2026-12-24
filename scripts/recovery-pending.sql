@@ -10,6 +10,27 @@ DECLARE
   has_copy_journal boolean;
   copy_migration_count bigint := 0;
 BEGIN
+  -- A reference-only archive cannot recover an uncertain NAS side effect.
+  -- Support historical pre-v3 schemas, never accept a v3 migration/table mismatch.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $nfs_identity$SELECT count(*) FROM public.migrations WHERE timestamp=1792833400000 OR name='CreateNfsAppendOperations1792833400000'$nfs_identity$
+      INTO pending_count;
+    IF to_regclass('public.nfs_append_operations') IS NULL THEN
+      IF pending_count <> 0 THEN RAISE EXCEPTION 'Missing NFS append journal'; END IF;
+    ELSE
+      IF pending_count <> 1 THEN RAISE EXCEPTION 'Unqualified NFS append journal'; END IF;
+      EXECUTE $nfs_exact$SELECT count(*) FROM public.migrations WHERE timestamp=1792833400000 AND name='CreateNfsAppendOperations1792833400000'$nfs_exact$
+        INTO pending_count;
+      IF pending_count <> 1 THEN RAISE EXCEPTION 'Invalid NFS append migration identity'; END IF;
+    END IF;
+  ELSIF to_regclass('public.nfs_append_operations') IS NOT NULL THEN
+    RAISE EXCEPTION 'Missing NFS append migration inventory';
+  END IF;
+  IF to_regclass('public.nfs_append_operations') IS NOT NULL THEN
+    EXECUTE 'SELECT count(*) FROM public.nfs_append_operations WHERE phase IS DISTINCT FROM ''done'' OR claim IS NOT NULL OR hold_reason IS NOT NULL OR recovery IS NOT NULL OR stage_allowed IS DISTINCT FROM false OR link_allowed IS DISTINCT FROM false'
+      INTO pending_count;
+    IF pending_count <> 0 THEN RAISE EXCEPTION 'Unsupported pending NFS append operations'; END IF;
+  END IF;
   IF to_regclass('public.upload_workspaces') IS NOT NULL THEN
     EXECUTE 'SELECT count(*) FROM public.upload_sessions WHERE status IN (''pending'',''uploading'') AND ("workspaceId" IS NULL OR "workspaceId" <> ''87798389-88af-4ea5-a3e7-8e69a3c7bb01''::uuid)' INTO pending_count;
     IF pending_count <> 0 THEN

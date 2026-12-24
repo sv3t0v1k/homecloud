@@ -31,7 +31,8 @@ export class SiteMaintenanceService {
       const hostInhibited=await liveMaintenanceInhibit();
       const [row]=await manager.query(`SELECT (
         (SELECT count(*) FROM upload_sessions WHERE status IN ('pending', 'uploading')) +
-        (SELECT count(*) FROM external_library_uploads WHERE state IN ('capturing', 'prepared', 'uncertain'))
+        (SELECT count(*) FROM external_library_uploads WHERE state IN ('capturing', 'prepared', 'uncertain')) +
+        (SELECT count(*) FROM nfs_append_operations WHERE phase<>'done')
       )::int AS pending`);
       if(!Number.isSafeInteger(row?.pending)||row.pending<0)throw Error('invalid pending upload state');
       return {state,hostInhibited,coordinationBusy,pending:row.pending as number};

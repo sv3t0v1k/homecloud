@@ -8,7 +8,7 @@ function claim(s: NfsAppendChildSupervisor): AppendWorkerClaim {
   return {
     claimId: randomUUID(),
     operationId: randomUUID(),
-    ownerId: randomUUID(),
+    ownerId: "18",
     sourceIdentity: "nfs-append-v1:" + "1".repeat(64),
     generationId: s.generationId,
     action: "stage",

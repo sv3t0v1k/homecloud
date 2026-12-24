@@ -1,3 +1,4 @@
+import { isAppendOwnerId } from "./nfs-append-owner";
 import type { Socket } from "node:net";
 import type { Writable } from "node:stream";
 import {
@@ -173,7 +174,7 @@ export function parseAdmission(value: unknown): WriterAdmission {
   ]);
   check(
     uuid(r.operationId) &&
-      uuid(r.ownerId) &&
+      isAppendOwnerId(r.ownerId) &&
       typeof r.sourceIdentity === "string" &&
       /^nfs-append-v1:[0-9a-f]{64}$/.test(r.sourceIdentity) &&
       (r.action === "stage" ||

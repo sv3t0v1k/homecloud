@@ -1,3 +1,4 @@
+import { isAppendOwnerId } from "./nfs-append-owner";
 import { createHash } from "node:crypto";
 import {
   canonicalAppendName,
@@ -81,7 +82,7 @@ export function reserveAppend(
   const r = record(input, requestKeys);
   if (
     !matches(r.operationId, uuid) ||
-    !matches(r.ownerId, uuid) ||
+    !isAppendOwnerId(r.ownerId) ||
     !matches(r.sha256, sha) ||
     !unsigned(r.size, maxSize)
   )

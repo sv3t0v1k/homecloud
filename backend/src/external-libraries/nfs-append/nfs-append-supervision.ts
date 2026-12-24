@@ -1,3 +1,4 @@
+import { isAppendOwnerId } from "./nfs-append-owner";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { Writable } from "node:stream";
@@ -71,7 +72,7 @@ export function parseAppendWorkerClaim(input: unknown): AppendWorkerClaim {
   if (
     !isUuid(c.claimId) ||
     !isUuid(c.operationId) ||
-    !isUuid(c.ownerId) ||
+    !isAppendOwnerId(c.ownerId) ||
     !isUuid(c.generationId) ||
     typeof c.sourceIdentity !== "string" ||
     !source.test(c.sourceIdentity) ||

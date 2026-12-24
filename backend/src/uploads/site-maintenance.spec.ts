@@ -58,6 +58,7 @@ it('requires empty pending reservations under the existing exclusive SQL admissi
   await expect(service.set(admin,true)).rejects.toMatchObject({status:409,response:{code:'SITE_MAINTENANCE_BUSY'}});expect(change).not.toHaveBeenCalled();
   state.pending=0;expect(await service.set(admin,true)).toMatchObject({closed:true});
   expect(tx.query.mock.calls.some(([sql])=>sql.includes('pg_advisory_xact_lock('))).toBe(true);
+  expect(tx.query.mock.calls.some(([sql])=>sql.includes("nfs_append_operations WHERE phase<>'done'"))).toBe(true);
   expect(tx.query.mock.calls.some(([sql])=>sql.includes('UPDATE upload_admission_settings'))).toBe(false);
   await expect(requireSsdUpdateAdmission(tx as never)).rejects.toMatchObject({status:503,response:{code:'SITE_MAINTENANCE'}});
   await service.set(admin,false);expect(state.closed).toBe(false);

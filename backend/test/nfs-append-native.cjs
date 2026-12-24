@@ -57,7 +57,7 @@ async function main(){
     console.log(linked);return;
   }
   const {p,raw,mountId}=profile(io);
-  const ownerId=randomUUID();
+  const ownerId="17";
   function prepare(name,data){
     const reservation=reserveAppend(p,{operationId:randomUUID(),ownerId,finalName:name,sha256:sha(data),size:String(data.length)});
     const receipt=stageAppend(p,mountId,reservation,[data.subarray(0,17),data.subarray(17)],io);
