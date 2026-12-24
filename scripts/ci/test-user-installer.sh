@@ -71,6 +71,7 @@ sh -n deploy/user/install.sh
 ruby scripts/ci/test-signing-workflows.rb
 
 run_tests deploy/user/test_update_worker.py
+run_tests deploy/user/test_nfs_update_worker.py
 run_tests deploy/user/test_release_catalog.py
 run_tests deploy/user/test_update_compatibility.py
 run_tests deploy/user/test_preview_transition.py
@@ -90,6 +91,8 @@ fi
 run_tests deploy/linux/test_preflight.py
 run_tests deploy/linux/test_upload_ssd.py
 run_tests deploy/linux/test-external-libraries-plan.py
+run_tests deploy/linux/test-nfs-profile.py
+run_tests deploy/linux/test-nfs-host-probe.py
 run_tests scripts/tests/test-external-library-nginx.py
 run_tests scripts/tests/test-nfs-ordinary-recovery.py
 run_tests scripts/tests/test-ordinary-restore-coordinator.py

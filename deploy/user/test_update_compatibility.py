@@ -1,4 +1,5 @@
 import copy
+import json
 import importlib.util
 from pathlib import Path
 import unittest
@@ -325,6 +326,46 @@ class UploadComposeCompatibilityTests(unittest.TestCase):
             compatibility.check_compose(self.installed, self.candidate,
                 installed_root=OLD_ROOT, candidate_root=NEW_ROOT,
                 installed_lock=self.installed_lock, candidate_lock=self.candidate_lock)
+
+
+class NfsExternalComposeCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        UploadComposeCompatibilityTests.setUp(self)
+        self.before=copy.deepcopy(self.candidate)
+        self.source={'version':2,'kind':'nfs4-readonly','key':'nas','server':'10.77.0.1','exportPath':'/','filesystemRoot':'/','minor':2,'security':'sys','rootHandleSha256':'a'*64,'markerSha256':'b'*64}
+        self.external={'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'','HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES':json.dumps([self.source],sort_keys=True,separators=(',',':'))},'volumes':[bind('/mnt/homecloud-external/nas','/external-libraries/nas',True)]}
+
+    def project(self, external):
+        project=copy.deepcopy(self.before);backend=project['services']['backend']
+        backend['environment'].update(external['environment']);backend['volumes'].extend(copy.deepcopy(external['volumes']))
+        return project
+
+    def test_exact_nfs_only_wrapper_and_mixed_local_strip(self):
+        self.assertEqual(compatibility.without_qualified_external(self.project(self.external),self.external),self.before)
+        mixed=copy.deepcopy(self.external)
+        mixed['environment']['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES']='[{"key":"disk","root":"/external-libraries/disk"}]'
+        mixed['environment']['HOMECLOUD_EXTERNAL_LIBRARY_WRITERS']='disk'
+        mixed['volumes'] += [bind('/mnt/homecloud-external/disk','/external-libraries/disk',True),bind('/mnt/homecloud-external/disk','/external-deposits/disk')]
+        self.assertEqual(compatibility.without_qualified_external(self.project(mixed),mixed),self.before)
+
+    def test_nfs_writer_direct_mount_conflicting_key_or_mutable_claim_refused(self):
+        for edit in (
+            lambda e:e['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_WRITERS='nas'),
+            lambda e:e['volumes'][0].update(read_only=False),
+            lambda e:e['volumes'][0].update(source='/mnt/homecloud-external/nas/export'),
+            lambda e:e['volumes'][0].update(target='/external-libraries/nas/export'),
+            lambda e:e['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES=json.dumps([{**self.source,'root':'/etc'}])),
+            lambda e:e['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES=json.dumps([{**self.source,'kind':'nfs-rw'}])),
+            lambda e:e['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_SOURCES='[{"key":"nas","root":"/external-libraries/nas"}]'),
+            lambda e:e['environment'].update(HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES=json.dumps([self.source,self.source])),
+        ):
+            bad=copy.deepcopy(self.external);edit(bad)
+            with self.subTest(edit=edit),self.assertRaises(compatibility.Incompatible):
+                compatibility.without_qualified_external(self.project(bad),bad)
+
+    def test_missing_qualified_profile_cannot_smuggle_nfs_env_or_mount(self):
+        with self.assertRaises(compatibility.Incompatible):
+            compatibility.without_qualified_external(self.project(self.external),None)
 
 
 class ExternalComposeCompatibilityTests(unittest.TestCase):

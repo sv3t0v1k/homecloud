@@ -40,7 +40,7 @@ import urllib.error
 import ssl
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone, timedelta
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Optional
 
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
 PUBLIC_KEY_PATH = Path('/etc/homecloud/release-public.b64')
@@ -545,8 +545,11 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation():
+def assert_no_foreign_operation(*, allow_nfs_activation=False):
     """Reject unfinished maintenance while holding both locks."""
+    require(allow_nfs_activation or not _nfs_profile_present(
+        CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
+        'unfinished NFS activation requires exact signed replay')
     root = CONFIG_PATH.parent / 'maintenance'
 
     verify_deployment_parents(root)
@@ -1482,29 +1485,63 @@ EXTERNAL_AUTHORITY_KEY = 'external_authority_sha256'
 MANUAL_SSD_INTENT = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
 # Signed worker capability, not a local profile schema version.
 EXTERNAL_PROFILE_PROTOCOL = 'external-libraries-parity-v1'
+# Additional capability; keep v1 parity exact so historical installed workers
+# with existing local libraries can update to a generation supporting NFS.
+EXTERNAL_NFS_PROFILE_PROTOCOL = 'external-nfs-readonly-v2'
+EXTERNAL_NFS_PROFILE_NAME = 'external-libraries-nfs.json'
+EXTERNAL_NFS_PENDING_NAME = 'external-libraries-nfs.pending.json'
+EXTERNAL_NFS_ACTIVATION_NAME = 'external-libraries-nfs.activation.json'
+EXTERNAL_NFS_PROBE_LOCK = 'external-nfs-probe.lock'
+EXTERNAL_NFS_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
 
 
-def qualified_external_compose(config, verified_lock=None, *, enrollment=False):
+def _nfs_profile_present(path):
+    # Detect even a dangling symlink without following a potential network path.
+    try:
+        Path(path).lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False):
     """Use only the exact root-managed fragment produced by signed preflight."""
     root = CONFIG_PATH.parent
+    require(not (enrollment and nfs_enrollment), 'ambiguous external enrollment')
     profile = root / (EXTERNAL_PENDING_NAME if enrollment else EXTERNAL_PROFILE_NAME)
+    nfs_profile = root / (EXTERNAL_NFS_PENDING_NAME if nfs_enrollment else EXTERNAL_NFS_PROFILE_NAME)
     overlay = root / EXTERNAL_OVERLAY_NAME
-    if not os.path.lexists(profile):
+    require(nfs_enrollment or not _nfs_profile_present(root / EXTERNAL_NFS_ACTIVATION_NAME),
+            'unfinished NFS activation requires exact signed replay')
+    has_local = os.path.lexists(profile)
+    has_nfs = _nfs_profile_present(nfs_profile)
+    require(not nfs_enrollment or has_nfs, 'NFS pending approval missing')
+    require(not (enrollment and has_nfs), 'local enrollment cannot change active NFS approval')
+    if not has_local and not has_nfs:
         require(enrollment or not os.path.lexists(overlay), 'external library profile missing')
         return None
     configured_channel(config)
     require(config.get('runtime_env') == str(root / 'runtime.env'),
             'external library profile requires the signed local runtime authority')
     try:
-        verify_deployment_parents(profile)
+        if has_local:
+            verify_deployment_parents(profile)
+        if has_nfs:
+            verify_deployment_parents(nfs_profile)
         verify_deployment_directory(root, evidence=True)
         if verified_lock is None:
             verified_lock, _ = verify_local_deployment(config, Deps(), load_public_key())
         require_clean_ssd_baseline(config, verified_lock)
         preflight = load_signed_module(config, verified_lock, 'preflight.py',
                                        directory='deploy/linux')
-        qualify = preflight.get('qualify_external_profile')
-        require(callable(qualify), 'signed generation lacks external library profile support')
+        if has_nfs:
+            require(preflight.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
+                    'signed generation lacks NFS read-only profile support')
+            qualify = preflight.get('qualify_external_sources')
+            require(callable(qualify), 'signed generation lacks combined NFS profile support')
+        else:
+            qualify = preflight.get('qualify_external_profile')
+            require(callable(qualify), 'signed generation lacks external library profile support')
         _, inventory, raw = read_upload_lifecycle_inventory()
         ssd = read_upload_lifecycle_contract(config, verified_lock)
         require(ssd['mode'] == 'on' and type(inventory.get('upload')) is dict,
@@ -1517,23 +1554,34 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False):
                     require(type(entry[field]) is str and Path(entry[field]).is_absolute(),
                             'invalid protected host disk path')
                     protected.append(Path(entry[field]))
-        approval = read_upload_config_bytes(profile, 0o600, 16384)
-        planned = qualify(profile, protected_paths=protected)
+        approval = read_upload_config_bytes(profile, 0o600, 16384) if has_local else None
+        nfs_approval = read_upload_config_bytes(nfs_profile, 0o600, 16384) if has_nfs else None
+        planned = (qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
+                   if has_nfs else qualify(profile, protected_paths=protected))
         require(type(planned) is dict and set(planned) == {'services'}
                 and type(planned['services']) is dict and set(planned['services']) == {'backend'}
                 and type(planned['services']['backend']) is dict,
                 'invalid signed external library plan')
         wanted = (canonical(planned) + '\n').encode('ascii')
         require(len(wanted) <= 32768, 'external library overlay too large')
-        if not enrollment:
+        if not enrollment and not nfs_enrollment:
             require(read_upload_config_bytes(overlay, 0o600, 32768) == wanted,
                     'external library overlay does not match the current approved mount')
         require(read_upload_lifecycle_inventory()[2] == raw
-                and read_upload_config_bytes(profile, 0o600, 16384) == approval,
+                and (read_upload_config_bytes(profile, 0o600, 16384) == approval if has_local
+                     else not os.path.lexists(profile))
+                and (read_upload_config_bytes(nfs_profile, 0o600, 16384) == nfs_approval if has_nfs
+                     else not _nfs_profile_present(nfs_profile)),
                 'protected disks or approval changed during external library qualification')
         overlay_sha256 = hashlib.sha256(wanted).hexdigest()
-        authority = {'profile_sha256': hashlib.sha256(approval).hexdigest(),
-                     'overlay_sha256': overlay_sha256}
+        if has_nfs:
+            authority = {'format': 'external-libraries-parity-v2',
+                         'local_profile_sha256': hashlib.sha256(approval).hexdigest() if has_local else None,
+                         'nfs_profile_sha256': hashlib.sha256(nfs_approval).hexdigest(),
+                         'overlay_sha256': overlay_sha256}
+        else:
+            authority = {'profile_sha256': hashlib.sha256(approval).hexdigest(),
+                         'overlay_sha256': overlay_sha256}
         return {'path': str(overlay), 'sha256': overlay_sha256,
                 'authority_sha256': hashlib.sha256(canonical(authority).encode('ascii')).hexdigest(),
                 'backend': planned['services']['backend'], 'payload': wanted,
@@ -1546,9 +1594,15 @@ def external_authority_sha256(binding):
     return None if binding is None else binding['authority_sha256']
 
 
-def require_external_checkpoint_helper(helper):
+def external_binding_has_nfs(binding):
+    return binding is not None and EXTERNAL_NFS_ENV in binding['backend']['environment']
+
+
+def require_external_checkpoint_helper(helper, *, nfs=False):
     require(helper.get('EXTERNAL_AUTHORITY_HANDOFF') == EXTERNAL_AUTHORITY_HANDOFF,
             'signed helper cannot bind external library checkpoint authority')
+    require(not nfs or helper.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
+            'signed helper cannot preserve reference-only NFS sources')
 
 
 def normalize_external_compose(compatibility, project, binding):
@@ -2124,8 +2178,13 @@ def qualify_upload_compose_pair(config, deps, installed_lock, staged, candidate_
         next_worker = load_signed_module(staged, candidate_lock, 'update-worker.py')
         require(next_worker.get('EXTERNAL_PROFILE_PROTOCOL') == EXTERNAL_PROFILE_PROTOCOL,
                 'candidate signed worker cannot resume external libraries')
-        require_external_checkpoint_helper(load_signed_module(config, installed_lock, 'update-backup.py'))
-        require_external_checkpoint_helper(load_signed_module(staged, candidate_lock, 'update-backup.py'))
+        if external_binding_has_nfs(before):
+            require(next_worker.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
+                    'candidate signed worker cannot resume NFS read-only profiles')
+        require_external_checkpoint_helper(load_signed_module(config, installed_lock, 'update-backup.py'),
+                                           nfs=external_binding_has_nfs(before))
+        require_external_checkpoint_helper(load_signed_module(staged, candidate_lock, 'update-backup.py'),
+                                           nfs=external_binding_has_nfs(before))
     installed = normalize_external_compose(module, installed, before)
     candidate = normalize_external_compose(module, candidate, before)
     options = dict(installed_root=config['compose_project_dir'],
@@ -4307,7 +4366,7 @@ def checkpoint_call(config, public_der, deployment, installed,
     backup = load_signed_module(helper_config, helper_lock, 'update-backup.py')
     if upload['mode'] == 'on':
         if expected_external is not None:
-            require_external_checkpoint_helper(backup)
+            require_external_checkpoint_helper(backup, nfs=external_binding_has_nfs(expected_external))
         require(backup.get('SSD_CHECKPOINT_HANDOFF')
                 == 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
                 'installed helper lacks SSD checkpoint handoff')
@@ -5426,7 +5485,7 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
                 else captured.get(EXTERNAL_AUTHORITY_KEY) == external_sha256),
             'external library checkpoint authority differs from the original capture')
     if external is not None:
-        require_external_checkpoint_helper(helper)
+        require_external_checkpoint_helper(helper, nfs=external_binding_has_nfs(external))
     environment = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': entry['previous'],
                    'HOMECLOUD_RECOVERY_RUNTIME_SHA256': entry['runtime_sha256']}
     if external_sha256 is not None:
@@ -9219,6 +9278,150 @@ def resume_ssd(deps, *, channel):
         release_operation_locks(descriptors)
 
 
+NFS_ACTIVATION_FORMAT = 'homecloud-nfs-append-activation-v1'
+_NFS_NO_OLD_PROOF = object()
+_NFS_ACTIVATION_FIELDS = {'format','manifest_sha256','inventory_sha256','ssd_contract_sha256',
+    'local_profile_sha256','old_profile_hex','old_overlay_sha256','desired_profile_sha256',
+    'desired_overlay_sha256','desired_authority_sha256'}
+
+
+def _nfs_sha(raw):
+    return None if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def _nfs_valid_sha(value):
+    return type(value) is str and re.fullmatch(r'[a-f0-9]{64}', value) is not None
+
+
+def _nfs_read_optional(path, limit):
+    return read_upload_config_bytes(path, 0o600, limit) if _nfs_profile_present(path) else None
+
+
+def _nfs_activation_snapshot(root):
+    return {'local': _nfs_read_optional(root / EXTERNAL_PROFILE_NAME, 16384),
+            'active': _nfs_read_optional(root / EXTERNAL_NFS_PROFILE_NAME, 16384),
+            'overlay': _nfs_read_optional(root / EXTERNAL_OVERLAY_NAME, 32768),
+            'pending': read_upload_config_bytes(root / EXTERNAL_NFS_PENDING_NAME, 0o600, 16384)}
+
+
+def validate_nfs_profile_append(old_raw, desired_raw, parse):
+    """The signed planner owns source validation; active approvals are immutable."""
+    require(callable(parse), 'signed NFS profile parser unavailable')
+    try:
+        desired = parse(desired_raw)
+        old = parse(old_raw) if old_raw is not None else {}
+    except (ValueError,TypeError,KeyError) as error:
+        raise Refusal('NFS approval profile invalid') from error
+    require(type(old) is dict and type(desired) is dict and 1 <= len(desired) <= 16
+            and set(old) <= set(desired) and all(desired[key] == old[key] for key in old)
+            and (old_raw is None or old_raw == desired_raw or len(old) < len(desired)),
+            'NFS activation must preserve every existing approved source')
+
+
+def _read_nfs_activation_journal(root):
+    raw=_nfs_read_optional(root / EXTERNAL_NFS_ACTIVATION_NAME, 65536)
+    if raw is None:
+        return None,None
+    try:
+        value=json.loads(raw,object_pairs_hook=unique_upload_json)
+    except (ValueError,RecursionError) as error:
+        raise Refusal('invalid NFS activation journal') from error
+    require(type(value) is dict and set(value) == _NFS_ACTIVATION_FIELDS
+            and value['format'] == NFS_ACTIVATION_FORMAT
+            and raw == (canonical(value)+'\n').encode('ascii'), 'invalid NFS activation journal')
+    return value,raw
+
+
+def _nfs_activation_old_profile(receipt):
+    value=receipt['old_profile_hex']
+    if value is None:
+        return None
+    require(type(value) is str and 0 < len(value) <= 32768 and len(value)%2 == 0
+            and re.fullmatch(r'[a-f0-9]+',value), 'invalid previous NFS approval receipt')
+    return bytes.fromhex(value)
+
+
+def _nfs_activation_state(snapshot,binding,manifest,inventory_raw,ssd,parse,prior=None,expected_old_overlay_sha256=_NFS_NO_OLD_PROOF):
+    require(type(binding) is dict and type(binding.get('payload')) is bytes
+            and 0 < len(binding['payload']) <= 32768 and _nfs_sha(binding['payload']) == binding.get('sha256')
+            and _nfs_valid_sha(binding.get('authority_sha256')) and binding.get('ssd') == ssd
+            and _nfs_valid_sha(manifest) and type(inventory_raw) is bytes,
+            'invalid signed NFS activation binding')
+    expected_authority={'format':'external-libraries-parity-v2',
+                        'local_profile_sha256':_nfs_sha(snapshot['local']),
+                        'nfs_profile_sha256':_nfs_sha(snapshot['pending']),
+                        'overlay_sha256':binding['sha256']}
+    require(_nfs_sha(canonical(expected_authority).encode('ascii')) == binding['authority_sha256'],
+            'NFS activation profile differs from qualified binding')
+    if prior is None:
+        old_raw=snapshot['active']
+        old_overlay_sha256=_nfs_sha(snapshot['overlay'])
+        require(expected_old_overlay_sha256 is not _NFS_NO_OLD_PROOF
+                and old_overlay_sha256 == expected_old_overlay_sha256,
+                'NFS activation lacks the previously qualified overlay receipt')
+    else:
+        old_raw=_nfs_activation_old_profile(prior)
+        old_overlay_sha256=prior['old_overlay_sha256']
+        require(expected_old_overlay_sha256 is _NFS_NO_OLD_PROOF or expected_old_overlay_sha256 == old_overlay_sha256,
+                'NFS activation previous overlay authority changed')
+    require((old_overlay_sha256 is not None) == (old_raw is not None or snapshot['local'] is not None)
+            and (old_overlay_sha256 is None or _nfs_valid_sha(old_overlay_sha256)),
+            'invalid previous NFS overlay state')
+    validate_nfs_profile_append(old_raw,snapshot['pending'],parse)
+    receipt={'format':NFS_ACTIVATION_FORMAT,'manifest_sha256':manifest,'inventory_sha256':_nfs_sha(inventory_raw),
+             'ssd_contract_sha256':_nfs_sha(canonical(ssd).encode('ascii')),
+             'local_profile_sha256':_nfs_sha(snapshot['local']),
+             'old_profile_hex':old_raw.hex() if old_raw is not None else None,
+             'old_overlay_sha256':old_overlay_sha256,'desired_profile_sha256':_nfs_sha(snapshot['pending']),
+             'desired_overlay_sha256':binding['sha256'],'desired_authority_sha256':binding['authority_sha256']}
+    require(prior is None or receipt == prior,'NFS activation replay context changed')
+    overlay_sha256=_nfs_sha(snapshot['overlay'])
+    if snapshot['active'] == snapshot['pending']:
+        if overlay_sha256 == binding['sha256']:
+            return receipt,'complete'
+        require(overlay_sha256 == old_overlay_sha256,'NFS activation overlay differs from journal')
+        return receipt,'profile'
+    require(snapshot['active'] == old_raw and overlay_sha256 == old_overlay_sha256,
+            'NFS activation profile/overlay differs from journal')
+    return receipt,'before'
+
+
+def publish_nfs_activation_authority(root,binding,manifest,inventory_raw,ssd,parse,*,expected_old_overlay_sha256=_NFS_NO_OLD_PROOF):
+    """Stopped, signed caller owns both operation locks. Publish exact append-only
+    pending authority. Keep journal until caller verifies rendered Compose.
+    Crash after either atomic write is replayable without touching local v1.
+    """
+    journal=root / EXTERNAL_NFS_ACTIVATION_NAME
+    prior,prior_raw=_read_nfs_activation_journal(root)
+    snapshot=_nfs_activation_snapshot(root)
+    receipt,state=_nfs_activation_state(snapshot,binding,manifest,inventory_raw,ssd,parse,prior,expected_old_overlay_sha256)
+    journal_raw=(canonical(receipt)+'\n').encode('ascii')
+    if prior is None:
+        require(not _nfs_profile_present(journal),'NFS activation journal unexpectedly appeared')
+        write_private_file(journal,journal_raw,gid=ROOT_GID)
+    else:
+        require(prior_raw == journal_raw,'NFS activation journal changed')
+
+    def recheck():
+        observed,raw=_read_nfs_activation_journal(root)
+        require(observed == receipt and raw == journal_raw,'NFS activation journal changed')
+        current=_nfs_activation_snapshot(root)
+        checked,next_state=_nfs_activation_state(current,binding,manifest,inventory_raw,ssd,parse,receipt)
+        require(checked == receipt,'NFS activation scope changed')
+        return current,next_state
+
+    current,state=recheck()
+    if state == 'before':
+        write_private_file(root / EXTERNAL_NFS_PROFILE_NAME,current['pending'],gid=ROOT_GID)
+        current,state=recheck()
+        require(state in ('profile','complete'),'NFS profile publication did not complete')
+    if state == 'profile':
+        write_private_file(root / EXTERNAL_OVERLAY_NAME,binding['payload'],gid=ROOT_GID)
+        current,state=recheck()
+    require(state == 'complete','NFS activation authority incomplete')
+    return receipt
+
+
 def activate_external_libraries(deps, *, channel=None):
     """Apply or resume enrollment on a deliberately stopped signed stack."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'external enrollment requires root Linux host')
@@ -9236,6 +9439,8 @@ def activate_external_libraries(deps, *, channel=None):
                 and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json'),
                 'external enrollment requires an idle signed updater')
         root = CONFIG_PATH.parent
+        require(not _nfs_profile_present(root / EXTERNAL_NFS_PROFILE_NAME),
+                'local enrollment cannot change active NFS approval')
         approved = root / EXTERNAL_PROFILE_NAME
         overlay = root / EXTERNAL_OVERLAY_NAME
         pending = root / EXTERNAL_PENDING_NAME
@@ -9300,6 +9505,129 @@ def activate_external_libraries(deps, *, channel=None):
                     'external enrollment changed signed runtime image')
         # All service labels must bind the same qualified ordered file list.
         check_output(config, deps, compose_command(config, 'up', '--detach',
+                     '--no-build', '--pull', 'never', '--force-recreate', '--wait',
+                     '--wait-timeout', '180', upload_receipt=ssd), timeout=240)
+        qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
+        print(ready)
+    finally:
+        release_operation_locks(descriptors)
+
+
+def activate_external_nfs_libraries(deps, *, channel=None):
+    """Approve an append-only NFS v2 profile on a deliberately stopped stack."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'NFS enrollment requires root Linux host')
+    require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
+            'NFS enrollment requires the permanent signed SSD launcher')
+    config = load_config()
+    channel = configured_channel(config) if channel is None else channel
+    check_ssd_setup(config, channel)
+    ready = ('EXTERNAL_NFS_LIBRARIES_TEST_COMPOSE_READY' if channel == 'test'
+             else 'EXTERNAL_NFS_LIBRARIES_COMPOSE_READY')
+    descriptors = acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors)
+        assert_no_foreign_operation(allow_nfs_activation=True)
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json')
+                and not os.path.lexists(BASE_DIR / 'status' / 'archiving.json'),
+                'NFS enrollment requires an idle signed updater')
+        status = BASE_DIR / 'status' / 'current.json'
+        if os.path.lexists(status):
+            require(read_json_root(status, 0o640, GID, 4096).get('status') in ('INSTALLED', 'STOP'),
+                    'unfinished update receipt prevents NFS enrollment')
+        root = CONFIG_PATH.parent
+        key = load_public_key()
+        installed, installed_payload = read_installed_lock()
+        deployment, payload = verify_local_deployment(config, deps, key)
+        require(deployment == installed and payload == installed_payload,
+                'signed generation differs from installed lock')
+        verify_ssd_update_source_protocol(config, deployment)
+        require_external_checkpoint_helper(load_signed_module(config, deployment, 'update-backup.py'),
+                                           nfs=True)
+        preflight = load_signed_module(config, deployment, 'preflight.py', directory='deploy/linux')
+        parse = preflight.get('_ext_parse_nfs_profile')
+        require(preflight.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL
+                and callable(parse), 'signed generation lacks NFS enrollment capability')
+        require_bound_runtime_launcher(config, deployment)
+        project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+        ssd = read_upload_lifecycle_contract(config, deployment)
+        require(ssd['mode'] == 'on', 'NFS enrollment requires SSD ON')
+        inventory_raw = read_upload_lifecycle_inventory()[2]
+        snapshot = _nfs_activation_snapshot(root)
+        prior, _ = _read_nfs_activation_journal(root)
+        docker = ['docker', '--config', config['docker_config'],
+                  '--host', 'unix:///var/run/docker.sock']
+        listed = check_output(config, deps, docker + [
+            'ps', '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + project,
+        ])
+        if listed:
+            require(prior is None and snapshot['active'] is not None
+                    and snapshot['active'] == snapshot['pending'] and snapshot['overlay'] is not None,
+                    'stop the verified stack before NFS enrollment')
+            binding = qualified_external_compose(config, deployment)
+            require(external_binding_has_nfs(binding) and binding['ssd'] == ssd,
+                    'stop the verified stack before refreshing its NFS binds')
+            qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
+            print(ready)
+            return
+
+        proof = {}
+        if prior is None:
+            validate_nfs_profile_append(snapshot['active'], snapshot['pending'], parse)
+            old_binding = qualified_external_compose(config, deployment)
+            old_sha = old_binding['sha256'] if old_binding is not None else None
+            require(old_sha == _nfs_sha(snapshot['overlay']),
+                    'NFS enrollment previous overlay identity changed')
+            proof['expected_old_overlay_sha256'] = old_sha
+        else:
+            validate_nfs_profile_append(_nfs_activation_old_profile(prior), snapshot['pending'], parse)
+
+        probe_lock = root / EXTERNAL_NFS_PROBE_LOCK
+        marker = b'homecloud-nfs-probe-v1\n'
+        if not _nfs_profile_present(probe_lock):
+            require(snapshot['active'] is None and prior is None,
+                    'active NFS approval lacks its original probe lock')
+            write_private_file(probe_lock, marker, gid=ROOT_GID)
+        require(read_upload_config_bytes(probe_lock, 0o600, 128) == marker,
+                'invalid NFS probe lock marker')
+        binding = qualified_external_compose(config, deployment, nfs_enrollment=True)
+        require(external_binding_has_nfs(binding) and binding['ssd'] == ssd,
+                'no qualified pending NFS profile')
+        receipt = publish_nfs_activation_authority(
+            root, binding, installed['manifest_sha256'], inventory_raw, ssd, parse, **proof)
+        rendered = json.loads(check_output(config, deps, qualified_compose_command(
+            config, binding, 'config', '--format', 'json', upload_receipt=ssd)))
+        compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
+        comparison = normalize_external_compose(compatibility, rendered, binding)
+        ssd_raw = read_upload_config_bytes(Path(ssd['override']), 0o600, 16384)
+        compatibility['without_qualified_upload'](
+            comparison, json.loads(ssd_raw, object_pairs_hook=unique_upload_json)['services']['backend'])
+        baseline = json.loads(check_output(config, deps, base_compose_command(
+            config, upload_receipt=ssd) + ['config', '--format', 'json']))
+        roles = {'db', 'backend', 'frontend', 'ingress'}
+        require(comparison == baseline and rendered.get('name') == project
+                and set(rendered['services']) in (roles, roles | {'preview-worker'}),
+                'NFS enrollment changed signed project identity')
+        for role, expected in zip(('backend', 'frontend'), lock_image_refs(installed)):
+            require(rendered['services'][role]['image'] == expected,
+                    'NFS enrollment changed signed runtime image')
+
+        require(qualified_external_compose(config, deployment, nfs_enrollment=True) == binding
+                and read_upload_lifecycle_inventory()[2] == inventory_raw
+                and read_upload_lifecycle_contract(config, deployment) == ssd
+                and read_installed_lock() == (installed, installed_payload)
+                and verify_local_deployment(config, deps, key) == (deployment, payload),
+                'NFS enrollment authority changed during Compose verification')
+        observed, _ = _read_nfs_activation_journal(root)
+        final, state = _nfs_activation_state(_nfs_activation_snapshot(root), binding,
+            installed['manifest_sha256'], inventory_raw, ssd, parse, prior=receipt)
+        require(observed == receipt == final and state == 'complete',
+                'NFS activation authority incomplete')
+        (root / EXTERNAL_NFS_ACTIVATION_NAME).unlink()
+        fsync_dir(root)
+        require(qualified_external_compose(config, deployment) == binding,
+                'NFS enrollment differs from published configuration')
+        check_output(config, deps, qualified_compose_command(config, binding, 'up', '--detach',
                      '--no-build', '--pull', 'never', '--force-recreate', '--wait',
                      '--wait-timeout', '180', upload_receipt=ssd), timeout=240)
         qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
@@ -10998,6 +11326,45 @@ class ManualSSDRecoveryWindow(NamedTuple):
     environment: dict
     descriptors: tuple
     verify_readiness: Callable[[], None]
+    reference_only_nfs_sources: int = 0
+    local_external_sources: Optional[int] = None
+
+
+def nfs_recovery_counts(binding):
+    if not external_binding_has_nfs(binding):
+        return 0, None
+    env = binding['backend']['environment']
+    try:
+        nfs = json.loads(env[EXTERNAL_NFS_ENV], object_pairs_hook=unique_upload_json)
+        local = json.loads(env['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'],
+                           object_pairs_hook=unique_upload_json)
+        require(type(nfs) is list and type(local) is list and 1 <= len(nfs)
+                and len(nfs)+len(local) <= 16, 'invalid NFS recovery source counts')
+        keys = [source['key'] for source in nfs + local]
+        require(all(type(key) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', key)
+                    for key in keys) and len(set(keys)) == len(keys),
+                'invalid NFS recovery source identities')
+        return len(nfs),len(local)
+    except (ValueError,TypeError,KeyError,RecursionError) as error:
+        raise Refusal('invalid qualified NFS recovery sources') from error
+
+
+def ordinary_source_receipt_fields(window):
+    return {'verified_sources'} | (
+        {'reference_only_nfs_sources','nfs_contents_included'}
+        if window.reference_only_nfs_sources else set())
+
+
+def ordinary_source_receipt_matches(result, window):
+    local = result.get('verified_sources')
+    if type(local) is not int or not 0 <= local <= 16:
+        return False
+    if not window.reference_only_nfs_sources:
+        return bool(local) == window.external_profile
+    return (type(result.get('reference_only_nfs_sources')) is int
+            and result['reference_only_nfs_sources'] == window.reference_only_nfs_sources
+            and local == window.local_external_sources
+            and result.get('nfs_contents_included') is False)
 
 
 @contextmanager
@@ -11035,6 +11402,10 @@ def manual_ssd_recovery_window(deps, *, action, generation=None):
         external = qualified_external_compose(config, deployment)
         require(external is None or external['ssd'] == upload,
                 'external and SSD recovery authorities differ')
+        nfs_count, local_count = nfs_recovery_counts(external)
+        if nfs_count:
+            require_external_checkpoint_helper(
+                load_signed_module(config, deployment, 'update-backup.py'), nfs=True)
         before = qualify_upload_runtime(config, deps, installed, project, expected_receipt=upload)
         compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
         check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
@@ -11074,6 +11445,7 @@ def manual_ssd_recovery_window(deps, *, action, generation=None):
             try:
                 yield ManualSSDRecoveryWindow(
                     identity, external is not None, environment, inherited, verify_readiness,
+                    nfs_count, local_count,
                 )
             finally:
                 opened = False
@@ -11130,13 +11502,11 @@ def qualify_ordinary_archive(deps, generation, *, validate_sql):
             'generation':generation,
             'application_members':4,'sql_validated':validate_sql,
         }
-        require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
+        require(type(result) is dict and set(result) == set(expected) | ordinary_source_receipt_fields(window)
                 and type(result.get('application_members')) is int
                 and all(result.get(key) == value for key,value in expected.items())
                 and result.get('sql_validated') is validate_sql
-                and type(result['verified_sources']) is int
-                and 0 <= result['verified_sources'] <= 16
-                and bool(result['verified_sources']) == window.external_profile,
+                and ordinary_source_receipt_matches(result, window),
                 'ordinary archive inspection identity mismatch')
         window.verify_readiness()
         return result
@@ -11253,16 +11623,14 @@ def ordinary_application_backup(deps, generation=None):
         result = run_ordinary_backup_producer(window,deps)
         expected = {'format':'homecloud-ordinary-archive-backup-v1','channel':window.identity['channel'],
                     'manifest_sha256':window.identity['manifest_sha256'],'offsite_verified':True}
-        require(type(result) is dict and set(result) == set(expected) | {
-                    'generation','verified_sources','source_cut_verified',
+        require(type(result) is dict and set(result) == set(expected) | ordinary_source_receipt_fields(window) | {
+                    'generation','source_cut_verified',
                 }
                 and all(result.get(key) == value for key,value in expected.items())
                 and result.get('offsite_verified') is True and result['source_cut_verified'] is True
                 and type(result['generation']) is str
                 and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',result['generation'])
-                and type(result['verified_sources']) is int
-                and 0 <= result['verified_sources'] <= 16
-                and bool(result['verified_sources']) == window.external_profile,
+                and ordinary_source_receipt_matches(result, window),
                 'ordinary application backup receipt identity differs')
         window.verify_readiness()
         return result
@@ -11278,13 +11646,11 @@ def ordinary_application_restore(deps,generation):
                     'manifest_sha256':window.identity['manifest_sha256'],'generation':generation,
                     'restored':True,'guest_registry_rewritten':False,
                     'external_reindex_required':window.external_profile}
-        require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
+        require(type(result) is dict and set(result) == set(expected) | ordinary_source_receipt_fields(window)
                 and all(result.get(key) == value for key,value in expected.items())
                 and result['restored'] is True and result['guest_registry_rewritten'] is False
                 and result['external_reindex_required'] is window.external_profile
-                and type(result['verified_sources']) is int
-                and 0 <= result['verified_sources'] <= 16
-                and bool(result['verified_sources']) == window.external_profile,
+                and ordinary_source_receipt_matches(result, window),
                 'ordinary application restore receipt identity differs')
         window.verify_readiness()
         return result
@@ -12844,6 +13210,9 @@ def ordinary_external_replacement(deps, generation, source_key):
     try:
         locks = acquire_operation_locks()
         verify_ssd_rollback_locks(locks)
+        require(not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_PROFILE_NAME)
+                and not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
+                'physical local source replacement does not support active NFS profiles')
         config = load_config()
         key = load_public_key()
         project, runtime_hash = verify_recovery_runtime(config, key, signed_updates=True)
@@ -12869,6 +13238,7 @@ def main(argv=None, deps=None):
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
+                                        'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
@@ -12929,6 +13299,10 @@ def main(argv=None, deps=None):
 
     require(args.generation is None, 'unexpected worker argument')
 
+    if args.mode == 'activate-external-nfs-libraries':
+        return activate_external_nfs_libraries(deps)
+    if args.mode == 'activate-external-nfs-libraries-test':
+        return activate_external_nfs_libraries(deps, channel='test')
     if args.mode == 'activate-external-libraries':
         return activate_external_libraries(deps)
     if args.mode == 'activate-external-libraries-test':

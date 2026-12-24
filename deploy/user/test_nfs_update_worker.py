@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Signed external NFS v2 authority tests, no Docker or live mounts."""
+import contextlib
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+spec=importlib.util.spec_from_file_location('worker_nfs',Path(__file__).with_name('update-worker.py'))
+w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+SOURCE={'version':2,'kind':'nfs4-readonly','key':'nas','server':'10.77.0.1','exportPath':'/','filesystemRoot':'/','minor':2,'security':'sys','rootHandleSha256':'a'*64,'markerSha256':'b'*64}
+NFS_RAW=json.dumps({'version':2,'sources':[SOURCE]},sort_keys=True,separators=(',',':')).encode()
+LOCAL_RAW=b'{"version":1,"sources":[{"key":"disk"}],"writers":[],"guestRegistry":null}'
+LOCAL_PLAN={'services':{'backend':{'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[{"key":"disk","root":"/external-libraries/disk"}]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':''},'volumes':[]}}}
+NFS_PLAN={'services':{'backend':{'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'','HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES':json.dumps([SOURCE],sort_keys=True,separators=(',',':'))},'volumes':[{'type':'bind','source':'/mnt/homecloud-external/nas','target':'/external-libraries/nas','read_only':True,'bind':{'create_host_path':False}}]}}}
+
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+
+class NfsSignedAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.config={'channel':'test','compose_project_dir':'/opt/homecloud','runtime_env':str(self.root/'runtime.env'),'docker_config':'/etc/homecloud/docker'}
+        self.local=self.root/'external-libraries.json';self.nfs=self.root/'external-libraries-nfs.json';self.pending=self.root/'external-libraries-nfs.pending.json';self.journal=self.root/'external-libraries-nfs.activation.json';self.overlay=self.root/'external-libraries.compose.json'
+        self.legacy=mock.Mock(return_value=LOCAL_PLAN);self.combined=mock.Mock(return_value=NFS_PLAN)
+        self.preflight={'qualify_external_profile':self.legacy,'qualify_external_sources':self.combined,'EXTERNAL_NFS_PROFILE_PROTOCOL':'external-nfs-readonly-v2'}
+        inventory={'ssd':{'mount':'/srv/db'},'hdd':{'mount':'/srv/files'},'upload':{'mount':'/srv/buffer'}}
+        self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
+        for patcher in (mock.patch.object(w,'CONFIG_PATH',self.root/'update-config.json'),mock.patch.object(w,'verify_deployment_parents'),mock.patch.object(w,'verify_deployment_directory'),mock.patch.object(w,'require_clean_ssd_baseline'),mock.patch.object(w,'load_signed_module',return_value=self.preflight),mock.patch.object(w,'read_upload_lifecycle_inventory',return_value=(self.root,inventory,b'inventory')),mock.patch.object(w,'read_upload_lifecycle_contract',return_value={'mode':'on'}),mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*a,**k:Path(path).read_bytes())):
+            self.stack.enter_context(patcher)
+    def publish(self,plan):
+        raw=(w.canonical(plan)+'\n').encode('ascii');self.overlay.write_bytes(raw);return raw
+    def test_v1_byte_exact_authority_and_original_helper(self):
+        self.local.write_bytes(LOCAL_RAW);raw=self.publish(LOCAL_PLAN)
+        binding=w.qualified_external_compose(self.config,{})
+        self.assertEqual(binding['authority_sha256'],sha(w.canonical({'profile_sha256':sha(LOCAL_RAW),'overlay_sha256':sha(raw)}).encode('ascii')))
+        self.legacy.assert_called_once();self.combined.assert_not_called()
+    def test_nfs_only_signed_helper_and_authority_include_nfs_profile(self):
+        self.nfs.write_bytes(NFS_RAW);raw=self.publish(NFS_PLAN)
+        binding=w.qualified_external_compose(self.config,{})
+        expected={'format':'external-libraries-parity-v2','local_profile_sha256':None,'nfs_profile_sha256':sha(NFS_RAW),'overlay_sha256':sha(raw)}
+        self.assertEqual(binding['authority_sha256'],sha(w.canonical(expected).encode('ascii')))
+        self.assertEqual(self.combined.call_args.args,(self.local,self.nfs));self.assertFalse(self.combined.call_args.kwargs['enrollment']);self.legacy.assert_not_called()
+        self.local.write_bytes(LOCAL_RAW)
+        another=w.qualified_external_compose(self.config,{})
+        self.assertNotEqual(another['authority_sha256'],binding['authority_sha256'])
+    def test_nfs_never_falls_back_to_old_signed_helper_or_stale_overlay(self):
+        self.nfs.write_bytes(NFS_RAW);self.publish(NFS_PLAN)
+        del self.preflight['qualify_external_sources']
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+        self.preflight['qualify_external_sources']=self.combined
+        self.overlay.write_bytes(b'old overlay')
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+    def test_prospective_enrollment_uses_pending_and_pending_journal_fences_other_modes(self):
+        self.pending.write_bytes(NFS_RAW);self.journal.write_bytes(b'activation')
+        with self.assertRaisesRegex(w.Refusal,'NFS activation'):w.qualified_external_compose(self.config,{})
+        binding=w.qualified_external_compose(self.config,{},nfs_enrollment=True)
+        self.assertIsNotNone(binding);self.assertEqual(self.combined.call_args.args,(self.local,self.pending));self.assertTrue(self.combined.call_args.kwargs['enrollment'])
+        self.journal.unlink();self.nfs.write_bytes(NFS_RAW)
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},enrollment=True)
+
+class NfsActivationStateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.root.mkdir(exist_ok=True)
+        self.nfs=self.root/'external-libraries-nfs.json';self.pending=self.root/'external-libraries-nfs.pending.json';self.overlay=self.root/'external-libraries.compose.json';self.journal=self.root/'external-libraries-nfs.activation.json';self.local=self.root/'external-libraries.json'
+        self.local.write_bytes(LOCAL_RAW);self.overlay.write_bytes(b'local overlay');self.pending.write_bytes(NFS_RAW)
+        self.ssd={'mode':'on','override':'/etc/homecloud/upload-ssd.compose.json'};payload=(w.canonical(NFS_PLAN)+'\n').encode('ascii')
+        self.binding={'payload':payload,'sha256':sha(payload),'authority_sha256':sha(w.canonical({'format':'external-libraries-parity-v2','local_profile_sha256':sha(LOCAL_RAW),'nfs_profile_sha256':sha(NFS_RAW),'overlay_sha256':sha(payload)}).encode('ascii')),'ssd':self.ssd}
+        self.manifest='d'*64;self.inventory=b'inventory'
+        def parse(raw):return {source['key']:source for source in json.loads(raw)['sources']}
+        self.parse=parse
+        self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
+        self.stack.enter_context(mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*a,**k:Path(path).read_bytes()))
+    def publish(self):
+        return w.publish_nfs_activation_authority(self.root,self.binding,self.manifest,self.inventory,self.ssd,self.parse,**({} if self.journal.exists() else {'expected_old_overlay_sha256':sha(b'local overlay')}))
+    def test_append_only_same_raw_or_strict_additions(self):
+        extra={**SOURCE,'key':'second','server':'10.77.0.2','markerSha256':'e'*64}
+        appended=json.dumps({'version':2,'sources':[SOURCE,extra]},sort_keys=True,separators=(',',':')).encode()
+        w.validate_nfs_profile_append(NFS_RAW,NFS_RAW,self.parse);w.validate_nfs_profile_append(NFS_RAW,appended,self.parse)
+        for changed in (json.dumps({'version':2,'sources':[{**SOURCE,'server':'10.77.0.9'}]}).encode(),json.dumps({'version':2,'sources':[extra]}).encode(),NFS_RAW+b'\n'):
+            with self.assertRaises(w.Refusal):w.validate_nfs_profile_append(NFS_RAW,changed,self.parse)
+    def test_first_publication_requires_exact_old_overlay_receipt(self):
+        for options in ({},{'expected_old_overlay_sha256':'0'*64}):
+            with mock.patch.object(w,'write_private_file') as write:
+                with self.assertRaises(w.Refusal):
+                    w.publish_nfs_activation_authority(self.root,self.binding,self.manifest,self.inventory,self.ssd,self.parse,**options)
+                write.assert_not_called()
+
+    def test_binding_from_changed_pending_or_local_never_publishes(self):
+        for path,wrong in ((self.local,b'changed-local'),(self.pending,NFS_RAW+b' ')):
+            original=path.read_bytes();path.write_bytes(wrong)
+            try:
+                with mock.patch.object(w,'write_private_file') as write:
+                    with self.assertRaises(w.Refusal):self.publish()
+                    write.assert_not_called()
+            finally:path.write_bytes(original)
+
+    def test_partial_profile_publication_replays_exact_pending_without_touching_local(self):
+        writes=[]
+        def interrupted(path,data,**kwargs):
+            writes.append(path)
+            if path==self.overlay:raise OSError('synthetic interruption')
+            path.write_bytes(data)
+        with mock.patch.object(w,'write_private_file',side_effect=interrupted):
+            with self.assertRaises(OSError):self.publish()
+        self.assertEqual(self.local.read_bytes(),LOCAL_RAW);self.assertEqual(self.nfs.read_bytes(),NFS_RAW)
+        self.assertEqual(self.overlay.read_bytes(),b'local overlay');self.assertTrue(self.journal.exists())
+        self.assertEqual(writes,[self.journal,self.nfs,self.overlay]);journal=self.journal.read_bytes();writes.clear()
+        def complete(path,data,**kwargs):writes.append(path);path.write_bytes(data)
+        with mock.patch.object(w,'write_private_file',side_effect=complete):receipt=self.publish()
+        self.assertEqual(writes,[self.overlay]);self.assertEqual(self.journal.read_bytes(),journal);self.assertEqual(self.overlay.read_bytes(),self.binding['payload']);self.assertEqual(self.local.read_bytes(),LOCAL_RAW)
+        self.assertEqual(receipt['desired_authority_sha256'],self.binding['authority_sha256'])
+        writes.clear()
+        with mock.patch.object(w,'write_private_file',side_effect=complete):self.publish()
+        self.assertEqual(writes,[])
+    def test_partial_replay_refuses_changed_local_pending_inventory_manifest_or_overlay(self):
+        with mock.patch.object(w,'write_private_file',side_effect=lambda path,data,**kw: path.write_bytes(data) if path!=self.overlay else (_ for _ in ()).throw(OSError('interrupted'))):
+            with self.assertRaises(OSError):self.publish()
+        cases=[(self.local,b'changed-local'),(self.pending,NFS_RAW+b' '),(self.overlay,b'unknown overlay'),(self.nfs,b'wrong profile')]
+        for path,wrong in cases:
+            before=path.read_bytes();path.write_bytes(wrong)
+            try:
+                with mock.patch.object(w,'write_private_file') as write:
+                    with self.assertRaises(w.Refusal):self.publish()
+                    write.assert_not_called()
+            finally:path.write_bytes(before)
+        self.inventory=b'changed inventory'
+        with self.assertRaises(w.Refusal):self.publish()
+        self.inventory=b'inventory';self.manifest='f'*64
+        with self.assertRaises(w.Refusal):self.publish()
+    def test_nfs_activation_worker_cli_does_not_replace_local_enrollment(self):
+        for command,options in (('activate-external-nfs-libraries',{}),('activate-external-nfs-libraries-test',{'channel':'test'})):
+            with mock.patch.object(w,'activate_external_nfs_libraries',create=True) as activate:
+                deps=mock.Mock();w.main([command],deps);activate.assert_called_once_with(deps,**options)
+
+
+class NfsActivationEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.config={'channel':'test','compose_project_dir':'/opt/homecloud','runtime_env':str(self.root/'runtime.env'),'docker_config':'/etc/homecloud/docker'}
+        (self.root/'external-libraries-nfs.pending.json').write_bytes(NFS_RAW)
+        self.installed={'manifest_sha256':'d'*64};self.ssd={'mode':'on','override':str(self.root/'upload-ssd.compose.json')}
+        self.preflight={'_ext_parse_nfs_profile':lambda raw:{source['key']:source for source in json.loads(raw)['sources']},'EXTERNAL_NFS_PROFILE_PROTOCOL':'external-nfs-readonly-v2'}
+        self.helper={'EXTERNAL_AUTHORITY_HANDOFF':w.EXTERNAL_AUTHORITY_HANDOFF,'EXTERNAL_NFS_PROFILE_PROTOCOL':'external-nfs-readonly-v2'}
+        self.running=True
+        def load(_config,_lock,name,**_kwargs):return self.preflight if name=='preflight.py' else self.helper
+        def command(_config,_deps,argv,**_kwargs):
+            if 'ps' in argv:return 'live' if self.running else ''
+            raise AssertionError('unexpected command under gate')
+        self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
+        mocks={'CONFIG_PATH':self.root/'update-config.json','BASE_DIR':self.root/'update',
+               '__homecloud_ssd_launcher_protocol__':w.SSD_LAUNCHER_PROTOCOL}
+        for name,value in mocks.items():self.stack.enter_context(mock.patch.object(w,name,value,create=True))
+        self.stack.enter_context(mock.patch.object(w.sys,'platform','linux'));self.stack.enter_context(mock.patch.object(w.os,'geteuid',return_value=0))
+        for name,value in {
+            'load_config':self.config,'configured_channel':'test','check_ssd_setup':True,'acquire_operation_locks':(1,2),
+            'verify_ssd_rollback_locks':None,'assert_no_foreign_operation':None,'journal_exists':False,
+            'checkpoint_intent':self.root/'checkpoint','load_public_key':b'key','read_installed_lock':(self.installed,b'signed'),
+            'verify_local_deployment':(self.installed,b'signed'),'verify_ssd_update_source_protocol':None,
+            'require_bound_runtime_launcher':None,'verify_recovery_runtime':('project','b'*64),
+            'read_upload_lifecycle_contract':self.ssd,'read_upload_lifecycle_inventory':(self.root,{},b'inventory'),
+            'release_operation_locks':None}.items():self.stack.enter_context(mock.patch.object(w,name,return_value=value))
+        self.stack.enter_context(mock.patch.object(w,'load_signed_module',side_effect=load))
+        self.stack.enter_context(mock.patch.object(w,'check_output',side_effect=command))
+        self.stack.enter_context(mock.patch.object(w,'read_upload_config_bytes',side_effect=lambda path,*a,**k:Path(path).read_bytes()))
+    def test_running_stack_blocks_changed_nfs_enrollment_before_any_write(self):
+        with mock.patch.object(w,'write_private_file') as write, mock.patch.object(w,'qualified_external_compose') as qualify:
+            with self.assertRaisesRegex(w.Refusal,'stop the verified stack'):w.activate_external_nfs_libraries(mock.Mock(),channel='test')
+            write.assert_not_called();qualify.assert_not_called()
+    def test_signed_nfs_checkpoint_capability_required_before_any_write(self):
+        self.running=False;del self.helper['EXTERNAL_NFS_PROFILE_PROTOCOL']
+        with mock.patch.object(w,'write_private_file') as write:
+            with self.assertRaisesRegex(w.Refusal,'NFS'):w.activate_external_nfs_libraries(mock.Mock(),channel='test')
+            write.assert_not_called()
+    def test_running_exact_pending_profile_is_idempotent(self):
+        (self.root/'external-libraries-nfs.json').write_bytes(NFS_RAW);(self.root/'external-libraries.compose.json').write_bytes(b'overlay')
+        binding={'backend':NFS_PLAN['services']['backend'],'ssd':self.ssd}
+        with mock.patch.object(w,'qualified_external_compose',return_value=binding),mock.patch.object(w,'qualify_upload_runtime') as runtime,mock.patch.object(w,'write_private_file') as write:
+            w.activate_external_nfs_libraries(mock.Mock(),channel='test');runtime.assert_called_once();write.assert_not_called()
+
+
+    def _stopped_fixture(self, *, mismatch=False, interrupt_overlay=False):
+        self.running=False
+        root=self.root
+        overlay=root/'external-libraries.compose.json'
+        active=root/'external-libraries-nfs.json'
+        journal=root/'external-libraries-nfs.activation.json'
+        payload=(w.canonical(NFS_PLAN)+'\n').encode('ascii')
+        authority=sha(w.canonical({'format':'external-libraries-parity-v2','local_profile_sha256':None,
+                                   'nfs_profile_sha256':sha(NFS_RAW),'overlay_sha256':sha(payload)}).encode('ascii'))
+        binding={'backend':NFS_PLAN['services']['backend'],'path':str(overlay),'ssd':self.ssd,
+                 'payload':payload,'sha256':sha(payload),'authority_sha256':authority}
+        Path(self.ssd['override']).write_text('{"services":{"backend":{}}}')
+        baseline={'name':'project','services':{key:{'image':key} for key in ('db','backend','frontend','ingress')}}
+        rendered={**baseline,'services':{**baseline['services'],'backend':{**baseline['services']['backend'],**binding['backend']}}}
+        compat={'without_qualified_external':lambda project,backend:baseline if not mismatch else {},
+                'without_qualified_upload':mock.Mock()}
+        prior_loader=w.load_signed_module.side_effect
+        w.load_signed_module.side_effect=lambda *a,**kw:compat if a[2]=='update-compatibility.py' else prior_loader(*a,**kw)
+        def qualify(_config,_lock,**kw):
+            if kw.get('nfs_enrollment'):return binding
+            return binding if active.exists() and overlay.exists() else None
+        def command(_config,_deps,argv,**kw):
+            if 'ps' in argv:return ''
+            if 'config' in argv:
+                self.assertTrue(journal.exists())
+                return json.dumps(rendered if str(overlay) in argv else baseline)
+            if 'up' in argv:
+                self.assertFalse(journal.exists());self.assertEqual(active.read_bytes(),NFS_RAW)
+                self.assertEqual(overlay.read_bytes(),payload);return 'running'
+            raise AssertionError(argv)
+        def write(path,data,**kw):
+            if interrupt_overlay and path == overlay:raise OSError('synthetic interruption')
+            path.write_bytes(data)
+        w.check_output.side_effect=command
+        self.stack.enter_context(mock.patch.object(w,'qualified_external_compose',side_effect=qualify))
+        self.stack.enter_context(mock.patch.object(w,'write_private_file',side_effect=write))
+        self.stack.enter_context(mock.patch.object(w,'lock_image_refs',return_value=('backend','frontend')))
+        self.stack.enter_context(mock.patch.object(w,'base_compose_command',side_effect=lambda *a,**kw:['docker','compose']))
+        self.stack.enter_context(mock.patch.object(w,'fsync_dir'))
+        runtime=self.stack.enter_context(mock.patch.object(w,'qualify_upload_runtime'))
+        return active,overlay,journal,runtime,binding
+    def test_stopped_activation_removes_journal_only_after_render_and_signed_proof(self):
+        active,overlay,journal,runtime,binding=self._stopped_fixture()
+        w.activate_external_nfs_libraries(mock.Mock(),channel='test')
+        self.assertEqual(active.read_bytes(),NFS_RAW);self.assertEqual(overlay.read_bytes(),binding['payload'])
+        self.assertFalse(journal.exists());runtime.assert_called_once()
+    def test_render_mismatch_keeps_journal_and_never_starts(self):
+        active,overlay,journal,runtime,_=self._stopped_fixture(mismatch=True)
+        with self.assertRaisesRegex(w.Refusal,'signed project identity'):
+            w.activate_external_nfs_libraries(mock.Mock(),channel='test')
+        self.assertTrue(journal.exists());runtime.assert_not_called()
+        self.assertFalse(any('up' in call.args[2] for call in w.check_output.call_args_list))
+    def test_interrupted_overlay_never_starts(self):
+        active,overlay,journal,runtime,_=self._stopped_fixture(interrupt_overlay=True)
+        with self.assertRaises(OSError):w.activate_external_nfs_libraries(mock.Mock(),channel='test')
+        self.assertTrue(journal.exists());self.assertEqual(active.read_bytes(),NFS_RAW)
+        self.assertFalse(overlay.exists());runtime.assert_not_called()
+
+
+class NfsRecoveryReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.identity={'channel':'test','manifest_sha256':'d'*64}
+        self.generation='hc_20261224T120000Z_0123456789abcdef'
+        self.window=w.ManualSSDRecoveryWindow(self.identity,True,{},(),mock.Mock(),1,0)
+        self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
+        self.stack.enter_context(mock.patch.object(w,'manual_ssd_recovery_window',side_effect=lambda *a,**kw:contextlib.nullcontext(self.window)))
+    def check_receipts(self,counts):
+        receipts=[
+            (w.ordinary_application_backup,(), 'run_ordinary_backup_producer',
+             {'format':'homecloud-ordinary-archive-backup-v1','generation':self.generation,'offsite_verified':True,'source_cut_verified':True}),
+            (w.ordinary_archive_inspection,(self.generation,), 'run_ordinary_archive_inspection_probe',
+             {'format':'homecloud-ordinary-archive-inspection-v1','generation':self.generation,'application_members':4,'sql_validated':False}),
+            (w.ordinary_archive_validation,(self.generation,), 'run_ordinary_archive_inspection_probe',
+             {'format':'homecloud-ordinary-archive-validation-v1','generation':self.generation,'application_members':4,'sql_validated':True}),
+            (w.ordinary_application_restore,(self.generation,), 'run_ordinary_writer_producer',
+             {'format':'homecloud-ordinary-archive-restore-v1','generation':self.generation,'restored':True,'guest_registry_rewritten':False,'external_reindex_required':True}),
+        ]
+        for function,args,helper,base in receipts:
+            good={**base,**self.identity,**counts}
+            with mock.patch.object(w,helper,return_value=good):
+                self.assertEqual(function(mock.Mock(),*args),good)
+            for wrong in ({'verified_sources':True},{'verified_sources':99},
+                          {'reference_only_nfs_sources':0},{'reference_only_nfs_sources':True},
+                          {'nfs_contents_included':True},{'nfs_contents_included':0}):
+                with self.subTest(operation=function.__name__,wrong=wrong):
+                    with mock.patch.object(w,helper,return_value={**good,**wrong}):
+                        with self.assertRaises(w.Refusal):function(mock.Mock(),*args)
+            for key in ('reference_only_nfs_sources','nfs_contents_included'):
+                missing={k:v for k,v in good.items() if k != key}
+                with mock.patch.object(w,helper,return_value=missing):
+                    with self.assertRaises(w.Refusal):function(mock.Mock(),*args)
+    def test_nfs_only_ordinary_backup_inspection_validation_restore(self):
+        self.check_receipts({'verified_sources':0,'reference_only_nfs_sources':1,'nfs_contents_included':False})
+    def test_mixed_local_nfs_counts(self):
+        self.window=self.window._replace(reference_only_nfs_sources=2,local_external_sources=3)
+        self.check_receipts({'verified_sources':3,'reference_only_nfs_sources':2,'nfs_contents_included':False})
+    def test_legacy_recovery_has_no_nfs_fields(self):
+        self.window=w.ManualSSDRecoveryWindow(self.identity,True,{},(),mock.Mock())
+        good={**self.identity,'format':'homecloud-ordinary-archive-backup-v1','generation':self.generation,'offsite_verified':True,'source_cut_verified':True,'verified_sources':1}
+        with mock.patch.object(w,'run_ordinary_backup_producer',return_value=good):
+            self.assertEqual(w.ordinary_application_backup(mock.Mock()),good)
+        with mock.patch.object(w,'run_ordinary_backup_producer',return_value={**good,'reference_only_nfs_sources':0,'nfs_contents_included':False}):
+            with self.assertRaises(w.Refusal):w.ordinary_application_backup(mock.Mock())
+
+
+if __name__=='__main__':unittest.main()

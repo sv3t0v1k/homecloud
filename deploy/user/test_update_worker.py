@@ -11737,7 +11737,8 @@ class ManualSSDAdmissionTests(unittest.TestCase):
             upload = {'mode':'on','inventory_sha256':'3'*64,'override':'/etc/homecloud/upload-ssd.compose.json',
                       'override_sha256':'4'*64,'gate_sha256':'5'*64}
             approved = {'path':'/etc/homecloud/external-libraries.compose.json',
-                        'authority_sha256':'6'*64,'sha256':'7'*64,'ssd':upload} if external else None
+                        'authority_sha256':'6'*64,'sha256':'7'*64,'ssd':upload,
+                        'backend':{'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[{"key":"disk"}]'}}} if external else None
             expected = {'format':'homecloud-manual-ssd-admission-v1','channel':channel,
                         'manifest_sha256':lock['manifest_sha256'],'external_profile':external}
             descriptors = (8,9)
