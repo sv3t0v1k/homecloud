@@ -356,6 +356,51 @@ describe('UploadQueue', () => {
     expect(resumedHash).toBe(true)
   },8000)
 
+  it('never imports a late discovery response into a prior account queue after owner changes', async () => {
+    const server=fixture(), arrived=deferred(), reply=deferred()
+    server.sessions.set('foreign',{uploadId:'foreign',filename:'OTHER-ACCOUNT.bin',totalSize:3,chunkSize:3,totalChunks:1,uploadedSize:0,status:'pending',expiresAt:'2030-01-01T00:00:00Z',chunks:[]})
+    server.onDiscovery=async()=>{arrived.resolve();await reply.promise}
+    const q=queue(window.localStorage), ownerGeneration=tokenStorage.getOwnerGeneration()
+    const discovery=q.discover();await arrived.promise
+    tokenStorage.clear();reply.resolve();await discovery
+    expect(q.getSnapshot()).toHaveLength(0)
+    expect(window.localStorage.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
+    await q.discover()
+    expect(server.calls.filter(call=>call.url==='/uploads/sessions')).toHaveLength(1)
+    expect(server.calls.find(call=>call.url==='/uploads/sessions')?.ownerGenerationUsed).toEqual(ownerGeneration)
+  })
+
+  it('uses the captured account generation for limits and discovery', async () => {
+    const server=fixture(), generation=tokenStorage.getOwnerGeneration(), q=queue()
+    await q.discover()
+    const [id]=q.enqueue([file('owner-context.bin',3)])
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('completed'))
+    expect(server.calls.filter(call=>call.url==='/uploads/limits'||call.url==='/uploads/sessions').every(call=>call.ownerGenerationUsed===generation)).toBe(true)
+  })
+
+  it('never retries an automatic admission POST after the maintenance deadline crossed in backoff', async () => {
+    const server=fixture(), original=request.getMockImplementation()!
+    const realNow=Date.now.bind(Date);let offset=0,admissions=0
+    const clock=vi.spyOn(Date,'now').mockImplementation(()=>realNow()+offset)
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'})
+    request.mockImplementation(async cfg=>{
+      if(cfg.url==='/uploads/limits')return {effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,ownerAdmissionReplay:true}
+      if(cfg.url==='/uploads/session'){
+        admissions++
+        if(admissions===1)throw new ApiError('Maintenance','server',503,undefined,'UPLOAD_MAINTENANCE_PAUSED')
+        if(admissions===2){offset=3*60*60_000;throw new ApiError('temporary busy','busy',503)}
+      }
+      return original(cfg)
+    })
+    try{
+      const q=queue();const [id]=q.enqueue([file('deadline.bin',3)])
+      await vi.waitFor(()=>expect(state(q,id).maintenanceWaiting).toBe(true))
+      await vi.waitFor(()=>expect(admissions).toBe(2),{timeout:5000})
+      await vi.waitFor(()=>expect(state(q,id)).toMatchObject({state:'paused',maintenanceWaiting:false}),{timeout:2500})
+      expect(server.creates()).toBe(0);expect(admissions).toBe(2)
+    }finally{clock.mockRestore()}
+  },8000)
+
   it('starts on two SSD lanes, probes four on a sufficiently large file, and never overlaps the next file', async () => {
     const server = fixture()
     const original = request.getMockImplementation()!

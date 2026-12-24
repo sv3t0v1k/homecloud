@@ -4,7 +4,7 @@ import { tokenStorage } from '../auth/tokenStorage'
 import { apiRequest } from '../api/client'
 import { ApiError, isUploadCapacityError, isUploadBusyError, isUploadMaintenanceError, isSsdFinalizationBusy } from '../api/errors'
 import type { FileItem } from '../types/files'
-import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, abortableDelay, retryAfterDelay, type RetryBudget, type UploadLimits } from './upload'
+import { selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, abortableDelay, retryAfterDelay, type RetryBudget, type UploadLimits } from './upload'
 
 import { hashFileSha256 } from './wholeSha256'
 
@@ -134,6 +134,7 @@ const CONCURRENT_FILES = 2
 const WAIT_BUDGET_MS = 300_000
 const MAX_HDD_WAIT_MS = 2 * 60 * 60_000
 class HddWaitElapsed extends Error {}
+class MaintenanceWaitElapsed extends Error {}
 class SessionUnavailable extends Error {
   constructor() { super('Сессия больше недоступна или срок истёк. Проверьте папку назначения перед новой загрузкой.') }
 }
@@ -352,7 +353,9 @@ export class UploadQueue {
 
   async ownerTreeLedger() {
     if (this.transport || typeof crypto.randomUUID !== 'function' || !crypto.subtle) return null
-    if (!(await getUploadLimits()).ownerAdmissionReplay) return null
+    const limits = await this.getLimits()
+    if (!this.currentOwner()) throw new ApiError('Сеанс пользователя изменился. Передача остановлена.', 'authentication')
+    if (!limits.ownerAdmissionReplay) return null
     const prefix = `${this.storageKey}.tree.`
     this.compactTreeLedgers(prefix)
     const key = (digest: string) => `${prefix}${digest}`
@@ -523,13 +526,13 @@ export class UploadQueue {
 
   /** Discover owner-authorized server sessions, including a creation response lost to interruption. */
   discover(): Promise<void> {
-    if (this.transport) return Promise.resolve()
+    if (this.transport || !this.currentOwner()) return Promise.resolve()
     // Explicit authenticated remount reactivates the instance after StrictMode effect replay.
     this.disposed = false
     if (this.discovery) return this.discovery
-    this.discovery = this.requests.run(() => apiRequest<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' }))
+    this.discovery = this.requests.run(() => this.request<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' }))
       .then((result) => {
-        if (this.disposed) return
+        if (this.disposed || !this.currentOwner()) return
         const sessions = Array.isArray(result) ? result : result.sessions
         this.discoveryFailed = false
         this.discoveryMayBeTruncated = sessions.length >= OWNER_DISCOVERY_LIMIT
@@ -586,7 +589,14 @@ export class UploadQueue {
   }
 
   private request<T>(config: AxiosRequestConfig): Promise<T> {
+    if (!this.currentOwner()) return Promise.reject(new ApiError('Сеанс пользователя изменился. Передача остановлена.', 'authentication'))
     return this.transport ? this.transport.request<T>(config) : apiRequest<T>({ ...config, ownerGenerationUsed: this.ownerGeneration })
+  }
+
+  private getLimits(signal?: AbortSignal): Promise<UploadLimits> {
+    return this.transport ? this.transport.limits() : this.request<UploadLimits>({
+      method: 'GET', url: '/uploads/limits', signal, timeout: REQUEST_TIMEOUT_MS,
+    })
   }
 
   private complete(uploadId: string, signal?: AbortSignal, onReceipt?: (file: FileItem) => void, timeout?: number) {
@@ -647,7 +657,7 @@ export class UploadQueue {
         job.lastModified = file.lastModified
         if (this.stopped(job)) return
         const limits = await withChunkRetry(() => this.requests.run(
-          () => this.transport ? this.transport.limits() : getUploadLimits(), job.control?.signal,
+          () => this.getLimits(job.control?.signal), job.control?.signal,
         ), job.control?.signal, 250, job.budget)
         if (this.stopped(job)) return
         if (!job.ownerKey && (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes)) {
@@ -706,6 +716,10 @@ export class UploadQueue {
         job.view.canRetry = false
         job.view.error = error.message
         job.file = undefined
+      } else if (error instanceof MaintenanceWaitElapsed) {
+        this.clearMaintenance(job)
+        job.view.state = job.file ? 'paused' : 'needs-file'
+        job.view.error = 'Время автоматического ожидания обслуживания истекло. Нажмите «Продолжить».'
       } else if (error instanceof HddWaitElapsed) {
         job.view.state = 'paused'
         job.view.error = `Автоматическое ожидание записи на HDD закончилось. Части уже приняты сервером. Чтобы проверить сессию и завершить запись, нажмите «${this.transport ? 'Повторить неудачные операции' : 'Продолжить'}».`
@@ -729,6 +743,12 @@ export class UploadQueue {
         }
         job.view.state = 'error'
         job.view.error = 'Не удалось подтвердить доступ к загрузке.'
+      } else if (job.view.maintenanceWaiting) {
+        // Bounded retry of the probe itself already finished. Do not fork an
+        // ordinary background retry window outside the authorized maintenance one.
+        this.clearMaintenance(job)
+        job.view.state = job.file ? 'paused' : 'needs-file'
+        job.view.error = 'Не удалось подтвердить, что сервер открыл приём загрузок. Нажмите «Продолжить» после проверки связи.'
       } else if (this.scheduleDeferredRetry(job, error)) {
         this.clearMaintenance(job)
         return
@@ -886,6 +906,9 @@ export class UploadQueue {
       if (!chunkSize) throw new Error('Не удалось определить размер части.')
       const retryAdmission = job.ownerKey ? withChunkRetry : withAdmissionRetry
       const session = await retryAdmission(() => this.requests.run(async () => {
+        // A request slot or Retry-After can consume the rest of the window.
+        // Recheck immediately before each actual admission attempt.
+        if (job.view.maintenanceWaiting && Date.now() >= (job.maintenanceDeadline ?? 0)) throw new MaintenanceWaitElapsed()
         if (this.transport) {
           job.createDeadline ??= Date.now() + 23 * 60 * 60_000
           if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
