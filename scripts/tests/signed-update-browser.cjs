@@ -12,9 +12,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const BASE_COMMIT = '9f76b4b71fed2af1cb4ba562511b145e604424cf';
 const BASE_RELEASE = '080cf8599c37f365d92114727494b8d39e75663afc95b1c579d6fc87812f3cbe';
-const RELEASE_FIXTURE_COMMIT = '49fef12efbe8fd85328ef20402ca6393a6b4f600';
-const RELEASE_FIXTURE_MANIFEST = 'a514a5c8576f129c018879f02a337193e071267f86fd33730b080ebd94b36ac2';
-const RELEASE_FIXTURE_TAG = 'v1.0.7';
+const RELEASE_FIXTURE_COMMIT = '41281ad0b0289e4eaf5cfb5788381184cbbb402c';
+const RELEASE_FIXTURE_MANIFEST = '4f50cc1d53d891418ad3698d1049d3c1c32800ee792a652d7de39c2b9b1a47ed';
+const RELEASE_FIXTURE_TAG = 'v1.0.8';
 const BASE_TREE = 'ae8dd797f713ea592d581f9ff169583cb7c88bc9';
 const TEST_BASELINE_COMMIT = 'f153b5680e8be2b7f2ac13a3df7ed41c16e21f48';
 const TEST_BASELINE_MANIFEST = '44aabd45654d76fa5ed127d0f62bd132a9890f2736866facf32165ed183b0ab1';
@@ -125,7 +125,7 @@ function validatePlan(raw) {
   if (target !== null || mode === 'install') {
     requireCheck(identity(target) && target.commit !== baseline.commit && target.manifestSha256 !== baseline.manifestSha256 &&
       target.manifestSha256 !== BASE_RELEASE && (channel === 'test' ? target.version === `test-${target.commit}` :
-        newerStable(target.version, releaseFixture ? 7 : 6)), 'INVALID_TARGET');
+        newerStable(target.version, releaseFixture ? 8 : 6)), 'INVALID_TARGET');
   }
   if (historicalInstall) requireCheck(exactPublishedB(target), 'INVALID_TARGET');
   if (nextTestFixture) requireCheck(target.commit === NEXT_TEST_COMMIT && target.manifestSha256 === NEXT_TEST_MANIFEST, 'INVALID_TARGET');
