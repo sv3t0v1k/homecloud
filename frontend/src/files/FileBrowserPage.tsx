@@ -852,9 +852,9 @@ function DirectoryTable({
       return new Set([key])
     })
   }
-  const [menuState, setMenuState] = useState<{ x: number; y: number; key: string } | null>(null)
+  const [menuState, setMenuState] = useState<{ x: number; y: number; key: string; name: string } | null>(null)
   const menuReturnFocus = useRef<HTMLElement | null>(null)
-  function contextMenu(event: React.MouseEvent<HTMLTableRowElement>, key: string) {
+  function contextMenu(event: React.MouseEvent<HTMLTableRowElement>, key: string, name: string) {
     if ((event.target as HTMLElement).closest('.file-actions, input, label')) return
     event.preventDefault()
     if (!selection.has(key)) {
@@ -862,7 +862,8 @@ function DirectoryTable({
       setSelection(new Set([key]))
     }
     menuReturnFocus.current = event.currentTarget.querySelector<HTMLElement>('.file-name')
-    setMenuState({ x: event.clientX, y: event.clientY, key })
+    menuReturnFocus.current?.focus({ preventScroll: true })
+    setMenuState({ x: event.clientX, y: event.clientY, key, name })
   }
   function closeContextMenu() {
     setMenuState(null)
@@ -1251,10 +1252,10 @@ function DirectoryTable({
             <th scope="col"><span className="sr-only">Действия</span></th>
           </tr></thead>
           <tbody>
-            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${highlightedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
+            {folders.map((folder) => <tr data-object-key={`folder:${folder.id}`} className={`directory-row${selection.has(`folder:${folder.id}`) ? ' is-selected' : ''}${highlightedKey === `folder:${folder.id}` ? ' is-located' : ''}${itemsDrop.dropKey === `folder:${folder.id}` ? ' is-drop-target' : ''}`} key={`folder-${folder.id}`} draggable onDragStart={(event) => rowDragStart(event, `folder:${folder.id}`)} onDragEnd={rowDragEnd} {...itemsDrop.targetHandlers(`folder:${folder.id}`, folder.id)} onContextMenu={(event) => contextMenu(event, `folder:${folder.id}`, folder.name)} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) select(`folder:${folder.id}`, event) }}>
               <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${folder.name}`} type="checkbox" checked={selection.has(`folder:${folder.id}`)} onChange={() => {}} onClick={(event) => select(`folder:${folder.id}`, event, true)} /></label><span className="file-icon file-icon-folder"><Icon name="folder" /></span><ObjectName name={folder.name} onOpen={() => onOpenFolder(folder)} /></td>
               <td className="file-meta"><span className="mobile-label">Тип: </span>Папка</td><td className="file-meta file-meta-empty" /><td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(folder.updatedAt)}</td>
-              <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu label={`Действия: ${folder.name}`} disabled={pending} items={[
+              <td className="file-actions"><OpenObjectButton icon="chevron" label={`Открыть папку ${folder.name}`} onOpen={() => onOpenFolder(folder)} /><ActionMenu objectName={folder.name} label={`Действия: ${folder.name}`} disabled={pending} items={[
                 { label: 'Открыть', icon: 'folder', onSelect: () => onOpenFolder(folder) },
         ...favoriteItems(folder.shareFileId),
                 { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: folder.shareFileId, folderId: folder.id, name: folder.name, isFolder: true }) },
@@ -1263,7 +1264,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1285,6 +1286,7 @@ function DirectoryTable({
       {menuState ? (
         <ContextMenu
           items={contextMenuItems(menuState.key)}
+          objectName={menuState.name}
           label="Действия с объектом"
           onClose={closeContextMenu}
           x={menuState.x}
@@ -1317,7 +1319,7 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
-    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu label={`Действия: ${file.name}`} disabled={disabled} items={[
+    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu objectName={file.name} label={`Действия: ${file.name}`} disabled={disabled} items={[
       { label: 'Просмотр', icon: 'file', onSelect: onPreview },
       ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
@@ -1486,29 +1488,53 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const [collapsed, setCollapsed] = useState(false)
   const [estimate] = useState(() => new QueueEta())
   const [reading, setReading] = useState<ReturnType<QueueEta['update']>>(null)
+  const uploading = items.filter(item => item.state === 'uploading')
   useEffect(() => {
-    setReading(estimate.update(items, Date.now()))
+    const update = () => setReading(estimate.update(items, Date.now()))
+    update()
+    // Долгая часть может не подтверждаться десятки секунд. Не оставлять
+    // прежнюю оценку скорости и ETA неподвижной между подтверждениями.
+    if (!items.some(item => item.state === 'uploading')) return
+    const timer = window.setInterval(update, 1000)
+    return () => window.clearInterval(timer)
   }, [estimate, items])
-  const uploading = items.filter((item) => item.state === 'uploading')
-  const saving = items.filter((item) => item.state === 'completing').length
-  const completed = items.filter((item) => item.state === 'completed').length
-  const cancelled = items.filter((item) => item.state === 'cancelled').length
-  const problems = items.filter((item) => item.state === 'error' || item.state === 'unavailable' || item.needsFile || item.state === 'paused').length
-  const pending = items.length - uploading.length - saving - completed - cancelled - problems
+  const count = (...states: string[]) => items.filter(item => states.includes(item.state)).length
+  const saving = count('completing')
+  const waiting = count('waiting-hdd')
+  const completed = count('completed')
+  const cancelled = count('cancelled')
+  const problems = items.filter(item => item.state === 'unavailable' || (!item.canFinishWithoutSource && (item.state === 'error' || item.needsFile))).length
+  const needSaving = items.filter(item => item.canFinishWithoutSource && ['needs-file','paused','error'].includes(item.state)).length
+  const paused = items.filter(item => item.state === 'paused' && !item.canFinishWithoutSource && !item.needsFile).length
+  const preparing = count('preparing','hashing')
+  const pending = count('selected','queued')
+  const retrying = count('retrying')
+  const stopping = count('pausing','cancelling')
   const retryable = items.filter(item => item.state === 'error' && item.canRetry && !item.cancellationPending).length
   const phases = [
+    items.length - cancelled > 0 ? `Готово: ${completed} из ${items.length - cancelled}` : null,
     uploading.length ? `Загружается: ${uploading.length}` : null,
     saving ? `Сохраняется: ${saving}` : null,
-    pending ? `В работе: ${pending}` : null,
-    completed ? `Готово: ${completed}` : null,
+    waiting ? `Ждут записи: ${waiting}` : null,
+    needSaving ? `Завершить сохранение: ${needSaving}` : null,
+    preparing ? `Подготовка: ${preparing}` : null,
+    pending ? `В очереди: ${pending}` : null,
+    retrying ? `Повтор: ${retrying}` : null,
+    paused ? `На паузе: ${paused}` : null,
+    stopping ? `Приостановка/отмена: ${stopping}` : null,
     cancelled ? `Отменено: ${cancelled}` : null,
     problems ? `Требуют внимания: ${problems}` : null,
   ].filter(Boolean).join(' · ')
   const speed = uploading.length ? reading : null
-  const percent = uploading.length
-    ? Math.floor(100 * uploading.reduce((sum, item) => sum + item.committedBytes, 0) /
-      uploading.reduce((sum, item) => sum + item.size, 0))
-    : null
+  // В знаменателе вся текущая пачка, включая уже сохранённые и ожидающие
+  // файлы. Убираем лишь отменённые/недоступные сессии, где байты не считаются.
+  const totals = items.reduce((sum,item) => {
+    if (item.state === 'cancelled' || item.state === 'unavailable' || !Number.isSafeInteger(item.size) || item.size <= 0) return sum
+    sum.size += BigInt(item.size)
+    sum.received += BigInt(Math.max(0, Math.min(item.size, item.committedBytes)))
+    return sum
+  }, {size:0n,received:0n})
+  const percent = totals.size > 0n ? Number(100n * totals.received / totals.size) : null
   const destinations = useUploadDestinations(items)
   const treeRecovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
   const treeDurability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
@@ -1523,14 +1549,13 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       })
     }} type="button">{activeTreeRecovery.label}</button> : null}
   </div> : null
-  if (!items.length) return treeNotice
+  if (!items.length && !treeNotice) return null
   return <section
     className="upload-manager liquid-upload-dock"
     aria-label="Загрузки"
     data-collapsed={collapsed ? 'true' : 'false'}
-    data-completed={completed === items.length ? 'true' : 'false'}
+    data-completed={items.length > 0 && completed === items.length ? 'true' : 'false'}
   >
-    {treeNotice}
     <button
       className="button button--ghost upload-summary"
       aria-expanded={!collapsed}
@@ -1543,11 +1568,10 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       <span className="upload-dock-mark" aria-hidden="true"><Icon name="upload" /></span>
       <span className="upload-dock-heading">
         <strong>Пульт загрузок</strong>
-        <span className="upload-dock-subtitle" id="upload-dock-phases">{phases}</span>
+        <span className="upload-dock-subtitle" id="upload-dock-phases">{phases || "Нужно продолжить папку"}</span>
         <span className="upload-dock-metrics" id="upload-dock-metrics">
-          {percent === null ? null : `${percent}% передано`}
-          {speed ? ` · ${formatUploadSpeed(speed.bytesPerSecond)}` : null}
-          {speed?.etaSeconds != null ? ` · До конца передачи ${formatEta(speed.etaSeconds)}` : null}
+          {percent === null ? null : <span className="upload-dock-total"><span>Передано {formatBytes(totals.received)} из {formatBytes(totals.size)}</span><strong>{percent}%</strong></span>}
+          {speed ? <span className="upload-dock-rate">{formatUploadSpeed(speed.bytesPerSecond)}{speed.etaSeconds != null ? ` · До конца передачи ${formatEta(speed.etaSeconds)}` : ''}</span> : null}
         </span>
         {percent !== null && <span className="upload-dock-track" aria-hidden="true">
           <span style={{ width: `${percent}%` }} />
@@ -1557,7 +1581,8 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     </button>
     <span className="sr-only" role="status">{phases}</span>
     <div id="upload-list" hidden={collapsed}>
-      {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="muted">После закрытия вкладки выберите исходный файл или папку в том же разделе. Уже принятые части не отправятся повторно.</p> : null}
+      {treeNotice}
+      {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="upload-resume-hint muted">Выберите исходный файл или папку для докачки. Принятые части не отправятся повторно.</p> : null}
       <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
       {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
       {completed + cancelled > 0 ? (
@@ -1606,8 +1631,13 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
   useEffect(() => {
     const tracker = speedTrackerRef.current!
     if (trackingSpeed) {
-      tracker.record(item.committedBytes, Date.now())
-      setReading(tracker.read(item.size))
+      const update = () => {
+        tracker.record(item.committedBytes, Date.now())
+        setReading(tracker.read(item.size))
+      }
+      update()
+      const timer = window.setInterval(update, 1000)
+      return () => window.clearInterval(timer)
     } else {
       tracker.reset()
       setReading(null)
@@ -1620,23 +1650,30 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
     : item.state === 'completing' ? 'Сохраняется'
     : item.state === 'retrying' && item.retryReason === 'network' ? 'Ждём сеть'
     : item.state === 'retrying' && item.retryReason === 'server' ? 'Ждём сервер'
-    : completed ? 'Готово' : item.canFinishWithoutSource && item.needsFile ? 'Все части переданы' : uploadStateLabels[item.state]
-  const percent = item.state === 'hashing'
-    ? item.hashPercent
-    : item.percent
+    : completed ? 'Готово' : item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? 'Все части переданы' : uploadStateLabels[item.state]
+  const transferPercent = item.size > 0
+    ? Math.max(0, Math.min(100, Math.floor(100 * item.committedBytes / item.size)))
+    : 0
+  const checking = item.state === 'hashing'
+  const percent = checking ? item.hashPercent ?? 0 : completed ? 100 : transferPercent
+  const allAccepted = transferPercent === 100 && !completed && !['unavailable', 'cancelled'].includes(item.state) && !item.cancellationPending
+  const visibleError = item.error ?? (item.needsFile ? reselectionError : null)
+  const showMeter = item.state !== 'unavailable' && item.state !== 'cancelled' && item.size > 0
+  const percentText = checking ? `${percent}% проверено` : `${percent}% передано`
   return <li
       className="upload-queue-item"
       aria-label={`Загрузка: ${item.name}`}
       aria-describedby={`upload-destination-${item.id}`}
       data-upload-state={item.state}
       data-needs-file={item.needsFile ? 'true' : undefined}
+      data-all-accepted={allAccepted ? 'true' : undefined}
     >
     <div className="upload-queue-title">
       <span
         aria-hidden="true"
         className="upload-file-mark"
       >
-        <Icon name={completed ? 'check' : 'file'} />
+        <Icon name={completed ? 'check' : item.state === 'error' || item.state === 'unavailable' ? 'warning' : 'file'} />
       </span>
 
       <div className="upload-file-copy">
@@ -1654,7 +1691,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         </div>
       </div>
 
-      {!completed ? (
+      {!completed && showMeter ? (
         <span
           aria-hidden="true"
           className="upload-file-percent"
@@ -1664,32 +1701,35 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
       ) : null}
     </div>
 
-    <progress
+    {showMeter ? <progress
       aria-label={`Прогресс: ${item.name}`}
+      aria-valuetext={completed ? "Файл сохранён" : percentText}
       className="upload-progress-bar"
       max={100}
       value={percent}
     >
       {percent}%
-    </progress>
+    </progress> : null}
 
     {!completed ? (
-      <p className="upload-details muted">
-        {item.state === 'hashing'
-          ? `${formatBytes(item.hashedBytes ?? 0)} из ${formatBytes(item.size)} проверено`
-          : `${formatBytes(item.committedBytes)} из ${formatBytes(item.size)}`}
-        {speedReading ? ` · ${formatUploadSpeed(speedReading.bytesPerSecond)}` : ''}
-        {speedReading?.etaSeconds != null ? ` · осталось ${formatEta(speedReading.etaSeconds)}` : ''}
-      </p>
+      <div className="upload-details muted">
+        <p>{checking
+          ? `Проверено ${formatBytes(item.hashedBytes ?? 0)} из ${formatBytes(item.size)}`
+          : ['unavailable', 'cancelled'].includes(item.state) ? `Размер файла: ${formatBytes(item.size)}` : `Передано ${formatBytes(item.committedBytes)} из ${formatBytes(item.size)}`}
+          {speedReading && !allAccepted ? ` · ${formatUploadSpeed(speedReading.bytesPerSecond)}` : ''}
+          {speedReading?.etaSeconds != null && !allAccepted ? ` · осталось ${formatEta(speedReading.etaSeconds)}` : ''}
+        </p>
+        {allAccepted ? <p className="upload-save-note">Сохранение ещё не подтверждено.</p> : null}
+        {item.state === 'retrying' ? <p>Повторим автоматически.{item.committedBytes > 0 ? ' Принятые части сохраняются.' : ''}</p> : null}
+      </div>
     ) : null}
-    {item.error ? <p className="inline-alert" role="alert">{item.error}</p> : null}
-    {reselectionError ? <p className="inline-alert" role="alert">{reselectionError}</p> : null}
+    {visibleError ? <p className="inline-alert" role="alert">{visibleError}</p> : null}
     <div className="state-actions">
       {canPause ? <button aria-label={`Пауза: ${item.name}`} className="button button--ghost" onClick={() => queue.pause(item.id)} type="button">Пауза</button> : null}
-      {canResume ? <button aria-label={`Продолжить: ${item.name}`} className="button button--ghost" onClick={() => queue.resume(item.id)} type="button">{item.state === 'error' && !item.uploadId ? 'Повторить загрузку' : 'Продолжить'}</button> : null}
+      {canResume ? <button aria-label={`Продолжить: ${item.name}`} className="button button--primary" onClick={() => queue.resume(item.id)} type="button">{item.state === 'error' && !item.uploadId ? 'Повторить загрузку' : 'Продолжить'}</button> : null}
       {item.state === 'unavailable' ? <button className="button button--ghost" onClick={() => queue.forgetUnavailable(item.id)} type="button">Убрать из списка</button> : null}
-      {item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? <button aria-label={`Завершить сохранение: ${item.name}`} className="button button--ghost" onClick={() => queue.resume(item.id)} type="button">Завершить сохранение</button> : null}
-      {item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource ? <label className="button button--ghost">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
+      {item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? <button aria-label={`Завершить сохранение: ${item.name}`} className="button button--primary" onClick={() => queue.resume(item.id)} type="button">Завершить сохранение</button> : null}
+      {item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource ? <label className="button button--primary">Выбрать исходный файл<input aria-label={`Исходный файл: ${item.name}`} className="sr-only upload-input" type="file" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; setReselectionError(null); void queue.reselect(item.id, file).catch((error: unknown) => setReselectionError(localFileReadError(error) ?? (error instanceof Error ? error.message : 'Не удалось проверить исходный файл.'))) }} /></label> : null}
       {canCancel ? <button aria-label={`Отменить загрузку: ${item.name}`} className="button button--ghost" onClick={() => queue.cancel(item.id)} type="button">Отменить загрузку</button> : null}
     </div>
   </li>

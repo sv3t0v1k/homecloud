@@ -257,3 +257,45 @@
   .files-page .directory-list .file-meta-empty { display: none; }
   .files-page .directory-list:not(.directory-grid) .file-meta:nth-child(4) { margin-inline-start: auto; }
 }
+
+/* The same object actions as the desktop menu, presented within thumb reach. */
+.object-actions-overlay {
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+.object-actions-sheet {
+  display: flex;
+  flex-direction: column;
+  max-width: 480px;
+  max-height: 100%;
+  overflow: hidden;
+  padding: var(--space-3);
+  background: var(--surface-elevated);
+  border-radius: var(--radius-lg);
+}
+.object-actions-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: 0 var(--space-2) var(--space-2); border-bottom: 1px solid var(--divider); }
+.object-actions-heading > div { min-width: 0; }
+.object-actions-heading p { margin: 0; }
+.object-actions-heading h2 {
+  margin: 0; font-size: 15px; line-height: 1.4; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.object-actions-list { overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 4px; }
+.object-actions-list .action-menu-item { min-height: 44px; font-size: 14px; touch-action: manipulation; }
+.object-actions-list .action-menu-item.is-danger { border-top: 1px solid var(--divider); border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
+.object-actions-list .action-menu-item:focus-visible { outline-offset: -2px; }
+
+@media (max-width: 700px) {
+  /* Two useful previews fit on a 390px phone. Narrower containers naturally use one. */
+  .files-page .directory-grid tbody { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr)); gap: var(--space-2); }
+  .files-page .directory-grid .directory-row { padding: var(--space-2); grid-template-columns: minmax(0, 1fr) max-content; }
+  .files-page .directory-grid .selection-hit { top: var(--space-2); left: var(--space-2); }
+  .files-page .directory-grid .file-actions { top: var(--space-2); right: var(--space-2); }
+  .files-page .directory-grid .file-name-cell { padding-bottom: 0; }
+  .files-page .directory-grid .file-name-cell .file-icon { margin-bottom: var(--space-1); }
+  .files-page .directory-grid .directory-row:not(.is-selected) .file-name:not(:focus-visible) > span {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  }
+}

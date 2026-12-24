@@ -119,6 +119,7 @@ export function FileThumbnail({ fileId }: { fileId: number }) {
         fileId,
         controller.signal,
         inViewport.current ? 'visible' : 'prefetch',
+        () => inViewport.current,
       )
         .then((blob) => {
           if (
