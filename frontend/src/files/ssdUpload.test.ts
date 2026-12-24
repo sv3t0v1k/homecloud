@@ -5,6 +5,7 @@ import { apiRequest } from '../api/client'
 import { ApiError, normalizeApiError } from '../api/errors'
 import type { FileItem } from '../types/files'
 import { UploadQueue, type UploadQueueItem } from './uploadQueue'
+import { SHA256_READ_BYTES } from './wholeSha256'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
 const nodeCryptoModule = 'node:crypto'
@@ -157,18 +158,26 @@ afterEach(() => {
 })
 
 describe('SSD upload queue regression gates', () => {
-  it('hashes actual whole bytes before SSD admission and reports hashing separately from committed progress', async () => {
+  it.each([1024 * 1024, SHA256_READ_BYTES + 1])('hashes actual whole bytes before SSD admission and reports hashing separately from committed progress (%i bytes)', async (size) => {
     const backend = server()
     const q = queue()
     const history = snapshots(q)
-    const bytes = bytesFor()
+    const bytes = bytesFor(size)
     const [id] = q.enqueue([makeFile(bytes)], 19)
     await vi.waitFor(() => expect(item(q, id).state).toBe('completed'))
     expect(backend.admissionCalls()).toHaveLength(1)
     expect(backend.admissionCalls()[0].data).toEqual({ filename: 'fixture.bin', totalSize: bytes.length,
       chunkSize: 10 * 1024 ** 2, parentId: 19, expectedSha256: sha256(bytes) })
     const hashing = history.filter((entry) => entry.state === 'hashing')
-    expect(hashing.some((entry) => (entry.hashedBytes ?? 0) > 0 && (entry.hashedBytes ?? 0) < bytes.length)).toBe(true)
+    expect(hashing.some((entry) => entry.hashedBytes === 0)).toBe(true)
+    expect(hashing.every((entry) => entry.committedBytes === 0 && entry.percent === 0)).toBe(true)
+    if (size > SHA256_READ_BYTES) {
+      expect(hashing.some((entry) => (entry.hashedBytes ?? 0) > 0 && (entry.hashedBytes ?? 0) < bytes.length)).toBe(true)
+    } else {
+      // A native bounded digest only knows 0 and the completed size; never
+      // invent partial hash progress just to satisfy an incremental UI test.
+      expect(hashing.every((entry) => entry.hashedBytes === 0 || entry.hashedBytes === bytes.length)).toBe(true)
+    }
     expect(hashing[hashing.length - 1]).toMatchObject({ hashedBytes: bytes.length, hashPercent: 100, committedBytes: 0, percent: 0 })
     expect(history.findIndex((entry) => entry.state === 'hashing')).toBeLessThan(history.findIndex((entry) => entry.state === 'uploading'))
     expect(history.some((entry) => entry.state === 'completing' && entry.percent === 99)).toBe(true)

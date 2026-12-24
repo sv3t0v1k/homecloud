@@ -204,9 +204,9 @@ export async function runChunkPipeline(
   }
 }
 
-// Probe equal-sized leading groups only on uploads with sufficient pending
-// parts. Two lanes are the conservative default; four must measurably improve
-// confirmed payload throughput. Keep the same bounded retry/drain semantics.
+// Two lanes are conservative. On long SSD uploads, compare rolling groups of
+// four confirmed full parts rather than waiting at an arbitrary index barrier.
+// A slow part may stay in flight while another free lane starts the next index.
 export async function runAdaptiveSsdChunkPipeline(
   totalChunks: number,
   ceiling: number,
@@ -216,26 +216,76 @@ export async function runAdaptiveSsdChunkPipeline(
   now: () => number = () => performance.now(),
 ): Promise<void> {
   const pending = Array.from({ length: totalChunks }, (_, index) => index).filter(index => !accepted.has(index))
-  const run = (indices: number[], lanes: number) =>
-    runChunkPipeline(indices.length, lanes, (index, scheduling) => send(indices[index], scheduling), signal)
   const base = Math.max(1, Math.min(2, ceiling))
   if (ceiling < 4 || pending.length < 12) {
-    await run(pending, base)
+    await runChunkPipeline(pending.length, base, (index, scheduling) => send(pending[index], scheduling), signal)
     return
   }
-  // Four full-sized chunks per probe. The short final chunk is excluded
-  // because at least four later pending indices remain.
-  const firstStart = now()
-  await run(pending.slice(0, 4), 2)
-  const elapsedTwo = now() - firstStart
   if (signal?.aborted) return
-  const probeStart = now()
-  await run(pending.slice(4, 8), 4)
-  const elapsedFour = now() - probeStart
-  if (signal?.aborted) return
-  // A 15% improvement justifies the extra requests and SSD pressure.
-  const lanes = elapsedFour > 0 && elapsedTwo / elapsedFour >= 1.15 ? 4 : 2
-  await run(pending.slice(8), lanes)
+
+  const scheduling = new AbortController()
+  let next = 0
+  let active = 0
+  let lanes = 2
+  let phase: 'baseline' | 'probe' | 'steady' = 'baseline'
+  let confirmed = 0
+  let startedAt = now()
+  let elapsedTwo = 0
+  let failure: { error: unknown } | undefined
+
+  function acknowledge(index: number) {
+    // Measure confirmed throughput in the current time window, including the
+    // one possible carry-over ACK at a lane change. Ignoring that ACK would
+    // force an extra wave in the four-lane sample even with equal latencies.
+    // Exclude the potentially short final part. Retry/queue wait is included.
+    if (phase === 'steady' || index === totalChunks - 1) return
+    if (++confirmed < 4) return
+    const elapsed = now() - startedAt
+    if (phase === 'baseline') {
+      elapsedTwo = elapsed
+      confirmed = 0
+      startedAt = now()
+      phase = 'probe'
+      lanes = 4
+    } else {
+      // A 15% improvement justifies extra requests and SSD pressure. A slow
+      // probe lowers new admissions only; already-sent parts must settle.
+      lanes = elapsed > 0 && elapsedTwo / elapsed >= 1.15 ? 4 : 2
+      phase = 'steady'
+    }
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const stop = () => scheduling.abort()
+    signal?.addEventListener('abort', stop, { once: true })
+
+    function pump() {
+      while (!scheduling.signal.aborted && active < lanes && next < pending.length) {
+        const index = pending[next++]
+        active++
+        void sendPart(index)
+      }
+      if (active !== 0 || (!scheduling.signal.aborted && next < pending.length)) return
+      signal?.removeEventListener('abort', stop)
+      if (failure) reject(failure.error)
+      else resolve()
+    }
+
+    async function sendPart(index: number) {
+      try {
+        await send(index, scheduling.signal)
+        if (!scheduling.signal.aborted) acknowledge(index)
+      } catch (error) {
+        failure ??= { error }
+        stop()
+      } finally {
+        active--
+        pump()
+      }
+    }
+
+    pump()
+  })
 }
 
 export async function withChunkRetry<T>(
