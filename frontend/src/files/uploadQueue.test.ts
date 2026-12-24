@@ -774,6 +774,24 @@ describe('UploadQueue', () => {
     expect(server.calls.filter(call => call.url?.endsWith('/complete'))).toHaveLength(1)
   })
 
+  it('does not silently create an unmatched upload when the discovery list reached its server limit', async () => {
+    const server = fixture(), q = queue()
+    for (let i = 0; i < 200; i++) {
+      const uploadId = 'prior-' + i
+      server.sessions.set(uploadId, { uploadId, filename: 'prior-' + i + '.bin', totalSize: 10, chunkSize: 3,
+        totalChunks: 4, uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] })
+    }
+    await q.discover()
+    await expect(q.addOwnerFile(file('not-in-list.bin'))).rejects.toThrow('200')
+    expect(server.creates()).toBe(0)
+    // The operator completed or cancelled another session; on retry the actual
+    // owner list is no longer bounded and a real new upload is possible.
+    server.sessions.delete('prior-199')
+    const id = await q.addOwnerFile(file('not-in-list.bin'))
+    await vi.waitFor(() => expect(state(q, id!).state).toBe('completed'))
+    expect(server.creates()).toBe(1)
+  })
+
   it('reflected final part acknowledged while the tab was closed needs neither the old file nor a new admission', async () => {
     const server = fixture(), saved = window.localStorage
     saved.setItem('homecloud.uploads.v1.owner.42', JSON.stringify([{ id: 'old', name: 'artifact.bin', size: 3, uploadId: 'old', committedBytes: 0 }]))

@@ -128,6 +128,7 @@ const MAX_DEFERRED_WAIT_MS = 60_000
 const STORAGE_VERSION = 1
 const REQUEST_TIMEOUT_MS = 120_000
 const SAMPLE_SIZE = 64 * 1024
+const OWNER_DISCOVERY_LIMIT = 200
 
 /** FIFO admission. Cancellation removes waiting work, never releases a running operation early. */
 class UploadSlots {
@@ -187,6 +188,7 @@ export class UploadQueue {
   private dismissedDuringDiscovery = new Set<string>()
   private discovery?: Promise<void>
   private discoveryFailed = false
+  private discoveryMayBeTruncated = false
   private selections = new Map<string, { file: File; promise: Promise<void> }>()
 
   constructor(ownerId: number, storage?: Storage | null, private transport?: UploadTransport) {
@@ -239,13 +241,24 @@ export class UploadQueue {
   async addOwnerFile(file: File, parentId?: number, destinationPath?: string): Promise<string | undefined> {
     if (this.transport || this.disposed) return
     // Не опередить авторизованный GET сессий при первом открытии страницы.
-    if (this.discovery) await this.discovery.catch(() => {})
+    const pendingDiscovery = this.discovery
+    if (pendingDiscovery) await pendingDiscovery.catch(() => {})
     if (this.disposed) return
-    const candidates = [...this.jobs.values()].filter(job => job.view.uploadId && !terminal(job) &&
+    const findCandidates = () => [...this.jobs.values()].filter(job => job.view.uploadId && !terminal(job) &&
       job.view.state !== 'unavailable' && (job.view.needsFile || job.selectedAfterRestore || job.cancellationPending) &&
       job.view.name === file.name && job.view.parentId === parentId && job.view.size === file.size)
+    let candidates = findCandidates()
+    if (!candidates.length && this.discoveryMayBeTruncated && !pendingDiscovery) {
+      // После завершения/отмены прежних сессий следующее ручное добавление
+      // переспросит сервер. Отсутствие совпадения в ограниченном списке не доказательство.
+      await this.discover().catch(() => {})
+      if (this.disposed) return
+      candidates = findCandidates()
+    }
     if (!candidates.length) {
       if (this.discoveryFailed) throw new Error('Не удалось сверить незавершённые загрузки. Нажмите «Проверить снова», затем повторите выбор.')
+      if (this.discoveryMayBeTruncated)
+        throw new Error('Сервер показал только 200 последних незавершённых загрузок. Чтобы не создать дубликат, завершите или отмените часть старых загрузок и повторите выбор.')
       return this.enqueue([file], parentId, true, destinationPath)[0]
     }
     const candidate = candidates[0]
@@ -488,6 +501,7 @@ export class UploadQueue {
         if (this.disposed) return
         const sessions = Array.isArray(result) ? result : result.sessions
         this.discoveryFailed = false
+        this.discoveryMayBeTruncated = sessions.length >= OWNER_DISCOVERY_LIMIT
         let imported = false
         for (const session of sessions) {
           if (!validSession(session) || this.dismissedDuringDiscovery.has(session.uploadId)) continue
