@@ -254,7 +254,7 @@ describeDatabase(
       if(change === "hidden") await db.query('UPDATE files SET "isDeleted"=true WHERE id=7');
       if(change === "expiry") await db.query(`UPDATE download_capabilities SET "expiresAt"=NOW()-interval '1 second'`);
       if(change === "representation") fs.writeFileSync(fixture, "native-stream-CHANG");
-      try { await fetchRange(cookie,"bytes=2-",tag).expect(404); }
+      try { expect((await fetchRange(cookie,"bytes=2-",tag).expect(404)).status).toBe(404); }
       finally { if(change === "representation") fs.writeFileSync(fixture,"native-stream-proof"); }
     });
     it("at most one simultaneous GET exchanges a bootstrap ticket; HEAD and old secrets do not grant full replay", async () => {
@@ -288,7 +288,7 @@ describeDatabase(
       await fetchRange(cookie,"bytes=3-",tag).expect(404);
       await db.query('UPDATE folders SET "isDeleted"=false WHERE id=50');
       await prepare();
-      await fetchRange(cookie,"bytes=3-",tag).expect(404);
+      expect((await fetchRange(cookie,"bytes=3-",tag).expect(404)).status).toBe(404);
     });
     it("preserves an existing continuation when a revoked or stale login prepares the same file", async () => {
       const { cookie, tag } = await beginResumable();
