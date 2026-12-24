@@ -1341,9 +1341,9 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
         const [admission] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(admission.name, "UploadAdmissionSettings1792833000000");
         await db.undoLastMigration({ transaction: "all" });
-        const [owner] = await db.query("SELECT name, to_regclass($$upload_admission_settings$$) AS settings FROM migrations ORDER BY id DESC LIMIT 1");
-        assert.equal(owner.name, "OwnerAdmissionReceipts1792832900000");
-        assert.equal(owner.settings, null);
+        const [ownerReceipts] = await db.query("SELECT name, to_regclass($$upload_admission_settings$$) AS settings FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(ownerReceipts.name, "OwnerAdmissionReceipts1792832900000");
+        assert.equal(ownerReceipts.settings, null);
         await db.undoLastMigration({ transaction: "all" });
         const [deliveries] = await db.query("SELECT name, to_regclass($$owner_admission_receipts$$) AS receipts FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(deliveries.name, "ExternalLibraryDeliveries1792832800000");
