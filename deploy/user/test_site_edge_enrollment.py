@@ -927,4 +927,14 @@ networks:
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--fast']:
+        # The existing installer lane deliberately rejects skipped tests. Run
+        # all deterministic source/state tests, with native Docker/PG fixtures
+        # separately opt-in and never counted as qualified by this lane.
+        native={'test_real_compose_overlay_removes_only_public_ports_and_replaces_exact_target',
+                'test_real_outer_docker_create_matches_plan_and_closed_start_is_unprivileged_readonly',
+                'test_real_postgres_exclusive_drain_spans_durable_admission_intent'}
+        names=unittest.defaultTestLoader.getTestCaseNames(SiteEdgeEnrollmentTest)
+        suite=unittest.TestSuite(SiteEdgeEnrollmentTest(name) for name in names if name not in native)
+        sys.exit(0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1)
     unittest.main()
