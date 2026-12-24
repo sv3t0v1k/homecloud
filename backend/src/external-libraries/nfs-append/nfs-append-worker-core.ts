@@ -11,6 +11,8 @@ import {
   parseAppendReservation,
   prepareAppend,
   parseAppendPublishIntent,
+  createAppendConflictDiscard,
+  parseAppendConflictDiscard,
   decideAppendRecovery,
   type AppendPublishIntent,
   type AppendFileEvidence,
@@ -49,6 +51,16 @@ export interface NfsAppendWorkerIo {
     name: string,
     source: number,
     final: number,
+  ): void;
+  // Only private stage unlink; the foreign target is a proof, never the
+  // path passed to unlink. Actual child and durable approval gates required.
+  unlinkConflictStage(
+    parent: number,
+    name: string,
+    source: number,
+    target: number,
+    finalName: string,
+    foreign: number,
   ): void;
   close(fd: number): void;
 }
@@ -292,7 +304,11 @@ function evidence(
   own(fd);
   const s = snap(io, fd, mount, "file");
   if (s.handleSha256 !== fh)
-    return { fd, proof: { kind: "foreign", handleSha256: s.handleSha256 } };
+    return {
+      fd,
+      snapshot: s,
+      proof: { kind: "foreign", handleSha256: s.handleSha256 },
+    };
   if (
     !service(s) ||
     (s.mode & 0o7777) !== 0o600 ||
@@ -317,7 +333,11 @@ function recheckPinned(
   opened: Opened,
   mount: NfsMountSnapshot,
 ): void {
-  check(opened.fd !== null && opened.snapshot && opened.proof.kind === "file");
+  check(
+    opened.fd !== null &&
+      opened.snapshot &&
+      (opened.proof.kind === "file" || opened.proof.kind === "foreign"),
+  );
   check(same(opened.snapshot, snap(io, opened.fd, mount, "file")));
 }
 function recheckNamed(
@@ -464,19 +484,28 @@ export function linkAppend(
     return result;
   });
 }
-export function reconcileAppend(
+export type AppendReconcileResult =
+  | {
+      readonly state:
+        Exclude<AppendRecoveryDecision, "conflict-keep-stage"> | "done";
+    }
+  | {
+      readonly state: "conflict-keep-stage";
+      readonly foreignHandleSha256: string;
+    };
+export function reconcileAppendDetailed(
   profile: NfsAppendSource,
   mountId: string,
   input: unknown,
   io: NfsAppendWorkerIo,
-): AppendRecoveryDecision | "done" {
+): AppendReconcileResult {
   const intent = parseAppendPublishIntent(profile, input),
     r = intent.prepared.reservation;
   return authority(profile, mountId, io, (a) => {
     // Linux NFS may silly-rename an unlinked, still-open file until its
     // last reference closes. Dispose ALL file descriptors before the final
     // nlink1 proof. Do not waive that proof or treat a hidden link as done.
-    const decision = scope(io, (own) => {
+    const decision = scope<AppendReconcileResult>(io, (own) => {
       const o = observations(intent, io, a, own);
       const d = decideAppendRecovery(profile, intent, mountId, {
         intentDigest: intent.intentDigest,
@@ -485,9 +514,40 @@ export function reconcileAppend(
         stage: o.stage.proof,
         final: o.final.proof,
       });
+      if (d === "conflict-keep-stage") {
+        check(
+          isExact(intent, o.stage.proof, 1) && o.final.proof.kind === "foreign",
+        );
+        const proof = createAppendConflictDiscard(
+          profile,
+          intent,
+          o.final.proof.handleSha256,
+        );
+        fresh(profile, mountId, io, a, (visible, ownVisible) => {
+          recheckNamed(
+            io,
+            o.stage,
+            visible.stage,
+            r.stageName,
+            visible.mount,
+            ownVisible,
+          );
+          recheckNamed(
+            io,
+            o.final,
+            visible.target,
+            r.finalName,
+            visible.mount,
+            ownVisible,
+          );
+        });
+        recheckPinned(io, o.stage, a.mount);
+        recheckPinned(io, o.final, a.mount);
+        return { state: d, foreignHandleSha256: proof.foreignHandleSha256 };
+      }
       if (d !== "clean-own-stage" && d !== "verify-final") {
         fresh(profile, mountId, io, a);
-        return d;
+        return { state: d };
       }
       check(o.final.fd !== null);
       io.sync(o.final.fd);
@@ -528,9 +588,12 @@ export function reconcileAppend(
           current.final.fd,
         );
       }
-      return d;
+      return { state: d };
     });
-    if (decision !== "clean-own-stage" && decision !== "verify-final")
+    if (
+      decision.state !== "clean-own-stage" &&
+      decision.state !== "verify-final"
+    )
       return decision;
     io.sync(a.stage);
     fresh(profile, mountId, io, a);
@@ -554,7 +617,118 @@ export function reconcileAppend(
       );
     });
     fresh(profile, mountId, io, a);
-    return "done";
+    return { state: "done" };
+  });
+}
+export function reconcileAppend(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  io: NfsAppendWorkerIo,
+): AppendRecoveryDecision | "done" {
+  return reconcileAppendDetailed(profile, mountId, input, io).state;
+}
+
+// Explicit owner-confirmed private-stage discard only. A durable exact foreign
+// FH and irreversible discard approval must precede launch. No overwrite,
+// final unlink, partial/unknown cleanup, or raw LINK is performed here.
+export function discardConflictAppend(
+  profile: NfsAppendSource,
+  mountId: string,
+  input: unknown,
+  io: NfsAppendWorkerIo,
+): { readonly state: "discarded"; readonly foreignHandleSha256: string } {
+  const discard = parseAppendConflictDiscard(profile, input),
+    intent = discard.intent,
+    r = intent.prepared.reservation;
+  const foreign = discard.foreignHandleSha256;
+  return authority(profile, mountId, io, (a) => {
+    function proveForeign(o: Opened) {
+      check(
+        o.fd !== null &&
+          o.proof.kind === "foreign" &&
+          o.proof.handleSha256 === foreign,
+      );
+    }
+    function proveAbsent(parent: number, own: (fd: number) => number) {
+      const fd = io.openFile(parent, r.stageName);
+      if (fd !== null) {
+        own(fd);
+        unavailable();
+      }
+    }
+    // Close all pinned file FDs before final ENOENT check (NFS silly-rename).
+    scope(io, (own) => {
+      const o = observations(intent, io, a, own);
+      proveForeign(o.final);
+      if (o.stage.proof.kind === "absent") {
+        // Possible lost acknowledgement of a previously approved discard.
+        // Never inferred from timeout, only current visible ENOENT + same foreign.
+        fresh(profile, mountId, io, a, (visible, ownVisible) => {
+          proveAbsent(visible.stage, ownVisible);
+          recheckNamed(
+            io,
+            o.final,
+            visible.target,
+            r.finalName,
+            visible.mount,
+            ownVisible,
+          );
+        });
+        recheckPinned(io, o.final, a.mount);
+        return;
+      }
+      check(o.stage.fd !== null && isExact(intent, o.stage.proof, 1));
+      fresh(profile, mountId, io, a, (visible, ownVisible) => {
+        recheckNamed(
+          io,
+          o.stage,
+          visible.stage,
+          r.stageName,
+          visible.mount,
+          ownVisible,
+        );
+        recheckNamed(
+          io,
+          o.final,
+          visible.target,
+          r.finalName,
+          visible.mount,
+          ownVisible,
+        );
+      });
+      recheckPinned(io, o.stage, a.mount);
+      recheckPinned(io, o.final, a.mount);
+      check(o.final.fd !== null);
+      io.unlinkConflictStage(
+        a.stage,
+        r.stageName,
+        o.stage.fd,
+        a.target,
+        r.finalName,
+        o.final.fd,
+      );
+    });
+    io.sync(a.stage);
+    fresh(profile, mountId, io, a);
+    scope(io, (own) => {
+      const o = observations(intent, io, a, own);
+      check(o.stage.proof.kind === "absent");
+      proveForeign(o.final);
+      fresh(profile, mountId, io, a, (visible, ownVisible) => {
+        proveAbsent(visible.stage, ownVisible);
+        recheckNamed(
+          io,
+          o.final,
+          visible.target,
+          r.finalName,
+          visible.mount,
+          ownVisible,
+        );
+      });
+      recheckPinned(io, o.final, a.mount);
+    });
+    return { state: "discarded", foreignHandleSha256: foreign };
   });
 }
 export type ReservedAppendInspection =

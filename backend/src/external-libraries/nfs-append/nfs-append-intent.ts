@@ -242,6 +242,48 @@ export function parseAppendPublishIntent(
   if (i.intentDigest !== result.intentDigest) invalid();
   return result;
 }
+// A distinct, immutable cleanup proof: not a fresh publish intent or a
+// credential. Both the original intent and durable foreign FH are bound.
+export interface AppendConflictDiscard {
+  readonly intent: AppendPublishIntent;
+  readonly foreignHandleSha256: string;
+  readonly discardDigest: string;
+}
+export function createAppendConflictDiscard(
+  profile: NfsAppendSource,
+  input: unknown,
+  foreign: unknown,
+): AppendConflictDiscard {
+  const intent = parseAppendPublishIntent(profile, input);
+  if (
+    !allowedStageHandle(profile, foreign) ||
+    foreign === intent.prepared.stageHandleSha256
+  )
+    invalid();
+  const discardDigest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        "nfs-append-conflict-discard-v1",
+        intent.intentDigest,
+        foreign,
+      ]),
+    )
+    .digest("hex");
+  return Object.freeze({ intent, foreignHandleSha256: foreign, discardDigest });
+}
+export function parseAppendConflictDiscard(
+  profile: NfsAppendSource,
+  input: unknown,
+): AppendConflictDiscard {
+  const d = record(input, ["intent", "foreignHandleSha256", "discardDigest"]);
+  const result = createAppendConflictDiscard(
+    profile,
+    d.intent,
+    d.foreignHandleSha256,
+  );
+  if (result.discardDigest !== d.discardDigest) invalid();
+  return result;
+}
 // Only verified fresh worker evidence after actual previous child reap is
 // admissible. "absent" means verified ENOENT, never timeout; output authorizes
 // NO mutation on its own. Retry requires fresh ACL admission, cleanup requires

@@ -8,8 +8,8 @@ const os=require("node:os");
 const base=path.join(__dirname,"..");
 const {linuxNfsAppendIo}=require(base+"/dist/external-libraries/nfs-append/nfs-append-native-port.js");
 const {parseNfsAppendProfile}=require(base+"/dist/external-libraries/nfs-append/nfs-append-profile.js");
-const {reserveAppend,createAppendPublishIntent}=require(base+"/dist/external-libraries/nfs-append/nfs-append-intent.js");
-const {stageAppend,inspectReservedAppend,linkAppend,reconcileAppend}=require(base+"/dist/external-libraries/nfs-append/nfs-append-worker-core.js");
+const {reserveAppend,createAppendPublishIntent,createAppendConflictDiscard}=require(base+"/dist/external-libraries/nfs-append/nfs-append-intent.js");
+const {stageAppend,inspectReservedAppend,linkAppend,reconcileAppend,reconcileAppendDetailed,discardConflictAppend}=require(base+"/dist/external-libraries/nfs-append/nfs-append-worker-core.js");
 const root="/external-libraries-rw/nas/export";
 const sha=x=>createHash("sha256").update(x).digest("hex");
 function capless(){
@@ -73,6 +73,19 @@ async function main(){
   const ex=prepare("existing.bin",Buffer.alloc(128,27));
   assert.equal(linkAppend(p,mountId,ex,io),"exists");
   assert.equal(reconcileAppend(p,mountId,ex,io),"conflict-keep-stage");
+  // Same synthetic foreign final; a new private stage is explicitly
+  // discarded. Keep the original three retained-stage audit unchanged.
+  const cancelled=prepare("existing.bin",Buffer.alloc(257,61));
+  assert.equal(linkAppend(p,mountId,cancelled,io),"exists");
+  const conflict=reconcileAppendDetailed(p,mountId,cancelled,io);
+  assert.equal(conflict.state,"conflict-keep-stage");
+  const discard=createAppendConflictDiscard(p,cancelled,conflict.foreignHandleSha256);
+  const discarded=discardConflictAppend(p,mountId,discard,io);
+  assert.deepEqual(discarded,{state:"discarded",foreignHandleSha256:conflict.foreignHandleSha256});
+  assert.deepEqual(discardConflictAppend(p,mountId,discard,io),discarded);
+  assert.equal(fs.existsSync(root+"/.homecloud-nfs-staging/"+cancelled.prepared.reservation.stageName),false);
+  assert.equal(fs.readFileSync(root+"/inbox/existing.bin","utf8"),"untouched");
+  console.log("NFS_APPEND_NATIVE_CONFLICT_DISCARD_PASS");
   const preparedData=Buffer.alloc(200001,41);
   const reserved=reserveAppend(p,{operationId:randomUUID(),ownerId,finalName:"prepared.bin",
     sha256:sha(preparedData),size:String(preparedData.length)});

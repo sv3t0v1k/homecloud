@@ -6,7 +6,8 @@ import {
 import {
   inspectReservedAppend,
   linkAppend,
-  reconcileAppend,
+  reconcileAppendDetailed,
+  discardConflictAppend,
   stageAppend,
   type NfsAppendWorkerIo,
 } from "./nfs-append-worker-core";
@@ -84,7 +85,10 @@ export function executeAppendChild(
       result = { state: linkAppend(p, mountId, payload, io) };
       break;
     case "reconcile":
-      result = { state: reconcileAppend(p, mountId, payload, io) };
+      result = reconcileAppendDetailed(p, mountId, payload, io);
+      break;
+    case "discard-conflict":
+      result = discardConflictAppend(p, mountId, payload, io);
       break;
   }
   return {

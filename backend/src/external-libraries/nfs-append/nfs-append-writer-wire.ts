@@ -4,6 +4,8 @@ import type { Writable } from "node:stream";
 import {
   parseAppendReservation,
   parseAppendPublishIntent,
+  parseAppendConflictDiscard,
+  type AppendConflictDiscard,
   type AppendReservation,
   type AppendPublishIntent,
 } from "./nfs-append-intent";
@@ -180,7 +182,8 @@ export function parseAdmission(value: unknown): WriterAdmission {
       (r.action === "stage" ||
         r.action === "inspect" ||
         r.action === "link" ||
-        r.action === "reconcile"),
+        r.action === "reconcile" ||
+        r.action === "discard-conflict"),
   );
   return {
     operationId: r.operationId,
@@ -203,15 +206,20 @@ export function checkedRequest(
   payload: unknown,
 ): {
   claim: AppendWorkerClaim;
-  payload: AppendPublishIntent | AppendReservation;
+  payload: AppendPublishIntent | AppendReservation | AppendConflictDiscard;
   bytes: number;
 } {
   const claim = parseAppendWorkerClaim(c);
   const action = claim.action;
-  const intent =
-    action === "link" || action === "reconcile"
-      ? parseAppendPublishIntent(p, payload)
+  const discard =
+    action === "discard-conflict"
+      ? parseAppendConflictDiscard(p, payload)
       : null;
+  const intent =
+    discard?.intent ??
+    (action === "link" || action === "reconcile"
+      ? parseAppendPublishIntent(p, payload)
+      : null);
   const r = intent
     ? intent.prepared.reservation
     : parseAppendReservation(p, payload);
@@ -219,11 +227,12 @@ export function checkedRequest(
     claim.sourceIdentity === p.identity &&
       r.operationId === claim.operationId &&
       r.ownerId === claim.ownerId &&
-      (intent?.intentDigest ?? null) === claim.intentDigest,
+      (discard?.discardDigest ?? intent?.intentDigest ?? null) ===
+        claim.intentDigest,
   );
   return {
     claim,
-    payload: intent ?? r,
+    payload: discard ?? intent ?? r,
     bytes: action === "stage" ? Number(r.size) : 0,
   };
 }

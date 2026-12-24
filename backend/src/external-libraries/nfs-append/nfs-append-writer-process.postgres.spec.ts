@@ -222,6 +222,50 @@ integration(
         ),
       ).toBe("new");
       await expect(service.publish(p, r, h.revision)).rejects.toThrow();
+      expect(h.conflictFinalHandleSha256).toMatch(/^[a-f0-9]{64}$/);
+      await expect(
+        service.discardConflict(p, r, h.revision, async () => false),
+      ).rejects.toThrow();
+      const stage = join(
+        dir,
+        p.key,
+        ".homecloud-nfs-staging",
+        o.reservation.stageName,
+      );
+      expect(existsSync(stage)).toBe(true);
+      // Actual worker closes after unlink, but DB receipt is lost. No
+      // blind replay/LINK or terminal state from the lost response.
+      const skip = jest
+        .spyOn(repo, "finish")
+        .mockRejectedValueOnce(Error("fixture lost discard ACK"));
+      await expect(
+        service.discardConflict(p, r, h.revision, async () => true),
+      ).rejects.toThrow("fixture lost discard ACK");
+      skip.mockRestore();
+      expect(existsSync(stage)).toBe(false);
+      expect(readFileSync(target, "utf8")).toBe("existing");
+      const held = (await repo.load(p, r))!;
+      expect(held.claim?.action).toBe("discard-conflict");
+      expect(held.conflictDiscardApproved).toBe(true);
+      await expect(service.publish(p, r, held.revision)).rejects.toThrow();
+      const unknown = await service.collectLost(p, r, held.revision);
+      expect(unknown.phase).toBe("publishing");
+      expect(unknown.holdReason).toBe("uncertain");
+      const cancelled = await service.discardConflict(
+        p,
+        r,
+        unknown.revision,
+        async () => true,
+      );
+      expect(cancelled.phase).toBe("cancelled");
+      expect(cancelled.intent).toEqual(h.intent);
+      expect(cancelled.conflictFinalHandleSha256).toBe(
+        h.conflictFinalHandleSha256,
+      );
+      expect(cancelled.claim).toBeNull();
+      expect(existsSync(stage)).toBe(false);
+      expect(readFileSync(target, "utf8")).toBe("existing");
+      expect(statSync(target).nlink).toBe(1);
     });
     it("lost response never dispatches an existing claim again; exact actual-close tombstone yields uncertain only, then inspect", async () => {
       const bytes = Buffer.from("recover"),
