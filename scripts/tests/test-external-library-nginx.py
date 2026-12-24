@@ -23,13 +23,14 @@ class ExternalLibraryProxy(unittest.TestCase):
                 routes=re.findall(r'location ~ "([^"]+)"\s*\{([^}]+)\}', config.read_text())
                 matched=matching(routes,base+f"/{operation}/body")
                 self.assertEqual(len(matched),1)
-                for directive in ('client_max_body_size 1024m;', 'proxy_request_buffering off;', 'proxy_buffering off;', 'proxy_read_timeout 320s;'):
+                for directive in ('client_max_body_size 1024m;', 'proxy_request_buffering off;', 'proxy_buffering off;', 'proxy_read_timeout 320s;', 'proxy_next_upstream off;'):
                     self.assertIn(directive,matched[0])
                 for action in ('advance','cancel'):
                     matches=matching(routes,base+f"/{operation}/{action}")
                     self.assertEqual(len(matches),1)
                     self.assertIn('client_max_body_size 16k;',matches[0])
                     self.assertIn('proxy_read_timeout 320s;',matches[0])
+                    self.assertIn('proxy_next_upstream off;',matches[0])
                 for path in (base,base+f"/{operation}",base+f"/{operation}/body/extra",base+"/bad/body",base+"/"+"a"*36+"/body",f"/api/v1/external-library-guest/{FOLDER}/{operation}/body"):
                     self.assertFalse(any('1024m' in body or '320s' in body for body in matching(routes,path)))
 
