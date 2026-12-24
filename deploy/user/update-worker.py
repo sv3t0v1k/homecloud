@@ -9998,6 +9998,179 @@ def bootstrap(deps, *, ssd_channel=None):
         release_operation_locks(lock_fds)
 
 
+
+# First site-edge enrollment is intentionally NOT invoked from archive until the
+# activation journal, private ingress transport and rollback controller are ready.
+# This is a read-only preflight for the *already installed* signed generation.
+SITE_EDGE_ENROLLMENT_ASSETS = (
+    'deploy/site-edge/maintenance_contract.py',
+    'deploy/site-edge/maintenance.html',
+    'deploy/site-edge/maintenance.json',
+)
+SITE_EDGE_INGRESS_REPOSITORY = 'ghcr.io/sv3t0v1k/homecloud-sec03-ingress'
+
+
+def site_edge_signed_ingress(lock, reference, image_id):
+    """Bind enrollment to the specifically signed ingress artifact and assets.
+
+    Call only on a fully verified installed lock. Old releases without these
+    signed source hashes cannot authorize this topology. The activation stage
+    must ALSO inspect the asset bytes inside the exact edge image before use.
+    """
+    sources = lock.get('source_files')
+    require(type(sources) is dict and all(
+        type(sources.get(path)) is str and HASH.fullmatch(sources[path])
+        for path in SITE_EDGE_ENROLLMENT_ASSETS), 'site edge assets not signed')
+    if lock.get('format') == 'homecloud-test-bundle-v1':
+        runtime = lock.get('runtime')
+    else:
+        require(lock.get('format') == 'homecloud-ci-candidate-v1',
+                'unsupported signed site edge channel')
+        qualified = lock.get('production_qualification')
+        require(type(qualified) is dict, 'site edge release qualification missing')
+        runtime = qualified.get('runtime')
+    require(type(runtime) is dict and type(runtime.get('ingress')) is dict,
+            'signed site edge ingress artifact missing')
+    ingress = runtime['ingress']
+    platform_digest = ingress.get('platform_digest')
+    config_digest = ingress.get('config_digest')
+    require(type(platform_digest) is str and DIGEST.fullmatch(platform_digest)
+            and type(config_digest) is str and DIGEST.fullmatch(config_digest)
+            and reference == SITE_EDGE_INGRESS_REPOSITORY + '@' + platform_digest
+            and image_id == config_digest, 'site edge ingress differs from signed qualification')
+    if lock['format'] == 'homecloud-test-bundle-v1':
+        require(ingress.get('reference') == reference, 'site edge TEST artifact differs')
+    return {path: sources[path] for path in SITE_EDGE_ENROLLMENT_ASSETS}
+
+
+
+def verify_site_edge_asset_bytes(signed_hashes, assets):
+    """The enrollment controller may materialize only exact signed bytes.
+
+    This is still not authority to write a profile or run a command. It avoids
+    trusting a mutable local file or an unexpected file extracted from an image.
+    """
+    required = set(SITE_EDGE_ENROLLMENT_ASSETS)
+    require(type(signed_hashes) is dict and type(assets) is dict
+            and set(signed_hashes) == set(assets) == required,
+            'site edge asset set differs from signed qualification')
+    for path in SITE_EDGE_ENROLLMENT_ASSETS:
+        expected = signed_hashes[path]
+        payload = assets[path]
+        require(type(expected) is str and HASH.fullmatch(expected)
+                and type(payload) is bytes and 0 < len(payload) <= 65536
+                and hashlib.sha256(payload).hexdigest() == expected,
+                'site edge asset differs from signed qualification')
+
+def site_edge_legacy_bindings(config, runtime, ports):
+    """Only the canonical existing signed IPv4 TCP endpoint pair is eligible."""
+    bind = runtime.get('PUBLIC_BIND_IP')
+    try:
+        require(type(bind) is str and str(ipaddress.IPv4Address(bind)) == bind,
+                'noncanonical site edge legacy bind')
+    except (ValueError, TypeError) as error:
+        raise Refusal('noncanonical site edge legacy bind') from error
+    http = runtime.get('PUBLIC_HTTP_PORT')
+    https = runtime.get('PUBLIC_HTTPS_PORT')
+    require(all(type(port) is str and re.fullmatch(r'[1-9][0-9]{0,4}', port)
+                and 1 <= int(port) <= 65535 for port in (http, https))
+            and http != https and https == str(config.get('https_port'))
+            and runtime.get('PUBLIC_HOST') == config.get('public_host'),
+            'site edge legacy endpoint differs from installed runtime')
+    wanted = {80: http, 443: https}
+    require(type(ports) is list and len(ports) == 2, 'unexpected site edge legacy ports')
+    bindings = {}
+    for item in ports:
+        require(type(item) is dict and set(item) - {'mode'} == {
+            'target', 'published', 'protocol', 'host_ip'}, 'unsupported site edge legacy port profile')
+        target = item['target']
+        published = item['published']
+        require(type(target) is int and target in wanted and
+                type(published) in (str, int) and str(published) == wanted[target]
+                and item['protocol'] == 'tcp' and item['host_ip'] == bind
+                and item.get('mode', 'ingress') == 'ingress', 'unqualified site edge legacy endpoint')
+        key = str(target) + '/tcp'
+        require(key not in bindings, 'duplicate site edge legacy port')
+        bindings[key] = [{'HostIp': bind, 'HostPort': wanted[target]}]
+    require(set(bindings) == {'80/tcp', '443/tcp'}, 'missing site edge legacy endpoint')
+    return bindings
+
+
+def verify_site_edge_legacy_bindings(expected, configured, live):
+    """Refuse extra/public/wildcard bindings and actual runtime divergence."""
+    require(type(expected) is dict and type(configured) is dict and type(live) is dict
+            and configured == expected and live == expected,
+            'site edge legacy container port ownership differs')
+
+
+def require_site_edge_enrollment_idle():
+    assert_no_foreign_operation()
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(), BASE_DIR / 'status' / 'current.json',
+        BASE_DIR / 'status' / 'archiving.json', BASE_DIR / 'inbox' / 'request.json',
+    )), 'site edge enrollment requires archived idle generation')
+
+
+def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
+    """Read-only evidence for a later transactional edge enrollment.
+
+    Old public topology and smoke_https remain unchanged. No writes, port stop,
+    Docker create, archive invocation, manual mode or READY mutation occurs.
+    The eventual controller must hold these locks and requalify immediately
+    before handoff; clean installation requires its own separate authority.
+    """
+    verify_ssd_rollback_locks(lock_fds)
+    require_site_edge_enrollment_idle()
+    key = load_public_key()
+    installed, signed_bytes = read_installed_lock()
+    require(verify_local_deployment(config, deps, key) == (installed, signed_bytes),
+            'site edge enrollment generation differs from signed installation')
+    identity = installed.get('manifest_sha256')
+    require(type(identity) is str and HASH.fullmatch(identity), 'invalid site edge generation')
+    # Existing archived INSTALLED/COMPLETE receipt verification is identical for
+    # SSD ON/OFF. Do not equate rollback STOP or lack of a receipt with success.
+    verify_ssd_archived_success(identity)
+    project, runtime_hash = verify_recovery_runtime(config, key, signed_updates=True)
+    runtime = read_runtime_values(config)
+    proof = qualify_upload_runtime(config, deps, installed, project)
+    require(proof.get('manifest_sha256') == identity and proof.get('runtime_sha256') == runtime_hash
+            and proof.get('project') == project, 'site edge runtime proof differs')
+    rendered = render_release(config, deps, upload_receipt=proof['upload'])
+    ingress = rendered['services']['ingress']
+    container = proof['containers']['ingress']
+    reference = ingress.get('image')
+    assets = site_edge_signed_ingress(installed, reference, container['image_id'])
+    expected = site_edge_legacy_bindings(config, runtime, ingress.get('ports'))
+    base = compose_command(config, upload_receipt=proof['upload'])
+    docker = base[:base.index('compose')]
+    container_id = container.get('container_id')
+    require(type(container_id) is str and HASH.fullmatch(container_id), 'invalid site edge legacy ingress identity')
+
+    def prove_legacy_bindings():
+        actual = []
+        for selector in ('{{json .HostConfig.PortBindings}}', '{{json .NetworkSettings.Ports}}'):
+            raw = check_output(config, deps, docker + ['container', 'inspect', '--format', selector, container_id])
+            actual.append(json.loads(raw, object_pairs_hook=unique_upload_json))
+        verify_site_edge_legacy_bindings(expected, *actual)
+
+    prove_legacy_bindings()
+    verify_database_migrations(config, deps, installed)
+    # Intentionally test the *still working* original public ingress. No 503
+    # acceptance or private smoke shortcut at this pre-enrollment boundary.
+    smoke_https(config, deps)
+    require(qualify_upload_runtime(config, deps, installed, project) == proof,
+            'site edge legacy runtime changed during qualification')
+    prove_legacy_bindings()
+    require(read_installed_lock() == (installed, signed_bytes), 'site edge installed generation changed')
+    verify_ssd_rollback_locks(lock_fds)
+    require_site_edge_enrollment_idle()
+    return {'format': 'homecloud-site-edge-enrollment-proof-v1',
+            'manifest_sha256': identity, 'runtime_sha256': runtime_hash,
+            'project': project, 'assets': assets,
+            'legacy_ingress': {'container_id': container_id, 'image_ref': reference,
+                               'image_id': container['image_id'], 'config_hash': container['config_hash'],
+                               'bindings': expected}}
+
 def receipt_archive_name(receipt):
     identity = receipt['manifestSha256']
     suffix = hashlib.sha256(receipt['updatedAt'].encode()).hexdigest()[:16]
