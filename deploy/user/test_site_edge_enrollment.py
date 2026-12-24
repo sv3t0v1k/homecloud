@@ -509,6 +509,82 @@ networks:
         with self.assertRaises(worker.Refusal):
             worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
 
+    def active_fixture(self):
+        root,intent=self.setup_intent()
+        for phase in ('EDGE_CREATE_INTENT','EDGE_CREATED','LEGACY_STOP_INTENT','LEGACY_STOPPED',
+                      'EDGE_START_INTENT','EDGE_CLOSED','PRIVATE_START_INTENT','PRIVATE_READY'):
+            ids={'edge_container':'2'*64} if phase=='EDGE_CREATED' else {'private_ingress':'4'*64} if phase=='PRIVATE_READY' else {}
+            intent=self.advance(intent,phase,**ids)
+        context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
+        tls=root/'fixture-tls';tls.mkdir();acme=root/'fixture-acme';acme.mkdir()
+        runtime={**VALUES,'COMPOSE_PROJECT_NAME':'hc-prod','TLS_CERT_DIR':str(tls),'ACME_WEBROOT_DIR':str(acme)}
+        self.mocks['read_runtime_values'].return_value=runtime
+        evidence=Path(self.config['compose_project_dir'])/worker.RELEASE_EVIDENCE_DIR
+        evidence.mkdir(mode=0o700)
+        signature=evidence/'release-lock.json.sig';signature.write_bytes(b'fixture-signed');signature.chmod(0o600)
+        self.stack.enter_context(mock.patch.object(worker,'verify_retained_site_edge_lock',return_value=self.lock))
+        operations=mock.Mock();operations.verify_private_ready.return_value=True
+        return root,intent,operations
+
+    def test_active_receipt_durable_before_intent_retirement_and_idempotent(self):
+        root,intent,ops=self.active_fixture()
+        pending=worker.site_edge_pending_path();active=worker.site_edge_active_path()
+        original=worker.fsync_dir
+        def fail_after_publish(directory):
+            if directory==active.parent and active.exists() and pending.exists():
+                raise OSError('fixture crash after active replace')
+            return original(directory)
+        with mock.patch.object(worker,'fsync_dir',side_effect=fail_after_publish),self.assertRaises(OSError):
+            worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        self.assertTrue(active.exists());self.assertTrue(pending.exists())
+        # Resume is exact and observes private readiness again before clearing.
+        published=worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        self.assertEqual(published['intent'],intent);self.assertEqual(published['format'],'homecloud-site-edge-active-v1')
+        self.assertFalse(pending.exists())
+        self.assertGreaterEqual(ops.verify_private_ready.call_count,2)
+        self.assertEqual(worker.read_site_edge_active_receipt(),published)
+
+    def test_active_profile_verifies_retained_lock_and_current_compatible_generation(self):
+        root,intent,ops=self.active_fixture()
+        worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        context=worker.qualified_active_site_edge(self.config,deps=object())
+        self.assertEqual(context['profile'],worker.site_edge_profile_path(intent['enrollment']))
+        self.assertEqual(context['intent'],intent)
+        # A newer signed inner may have a different image, but the live outer
+        # uses its own original retained authority and exact shared protocol.
+        candidate=copy.deepcopy(self.lock);candidate['manifest_sha256']='7'*64
+        candidate['production_qualification']['runtime']['ingress']['platform_digest']='sha256:'+'1'*64
+        self.mocks['verify_local_deployment'].return_value=(candidate,b'candidate signed bytes')
+        self.assertEqual(worker.qualified_active_site_edge(self.config,deps=object())['installed'],candidate)
+        candidate['source_files']=dict(candidate['source_files']);candidate['source_files'][ASSETS[0]]='8'*64
+        with self.assertRaises(worker.Refusal):worker.qualified_active_site_edge(self.config,deps=object())
+        self.mocks['verify_local_deployment'].return_value=(self.lock,b'original signed bytes')
+        (context['profile']/'inner-overlay.yml').write_bytes(b'tampered')
+        with self.assertRaises(worker.Refusal):worker.qualified_active_site_edge(self.config,deps=object())
+
+    def test_retained_original_signature_and_manifest_are_verified_not_just_receipt(self):
+        root,intent=self.setup_intent();lock=copy.deepcopy(self.lock)
+        lock.pop('manifest_sha256');identity=hashlib.sha256(worker.canonical(lock).encode()).hexdigest()
+        lock['manifest_sha256']=identity
+        intent['enrollment']['manifest_sha256']=identity
+        evidence=worker.site_edge_active_evidence(intent);evidence.mkdir(parents=True,mode=0o700)
+        payload=worker.canonical(lock).encode();signature=b'fixture-signature'
+        for name,data in (('release-lock.json',payload),('release-lock.json.sig',signature)):
+            path=evidence/name;path.write_bytes(data);path.chmod(0o600)
+        active={'intent':intent,'lock_sha256':hashlib.sha256(payload).hexdigest(),
+                'signature_sha256':hashlib.sha256(signature).hexdigest()}
+        with mock.patch.object(worker,'validate_lock'),mock.patch.object(worker,'verify_signature') as verify:
+            self.assertEqual(worker.verify_retained_site_edge_lock(self.config,object(),active),lock)
+            self.assertEqual(verify.call_args.args[:3],(payload,signature.decode(),b'verified key'))
+            (evidence/'release-lock.json.sig').write_bytes(b'tampered')
+            with self.assertRaises(worker.Refusal):worker.verify_retained_site_edge_lock(self.config,object(),active)
+            self.assertEqual(verify.call_count,1)
+
+    def test_active_receipt_not_published_if_actual_private_health_refuses(self):
+        _,intent,ops=self.active_fixture();ops.verify_private_ready.return_value=False
+        with self.assertRaises(worker.Refusal):worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        self.assertTrue(worker.site_edge_pending_path().exists());self.assertFalse(worker.site_edge_active_path().exists())
+
     def test_outer_plan_has_no_app_network_credentials_or_writable_host_mounts(self):
         root,intent=self.setup_intent()
         context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)

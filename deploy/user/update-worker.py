@@ -10931,6 +10931,12 @@ def load_site_edge_handoff_profile(config,deps,lock_fds,receipt):
     require(site_edge_signed_ingress(installed,proof['legacy_ingress']['image_ref'],
                                     proof['legacy_ingress']['image_id']) == proof['assets'],
             'site edge handoff signed artifact changed')
+    return site_edge_profile_context(config,installed,signed_bytes,receipt)
+
+
+def site_edge_profile_context(config,installed,signed_bytes,receipt):
+    """Re-derive exact profile bytes from previously verified signed authority."""
+    proof=receipt['enrollment'];identity=proof['manifest_sha256']
     root=CONFIG_PATH.parent/'site-edge'
     capsule=root/'capsules'/identity;profile=site_edge_profile_path(proof)
     verify_deployment_parents(profile)
@@ -10955,6 +10961,143 @@ def load_site_edge_handoff_profile(config,deps,lock_fds,receipt):
     verify_site_edge_profile_layout(profile,profile_receipt)
     return {'profile':profile,'capsule':capsule,'private':private,'profile_receipt':profile_receipt,
             'installed':installed,'runtime':read_runtime_values(config),'signed_bytes':signed_bytes}
+
+
+def site_edge_active_path():
+    return CONFIG_PATH.parent/'site-edge'/'active.json'
+
+
+def read_site_edge_active_receipt():
+    path=site_edge_active_path();verify_deployment_parents(path)
+    raw=read_upload_config_bytes(path,0o600,32768)
+    receipt=json.loads(raw,object_pairs_hook=unique_upload_json)
+    require(raw==(canonical(receipt)+'\n').encode() and type(receipt) is dict
+            and set(receipt)=={'format','intent','lock_sha256','signature_sha256','endpoint'}
+            and receipt['format']=='homecloud-site-edge-active-v1'
+            and all(type(receipt[name]) is str and HASH.fullmatch(receipt[name])
+                    for name in ('lock_sha256','signature_sha256')),
+            'invalid site edge active receipt')
+    require(validate_site_edge_intent(receipt['intent'])['phase']=='PRIVATE_READY',
+            'site edge activation lacks closed ready evidence')
+    require(type(receipt['endpoint']) is dict and set(receipt['endpoint'])=={
+        'COMPOSE_PROJECT_NAME','PUBLIC_HOST','PUBLIC_BIND_IP','PUBLIC_HTTP_PORT','PUBLIC_HTTPS_PORT',
+        'TLS_CERT_DIR','ACME_WEBROOT_DIR'} and all(type(value) is str and value
+                                                for value in receipt['endpoint'].values()),
+        'invalid site edge active endpoint')
+    return receipt
+
+
+def site_edge_active_endpoint(config,runtime,intent):
+    fields=('COMPOSE_PROJECT_NAME','PUBLIC_HOST','PUBLIC_BIND_IP','PUBLIC_HTTP_PORT','PUBLIC_HTTPS_PORT',
+            'TLS_CERT_DIR','ACME_WEBROOT_DIR')
+    endpoint={field:runtime.get(field) for field in fields}
+    require(all(type(value) is str and value for value in endpoint.values())
+            and endpoint['COMPOSE_PROJECT_NAME']==intent['enrollment']['project'],
+            'site edge runtime endpoint incomplete')
+    bindings=intent['enrollment']['legacy_ingress']['bindings']
+    ports=[{'target':int(key.split('/')[0]),'published':value[0]['HostPort'],
+            'host_ip':value[0]['HostIp'],'protocol':'tcp'} for key,value in bindings.items()]
+    require(site_edge_legacy_bindings(config,runtime,ports)==bindings,'site edge active endpoint changed')
+    return endpoint
+
+
+def site_edge_active_evidence(intent):
+    return CONFIG_PATH.parent/'site-edge'/'authority'/intent['operation']
+
+
+def verify_retained_site_edge_lock(config,deps,active):
+    """Keep the original outer's signature authority independent of app updates."""
+    evidence=site_edge_active_evidence(active['intent']);verify_deployment_parents(evidence)
+    verify_deployment_directory(evidence,evidence=True)
+    require(evidence.lstat().st_gid==ROOT_GID and {path.name for path in evidence.iterdir()}=={
+        'release-lock.json','release-lock.json.sig'},'unexpected site edge retained authority layout')
+    payload=read_upload_config_bytes(evidence/'release-lock.json',0o600,MAX_BODY)
+    signature=read_upload_config_bytes(evidence/'release-lock.json.sig',0o600,MAX_BODY)
+    require(hashlib.sha256(payload).hexdigest()==active['lock_sha256']
+            and hashlib.sha256(signature).hexdigest()==active['signature_sha256'],
+            'site edge retained signature authority changed')
+    verify_signature(payload,signature.decode('ascii'),load_public_key(),deps)
+    lock=json.loads(payload,object_pairs_hook=unique_upload_json)
+    validate_lock(lock,channel=configured_channel(config))
+    identity=dict(lock);claimed=identity.pop('manifest_sha256',None)
+    proof=active['intent']['enrollment']
+    require(claimed==proof['manifest_sha256']==hashlib.sha256(canonical(identity).encode()).hexdigest()
+            and site_edge_signed_ingress(lock,proof['legacy_ingress']['image_ref'],
+                                         proof['legacy_ingress']['image_id'])==proof['assets'],
+            'site edge retained signed artifact differs')
+    return lock
+
+
+def qualified_active_site_edge(config,*,deps=None,verified_lock=None):
+    """Read-only qualification: an old install has no overlay; active is exact.
+
+    Future signed app generations may change the inner image but must still
+    authorize the same edge protocol and template. Outer image rotation is a
+    separate transaction, not a side effect of changing the app image ref.
+    """
+    if not os.path.lexists(site_edge_active_path()): return None
+    if deps is None: deps=Deps()
+    active=read_site_edge_active_receipt();intent=active['intent']
+    original=verify_retained_site_edge_lock(config,deps,active)
+    if verified_lock is None:
+        verified_lock,_=verify_local_deployment(config,deps,load_public_key())
+    compatible=(*SITE_EDGE_ENROLLMENT_ASSETS,'deploy/ingress/default.conf.template','deploy/ingress/upgrade.conf')
+    require(all(type(original.get('source_files',{}).get(name)) is str
+                and HASH.fullmatch(original['source_files'][name])
+                and verified_lock.get('source_files',{}).get(name)==original['source_files'][name]
+                for name in compatible),'site edge protocol change requires qualified rotation')
+    runtime=read_runtime_values(config)
+    require(site_edge_active_endpoint(config,runtime,intent)==active['endpoint'],
+            'site edge active endpoint changed')
+    context=site_edge_profile_context(config,original,None,intent)
+    require(context['runtime']==runtime and read_site_edge_active_receipt()==active,
+            'site edge active authority changed during qualification')
+    return {**context,'intent':intent,'active':active,'installed':verified_lock,'original':original,
+            'path':str(context['profile']/'inner-overlay.yml')}
+
+
+def publish_site_edge_active(config,deps,lock_fds,intent,operations):
+    """Durable promotion while both locks and the admission fence are held.
+
+    This publishes topology only: READY remains absent until separately
+    verified gate reconciliation. A crash after publication retains its fence
+    and may retry only the same active receipt, never delete proven ownership.
+    """
+    require_site_edge_recovery_exclusive(lock_fds,intent)
+    require(intent['phase']=='PRIVATE_READY','site edge is not closed/private ready')
+    context=load_site_edge_handoff_profile(config,deps,lock_fds,intent)
+    require(operations.verify_private_ready(intent) is True,'site edge actual private readiness not verified')
+    signature=read_deployment_file(Path(config['compose_project_dir'])/RELEASE_EVIDENCE_DIR/'release-lock.json.sig',0o600)
+    payload=context['signed_bytes']
+    outcome={'format':'homecloud-site-edge-active-v1','intent':intent,
+             'lock_sha256':hashlib.sha256(payload).hexdigest(),
+             'signature_sha256':hashlib.sha256(signature).hexdigest(),
+             'endpoint':site_edge_active_endpoint(config,context['runtime'],intent)}
+    evidence=site_edge_active_evidence(intent);ensure_site_edge_private_directory(evidence.parent)
+    if not os.path.lexists(evidence):
+        stage=Path(tempfile.mkdtemp(prefix='.authority-',dir=evidence.parent))
+        try:
+            for name,data in (('release-lock.json',payload),('release-lock.json.sig',signature)):
+                write_private_file(stage/name,data,0o600,gid=ROOT_GID)
+            fsync_dir(stage);require(not os.path.lexists(evidence),'site edge retained authority conflict')
+            os.rename(stage,evidence);fsync_dir(evidence.parent)
+        finally:
+            if os.path.lexists(stage):shutil.rmtree(stage);fsync_dir(evidence.parent)
+    require(verify_retained_site_edge_lock(config,deps,outcome)==context['installed'],
+            'site edge retained deployment differs from verified installation')
+    path=site_edge_active_path();raw=(canonical(outcome)+'\n').encode()
+    if os.path.lexists(path):
+        require(read_site_edge_active_receipt()==outcome,'conflicting active site edge publication')
+    else:
+        write_private_file(path,raw,0o600,gid=ROOT_GID)
+    require(read_site_edge_active_receipt()==outcome,'site edge active receipt publication differs')
+    # Re-fsync in the retry path: prior process could have died immediately
+    # after replace, before its directory fsync completed.
+    fsync_dir(path.parent)
+    require_site_edge_recovery_exclusive(lock_fds,intent)
+    require(operations.verify_private_ready(intent) is True,'site edge private readiness changed')
+    path=site_edge_pending_path();path.unlink();fsync_dir(path.parent)
+    return outcome
 
 
 SITE_EDGE_TMPFS = {
@@ -11355,6 +11498,18 @@ class SignedSiteEdgeHandoff:
         site_edge_private_probe(context['private'],self.config['public_host'])
         self.close_outer_and_probe(receipt,context,self.outer_if_present(receipt,context))
         return identity
+
+    def verify_private_ready(self,receipt):
+        context=self.context(receipt);outer=self.outer_if_present(receipt,context)
+        require(outer is not None and receipt['phase']=='PRIVATE_READY','site edge closed outer unavailable')
+        self.close_outer_and_probe(receipt,context,outer)
+        cmd,candidate=self.private_command(context);identity=self.ingress_id(cmd)
+        require(identity==receipt['private_ingress'],'private ingress owner changed before activation')
+        self.private_observation(receipt,context,cmd,candidate,identity,healthy=True)
+        site_edge_private_probe(context['private'],self.config['public_host'])
+        verify_database_migrations(self.config,self.deps,context['installed'])
+        self.close_outer_and_probe(receipt,context,self.outer_if_present(receipt,context))
+        return True
 
     def remove_owned_edge(self,receipt):
         context=self.context(receipt);actual=self.outer_if_present(receipt,context,ownership_only=True)
