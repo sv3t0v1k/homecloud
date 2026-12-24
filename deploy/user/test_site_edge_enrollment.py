@@ -30,7 +30,8 @@ BINDINGS = {str(p['target']) + '/tcp': [{'HostIp': p['host_ip'], 'HostPort': p['
             for p in PORTS}
 VALUES = dict(PUBLIC_HOST='hc.example', PUBLIC_BIND_IP='192.168.3.120',
               PUBLIC_HTTP_PORT='8080', PUBLIC_HTTPS_PORT='8443')
-CONFIG = dict(public_host='hc.example', https_port=8443)
+CONFIG = dict(public_host='hc.example', https_port=8443,
+              compose_project_dir=str(Path(__file__).resolve().parents[2]))
 ASSETS = ('deploy/site-edge/maintenance_contract.py', 'deploy/site-edge/maintenance.html',
           'deploy/site-edge/maintenance.json')
 
@@ -96,7 +97,7 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
 
     def setup_materialization(self):
         self.setup_qualification()
-        root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         config_path = root / 'update-worker.json'
         self.stack.enter_context(mock.patch.object(worker, 'CONFIG_PATH', config_path))
         # Only the temporary fixture's external /tmp ancestor is not a trusted
@@ -107,6 +108,8 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         source = Path(__file__).resolve().parents[2]
         assets = {name:(source/name).read_bytes() for name in ASSETS}
         self.lock['source_files'] = {name:hashlib.sha256(payload).hexdigest() for name,payload in assets.items()}
+        for name in ('deploy/ingress/default.conf.template','deploy/ingress/upgrade.conf'):
+            self.lock['source_files'][name]=hashlib.sha256((source/name).read_bytes()).hexdigest()
         proof = self.call()
         return root, assets, proof
 
@@ -140,6 +143,106 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         self.assertFalse((directory/MANIFEST).exists())
         self.assertFalse(list(directory.iterdir()))
         self.assertTrue(worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof).is_dir())
+
+    def test_immutable_profile_derived_from_exact_signed_capsule_and_legacy_template(self):
+        root,_,proof=self.setup_materialization()
+        profile,receipt=worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+        self.assertEqual(profile,root/'site-edge'/'profiles'/MANIFEST)
+        self.assertEqual(receipt['manifest_sha256'],MANIFEST)
+        self.assertEqual(receipt['enrollment'],proof)
+        files=receipt['files']
+        self.assertEqual(set(files),{'outer.conf','inner.conf.template','maps.conf','upgrade.conf',
+                                     'startup.sh','control.sh','inner-overlay.yml'})
+        for name,digest in files.items():
+            self.assertEqual(hashlib.sha256((profile/name).read_bytes()).hexdigest(),digest)
+        outer=(profile/'outer.conf').read_text(); inner=(profile/'inner.conf.template').read_text()
+        self.assertIn('server_name hc.example',outer)
+        self.assertNotIn('${PUBLIC_HOST}',outer)
+        self.assertIn('server_name ${PUBLIC_HOST}',inner)
+        overlay=(profile/'inner-overlay.yml').read_text()
+        self.assertIn('ports: !reset []',overlay)
+        self.assertIn(str(profile/'inner.conf.template'),overlay)
+        self.assertIn(str(root/'site-edge'/'private-socket'),overlay)
+        state=root/'site-edge'/'private-socket'
+        self.assertEqual(state.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof),(profile,receipt))
+        old=(profile/'outer.conf');old.write_bytes(b'changed')
+        with self.assertRaises(worker.Refusal):
+            worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+        self.assertEqual(old.read_bytes(),b'changed')
+
+    def test_profiles_refuse_tampered_signed_legacy_template_before_publication(self):
+        root,_,proof=self.setup_materialization()
+        self.lock['source_files']['deploy/ingress/default.conf.template']='0'*64
+        with self.assertRaises(worker.Refusal):
+            worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+        self.assertFalse((root/'site-edge'/'profiles'/MANIFEST).exists())
+
+    @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_COMPOSE_FIXTURE')=='1',
+                         'explicit read-only Compose render fixture required')
+    def test_real_compose_overlay_removes_only_public_ports_and_replaces_exact_target(self):
+        root,_,proof=self.setup_materialization()
+        profile,_=worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+        base=root/'fixture.yml'
+        base.write_text("""services:
+  ingress:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8443:443"
+    volumes:
+      - /legacy/template:/etc/nginx/templates/default.conf.template:ro
+      - /legacy/tls:/etc/nginx/tls:ro
+    networks: [app]
+  backend:
+    image: fixture/backend
+    networks: [app]
+networks:
+  app: {driver: bridge}
+""")
+        def render(*paths):
+            args=['docker','compose','--project-directory',str(root)]
+            for path in paths: args+=['-f',str(path)]
+            return json.loads(subprocess.check_output([*args,'config','--format','json'],timeout=20))['services']
+        original=render(base);enrolled=render(base,profile/'inner-overlay.yml')
+        self.assertEqual(enrolled['backend'],original['backend'])
+        self.assertEqual(set(enrolled),set(original))
+        self.assertFalse(enrolled['ingress'].get('ports'))
+        legacy=original['ingress']; candidate=enrolled['ingress']
+        self.assertEqual({k:v for k,v in legacy.items() if k not in ('ports','volumes')},
+                         {k:v for k,v in candidate.items() if k not in ('ports','volumes')})
+        volumes={v['target']:v for v in candidate['volumes']}
+        self.assertEqual(volumes['/etc/nginx/templates/default.conf.template']['source'],str(profile/'inner.conf.template'))
+        self.assertTrue(volumes['/etc/nginx/templates/default.conf.template']['read_only'])
+        self.assertEqual(volumes['/etc/nginx/tls']['source'],'/legacy/tls')
+        self.assertEqual(volumes['/run/homecloud-site-private']['source'],str(root/'site-edge'/'private-socket'))
+        # Parse the actual stock signed Compose trio with dummy generated
+        # runtime values too; no Docker daemon operations or real credentials.
+        repo=Path(__file__).resolve().parents[2]
+        fixture=runpy.run_path(str(repo/'deploy/user/test_generate.py'))
+        answers=fixture['answers'](project_name='hc-prod',public_host='hc.example',
+                                    public_bind_ip=VALUES['PUBLIC_BIND_IP'],http_port=8080,https_port=8443)
+        plan=fixture['generate'].build(answers)
+        env=root/'fixture.env';env.write_text(plan['files']['/etc/homecloud/runtime.env']['content'])
+        compose_paths=[repo/name for name in worker.RELEASE_COMPOSE_FILES]
+        def production(*extra):
+            args=['docker','compose','--project-directory',str(repo),'--env-file',str(env)]
+            for path in [*compose_paths,*extra]: args+=['-f',str(path)]
+            return json.loads(subprocess.check_output([*args,'config','--format','json'],timeout=20))
+        before=production();after=production(profile/'inner-overlay.yml')
+        self.assertEqual({k:v for k,v in before.items() if k!='services'},
+                         {k:v for k,v in after.items() if k!='services'})
+        self.assertEqual({k:v for k,v in before['services'].items() if k!='ingress'},
+                         {k:v for k,v in after['services'].items() if k!='ingress'})
+        old_ingress=before['services']['ingress'];new_ingress=after['services']['ingress']
+        self.assertFalse(new_ingress.get('ports'))
+        self.assertEqual({k:v for k,v in old_ingress.items() if k not in ('ports','volumes')},
+                         {k:v for k,v in new_ingress.items() if k not in ('ports','volumes')})
+        old_mounts={v['target']:v for v in old_ingress['volumes']}
+        new_mounts={v['target']:v for v in new_ingress['volumes']}
+        self.assertEqual(set(new_mounts)-set(old_mounts),{'/run/homecloud-site-private'})
+        self.assertEqual({k:v for k,v in old_mounts.items() if k!='/etc/nginx/templates/default.conf.template'},
+                         {k:v for k,v in new_mounts.items() if k not in ('/etc/nginx/templates/default.conf.template','/run/homecloud-site-private')})
 
     def test_durable_intent_is_published_while_exact_drain_lease_is_held(self):
         root, _, proof = self.setup_materialization()

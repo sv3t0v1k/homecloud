@@ -10361,6 +10361,146 @@ def materialize_site_edge_capsule(config, deps, lock_fds, proof):
             shutil.rmtree(stage)
             fsync_dir(capsules)
 
+
+SITE_EDGE_PROFILE_FILES = ('outer.conf','inner.conf.template','maps.conf','upgrade.conf',
+                           'startup.sh','control.sh','inner-overlay.yml')
+
+
+def site_edge_signed_legacy_file(config, installed, path):
+    require(path in ('deploy/ingress/default.conf.template','deploy/ingress/upgrade.conf'),
+            'unsupported site edge template source')
+    expected = installed.get('source_files', {}).get(path)
+    payload = read_deployment_file(Path(config['compose_project_dir']) / path, 0o644)
+    require(type(expected) is str and HASH.fullmatch(expected)
+            and 0 < len(payload) <= 65536 and hashlib.sha256(payload).hexdigest() == expected,
+            'site edge legacy template differs from signed qualification')
+    return payload
+
+
+def site_edge_socket_directory():
+    """Both qualified ingress containers may mount exactly this directory."""
+    path = CONFIG_PATH.parent / 'site-edge' / 'private-socket'
+    verify_deployment_parents(path)
+    if not os.path.lexists(path):
+        path.mkdir(mode=0o700)
+        os.chmod(path, 0o755)
+        fsync_dir(path.parent)
+    verify_deployment_directory(path)
+    info = path.lstat()
+    require(info.st_gid == ROOT_GID and stat.S_IMODE(info.st_mode) == 0o755,
+            'unsafe site edge socket directory')
+    return path, [info.st_dev, info.st_ino]
+
+
+def site_edge_inner_overlay(profile, socket_directory):
+    """One fixed local transformation: no public ingress ports, private socket.
+
+    This is generated profile data, not a Compose argument until the verified
+    controller and all signed recovery callers know this profile protocol.
+    """
+    template = json.dumps(str(profile / 'inner.conf.template'))
+    private_socket = json.dumps(str(socket_directory))
+    return ('services:\n  ingress:\n    ports: !reset []\n    volumes:\n'
+            '      - type: bind\n        source: ' + template + '\n'
+            '        target: /etc/nginx/templates/default.conf.template\n'
+            '        read_only: true\n        bind: {create_host_path: false}\n'
+            '      - type: bind\n        source: ' + private_socket + '\n'
+            '        target: /run/homecloud-site-private\n'
+            '        read_only: false\n        bind: {create_host_path: false}\n').encode()
+
+
+def render_site_edge_profile_files(config, installed, proof, capsule, profile, socket_directory):
+    assets = verify_site_edge_capsule_layout(capsule, proof['assets'])
+    legacy = site_edge_signed_legacy_file(config, installed, 'deploy/ingress/default.conf.template')
+    upgrade = site_edge_signed_legacy_file(config, installed, 'deploy/ingress/upgrade.conf')
+    host = config.get('public_host')
+    require(type(host) is str and 0 < len(host) <= 253 and all(
+        re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?',label) and len(label) <= 63
+        for label in host.split('.')), 'invalid site edge public host')
+    # Execute only the exact byte string already bound to the verified signed
+    # source manifest and embedded in this known worker. No arbitrary path/code.
+    from types import ModuleType
+    name = 'homecloud_site_edge_capsule_' + proof['manifest_sha256']
+    require(name not in sys.modules, 'site edge capsule module already loaded')
+    module = ModuleType(name)
+    sys.modules[name] = module
+    try:
+        exec(compile(assets['deploy/site-edge/maintenance_contract.py'],
+                     'signed-site-edge-capsule', 'exec'), module.__dict__)
+        maps, outer, inner = module.render_private_transport(legacy.decode('utf-8'))
+        startup, control = module.render_edge_boot_scripts()
+    finally:
+        del sys.modules[name]
+    result = {'outer.conf':outer.replace('${PUBLIC_HOST}',host).encode(),
+              'inner.conf.template':inner.encode(), 'maps.conf':maps.encode(),
+              'upgrade.conf':upgrade, 'startup.sh':startup.encode(),
+              'control.sh':control.encode(),
+              'inner-overlay.yml':site_edge_inner_overlay(profile,socket_directory)}
+    require(set(result) == set(SITE_EDGE_PROFILE_FILES) and all(
+        type(payload) is bytes and 0 < len(payload) <= 65536 for payload in result.values()),
+        'invalid signed site edge rendered profile')
+    return result
+
+
+def verify_site_edge_profile_layout(directory, receipt):
+    verify_deployment_directory(directory,evidence=True)
+    require(directory.lstat().st_gid == ROOT_GID and set(receipt['files']) == set(SITE_EDGE_PROFILE_FILES)
+            and {path.name for path in directory.iterdir()} == set(SITE_EDGE_PROFILE_FILES) | {'profile.json'},
+            'unsafe site edge profile layout')
+    for name in (*SITE_EDGE_PROFILE_FILES,'profile.json'):
+        path=directory/name
+        require(path.lstat().st_gid == ROOT_GID, 'unsafe site edge profile file owner')
+        raw=read_deployment_file(path,0o600)
+        if name == 'profile.json':
+            require(raw == (canonical(receipt)+'\n').encode(), 'site edge profile receipt differs')
+        else:
+            require(hashlib.sha256(raw).hexdigest() == receipt['files'][name], 'site edge rendered profile differs')
+    return receipt
+
+
+def materialize_site_edge_profile(config, deps, lock_fds, proof):
+    """Atomically prepare the exact private/outer config; never switch ports."""
+    capsule=materialize_site_edge_capsule(config,deps,lock_fds,proof)
+    installed,signed_bytes=read_installed_lock()
+    require(installed.get('manifest_sha256') == proof['manifest_sha256']
+            and verify_local_deployment(config,deps,load_public_key()) == (installed,signed_bytes),
+            'site edge profile generation changed')
+    root=CONFIG_PATH.parent/'site-edge'
+    profiles=root/'profiles'
+    ensure_site_edge_private_directory(profiles)
+    destination=profiles/proof['manifest_sha256']
+    # Validate signed input before creating the socket directory.
+    site_edge_signed_legacy_file(config,installed,'deploy/ingress/default.conf.template')
+    socket_directory,socket_identity=site_edge_socket_directory()
+    require(not list(socket_directory.iterdir()), 'site edge private socket directory occupied before enrollment')
+    files=render_site_edge_profile_files(config,installed,proof,capsule,destination,socket_directory)
+    receipt={'format':'homecloud-site-edge-profile-v1','manifest_sha256':proof['manifest_sha256'],
+             'enrollment':proof,'socket_identity':socket_identity,
+             'files':{name:hashlib.sha256(payload).hexdigest() for name,payload in files.items()}}
+    if os.path.lexists(destination):
+        verify_site_edge_profile_layout(destination,receipt)
+        return destination,receipt
+    stage=Path(tempfile.mkdtemp(prefix='.profile-',dir=profiles))
+    try:
+        verify_deployment_directory(stage,evidence=True)
+        require(stage.lstat().st_gid == ROOT_GID, 'unsafe site edge profile staging owner')
+        for name,payload in files.items():
+            write_private_file(stage/name,payload,0o600,gid=ROOT_GID)
+        write_private_file(stage/'profile.json',(canonical(receipt)+'\n').encode(),0o600,gid=ROOT_GID)
+        verify_site_edge_profile_layout(stage,receipt)
+        verify_ssd_rollback_locks(lock_fds)
+        require_site_edge_enrollment_idle()
+        require(read_installed_lock() == (installed,signed_bytes), 'site edge profile generation changed during preparation')
+        require(not os.path.lexists(destination), 'site edge profile publication conflict')
+        os.rename(stage,destination)
+        fsync_dir(profiles)
+        verify_site_edge_profile_layout(destination,receipt)
+        return destination,receipt
+    finally:
+        if os.path.lexists(stage):
+            shutil.rmtree(stage)
+            fsync_dir(profiles)
+
 def site_edge_legacy_bindings(config, runtime, ports):
     """Only the canonical existing signed IPv4 TCP endpoint pair is eligible."""
     bind = runtime.get('PUBLIC_BIND_IP')
@@ -10480,11 +10620,13 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
 
 
 def validate_site_edge_intent(receipt):
-    require(type(receipt) is dict and set(receipt) == {'format','operation','phase','enrollment'}
+    require(type(receipt) is dict and set(receipt) == {'format','operation','phase','enrollment','profile_sha256'}
             and receipt['format'] == 'homecloud-site-edge-intent-v1'
             and type(receipt['operation']) is str
             and re.fullmatch(r'[0-9a-f]{32}', receipt['operation'])
-            and receipt['phase'] == 'ADMISSION_CLOSED', 'invalid site edge enrollment intent')
+            and receipt['phase'] == 'ADMISSION_CLOSED'
+            and type(receipt['profile_sha256']) is str and HASH.fullmatch(receipt['profile_sha256']),
+            'invalid site edge enrollment intent')
     proof = receipt['enrollment']
     require(type(proof) is dict and set(proof) == {
         'format','manifest_sha256','runtime_sha256','project','assets','legacy_ingress'}
@@ -10548,7 +10690,8 @@ def begin_site_edge_enrollment_intent(config, deps, lock_fds, proof):
     """
     require(qualify_site_edge_enrollment_after_update(config, deps, lock_fds) == proof,
             'site edge legacy proof changed before enrollment')
-    materialize_site_edge_capsule(config, deps, lock_fds, proof)
+    _, profile_receipt = materialize_site_edge_profile(config, deps, lock_fds, proof)
+    profile_digest = hashlib.sha256((canonical(profile_receipt)+'\n').encode()).hexdigest()
     installed, signed_bytes = read_installed_lock()
     require(installed.get('manifest_sha256') == proof['manifest_sha256'],
             'site edge enrollment installed generation changed')
@@ -10562,7 +10705,8 @@ def begin_site_edge_enrollment_intent(config, deps, lock_fds, proof):
         require(read_installed_lock() == (installed, signed_bytes), 'site edge enrollment generation changed')
         path = site_edge_pending_path()
         receipt = validate_site_edge_intent({'format':'homecloud-site-edge-intent-v1',
-            'operation':os.urandom(16).hex(), 'phase':'ADMISSION_CLOSED', 'enrollment':proof})
+            'operation':os.urandom(16).hex(), 'phase':'ADMISSION_CLOSED', 'enrollment':proof,
+            'profile_sha256':profile_digest})
         # Same root operation locks as every supported backup/restore/update.
         # Atomic replace of a previously absent known marker, fsynced by this
         # existing writer. If anything after publication fails, never unlink it.
