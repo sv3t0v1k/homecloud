@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
-import { reserveAppend, createAppendPublishIntent } from "./nfs-append-intent";
+import {
+  reserveAppend,
+  createAppendPublishIntent,
+  createAppendConflictDiscard,
+} from "./nfs-append-intent";
 import {
   stageAppend,
   inspectReservedAppend,
   linkAppend,
   reconcileAppend,
+  reconcileAppendDetailed,
+  discardConflictAppend,
   type NfsAppendWorkerIo,
   type NfsAppendSnapshot,
 } from "./nfs-append-worker-core";
@@ -108,7 +114,13 @@ function fixture() {
   let rootOpens = 0,
     markerOpens = 0;
   let lateSwap:
-    "marker" | "root" | "target" | "source" | "stage-name" | undefined;
+    | "marker"
+    | "root"
+    | "target"
+    | "source"
+    | "stage-name"
+    | "foreign"
+    | undefined;
   let lateAt = 3;
   let visibleRoot = root,
     beforeLink: (() => void) | undefined;
@@ -131,6 +143,13 @@ function fixture() {
             reservation.stageName,
             mk("file", "8".repeat(64), original.bytes),
           );
+        lateSwap = undefined;
+      }
+      if (rootOpens === lateAt && lateSwap === "foreign") {
+        target.entries.set(
+          reservation.finalName,
+          mk("file", "8".repeat(64), Buffer.from("other")),
+        );
         lateSwap = undefined;
       }
       return pin(visibleRoot);
@@ -211,6 +230,24 @@ function fixture() {
       deferredUnlink.add(get(source));
       events.push("unlink-stage");
     },
+    unlinkConflictStage(parent, name, source, targetFd, finalName, foreign) {
+      const p = get(parent),
+        s = get(source),
+        t = get(targetFd),
+        f = get(foreign);
+      if (
+        p !== stage ||
+        t !== target ||
+        p.entries.get(name) !== s ||
+        t.entries.get(finalName) !== f ||
+        s === f ||
+        s.meta.nlink !== 1
+      )
+        throw Error("wrong conflict");
+      p.entries.delete(name);
+      deferredUnlink.add(s);
+      events.push("discard-stage");
+    },
     close(fd) {
       const o = get(fd);
       if (!fds.delete(fd)) throw Error("double close");
@@ -232,7 +269,7 @@ function fixture() {
       visibleRoot = mk("directory", "9".repeat(64));
     },
     swapDuringFresh(
-      kind: "marker" | "root" | "target" | "source" | "stage-name",
+      kind: "marker" | "root" | "target" | "source" | "stage-name" | "foreign",
       at = 3,
     ) {
       lateAt = at;
@@ -287,6 +324,101 @@ describe("isolated append worker protocol", () => {
     expect(f.events).not.toContain("read:" + "9".repeat(64));
     expect(f.stage.entries.has(reservation.stageName)).toBe(true);
     expect(f.fds.size).toBe(0);
+  });
+  function conflictFixture() {
+    const f = fixture(),
+      i = createAppendPublishIntent(
+        profile,
+        stageAppend(profile, "42", reservation, [data], f.io),
+        access,
+      );
+    const foreign = Buffer.from("foreign content");
+    f.race(request.finalName, foreign);
+    expect(linkAppend(profile, "42", i, f.io)).toBe("exists");
+    const result = reconcileAppendDetailed(profile, "42", i, f.io);
+    expect(result).toEqual({
+      state: "conflict-keep-stage",
+      foreignHandleSha256: "9".repeat(64),
+    });
+    return {
+      f,
+      i,
+      foreign,
+      discard: createAppendConflictDiscard(profile, i, "9".repeat(64)),
+    };
+  }
+  it("discards only the exact separately staged conflict; a lost ACK repeats proof without another unlink", () => {
+    const { f, foreign, discard } = conflictFixture();
+    expect(discardConflictAppend(profile, "42", discard, f.io)).toEqual({
+      state: "discarded",
+      foreignHandleSha256: "9".repeat(64),
+    });
+    expect(f.stage.entries.has(reservation.stageName)).toBe(false);
+    expect(f.target.entries.get(request.finalName)?.bytes).toEqual(foreign);
+    expect(f.events).not.toContain("read:" + "9".repeat(64));
+    expect(f.events.filter((e) => e === "discard-stage")).toHaveLength(1);
+    expect(discardConflictAppend(profile, "42", discard, f.io)).toEqual({
+      state: "discarded",
+      foreignHandleSha256: "9".repeat(64),
+    });
+    expect(f.events.filter((e) => e === "discard-stage")).toHaveLength(1);
+    expect(f.fds.size).toBe(0);
+  });
+  it("refuses changed foreign or corrupted own stage, leaves existing file and stage intact", () => {
+    const a = conflictFixture();
+    const old = a.f.target.entries.get(request.finalName)!;
+    old.meta = { ...old.meta, handleSha256: "8".repeat(64) };
+    expect(() =>
+      discardConflictAppend(profile, "42", a.discard, a.f.io),
+    ).toThrow();
+    expect(a.f.stage.entries.has(reservation.stageName)).toBe(true);
+    expect(a.f.target.entries.get(request.finalName)?.bytes).toEqual(a.foreign);
+    expect(a.f.events).not.toContain("discard-stage");
+    const b = conflictFixture();
+    b.f.stage.entries.get(reservation.stageName)!.bytes = Buffer.alloc(
+      data.length,
+      1,
+    );
+    expect(() =>
+      discardConflictAppend(profile, "42", b.discard, b.f.io),
+    ).toThrow();
+    expect(b.f.stage.entries.has(reservation.stageName)).toBe(true);
+    expect(b.f.events).not.toContain("discard-stage");
+    expect(b.f.fds.size).toBe(0);
+  });
+  it("cannot discard an already linked own publication, nor late private stage substitution", () => {
+    const f = fixture(),
+      i = createAppendPublishIntent(
+        profile,
+        stageAppend(profile, "42", reservation, [data], f.io),
+        access,
+      );
+    linkAppend(profile, "42", i, f.io);
+    expect(() =>
+      discardConflictAppend(
+        profile,
+        "42",
+        createAppendConflictDiscard(profile, i, "9".repeat(64)),
+        f.io,
+      ),
+    ).toThrow();
+    expect(f.stage.entries.has(reservation.stageName)).toBe(true);
+    expect(f.events).not.toContain("discard-stage");
+    const a = conflictFixture();
+    a.f.swapDuringFresh("stage-name");
+    expect(() =>
+      discardConflictAppend(profile, "42", a.discard, a.f.io),
+    ).toThrow();
+    expect(a.f.events).not.toContain("discard-stage");
+    expect(a.f.fds.size).toBe(0);
+    const b = conflictFixture();
+    b.f.swapDuringFresh("foreign");
+    expect(() =>
+      discardConflictAppend(profile, "42", b.discard, b.f.io),
+    ).toThrow();
+    expect(b.f.stage.entries.has(reservation.stageName)).toBe(true);
+    expect(b.f.events).not.toContain("discard-stage");
+    expect(b.f.fds.size).toBe(0);
   });
   it("refuses a corrupted stream without publishing or blindly deleting unknown stage", () => {
     const f = fixture();

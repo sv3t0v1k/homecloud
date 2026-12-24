@@ -188,6 +188,14 @@ function fakeIo(d, rows) {
         throw Error();
       fs.unlinkSync(target);
     },
+    unlinkConflictStage(stage,n,file,target,finalName,foreign) {
+      const stagePath=name(stage,n), finalPath=name(target,finalName);
+      const local=fs.fstatSync(file,{bigint:true}), other=fs.fstatSync(foreign,{bigint:true});
+      if(local.nlink!==1n||handle(local)===handle(other)||
+        handle(fs.statSync(stagePath,{bigint:true}))!==handle(local)||
+        handle(fs.statSync(finalPath,{bigint:true}))!==handle(other))throw Error();
+      fs.unlinkSync(stagePath);
+    },
     close(fd) {
       fs.closeSync(fd);
       fds.delete(fd);

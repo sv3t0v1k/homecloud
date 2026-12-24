@@ -186,6 +186,33 @@ static napi_value unlink_stage(napi_env env,napi_callback_info info){
   if(rc<0||napi_get_undefined(env,&result)!=napi_ok)return reject(env);
   return result;
 }
+/* Owner-confirmed conflict cleanup: independent named foreign object is
+ * evidence only. The ONLY mutation is unlinkat of verified private stage. */
+static napi_value unlink_conflict_stage(napi_env env,napi_callback_info info){
+  napi_value args[6],result;size_t argc=6;int parent,source,target,foreign;
+  int a=-1,b=-1;char stage[256],final[256];
+  struct snapshot p,s,t,f,as,bs,again_s,again_f;
+  if(napi_get_cb_info(env,info,&argc,args,NULL,NULL)!=napi_ok||argc!=6||
+     (parent=fd_arg(env,args[0]))<0||key_arg(env,args[1],stage)<0||!stage_name(stage)||
+     (source=fd_arg(env,args[2]))<0||(target=fd_arg(env,args[3]))<0||
+     key_arg(env,args[4],final)<0||!final_name(final)||(foreign=fd_arg(env,args[5]))<0||
+     source==foreign||parent==target||
+     inspect(parent,&p)<0||!stage_dir(&p)||inspect(source,&s)<0||!service_file(&s,1)||
+     inspect(target,&t)<0||!target_dir(&t)||inspect(foreign,&f)<0||!S_ISREG(f.st.stx_mode)||
+     !same_mount(&p,&s)||!same_mount(&p,&t)||!same_mount(&p,&f)||
+     same_object(&p,&t)||same_object(&s,&f))return reject(env);
+  a=anchored_at(parent,stage,O_PATH|O_CLOEXEC,0);
+  if(a<0)return reject(env);
+  b=anchored_at(target,final,O_PATH|O_CLOEXEC,0);
+  if(b<0){close(a);return reject(env);}
+  int valid=inspect(a,&as)==0&&same_snapshot(&as,&s)&&inspect(b,&bs)==0&&same_snapshot(&bs,&f)&&
+    inspect(source,&again_s)==0&&same_snapshot(&again_s,&s)&&inspect(foreign,&again_f)==0&&same_snapshot(&again_f,&f);
+  if(!valid){close(b);close(a);return reject(env);}
+  int rc=unlinkat(parent,stage,0);
+  close(b);close(a);
+  if(rc<0||napi_get_undefined(env,&result)!=napi_ok)return reject(env);
+  return result;
+}
 static int set_string(napi_env env,napi_value obj,const char *name,const char *text){
   napi_value value;
   return napi_create_string_utf8(env,text,NAPI_AUTO_LENGTH,&value)==napi_ok&&napi_set_named_property(env,obj,name,value)==napi_ok;
@@ -220,6 +247,7 @@ NAPI_MODULE_INIT(){
     {.utf8name="openRoot",.method=open_root},{.utf8name="openEntry",.method=open_entry},
     {.utf8name="snapshot",.method=snapshot_fd},{.utf8name="createStage",.method=create_stage},
     {.utf8name="linkFile",.method=link_file},{.utf8name="unlinkOwnStage",.method=unlink_stage},
+    {.utf8name="unlinkConflictStage",.method=unlink_conflict_stage},
   };
   if(napi_define_properties(env,exports,sizeof(methods)/sizeof(methods[0]),methods)!=napi_ok)return reject(env);
   return exports;

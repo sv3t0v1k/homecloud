@@ -7,6 +7,7 @@ import {
   parsePreparedAppend,
   createAppendPublishIntent,
   parseAppendPublishIntent,
+  createAppendConflictDiscard,
   type AppendReservation,
   type PreparedAppend,
   type AppendPublishIntent,
@@ -48,6 +49,8 @@ export interface AppendOperation {
   readonly holdReason: HoldReason;
   readonly recovery: Recovery;
   readonly admission: BoundAdmission | null;
+  readonly conflictFinalHandleSha256: string | null;
+  readonly conflictDiscardApproved: boolean;
 }
 export interface AppendOperationRef {
   readonly operationId: string;
@@ -193,13 +196,34 @@ function decode(
   const admission =
     row.admission === null ? null : parseBoundAdmission(row.admission);
   const phase = row.phase;
+  const foreign = row.conflict_final_handle_sha256,
+    discardApproved = row.conflict_discard_approved;
   check(
-    ((phase === "reserved" || phase === "cancelled") &&
+    (foreign === null || typeof foreign === "string") &&
+      typeof discardApproved === "boolean",
+  );
+  const discard =
+    foreign !== null
+      ? createAppendConflictDiscard(profile, intent, foreign)
+      : null;
+  check(
+    !discardApproved ||
+      (discard && (phase === "publishing" || phase === "cancelled")),
+  );
+  check(
+    !discard ||
+      phase === "publishing" ||
+      (phase === "cancelled" && discardApproved),
+  );
+  check(
+    ((phase === "reserved" || (phase === "cancelled" && !discardApproved)) &&
       !prepared &&
       !intent &&
       !admission) ||
       (phase === "prepared" && prepared && !intent && !admission) ||
-      ((phase === "publishing" || phase === "done") &&
+      ((phase === "publishing" ||
+        phase === "done" ||
+        (phase === "cancelled" && discardApproved)) &&
         prepared &&
         intent &&
         admission),
@@ -211,13 +235,18 @@ function decode(
         claim.ownerId === reservation.ownerId &&
         claim.sourceIdentity === reservation.sourceIdentity &&
         claim.revision === row.revision &&
-        claim.intentDigest === (intent?.intentDigest ?? null) &&
+        claim.intentDigest ===
+          (claim.action === "discard-conflict"
+            ? discard?.discardDigest
+            : (intent?.intentDigest ?? null)) &&
         (claim.action !== "link" ||
           admission?.generationId === claim.generationId) &&
         ((phase === "reserved" &&
           (claim.action === "stage" || claim.action === "inspect")) ||
           (phase === "publishing" &&
-            (claim.action === "link" || claim.action === "reconcile"))),
+            (discardApproved
+              ? claim.action === "discard-conflict"
+              : claim.action === "link" || claim.action === "reconcile"))),
     );
   const holdReason = row.hold_reason,
     recovery = row.recovery;
@@ -238,7 +267,19 @@ function decode(
       typeof row.link_allowed === "boolean",
   );
   check(!row.stage_allowed || (phase === "reserved" && !claim && !holdReason));
-  check(!row.link_allowed || (phase === "publishing" && !claim && !holdReason));
+  check(
+    !row.link_allowed ||
+      (phase === "publishing" && !claim && !holdReason && !discardApproved),
+  );
+  check(!discardApproved || (!row.stage_allowed && !row.link_allowed));
+  check(
+    discardApproved ||
+      !discard ||
+      (phase === "publishing" &&
+        !claim &&
+        holdReason === "conflict" &&
+        recovery === "conflict-keep-stage"),
+  );
   check(
     (phase !== "done" && phase !== "cancelled") ||
       (!claim &&
@@ -259,6 +300,8 @@ function decode(
     linkAllowed: row.link_allowed,
     holdReason,
     recovery,
+    conflictFinalHandleSha256: foreign,
+    conflictDiscardApproved: discardApproved,
   });
 }
 type Patch = Partial<
@@ -273,6 +316,8 @@ type Patch = Partial<
     | "linkAllowed"
     | "holdReason"
     | "recovery"
+    | "conflictFinalHandleSha256"
+    | "conflictDiscardApproved"
   >
 >;
 function json(value: unknown): string | null {
@@ -365,8 +410,8 @@ export class AppendOperationRepository {
     const rows: Record<string, unknown>[] = await m.query(
       `WITH changed AS (
       UPDATE ${TABLE} SET phase=$1,prepared=$2::jsonb,intent=$3::jsonb,admission=$4::jsonb,claim=$5::jsonb,
-        stage_allowed=$6,link_allowed=$7,hold_reason=$8,recovery=$9,revision=revision+1
-      WHERE operation_id=$10::uuid AND owner_id=$11::integer AND source_identity=$12 AND revision=$13::bigint RETURNING *
+        stage_allowed=$6,link_allowed=$7,hold_reason=$8,recovery=$9,conflict_final_handle_sha256=$10,conflict_discard_approved=$11,revision=revision+1
+      WHERE operation_id=$12::uuid AND owner_id=$13::integer AND source_identity=$14 AND revision=$15::bigint RETURNING *
     ) SELECT * FROM changed`,
       [
         n.phase,
@@ -378,6 +423,8 @@ export class AppendOperationRepository {
         n.linkAllowed,
         n.holdReason,
         n.recovery,
+        n.conflictFinalHandleSha256,
+        n.conflictDiscardApproved,
         operationId,
         ownerId,
         profile.identity,
@@ -424,7 +471,12 @@ export class AppendOperationRepository {
     action: AppendWorkerAction,
   ): Promise<AppendOperation> {
     return this.locked(profile, input, revision, async (m, o) => {
-      check(!o.claim && isUuid(generationId));
+      check(
+        !o.claim &&
+          isUuid(generationId) &&
+          !o.conflictDiscardApproved &&
+          action !== "discard-conflict",
+      );
       // Future caller must revalidate owner/ACL/quota/maintenance before every
       // stage claim, even after verified missing. This store is not an API.
       if (o.phase === "reserved")
@@ -463,6 +515,61 @@ export class AppendOperationRepository {
         linkAllowed: false,
         holdReason: null,
         recovery: null,
+        conflictFinalHandleSha256: null,
+      });
+    });
+  }
+  // Explicit user action only, never generic reconcile or automatic retry.
+  // Persist the irreversible-to-LINK approval and exact foreign proof before
+  // dispatch. Unknown receipt retains both; repeated cleanup is same intent.
+  async claimDiscardConflict(
+    profile: NfsAppendSource,
+    input: AppendOperationRef,
+    revision: string,
+    generationId: string,
+    authorize: AppendAuthorizeStage,
+  ): Promise<AppendOperation> {
+    return this.locked(profile, input, revision, async (m, o) => {
+      check(
+        isUuid(generationId) &&
+          o.phase === "publishing" &&
+          o.intent &&
+          !o.claim &&
+          !o.stageAllowed &&
+          !o.linkAllowed &&
+          o.conflictFinalHandleSha256,
+      );
+      check(
+        (!o.conflictDiscardApproved &&
+          o.holdReason === "conflict" &&
+          o.recovery === "conflict-keep-stage") ||
+          (o.conflictDiscardApproved && o.holdReason === "uncertain"),
+      );
+      check(
+        typeof authorize === "function" && (await authorize(m, o)) === true,
+      );
+      const discard = createAppendConflictDiscard(
+        profile,
+        o.intent,
+        o.conflictFinalHandleSha256,
+      );
+      const claim = parseAppendWorkerClaim({
+        claimId: randomUUID(),
+        operationId: o.reservation.operationId,
+        ownerId: o.reservation.ownerId,
+        sourceIdentity: profile.identity,
+        generationId,
+        action: "discard-conflict",
+        revision: next(o.revision),
+        intentDigest: discard.discardDigest,
+      });
+      return this.save(m, profile, o, {
+        claim,
+        conflictDiscardApproved: true,
+        holdReason: null,
+        recovery: null,
+        stageAllowed: false,
+        linkAllowed: false,
       });
     });
   }
@@ -477,7 +584,13 @@ export class AppendOperationRepository {
     authorize: AppendAuthorize,
   ): Promise<AppendOperation> {
     return this.locked(profile, input, revision, async (m, o) => {
-      check(isUuid(generationId) && !o.claim && !o.holdReason && o.prepared);
+      check(
+        isUuid(generationId) &&
+          !o.claim &&
+          !o.holdReason &&
+          o.prepared &&
+          !o.conflictDiscardApproved,
+      );
       check(
         o.phase === "prepared" ||
           (o.phase === "publishing" &&
@@ -518,7 +631,12 @@ export class AppendOperationRepository {
     authorize: AppendAuthorize,
   ): Promise<AppendOperation> {
     return this.locked(profile, input, revision, async (m, o) => {
-      check(o.phase === "prepared" && o.prepared && !o.claim);
+      check(
+        o.phase === "prepared" &&
+          o.prepared &&
+          !o.claim &&
+          !o.conflictDiscardApproved,
+      );
       // The injected callback is the future trusted ACL/admission DB-only
       // transaction. It MUST NOT launch/wait on any worker or NFS IO.
       check(isUuid(generationId));
@@ -545,6 +663,7 @@ export class AppendOperationRepository {
         o.phase === "publishing" &&
           o.intent &&
           !o.claim &&
+          !o.conflictDiscardApproved &&
           !o.linkAllowed &&
           o.recovery === "retry-exact-intent" &&
           !o.holdReason,
@@ -638,6 +757,36 @@ export class AppendOperationRepository {
           return { stageAllowed: false, holdReason: "partial-stage" };
         invalid();
       }
+      if (claim.action === "discard-conflict") {
+        const answer = record(result, ["state", "foreignHandleSha256"]);
+        check(
+          o.conflictDiscardApproved &&
+            o.conflictFinalHandleSha256 !== null &&
+            state === "discarded" &&
+            answer.foreignHandleSha256 === o.conflictFinalHandleSha256,
+        );
+        return {
+          phase: "cancelled",
+          stageAllowed: false,
+          linkAllowed: false,
+          holdReason: null,
+          recovery: null,
+        };
+      }
+      if (state === "conflict-keep-stage" && claim.action === "reconcile") {
+        const answer = record(result, ["state", "foreignHandleSha256"]);
+        const proof = createAppendConflictDiscard(
+          profile,
+          o.intent,
+          answer.foreignHandleSha256,
+        );
+        return {
+          linkAllowed: false,
+          holdReason: "conflict",
+          recovery: state,
+          conflictFinalHandleSha256: proof.foreignHandleSha256,
+        };
+      }
       record(result, ["state"]);
       if (claim.action === "link") {
         check(state === "linked" || state === "exists");
@@ -652,8 +801,7 @@ export class AppendOperationRepository {
         };
       if (state === "retry-exact-intent")
         return { linkAllowed: false, holdReason: null, recovery: state };
-      if (state === "conflict-keep-stage")
-        return { linkAllowed: false, holdReason: "conflict", recovery: state };
+
       if (state === "uncertain")
         return { linkAllowed: false, holdReason: "uncertain", recovery: state };
       invalid();

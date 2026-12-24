@@ -25,6 +25,14 @@ interface NativeAppend {
     source: number,
     final: number,
   ): void;
+  unlinkConflictStage(
+    parent: number,
+    name: string,
+    source: number,
+    target: number,
+    finalName: string,
+    foreign: number,
+  ): void;
 }
 function unavailable(): never {
   throw Error("NFS append IO unavailable");
@@ -101,6 +109,7 @@ export function linuxNfsAppendIo(): NfsAppendWorkerIo {
     sync: fsyncSync,
     linkFile: native.linkFile,
     unlinkOwnStage: native.unlinkOwnStage,
+    unlinkConflictStage: native.unlinkConflictStage,
     close: closeSync,
   };
 }

@@ -4,6 +4,7 @@ import {
   AppendOperationRepository,
   type AppendOperationRef,
   type AppendAuthorize,
+  type AppendAuthorizeStage,
   type AppendOperation,
 } from "./nfs-append-operations";
 import type { NfsAppendSource } from "./nfs-append-profile";
@@ -13,6 +14,7 @@ import {
   observeWriterClose,
 } from "./nfs-append-writer-client";
 import { check } from "./nfs-append-writer-wire";
+import { createAppendConflictDiscard } from "./nfs-append-intent";
 
 // Private service port only. No controller, public capability, user-supplied
 // profile/claim, migration registration or auto-retry. The future caller must
@@ -29,6 +31,7 @@ export class NfsAppendWriteService {
     revision: string,
     action: AppendWorkerAction,
     body?: Readable,
+    authorizeDiscard?: AppendAuthorizeStage,
   ): Promise<AppendOperation> {
     // Socket admission FIRST: refusal for capacity does not consume DB claim.
     const ch = await openWriterChannel(p, {
@@ -48,18 +51,32 @@ export class NfsAppendWriteService {
               ch.generationId,
               this.authorize,
             )
-          : await this.operations.claim(
-              p,
-              ref,
-              revision,
-              ch.generationId,
-              action,
-            );
+          : action === "discard-conflict"
+            ? await this.operations.claimDiscardConflict(
+                p,
+                ref,
+                revision,
+                ch.generationId,
+                authorizeDiscard!,
+              )
+            : await this.operations.claim(
+                p,
+                ref,
+                revision,
+                ch.generationId,
+                action,
+              );
       // The short SQL transaction has COMMITTED. No NFS work from the API.
       check(row.claim);
       const reap = await ch.dispatch(
         row.claim,
-        row.intent ?? row.reservation,
+        action === "discard-conflict"
+          ? createAppendConflictDiscard(
+              p,
+              row.intent,
+              row.conflictFinalHandleSha256,
+            )
+          : (row.intent ?? row.reservation),
         body,
       );
       return await this.operations.finish(p, ref, reap);
@@ -83,6 +100,21 @@ export class NfsAppendWriteService {
   }
   reconcile(p: NfsAppendSource, ref: AppendOperationRef, revision: string) {
     return this.step(p, ref, revision, "reconcile");
+  }
+  discardConflict(
+    p: NfsAppendSource,
+    ref: AppendOperationRef,
+    revision: string,
+    authorize: AppendAuthorizeStage,
+  ) {
+    return this.step(
+      p,
+      ref,
+      revision,
+      "discard-conflict",
+      undefined,
+      authorize,
+    );
   }
   async collectLost(
     p: NfsAppendSource,

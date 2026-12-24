@@ -15,6 +15,7 @@ import { libraryPathKey } from "../library-store";
 import { parseNfsAppendProfile } from "./nfs-append-profile";
 import { createNfsAppendAdmission } from "./nfs-append-admission";
 import { AppendOperationRepository } from "./nfs-append-operations";
+import { prepareAppend, createAppendPublishIntent } from "./nfs-append-intent";
 import { SSD_UPDATE_ADMISSION_LOCK_KEY } from "../../uploads/ssd-update-admission";
 const socket = process.env.HOMECLOUD_NFS_APPEND_TEST_PG_SOCKET;
 const pg = socket ? describe : describe.skip;
@@ -228,5 +229,57 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
     expect(two.filter((x) => x.status === "fulfilled")).toHaveLength(1);
     const same = await reserve(full[0]);
     expect(same.reservation.operationId).toBe(full[0].operationId);
+  });
+  it("counts proven staged conflict-discard tombstones for 24h but releases empty cancellation budget", async () => {
+    // Synthetic durable metadata only: no 1GiB fixture files or NFS writes.
+    const full = String(1024 ** 3),
+      rows = [];
+    for (let i = 0; i < 10; i++) rows.push(await reserve(data(full)));
+    const o = rows[0],
+      a = { authorizationId: randomUUID(), accessRevision: "1" };
+    const prep = prepareAppend(p, o.reservation, {
+      kind: "file",
+      handleSha256: "6".repeat(64),
+      nlink: 1,
+      size: full,
+      sha256: o.reservation.sha256,
+    });
+    const intent = createAppendPublishIntent(p, prep, a);
+    await db.query(
+      `UPDATE nfs_append_operations SET phase='cancelled',stage_allowed=false,prepared=$2::jsonb,intent=$3::jsonb,admission=$4::jsonb,
+      conflict_final_handle_sha256=$5,conflict_discard_approved=true WHERE operation_id=$1`,
+      [
+        o.reservation.operationId,
+        JSON.stringify(prep),
+        JSON.stringify(intent),
+        JSON.stringify({ ...a, generationId: randomUUID() }),
+        "9".repeat(64),
+      ],
+    );
+    await expect(reserve(data(full))).rejects.toThrow();
+    const empty = rows[1],
+      guard = admission(),
+      repo = new AppendOperationRepository(
+        db,
+        undefined,
+        guard.stage,
+        guard.reserve,
+      );
+    await repo.cancelReserved(
+      p,
+      { operationId: empty.reservation.operationId, ownerId: "1" },
+      empty.revision,
+      guard.cancel,
+    );
+    await expect(reserve(data(full))).resolves.toMatchObject({
+      phase: "reserved",
+    });
+    await db.query(
+      "UPDATE nfs_append_operations SET created_at=now()-interval '25 hours' WHERE operation_id=$1",
+      [o.reservation.operationId],
+    );
+    await expect(reserve(data(full))).resolves.toMatchObject({
+      phase: "reserved",
+    });
   });
 });

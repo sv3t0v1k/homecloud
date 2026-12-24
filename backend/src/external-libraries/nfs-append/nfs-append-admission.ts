@@ -101,12 +101,13 @@ export function createNfsAppendAdmission(
       await requireSsdUpdateAdmission(manager);
       await checkTarget(manager, r, true);
       // Held/unfinished operations count regardless of age. Terminal completed
-      // operations count over 24h. Exact idempotent reservation doesn't count twice.
+      // operations and conflict-discard tombstones (fully staged bytes) count
+      // over 24h. Never count an exact empty cancellation or reservation twice.
       const [budget] = await manager.query<{ n: number; bytes: string }[]>(
         `SELECT count(*)::int AS n,
         coalesce(sum((reservation->>'size')::bigint),0)::text AS bytes FROM ${TABLE}
         WHERE source_identity=$1 AND owner_id=$2::integer AND operation_id<>$3::uuid
-          AND phase<>'cancelled' AND (phase<>'done' OR created_at>now()-interval '24 hours')`,
+          AND (phase NOT IN ('done','cancelled') OR (created_at>now()-interval '24 hours' AND (phase='done' OR (phase='cancelled' AND conflict_discard_approved))))`,
         [profile.identity, ownerId, r.operationId],
       );
       if (

@@ -244,6 +244,128 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
       repo.cancelReserved(p, ref(missing), missing.revision, async () => true),
     ).resolves.toMatchObject({ phase: "cancelled", stageAllowed: false });
   });
+  it("requires explicitly authorized exact positive conflict; lost discard ACK cannot permit LINK again and preserves terminal intent", async () => {
+    const prepared = await stage(await reserve()),
+      r = ref(prepared),
+      foreign = "9".repeat(64);
+    await expect(
+      repo.claimDiscardConflict(
+        p,
+        r,
+        prepared.revision,
+        supervisor.generationId,
+        async () => true,
+      ),
+    ).rejects.toThrow();
+    const linked = await repo.claimPublish(
+      p,
+      r,
+      prepared.revision,
+      supervisor.generationId,
+      async () => auth(),
+    );
+    const waiting = await repo.finish(
+      p,
+      r,
+      await reply(linked.claim!, { state: "exists" }),
+    );
+    const rec = await repo.claim(
+      p,
+      r,
+      waiting.revision,
+      supervisor.generationId,
+      "reconcile",
+    );
+    const conflict = await repo.finish(
+      p,
+      r,
+      await reply(rec.claim!, {
+        state: "conflict-keep-stage",
+        foreignHandleSha256: foreign,
+      }),
+    );
+    expect(conflict.conflictFinalHandleSha256).toBe(foreign);
+    await expect(
+      repo.claimDiscardConflict(
+        p,
+        r,
+        conflict.revision,
+        supervisor.generationId,
+        async () => false,
+      ),
+    ).rejects.toThrow();
+    const discard = await repo.claimDiscardConflict(
+      p,
+      r,
+      conflict.revision,
+      supervisor.generationId,
+      async () => true,
+    );
+    expect(discard.conflictDiscardApproved).toBe(true);
+    await expect(
+      repo.claim(p, r, discard.revision, supervisor.generationId, "reconcile"),
+    ).rejects.toThrow();
+    const unknown = await repo.finish(p, r, await lost(discard.claim!));
+    expect(unknown.conflictDiscardApproved).toBe(true);
+    expect(unknown.conflictFinalHandleSha256).toBe(foreign);
+    await expect(
+      repo.claimPublish(
+        p,
+        r,
+        unknown.revision,
+        supervisor.generationId,
+        async () => auth(),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      repo.claim(p, r, unknown.revision, supervisor.generationId, "reconcile"),
+    ).rejects.toThrow();
+    const retry = await repo.claimDiscardConflict(
+      p,
+      r,
+      unknown.revision,
+      supervisor.generationId,
+      async () => true,
+    );
+    const wrong = await repo.finish(
+      p,
+      r,
+      await reply(retry.claim!, {
+        state: "discarded",
+        foreignHandleSha256: "8".repeat(64),
+      }),
+    );
+    expect(wrong.phase).toBe("publishing");
+    const again = await repo.claimDiscardConflict(
+      p,
+      r,
+      wrong.revision,
+      supervisor.generationId,
+      async () => true,
+    );
+    const final = await repo.finish(
+      p,
+      r,
+      await reply(again.claim!, {
+        state: "discarded",
+        foreignHandleSha256: foreign,
+      }),
+    );
+    expect(final.phase).toBe("cancelled");
+    expect(final.intent).toEqual(conflict.intent);
+    expect(final.conflictFinalHandleSha256).toBe(foreign);
+    expect(final.claim).toBeNull();
+    await expect(
+      repo.claimDiscardConflict(
+        p,
+        r,
+        final.revision,
+        supervisor.generationId,
+        async () => true,
+      ),
+    ).rejects.toThrow();
+    expect((await repo.pendingVisibility(p)).handles).toEqual([]);
+  });
   it("CREATE admission is DB-only and mandatory even with intact reservation", async () => {
     const noReserve = new AppendOperationRepository(db);
     await expect(noReserve.reserve(p, "17", request())).rejects.toThrow();

@@ -4,7 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Writable } from "node:stream";
 import { isAbsolute } from "node:path";
 // Internal process lifetime contract. No route or driver registration.
-export type AppendWorkerAction = "stage" | "inspect" | "link" | "reconcile";
+export type AppendWorkerAction =
+  "stage" | "inspect" | "link" | "reconcile" | "discard-conflict";
 export interface AppendWorkerClaim {
   readonly claimId: string;
   readonly operationId: string;
@@ -82,7 +83,8 @@ export function parseAppendWorkerClaim(input: unknown): AppendWorkerClaim {
     (c.action !== "stage" &&
       c.action !== "inspect" &&
       c.action !== "link" &&
-      c.action !== "reconcile") ||
+      c.action !== "reconcile" &&
+      c.action !== "discard-conflict") ||
     (c.action === "stage" || c.action === "inspect"
       ? c.intentDigest !== null
       : typeof c.intentDigest !== "string" || !sha.test(c.intentDigest))
