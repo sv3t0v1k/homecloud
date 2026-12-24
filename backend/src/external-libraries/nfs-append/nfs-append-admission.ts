@@ -32,6 +32,7 @@ export function createNfsAppendAdmission(
   reserve: AppendAuthorizeReserve;
   stage: AppendAuthorizeStage;
   publish: AppendAuthorize;
+  cancel: AppendAuthorizeStage;
 } {
   const ownerId = String(actor.userId);
   if (
@@ -83,6 +84,11 @@ export function createNfsAppendAdmission(
       !access.canUpload(key, ownerId)
     )
       throw new NotFoundException();
+    const grants = await manager.query(
+      "SELECT 1 FROM external_library_acl WHERE library_id=$1::uuid AND path_key=decode($2,'hex') AND folder_identity=$3 AND $4::integer=ANY(upload_users)",
+      [libraryId, key, identity, actor.userId],
+    );
+    if (grants.length !== 1) throw new NotFoundException();
     const rows = await manager.query<{ revision: string }[]>(
       "SELECT revision::text FROM external_libraries WHERE id=$1::uuid",
       [libraryId],
@@ -100,7 +106,7 @@ export function createNfsAppendAdmission(
         `SELECT count(*)::int AS n,
         coalesce(sum((reservation->>'size')::bigint),0)::text AS bytes FROM ${TABLE}
         WHERE source_identity=$1 AND owner_id=$2::integer AND operation_id<>$3::uuid
-          AND (phase<>'done' OR created_at>now()-interval '24 hours')`,
+          AND phase<>'cancelled' AND (phase<>'done' OR created_at>now()-interval '24 hours')`,
         [profile.identity, ownerId, r.operationId],
       );
       if (
@@ -116,6 +122,15 @@ export function createNfsAppendAdmission(
     },
     stage: async (manager, o) => {
       await checkTarget(manager, o.reservation);
+      return true;
+    },
+    cancel: async (manager, o) => {
+      if (
+        o.reservation.ownerId !== ownerId ||
+        o.reservation.sourceIdentity !== profile.identity
+      )
+        throw new NotFoundException();
+      await assertNfsActor(manager, actor);
       return true;
     },
     publish: async (manager, o) => ({

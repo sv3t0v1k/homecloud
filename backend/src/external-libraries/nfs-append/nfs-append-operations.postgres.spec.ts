@@ -182,6 +182,68 @@ pg("draft durable NFS append operations (actual isolated PG)", () => {
       await repo.load(p2, { operationId: r.operationId, ownerId: owner }),
     ).toBeNull();
   });
+  it("cancels only proved empty reserved operation, retains tombstone and never replays", async () => {
+    const o = await reserve();
+    const stopped = await repo.cancelReserved(
+      p,
+      ref(o),
+      o.revision,
+      async () => true,
+    );
+    expect(stopped.phase).toBe("cancelled");
+    expect(stopped.stageAllowed).toBe(false);
+    await expect(
+      repo.claim(p, ref(o), stopped.revision, supervisor.generationId, "stage"),
+    ).rejects.toThrow();
+    await expect(
+      repo.claim(
+        p,
+        ref(o),
+        stopped.revision,
+        supervisor.generationId,
+        "inspect",
+      ),
+    ).rejects.toThrow();
+    const pending = await reserve();
+    const c = await repo.claim(
+      p,
+      ref(pending),
+      pending.revision,
+      supervisor.generationId,
+      "stage",
+    );
+    await expect(
+      repo.cancelReserved(p, ref(c), c.revision, async () => true),
+    ).rejects.toThrow();
+    const uncertain = await repo.finish(p, ref(c), await lost(c.claim!));
+    await expect(
+      repo.cancelReserved(
+        p,
+        ref(uncertain),
+        uncertain.revision,
+        async () => true,
+      ),
+    ).rejects.toThrow();
+    const q = await repo.claim(
+      p,
+      ref(uncertain),
+      uncertain.revision,
+      supervisor.generationId,
+      "inspect",
+    );
+    const missing = await repo.finish(
+      p,
+      ref(q),
+      await reply(q.claim!, { state: "missing" }),
+    );
+    expect(missing.stageAllowed).toBe(true);
+    await expect(
+      repo.cancelReserved(p, ref(missing), missing.revision, async () => false),
+    ).rejects.toThrow();
+    await expect(
+      repo.cancelReserved(p, ref(missing), missing.revision, async () => true),
+    ).resolves.toMatchObject({ phase: "cancelled", stageAllowed: false });
+  });
   it("CREATE admission is DB-only and mandatory even with intact reservation", async () => {
     const noReserve = new AppendOperationRepository(db);
     await expect(noReserve.reserve(p, "17", request())).rejects.toThrow();

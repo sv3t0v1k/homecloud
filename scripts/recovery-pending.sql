@@ -27,7 +27,7 @@ BEGIN
     RAISE EXCEPTION 'Missing NFS append migration inventory';
   END IF;
   IF to_regclass('public.nfs_append_operations') IS NOT NULL THEN
-    EXECUTE 'SELECT count(*) FROM public.nfs_append_operations WHERE phase IS DISTINCT FROM ''done'' OR claim IS NOT NULL OR hold_reason IS NOT NULL OR recovery IS NOT NULL OR stage_allowed IS DISTINCT FROM false OR link_allowed IS DISTINCT FROM false'
+    EXECUTE 'SELECT count(*) FROM public.nfs_append_operations WHERE (phase IS NULL OR phase NOT IN (''done'',''cancelled'')) OR claim IS NOT NULL OR hold_reason IS NOT NULL OR recovery IS NOT NULL OR stage_allowed IS DISTINCT FROM false OR link_allowed IS DISTINCT FROM false'
       INTO pending_count;
     IF pending_count <> 0 THEN RAISE EXCEPTION 'Unsupported pending NFS append operations'; END IF;
   END IF;

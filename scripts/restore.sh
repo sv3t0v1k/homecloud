@@ -465,7 +465,7 @@ WITH t AS (
 SELECT CASE WHEN (SELECT count(*) FROM t)=1 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM inventory;
 NFS_APPEND_SQL
           )") || die "NFS append catalog check failed"
-          [ "$NFS_APPEND_CATALOG" = "b657565398cd06506ef16fc188ffc81dabfad8c7f4a728bf99f511076546ce40" ] || die "NFS append catalog differs from confirmed schema"
+          [ "$NFS_APPEND_CATALOG" = "eb724a1c4b51744690c2779509012b16f92da232f975cbe8ec1377e0e527b046" ] || die "NFS append catalog differs from confirmed schema"
         fi
         if { [ "$TABLE_COUNT" = 30 ] && [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; } || {
           [ "$TABLE_COUNT" = 29 ] && [ "${1:-historical}" != current ] &&

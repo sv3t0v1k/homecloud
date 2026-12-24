@@ -204,6 +204,19 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
       await runner.release();
     }
   });
+  it("v3 owner requires explicit exact target grant, not inherited upload ACL", async () => {
+    await db.query("UPDATE external_library_acl SET upload_users=NULL");
+    await db.query(
+      "INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,upload_users) VALUES($1,decode($2,'hex'),$3,'all',ARRAY[1])",
+      [library, libraryPathKey([]), p.identity],
+    );
+    await expect(reserve()).rejects.toThrow();
+    await db.query(
+      "UPDATE external_library_acl SET upload_users=ARRAY[1] WHERE path_key=decode($1,'hex')",
+      [folderKey],
+    );
+    await expect(reserve()).resolves.toMatchObject({ phase: "reserved" });
+  });
   it("serializes same-owner budget reservations and preserves existing operation idempotence; rejects > 1GiB", async () => {
     await expect(reserve(data(String(1024 ** 3 + 1)))).rejects.toThrow();
     const full = Array.from({ length: 10 }, () => data(String(1024 ** 3)));

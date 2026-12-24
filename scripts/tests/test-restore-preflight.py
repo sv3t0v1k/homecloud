@@ -179,7 +179,7 @@ docker() {
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
         *"Exact active session management catalog"*) printf 't\n' ;;
-        *"Exact NFS append operation catalog"*) printf 'b657565398cd06506ef16fc188ffc81dabfad8c7f4a728bf99f511076546ce40\n' ;;
+        *"Exact NFS append operation catalog"*) printf 'eb724a1c4b51744690c2779509012b16f92da232f975cbe8ec1377e0e527b046\n' ;;
         *"Exact user favorites catalog"*) printf '758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590\n' ;;
         *"Exact native download continuation catalog"*) printf 't\n' ;;
         *"Exact upload admission settings catalog"*) printf 'eb8c4d756d1f2584b8e76937409b7679833d252074de0a5ca652f86b9d4896c2\n' ;;

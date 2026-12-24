@@ -24,7 +24,8 @@ import { NFS_APPEND_PENDING_READ_LIMIT } from "./nfs-append-read-policy";
 
 import { NFS_APPEND_OPERATIONS_TABLE as TABLE } from "./nfs-append-schema";
 export { createNfsAppendOperationsSchema } from "./nfs-append-schema";
-export type AppendPhase = "reserved" | "prepared" | "publishing" | "done";
+export type AppendPhase =
+  "reserved" | "prepared" | "publishing" | "done" | "cancelled";
 type HoldReason = "partial-stage" | "conflict" | "uncertain" | null;
 type Recovery =
   "retry-exact-intent" | "conflict-keep-stage" | "uncertain" | null;
@@ -193,7 +194,10 @@ function decode(
     row.admission === null ? null : parseBoundAdmission(row.admission);
   const phase = row.phase;
   check(
-    (phase === "reserved" && !prepared && !intent && !admission) ||
+    ((phase === "reserved" || phase === "cancelled") &&
+      !prepared &&
+      !intent &&
+      !admission) ||
       (phase === "prepared" && prepared && !intent && !admission) ||
       ((phase === "publishing" || phase === "done") &&
         prepared &&
@@ -236,7 +240,7 @@ function decode(
   check(!row.stage_allowed || (phase === "reserved" && !claim && !holdReason));
   check(!row.link_allowed || (phase === "publishing" && !claim && !holdReason));
   check(
-    phase !== "done" ||
+    (phase !== "done" && phase !== "cancelled") ||
       (!claim &&
         !holdReason &&
         !recovery &&
@@ -382,6 +386,35 @@ export class AppendOperationRepository {
     );
     check(rows.length === 1);
     return decode(profile, rows[0]);
+  }
+  // Empty only: stageAllowed is created by the original reservation or an
+  // exact post-reap missing-stage proof. No cleanup or NAS work is permitted.
+  async cancelReserved(
+    profile: NfsAppendSource,
+    input: AppendOperationRef,
+    revision: string,
+    authorize: AppendAuthorizeStage,
+  ): Promise<AppendOperation> {
+    return this.locked(profile, input, revision, async (m, o) => {
+      check(
+        o.phase === "reserved" &&
+          o.stageAllowed &&
+          !o.claim &&
+          !o.prepared &&
+          !o.intent &&
+          !o.admission &&
+          !o.linkAllowed &&
+          !o.holdReason &&
+          !o.recovery,
+      );
+      check(
+        typeof authorize === "function" && (await authorize(m, o)) === true,
+      );
+      return this.save(m, profile, o, {
+        phase: "cancelled",
+        stageAllowed: false,
+      });
+    });
   }
   async claim(
     profile: NfsAppendSource,
@@ -657,7 +690,7 @@ export class AppendOperationRepository {
     // private names/content/user IDs. The bounded policy refuses incomplete.
     const rows: { fh: unknown }[] = await manager.query(
       `SELECT DISTINCT prepared->>'stageHandleSha256' AS fh
-      FROM ${TABLE} WHERE source_identity=$1 AND phase<>'done' AND prepared IS NOT NULL LIMIT $2`,
+      FROM ${TABLE} WHERE source_identity=$1 AND phase NOT IN ('done','cancelled') AND prepared IS NOT NULL LIMIT $2`,
       [profile.identity, NFS_APPEND_PENDING_READ_LIMIT + 1],
     );
     if (
