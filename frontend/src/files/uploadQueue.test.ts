@@ -3,6 +3,7 @@ import type { AxiosRequestConfig } from 'axios'
 import { PublicUploadTransport } from '../sharing/publicUploadTransport'
 import { apiRequest } from '../api/client'
 import { ApiError } from '../api/errors'
+import { tokenStorage } from '../auth/tokenStorage'
 import * as storageChanges from '../account/storageChanges'
 import { localFileReadError, UploadQueue } from './uploadQueue'
 
@@ -192,6 +193,139 @@ describe('UploadQueue', () => {
     expect(state(t.q, t.id).state).toBe('error')
     expect(t.observed.filter(r => r.endsWith('/complete'))).toHaveLength(3)
   })
+  it('publishes in-flight bytes before HTTP ACK without persisting or crediting them twice', async () => {
+    const server = fixture(true)
+    const gate = deferred(), completed = deferred()
+    server.onChunk = async () => gate.promise
+    server.onComplete = async () => completed.promise
+    const q = queue(window.localStorage)
+    const [id] = q.enqueue([largeFile()])
+    await vi.waitFor(() => expect(server.calls.filter(call => call.url?.endsWith('/chunk'))).toHaveLength(2))
+    const [first, second] = server.calls.filter(call => call.url?.endsWith('/chunk'))
+    const body = 25 * mib + 100
+    const persist=vi.spyOn(Storage.prototype,'setItem')
+    first.onUploadProgress?.({ loaded: 10*mib+100, total: body, bytes: 10*mib+100, lengthComputable: true })
+    second.onUploadProgress?.({ loaded: 20*mib+100, total: body, bytes: 20*mib+100, lengthComputable: true })
+    await vi.waitFor(() => expect(state(q,id)).toMatchObject({committedBytes:0, liveBytes:30*mib, percent:30}))
+    expect(JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!)[0]).toMatchObject({committedBytes:0})
+    expect(persist).not.toHaveBeenCalled();persist.mockRestore()
+    first.onUploadProgress?.({ loaded: body, total: body, bytes: 15*mib, lengthComputable: true })
+    second.onUploadProgress?.({ loaded: body, total: body, bytes: 5*mib, lengthComputable: true })
+    await vi.waitFor(() => expect(state(q,id)).toMatchObject({liveBytes:50*mib, percent:50, committedBytes:0}))
+    gate.resolve()
+    await vi.waitFor(() => expect(state(q,id)).toMatchObject({liveBytes:100*mib, committedBytes:100*mib, percent:99}))
+    first.onUploadProgress?.({loaded:body,total:body,bytes:body,lengthComputable:true})
+    expect(state(q,id).liveBytes).toBe(100*mib)
+    completed.resolve()
+    await vi.waitFor(() => expect(state(q,id)).toMatchObject({state:'completed',percent:100}))
+  })
+
+  it('discards speculative progress after a failed attempt and ignores stale callbacks', async () => {
+    const server=fixture(), original=request.getMockImplementation()!
+    const first=deferred(), second=deferred()
+    let attempts=0
+    const observed: AxiosRequestConfig[]=[]
+    request.mockImplementation(async cfg=>{
+      if(cfg.url?.endsWith('/chunk')) {
+        observed.push(cfg)
+        if (++attempts===1) { await first.promise; throw new ApiError('temporary busy','busy',503) }
+        await second.promise
+      }
+      return original(cfg)
+    })
+    const q=queue();const [id]=q.enqueue([file('retry.bin',3)])
+    await vi.waitFor(()=>expect(observed).toHaveLength(1))
+    observed[0].onUploadProgress?.({loaded:102,total:103,bytes:102,lengthComputable:true})
+    await vi.waitFor(()=>expect(state(q,id)).toMatchObject({committedBytes:0,liveBytes:2,measuredBytes:2}))
+    first.resolve()
+    await vi.waitFor(()=>expect(observed).toHaveLength(2))
+    expect(state(q,id)).toMatchObject({committedBytes:0,liveBytes:0,measuredBytes:2})
+    observed[0].onUploadProgress?.({loaded:103,total:103,bytes:1,lengthComputable:true})
+    observed[1].onUploadProgress?.({loaded:102,total:103,bytes:102,lengthComputable:true})
+    await vi.waitFor(()=>expect(state(q,id)).toMatchObject({committedBytes:0,liveBytes:2,measuredBytes:2}))
+    second.resolve()
+    await vi.waitFor(()=>expect(state(q,id)).toMatchObject({state:'completed',liveBytes:3,committedBytes:3,measuredBytes:3}))
+    expect(server.creates()).toBe(1)
+    expect(server.sessions.get('u1')?.chunks).toHaveLength(1)
+  })
+
+  it.each([false,true])('resumes only a server-maintenance waiting upload (guest=%s), without duplicate sessions', async (guest) => {
+    const server = fixture(), original = request.getMockImplementation()!
+    const proof = '/sharing/public/test-link'
+    let paused = true
+    vi.stubGlobal('crypto', { ...crypto, randomUUID: () => '12345678-4321-4000-8000-ccccdddd0001' })
+    request.mockImplementation(async cfg => {
+      const path=cfg.url!.replace(proof, '')
+      if(path==='/upload-authorizations')return {proof:'fixture',expiresAt:'2030-01-01T00:00:00Z'}
+      if(path==='/uploads/session' && paused)throw new ApiError('Maintenance','server',503,undefined,'UPLOAD_MAINTENANCE_PAUSED')
+      return original({...cfg,url:path})
+    })
+    const q = new UploadQueue(42,null,guest?new PublicUploadTransport('test-link',''):undefined)
+    queues.push(q)
+    const source=guest ? ssdFile('fixture.bin') : file('fixture.bin',3)
+    const [auto, manual, cancelled]=q.enqueue([source,guest?ssdFile('paused.bin'):file('paused.bin',3),guest?ssdFile('cancel.bin'):file('cancel.bin',3)])
+    await vi.waitFor(() => expect(q.getSnapshot().every(i=>i.maintenanceWaiting)).toBe(true))
+    q.pause(manual);q.cancel(cancelled);paused=false
+    await vi.waitFor(() => expect(state(q,auto).state).toBe('completed'), {timeout:6000})
+    expect(state(q,manual)).toMatchObject({state:'paused',maintenanceWaiting:false})
+    expect(state(q,cancelled).state).toBe('cancelled')
+    expect(server.creates()).toBe(1)
+    expect(server.chunkIndexes()).toHaveLength(1)
+  },8000)
+
+  it('keeps waiting siblings eligible after a queued maintenance probe is manually stopped', async () => {
+    const server=fixture(), original=request.getMockImplementation()!
+    let paused=false
+    request.mockImplementation(async cfg=>{
+      if(cfg.url==='/uploads/session' && paused) throw new ApiError('Maintenance','server',503,undefined,'UPLOAD_MAINTENANCE_PAUSED')
+      return original(cfg)
+    })
+    const chunkGate=deferred(), nextChunkGate=deferred()
+    server.onChunk=async (session,index)=>{if(session.filename.startsWith('held')) await (index===0?chunkGate.promise:nextChunkGate.promise)}
+    const q=queue();const held=q.enqueue([file('held-one.bin',6),file('held-two.bin',6)])
+    await vi.waitFor(()=>expect(held.every(id=>state(q,id).state==='uploading')).toBe(true))
+    for(const id of held)q.pause(id)
+    chunkGate.resolve();await vi.waitFor(()=>expect(held.every(id=>state(q,id).state==='paused')).toBe(true))
+    paused=true;const [probe,other]=q.enqueue([file('probe.bin',3),file('other.bin',3)])
+    await vi.waitFor(()=>expect([probe,other].every(id=>state(q,id).maintenanceWaiting)).toBe(true))
+    for(const id of held)q.resume(id)
+    await vi.waitFor(()=>expect(held.every(id=>state(q,id).state==='uploading')).toBe(true))
+    await vi.waitFor(()=>expect([probe,other].some(id=>state(q,id).state==='queued')).toBe(true),{timeout:5000})
+    const queued=[probe,other].find(id=>state(q,id).state==='queued')!
+    const waiting=queued===probe?other:probe
+    q.pause(queued);paused=false;nextChunkGate.resolve()
+    await vi.waitFor(()=>expect(state(q,waiting).state).toBe('completed'),{timeout:5000})
+    expect(state(q,queued)).toMatchObject({state:'paused',maintenanceWaiting:false})
+    expect(server.creates()).toBe(3)
+  },12000)
+
+  it('does not make automatic requests for an owner after the owner generation changes', async () => {
+    const server=fixture(), original=request.getMockImplementation()!
+    let refusals=0
+    request.mockImplementation(async cfg=>{
+      if(cfg.url==='/uploads/session'){refusals++;throw new ApiError('Maintenance','server',503,undefined,'UPLOAD_MAINTENANCE_PAUSED')}
+      return original(cfg)
+    })
+    const q=queue();const [id]=q.enqueue([file('owner-change.bin',3)])
+    await vi.waitFor(()=>expect(state(q,id).maintenanceWaiting).toBe(true))
+    tokenStorage.clear()
+    await new Promise(resolve=>setTimeout(resolve,3200))
+    expect(refusals).toBe(1)
+    expect(server.creates()).toBe(0)
+  },5000)
+
+  it('stops automatic maintenance waiting instead of exceeding a server retry interval', async () => {
+    const server=fixture(), original=request.getMockImplementation()!
+    request.mockImplementation(async cfg=>{
+      if(cfg.url==='/uploads/session')throw new ApiError('Maintenance','server',503,'10800','UPLOAD_MAINTENANCE_PAUSED')
+      return original(cfg)
+    })
+    const q=queue();const [id]=q.enqueue([file('long-maintenance.bin',3)])
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('paused'))
+    expect(state(q,id)).toMatchObject({maintenanceWaiting:false})
+    expect(server.creates()).toBe(0)
+  })
+
   it('starts on two SSD lanes, probes four on a sufficiently large file, and never overlaps the next file', async () => {
     const server = fixture()
     const original = request.getMockImplementation()!

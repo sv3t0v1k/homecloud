@@ -425,7 +425,7 @@ describe('FileBrowserPage', () => {
       expect(summary).toHaveTextContent('50%')
       expect(summary).toHaveTextContent('Готово: 0 из 2')
       expect(row).toHaveTextContent('Все части переданы')
-      expect(within(row).getByRole('progressbar')).toHaveValue(100)
+      expect(within(row).getByRole('progressbar')).toHaveValue(99)
       expect(row).toHaveTextContent('Сохранение ещё не подтверждено')
       expect(within(row).getByRole('button',{name:'Завершить сохранение: complete.bin'})).toBeEnabled()
       const partial=screen.getByRole('listitem',{name:'Загрузка: partial.bin'})
@@ -805,6 +805,7 @@ describe('FileBrowserPage', () => {
     let completeCalls = 0
     let deleteCalls = 0
     let finishChunk!: () => void
+    let showSent!: () => void
     let finishSaving!: () => void
     apiClient.defaults.adapter = async (config) => {
       const parentId = config.params?.parentId as number | undefined
@@ -817,7 +818,7 @@ describe('FileBrowserPage', () => {
         expect(JSON.parse(String(config.data)).parentId).toBeUndefined()
         return created(config, { uploadId: 'u-nav', totalChunks: 1 })
       }
-      if (config.url === '/uploads/session/u-nav/chunk') return await new Promise<AxiosResponse>((resolve) => { finishChunk = () => resolve(ok(config, {})) })
+      if (config.url === '/uploads/session/u-nav/chunk') return await new Promise<AxiosResponse>((resolve) => { showSent = () => config.onUploadProgress?.({loaded:101,total:101,bytes:101,lengthComputable:true}); finishChunk = () => resolve(ok(config, {})) })
       if (config.url === '/uploads/session/u-nav/complete') {
         completeCalls++
         return await new Promise<AxiosResponse>((resolve) => { finishSaving = () => resolve(ok(config, file(1, 'moving.bin', 1))) })
@@ -859,6 +860,11 @@ describe('FileBrowserPage', () => {
       expect(summary).toHaveTextContent('До конца передачи ≈ 30 с')
       expect(sampleInterval).toHaveBeenCalledWith(expect.any(Function),1000)
       expect(deleteCalls).toBe(0)
+      showSent()
+      await waitFor(() => expect(summary).toHaveTextContent('Передано 1 Б из 1 Б'))
+      expect(summary).toHaveTextContent('99%')
+      expect(summary).toHaveTextContent('Подтверждено сервером: 0 Б')
+      expect(screen.getByRole('listitem',{name:'Загрузка: moving.bin'})).toHaveTextContent('Подтверждено сервером: 0 Б')
       finishChunk()
       await waitFor(() => expect(finishSaving).toBeTypeOf('function'))
       const card = screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })
@@ -869,7 +875,7 @@ describe('FileBrowserPage', () => {
       expect(card).toHaveAttribute('data-upload-state','completing')
       expect(card).toHaveTextContent('Сохранение ещё не подтверждено')
       expect(card).toHaveTextContent('1 Б из 1 Б')
-      expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '100')
+      expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '99')
       finishSaving()
       await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('Готово'))
       expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toHaveTextContent('Мбит/с')

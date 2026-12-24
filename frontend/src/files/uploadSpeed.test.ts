@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatEta, formatUploadSpeed, QueueEta, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, QueueEta, UploadSpeedTracker, uploadTotals } from './uploadSpeed'
 
 describe('formatUploadSpeed', () => {
   it.each([
@@ -102,7 +102,26 @@ describe('formatEta', () => {
   })
 })
 
+describe('overall progress',()=>{
+  it('caps at 99 until every remaining file has been published',()=>{
+    const item={size:10,committedBytes:10,liveBytes:10,state:'completing' as const}
+    expect(uploadTotals([item])).toEqual({size:10n,sent:10n,received:10n,percent:99})
+    expect(uploadTotals([{...item,state:'completed'},{...item,state:'cancelled'}]).percent).toBe(100)
+  })
+})
+
 describe('queue ETA', () => {
+  it('never counts retried speculative bytes or reconciled bytes twice', () => {
+    const eta=new QueueEta()
+    const row={id:'a',size:10_000,state:'uploading' as const,committedBytes:0,liveBytes:0,measuredBytes:0}
+    expect(eta.update([row],0)).toBeNull()
+    expect(eta.update([{...row,liveBytes:1000,measuredBytes:1000}],1000)).toEqual({bytesPerSecond:1000,etaSeconds:9})
+    expect(eta.update([{...row,state:'retrying',liveBytes:0,measuredBytes:1000}],2000)).toBeNull()
+    expect(eta.update([{...row,liveBytes:1000,measuredBytes:1000}],3000)).toBeNull()
+    expect(eta.update([{...row,liveBytes:1000,measuredBytes:1000}],4000)).toBeNull()
+    expect(eta.update([{...row,committedBytes:5000,liveBytes:6000,measuredBytes:2000}],5000)?.bytesPerSecond).toBeCloseTo(500)
+  })
+
   it('combines parallel confirmations, counts queued work and excludes paused bytes', () => {
     const eta = new QueueEta()
     const first = { id: 'a', size: 1000, state: 'uploading' as const, committedBytes: 500 }

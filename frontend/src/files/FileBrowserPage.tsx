@@ -21,7 +21,8 @@ import { fileBatchMessage, fileTargetKey, runFileBatch, type FileTarget } from '
 import { droppedEntries, inputEntries, pickDirectory } from '../sharing/publicTree'
 import { enqueueTree } from './treeUpload'
 import { localFileReadError, UploadQueue, uploadStateLabels, type UploadQueueItem } from './uploadQueue'
-import { formatEta, formatUploadSpeed, QueueEta, UploadSpeedTracker } from './uploadSpeed'
+import { formatEta, formatUploadSpeed, liveUploadBytes, uploadTotals } from './uploadSpeed'
+import { useFileUploadSpeed, useQueueUploadSpeed } from './useUploadMetrics'
 import {
   ShareDialog,
   type ShareDialogTarget,
@@ -1486,18 +1487,8 @@ function UploadControl({ enabled, parentId, onUploaded, queue, destinationPath }
 function UploadManager({ queue }: { queue: UploadQueue }) {
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot)
   const [collapsed, setCollapsed] = useState(false)
-  const [estimate] = useState(() => new QueueEta())
-  const [reading, setReading] = useState<ReturnType<QueueEta['update']>>(null)
+  const speed = useQueueUploadSpeed(items)
   const uploading = items.filter(item => item.state === 'uploading')
-  useEffect(() => {
-    const update = () => setReading(estimate.update(items, Date.now()))
-    update()
-    // Долгая часть может не подтверждаться десятки секунд. Не оставлять
-    // прежнюю оценку скорости и ETA неподвижной между подтверждениями.
-    if (!items.some(item => item.state === 'uploading')) return
-    const timer = window.setInterval(update, 1000)
-    return () => window.clearInterval(timer)
-  }, [estimate, items])
   const count = (...states: string[]) => items.filter(item => states.includes(item.state)).length
   const saving = count('completing')
   const waiting = count('waiting-hdd')
@@ -1505,7 +1496,8 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
   const cancelled = count('cancelled')
   const problems = items.filter(item => item.state === 'unavailable' || (!item.canFinishWithoutSource && (item.state === 'error' || item.needsFile))).length
   const needSaving = items.filter(item => item.canFinishWithoutSource && ['needs-file','paused','error'].includes(item.state)).length
-  const paused = items.filter(item => item.state === 'paused' && !item.canFinishWithoutSource && !item.needsFile).length
+  const maintenance = items.filter(item => item.maintenanceWaiting).length
+  const paused = items.filter(item => item.state === 'paused' && !item.maintenanceWaiting && !item.canFinishWithoutSource && !item.needsFile).length
   const preparing = count('preparing','hashing')
   const pending = count('selected','queued')
   const retrying = count('retrying')
@@ -1520,21 +1512,15 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     preparing ? `Подготовка: ${preparing}` : null,
     pending ? `В очереди: ${pending}` : null,
     retrying ? `Повтор: ${retrying}` : null,
+    maintenance ? `Ждут окончания обслуживания: ${maintenance}` : null,
     paused ? `На паузе: ${paused}` : null,
     stopping ? `Приостановка/отмена: ${stopping}` : null,
     cancelled ? `Отменено: ${cancelled}` : null,
     problems ? `Требуют внимания: ${problems}` : null,
   ].filter(Boolean).join(' · ')
-  const speed = uploading.length ? reading : null
-  // В знаменателе вся текущая пачка, включая уже сохранённые и ожидающие
-  // файлы. Убираем лишь отменённые/недоступные сессии, где байты не считаются.
-  const totals = items.reduce((sum,item) => {
-    if (item.state === 'cancelled' || item.state === 'unavailable' || !Number.isSafeInteger(item.size) || item.size <= 0) return sum
-    sum.size += BigInt(item.size)
-    sum.received += BigInt(Math.max(0, Math.min(item.size, item.committedBytes)))
-    return sum
-  }, {size:0n,received:0n})
-  const percent = totals.size > 0n ? Number(100n * totals.received / totals.size) : null
+  // The numerator includes current network progress, the durable counter is shown separately.
+  const totals = uploadTotals(items)
+  const percent = totals.percent
   const destinations = useUploadDestinations(items)
   const treeRecovery = useSyncExternalStore(queue.subscribe, queue.getTreeRecovery, queue.getTreeRecovery)
   const treeDurability = useSyncExternalStore(queue.subscribe, queue.getTreeDurability, queue.getTreeDurability)
@@ -1570,7 +1556,8 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
         <strong>Пульт загрузок</strong>
         <span className="upload-dock-subtitle" id="upload-dock-phases">{phases || "Нужно продолжить папку"}</span>
         <span className="upload-dock-metrics" id="upload-dock-metrics">
-          {percent === null ? null : <span className="upload-dock-total"><span>Передано {formatBytes(totals.received)} из {formatBytes(totals.size)}</span><strong>{percent}%</strong></span>}
+          {percent === null ? null : <span className="upload-dock-total"><span>Передано {formatBytes(totals.sent)} из {formatBytes(totals.size)}</span><strong>{percent}%</strong></span>}
+          {totals.sent > totals.received ? <span className="upload-dock-rate">Подтверждено сервером: {formatBytes(totals.received)}</span> : null}
           {speed ? <span className="upload-dock-rate">{formatUploadSpeed(speed.bytesPerSecond)}{speed.etaSeconds != null ? ` · До конца передачи ${formatEta(speed.etaSeconds)}` : ''}</span> : null}
         </span>
         {percent !== null && <span className="upload-dock-track" aria-hidden="true">
@@ -1620,43 +1607,22 @@ function useUploadDestinations(items: readonly UploadQueueItem[]) {
 }
 
 function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue: UploadQueue; destination: string }) {
-  const canPause = ['queued', 'preparing', 'hashing', 'uploading', 'retrying', 'waiting-hdd'].includes(item.state)
-  const canResume = ['paused', 'error'].includes(item.state) && !item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource
+  const canPause = item.maintenanceWaiting || ['queued', 'preparing', 'hashing', 'uploading', 'retrying', 'waiting-hdd'].includes(item.state)
+  const canResume = ['paused', 'error'].includes(item.state) && !item.maintenanceWaiting && !item.needsFile && !item.cancellationPending && !item.canFinishWithoutSource
   const canCancel = !['completed', 'cancelled', 'cancelling', 'completing', 'unavailable'].includes(item.state)
   const [reselectionError, setReselectionError] = useState<string | null>(null)
-  const speedTrackerRef = useRef<UploadSpeedTracker | null>(null)
-  if (speedTrackerRef.current === null) speedTrackerRef.current = new UploadSpeedTracker()
-  const trackingSpeed = item.state === 'uploading'
-  const [reading, setReading] = useState<ReturnType<UploadSpeedTracker['read']>>(null)
-  useEffect(() => {
-    const tracker = speedTrackerRef.current!
-    if (trackingSpeed) {
-      const update = () => {
-        tracker.record(item.committedBytes, Date.now())
-        setReading(tracker.read(item.size))
-      }
-      update()
-      const timer = window.setInterval(update, 1000)
-      return () => window.clearInterval(timer)
-    } else {
-      tracker.reset()
-      setReading(null)
-    }
-  }, [trackingSpeed, item.committedBytes, item.size])
-  const speedReading = trackingSpeed ? reading : null
+  const speedReading = useFileUploadSpeed(item)
+  const sentBytes = liveUploadBytes(item)
 
   const completed = item.state === 'completed'
-  const stateLabel = item.state === 'uploading' ? 'Загружается'
+  const stateLabel = item.maintenanceWaiting ? 'Ждём окончания обслуживания' : item.state === 'uploading' ? 'Загружается'
     : item.state === 'completing' ? 'Сохраняется'
     : item.state === 'retrying' && item.retryReason === 'network' ? 'Ждём сеть'
     : item.state === 'retrying' && item.retryReason === 'server' ? 'Ждём сервер'
     : completed ? 'Готово' : item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? 'Все части переданы' : uploadStateLabels[item.state]
-  const transferPercent = item.size > 0
-    ? Math.max(0, Math.min(100, Math.floor(100 * item.committedBytes / item.size)))
-    : 0
-  const checking = item.state === 'hashing'
-  const percent = checking ? item.hashPercent ?? 0 : completed ? 100 : transferPercent
-  const allAccepted = transferPercent === 100 && !completed && !['unavailable', 'cancelled'].includes(item.state) && !item.cancellationPending
+  const checking = item.state === 'hashing' && !item.maintenanceWaiting
+  const percent = checking ? item.hashPercent ?? 0 : completed ? 100 : item.percent
+  const allAccepted = item.committedBytes === item.size && !completed && !['unavailable', 'cancelled'].includes(item.state) && !item.cancellationPending
   const visibleError = item.error ?? (item.needsFile ? reselectionError : null)
   const showMeter = item.state !== 'unavailable' && item.state !== 'cancelled' && item.size > 0
   const percentText = checking ? `${percent}% проверено` : `${percent}% передано`
@@ -1715,17 +1681,19 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
       <div className="upload-details muted">
         <p>{checking
           ? `Проверено ${formatBytes(item.hashedBytes ?? 0)} из ${formatBytes(item.size)}`
-          : ['unavailable', 'cancelled'].includes(item.state) ? `Размер файла: ${formatBytes(item.size)}` : `Передано ${formatBytes(item.committedBytes)} из ${formatBytes(item.size)}`}
+          : ['unavailable', 'cancelled'].includes(item.state) ? `Размер файла: ${formatBytes(item.size)}` : `Передано ${formatBytes(sentBytes)} из ${formatBytes(item.size)}`}
           {speedReading && !allAccepted ? ` · ${formatUploadSpeed(speedReading.bytesPerSecond)}` : ''}
           {speedReading?.etaSeconds != null && !allAccepted ? ` · осталось ${formatEta(speedReading.etaSeconds)}` : ''}
         </p>
+        {!checking && sentBytes > item.committedBytes ? <p>Подтверждено сервером: {formatBytes(item.committedBytes)}</p> : null}
+        {item.maintenanceWaiting ? <p>Продолжим автоматически, когда сервер откроет приём загрузок.</p> : null}
         {allAccepted ? <p className="upload-save-note">Сохранение ещё не подтверждено.</p> : null}
         {item.state === 'retrying' ? <p>Повторим автоматически.{item.committedBytes > 0 ? ' Принятые части сохраняются.' : ''}</p> : null}
       </div>
     ) : null}
     {visibleError ? <p className="inline-alert" role="alert">{visibleError}</p> : null}
     <div className="state-actions">
-      {canPause ? <button aria-label={`Пауза: ${item.name}`} className="button button--ghost" onClick={() => queue.pause(item.id)} type="button">Пауза</button> : null}
+      {canPause ? <button aria-label={`Пауза: ${item.name}`} className="button button--ghost" onClick={() => queue.pause(item.id)} type="button">{item.maintenanceWaiting ? 'Остановить ожидание' : 'Пауза'}</button> : null}
       {canResume ? <button aria-label={`Продолжить: ${item.name}`} className="button button--primary" onClick={() => queue.resume(item.id)} type="button">{item.state === 'error' && !item.uploadId ? 'Повторить загрузку' : 'Продолжить'}</button> : null}
       {item.state === 'unavailable' ? <button className="button button--ghost" onClick={() => queue.forgetUnavailable(item.id)} type="button">Убрать из списка</button> : null}
       {item.canFinishWithoutSource && ['needs-file', 'paused', 'error'].includes(item.state) ? <button aria-label={`Завершить сохранение: ${item.name}`} className="button button--primary" onClick={() => queue.resume(item.id)} type="button">Завершить сохранение</button> : null}
