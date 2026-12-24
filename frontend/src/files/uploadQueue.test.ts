@@ -326,6 +326,36 @@ describe('UploadQueue', () => {
     expect(server.creates()).toBe(0)
   })
 
+  it.each(['guest','owner-legacy','owner-ssd'] as const)('resumes interrupted pre-admission whole hashing for %s with the exact digest', async mode => {
+    const server=fixture(), original=request.getMockImplementation()!
+    const prefix='/sharing/public/test-link', guest=mode==='guest'
+    vi.stubGlobal('crypto', { ...crypto, randomUUID: () => '12345678-4321-4000-8000-ccccdddd0001' })
+    request.mockImplementation(async cfg=>{
+      const url=cfg.url!.replace(prefix,'')
+      if(url==='/upload-authorizations')return {proof:'fixture',expiresAt:'2030-01-01T00:00:00Z'}
+      if(url==='/uploads/limits')return {effectiveMaxFileBytes:10*mib,maxChunkBytes:10*mib,maxChunks:1000,wholeSha256Required:true,ownerAdmissionReplay:true,storageMode:mode==='owner-ssd'?'ssd':'legacy'}
+      return original({...cfg,url})
+    })
+    const q=new UploadQueue(42,null,guest?new PublicUploadTransport('test-link',''):undefined);queues.push(q)
+    const size=3*mib+1,source=ssdFile('paused-hash.bin',size)
+    // Independent SHA-256 vector: bytes 00..ff repeated 12288 times, then 00.
+    const expectedSha256='66820b42e61c698744779bbb4eb1acac3fb91071ba25e39f6421d67c5a61ca1c'
+    let paused=false, resumedHash=false
+    q.subscribe(()=>{
+      const item=q.getSnapshot()[0]
+      if(!paused&&item?.state==='hashing'&&(item.hashedBytes??0)>0&&(item.hashedBytes??0)<size){paused=true;q.pause(item.id)}
+      else if(paused&&item?.state==='hashing'&&item.hashedBytes===0)resumedHash=true
+    })
+    const [id]=q.enqueue([source])
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('paused'))
+    expect(paused).toBe(true);expect(server.creates()).toBe(0);expect(state(q,id).committedBytes).toBe(0)
+    q.resume(id)
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('completed'),{timeout:5000})
+    expect(server.creates()).toBe(1)
+    expect(server.calls.find(call=>call.url==='/uploads/session')?.data).toMatchObject({expectedSha256})
+    expect(resumedHash).toBe(true)
+  },8000)
+
   it('starts on two SSD lanes, probes four on a sufficiently large file, and never overlaps the next file', async () => {
     const server = fixture()
     const original = request.getMockImplementation()!

@@ -99,6 +99,8 @@ interface Job {
   session?: Session
   concurrency?: number
   storageMode?: UploadLimits['storageMode']
+  // Admission may require a whole digest independently of the storage mode.
+  wholeSha256Required?: boolean
   expectedSha256?: string
   fingerprint?: string
   lastModified?: number
@@ -653,16 +655,17 @@ export class UploadQueue {
         }
         chunkSize = selectChunkSize(file.size, limits)
         job.storageMode = limits.storageMode ?? 'legacy'
+        job.wholeSha256Required = Boolean(limits.wholeSha256Required || job.storageMode === 'ssd')
         if (job.ownerKey && !limits.ownerAdmissionReplay) throw new Error('Сервер больше не поддерживает безопасное продолжение этой папки.')
         if (!this.transport && !job.ownerKey && limits.ownerAdmissionReplay && typeof crypto.randomUUID === 'function')
           job.ownerKey = newOwnerAdmissionKey()
         if (job.ownerKey || job.storageMode === 'ssd' || this.transport) job.preparedChunkSize = chunkSize
         job.concurrency = this.transport ? 1 : chunkConcurrency(file.size, limits)
-        if (limits.wholeSha256Required || limits.storageMode === 'ssd') {
-          await this.hashWholeFile(job)
-          if (this.stopped(job)) return
-        }
-      } else if (!job.view.uploadId && job.storageMode === 'ssd' && job.hashVerifiedFile !== file) {
+      }
+      // Cached offsets survive a pre-admission pause, but do not prove that the
+      // whole-file hash completed. This includes guest/legacy transports which
+      // require SHA-256 without advertising SSD storage.
+      if (!job.view.uploadId && job.wholeSha256Required && job.hashVerifiedFile !== file) {
         await this.hashWholeFile(job)
         if (this.stopped(job)) return
       }
