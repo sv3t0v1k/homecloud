@@ -1637,6 +1637,275 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
         raise Refusal('external library profile or mounts unavailable') from error
 
 
+# Durable root generation authority. Stored inside the existing persistent,
+# read-only backend maintenance bind; service UID has no write access.
+_APPEND_UUID=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}')
+_APPEND_SOURCE=re.compile(r'nfs-append-v1:[0-9a-f]{64}')
+_APPEND_GENERATION_FORMAT='homecloud-nfs-append-generation-v1'
+_APPEND_ROLE='nfs-append-writer'
+_APPEND_IPC=Path('/run/homecloud-nfs-append/transport')
+
+def validate_append_generation_receipt(value):
+    require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerId','bootId','authoritySha256','phase','startedAt','cgroup'},
+            'invalid NFS append generation receipt')
+    require(value['format']==_APPEND_GENERATION_FORMAT and value['phase'] in ('active','retired')
+            and all(type(value[k]) is str and _APPEND_UUID.fullmatch(value[k]) for k in ('generationId','bootId'))
+            and all(type(value[k]) is str and HASH.fullmatch(value[k]) for k in ('containerId','authoritySha256'))
+            and type(value['sourceIdentity']) is str and _APPEND_SOURCE.fullmatch(value['sourceIdentity'])
+            and type(value['startedAt']) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z',value['startedAt'])
+            and not value['startedAt'].startswith('0001-')
+            and value['cgroup'] in ('/system.slice/docker-'+value['containerId']+'.scope','/docker/'+value['containerId']),
+            'invalid NFS append generation identity')
+    return dict(value)
+
+def append_retirement_decision(receipt,*,boot,removed,cgroup_absent):
+    receipt=validate_append_generation_receipt(receipt)
+    require(receipt['phase']=='active' and type(boot) is str and _APPEND_UUID.fullmatch(boot)
+            and type(removed) is bool and type(cgroup_absent) is bool
+            and (receipt['bootId']!=boot or (removed and cgroup_absent)),
+            'NFS append generation retirement not proved')
+    return dict(receipt,phase='retired')
+
+def append_ledger_directory(*,create=False):
+    root=CONFIG_PATH.parent/'maintenance';verify_deployment_parents(root)
+    initial=root.lstat();require(stat.S_ISDIR(initial.st_mode) and (initial.st_uid,initial.st_gid,stat.S_IMODE(initial.st_mode))==(ROOT_UID,ROOT_GID,0o711),
+            'invalid NFS append root authority directory')
+    directory=root/'nfs-append-generations'
+    if create and not _nfs_profile_present(directory):
+        directory.mkdir(mode=0o755);os.chmod(directory,0o755);fsync_dir(root)
+    verify_deployment_directory(directory)
+    info=directory.lstat();require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(ROOT_UID,ROOT_GID,0o755)
+            and os.path.samestat(initial,root.lstat()), 'invalid NFS append ledger authority')
+    return directory
+
+def append_ledger_read(directory,name):
+    require(name=='active.json' or re.fullmatch(r'retired-[0-9a-f-]{36}\.json',name),'invalid NFS append ledger key')
+    path=directory/name
+    if not _nfs_profile_present(path):return None
+    raw=read_upload_config_bytes(path,0o644,4096)
+    value=validate_append_generation_receipt(json.loads(raw,object_pairs_hook=unique_upload_json))
+    require(raw==(canonical(value)+'\n').encode('ascii') and (name=='active.json' and value['phase']=='active' or
+            name=='retired-'+value['generationId']+'.json' and value['phase']=='retired'),'invalid NFS append ledger content')
+    return value
+
+def append_ledger_publish_retired(directory,active,*,boot,removed,cgroup_absent):
+    require(append_ledger_read(directory,'active.json')==active,'NFS append active receipt changed')
+    retired=append_retirement_decision(active,boot=boot,removed=removed,cgroup_absent=cgroup_absent)
+    name='retired-'+retired['generationId']+'.json'
+    existing=append_ledger_read(directory,name)
+    if existing is None:write_private_file(directory/name,(canonical(retired)+'\n').encode('ascii'),mode=0o644,gid=ROOT_GID)
+    else:require(existing==retired,'NFS append retired receipt changed')
+    require(append_ledger_read(directory,name)==retired and append_ledger_read(directory,'active.json')==active,
+            'NFS append retirement publication changed')
+    (directory/'active.json').unlink();fsync_dir(directory)
+    return retired
+
+def append_boot_id():
+    boot=Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    require(_APPEND_UUID.fullmatch(boot),'invalid NFS append boot identity');return boot
+
+def append_host_cgroup(pid,container):
+    require(type(pid) is int and pid>0 and type(container) is str and HASH.fullmatch(container),'invalid NFS append container process')
+    path=Path('/proc')/str(pid)/'cgroup'
+    raw=path.read_text(encoding='ascii');matches=re.fullmatch(r'0::([^\n]+)\n',raw)
+    expected=('/system.slice/docker-'+container+'.scope','/docker/'+container)
+    require(matches and matches[1] in expected,'NFS append cgroup not exclusively owned')
+    group=Path('/sys/fs/cgroup')/matches[1].lstrip('/')
+    require(group.is_dir() and str(pid) in (group/'cgroup.procs').read_text(encoding='ascii').split(),
+            'NFS append cgroup process unavailable')
+    return matches[1]
+
+def append_ipc_snapshot():
+    # Never traverse the export. Walk the fixed local IPC path one component at
+    # a time, before accessing service-owned entries. Host signed preflight
+    # also proves IPC local FS type and excludes path aliases.
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    fd=os.open('/',flags)
+    try:
+        for part in _APPEND_IPC.parts[1:]:
+            info=os.fstat(fd);require(info.st_uid==ROOT_UID and not info.st_mode&0o022,'unsafe NFS append IPC parent')
+            child=os.open(part,flags,dir_fd=fd);os.close(fd);fd=child
+        info=os.fstat(fd);require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(1001,65533,0o700),'invalid NFS append IPC directory')
+        visible=os.stat(_APPEND_IPC,follow_symlinks=False);require(os.path.samestat(info,visible),'NFS append IPC moved')
+        before=os.stat('generation.json',dir_fd=fd,follow_symlinks=False)
+        permit=lambda v: stat.S_ISREG(v.st_mode) and (v.st_uid,v.st_gid,stat.S_IMODE(v.st_mode),v.st_nlink)==(1001,65533,0o600,1) and 0<v.st_size<=1024
+        require(permit(before),'invalid writer generation identity file')
+        g=os.open('generation.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+        try:
+            actual=os.fstat(g);require(permit(actual) and os.path.samestat(before,actual),'writer generation file replaced')
+            raw=os.read(g,1025);require(len(raw)==actual.st_size and os.path.samestat(actual,os.stat('generation.json',dir_fd=fd,follow_symlinks=False)), 'writer generation file changed')
+        finally:os.close(g)
+        value=json.loads(raw,object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerHostname'}
+                and value['format']=='homecloud-nfs-append-writer-v1' and type(value['generationId']) is str and _APPEND_UUID.fullmatch(value['generationId'])
+                and type(value['sourceIdentity']) is str and _APPEND_SOURCE.fullmatch(value['sourceIdentity'])
+                and type(value['containerHostname']) is str and re.fullmatch(r'[a-f0-9]{12}',value['containerHostname']), 'invalid writer generation identity')
+        socket=os.stat('writer.sock',dir_fd=fd,follow_symlinks=False)
+        require(stat.S_ISSOCK(socket.st_mode) and (socket.st_uid,socket.st_gid,stat.S_IMODE(socket.st_mode),socket.st_nlink)==(1001,65533,0o600,1),'invalid writer local socket')
+        require(os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)),'writer IPC changed')
+        return {'generation':value,'directory':[info.st_dev,info.st_ino],'file':[before.st_dev,before.st_ino],'socket':[socket.st_dev,socket.st_ino]}
+    finally:os.close(fd)
+
+def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allow_stopped=False):
+    """Use only signed exact Compose application image and actual capless writer.
+    No export observation or network call to the NAS occurs here.
+    """
+    require(type(binding) is dict and 'append_writer' in binding,'NFS append writer not approved')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    docker=docker_prefix(config)
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json'],timeout=15))
+    compat=load_signed_module(config,installed,'update-compatibility.py')
+    normalize_external_compose(compat,rendered,binding)
+    require(rendered.get('name')==project,'NFS append project changed')
+    role=_APPEND_ROLE
+    cid=check_output(config,deps,command+['ps','--all','-q',role],timeout=10)
+    require(HASH.fullmatch(cid),'expected exactly one NFS append writer container')
+    item=json.loads(check_output(config,deps,docker+['container','inspect','--format','{{json .}}',cid],timeout=10))
+    actual=item['Config'];host=item['HostConfig'];state=item['State'];labels=actual['Labels']
+    rendered_service=rendered['services'][role]
+    image=lock_image_refs(installed)[0];hash_row=check_output(config,deps,command+['config','--hash',role],timeout=10).split()
+    files=[command[i+1] for i in range(len(command)-1) if command[i]=='-f']
+    require(item['Id']==cid and labels.get('com.docker.compose.project')==project and labels.get('com.docker.compose.service')==role
+            and labels.get('com.docker.compose.oneoff')=='False' and labels.get('com.docker.compose.project.working_dir')==config['compose_project_dir']
+            and labels.get('com.docker.compose.project.config_files')==','.join(files) and len(hash_row)==2 and hash_row[0]==role
+            and HASH.fullmatch(hash_row[1]) and labels.get('com.docker.compose.config-hash')==hash_row[1], 'untrusted writer project or Compose identity')
+    require(actual.get('Image')==image==rendered_service['image'] and actual.get('User')=='1001:65533' and actual.get('Hostname')==cid[:12]
+            and actual.get('Entrypoint')==rendered_service['entrypoint'] and actual.get('Cmd') in ([],None), 'untrusted NFS append writer image/entrypoint')
+    require(check_output(config,deps,docker+['image','inspect','--format','{{.Id}} {{.Os}}/{{.Architecture}}',image],timeout=10)==item['Image']+' linux/amd64','NFS append writer image changed')
+    expected={'NetworkMode':'none','ReadonlyRootfs':True,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true'],
+              'Memory':268435456,'MemorySwap':268435456,'NanoCpus':1000000000,'PidsLimit':32,'PidMode':'','IpcMode':'private','CgroupnsMode':'private','Init':True}
+    require(all(host.get(k)==v for k,v in expected.items()) and not any(host.get(k) for k in ('CapAdd','Privileged','Devices','Links','ExtraHosts','VolumesFrom','DeviceRequests','PortBindings')),
+            'untrusted NFS append writer sandbox')
+    require(host.get('RestartPolicy')=={'Name':'unless-stopped','MaximumRetryCount':0},'invalid writer restart policy')
+    env={}
+    for value in actual.get('Env',[]):
+        k,sep,v=value.partition('=');require(sep and k not in env,'invalid writer environment');env[k]=v
+    raw=rendered_service['environment']['HOMECLOUD_NFS_APPEND_WRITER_SOURCES']
+    require(env.pop('HOMECLOUD_NFS_APPEND_WRITER_SOURCES',None)==raw and all(k in ('PATH','HOSTNAME','HOME','NODE_VERSION','YARN_VERSION','NODE_ENV','LANG') or k=='UV_USE_IO_URING' and v=='0' for k,v in env.items()),
+            'untrusted writer environment')
+    verify_recovery_mounts(config,deps,docker,role,cid,rendered_service,read_runtime_values(config))
+    require(state.get('Paused') is False and state.get('Restarting') is False and state.get('Dead') is False,'invalid NFS append writer state')
+    if allow_stopped and state.get('Status')=='exited' and state.get('Running') is False and state.get('Pid')==0:
+        return {'containerId':cid,'startedAt':state['StartedAt'],'stopped':True}
+    require(state.get('Running') is True and state.get('Status')=='running' and state.get('Health',{}).get('Status')=='healthy','writer not locally ready')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux');identity=preflight['_ext_append_identity'](json.loads(raw)[0])
+    ipc=append_ipc_snapshot();g=ipc['generation'];require(g['sourceIdentity']==identity and g['containerHostname']==cid[:12],'writer generation source/container mismatch')
+    proof=validate_append_generation_receipt({'format':_APPEND_GENERATION_FORMAT,'phase':'active','generationId':g['generationId'],'sourceIdentity':identity,
+          'containerId':cid,'bootId':append_boot_id(),'startedAt':state['StartedAt'],'authoritySha256':binding['authority_sha256'],'cgroup':append_host_cgroup(state['Pid'],cid)})
+    require(check_output(config,deps,command+['ps','--all','-q',role],timeout=10)==cid and append_ipc_snapshot()==ipc,'NFS append writer changed during qualification')
+    return {'receipt':proof,'ipc':ipc,'stopped':False}
+
+def register_qualified_append_generation(config,deps,installed,project,binding):
+    # Caller owns both signed host operation locks. A previous boot can never
+    # relaunch the old process generation; same-boot mismatch needs retirement.
+    current=inspect_qualified_append_writer(config,deps,installed,project,binding)
+    receipt=current['receipt'];directory=append_ledger_directory(create=True)
+    require(not _nfs_profile_present(directory/'retirement.pending.json'),'unfinished writer retirement requires signed replay')
+    old=append_ledger_read(directory,'active.json')
+    if old!=receipt:
+        if old is not None:
+            append_ledger_publish_retired(directory,old,boot=receipt['bootId'],removed=False,cgroup_absent=False)
+        require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json') is None,'retired generation cannot reactivate')
+        require(inspect_qualified_append_writer(config,deps,installed,project,binding)==current,'writer runtime changed before registration')
+        write_private_file(directory/'active.json',(canonical(receipt)+'\n').encode('ascii'),mode=0o644,gid=ROOT_GID)
+    require(append_ledger_read(directory,'active.json')==receipt and inspect_qualified_append_writer(config,deps,installed,project,binding)==current,'writer generation registration changed')
+    return receipt
+
+
+def append_cleanup_retired_ipc(ipc):
+    """Remove only the exact old generation's private two local entries.
+    Caller has already proved retirement and immutable root receipt.
+    """
+    fd=os.open(_APPEND_IPC,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        info=os.fstat(fd)
+        require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(1001,65533,0o700)
+                and [info.st_dev,info.st_ino]==ipc['directory'] and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)),
+                'retired writer IPC directory changed')
+        require(set(os.listdir(fd))<= {'generation.json','writer.sock'},'unexpected retired writer IPC entry')
+        for name,key,kind in (('writer.sock','socket',stat.S_ISSOCK),('generation.json','file',stat.S_ISREG)):
+            try:value=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            except FileNotFoundError:continue # exact journal permits interrupted cleanup replay
+            require(kind(value.st_mode) and [value.st_dev,value.st_ino]==ipc[key]
+                    and (value.st_uid,value.st_gid,stat.S_IMODE(value.st_mode),value.st_nlink)==(1001,65533,0o600,1),
+                    'retired writer IPC identity changed')
+            os.unlink(name,dir_fd=fd)
+        os.fsync(fd)
+        require(not os.listdir(fd) and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)), 'retired writer IPC changed after cleanup')
+    finally:os.close(fd)
+
+def retire_qualified_append_generation(config,deps,installed,project,binding,confirm_closed):
+    """Owned drain/retirement only. Hold durable admission closure and exact
+    host locks through this function. Do not equate absence to successful stop.
+    Replay after stop/rm/receipt/IPC removal using only the root-owned intent.
+    """
+    require(callable(confirm_closed),'missing closed NFS append admission proof')
+    confirm_closed()
+    directory=append_ledger_directory();journal=directory/'retirement.pending.json'
+    old=append_ledger_read(directory,'active.json');prior=None
+    if _nfs_profile_present(journal):
+        prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
+        require(type(prior) is dict and set(prior)=={'format','receipt','ipc'} and prior['format']=='homecloud-nfs-append-retirement-v1',
+                'invalid NFS append retirement intent')
+        receipt=validate_append_generation_receipt(prior['receipt']);require(receipt['phase']=='active','invalid writer retirement phase')
+        require(old==receipt or (old is None and append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==dict(receipt,phase='retired')),
+                'retiring writer generation authority changed')
+        ipc=prior['ipc']
+    else:
+        require(old is not None,'no registered writer generation to retire')
+        receipt=old;current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        if current['stopped']:
+            require(current['containerId']==receipt['containerId'] and current['startedAt']==receipt['startedAt'],'stopped writer identity changed')
+            ipc=append_ipc_snapshot()
+            require(ipc['generation']['generationId']==receipt['generationId'] and ipc['generation']['sourceIdentity']==receipt['sourceIdentity']
+                    and ipc['generation']['containerHostname']==receipt['containerId'][:12],'stopped writer IPC identity differs')
+        else:
+            require(current['receipt']==receipt,'writer generation changed before retirement');ipc=current['ipc']
+        prior={'format':'homecloud-nfs-append-retirement-v1','receipt':receipt,'ipc':ipc}
+        write_private_file(journal,(canonical(prior)+'\n').encode('ascii'),gid=ROOT_GID)
+    require(receipt['authoritySha256']==binding['authority_sha256'], 'NFS append retirement scope changed')
+    boot=append_boot_id()
+    if receipt['bootId']!=boot:
+        # Reboot retired the old PID namespace/cgroup and /run transport.
+        # Never unlink a new boot's socket using pre-reboot inode evidence.
+        require(_nfs_profile_present(journal),'missing interrupted writer retirement intent')
+        confirm_closed()
+        retired=dict(receipt,phase='retired')
+        if append_ledger_read(directory,'active.json') is not None:
+            require(append_ledger_publish_retired(directory,receipt,boot=boot,removed=False,cgroup_absent=False)==retired,'old boot retirement receipt differs')
+        else:require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==retired,'missing old boot retirement')
+        journal.unlink();fsync_dir(directory)
+        return retired
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd']);docker=docker_prefix(config);cid=receipt['containerId']
+    def selected():
+        current=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+        require(not current or current==cid,'another writer appears during retirement');return current
+    confirm_closed()
+    if selected():
+        runtime=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        if not runtime['stopped']:
+            require(runtime['receipt']==receipt and runtime['ipc']==ipc,'writer changed before stop')
+            check_output(config,deps,docker+['stop','--time','15',cid],timeout=25)
+        stopped=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        require(stopped['stopped'] and stopped['containerId']==cid and stopped['startedAt']==receipt['startedAt'],'writer stop not proved')
+        confirm_closed()
+        check_output(config,deps,docker+['rm',cid],timeout=20)
+    require(not selected(),'removed writer still selected')
+    # Docker's exact ID filter plus owned cgroup absence, not just missing PID.
+    require(not check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc','--filter','id='+cid],timeout=10), 'retired writer still exists')
+    path=Path('/sys/fs/cgroup')/receipt['cgroup'].lstrip('/')
+    require(not _nfs_profile_present(path),'retired writer cgroup still exists')
+    confirm_closed()
+    retired=dict(receipt,phase='retired')
+    if append_ledger_read(directory,'active.json') is not None:
+        require(append_ledger_publish_retired(directory,receipt,boot=append_boot_id(),removed=True,cgroup_absent=True)==retired,'writer retirement publication differs')
+    else:require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==retired,'missing writer retirement proof')
+    append_cleanup_retired_ipc(ipc)
+    require(not selected() and append_ledger_read(directory,'active.json') is None,'retired writer changed during cleanup')
+    journal.unlink();fsync_dir(directory)
+    return retired
+
+
 def external_authority_sha256(binding):
     return None if binding is None else binding['authority_sha256']
 

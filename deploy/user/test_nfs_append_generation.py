@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Pure root retirement/receipt state tests. No Docker writes, no host files."""
+import importlib.util, unittest, copy, tempfile, contextlib
+from unittest import mock
+from pathlib import Path
+s=importlib.util.spec_from_file_location('worker',Path(__file__).with_name('update-worker.py'));w=importlib.util.module_from_spec(s);s.loader.exec_module(w)
+GEN='ae81c4a0-898f-481f-8b78-65a455db9b74';BOOT='3346f9af-03b3-4f6b-bbb6-219ecbdf331c';CID='2'*64;SOURCE='nfs-append-v1:'+'1'*64;AUTH='3'*64
+RECEIPT={'format':'homecloud-nfs-append-generation-v1','generationId':GEN,'sourceIdentity':SOURCE,'containerId':CID,'bootId':BOOT,'authoritySha256':AUTH,'phase':'active','startedAt':'2026-12-24T23:19:00.123456789Z','cgroup':'/system.slice/docker-'+CID+'.scope'}
+
+class GenerationTests(unittest.TestCase):
+ def test_valid_exact_old_runtime_and_new_boot_retirement(self):
+  self.assertEqual(w.validate_append_generation_receipt(RECEIPT), RECEIPT)
+  self.assertEqual(w.append_retirement_decision(RECEIPT,boot='20b14a75-2899-4ad5-980e-cfd42d756b18',removed=False,cgroup_absent=False),{**RECEIPT,'phase':'retired'})
+  self.assertEqual(w.append_retirement_decision(RECEIPT,boot=BOOT,removed=True,cgroup_absent=True),{**RECEIPT,'phase':'retired'})
+ def test_same_boot_missing_pid_or_elapsed_time_is_not_retirement(self):
+  for removed,absent in ((False,False),(False,True),(True,False)):
+   with self.assertRaises(w.Refusal):w.append_retirement_decision(RECEIPT,boot=BOOT,removed=removed,cgroup_absent=absent)
+ def test_bad_receipts_refused(self):
+  for changed in ({'generationId':'../other'},{'sourceIdentity':'not-nfs'},{'containerId':'x'},{'phase':'pending'},{'cgroup':'/system.slice'},{'extra':True},{'startedAt':'never'},{'bootId':'wrong'}):
+   with self.subTest(changed=changed),self.assertRaises(w.Refusal):w.validate_append_generation_receipt({**RECEIPT,**changed})
+
+class RegisterTests(unittest.TestCase):
+ def test_no_same_boot_rebind_even_if_new_ready_socket(self):
+  fresh={**RECEIPT,'generationId':'ae81c4a0-898f-481f-8b78-65a455db9b75'}
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   root=Path(td);stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=root));stack.enter_context(mock.patch.object(w,'inspect_qualified_append_writer',return_value={'receipt':fresh}));stack.enter_context(mock.patch.object(w,'append_ledger_read',return_value=RECEIPT));write=stack.enter_context(mock.patch.object(w,'write_private_file'))
+   with self.assertRaises(w.Refusal):w.register_qualified_append_generation({},None,{},'fixture',{})
+   write.assert_not_called()
+ def test_previous_boot_can_retire_but_unknown_current_registration_not_reused(self):
+  fresh={**RECEIPT,'generationId':'ae81c4a0-898f-481f-8b78-65a455db9b75','bootId':'20b14a75-2899-4ad5-980e-cfd42d756b18'}
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   root=Path(td);register={"active.json":RECEIPT};stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=root));stack.enter_context(mock.patch.object(w,'inspect_qualified_append_writer',return_value={'receipt':fresh}));stack.enter_context(mock.patch.object(w,'append_ledger_read',side_effect=lambda d,name:register.get(name)))
+   def retire(d,active,**kwargs):
+    r=w.append_retirement_decision(active,**kwargs);register.pop('active.json');register['retired-'+active['generationId']+'.json']=r;return r
+   stack.enter_context(mock.patch.object(w,'append_ledger_publish_retired',side_effect=retire))
+   import json
+   stack.enter_context(mock.patch.object(w,'write_private_file',side_effect=lambda path,raw,**_:register.update({path.name:json.loads(raw)})))
+   self.assertEqual(w.register_qualified_append_generation({},None,{},'fixture',{}),fresh)
+   self.assertEqual(register['retired-'+GEN+'.json']['phase'],'retired')
+
+if __name__=='__main__':unittest.main()
