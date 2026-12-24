@@ -172,7 +172,7 @@ export function prepareAppend(
     invalid();
   return Object.freeze({ reservation: r, stageHandleSha256: p.handleSha256 });
 }
-function storedPrepared(
+export function parsePreparedAppend(
   profile: NfsAppendSource,
   input: unknown,
 ): PreparedAppend {
@@ -192,7 +192,7 @@ export function createAppendPublishIntent(
   prepared: unknown,
   authorization: unknown,
 ): AppendPublishIntent {
-  const p = storedPrepared(profile, prepared),
+  const p = parsePreparedAppend(profile, prepared),
     a = record(authorization, ["authorizationId", "accessRevision"]);
   if (
     !matches(a.authorizationId, uuid) ||
