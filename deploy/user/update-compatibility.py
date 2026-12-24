@@ -387,11 +387,12 @@ def without_qualified_append_external(project, external_backend, append_writer):
     role='nfs-append-writer'
     reader_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
     writer_key='HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
+    enable_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED'
     require(type(project) is dict and type(external_backend) is dict
             and set(external_backend)=={'environment','volumes'} and type(append_writer) is dict,code)
     env=external_backend['environment'];require(type(env) is dict,code)
     raw=env.get(reader_key)
-    require(type(raw) is str and 0<len(raw)<=16384,code)
+    require(type(raw) is str and 0<len(raw)<=16384 and env.get(enable_key)=='1',code)
     try:
         sources=json.loads(raw)
     except (ValueError,RecursionError):raise Incompatible(code) from None
@@ -422,10 +423,10 @@ def without_qualified_append_external(project, external_backend, append_writer):
     for m in actual['volumes']:m.setdefault('read_only',False)
     require(actual==expected,code)
     actual_env=backend.get('environment');actual_mounts=backend.get('volumes')
-    require(type(actual_env) is dict and actual_env.get(reader_key)==raw
+    require(type(actual_env) is dict and actual_env.get(reader_key)==raw and actual_env.get(enable_key)=='1'
             and type(actual_mounts) is list and all(actual_mounts.count(m)==1 for m in read_mounts),code)
-    del actual_env[reader_key];backend['volumes']=[m for m in actual_mounts if m not in read_mounts]
-    legacy_env={k:v for k,v in env.items() if k!=reader_key}
+    del actual_env[reader_key];del actual_env[enable_key];backend['volumes']=[m for m in actual_mounts if m not in read_mounts]
+    legacy_env={k:v for k,v in env.items() if k not in (reader_key,enable_key)}
     legacy_volumes=[m for m in external_backend['volumes'] if m not in read_mounts]
     if legacy_env=={'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':''} and not legacy_volumes:
         require(all(actual_env.get(k)==v for k,v in legacy_env.items()),code)

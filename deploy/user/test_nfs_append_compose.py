@@ -15,7 +15,7 @@ def bind(src,target,ro):return {'type':'bind','source':src,'target':target,'read
 read_mounts=[bind('/mnt/homecloud-external-append-read/nas','/external-libraries-append/nas',True),bind('/run/homecloud-nfs-append/transport','/run/homecloud-nfs-append',True)]
 write_mounts=[bind('/mnt/homecloud-external-rw/nas','/external-libraries-rw/nas',False),bind('/run/homecloud-nfs-append/transport','/run/homecloud-nfs-append',False)]
 writer={'image':'${RELEASE_BACKEND_IMAGE}','entrypoint':['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'], 'command':[],'user':'1001:65533','network_mode':'none','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'restart':'unless-stopped','platform':'linux/amd64','init':True,'cpus':1.0,'mem_limit':'256m','memswap_limit':'256m','pids_limit':32, 'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},'environment':{writer_env:raw},'volumes':write_mounts}
-backend={'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'',reader_env:raw},'volumes':read_mounts}
+backend={'environment':{'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':'',reader_env:raw,'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED':'1'},'volumes':read_mounts}
 base={'name':'homecloud','services':{'backend':{'image':image,'environment':{'JWT_SECRET':'fixture'},'volumes':[bind('/store','/storage',False)]},'db':{'environment':{}}}}
 
 def rendered():

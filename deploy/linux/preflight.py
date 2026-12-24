@@ -1893,6 +1893,7 @@ def qualify_external_append_sources(local_profile,nfs_profile,append_profile,*,p
         raise ValueError("NFS append profile or mounts changed during qualification")
     serialized=json.dumps([source],sort_keys=True,separators=(",",":"),ensure_ascii=True)
     backend["environment"][_EXT_APPEND_READER_ENV]=serialized
+    backend["environment"]["HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED"]="1"
     backend["volumes"] += [_ext_bind(_EXT_APPEND_READ_BASE/key,"/external-libraries-append/"+key,True),
                            _ext_bind(_EXT_APPEND_IPC,"/run/homecloud-nfs-append",True)]
     writer={"image":"${RELEASE_BACKEND_IMAGE}",

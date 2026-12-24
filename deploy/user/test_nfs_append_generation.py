@@ -38,4 +38,16 @@ class RegisterTests(unittest.TestCase):
    self.assertEqual(w.register_qualified_append_generation({},None,{},'fixture',{}),fresh)
    self.assertEqual(register['retired-'+GEN+'.json']['phase'],'retired')
 
+class ActivationTests(unittest.TestCase):
+ def test_partial_profile_and_overlay_publication_replays_exactly(self):
+  old=b'legacy overlay';new=b'new overlay';h=w._nfs_sha
+  binding={'append_writer':{},'ssd':{'mode':'on'},'sha256':h(new),'payload':new,'authority_sha256':AUTH}
+  snapshot={'local':b'local','nfs':b'ro','active':None,'pending':b'append','overlay':old}
+  receipt,state=w.append_activation_state(snapshot,binding,'f'*64,b'inventory',old_overlay=h(old));self.assertEqual(state,'before')
+  partial={**snapshot,'active':b'append'};self.assertEqual(w.append_activation_state(partial,binding,'f'*64,b'inventory',prior=receipt),(receipt,'profile'))
+  done={**partial,'overlay':new};self.assertEqual(w.append_activation_state(done,binding,'f'*64,b'inventory',prior=receipt),(receipt,'complete'))
+  for x in ({**partial,'active':b'wrong'},{**partial,'nfs':b'wrong'},{**partial,'overlay':b'wrong'},{**partial,'pending':b'changed'}):
+   with self.assertRaises(w.Refusal):w.append_activation_state(x,binding,'f'*64,b'inventory',prior=receipt)
+  with self.assertRaises(w.Refusal):w.append_activation_state(partial,binding,'f'*64,b'changed',prior=receipt)
+
 if __name__=='__main__':unittest.main()
