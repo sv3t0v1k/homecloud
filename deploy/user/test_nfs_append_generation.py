@@ -110,6 +110,26 @@ class StartTests(unittest.TestCase):
   events,ok=self.exercise(active=RECEIPT,boot='20b14a75-2899-4ad5-980e-cfd42d756b18')
   self.assertTrue(ok);self.assertLess(events.index('retired'),events.index('up'));self.assertEqual(events[-1],'register')
 
+class ArchiveRegistrationTests(unittest.TestCase):
+ def test_archive_cannot_recreate_explicit_retired_writer(self):
+  class StopAtLegacyArchive(Exception):pass
+  binding={'append_writer':{},'ssd':{'mode':'on'},'authority_sha256':AUTH};installed={'manifest_sha256':'5'*64};payload=b'fixture'
+  with contextlib.ExitStack() as stack:
+   for name,value in [('NFS_APPEND_RUNTIME_ENABLED',True),('acquire_operation_locks',mock.Mock(return_value=())),('release_operation_locks',mock.Mock()),('journal_exists',mock.Mock(return_value=False)),('_nfs_profile_present',mock.Mock(return_value=True)),('load_config',mock.Mock(return_value={})),('load_public_key',mock.Mock(return_value=b'fixture')),('read_installed_lock',mock.Mock(return_value=(installed,payload))),('verify_ssd_rollback_locks',mock.Mock()),('assert_no_foreign_operation',mock.Mock()),('verify_local_deployment',mock.Mock(return_value=(installed,payload))),('verify_recovery_runtime',mock.Mock(return_value=('fixture','6'*64))),('qualified_external_compose',mock.Mock(return_value=binding)),('assert_upload_lifecycle_off',mock.Mock(side_effect=StopAtLegacyArchive))]:
+    stack.enter_context(mock.patch.object(w,name,value))
+   stack.enter_context(mock.patch.object(w.os,'geteuid',return_value=0))
+   stack.enter_context(mock.patch.object(w.os.path,'lexists',return_value=False))
+   reg=stack.enter_context(mock.patch.object(w,'register_qualified_append_generation',side_effect=w.Refusal('no selected writer')))
+   start=stack.enter_context(mock.patch.object(w,'start_registered_append_writer'))
+   with self.assertRaises(StopAtLegacyArchive):w.archive(None)
+   reg.assert_called_once();start.assert_not_called()
+
+ def test_enrollment_rejects_modified_boot_ipc_recipe(self):
+  with mock.patch.object(w,'verify_deployment_parents'),mock.patch.object(w,'read_upload_config_bytes',return_value=b'foreign'):
+   with self.assertRaises(w.Refusal):w.require_append_tmpfiles()
+  with mock.patch.object(w,'verify_deployment_parents'),mock.patch.object(w,'read_upload_config_bytes',return_value=w._APPEND_TMPFILES_BODY) as read:
+   w.require_append_tmpfiles();read.assert_called_once_with(w._APPEND_TMPFILES,0o644,4096)
+
 class ActivationTests(unittest.TestCase):
  def test_partial_profile_and_overlay_publication_replays_exactly(self):
   old=b'legacy overlay';new=b'new overlay';h=w._nfs_sha

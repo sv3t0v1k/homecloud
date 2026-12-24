@@ -1648,6 +1648,17 @@ _APPEND_GENERATION_FORMAT='homecloud-nfs-append-generation-v1'
 _APPEND_ROLE='nfs-append-writer'
 _APPEND_IPC=Path('/run/homecloud-nfs-append/transport')
 
+_APPEND_TMPFILES=Path('/etc/tmpfiles.d/homecloud-nfs-append.conf')
+_APPEND_TMPFILES_BODY=(b'd /run/homecloud-nfs-append 0755 root root -\n'
+                      b'd /run/homecloud-nfs-append/transport 0700 1001 65533 -\n')
+
+def require_append_tmpfiles():
+    # Explicit root-managed boot prerequisite. Do not repair or adopt a
+    # foreign /run directory, create a systemd unit or mount a NAS silently.
+    verify_deployment_parents(_APPEND_TMPFILES)
+    require(read_upload_config_bytes(_APPEND_TMPFILES,0o644,4096)==_APPEND_TMPFILES_BODY,
+            'install the exact NFS append local IPC boot recipe before activation')
+
 def validate_append_generation_receipt(value):
     require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerId','bootId','authoritySha256','phase','startedAt','cgroup'},
             'invalid NFS append generation receipt')
@@ -10017,6 +10028,7 @@ def activate_external_nfs_append_libraries(deps,*,channel=None):
         helper=load_signed_module(config,installed,'update-backup.py');require(helper.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL')==EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,'signed recovery lacks append reference fence')
         project,_=verify_recovery_runtime(config,key,signed_updates=True);ssd=read_upload_lifecycle_contract(config,installed)
         require(ssd['mode']=='on','NFS append enrollment requires SSD ON')
+        require_append_tmpfiles()
         inventory=read_upload_lifecycle_inventory()[2];snapshot=append_activation_snapshot(root)
         base=base_compose_command(config,upload_receipt=ssd);docker=base[:base.index('compose')];listed=check_output(config,deps,docker+['ps','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project])
         require(not listed,'stop the verified stack before NFS append enrollment')
@@ -12825,16 +12837,17 @@ def archive(deps, *, ssd_channel=None):
                 return
         if (NFS_APPEND_RUNTIME_ENABLED and _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME)
                 and not journal_exists() and not os.path.lexists(checkpoint_intent())):
-            # Existing root-signed archive timer registers a local-ready fresh
-            # boot writer. Failure denies v3 writes only; no blind cleanup or
-            # remount and ordinary receipt rotation can still proceed.
+            # Register only a writer that actually restarted via Docker's
+            # existing policy after boot. Never launch an absent one: the
+            # operator may deliberately have retired it before a safe remount.
+            # Failure denies v3 writes only; ordinary receipt rotation proceeds.
             try:
                 cfg=load_config();key=load_public_key();installed,payload=read_installed_lock()
                 verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation()
                 require(verify_local_deployment(cfg,deps,key)==(installed,payload),'writer cold-boot signed source changed')
                 project,_=verify_recovery_runtime(cfg,key,signed_updates=True)
                 binding=qualified_external_compose(cfg,installed)
-                start_registered_append_writer(cfg,deps,installed,project,binding)
+                register_qualified_append_generation(cfg,deps,installed,project,binding)
             except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
                 print('NFS_APPEND_WRITER_OFFLINE_OR_REQUIRES_RETIREMENT',file=sys.stderr)
         if ssd_channel is not None:

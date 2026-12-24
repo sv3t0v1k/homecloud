@@ -41,6 +41,30 @@ offline wrappers, но не разрешает читать/писать лок�
   terminal UID1001:GID65533 mode0700. Не открывать чужой socket или
   удалять stale socket без доказанного retirement прежнего поколения.
 
+Перед явной активацией оператор на root Linux хосте устанавливает
+`/etc/tmpfiles.d/homecloud-nfs-append.conf` (root:root, 0644, без ACL/xattr)
+с **точно** такими двумя строками, завершающимися LF:
+
+```text
+d /run/homecloud-nfs-append 0755 root root -
+d /run/homecloud-nfs-append/transport 0700 1001 65533 -
+```
+
+Штатный `systemd-tmpfiles-setup.service` должен выполняться до запуска
+Docker. Создать текущие каталоги можно явной командой
+`systemd-tmpfiles --create /etc/tmpfiles.d/homecloud-nfs-append.conf`.
+Активация проверяет точный root-owned recipe и текущие локальные каталоги;
+не создаёт произвольные systemd units и не монтирует NAS. Парные NFS/bind
+mounts с сохранённым approved source оператор настраивает отдельно на
+постоянный запуск, без блокирования обычного локального HomeCloud при
+offline NAS. Если mount отсутствовал при старте и rprivate bind не увидел
+возврат, требуется явная остановка/retirement существующего writer и
+реактивация того же profile (не автоматическое принятие нового mount ID).
+Archive timer **никогда** не создаёт отсутствующий writer: он только
+регистрирует exact уже running/healthy после Docker cold boot. Явная
+команда retire-only сохраняет writer остановленным; повторный запуск —
+через утверждённые activation/recovery и проверку прежней authority.
+
 В подписанной preflight проекции backend получает только RO bind и
 RO локальный IPC dir. Writer service получает исключительно отдельный
 RW wrapper и RW IPC dir, network_mode none, cap_drop ALL, no-new-privs,
