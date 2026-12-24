@@ -53,6 +53,14 @@ import {
   type NfsDescriptorSnapshot,
 } from "./nfs-worker-core";
 
+import {
+  appendFixture,
+  rawAppend,
+  appendFixtureSource,
+  appendFixtureSha,
+} from "./nfs-append-reader.fixture";
+import { createAppendOperationsDraft } from "../nfs-append/nfs-append-operations";
+import { reserveAppend, prepareAppend } from "../nfs-append/nfs-append-intent";
 const database = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const postgres = database ? describe : describe.skip;
 const digest = (bytes: string | Buffer) =>
@@ -240,6 +248,7 @@ postgres(
     let libraries: ExternalLibrariesService;
     let worker: ReturnType<typeof workerFixture>;
     let workerTwo: ReturnType<typeof workerFixture>;
+    let appendWorker: ReturnType<typeof appendFixture>;
     let libraryId: string;
     let tokens: Record<number, string>;
     let jwt: JwtService;
@@ -342,6 +351,7 @@ postgres(
       );
       await createLibraryTables(db.manager);
       await createExternalDeliverySchema(db.manager);
+      await createAppendOperationsDraft(db);
       const runner = db.createQueryRunner();
       await new CreateUserFavorites1792833300000().up(runner);
       await runner.release();
@@ -350,6 +360,9 @@ postgres(
         JWT_SECRET: secret,
         NODE_ENV: "production",
         HOMECLOUD_EXTERNAL_LIBRARY_SOURCES: "[]",
+        HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES: JSON.stringify([
+          rawAppend,
+        ]),
         HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES: JSON.stringify([
           profile,
           profileTwo,
@@ -393,6 +406,8 @@ postgres(
         .mockImplementation((identity) => {
           if (identity === source.identity) return worker.client;
           if (identity === sourceTwo.identity) return workerTwo.client;
+          if (identity === appendFixtureSource.identity)
+            return appendWorker.client();
           throw new Error("unexpected NFS identity");
         });
       const uploads = new ExternalLibraryUploadsService(db, libraries);
@@ -439,6 +454,8 @@ postgres(
         );
       worker = workerFixture();
       workerTwo = workerFixture(profileTwo);
+      appendWorker = appendFixture();
+      await db.query("TRUNCATE nfs_append_operations_draft");
       libraryId = "";
       const enrolled = await call("post", api + "/external-libraries/admin", 2)
         .send({ name: "NAS fixture", sourceKey: "lab" })
@@ -467,6 +484,12 @@ postgres(
       expect(admin.body.sources).toEqual([
         { key: "lab", available: true, registered: true, readOnly: true },
         { key: "lab-two", available: true, registered: false, readOnly: true },
+        {
+          key: rawAppend.key,
+          available: true,
+          registered: false,
+          readOnly: true,
+        },
       ]);
       expect(admin.body.libraries[0]).toMatchObject({
         id: libraryId,
@@ -536,6 +559,201 @@ postgres(
         .get(t.path)
         .set("Cookie", t.cookie)
         .expect(404);
+    });
+    async function enrollAppend() {
+      const row = await call("post", api + "/external-libraries/admin", 2)
+        .send({ name: "Append fixture", sourceKey: rawAppend.key })
+        .expect(201);
+      libraryId = row.body.id;
+      return libraryId;
+    }
+    const appendFolder = libraryPathKey(["inbox"]),
+      completeKey = libraryPathKey(["inbox", "report.txt"]),
+      pendingKey = libraryPathKey(["inbox", "pending.txt"]);
+    async function pending(handle: string, name: string) {
+      // A metadata-only fixture receipt in the private test schema; no real NFS mutation.
+      const ownerId = randomUUID(),
+        operationId = randomUUID();
+      const reservation = reserveAppend(appendFixtureSource, {
+        operationId,
+        ownerId,
+        finalName: name,
+        sha256: digest("hello"),
+        size: "5",
+      });
+      const prepared = prepareAppend(appendFixtureSource, reservation, {
+        kind: "file",
+        handleSha256: appendFixtureSha(handle),
+        sha256: digest("hello"),
+        size: "5",
+        nlink: 1,
+      });
+      await db.query(
+        `INSERT INTO nfs_append_operations_draft(operation_id,owner_id,source_identity,stage_name,reservation,prepared,phase,stage_allowed) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,'prepared',false)`,
+        [
+          operationId,
+          ownerId,
+          appendFixtureSource.identity,
+          reservation.stageName,
+          JSON.stringify(reservation),
+          JSON.stringify(prepared),
+        ],
+      );
+      return operationId;
+    }
+    const appendPrepare = (key: string) =>
+      call(
+        "post",
+        api +
+          "/external-library-downloads/" +
+          libraryId +
+          "/" +
+          key +
+          "/prepare",
+      );
+    it("v3 indexes only statically safe and durably visible entries, leaves ordinary file readable", async () => {
+      await enrollAppend();
+      await pending("pending", "pending.txt");
+      appendWorker.setHook(() => noSqlLocks());
+      await scan().expect(201);
+      await policy(rootKey, appendFixtureSource.identity, "users").expect(200);
+      const rows = await db.query(
+        "SELECT node_path FROM external_library_nodes WHERE library_id=$1 ORDER BY node_path",
+        [libraryId],
+      );
+      expect(rows.map((r: { node_path: string[] }) => r.node_path)).toEqual([
+        ["inbox"],
+        ["inbox", "report.txt"],
+      ]);
+      const visible = await call("get", library() + "/entries")
+        .query({ parent: appendFolder })
+        .expect(200);
+      expect(visible.body.entries.map((r: { id: string }) => r.id)).toEqual([
+        completeKey,
+      ]);
+      await appendPrepare(pendingKey).expect(404);
+      const prepared = await appendPrepare(completeKey).expect(200);
+      const bytes = await request(app.getHttpServer())
+        .get(api + prepared.body.downloadPath)
+        .set("Cookie", prepared.headers["set-cookie"][0].split(";", 1)[0])
+        .expect(200);
+      expect(Buffer.from(bytes.body).toString()).toBe("hello");
+    });
+    it("v3 pending FH arising during folder proof disappears from stale index and blocks favorite", async () => {
+      await enrollAppend();
+      await scan().expect(201);
+      await policy(rootKey, appendFixtureSource.identity, "users").expect(200);
+      let changed = false;
+      appendWorker.setHook(async (op) => {
+        if (op === "inspect" && !changed) {
+          changed = true;
+          await noSqlLocks();
+          await pending("pending", "pending.txt");
+        }
+      });
+      const visible = await call("get", library() + "/entries")
+        .query({ parent: appendFolder })
+        .expect(200);
+      expect(changed).toBe(true);
+      expect(visible.body.entries.map((r: { id: string }) => r.id)).toEqual([
+        completeKey,
+      ]);
+      await call(
+        "put",
+        api + "/favorites/l-" + libraryId + "-" + pendingKey,
+      ).expect(404);
+      await appendPrepare(pendingKey).expect(404);
+    });
+    it("v3 pending FH observed during read denies bytes and previously pinned favorite", async () => {
+      await enrollAppend();
+      await scan().expect(201);
+      await policy(rootKey, appendFixtureSource.identity, "users").expect(200);
+      const pin = "l-" + libraryId + "-" + completeKey;
+      await call("put", api + "/favorites/" + pin).expect(200);
+      const prepared = await appendPrepare(completeKey).expect(200);
+      let changed = false;
+      appendWorker.setHook(async (op) => {
+        if (op === "read" && !changed) {
+          changed = true;
+          await noSqlLocks();
+          await pending("normal", "report.txt");
+        }
+      });
+      const denied = await request(app.getHttpServer())
+        .get(api + prepared.body.downloadPath)
+        .set("Cookie", prepared.headers["set-cookie"][0].split(";", 1)[0])
+        .expect(404);
+      expect(changed).toBe(true);
+      expect(denied.headers["content-disposition"]).toBeUndefined();
+      await call("get", api + "/favorites/" + pin).expect(404);
+      expect((await call("get", api + "/favorites").expect(200)).body).toEqual(
+        [],
+      );
+    });
+    it("v3 keeps old generation if pending FH appears after its last page, then filters stale index", async () => {
+      await enrollAppend();
+      await scan().expect(201);
+      await policy(rootKey, appendFixtureSource.identity, "users").expect(200);
+      const old = (
+        await db.query(
+          "SELECT generation FROM external_libraries WHERE id=$1",
+          [libraryId],
+        )
+      )[0];
+      let probes = 0;
+      appendWorker.setHook(async (op) => {
+        if (op === "probe" && ++probes === 2) {
+          await noSqlLocks();
+          await pending("pending", "pending.txt");
+        }
+      });
+      await scan().expect(503);
+      expect(
+        (
+          await db.query(
+            "SELECT generation FROM external_libraries WHERE id=$1",
+            [libraryId],
+          )
+        )[0],
+      ).toEqual(old);
+      const view = await call("get", library() + "/entries")
+        .query({ parent: appendFolder })
+        .expect(200);
+      expect(view.body.entries.map((r: { id: string }) => r.id)).toEqual([
+        completeKey,
+      ]);
+    });
+    it("v3 never activates the old guest/deposit routes despite stale write ACL", async () => {
+      await enrollAppend();
+      await scan().expect(201);
+      await policy(rootKey, appendFixtureSource.identity, "users").expect(200);
+      await db.query(
+        "UPDATE external_library_acl SET publish_users=ARRAY[1],upload_users=ARRAY[1] WHERE library_id=$1",
+        [libraryId],
+      );
+      const view = await call("get", library() + "/entries")
+        .query({ parent: appendFolder })
+        .expect(200);
+      expect(view.body).toMatchObject({
+        readOnly: true,
+        canUpload: false,
+        canPublish: false,
+      });
+      await call("post", library() + "/folders/" + rootKey + "/links")
+        .send({ read: true, deposit: false, days: 1, password: null })
+        .expect(404);
+      await call("post", library() + "/folders/" + rootKey + "/upload")
+        .set("Content-Type", "application/octet-stream")
+        .set("X-Upload-Request", randomUUID())
+        .set("X-Upload-Name", "synthetic.bin")
+        .send(Buffer.from("data"))
+        .expect(503);
+      expect(await db.query("SELECT id FROM external_library_links")).toEqual(
+        [],
+      );
+      expect(
+        await db.query("SELECT request_id FROM external_library_uploads"),
+      ).toEqual([]);
     });
     it("revalidates every earlier NFS shelf row after a later live probe observes ACL withdrawal", async () => {
       const enrolled = await call("post", api + "/external-libraries/admin", 2)

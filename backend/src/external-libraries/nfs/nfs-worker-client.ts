@@ -1,10 +1,12 @@
 import {
-  canonicalNfsParts,
-  nfsRootDirectoryIdentity,
-  parseNfsReadOnlyProfile,
-  type NfsReadOnlyProfileV2,
-  type NfsReadOnlySource,
-} from "./nfs-profile";
+  parseNfsReaderProfile,
+  readerWireProfile,
+  readerRootIdentity,
+  readerParts,
+  validReaderIdentity,
+  type NfsReaderSource,
+  type NfsReaderProfile,
+} from "./nfs-reader-profile";
 import { NfsWorkerError, NfsWorkerSupervisor } from "./nfs-supervisor";
 import {
   NFS_READ_LIMIT,
@@ -21,13 +23,9 @@ type Probe = Extract<NfsWorkerResult, { op: "probe" }>;
 type Inspection = Extract<NfsWorkerResult, { op: "inspect" }>;
 type Listing = Extract<NfsWorkerResult, { op: "list" }>;
 const sharedSupervisor = new NfsWorkerSupervisor();
-const nodeId = /^nfs-node-v1:[0-9a-f]{64}$/;
 const time = /^(-?[1-9][0-9]{0,18}|0):(?:0|[1-9][0-9]{0,8})$/;
 function badReply(): never {
   throw new NfsWorkerError("NFS_FAILED", "NFS worker failed");
-}
-function validNodeId(value: unknown): value is string {
-  return typeof value === "string" && nodeId.test(value);
 }
 function validSize(value: unknown): value is string {
   return (
@@ -39,39 +37,30 @@ function validSize(value: unknown): value is string {
 function validTime(value: unknown): value is string {
   return typeof value === "string" && time.test(value);
 }
-function validAncestors(value: unknown, length: number): value is string[] {
+function validAncestors(
+  source: NfsReaderSource,
+  value: unknown,
+  length: number,
+): value is string[] {
   return (
-    Array.isArray(value) && value.length === length && value.every(validNodeId)
+    Array.isArray(value) &&
+    value.length === length &&
+    value.every((id) => validReaderIdentity(source, id))
   );
 }
-function wireProfile(source: NfsReadOnlySource): NfsReadOnlyProfileV2 {
-  return Object.freeze({
-    version: source.version,
-    kind: source.kind,
-    key: source.key,
-    server: source.server,
-    exportPath: source.exportPath,
-    filesystemRoot: source.filesystemRoot,
-    minor: source.minor,
-    security: source.security,
-    rootHandleSha256: source.rootHandleSha256,
-    markerSha256: source.markerSha256,
-  });
-}
-
 // Internal client for future signed enrollment/ACL adapter; deliberately not a
 // Nest provider or a route. The default SINGLE shared supervisor enforces its
 // global bound even across independently constructed library clients.
 export class NfsReadOnlyWorkerClient {
-  private readonly source: NfsReadOnlySource;
-  private readonly profile: NfsReadOnlyProfileV2;
+  private readonly source: NfsReaderSource;
+  private readonly profile: NfsReaderProfile;
   constructor(
     profile: unknown,
     private readonly runtimeMountId: string,
     private readonly transport: Transport = sharedSupervisor,
   ) {
-    this.source = parseNfsReadOnlyProfile(profile);
-    this.profile = wireProfile(this.source);
+    this.source = parseNfsReaderProfile(profile);
+    this.profile = readerWireProfile(this.source);
     if (
       typeof runtimeMountId !== "string" ||
       !/^([1-9][0-9]{0,19})$/.test(runtimeMountId) ||
@@ -83,7 +72,7 @@ export class NfsReadOnlyWorkerClient {
     return this.source.identity;
   }
   get rootIdentity(): string {
-    return nfsRootDirectoryIdentity(this.source);
+    return readerRootIdentity(this.source);
   }
   private async request(
     op: "probe" | "inspect" | "read" | "list",
@@ -143,7 +132,7 @@ export class NfsReadOnlyWorkerClient {
     kind: "file" | "directory",
     signal?: AbortSignal,
   ): Promise<Inspection> {
-    const key = canonicalNfsParts(parts);
+    const key = readerParts(this.source, parts);
     if (kind !== "file" && kind !== "directory")
       throw new Error("Invalid NFS kind");
     const r = await this.request(
@@ -154,8 +143,8 @@ export class NfsReadOnlyWorkerClient {
     );
     if (
       r.kind !== kind ||
-      !validNodeId(r.identity) ||
-      !validAncestors(r.ancestors, key.length) ||
+      !validReaderIdentity(this.source, r.identity) ||
+      !validAncestors(this.source, r.ancestors, key.length) ||
       !validSize(r.size) ||
       !validTime(r.mtime) ||
       !validTime(r.ctime)
@@ -181,10 +170,10 @@ export class NfsReadOnlyWorkerClient {
     directoryVersion: string | null,
     signal?: AbortSignal,
   ): Promise<Listing> {
-    const key = parts.length ? canonicalNfsParts(parts) : [];
+    const key = parts.length ? readerParts(this.source, parts) : [];
     if (
-      !validNodeId(expectedIdentity) ||
-      !validAncestors(expectedAncestors, key.length) ||
+      !validReaderIdentity(this.source, expectedIdentity) ||
+      !validAncestors(this.source, expectedAncestors, key.length) ||
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
       offset >= NFS_LIST_DIRECTORY_LIMIT ||
@@ -208,7 +197,7 @@ export class NfsReadOnlyWorkerClient {
     );
     if (
       r.identity !== expectedIdentity ||
-      !validAncestors(r.ancestors, key.length) ||
+      !validAncestors(this.source, r.ancestors, key.length) ||
       !r.ancestors.every((id, i) => id === expectedAncestors[i]) ||
       typeof r.directoryVersion !== "string" ||
       !/^[a-f0-9]{64}$/.test(r.directoryVersion) ||
@@ -234,11 +223,11 @@ export class NfsReadOnlyWorkerClient {
         typeof item.name !== "string" ||
         names.has(item.name) ||
         (item.kind !== "file" && item.kind !== "directory") ||
-        !validNodeId(item.identity) ||
+        !validReaderIdentity(this.source, item.identity) ||
         (item.kind === "file" ? !validSize(item.size) : item.size !== null)
       )
         badReply();
-      canonicalNfsParts([...key, item.name]);
+      readerParts(this.source, [...key, item.name]);
       names.add(item.name);
       entries.push({
         name: item.name,
@@ -266,10 +255,10 @@ export class NfsReadOnlyWorkerClient {
     length: number,
     signal?: AbortSignal,
   ): Promise<Buffer> {
-    const key = canonicalNfsParts(parts);
+    const key = readerParts(this.source, parts);
     if (
-      !validNodeId(expectedIdentity) ||
-      !validAncestors(expectedAncestors, key.length) ||
+      !validReaderIdentity(this.source, expectedIdentity) ||
+      !validAncestors(this.source, expectedAncestors, key.length) ||
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
       !Number.isSafeInteger(length) ||
