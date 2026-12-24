@@ -20,9 +20,20 @@ export interface NfsWorkerIo {
   openEntry(parent: number, key: string, directory: boolean): number;
   snapshot(fd: number): NfsDescriptorSnapshot;
   read(fd: number, offset: number, length: number): Buffer;
+  entries(
+    fd: number,
+  ): Iterable<{ name: Buffer; kind: "file" | "directory" | "unsupported" }>;
   close(fd: number): void;
 }
 export const NFS_READ_LIMIT = 128 * 1024;
+export const NFS_LIST_LIMIT = 256;
+export const NFS_LIST_DIRECTORY_LIMIT = 50_000;
+export type NfsListEntry = {
+  name: string;
+  kind: "file" | "directory";
+  identity: string;
+  size: string | null;
+};
 const nodeId = /^nfs-node-v1:[0-9a-f]{64}$/;
 interface ResultBase {
   readonly sourceIdentity: string;
@@ -40,6 +51,14 @@ export type NfsWorkerResult =
       readonly ctime: string;
     })
   | (ResultBase & {
+      readonly op: "list";
+      readonly identity: string;
+      readonly ancestors: readonly string[];
+      readonly directoryVersion: string;
+      readonly entries: readonly NfsListEntry[];
+      readonly nextOffset: number | null;
+    })
+  | (ResultBase & {
       readonly op: "read";
       readonly identity: string;
       readonly bytes: string;
@@ -53,6 +72,16 @@ type ParsedRequest =
       op: "inspect";
       parts: string[];
       kind: "file" | "directory";
+    }
+  | {
+      source: NfsReadOnlySource;
+      runtimeMountId: string;
+      op: "list";
+      parts: string[];
+      expectedIdentity: string;
+      expectedAncestors: string[];
+      offset: number;
+      directoryVersion: string | null;
     }
   | {
       source: NfsReadOnlySource;
@@ -80,15 +109,23 @@ function parseRequest(input: unknown): ParsedRequest {
       ? []
       : r.op === "inspect"
         ? ["parts", "kind"]
-        : r.op === "read"
+        : r.op === "list"
           ? [
               "parts",
               "expectedIdentity",
               "expectedAncestors",
               "offset",
-              "length",
+              "directoryVersion",
             ]
-          : undefined;
+          : r.op === "read"
+            ? [
+                "parts",
+                "expectedIdentity",
+                "expectedAncestors",
+                "offset",
+                "length",
+              ]
+            : undefined;
   if (
     !extra ||
     Object.keys(r).length !== common.length + extra.length ||
@@ -99,10 +136,40 @@ function parseRequest(input: unknown): ParsedRequest {
   const source = parseNfsReadOnlyProfile(r.profile);
   const runtimeMountId = r.runtimeMountId;
   if (r.op === "probe") return { source, runtimeMountId, op: "probe" };
-  const parts = canonicalNfsParts(r.parts);
+  const parts =
+    r.op === "list" && Array.isArray(r.parts) && r.parts.length === 0
+      ? []
+      : canonicalNfsParts(r.parts);
   if (r.op === "inspect") {
     if (r.kind !== "file" && r.kind !== "directory") unavailable();
     return { source, runtimeMountId, op: "inspect", parts, kind: r.kind };
+  }
+  if (r.op === "list") {
+    if (
+      !isNodeId(r.expectedIdentity) ||
+      !Array.isArray(r.expectedAncestors) ||
+      r.expectedAncestors.length !== parts.length ||
+      !r.expectedAncestors.every(isNodeId) ||
+      !Number.isSafeInteger(r.offset) ||
+      typeof r.offset !== "number" ||
+      r.offset < 0 ||
+      r.offset >= NFS_LIST_DIRECTORY_LIMIT ||
+      (r.offset === 0
+        ? r.directoryVersion !== null
+        : typeof r.directoryVersion !== "string" ||
+          !/^[a-f0-9]{64}$/.test(r.directoryVersion))
+    )
+      unavailable();
+    return {
+      source,
+      runtimeMountId,
+      op: "list",
+      parts,
+      expectedIdentity: r.expectedIdentity,
+      expectedAncestors: [...r.expectedAncestors] as string[],
+      offset: r.offset,
+      directoryVersion: r.directoryVersion as string | null,
+    };
   }
   if (
     !isNodeId(r.expectedIdentity) ||
@@ -368,6 +435,92 @@ function verifyChain(
     );
   }
 }
+function directoryVersion(entry: Descriptor): string {
+  return sha(
+    Buffer.from(
+      JSON.stringify([
+        entry.identity,
+        entry.snapshot.size,
+        entry.snapshot.mtime,
+        entry.snapshot.ctime,
+      ]),
+    ),
+  );
+}
+
+function listDirectory(
+  io: NfsWorkerIo,
+  source: NfsReadOnlySource,
+  mount: NfsMountSnapshot,
+  request: Extract<ParsedRequest, { op: "list" }>,
+  directory: Descriptor,
+  ancestors: readonly string[],
+  rootProof: RootProof,
+): {
+  directoryVersion: string;
+  entries: NfsListEntry[];
+  nextOffset: number | null;
+} {
+  const version = directoryVersion(directory);
+  if (
+    directory.identity !== request.expectedIdentity ||
+    !sameChain(ancestors, request.expectedAncestors) ||
+    (request.directoryVersion !== null && request.directoryVersion !== version)
+  )
+    unavailable();
+  const entries: NfsListEntry[] = [];
+  const names = new Set<string>();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let seen = 0,
+    nextOffset: number | null = null;
+  // Enumerate a bounded slice by raw ordinal (including skipped entries).
+  // Continuations require unchanged directory metadata; never truncate a scan.
+  for (const raw of io.entries(directory.fd)) {
+    if (++seen > NFS_LIST_DIRECTORY_LIMIT) unavailable();
+    if (seen <= request.offset) continue;
+    if (seen > request.offset + NFS_LIST_LIMIT) {
+      nextOffset = request.offset + NFS_LIST_LIMIT;
+      break;
+    }
+    if (!Buffer.isBuffer(raw.name) || raw.name.length > 255) unavailable();
+    const name = decoder.decode(raw.name);
+    if (name === NFS_MARKER || raw.kind === "unsupported") continue;
+    canonicalNfsParts([...request.parts, name]);
+    if (names.has(name)) unavailable();
+    names.add(name);
+    const fd = io.openEntry(directory.fd, name, raw.kind === "directory");
+    try {
+      const item = inspectDescriptor(io, source, mount, fd, raw.kind);
+      if (item.snapshot.handleSha256 === rootProof.markerHandleSha256)
+        unavailable();
+      const size = raw.kind === "file" ? item.snapshot.size : null;
+      entries.push({ name, kind: raw.kind, identity: item.identity, size });
+      // Re-resolve the exact directory entry, not only the still-open FD.
+      const fresh = io.openEntry(directory.fd, name, raw.kind === "directory");
+      try {
+        const observed = inspectDescriptor(io, source, mount, fresh, raw.kind);
+        if (
+          observed.identity !== item.identity ||
+          observed.snapshot.handleSha256 === rootProof.markerHandleSha256
+        )
+          unavailable();
+      } finally {
+        io.close(fresh);
+      }
+    } finally {
+      io.close(fd);
+    }
+  }
+  if (
+    seen < request.offset ||
+    directoryVersion(
+      inspectDescriptor(io, source, mount, directory.fd, "directory"),
+    ) !== version
+  )
+    unavailable();
+  return { directoryVersion: version, entries, nextOffset };
+}
+
 function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
   const request = parseRequest(input);
   const { source } = request;
@@ -387,11 +540,14 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
       verifyFreshAuthority(io, source, mount, rootProof);
       return { ...resultBase, op: "probe" };
     }
-    const kind = request.op === "read" ? "file" : request.kind;
+    const kind =
+      request.op === "read"
+        ? "file"
+        : request.op === "list"
+          ? "directory"
+          : request.kind;
     const chain = openChain(io, source, mount, rootFd, request.parts, kind);
     try {
-      // A server-side alias can expose the same marker handle with a single
-      // link and an ordinary name. The reserved path alone is insufficient.
       if (
         chain.some(
           (entry) =>
@@ -399,11 +555,16 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
         )
       )
         unavailable();
-      const leaf = chain[chain.length - 1];
-      const ancestors = [
-        rootProof.rootIdentity,
-        ...chain.slice(0, -1).map((entry) => entry.identity),
-      ];
+      const leaf =
+        chain[chain.length - 1] ??
+        inspectDescriptor(io, source, mount, rootFd, "directory");
+      const ancestors =
+        request.parts.length === 0
+          ? []
+          : [
+              rootProof.rootIdentity,
+              ...chain.slice(0, -1).map((entry) => entry.identity),
+            ];
       let result: NfsWorkerResult;
       if (request.op === "inspect")
         result = {
@@ -416,7 +577,23 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
           mtime: leaf.snapshot.mtime,
           ctime: leaf.snapshot.ctime,
         };
-      else {
+      else if (request.op === "list") {
+        result = {
+          ...resultBase,
+          op: "list",
+          identity: leaf.identity,
+          ancestors,
+          ...listDirectory(
+            io,
+            source,
+            mount,
+            request,
+            leaf,
+            ancestors,
+            rootProof,
+          ),
+        };
+      } else {
         if (
           leaf.identity !== request.expectedIdentity ||
           !sameChain(ancestors, request.expectedAncestors) ||
@@ -435,6 +612,44 @@ function run(input: unknown, io: NfsWorkerIo): NfsWorkerResult {
       }
       verifyFreshAuthority(io, source, mount, rootProof, (freshRootFd) => {
         verifyChain(io, source, mount, freshRootFd, request.parts, kind, chain);
+        if (result.op === "list") {
+          // A stable directory identity is not a stable listing. Prove the
+          // final directory version on the newly resolved visible path too.
+          const fresh = openChain(
+            io,
+            source,
+            mount,
+            freshRootFd,
+            request.parts,
+            "directory",
+          );
+          try {
+            const directory =
+              fresh.at(-1) ??
+              inspectDescriptor(io, source, mount, freshRootFd, "directory");
+            if (
+              !sameChain(
+                chain.map((entry) => entry.identity),
+                fresh.map((entry) => entry.identity),
+              ) ||
+              fresh.some(
+                (entry) =>
+                  entry.snapshot.handleSha256 === rootProof.markerHandleSha256,
+              ) ||
+              directory.identity !== result.identity ||
+              directoryVersion(directory) !== result.directoryVersion ||
+              directoryVersion(
+                inspectDescriptor(io, source, mount, leaf.fd, "directory"),
+              ) !== result.directoryVersion
+            )
+              unavailable();
+          } finally {
+            closeAll(
+              io,
+              fresh.map((entry) => entry.fd),
+            );
+          }
+        }
       });
       return result;
     } finally {

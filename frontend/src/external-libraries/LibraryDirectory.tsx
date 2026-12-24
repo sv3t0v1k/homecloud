@@ -13,7 +13,7 @@ import { downloadLibraryFile } from './libraryContent'
 import { LibraryFolderDialog } from './LibraryFolderDialog'
 import { LibraryPreviewDialog } from './LibraryPreviewDialog'
 
-export type Library = { id: string; name: string; available: boolean }
+export type Library = { id: string; name: string; available: boolean; readOnly?: boolean }
 type Entry = {
   id: string
   name: string
@@ -27,6 +27,7 @@ type Directory = {
   nextOffset: number | null
   canUpload: boolean
   canPublish: boolean
+  readOnly?: boolean
   openRoot?: string
 }
 type Crumb = Pick<Entry, 'id' | 'name'>
@@ -75,7 +76,7 @@ export function LibraryMount({ library }: { library: Library }) {
     onKeyDown={library.available ? event => keyboardContext(event, library) : undefined}>
     <span className="file-icon file-icon-folder"><Icon name="folder" /></span>
     {library.available ? <>
-      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}</span></Link>
+      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}{library.readOnly ? <small className="library-mount__mode">NFS · Только чтение</small> : null}</span></Link>
       <ActionMenu objectName={library.name} label={label} items={items} />
       {context ? <ContextMenu x={context.x} y={context.y} objectName={library.name} label={label} items={items} onClose={closeContext} /> : null}
     </> : <><span className="library-mount__name" title={library.name}>{library.name}</span><small>Диск недоступен</small></>}
@@ -175,7 +176,9 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     finally { if (downloadRequest.current === controller) downloadRequest.current = null }
   }
 
+  const readOnly = library.readOnly === true || page?.directory.readOnly === true
   function folderActions(folder: Crumb, canUpload: boolean | undefined, canPublish: boolean | undefined): ContextMenuItem[] {
+    if (readOnly) return []
     const actions: ContextMenuItem[] = []
     if (canPublish === true) actions.push({ label: 'Поделиться', icon: 'link', onSelect: () => openAction('share', folder) })
     if (canUpload === true) actions.push({ label: 'Загрузить', icon: 'upload', onSelect: () => openAction('upload', folder) })
@@ -213,7 +216,7 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
       </ol>
     </nav>
     <header className="files-page-header">
-      <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">Внешняя библиотека</p></div>
+      <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">{readOnly ? 'NFS · Только чтение' : 'Внешняя библиотека'}</p></div>
       {toolbar.length ? <div className="files-toolbar"><ActionMenu objectName={name} label={`Действия папки: ${name}`} items={toolbar} /></div> : null}
     </header>
     {downloadMessage === 'success' ? <p role="status">Скачивание передано браузеру.</p> : null}

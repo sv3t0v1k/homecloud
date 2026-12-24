@@ -1,15 +1,23 @@
 import {
   canonicalNfsParts,
+  nfsRootDirectoryIdentity,
   parseNfsReadOnlyProfile,
   type NfsReadOnlyProfileV2,
   type NfsReadOnlySource,
 } from "./nfs-profile";
 import { NfsWorkerError, NfsWorkerSupervisor } from "./nfs-supervisor";
-import { NFS_READ_LIMIT, type NfsWorkerResult } from "./nfs-worker-core";
+import {
+  NFS_READ_LIMIT,
+  NFS_LIST_LIMIT,
+  NFS_LIST_DIRECTORY_LIMIT,
+  type NfsListEntry,
+  type NfsWorkerResult,
+} from "./nfs-worker-core";
 
 type Transport = Pick<NfsWorkerSupervisor, "run">;
 type Probe = Extract<NfsWorkerResult, { op: "probe" }>;
 type Inspection = Extract<NfsWorkerResult, { op: "inspect" }>;
+type Listing = Extract<NfsWorkerResult, { op: "list" }>;
 const sharedSupervisor = new NfsWorkerSupervisor();
 const nodeId = /^nfs-node-v1:[0-9a-f]{64}$/;
 const time = /^(-?[1-9][0-9]{0,18}|0):(?:0|[1-9][0-9]{0,8})$/;
@@ -72,8 +80,11 @@ export class NfsReadOnlyWorkerClient {
   get sourceIdentity(): string {
     return this.source.identity;
   }
+  get rootIdentity(): string {
+    return nfsRootDirectoryIdentity(this.source);
+  }
   private async request(
-    op: "probe" | "inspect" | "read",
+    op: "probe" | "inspect" | "read" | "list",
     fields: Record<string, unknown>,
     responseFields: readonly string[],
     signal?: AbortSignal,
@@ -149,6 +160,91 @@ export class NfsReadOnlyWorkerClient {
       size: r.size,
       mtime: r.mtime,
       ctime: r.ctime,
+    };
+  }
+  async list(
+    parts: readonly string[],
+    expectedIdentity: string,
+    expectedAncestors: readonly string[],
+    offset: number,
+    directoryVersion: string | null,
+    signal?: AbortSignal,
+  ): Promise<Listing> {
+    const key = parts.length ? canonicalNfsParts(parts) : [];
+    if (
+      !validNodeId(expectedIdentity) ||
+      !validAncestors(expectedAncestors, key.length) ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset >= NFS_LIST_DIRECTORY_LIMIT ||
+      (offset === 0
+        ? directoryVersion !== null
+        : typeof directoryVersion !== "string" ||
+          !/^[a-f0-9]{64}$/.test(directoryVersion))
+    )
+      throw new Error("Invalid NFS listing binding");
+    const r = await this.request(
+      "list",
+      {
+        parts: key,
+        expectedIdentity,
+        expectedAncestors: [...expectedAncestors],
+        offset,
+        directoryVersion,
+      },
+      ["identity", "ancestors", "directoryVersion", "entries", "nextOffset"],
+      signal,
+    );
+    if (
+      r.identity !== expectedIdentity ||
+      !validAncestors(r.ancestors, key.length) ||
+      !r.ancestors.every((id, i) => id === expectedAncestors[i]) ||
+      typeof r.directoryVersion !== "string" ||
+      !/^[a-f0-9]{64}$/.test(r.directoryVersion) ||
+      (directoryVersion !== null && r.directoryVersion !== directoryVersion) ||
+      (r.nextOffset !== null &&
+        (r.nextOffset !== offset + NFS_LIST_LIMIT ||
+          r.nextOffset >= NFS_LIST_DIRECTORY_LIMIT)) ||
+      !Array.isArray(r.entries) ||
+      r.entries.length > NFS_LIST_LIMIT
+    )
+      badReply();
+    const names = new Set<string>();
+    const entries: NfsListEntry[] = [];
+    for (const value of r.entries as unknown[]) {
+      if (!value || typeof value !== "object" || Array.isArray(value))
+        badReply();
+      const item = value as Record<string, unknown>;
+      if (
+        Object.keys(item).length !== 4 ||
+        !["name", "kind", "identity", "size"].every((k) =>
+          Object.hasOwn(item, k),
+        ) ||
+        typeof item.name !== "string" ||
+        names.has(item.name) ||
+        (item.kind !== "file" && item.kind !== "directory") ||
+        !validNodeId(item.identity) ||
+        (item.kind === "file" ? !validSize(item.size) : item.size !== null)
+      )
+        badReply();
+      canonicalNfsParts([...key, item.name]);
+      names.add(item.name);
+      entries.push({
+        name: item.name,
+        kind: item.kind,
+        identity: item.identity,
+        size: item.size as string | null,
+      });
+    }
+    return {
+      op: "list",
+      sourceIdentity: this.source.identity,
+      mountId: this.runtimeMountId,
+      identity: expectedIdentity,
+      ancestors: Object.freeze([...expectedAncestors]),
+      directoryVersion: r.directoryVersion,
+      entries,
+      nextOffset: r.nextOffset as number | null,
     };
   }
   async read(

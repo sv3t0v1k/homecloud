@@ -24,6 +24,8 @@ import type { Request, Response } from "express";
 import { createReadStream, fstatSync, read } from "node:fs";
 import { libraryDescriptorIdentity } from "./library-scan";
 import { pipeline } from "node:stream/promises";
+import { once } from "node:events";
+import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import {
@@ -31,7 +33,11 @@ import {
   externalGuestToken,
 } from "./library-guest.service";
 import { ExternalLibraryUploadsService } from "./library-uploads.service";
-import { ExternalLibrariesService } from "./external-libraries.service";
+import {
+  ExternalLibrariesService,
+  type PreparedLibraryDownload,
+  type NfsLibraryDownload,
+} from "./external-libraries.service";
 
 type AccountRequest = Request & { user: UserInfo };
 function offsetOf(raw: unknown): number {
@@ -186,13 +192,16 @@ export class ExternalLibraryDownloadsController {
       file,
       favoriteVersion,
     );
-    allowed.lease.close();
+    const nfsVersion = "nfs" in allowed ? allowed.nfs.version : undefined;
+    if ("nfs" in allowed) allowed.nfs.close();
+    else allowed.lease.close();
     const ticket = this.tickets.issue(
       req.user,
       id,
       file,
       Date.now(),
       favoriteVersion,
+      nfsVersion,
     );
     res.cookie(downloadCookie, ticket.secret, {
       ...this.cookieOptions(ticket.id),
@@ -226,6 +235,7 @@ export class ExternalLibraryDownloadsController {
       target.library,
       target.file,
       target.favoriteVersion,
+      target.nfsVersion,
     );
     await streamLibraryOriginal(prepared, req, res);
   }
@@ -241,10 +251,11 @@ export class ExternalLibraryDownloadsController {
 }
 
 async function streamLibraryOriginal(
-  prepared: Awaited<ReturnType<ExternalLibrariesService["openDownload"]>>,
+  prepared: PreparedLibraryDownload,
   req: Request,
   res: Response,
 ) {
+  if ("nfs" in prepared) return streamNfsOriginal(prepared, req, res);
   const { name, size, identity, lease } = prepared;
   try {
     if (req.aborted || res.destroyed) return;
@@ -313,6 +324,67 @@ async function streamLibraryOriginal(
     if (!res.destroyed) res.destroy();
   } finally {
     lease.close();
+  }
+}
+/** No NFS descriptor or syscall enters the API process. Read at most one
+ * bounded range after downstream backpressure; each range is freshly
+ * authorized by the adapter after the child returns. */
+async function streamNfsOriginal(
+  prepared: NfsLibraryDownload,
+  req: Request,
+  res: Response,
+) {
+  const { name, size, nfs } = prepared;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  req.once("aborted", cancel);
+  res.once("close", cancel);
+  try {
+    if (req.aborted || res.destroyed) return;
+    const encoded = encodeURIComponent(name).replace(
+      /['()*]/g,
+      (c) => "%" + c.charCodeAt(0).toString(16),
+    );
+    res.set({
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": "attachment; filename*=UTF-8''" + encoded,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Length": String(size),
+    });
+    if (req.method === "HEAD" || size === 0) {
+      res.end();
+      return;
+    }
+    for (let offset = 0; offset < size;) {
+      const length = Math.min(NFS_READ_LIMIT, size - offset);
+      const bytes = await nfs.read(offset, length, controller.signal);
+      controller.signal.throwIfAborted();
+      if (bytes.length !== length) throw new Error("NFS range unavailable");
+      if (!res.write(bytes))
+        await once(res, "drain", {
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(30_000),
+          ]),
+        });
+      offset += length;
+    }
+    res.end();
+  } catch (error) {
+    if (!res.headersSent && !res.destroyed && !controller.signal.aborted) {
+      // Remove attachment length for a standard JSON error response.
+      res.removeHeader("Content-Length");
+      res.removeHeader("Content-Disposition");
+      res.removeHeader("Content-Type");
+      throw error;
+    }
+    if (!res.destroyed) res.destroy();
+  } finally {
+    controller.abort();
+    req.removeListener("aborted", cancel);
+    res.removeListener("close", cancel);
+    nfs.close();
   }
 }
 const guestCookie = "hc_external_guest";

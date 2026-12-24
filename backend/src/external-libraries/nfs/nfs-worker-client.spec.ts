@@ -85,6 +85,36 @@ describe("NFS parent boundary, no API or enrollment", () => {
       ).rejects.toThrow(/worker failed/i);
     }
   });
+  it("accepts only exact bounded directory pages with matching ancestry and version", async () => {
+    const version = "e".repeat(64),
+      good = {
+        ...base,
+        op: "list",
+        identity: id,
+        ancestors: [rootId],
+        directoryVersion: version,
+        entries: [{ name: "Отчёт.txt", kind: "file", identity: id, size: "8" }],
+        nextOffset: 512,
+      };
+    await expect(
+      fixture(good).client.list(["folder"], id, [rootId], 256, version),
+    ).resolves.toMatchObject(good);
+    for (const bad of [
+      { ...good, ancestors: [id] },
+      { ...good, directoryVersion: "f".repeat(64) },
+      { ...good, nextOffset: 513 },
+      { ...good, entries: [...good.entries, ...good.entries] },
+      {
+        ...good,
+        entries: [{ ...good.entries[0], name: ".homecloud-nfs-source" }],
+      },
+      { ...good, entries: [{ ...good.entries[0], size: "-1" }] },
+    ]) {
+      await expect(
+        fixture(bad).client.list(["folder"], id, [rootId], 256, version),
+      ).rejects.toThrow();
+    }
+  });
   it("rejects invalid keys/ranges before launching a worker", async () => {
     const f = fixture({ ...base, op: "probe" });
     await expect(

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync } from "node:fs";
+import { closeSync, openSync, readSync, opendirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
@@ -93,6 +93,34 @@ export function linuxNfsWorkerIo(): NfsWorkerIo {
       }
       if (read !== length) throw new Error("NFS range unavailable");
       return bytes;
+    },
+    *entries(fd) {
+      const dir = opendirSync(`/proc/self/fd/${fd}`, {
+        // Node 18's Dir.readSync cannot join Buffer names (ERR_INVALID_ARG_TYPE).
+        // Latin-1 is a byte-for-byte representation, not a filename decode;
+        // the worker's fatal UTF-8 decoder validates the reconstructed bytes.
+        encoding: "latin1",
+        bufferSize: 32,
+      });
+      try {
+        for (;;) {
+          const entry = dir.readSync();
+          if (!entry) break;
+          const name: unknown = entry.name;
+          if (typeof name !== "string")
+            throw new Error("NFS entry name unavailable");
+          yield {
+            name: Buffer.from(name, "latin1"),
+            kind: entry.isDirectory()
+              ? "directory"
+              : entry.isFile()
+                ? "file"
+                : "unsupported",
+          };
+        }
+      } finally {
+        dir.closeSync();
+      }
     },
     close: closeSync,
   };

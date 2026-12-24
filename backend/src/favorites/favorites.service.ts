@@ -19,6 +19,11 @@ import {
   externalFavoriteVersion,
 } from "./favorite-identity";
 import { libraryDescriptorIdentity } from "../external-libraries/library-scan";
+import {
+  isNfsSourceIdentity,
+  nfsBindingVersion,
+  type NfsNodeBinding,
+} from "../external-libraries/nfs/nfs-library-adapter";
 
 type Target =
   | { key: string; fileId: number }
@@ -39,7 +44,11 @@ type Favorite = {
   mimeType?: string | null;
   updatedAt?: string;
 };
-type Resolved = { favorite: Favorite; pinIdentity?: string };
+type Resolved = {
+  favorite: Favorite;
+  pinIdentity?: string;
+  nfs?: NfsNodeBinding;
+};
 type OwnRow = {
   id: number;
   folderId: number | null;
@@ -103,58 +112,141 @@ export class FavoritesService {
   }
 
   async list(actor: UserInfo): Promise<Favorite[]> {
-    return this.db.transaction("REPEATABLE READ", async (manager) => {
-      await this.owner(manager, actor, false);
-      const rows = await manager.query<
-        { target_key: string; external_identity: string | null }[]
-      >(
-        "SELECT target_key,external_identity FROM user_favorites WHERE user_id=$1 ORDER BY target_key LIMIT $2",
-        [actor.userId, LIMIT],
-      );
-      const access = new Map<string, Access>();
-      const visible: Favorite[] = [];
-      for (const row of rows) {
-        const resolved = await this.resolve(
-          manager,
-          actor,
-          parseTarget(row.target_key),
-          access,
+    const snapshots = await this.db.transaction(
+      "REPEATABLE READ",
+      async (manager) => {
+        await this.owner(manager, actor, false);
+        const rows = await manager.query<
+          { target_key: string; external_identity: string | null }[]
+        >(
+          "SELECT target_key,external_identity FROM user_favorites WHERE user_id=$1 ORDER BY target_key LIMIT $2",
+          [actor.userId, LIMIT],
         );
-        if (
-          !resolved ||
-          (resolved.pinIdentity ?? null) !== row.external_identity
-        )
+        const access = new Map<string, Access>();
+        const visible: Resolved[] = [];
+        for (const row of rows) {
+          const resolved = await this.resolve(
+            manager,
+            actor,
+            parseTarget(row.target_key),
+            access,
+          );
+          if (
+            !resolved ||
+            (resolved.pinIdentity ?? null) !== row.external_identity
+          )
+            continue;
+          visible.push(resolved);
+        }
+        return visible;
+      },
+    );
+    const visible: Favorite[] = [];
+    const verifiedNfs: Resolved[] = [];
+    // A disconnected hard NFS export must not delay the ordinary favorites
+    // forever or consume one worker per pin. Keep the whole NFS validation
+    // budget bounded; a stale pin does not hide unrelated valid favorites.
+    const signal = AbortSignal.timeout(15_000);
+    for (const entry of snapshots) {
+      if (entry.nfs) {
+        if (signal.aborted) continue;
+        try {
+          await this.libraries.verifyNfs(entry.nfs, signal);
+          verifiedNfs.push(entry);
+        } catch {
           continue;
-        visible.push(resolved.favorite);
+        }
+      } else visible.push(entry.favorite);
+    }
+    // Do the fresh SQL checks AFTER all external calls, so later, slow NFS
+    // proofs cannot reopen the metadata window of earlier results.
+    if (snapshots.some((entry) => entry.nfs))
+      await this.db.transaction((manager) => this.owner(manager, actor, false));
+    for (const entry of verifiedNfs) {
+      try {
+        await this.libraries.recheckNfs(
+          actor,
+          entry.nfs!,
+          entry.favorite.pinVersion,
+        );
+        visible.push(entry.favorite);
+      } catch {
+        /* Hide stale/withdrawn pins, retaining ordinary favorites. */
       }
-      return visible.sort((a, b) =>
-        a.kind === b.kind
-          ? a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
-          : a.kind === "folder"
-            ? -1
-            : 1,
-      );
-    });
+    }
+    return visible.sort((a, b) =>
+      a.kind === b.kind
+        ? a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
+        : a.kind === "folder"
+          ? -1
+          : 1,
+    );
   }
 
   async get(actor: UserInfo, key: string): Promise<Favorite> {
     const target = parseTarget(key);
-    return this.db.transaction("REPEATABLE READ", async (manager) => {
-      await this.owner(manager, actor, false);
-      const [row] = await manager.query<{ external_identity: string | null }[]>(
-        "SELECT external_identity FROM user_favorites WHERE user_id=$1 AND target_key=$2",
-        [actor.userId, key],
-      );
-      if (!row) throw missing();
-      const resolved = await this.resolve(manager, actor, target, new Map());
-      if (!resolved || (resolved.pinIdentity ?? null) !== row.external_identity)
+    const resolved = await this.db.transaction(
+      "REPEATABLE READ",
+      async (manager) => {
+        await this.owner(manager, actor, false);
+        const [row] = await manager.query<
+          { external_identity: string | null }[]
+        >(
+          "SELECT external_identity FROM user_favorites WHERE user_id=$1 AND target_key=$2",
+          [actor.userId, key],
+        );
+        if (!row) throw missing();
+        const resolved = await this.resolve(manager, actor, target, new Map());
+        if (
+          !resolved ||
+          (resolved.pinIdentity ?? null) !== row.external_identity
+        )
+          throw missing();
+        return resolved;
+      },
+    );
+    if (resolved.nfs) {
+      try {
+        await this.libraries.verifyNfs(resolved.nfs);
+        await this.libraries.recheckNfs(
+          actor,
+          resolved.nfs,
+          resolved.favorite.pinVersion,
+        );
+      } catch {
         throw missing();
-      return resolved.favorite;
-    });
+      }
+    }
+    return resolved.favorite;
   }
 
   async add(actor: UserInfo, key: string): Promise<{ key: string }> {
     const target = parseTarget(key);
+    let verifiedNfs: NfsNodeBinding | undefined;
+    if ("libraryId" in target) {
+      // Check the DB source type without calling a mount while holding the
+      // account or library lock. Local ext4/XFS still takes its old path.
+      const [library] = await this.db.query<{ source_identity: string }[]>(
+        "SELECT source_identity FROM external_libraries WHERE id=$1::uuid",
+        [target.libraryId],
+      );
+      if (library && isNfsSourceIdentity(library.source_identity)) {
+        const resolved = await this.db.transaction(
+          "REPEATABLE READ",
+          async (manager) => {
+            await this.owner(manager, actor, false);
+            return this.resolve(manager, actor, target, new Map());
+          },
+        );
+        if (!resolved?.nfs) throw missing();
+        try {
+          await this.libraries.verifyNfs(resolved.nfs);
+        } catch {
+          throw missing();
+        }
+        verifiedNfs = resolved.nfs;
+      }
+    }
     return this.db.transaction(async (manager) => {
       await this.owner(manager, actor, true);
       if ("libraryId" in target)
@@ -164,6 +256,14 @@ export class FavoritesService {
         );
       const resolved = await this.resolve(manager, actor, target, new Map());
       if (!resolved) throw missing();
+      if (resolved.nfs || verifiedNfs) {
+        if (
+          !resolved.nfs ||
+          !verifiedNfs ||
+          nfsBindingVersion(resolved.nfs) !== nfsBindingVersion(verifiedNfs)
+        )
+          throw missing();
+      }
       const [count] = await manager.query(
         "SELECT count(*)::int AS n, count(*) FILTER(WHERE target_key=$2)::int AS own FROM user_favorites WHERE user_id=$1",
         [actor.userId, key],
@@ -295,6 +395,43 @@ export class FavoritesService {
       )
     )
       return;
+    if (isNfsSourceIdentity(entry.source_identity)) {
+      let nfs: NfsNodeBinding;
+      try {
+        nfs = await this.libraries.nfsBinding(
+          manager,
+          libraryId,
+          nodeId,
+          entry.kind,
+        );
+      } catch {
+        return;
+      }
+      if (
+        nfs.identity !== entry.identity ||
+        nfs.library.source_identity !== entry.source_identity
+      )
+        return;
+      const pinIdentity = externalFavoriteIdentity(
+        entry.source_identity,
+        entry.identity,
+      );
+      return {
+        pinIdentity,
+        nfs,
+        favorite: {
+          key: target.key,
+          source: "external",
+          kind: entry.kind,
+          name: entry.node_path.at(-1) ?? entry.library_name,
+          libraryId,
+          nodeId,
+          pinVersion: externalFavoriteVersion(pinIdentity),
+          parentNodeId: entry.kind === "file" ? entry.parent_id : null,
+          size: entry.bytes,
+        },
+      };
+    }
     const parents = entry.node_path
       .slice(0, -1)
       .map((_, i) => entry!.node_path.slice(0, i + 1));

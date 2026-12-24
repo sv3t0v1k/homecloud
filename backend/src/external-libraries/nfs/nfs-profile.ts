@@ -270,3 +270,8 @@ export function deriveNfsNodeIdentity(
         ];
   return `nfs-node-v1:${digest(["nfs-node-v1", source, metadata.type, metadata.handleSha256, ...suffix])}`;
 }
+
+/** Directory identity is the scoped, signed root FH (not runtime inode). */
+export function nfsRootDirectoryIdentity(source: NfsReadOnlySource): string {
+  return `nfs-node-v1:${digest(["nfs-node-v1", source.identity, "directory", source.rootHandleSha256])}`;
+}

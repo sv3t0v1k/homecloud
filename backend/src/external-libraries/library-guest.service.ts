@@ -21,6 +21,7 @@ import { DataSource, type EntityManager } from "typeorm";
 import type { Request } from "express";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { ExternalLibrariesService } from "./external-libraries.service";
+import { isNfsSourceIdentity } from "./nfs/nfs-library-adapter";
 import { decideGuestLibraryAccess } from "./library-guest-access";
 import { resolveDeliveryTarget } from "./library-delivery-target";
 import {
@@ -128,6 +129,8 @@ export class ExternalLibraryGuestService {
             !this.libraries.writerEnabled(target.sourceIdentity)))
       )
         throw new NotFoundException();
+      if (isNfsSourceIdentity(target.sourceIdentity))
+        throw new NotFoundException();
       this.libraries.checkSource(target.sourceIdentity);
       const [limit] = await manager.query<{ n: number }[]>(
         "SELECT count(*)::int AS n FROM external_library_links WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now()",
@@ -168,6 +171,12 @@ export class ExternalLibraryGuestService {
 
   async owned(actor: UserInfo, id: string, folder: string) {
     if (!externalLibraryId.test(id) || !pathKey.test(folder))
+      throw new NotFoundException();
+    const [library] = await this.db.query<{ source_identity: string }[]>(
+      "SELECT source_identity FROM external_libraries WHERE id=$1::uuid",
+      [id],
+    );
+    if (library && isNfsSourceIdentity(library.source_identity))
       throw new NotFoundException();
     const rows = await this.db.query<
       {
@@ -245,6 +254,8 @@ export class ExternalLibraryGuestService {
         link.folder_identity !== target.folderIdentity ||
         link.source_identity !== target.sourceIdentity
       )
+        throw new NotFoundException();
+      if (isNfsSourceIdentity(target.sourceIdentity))
         throw new NotFoundException();
       this.libraries.checkSource(target.sourceIdentity);
       const deposit =
@@ -388,6 +399,8 @@ export class ExternalLibraryGuestService {
       this.checkProof(link, proof);
     }
     const reader = String(actor.userId);
+    if (isNfsSourceIdentity(target.sourceIdentity))
+      throw new NotFoundException();
     this.libraries.checkSource(target.sourceIdentity);
     const allowed = decideGuestLibraryAccess(
       {
@@ -454,6 +467,7 @@ export class ExternalLibraryGuestService {
     );
     if (
       !link ||
+      isNfsSourceIdentity(link.source_identity) ||
       !(await this.registry.isActive(link.token_hash.toString("hex")))
     )
       throw new NotFoundException();

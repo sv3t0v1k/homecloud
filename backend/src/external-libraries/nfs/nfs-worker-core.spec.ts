@@ -72,6 +72,18 @@ function fixture() {
       reads.push(fd);
       return bodies[fd].subarray(offset, offset + length);
     },
+    *entries(fd) {
+      if (fd === 100) {
+        yield {
+          name: Buffer.from(".homecloud-nfs-source"),
+          kind: "file" as const,
+        };
+        yield { name: Buffer.from("folder"), kind: "directory" as const };
+        yield { name: Buffer.from("symlink"), kind: "unsupported" as const };
+      } else if (fd === 102) {
+        yield { name: Buffer.from("file"), kind: "file" as const };
+      } else throw new Error("not a directory");
+    },
     close: (fd) => {
       closes.push(fd);
     },
@@ -147,6 +159,102 @@ describe("NFS worker source and bounded read authority (no DB/API)", () => {
       ],
     });
     expect(f.reads).not.toContain(103);
+  });
+  it("enumerates only verified children, omitting authority marker and unsupported entries", () => {
+    const f = fixture();
+    const inspected = executeNfsWorkerRequest(
+      { ...base, op: "inspect", parts: ["folder"], kind: "directory" },
+      f.io,
+    );
+    if (inspected.op !== "inspect") throw new Error("unexpected result");
+    const root = executeNfsWorkerRequest(
+      {
+        ...base,
+        op: "list",
+        parts: [],
+        expectedIdentity: inspected.ancestors[0],
+        expectedAncestors: [],
+        offset: 0,
+        directoryVersion: null,
+      },
+      f.io,
+    );
+    expect(root).toMatchObject({
+      op: "list",
+      identity: inspected.ancestors[0],
+      ancestors: [],
+      nextOffset: null,
+      entries: [
+        {
+          name: "folder",
+          kind: "directory",
+          identity: inspected.identity,
+          size: null,
+        },
+      ],
+    });
+    const children = executeNfsWorkerRequest(
+      {
+        ...base,
+        op: "list",
+        parts: ["folder"],
+        expectedIdentity: inspected.identity,
+        expectedAncestors: inspected.ancestors,
+        offset: 0,
+        directoryVersion: null,
+      },
+      f.io,
+    );
+    expect(children).toMatchObject({
+      op: "list",
+      entries: [{ name: "file", kind: "file", size: "8" }],
+    });
+    expect(f.reads.every((fd) => fd === 101)).toBe(true);
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "list",
+          parts: ["folder"],
+          expectedIdentity: inspected.identity,
+          expectedAncestors: ["nfs-node-v1:" + "f".repeat(64)],
+          offset: 0,
+          directoryVersion: null,
+        },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+  });
+  it("rejects a listing across observed directory mutation and refuses a mismatched continuation", () => {
+    const f = fixture();
+    const inspected = executeNfsWorkerRequest(
+      { ...base, op: "inspect", parts: ["folder"], kind: "directory" },
+      f.io,
+    );
+    if (inspected.op !== "inspect") throw new Error("unexpected result");
+    const list = {
+      ...base,
+      op: "list",
+      parts: ["folder"],
+      expectedIdentity: inspected.identity,
+      expectedAncestors: inspected.ancestors,
+      offset: 0,
+      directoryVersion: null,
+    };
+    expect(() =>
+      executeNfsWorkerRequest(
+        { ...list, offset: 256, directoryVersion: "f".repeat(64) },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+    const entries = f.io.entries;
+    f.io.entries = function* (fd) {
+      yield* entries(fd);
+      f.records[102] = { ...f.records[102], mtime: "7:1" };
+    };
+    expect(() => executeNfsWorkerRequest(list, f.io)).toThrow(
+      /NFS source unavailable/i,
+    );
   });
   it("reads one bounded exact range only after matching file and all ancestor identities", () => {
     const f = fixture();
@@ -335,6 +443,70 @@ describe("NFS worker source and bounded read authority (no DB/API)", () => {
           expectedAncestors: [ancestor],
           offset: 0,
           length: 13,
+        },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+    expect(f.reads).not.toContain(105);
+  });
+  it("discards a listing if the root becomes hidden during enumeration", () => {
+    const f = fixture(),
+      source = parseNfsReadOnlyProfile(profile);
+    const rootId = deriveNfsNodeIdentity(source.identity, f.records[100]);
+    const old = f.io.entries;
+    f.records[200] = {
+      ...f.records[100],
+      mountId: "99",
+      devMajor: "8",
+      devMinor: "2",
+      handleSha256: digest("shadow"),
+    };
+    let hidden = false;
+    f.io.openRoot = () => (hidden ? 200 : 100);
+    f.io.entries = function* (fd) {
+      yield* old(fd);
+      hidden = true;
+    };
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "list",
+          parts: [],
+          expectedIdentity: rootId,
+          expectedAncestors: [],
+          offset: 0,
+          directoryVersion: null,
+        },
+        f.io,
+      ),
+    ).toThrow(/NFS source unavailable/i);
+  });
+  it("never indexes an ordinary alias with the verified marker FH, even single-linked", () => {
+    const f = fixture(),
+      source = parseNfsReadOnlyProfile(profile);
+    const rootId = deriveNfsNodeIdentity(source.identity, f.records[100]);
+    f.records[105] = { ...f.records[101], nlink: 1 };
+    const old = f.io.entries,
+      open = f.io.openEntry;
+    f.io.entries = function* (fd) {
+      yield* old(fd);
+      yield { name: Buffer.from("alias"), kind: "file" };
+    };
+    f.io.openEntry = (parent, key, directory) =>
+      parent === 100 && key === "alias" && !directory
+        ? 105
+        : open(parent, key, directory);
+    expect(() =>
+      executeNfsWorkerRequest(
+        {
+          ...base,
+          op: "list",
+          parts: [],
+          expectedIdentity: rootId,
+          expectedAncestors: [],
+          offset: 0,
+          directoryVersion: null,
         },
         f.io,
       ),

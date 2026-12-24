@@ -32,6 +32,7 @@
 .library-mount .file-name { display: flex; align-items: center; max-width: none; text-decoration: none; }
 .library-mount__name, .library-mount small { color: var(--text-secondary); overflow-wrap: anywhere; }
 .library-mount small { text-align: right; }
+.library-mount .library-mount__mode { display: block; text-align: left; color: var(--text-muted); }
 .library-directory__hint { color: var(--text-muted); margin: var(--space-1) 0 0; font-size: 13px; }
 .library-directory .files-page-header .page-heading { min-width: 0; overflow-wrap: anywhere; }
 .library-directory .breadcrumbs li { max-width: 100%; min-width: 0; }
