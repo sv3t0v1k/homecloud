@@ -478,6 +478,7 @@ def begin(snapshot, state, lock, operation_fd, token, *, drain_handoff=None):
     require(
         missing(state / RECEIPT)
         and missing(state / storage.MAINTENANCE_MARKER)
+        and missing(state / "site-edge.pending.json")
         and not list(state.glob("restore-migration.*")),
         "Existing maintenance requires operator review",
     )

@@ -877,6 +877,16 @@ class ReleaseBackupLifecycleTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.events, [])
 
+    def test_release_backup_refuses_foreign_site_edge_intent_before_writer_stop(self):
+        pending = self.state / "site-edge.pending.json"
+        pending.symlink_to(self.state / "missing")
+        with self.assertRaisesRegex(storage.StorageError, "Unfinished site edge enrollment"):
+            with storage.release_backup_window():
+                self.fail("Backup was admitted")
+        self.assertTrue(pending.is_symlink())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.events, [])
+
     def test_release_backup_refuses_updater_journal(self):
         root = storage.RELEASE_UPDATER_ROOT
         status = root / "status"

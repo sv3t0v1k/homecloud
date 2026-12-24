@@ -1,8 +1,10 @@
 """Read-only qualification for first standalone edge enrollment after upgrade."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import runpy
 import sys
 from pathlib import Path
@@ -138,6 +140,126 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         self.assertFalse((directory/MANIFEST).exists())
         self.assertFalse(list(directory.iterdir()))
         self.assertTrue(worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof).is_dir())
+
+    def test_durable_intent_is_published_while_exact_drain_lease_is_held(self):
+        root, _, proof = self.setup_materialization()
+        (root/'maintenance').mkdir(mode=0o711)
+        events = []
+        marker = root/'maintenance'/'site-edge.pending.json'
+        self.stack.enter_context(mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value={'mode':'on'}))
+        self.stack.enter_context(mock.patch.object(worker, 'bind_ssd_drain_session', return_value=('factory','runtime')))
+        @contextmanager
+        def drain(factory, runtime):
+            self.assertEqual((factory,runtime),('factory','runtime'))
+            events.append('lease')
+            def confirm(): events.append('idle')
+            try:
+                yield confirm
+            finally:
+                # At lease release the new backend marker must be durable.
+                self.assertTrue(marker.exists())
+                events.append('release')
+        self.stack.enter_context(mock.patch.object(worker, 'ssd_update_drain', side_effect=drain))
+        write = worker.write_private_file
+        def observe(path, payload, *args, **kwargs):
+            if path == marker: events.append('publish')
+            return write(path,payload,*args,**kwargs)
+        self.stack.enter_context(mock.patch.object(worker, 'write_private_file', side_effect=observe))
+        receipt = worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+        self.assertEqual(events, ['lease','idle','publish','idle','release'])
+        self.assertEqual(receipt['phase'],'ADMISSION_CLOSED')
+        self.assertEqual(receipt['enrollment'],proof)
+        self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(worker.Refusal):
+            worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+        self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
+
+    def test_drain_refusal_does_not_publish_but_postpublication_failure_retains_fence(self):
+        root, _, proof = self.setup_materialization()
+        (root/'maintenance').mkdir(mode=0o711)
+        marker = root/'maintenance'/'site-edge.pending.json'
+        self.stack.enter_context(mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value={'mode':'off'}))
+        binder = self.stack.enter_context(mock.patch.object(worker, 'bind_ssd_drain_session', return_value=('factory','runtime')))
+        @contextmanager
+        def busy(*_args):
+            raise worker.SSDUpdateDrainBusy('busy')
+            yield  # pragma: no cover
+        with mock.patch.object(worker, 'ssd_update_drain', side_effect=busy), self.assertRaises(worker.SSDUpdateDrainBusy):
+            worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+        self.assertFalse(marker.exists())
+        self.assertTrue(binder.call_args.kwargs['site_edge'])
+        @contextmanager
+        def interrupted(*_args):
+            confirm=mock.Mock(side_effect=[None,worker.Refusal('lost exact drain evidence')])
+            yield confirm
+        with mock.patch.object(worker, 'ssd_update_drain', side_effect=interrupted), self.assertRaises(worker.Refusal):
+            worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+        self.assertTrue(marker.exists())
+        self.assertEqual(worker.read_site_edge_enrollment_intent()['phase'],'ADMISSION_CLOSED')
+
+    def test_foreign_worker_operations_block_on_even_broken_edge_marker(self):
+        root = None
+        if root is None:
+            self.stack=ExitStack();self.addCleanup(self.stack.close)
+            root=Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        state=root/'maintenance';state.mkdir();state.chmod(0o711)
+        self.stack.enter_context(mock.patch.object(worker,'CONFIG_PATH',root/'update-worker.json'))
+        self.stack.enter_context(mock.patch.object(worker,'ROOT_UID',__import__('os').getuid()))
+        self.stack.enter_context(mock.patch.object(worker,'ROOT_GID',__import__('os').getgid()))
+        self.stack.enter_context(mock.patch.object(worker,'verify_deployment_parents'))
+        worker.assert_no_foreign_operation()
+        marker=state/'site-edge.pending.json';marker.symlink_to(state/'absent')
+        with self.assertRaises(worker.Refusal): worker.assert_no_foreign_operation()
+
+    @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_DRAIN_FIXTURE'),
+                         'explicit disposable PostgreSQL fixture required')
+    def test_real_postgres_exclusive_drain_spans_durable_admission_intent(self):
+        # Never connect to a caller's database by URL; only our explicitly
+        # labelled, no-network disposable fixture container is eligible.
+        fixture = os.environ['HOMECLOUD_SITE_EDGE_DRAIN_FIXTURE']
+        self.assertRegex(fixture,r'^hc-site-edge-fixture-[0-9a-f]{12}$')
+        inspect = json.loads(subprocess.check_output(['docker','container','inspect',fixture],timeout=10))[0]
+        self.assertEqual(inspect['Name'],'/'+fixture)
+        self.assertEqual(inspect['Config']['Labels'].get('io.homecloud.test-fixture'),'site-edge-drain')
+        self.assertEqual(inspect['Config']['Image'],
+            'ghcr.io/sv3t0v1k/homecloud-sec02c-postgres@sha256:a1a9941e37135c7fd3d0862607713967b1fe83ed7b50d36817935054d2d19b59')
+        self.assertEqual(inspect['HostConfig']['NetworkMode'],'none')
+        self.assertFalse(inspect['HostConfig']['PortBindings'])
+        self.assertTrue(all(mount.get('Type') == 'volume' for mount in inspect['Mounts']))
+        argv=['docker','exec','-i',fixture,'psql','-X','-Atqw','-v','ON_ERROR_STOP=1',
+              '-U','postgres','-d','hc_site_edge_fixture']
+        def sql(statement):
+            output=subprocess.check_output([*argv,'-c',statement],timeout=15)
+            return output.decode().strip()
+        sql('CREATE TABLE public.upload_sessions(status text); '
+            'CREATE TABLE public.ssd_finalization_operations(state text,"cleanupState" text); '
+            'CREATE TABLE public.file_copy_operations(state text); '
+            'CREATE TABLE public.external_library_uploads(state text);')
+        root,_,proof=self.setup_materialization(); (root/'maintenance').mkdir(mode=0o711)
+        marker=root/'maintenance'/'site-edge.pending.json'
+        self.stack.enter_context(mock.patch.object(worker,'read_upload_lifecycle_contract',return_value={'mode':'on'}))
+        self.stack.enter_context(mock.patch.object(worker,'bind_ssd_drain_session',return_value=(
+            lambda deadline:worker.SSDDrainPostgresSession(argv,os.environ.copy(),deadline,external=True),lambda:None)))
+        original=worker.ssd_update_drain
+        with mock.patch.object(worker,'ssd_update_drain',side_effect=lambda factory,confirm: original(factory,confirm,timeout=3)):
+            sql("INSERT INTO public.upload_sessions VALUES ('pending')")
+            with self.assertRaises(worker.SSDUpdateDrainBusy):
+                worker.begin_site_edge_enrollment_intent(CONFIG,object(),(3,4),proof)
+        self.assertFalse(marker.exists())
+        sql('DELETE FROM public.upload_sessions')
+        key=worker.SSD_UPDATE_ADMISSION_LOCK_KEY
+        write=worker.write_private_file
+        observed=[]
+        def publish(path,payload,*args,**kwargs):
+            if path == marker:
+                observed.append(sql(f'SELECT pg_try_advisory_lock_shared({key}::bigint)'))
+            return write(path,payload,*args,**kwargs)
+        with mock.patch.object(worker,'write_private_file',side_effect=publish):
+            receipt=worker.begin_site_edge_enrollment_intent(CONFIG,object(),(3,4),proof)
+        self.assertEqual(observed,['f'])
+        self.assertEqual(sql(f'SELECT pg_try_advisory_lock_shared({key}::bigint)'),'t')
+        self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
 
     def test_test_bundle_uses_its_signed_artifact_not_release_fallback(self):
         lock = release_lock(); lock['format'] = 'homecloud-test-bundle-v1'

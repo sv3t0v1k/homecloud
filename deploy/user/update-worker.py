@@ -574,6 +574,7 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False):
         'restore.pending.json',
         'replacement.pending.json',
         'postgres-transition.pending.json',
+        'site-edge.pending.json',
     }
 
     for name in os.listdir(root):
@@ -8648,9 +8649,14 @@ class SSDDrainPostgresSession:
             self.process.stdout.close()
 
 
-def bind_ssd_drain_session(config, deps, installed, project, upload):
-    """Provide one exact installed PostgreSQL target, not update admission."""
-    require(type(upload) is dict and upload.get('mode') == 'on',
+def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edge=False):
+    """Provide one exact installed PostgreSQL target, not update admission.
+
+    Site-edge enrollment explicitly reuses the same shared upload admission lock
+    on current qualified OFF/ON runtimes; existing SSD-only callers stay ON.
+    """
+    require(type(site_edge) is bool and type(upload) is dict and
+            (upload.get('mode') == 'on' or (site_edge and upload.get('mode') == 'off')),
             'SSD drain requires the qualified ON runtime')
 
     def inspect_runtime():
@@ -10366,11 +10372,19 @@ def verify_site_edge_legacy_bindings(expected, configured, live):
             'site edge legacy container port ownership differs')
 
 
+SITE_EDGE_PENDING_NAME = 'site-edge.pending.json'
+
+
+def site_edge_pending_path():
+    return CONFIG_PATH.parent / 'maintenance' / SITE_EDGE_PENDING_NAME
+
+
 def require_site_edge_enrollment_idle():
     assert_no_foreign_operation()
     require(not journal_exists() and not any(os.path.lexists(path) for path in (
         checkpoint_intent(), BASE_DIR / 'status' / 'current.json',
         BASE_DIR / 'status' / 'archiving.json', BASE_DIR / 'inbox' / 'request.json',
+        site_edge_pending_path(),
     )), 'site edge enrollment requires archived idle generation')
 
 
@@ -10433,6 +10447,100 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
             'legacy_ingress': {'container_id': container_id, 'image_ref': reference,
                                'image_id': container['image_id'], 'config_hash': container['config_hash'],
                                'bindings': expected}}
+
+
+def validate_site_edge_intent(receipt):
+    require(type(receipt) is dict and set(receipt) == {'format','operation','phase','enrollment'}
+            and receipt['format'] == 'homecloud-site-edge-intent-v1'
+            and type(receipt['operation']) is str
+            and re.fullmatch(r'[0-9a-f]{32}', receipt['operation'])
+            and receipt['phase'] == 'ADMISSION_CLOSED', 'invalid site edge enrollment intent')
+    proof = receipt['enrollment']
+    require(type(proof) is dict and set(proof) == {
+        'format','manifest_sha256','runtime_sha256','project','assets','legacy_ingress'}
+        and proof['format'] == 'homecloud-site-edge-enrollment-proof-v1'
+        and all(type(proof[k]) is str and HASH.fullmatch(proof[k])
+                for k in ('manifest_sha256','runtime_sha256'))
+        and type(proof['project']) is str and re.fullmatch(r'[a-z][a-z0-9-]{1,30}', proof['project']),
+        'invalid site edge enrollment proof')
+    require(type(proof['assets']) is dict and set(proof['assets']) == set(SITE_EDGE_ENROLLMENT_ASSETS)
+            and all(type(value) is str and HASH.fullmatch(value) for value in proof['assets'].values()),
+            'invalid site edge enrollment asset binding')
+    legacy = proof['legacy_ingress']
+    require(type(legacy) is dict and set(legacy) == {
+        'container_id','image_ref','image_id','config_hash','bindings'}
+        and all(type(legacy[k]) is str and HASH.fullmatch(legacy[k])
+                for k in ('container_id','config_hash'))
+        and type(legacy['image_id']) is str and DIGEST.fullmatch(legacy['image_id'])
+        and type(legacy['image_ref']) is str
+        and legacy['image_ref'].startswith(SITE_EDGE_INGRESS_REPOSITORY + '@')
+        and DIGEST.fullmatch(legacy['image_ref'].rsplit('@',1)[1]),
+        'invalid site edge enrollment ingress binding')
+    bindings = legacy['bindings']
+    require(type(bindings) is dict and set(bindings) == {'80/tcp','443/tcp'}, 'invalid site edge port binding')
+    hosts, ports = set(), set()
+    for items in bindings.values():
+        require(type(items) is list and len(items) == 1 and type(items[0]) is dict
+                and set(items[0]) == {'HostIp','HostPort'}, 'invalid site edge port binding')
+        host, port = items[0]['HostIp'], items[0]['HostPort']
+        try:
+            require(type(host) is str and str(ipaddress.IPv4Address(host)) == host,
+                    'invalid site edge port bind address')
+        except (ValueError,TypeError) as error:
+            raise Refusal('invalid site edge port bind address') from error
+        require(type(port) is str and re.fullmatch(r'[1-9][0-9]{0,4}',port)
+                and 1 <= int(port) <= 65535,'invalid site edge bound port')
+        hosts.add(host); ports.add(port)
+    require(len(hosts) == 1 and len(ports) == 2, 'invalid site edge endpoint pair')
+    return receipt
+
+
+def read_site_edge_enrollment_intent():
+    path = site_edge_pending_path()
+    verify_deployment_parents(path)
+    raw = read_upload_config_bytes(path, 0o600, 16384)
+    try:
+        receipt = json.loads(raw, object_pairs_hook=unique_upload_json)
+    except (ValueError,TypeError) as error:
+        raise Refusal('invalid site edge enrollment intent') from error
+    require(raw == (canonical(receipt) + '\n').encode(), 'noncanonical site edge enrollment intent')
+    return validate_site_edge_intent(receipt)
+
+
+def begin_site_edge_enrollment_intent(config, deps, lock_fds, proof):
+    """Publish the durable upload-admission fence BEFORE any port operation.
+
+    No Docker create/stop/action is performed here. The exact existing shared
+    PostgreSQL admission lease spans the idle proof, publication and recheck.
+    Only the future enrollment/rollback controller may consume this intent.
+    If authority is lost after publication the fence stays closed, including
+    after process death. It is not the ordinary backend startup inhibitor.
+    """
+    require(qualify_site_edge_enrollment_after_update(config, deps, lock_fds) == proof,
+            'site edge legacy proof changed before enrollment')
+    materialize_site_edge_capsule(config, deps, lock_fds, proof)
+    installed, signed_bytes = read_installed_lock()
+    require(installed.get('manifest_sha256') == proof['manifest_sha256'],
+            'site edge enrollment installed generation changed')
+    upload = read_upload_lifecycle_contract(config, installed)
+    factory, confirm_runtime = bind_ssd_drain_session(config, deps, installed,
+        proof['project'], upload, site_edge=True)
+    with ssd_update_drain(factory, confirm_runtime) as confirm_handoff:
+        confirm_handoff()
+        verify_ssd_rollback_locks(lock_fds)
+        require_site_edge_enrollment_idle()
+        require(read_installed_lock() == (installed, signed_bytes), 'site edge enrollment generation changed')
+        path = site_edge_pending_path()
+        receipt = validate_site_edge_intent({'format':'homecloud-site-edge-intent-v1',
+            'operation':os.urandom(16).hex(), 'phase':'ADMISSION_CLOSED', 'enrollment':proof})
+        # Same root operation locks as every supported backup/restore/update.
+        # Atomic replace of a previously absent known marker, fsynced by this
+        # existing writer. If anything after publication fails, never unlink it.
+        require(not os.path.lexists(path), 'site edge enrollment intent already exists')
+        write_private_file(path, (canonical(receipt) + '\n').encode(), 0o600, gid=ROOT_GID)
+        require(read_site_edge_enrollment_intent() == receipt, 'site edge enrollment intent changed')
+        confirm_handoff()
+        return receipt
 
 def receipt_archive_name(receipt):
     identity = receipt['manifestSha256']
@@ -12824,7 +12932,7 @@ def acquire_replacement_marker(marker, claimant, operation):
 
 def check_replacement_foreign_state(directory):
     replacement_private_dir(directory, 0o711)
-    require(not any(name in ('restore.pending.json', 'postgres-transition.pending.json')
+    require(not any(name in ('restore.pending.json', 'postgres-transition.pending.json', 'site-edge.pending.json')
                     or name.startswith('restore-migration.') for name in os.listdir(directory))
             and not journal_exists() and not os.path.lexists(checkpoint_intent())
             and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json')

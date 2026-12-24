@@ -1639,7 +1639,7 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_roo
 
 def assert_no_restore_in_progress(state):
     backup_require(
-        not any(name in ("restore.pending.json", "replacement.pending.json") or name.startswith("restore-migration.")
+        not any(name in ("restore.pending.json", "replacement.pending.json", "site-edge.pending.json") or name.startswith("restore-migration.")
                 for name in os.listdir(state)),
         "Unfinished restore prevents backup capture",
     )
@@ -2040,6 +2040,14 @@ def assert_no_release_foreign_transaction():
     including malformed filesystem objects, blocks admission.
     """
     qualified_state_path(RELEASE_MAINTENANCE_ROOT)
+
+    edge = RELEASE_MAINTENANCE_ROOT / "site-edge.pending.json"
+    try:
+        edge.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise StorageError("Unfinished site edge enrollment requires operator review")
 
     transition = (
         RELEASE_MAINTENANCE_ROOT

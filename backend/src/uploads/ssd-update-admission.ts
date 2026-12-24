@@ -17,15 +17,18 @@ export async function liveMaintenanceInhibit(): Promise<boolean> {
   const state = await fs.lstat(MAINTENANCE_ROOT);
   if (!state.isDirectory() || state.uid !== 0 || state.gid !== 0 ||
       (state.mode & 0o7777) !== 0o711) throw new Error("invalid maintenance directory");
-  try {
-    await fs.lstat(MAINTENANCE_ROOT + "/maintenance.inhibit");
-    // All entries, including unexpected file types or dangling symlinks,
-    // refuse new uploads. This never obstructs an existing session.
-    return true;
-  } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return false;
-    throw error;
+  for (const name of ["maintenance.inhibit", "site-edge.pending.json"]) {
+    try {
+      await fs.lstat(MAINTENANCE_ROOT + "/" + name);
+      // All entries, including unexpected file types or dangling symlinks,
+      // refuse new uploads. A site-edge enrollment intent inhibits admission
+      // but does not prevent the existing backend from starting for recovery.
+      return true;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
   }
+  return false;
 }
 
 /** Always read in a fresh statement after taking the shared admission lock.
