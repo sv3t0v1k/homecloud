@@ -1,8 +1,9 @@
 """Read-only qualification for first standalone edge enrollment after upgrade."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import hashlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -673,6 +674,75 @@ networks:
             worker.archive(deps)
             reconcile.assert_called_once_with(self.config,deps,(3,4))
             self.mocks['assert_no_foreign_operation'].assert_not_called()
+
+    def test_archive_discovery_survives_read_only_first_enrollment_refusal(self):
+        root,_,_=self.setup_materialization();deps=worker.Deps()
+        worker.installed_lock_path().write_bytes(b'fixture installed lock')
+        self.lock['source_files'].update({p:'a'*64 for p in worker.UPGRADE_PATHS})
+        self.mocks['observe_site_edge_ingress_identity'].side_effect=worker.Refusal('fixture signed ingress unavailable')
+        upload=self.runtime_proof['upload'];candidate={
+            'tag':'test-'+'4'*40,'commit':'4'*40,'manifest_sha256':'5'*64,
+            'images':{'backend':{'digest':'sha256:'+'6'*64},'frontend':{'digest':'sha256:'+'7'*64}}}
+        entry={'tag':candidate['tag'],'manifestSha256':candidate['manifest_sha256']}
+        # Real archive + reconciliation + discovery receipt write, with only
+        # external Docker, signed-catalogue and metadata-stage I/O represented
+        # by the existing isolated source fixture. No application deployment.
+        with mock.patch.multiple(worker,
+                load_config=mock.Mock(return_value=self.config),
+                signed_ssd_lifecycle_channel=mock.Mock(return_value='test'),
+                active_channel=mock.Mock(return_value='test'),
+                check_ssd_setup=mock.Mock(return_value=True),
+                acquire_operation_locks=mock.Mock(return_value=(3,4)),release_operation_locks=mock.Mock(),
+                require_qualified_ssd_update_source=mock.Mock(return_value=upload),
+                retry_ssd_retention_cleanup=mock.Mock(),check_deployment_compatibility=mock.Mock(),
+                load_signed_module=mock.Mock(return_value={}),check_applied_history=mock.Mock(),
+                load_release_catalog=mock.Mock(return_value={'expiresAt':int(deps.now().timestamp())+300}),
+                highest_release=mock.Mock(return_value=entry),
+                stage_release=mock.Mock(return_value=(candidate,b'fixture',root,self.config,{},[])),
+                begin_site_edge_enrollment_intent=mock.Mock(),qualify_staged_images=mock.Mock(),compose=mock.Mock()), \
+                mock.patch.object(worker.os,'geteuid',return_value=0),redirect_stderr(io.StringIO()) as warnings:
+            worker.main(['archive'],deps=deps)
+            self.assertIn('SITE_EDGE_ENROLLMENT_DEFERRED',warnings.getvalue())
+            worker.begin_site_edge_enrollment_intent.assert_not_called()
+            worker.stage_release.assert_called_once()
+            self.assertEqual(worker.stage_release.call_args.kwargs,{'discovery':True,'qualified_ssd_source':upload})
+            worker.qualify_staged_images.assert_not_called();worker.compose.assert_not_called()
+        receipt=json.loads((worker.BASE_DIR/'status'/'release-candidate.json').read_bytes())
+        self.assertEqual(receipt['status'],'available')
+        self.assertEqual(receipt['installedManifestSha256'],MANIFEST)
+        self.assertEqual(receipt['available']['manifestSha256'],'5'*64)
+        self.assertFalse(os.path.lexists(worker.site_edge_pending_path()))
+        self.assertFalse(os.path.lexists(worker.site_edge_active_path()))
+
+    def test_read_only_enrollment_deferral_never_masks_new_pending_or_active_authority(self):
+        root,_,_=self.setup_materialization();worker.installed_lock_path().write_bytes(b'fixture')
+        for path in (worker.site_edge_pending_path(),worker.site_edge_active_path()):
+            path.parent.mkdir(exist_ok=True)
+            def failed(*args):
+                path.symlink_to(root/'absent')  # Broken marker is still authority.
+                raise worker.Refusal('fixture ambiguous ownership')
+            try:
+                with mock.patch.object(worker,'qualify_site_edge_enrollment_after_update',side_effect=failed), \
+                        mock.patch.object(worker,'begin_site_edge_enrollment_intent') as begin,redirect_stderr(io.StringIO()) as warnings:
+                    with self.assertRaisesRegex(worker.Refusal,'ambiguous ownership'):
+                        worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+                    begin.assert_not_called();self.assertNotIn('SITE_EDGE_ENROLLMENT_DEFERRED',warnings.getvalue())
+                self.assertTrue(os.path.lexists(path))
+            finally:
+                path.unlink()
+
+    def test_enrollment_intent_publication_refusal_remains_fail_closed(self):
+        root,_,_=self.setup_materialization();worker.installed_lock_path().write_bytes(b'fixture')
+        pending=worker.site_edge_pending_path();pending.parent.mkdir()
+        def interrupted(*args):
+            pending.symlink_to(root/'absent')
+            raise OSError('fixture intent may be durable')
+        with mock.patch.object(worker,'begin_site_edge_enrollment_intent',side_effect=interrupted), \
+                redirect_stderr(io.StringIO()) as warnings:
+            with self.assertRaisesRegex(OSError,'intent may be durable'):
+                worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+            self.assertNotIn('SITE_EDGE_ENROLLMENT_DEFERRED',warnings.getvalue())
+        self.assertTrue(os.path.lexists(pending))
 
     def test_archive_reconciliation_promotes_only_private_ready_and_opens_after_retirement(self):
         _,intent,ops=self.active_fixture()

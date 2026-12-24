@@ -12224,7 +12224,17 @@ def reconcile_site_edge_after_archive(config,deps,lock_fds):
         # All qualification and drain occur while the original public ingress
         # is still healthy. Existing active uploads may postpone enrollment;
         # the ordinary archive timer retries without disrupting those uploads.
-        proof=qualify_site_edge_enrollment_after_update(config,deps,lock_fds)
+        try:
+            proof=qualify_site_edge_enrollment_after_update(config,deps,lock_fds)
+        except (Refusal,OSError,subprocess.SubprocessError):
+            # This qualification is read-only and precedes durable ownership.
+            # Keep the working legacy ingress and allow the ordinary archive
+            # timer to refresh the independently verified signed candidate.
+            # Once either authority exists, even as a broken symlink, exact
+            # reconciliation must succeed instead of deferring the failure.
+            if any(os.path.lexists(path) for path in (site_edge_pending_path(),site_edge_active_path())):raise
+            print('SITE_EDGE_ENROLLMENT_DEFERRED',file=sys.stderr)
+            return False
         begin_site_edge_enrollment_intent(config,deps,lock_fds,proof)
     operations=SignedSiteEdgeHandoff(config,deps,lock_fds)
     result=drive_site_edge_enrollment(config,deps,lock_fds,operations)
