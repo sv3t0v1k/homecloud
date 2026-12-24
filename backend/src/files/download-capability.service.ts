@@ -45,8 +45,24 @@ export class DownloadCapabilityService {
       familySyntax.test(login.authFamilyId) &&
       isSessionVersion(login.sessionVersion),
     );
+    if (login?.authFamilyId !== undefined && !bound) throw unavailable();
     const token = randomBytes(32).toString("hex");
     await this.dataSource.transaction(async (manager) => {
+      if (bound) {
+        // Отзыв сессии берёт владельца FOR UPDATE. Сначала ждём этой строки,
+        // затем в новом снимке READ COMMITTED проверяем семейство до *любого* DELETE.
+        const owner = await manager.query(
+          "SELECT id FROM users WHERE id=$1 FOR SHARE",
+          [userId],
+        );
+        if (owner.length !== 1) throw unavailable();
+        await this.assertLiveFamily(
+          manager,
+          userId,
+          login!.authFamilyId!,
+          login!.sessionVersion!,
+        );
+      }
       await manager.query("SELECT pg_advisory_xact_lock(1746825140)");
       await manager.query(
         'DELETE FROM download_capabilities WHERE "expiresAt" <= NOW()',
@@ -187,16 +203,13 @@ export class DownloadCapabilityService {
     mode: "head" | "begin" | "spend" | "resume",
   ): Promise<string | undefined> {
     const { userId, authFamilyId, sessionVersion } = grant;
-    if (authFamilyId) {
-      const current = await manager.query(
-        `SELECT 1 FROM users u WHERE u.id = $1
-        AND u."isActive" AND u."sessionVersion" = $3 AND EXISTS (
-          SELECT 1 FROM refresh_tokens r WHERE r.user_id = u.id AND r."authFamilyId" = $2
-          AND NOT r.revoked AND r.expires_at > clock_timestamp())`,
-        [userId, authFamilyId, sessionVersion],
+    if (authFamilyId)
+      await this.assertLiveFamily(
+        manager,
+        userId,
+        authFamilyId,
+        sessionVersion,
       );
-      if (current.length !== 1) throw unavailable();
-    }
     const resume = mode === "resume";
     const args: (string | number)[] = [
       resume ? resumeHash(token) : hash(token),
@@ -222,5 +235,20 @@ export class DownloadCapabilityService {
     if ((Array.isArray(raw[0]) ? raw[0] : raw).length !== 1)
       throw unavailable();
     return next;
+  }
+
+  private async assertLiveFamily(
+    manager: EntityManager,
+    userId: number,
+    family: string,
+    version: string | null,
+  ): Promise<void> {
+    const current = await manager.query(
+      `SELECT 1 FROM users u WHERE u.id = $1 AND u."isActive" AND u."sessionVersion"=$3 AND EXISTS (
+        SELECT 1 FROM refresh_tokens r WHERE r.user_id=u.id AND r."authFamilyId"=$2
+        AND NOT r.revoked AND r.expires_at > clock_timestamp())`,
+      [userId, family, version],
+    );
+    if (current.length !== 1) throw unavailable();
   }
 }

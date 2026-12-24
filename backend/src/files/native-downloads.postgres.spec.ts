@@ -290,6 +290,19 @@ describeDatabase(
       await prepare();
       await fetchRange(cookie,"bytes=3-",tag).expect(404);
     });
+    it("preserves an existing continuation when a revoked or stale login prepares the same file", async () => {
+      const { cookie, tag } = await beginResumable();
+      const revoked = randomUUID();
+      await db.query("INSERT INTO refresh_tokens VALUES (1,$1,true,now()+interval '1 hour')", [revoked]);
+      for (const login of [
+        { authFamilyId: revoked, sessionVersion: "1" },
+        { authFamilyId: family, sessionVersion: "2" },
+        { authFamilyId: "invalid", sessionVersion: "1" },
+      ]) {
+        await expect(service.issue(1, 7, login)).rejects.toBeInstanceOf(NotFoundException);
+        await fetchRange(cookie, "bytes=3-", tag).expect(206);
+      }
+    });
     it("discards scoped authorizations on downgrade and does not restore them on replay", async () => {
       await beginResumable();
       const runner = db.createQueryRunner(); await runner.connect(); await runner.startTransaction();
