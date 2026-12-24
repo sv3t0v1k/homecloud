@@ -331,7 +331,9 @@ def storage_command(snapshot, mode, image, command, options=()):
         if mode == 'ro':
             spec += ',readonly'
         mount = ['--mount', spec]
-    return [*docker_command(), 'run', '--rm', '--network', 'none', '--pull=never', *options, *mount, image_id, *command]
+    # Helpers stream archive/data bytes to the caller; persisting the same
+    # stdout as JSON logs can fill the host filesystem before capture completes.
+    return [*docker_command(), 'run', '--rm', '--network', 'none', '--pull=never', '--log-driver=none', *options, *mount, image_id, *command]
 
 
 
