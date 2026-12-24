@@ -108,45 +108,54 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         source = Path(__file__).resolve().parents[2]
         assets = {name:(source/name).read_bytes() for name in ASSETS}
         self.lock['source_files'] = {name:hashlib.sha256(payload).hexdigest() for name,payload in assets.items()}
+        # The temporary installed source fixture has the same exact legacy
+        # bytes, but installer-like ownership/modes independent of a Docker
+        # bind/tar preserving the source worktree's desktop UID.
+        installed_root=root/'signed-app'
+        self.config={**CONFIG,'compose_project_dir':str(installed_root)}
         for name in ('deploy/ingress/default.conf.template','deploy/ingress/upgrade.conf'):
-            self.lock['source_files'][name]=hashlib.sha256((source/name).read_bytes()).hexdigest()
+            payload=(source/name).read_bytes()
+            destination=installed_root/name
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            destination.write_bytes(payload);destination.chmod(0o644)
+            self.lock['source_files'][name]=hashlib.sha256(payload).hexdigest()
         proof = self.call()
         return root, assets, proof
 
     def test_atomic_capsule_materialization_is_idempotent_and_exact(self):
         root, assets, proof = self.setup_materialization()
-        destination = worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof)
+        destination = worker.materialize_site_edge_capsule(self.config, object(), (3,4), proof)
         self.assertEqual(destination, root/'site-edge'/'capsules'/MANIFEST)
         self.assertEqual({p.name:p.read_bytes() for p in destination.iterdir()},
                          {Path(name).name:payload for name,payload in assets.items()})
         inode = destination.stat().st_ino
-        self.assertEqual(worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof), destination)
+        self.assertEqual(worker.materialize_site_edge_capsule(self.config, object(), (3,4), proof), destination)
         self.assertEqual(destination.stat().st_ino, inode)
         # A corrupt already-published generation must not be overwritten.
         file = destination/'maintenance.html'; file.write_bytes(b'changed')
         with self.assertRaises(worker.Refusal):
-            worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof)
+            worker.materialize_site_edge_capsule(self.config, object(), (3,4), proof)
         self.assertEqual(file.read_bytes(), b'changed')
 
     def test_no_capsule_on_stale_authority_or_failed_stage_write(self):
         root, _, proof = self.setup_materialization()
         with self.assertRaises(worker.Refusal):
-            worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), {**proof,'manifest_sha256':'5'*64})
+            worker.materialize_site_edge_capsule(self.config, object(), (3,4), {**proof,'manifest_sha256':'5'*64})
         self.assertFalse((root/'site-edge').exists())
         original = worker.write_private_file
         def fail_second(path, payload, *args, **kwargs):
             if path.name == 'maintenance.html': raise OSError('fixture stage interrupted')
             return original(path, payload, *args, **kwargs)
         with mock.patch.object(worker, 'write_private_file', side_effect=fail_second), self.assertRaises(OSError):
-            worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof)
+            worker.materialize_site_edge_capsule(self.config, object(), (3,4), proof)
         directory = root/'site-edge'/'capsules'
         self.assertFalse((directory/MANIFEST).exists())
         self.assertFalse(list(directory.iterdir()))
-        self.assertTrue(worker.materialize_site_edge_capsule(CONFIG, object(), (3,4), proof).is_dir())
+        self.assertTrue(worker.materialize_site_edge_capsule(self.config, object(), (3,4), proof).is_dir())
 
     def test_immutable_profile_derived_from_exact_signed_capsule_and_legacy_template(self):
         root,_,proof=self.setup_materialization()
-        profile,receipt=worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+        profile,receipt=worker.materialize_site_edge_profile(self.config,object(),(3,4),proof)
         self.assertEqual(profile,root/'site-edge'/'profiles'/MANIFEST)
         self.assertEqual(receipt['manifest_sha256'],MANIFEST)
         self.assertEqual(receipt['enrollment'],proof)
@@ -165,24 +174,24 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         self.assertIn(str(root/'site-edge'/'private-socket'),overlay)
         state=root/'site-edge'/'private-socket'
         self.assertEqual(state.stat().st_mode & 0o777, 0o755)
-        self.assertEqual(worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof),(profile,receipt))
+        self.assertEqual(worker.materialize_site_edge_profile(self.config,object(),(3,4),proof),(profile,receipt))
         old=(profile/'outer.conf');old.write_bytes(b'changed')
         with self.assertRaises(worker.Refusal):
-            worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+            worker.materialize_site_edge_profile(self.config,object(),(3,4),proof)
         self.assertEqual(old.read_bytes(),b'changed')
 
     def test_profiles_refuse_tampered_signed_legacy_template_before_publication(self):
         root,_,proof=self.setup_materialization()
         self.lock['source_files']['deploy/ingress/default.conf.template']='0'*64
         with self.assertRaises(worker.Refusal):
-            worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+            worker.materialize_site_edge_profile(self.config,object(),(3,4),proof)
         self.assertFalse((root/'site-edge'/'profiles'/MANIFEST).exists())
 
     @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_COMPOSE_FIXTURE')=='1',
                          'explicit read-only Compose render fixture required')
     def test_real_compose_overlay_removes_only_public_ports_and_replaces_exact_target(self):
         root,_,proof=self.setup_materialization()
-        profile,_=worker.materialize_site_edge_profile(CONFIG,object(),(3,4),proof)
+        profile,_=worker.materialize_site_edge_profile(self.config,object(),(3,4),proof)
         base=root/'fixture.yml'
         base.write_text("""services:
   ingress:
@@ -268,14 +277,14 @@ networks:
             if path == marker: events.append('publish')
             return write(path,payload,*args,**kwargs)
         self.stack.enter_context(mock.patch.object(worker, 'write_private_file', side_effect=observe))
-        receipt = worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+        receipt = worker.begin_site_edge_enrollment_intent(self.config, object(), (3,4), proof)
         self.assertEqual(events, ['lease','idle','publish','idle','release'])
         self.assertEqual(receipt['phase'],'ADMISSION_CLOSED')
         self.assertEqual(receipt['enrollment'],proof)
         self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
         self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(worker.Refusal):
-            worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+            worker.begin_site_edge_enrollment_intent(self.config, object(), (3,4), proof)
         self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
 
     def test_drain_refusal_does_not_publish_but_postpublication_failure_retains_fence(self):
@@ -289,7 +298,7 @@ networks:
             raise worker.SSDUpdateDrainBusy('busy')
             yield  # pragma: no cover
         with mock.patch.object(worker, 'ssd_update_drain', side_effect=busy), self.assertRaises(worker.SSDUpdateDrainBusy):
-            worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+            worker.begin_site_edge_enrollment_intent(self.config, object(), (3,4), proof)
         self.assertFalse(marker.exists())
         self.assertTrue(binder.call_args.kwargs['site_edge'])
         @contextmanager
@@ -297,7 +306,7 @@ networks:
             confirm=mock.Mock(side_effect=[None,worker.Refusal('lost exact drain evidence')])
             yield confirm
         with mock.patch.object(worker, 'ssd_update_drain', side_effect=interrupted), self.assertRaises(worker.Refusal):
-            worker.begin_site_edge_enrollment_intent(CONFIG, object(), (3,4), proof)
+            worker.begin_site_edge_enrollment_intent(self.config, object(), (3,4), proof)
         self.assertTrue(marker.exists())
         self.assertEqual(worker.read_site_edge_enrollment_intent()['phase'],'ADMISSION_CLOSED')
 
@@ -314,6 +323,145 @@ networks:
         worker.assert_no_foreign_operation()
         marker=state/'site-edge.pending.json';marker.symlink_to(state/'absent')
         with self.assertRaises(worker.Refusal): worker.assert_no_foreign_operation()
+
+    def setup_intent(self):
+        root,_,proof=self.setup_materialization();(root/'maintenance').mkdir(mode=0o711)
+        self.stack.enter_context(mock.patch.object(worker,'read_upload_lifecycle_contract',return_value={'mode':'on'}))
+        self.stack.enter_context(mock.patch.object(worker,'bind_ssd_drain_session',return_value=('factory','runtime')))
+        @contextmanager
+        def drained(*_args): yield lambda:None
+        with mock.patch.object(worker,'ssd_update_drain',side_effect=drained):
+            intent=worker.begin_site_edge_enrollment_intent(self.config,object(),(3,4),proof)
+        return root,intent
+
+    def advance(self,intent,phase,**identities):
+        return worker.advance_site_edge_enrollment_intent((3,4),intent,phase,**identities)
+
+    def test_journal_phases_advance_only_in_order_and_bind_observed_container_ids(self):
+        _,intent=self.setup_intent()
+        with self.assertRaises(worker.Refusal): self.advance(intent,'LEGACY_STOPPED')
+        unchanged=worker.read_site_edge_enrollment_intent()
+        self.assertEqual(unchanged,intent)
+        stopped_intent=self.advance(intent,'LEGACY_STOP_INTENT')
+        with self.assertRaises(worker.Refusal): self.advance(intent,'LEGACY_STOP_INTENT') # stale receipt
+        stopped=self.advance(stopped_intent,'LEGACY_STOPPED')
+        create_intent=self.advance(stopped,'EDGE_CREATE_INTENT')
+        with self.assertRaises(worker.Refusal): self.advance(create_intent,'EDGE_CREATED')
+        edge=self.advance(create_intent,'EDGE_CREATED',edge_container='2'*64)
+        started=self.advance(edge,'EDGE_START_INTENT')
+        with self.assertRaises(worker.Refusal): self.advance(started,'EDGE_CLOSED',edge_container='3'*64)
+        closed=self.advance(started,'EDGE_CLOSED')
+        private_intent=self.advance(closed,'PRIVATE_START_INTENT')
+        ready=self.advance(private_intent,'PRIVATE_READY',private_ingress='4'*64)
+        self.assertEqual(ready['edge_container'],'2'*64)
+        self.assertEqual(ready['private_ingress'],'4'*64)
+        self.assertEqual(ready['enrollment'],intent['enrollment'])
+        self.assertEqual(ready['profile_sha256'],intent['profile_sha256'])
+        with self.assertRaises(worker.Refusal): self.advance(ready,'ACTIVE') # cannot claim activation yet
+
+    def test_rollback_cannot_clear_durable_intent_until_exact_legacy_200_and_no_owned_edge(self):
+        root,intent=self.setup_intent()
+        state=self.advance(intent,'LEGACY_STOP_INTENT')
+        state=self.advance(state,'ROLLBACK_INTENT')
+        with self.assertRaises(worker.Refusal): self.advance(state,'LEGACY_RESTORED',restored_ingress=CONTAINER)
+        state=self.advance(state,'EDGE_RELEASED')
+        state=self.advance(state,'LEGACY_RESTORE_INTENT')
+        restored=self.advance(state,'LEGACY_RESTORED',restored_ingress=CONTAINER)
+        marker=root/'maintenance'/'site-edge.pending.json'
+        self.assertTrue(marker.exists())
+        def observe(_config,_deps,args,**_kwargs):
+            if 'ps' in args: return '2'*64
+            return json.dumps(BINDINGS)
+        self.mocks['check_output'].side_effect=observe
+        with self.assertRaises(worker.Refusal):
+            worker.retire_site_edge_rollback(self.config,object(),(3,4),restored)
+        self.assertTrue(marker.exists())
+        def absent(_config,_deps,args,**_kwargs):
+            return '' if 'ps' in args else json.dumps(BINDINGS)
+        self.mocks['check_output'].side_effect=absent
+        self.mocks['smoke_https'].side_effect=worker.Refusal('legacy does not return 200')
+        with self.assertRaises(worker.Refusal): worker.retire_site_edge_rollback(self.config,object(),(3,4),restored)
+        self.assertTrue(marker.exists())
+        self.mocks['smoke_https'].side_effect=None
+        outcome=worker.retire_site_edge_rollback(self.config,object(),(3,4),restored)
+        self.assertFalse(marker.exists())
+        terminal=root/'site-edge'/'attempts'/(restored['operation']+'.json')
+        self.assertEqual(json.loads(terminal.read_text()),outcome)
+        self.assertEqual(outcome['outcome'],'ROLLED_BACK')
+        self.assertEqual(outcome['intent'],restored)
+
+    def fake_handoff(self):
+        operations=mock.Mock()
+        for name,value in [('prove_prepared',True),('stop_legacy',True),('create_edge','2'*64),
+                           ('start_closed_edge',True),('start_private_ingress','4'*64),
+                           ('remove_owned_edge',True),('restore_legacy',CONTAINER),
+                           ('owned_edge_if_present',None),('private_if_present',None)]:
+            setattr(operations,name,mock.Mock(return_value=value))
+        def observe(_config,_deps,args,**_kwargs):
+            return '' if 'ps' in args else json.dumps(BINDINGS)
+        self.mocks['check_output'].side_effect=observe
+        return operations
+
+    def drive(self,operations,**kwargs):
+        return worker.drive_site_edge_enrollment(self.config,object(),(3,4),operations,**kwargs)
+
+    def test_driver_has_durable_intent_before_each_side_effect_and_no_implicit_open(self):
+        root,intent=self.setup_intent();ops=self.fake_handoff();observed=[]
+        for name,phase,value in (('prove_prepared','ADMISSION_CLOSED',True),
+            ('stop_legacy','LEGACY_STOP_INTENT',True),('create_edge','EDGE_CREATE_INTENT','2'*64),
+            ('start_closed_edge','EDGE_START_INTENT',True),('start_private_ingress','PRIVATE_START_INTENT','4'*64)):
+            def side_effect(receipt,name=name,phase=phase,value=value):
+                self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
+                self.assertEqual(receipt['phase'],phase)
+                observed.append(name);return value
+            getattr(ops,name).side_effect=side_effect
+        ready=self.drive(ops)
+        self.assertEqual(ready['phase'],'PRIVATE_READY')
+        self.assertEqual(observed,['prove_prepared','stop_legacy','create_edge','start_closed_edge','start_private_ingress'])
+        self.assertTrue((root/'maintenance'/'site-edge.pending.json').exists())
+        ops.remove_owned_edge.assert_not_called()
+        outcome=self.drive(ops,rollback=True)
+        self.assertEqual(outcome['outcome'],'ROLLED_BACK')
+        self.assertFalse((root/'maintenance'/'site-edge.pending.json').exists())
+
+    def test_crash_after_legacy_stop_resumes_exact_intent_without_false_progress(self):
+        root,_=self.setup_intent();ops=self.fake_handoff();stopped=[]
+        class FixtureCrash(BaseException): pass
+        def interrupted(receipt):
+            self.assertEqual(receipt['phase'],'LEGACY_STOP_INTENT');stopped.append(True)
+            if len(stopped)==1: raise FixtureCrash()
+            return True
+        ops.stop_legacy.side_effect=interrupted
+        with self.assertRaises(FixtureCrash): self.drive(ops)
+        self.assertEqual(worker.read_site_edge_enrollment_intent()['phase'],'LEGACY_STOP_INTENT')
+        self.assertTrue((root/'maintenance'/'site-edge.pending.json').exists())
+        ready=self.drive(ops);self.assertEqual(ready['phase'],'PRIVATE_READY')
+        self.assertEqual(len(stopped),2)
+
+    def test_create_uncertain_reply_records_exact_discovered_edge_before_rollback(self):
+        root,_=self.setup_intent();ops=self.fake_handoff()
+        ops.create_edge.side_effect=worker.Refusal('fixture create reply lost')
+        ops.owned_edge_if_present.return_value='2'*64
+        def remove(receipt):
+            self.assertEqual(receipt['phase'],'ROLLBACK_INTENT')
+            self.assertEqual(receipt['edge_container'],'2'*64)
+            self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
+            return True
+        ops.remove_owned_edge.side_effect=remove
+        outcome=self.drive(ops)
+        self.assertEqual(outcome['outcome'],'ROLLED_BACK')
+        self.assertFalse((root/'maintenance'/'site-edge.pending.json').exists())
+        ops.start_closed_edge.assert_not_called()
+        ops.start_private_ingress.assert_not_called()
+
+    def test_ambiguous_edge_ownership_never_calls_removal_or_releases_fence(self):
+        root,_=self.setup_intent();ops=self.fake_handoff()
+        ops.create_edge.side_effect=worker.Refusal('fixture create reply lost')
+        ops.owned_edge_if_present.side_effect=worker.Refusal('unowned reserved container')
+        with self.assertRaises(worker.Refusal): self.drive(ops)
+        self.assertEqual(worker.read_site_edge_enrollment_intent()['phase'],'EDGE_CREATE_INTENT')
+        self.assertTrue((root/'maintenance'/'site-edge.pending.json').exists())
+        ops.remove_owned_edge.assert_not_called();ops.restore_legacy.assert_not_called()
 
     @unittest.skipUnless(os.environ.get('HOMECLOUD_SITE_EDGE_DRAIN_FIXTURE'),
                          'explicit disposable PostgreSQL fixture required')
@@ -348,7 +496,7 @@ networks:
         with mock.patch.object(worker,'ssd_update_drain',side_effect=lambda factory,confirm: original(factory,confirm,timeout=3)):
             sql("INSERT INTO public.upload_sessions VALUES ('pending')")
             with self.assertRaises(worker.SSDUpdateDrainBusy):
-                worker.begin_site_edge_enrollment_intent(CONFIG,object(),(3,4),proof)
+                worker.begin_site_edge_enrollment_intent(self.config,object(),(3,4),proof)
         self.assertFalse(marker.exists())
         sql('DELETE FROM public.upload_sessions')
         key=worker.SSD_UPDATE_ADMISSION_LOCK_KEY
@@ -359,7 +507,7 @@ networks:
                 observed.append(sql(f'SELECT pg_try_advisory_lock_shared({key}::bigint)'))
             return write(path,payload,*args,**kwargs)
         with mock.patch.object(worker,'write_private_file',side_effect=publish):
-            receipt=worker.begin_site_edge_enrollment_intent(CONFIG,object(),(3,4),proof)
+            receipt=worker.begin_site_edge_enrollment_intent(self.config,object(),(3,4),proof)
         self.assertEqual(observed,['f'])
         self.assertEqual(sql(f'SELECT pg_try_advisory_lock_shared({key}::bigint)'),'t')
         self.assertEqual(worker.read_site_edge_enrollment_intent(),receipt)
@@ -420,7 +568,7 @@ networks:
         return base
 
     def call(self):
-        return worker.qualify_site_edge_enrollment_after_update(CONFIG, object(), (3,4))
+        return worker.qualify_site_edge_enrollment_after_update(getattr(self,'config',CONFIG), object(), (3,4))
 
     def test_preflight_uses_archived_success_and_legacy_public_smoke_and_exact_generation(self):
         self.setup_qualification()

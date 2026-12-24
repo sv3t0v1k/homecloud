@@ -545,8 +545,14 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation(*, allow_nfs_activation=False):
-    """Reject unfinished maintenance while holding both locks."""
+def assert_no_foreign_operation(*, allow_nfs_activation=False, site_edge_receipt=None):
+    """Reject unfinished maintenance while holding both locks.
+
+    Specialized recovery may bypass only its own exact intent; never both.
+    All existing operations use the default and remain fenced.
+    """
+    require(not (allow_nfs_activation and site_edge_receipt is not None),
+            'maintenance recovery cannot bypass two operation intents')
     require(allow_nfs_activation or not _nfs_profile_present(
         CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
         'unfinished NFS activation requires exact signed replay')
@@ -576,6 +582,10 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False):
         'postgres-transition.pending.json',
         'site-edge.pending.json',
     }
+    if site_edge_receipt is not None:
+        require(read_site_edge_enrollment_intent() == site_edge_receipt,
+                'site edge recovery does not own the current intent')
+        blocked.remove('site-edge.pending.json')
 
     for name in os.listdir(root):
         require(
@@ -10619,12 +10629,38 @@ def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
                                'bindings': expected}}
 
 
+SITE_EDGE_FORWARD_TRANSITIONS = {
+    'ADMISSION_CLOSED':'LEGACY_STOP_INTENT',
+    'LEGACY_STOP_INTENT':'LEGACY_STOPPED',
+    'LEGACY_STOPPED':'EDGE_CREATE_INTENT',
+    'EDGE_CREATE_INTENT':'EDGE_CREATED',
+    'EDGE_CREATED':'EDGE_START_INTENT',
+    'EDGE_START_INTENT':'EDGE_CLOSED',
+    'EDGE_CLOSED':'PRIVATE_START_INTENT',
+    'PRIVATE_START_INTENT':'PRIVATE_READY',
+}
+SITE_EDGE_ROLLBACK_TRANSITIONS = {
+    'ROLLBACK_INTENT':'EDGE_RELEASED',
+    'EDGE_RELEASED':'LEGACY_RESTORE_INTENT',
+    'LEGACY_RESTORE_INTENT':'LEGACY_RESTORED',
+}
+SITE_EDGE_FORWARD_PHASES = frozenset(SITE_EDGE_FORWARD_TRANSITIONS) | {'PRIVATE_READY'}
+SITE_EDGE_ROLLBACK_PHASES = frozenset(SITE_EDGE_ROLLBACK_TRANSITIONS) | {'LEGACY_RESTORED'}
+SITE_EDGE_EVIDENCE_IDS = ('edge_container','private_ingress','restored_ingress')
+SITE_EDGE_OPERATION_LABEL = 'io.homecloud.site-edge.operation'
+
+
+def site_edge_outer_name(project):
+    require(type(project) is str and re.fullmatch(r'[a-z][a-z0-9-]{1,30}',project),'invalid site edge project')
+    return 'homecloud-site-edge-' + project
+
+
 def validate_site_edge_intent(receipt):
-    require(type(receipt) is dict and set(receipt) == {'format','operation','phase','enrollment','profile_sha256'}
+    require(type(receipt) is dict and set(receipt) == {'format','operation','phase','enrollment','profile_sha256',*SITE_EDGE_EVIDENCE_IDS}
             and receipt['format'] == 'homecloud-site-edge-intent-v1'
             and type(receipt['operation']) is str
             and re.fullmatch(r'[0-9a-f]{32}', receipt['operation'])
-            and receipt['phase'] == 'ADMISSION_CLOSED'
+            and type(receipt['phase']) is str and receipt['phase'] in SITE_EDGE_FORWARD_PHASES | SITE_EDGE_ROLLBACK_PHASES
             and type(receipt['profile_sha256']) is str and HASH.fullmatch(receipt['profile_sha256']),
             'invalid site edge enrollment intent')
     proof = receipt['enrollment']
@@ -10664,6 +10700,23 @@ def validate_site_edge_intent(receipt):
                 and 1 <= int(port) <= 65535,'invalid site edge bound port')
         hosts.add(host); ports.add(port)
     require(len(hosts) == 1 and len(ports) == 2, 'invalid site edge endpoint pair')
+    edge,private,restored=(receipt[key] for key in SITE_EDGE_EVIDENCE_IDS)
+    observed=[item for item in (edge,private,restored) if item is not None]
+    require(all(type(item) is str and HASH.fullmatch(item) for item in observed)
+            and len(set(observed)) == len(observed)
+            and legacy['container_id'] not in (edge,private)
+            and (private is None or edge is not None), 'invalid site edge observed container IDs')
+    phase=receipt['phase']
+    if phase in ('ADMISSION_CLOSED','LEGACY_STOP_INTENT','LEGACY_STOPPED','EDGE_CREATE_INTENT'):
+        require(not observed,'premature site edge ownership evidence')
+    elif phase in ('EDGE_CREATED','EDGE_START_INTENT','EDGE_CLOSED','PRIVATE_START_INTENT'):
+        require(edge is not None and private is None and restored is None,'invalid created edge evidence')
+    elif phase == 'PRIVATE_READY':
+        require(edge is not None and private is not None and restored is None,'invalid private ingress evidence')
+    elif phase == 'LEGACY_RESTORED':
+        require(restored is not None,'legacy rollback ownership not established')
+    else:
+        require(restored is None,'premature restored legacy evidence')
     return receipt
 
 
@@ -10706,7 +10759,8 @@ def begin_site_edge_enrollment_intent(config, deps, lock_fds, proof):
         path = site_edge_pending_path()
         receipt = validate_site_edge_intent({'format':'homecloud-site-edge-intent-v1',
             'operation':os.urandom(16).hex(), 'phase':'ADMISSION_CLOSED', 'enrollment':proof,
-            'profile_sha256':profile_digest})
+            'profile_sha256':profile_digest,'edge_container':None,
+            'private_ingress':None,'restored_ingress':None})
         # Same root operation locks as every supported backup/restore/update.
         # Atomic replace of a previously absent known marker, fsynced by this
         # existing writer. If anything after publication fails, never unlink it.
@@ -10715,6 +10769,210 @@ def begin_site_edge_enrollment_intent(config, deps, lock_fds, proof):
         require(read_site_edge_enrollment_intent() == receipt, 'site edge enrollment intent changed')
         confirm_handoff()
         return receipt
+
+
+def require_site_edge_recovery_exclusive(lock_fds, receipt):
+    verify_ssd_rollback_locks(lock_fds)
+    require(read_site_edge_enrollment_intent() == receipt,'site edge recovery receipt changed')
+    assert_no_foreign_operation(site_edge_receipt=receipt)
+    # A user can queue a new update while recovery is interrupted. Preserve
+    # that request; the pending site-edge fence prevents its installer from
+    # starting. Any actual updater transaction/current receipt is ambiguous.
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(), BASE_DIR/'status'/'current.json', BASE_DIR/'status'/'archiving.json',
+    )), 'another updater lifecycle prevents site edge recovery')
+
+
+def advance_site_edge_enrollment_intent(lock_fds, expected, phase, **identities):
+    """Atomic journal advance under both root operation locks.
+
+    Callers must *observe* each side effect/identity before recording the
+    following phase. Before every side effect the preceding INTENT is durable.
+    No command, port action or ACTIVE promotion is performed by this writer.
+    """
+    validate_site_edge_intent(expected)
+    require_site_edge_recovery_exclusive(lock_fds,expected)
+    prior=expected['phase']
+    forward=SITE_EDGE_FORWARD_TRANSITIONS.get(prior)
+    recovery=SITE_EDGE_ROLLBACK_TRANSITIONS.get(prior)
+    require(phase in (forward,recovery) and phase is not None
+            or (phase == 'ROLLBACK_INTENT' and prior in SITE_EDGE_FORWARD_PHASES),
+            'invalid site edge journal transition')
+    allowed={
+        'EDGE_CREATED':{'edge_container'},
+        'PRIVATE_READY':{'private_ingress'},
+        'LEGACY_RESTORED':{'restored_ingress'},
+    }.get(phase,set())
+    if phase == 'ROLLBACK_INTENT':
+        # A timed-out create/recreate may have completed before its observation
+        # was recorded. The recovery controller may bind that exact observed
+        # owned instance, not replace existing identity or claim arbitrary IDs.
+        allowed=({'edge_container'} if prior == 'EDGE_CREATE_INTENT' else
+                 {'private_ingress'} if prior == 'PRIVATE_START_INTENT' else set())
+    require(set(identities) <= allowed and all(expected[key] is None for key in identities),
+            'site edge journal identity change not allowed')
+    candidate=validate_site_edge_intent({**expected,**identities,'phase':phase})
+    path=site_edge_pending_path()
+    write_private_file(path,(canonical(candidate)+'\n').encode(),0o600,gid=ROOT_GID)
+    require(read_site_edge_enrollment_intent() == candidate,'site edge journal publication changed')
+    return candidate
+
+
+def verify_site_edge_rollback_restored(config,deps,lock_fds,receipt):
+    """Prove the old signed app topology is healthy after actual rollback."""
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    require(receipt['phase'] == 'LEGACY_RESTORED','site edge rollback not restored')
+    proof=receipt['enrollment']; legacy=proof['legacy_ingress']
+    installed,signed_bytes=read_installed_lock()
+    key=load_public_key()
+    require(installed.get('manifest_sha256') == proof['manifest_sha256']
+            and verify_local_deployment(config,deps,key) == (installed,signed_bytes),
+            'site edge rollback signed generation changed')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    require(project == proof['project'] and runtime_hash == proof['runtime_sha256'],
+            'site edge rollback installed runtime changed')
+    runtime=read_runtime_values(config)
+    observed=qualify_upload_runtime(config,deps,installed,project)
+    ingress_proof=observed['containers']['ingress']
+    require(observed.get('manifest_sha256') == proof['manifest_sha256']
+            and observed.get('runtime_sha256') == runtime_hash and observed.get('project') == project
+            and ingress_proof.get('container_id') == receipt['restored_ingress']
+            and ingress_proof.get('image_id') == legacy['image_id']
+            and ingress_proof.get('config_hash') == legacy['config_hash'],
+            'site edge rollback legacy ingress differs')
+    rendered=render_release(config,deps,upload_receipt=observed['upload'])
+    ingress=rendered['services']['ingress']
+    require(ingress.get('image') == legacy['image_ref']
+            and site_edge_signed_ingress(installed,ingress['image'],ingress_proof['image_id']) == proof['assets']
+            and site_edge_legacy_bindings(config,runtime,ingress.get('ports')) == legacy['bindings'],
+            'site edge rollback legacy Compose contract changed')
+    command=compose_command(config,upload_receipt=observed['upload'])
+    docker=command[:command.index('compose')]
+
+    def prove_legacy_owners():
+        bindings=[]
+        for selector in ('{{json .HostConfig.PortBindings}}','{{json .NetworkSettings.Ports}}'):
+            raw=check_output(config,deps,docker+['container','inspect','--format',selector,receipt['restored_ingress']])
+            bindings.append(json.loads(raw,object_pairs_hook=unique_upload_json))
+        verify_site_edge_legacy_bindings(legacy['bindings'],*bindings)
+        # No remaining outer edge can seize the original port on Docker reboot.
+        # Both the exact operation label and deterministic reserved name must
+        # be absent, including stopped containers. No arbitrary container stop.
+        for selector in ('label='+SITE_EDGE_OPERATION_LABEL+'='+receipt['operation'],
+                         'name=^/'+site_edge_outer_name(project)+'$'):
+            require(not check_output(config,deps,docker+['ps','--all','--no-trunc','--filter',selector,'--format','{{.ID}}']),
+                    'site edge rollback still has outer container')
+    prove_legacy_owners()
+    verify_database_migrations(config,deps,installed)
+    smoke_https(config,deps)
+    require(qualify_upload_runtime(config,deps,installed,project) == observed,
+            'site edge rollback application runtime changed')
+    prove_legacy_owners()
+    require(read_installed_lock() == (installed,signed_bytes),'site edge rollback installed generation changed')
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    return {'container_id':receipt['restored_ingress'],'image_id':legacy['image_id'],
+            'config_hash':legacy['config_hash'],'bindings':legacy['bindings']}
+
+
+def retire_site_edge_rollback(config,deps,lock_fds,receipt):
+    """Clear only exact recovered marker, after durable terminal proof."""
+    observed=verify_site_edge_rollback_restored(config,deps,lock_fds,receipt)
+    attempts=CONFIG_PATH.parent/'site-edge'/'attempts'
+    ensure_site_edge_private_directory(attempts)
+    terminal=attempts/(receipt['operation']+'.json')
+    outcome={'format':'homecloud-site-edge-terminal-v1','outcome':'ROLLED_BACK',
+             'intent':receipt,'restored_legacy':observed}
+    raw=(canonical(outcome)+'\n').encode()
+    if os.path.lexists(terminal):
+        require(read_upload_config_bytes(terminal,0o600,16384) == raw,'site edge terminal rollback proof conflict')
+    else:
+        write_private_file(terminal,raw,0o600,gid=ROOT_GID)
+    require(read_upload_config_bytes(terminal,0o600,16384) == raw,'site edge terminal rollback proof differs')
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    path=site_edge_pending_path()
+    path.unlink()
+    fsync_dir(path.parent)
+    return outcome
+
+
+def request_site_edge_rollback(lock_fds, receipt, operations):
+    """Record rollback including exactly re-observed, previously uncertain IDs."""
+    if receipt['phase'] in SITE_EDGE_ROLLBACK_PHASES:
+        return receipt
+    discovered={}
+    if receipt['phase'] == 'EDGE_CREATE_INTENT':
+        value=operations.owned_edge_if_present(receipt)
+        if value is not None:
+            require(type(value) is str and HASH.fullmatch(value),'unverified edge ownership during rollback')
+            discovered['edge_container']=value
+    if receipt['phase'] == 'PRIVATE_START_INTENT':
+        value=operations.private_if_present(receipt)
+        if value is not None:
+            require(type(value) is str and HASH.fullmatch(value),'unverified private ingress during rollback')
+            discovered['private_ingress']=value
+    return advance_site_edge_enrollment_intent(lock_fds,receipt,'ROLLBACK_INTENT',**discovered)
+
+
+def drive_site_edge_enrollment(config,deps,lock_fds,operations,*,rollback=False):
+    """Durable cutover/rollback sequence; explicit operation adapters only.
+
+    This is not a CLI or archive entrypoint. A future adapter must bind the exact
+    signed profile and observe container/port/health authority on each callback,
+    including replay after a lost command reply. Journal errors never authorize
+    next actions. PRIVATE_READY is still CLOSED and not an active installation.
+    """
+    require(type(rollback) is bool,'invalid site edge recovery direction')
+    receipt=read_site_edge_enrollment_intent()
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    if rollback:
+        receipt=request_site_edge_rollback(lock_fds,receipt,operations)
+    for _ in range(16):
+        require_site_edge_recovery_exclusive(lock_fds,receipt)
+        phase=receipt['phase']
+        if phase == 'PRIVATE_READY':
+            return receipt
+        if phase == 'LEGACY_RESTORED':
+            return retire_site_edge_rollback(config,deps,lock_fds,receipt)
+        if phase in SITE_EDGE_ROLLBACK_PHASES:
+            if phase == 'ROLLBACK_INTENT':
+                require(operations.remove_owned_edge(receipt) is True,'owned edge removal not verified')
+                receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,'EDGE_RELEASED')
+            elif phase == 'EDGE_RELEASED':
+                receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,'LEGACY_RESTORE_INTENT')
+            elif phase == 'LEGACY_RESTORE_INTENT':
+                restored=operations.restore_legacy(receipt)
+                require(type(restored) is str and HASH.fullmatch(restored),'restored legacy ingress not verified')
+                receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,'LEGACY_RESTORED',restored_ingress=restored)
+            else:
+                raise Refusal('unknown site edge rollback phase')
+            continue
+        # Any operational refusal after a durable intent is recoverable via a
+        # separately durable rollback intent. Errors writing/reading the journal
+        # itself are not caught here and cannot authorize further side effects.
+        observed={}
+        try:
+            if phase == 'ADMISSION_CLOSED':
+                require(operations.prove_prepared(receipt) is True,'site edge preparation not verified')
+            elif phase == 'LEGACY_STOP_INTENT':
+                require(operations.stop_legacy(receipt) is True,'legacy ingress stop not verified')
+            elif phase == 'EDGE_CREATE_INTENT':
+                identity=operations.create_edge(receipt)
+                require(type(identity) is str and HASH.fullmatch(identity),'created edge not verified')
+                observed['edge_container']=identity
+            elif phase == 'EDGE_START_INTENT':
+                require(operations.start_closed_edge(receipt) is True,'edge closed/port ownership not verified')
+            elif phase == 'PRIVATE_START_INTENT':
+                identity=operations.start_private_ingress(receipt)
+                require(type(identity) is str and HASH.fullmatch(identity),'private ingress not verified')
+                observed['private_ingress']=identity
+            else:
+                require(phase in ('LEGACY_STOPPED','EDGE_CREATED','EDGE_CLOSED'),'unknown site edge forward phase')
+        except (Refusal,OSError,subprocess.SubprocessError):
+            receipt=request_site_edge_rollback(lock_fds,receipt,operations)
+            continue
+        receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,
+            SITE_EDGE_FORWARD_TRANSITIONS[phase],**observed)
+    raise Refusal('site edge recovery phase bound exhausted')
 
 def receipt_archive_name(receipt):
     identity = receipt['manifestSha256']
