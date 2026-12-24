@@ -1,7 +1,7 @@
 import { AxiosError, AxiosHeaders } from 'axios'
 import { describe, expect, it } from 'vitest'
 
-import { normalizeApiError } from './errors'
+import { isUploadMaintenanceError, normalizeApiError } from './errors'
 
 describe('normalizeApiError', () => {
   it('classifies backend validation errors', () => {
@@ -52,6 +52,13 @@ describe('normalizeApiError', () => {
   ])('classifies 503 %s and retains Retry-After', (message, kind) => {
     expect(normalizeApiError(axiosError(503, { statusCode: 503, message }, '2')))
       .toMatchObject({ kind, status: 503, retryAfter: '2' })
+  })
+
+  it('treats the independent edge 503 as a resumable maintenance admission pause', () => {
+    const error = normalizeApiError(axiosError(503, { code: 'SITE_MAINTENANCE', message: 'Service temporarily unavailable' }, '60'))
+    expect(error.retryAfter).toBe('60')
+    expect(isUploadMaintenanceError(error)).toBe(true)
+    expect(isUploadMaintenanceError(normalizeApiError(axiosError(503, { code: 'OTHER_UNCERTAIN', message: 'Unavailable' }, '60')))).toBe(false)
   })
 
   it('classifies requests without a response as network failures', () => {

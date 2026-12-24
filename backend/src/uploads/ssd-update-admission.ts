@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { ServiceUnavailableException } from "@nestjs/common";
 import type { EntityManager } from "typeorm";
+import { readInstalledSiteMaintenance } from "./site-maintenance-marker";
 
 // Independent from the quota/capacity reservation lock. The updater will hold
 // the exclusive session-scoped counterpart only during its bounded drain.
@@ -64,9 +65,11 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
   // maintenance inode, a lost SQL connection cannot reopen admission.
   let inhibited: boolean;
   let manual: boolean;
+  let siteClosed: boolean;
   try {
     inhibited = await liveMaintenanceInhibit();
-    manual = !inhibited && await manualUploadPause(manager);
+    siteClosed = !inhibited && (await readInstalledSiteMaintenance()).closed;
+    manual = !inhibited && !siteClosed && await manualUploadPause(manager);
   } catch {
     throw new ServiceUnavailableException({
       code: "SSD_UPLOAD_ADMISSION_UNAVAILABLE",
@@ -76,6 +79,10 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
   if (inhibited) throw new ServiceUnavailableException({
     code: "SSD_UPLOAD_ADMISSION_PAUSED",
     message: "New uploads are paused for maintenance",
+  });
+  if (siteClosed) throw new ServiceUnavailableException({
+    code: "SITE_MAINTENANCE",
+    message: "Service temporarily unavailable",
   });
   if (manual) throw new ServiceUnavailableException({
     code: "UPLOAD_MAINTENANCE_PAUSED",
