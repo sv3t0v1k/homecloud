@@ -29,6 +29,7 @@ import {
 } from '../sharing/ShareDialog'
 import { PreviewModal } from './PreviewModal'
 import { FileThumbnail } from './FileThumbnail'
+import { FileFormatIcon } from './FileFormatIcon'
 import { safeOperationError } from './operationErrors'
 import { locatedTarget, searchReturn } from './searchNavigation'
 import { ToastProvider } from '../ui/toast'
@@ -1314,9 +1315,8 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     finally { downloadPending.current = false }
   }
   const favorites = useFavorites()
-  const fileType = file.mimeType?.startsWith('image/') ? 'image' : file.mimeType?.startsWith('text/') ? 'text' : 'file'
   return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}${highlighted ? ' is-located' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
-    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} /> : <span className={`file-icon file-icon-${fileType}`}><Icon name={fileType} /></span>}<ObjectName name={file.name} onOpen={onPreview} /></td>
+    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} name={file.name} mimeType={file.mimeType} /> : <FileFormatIcon name={file.name} mimeType={file.mimeType} />}<ObjectName name={file.name} onOpen={onPreview} /></td>
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>

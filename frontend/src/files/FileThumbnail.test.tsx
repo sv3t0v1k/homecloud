@@ -80,6 +80,30 @@ describe('FileThumbnail', () => {
     expect(view.container.querySelector('[data-thumbnail-status]')).toHaveAttribute('data-thumbnail-status', 'placeholder')
   })
 
+  it('keeps the format-specific video placeholder before loading and after fetch/decode failure', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    const revoke = vi.fn()
+    vi.stubGlobal('URL', { ...URL, createObjectURL: vi.fn(() => 'blob:video'), revokeObjectURL: revoke })
+    load.mockRejectedValueOnce(new Error('unsupported video codec'))
+    const rejected = render(<FileThumbnail fileId={8101} name="clip.MOV" mimeType="video/quicktime" />)
+    const rejectedIcon = rejected.container.querySelector('.file-thumbnail')!
+    expect(rejectedIcon).toHaveAttribute('data-file-kind', 'video')
+    expect(rejectedIcon.querySelector('svg')).toBeInTheDocument()
+    await waitFor(() => expect(load).toHaveBeenCalled())
+    expect(rejectedIcon).toHaveAttribute('data-thumbnail-status', 'placeholder')
+    rejected.unmount()
+    load.mockResolvedValueOnce(blob())
+    const decoded = render(<FileThumbnail fileId={8102} name="clip.mp4" mimeType="video/mp4" />)
+    const decodedIcon = decoded.container.querySelector('.file-thumbnail')!
+    await waitFor(() => expect(decodedIcon.querySelector('img')).toBeInTheDocument())
+    expect(decodedIcon).toHaveAttribute('data-thumbnail-status', 'ready')
+    expect(decodedIcon.querySelector('svg')).toBeNull()
+    fireEvent.error(decodedIcon.querySelector('img')!)
+    expect(decodedIcon).toHaveAttribute('data-file-kind', 'video')
+    expect(decodedIcon.querySelector('svg')).toBeInTheDocument()
+    expect(revoke).toHaveBeenCalledWith('blob:video')
+  })
+
   it('revokes a visible thumbnail immediately on account change', async () => {
     vi.stubGlobal('IntersectionObserver', undefined)
     const revoke = vi.fn()

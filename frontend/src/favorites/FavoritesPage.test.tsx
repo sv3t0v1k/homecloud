@@ -16,6 +16,15 @@ function Add() {
   const item=favorites.action('f-101')
   return <button disabled={item.disabled} onClick={item.onSelect}>{item.label}</button>
 }
+it('renders local icons for owner and external favorite files', async () => {
+  req.mockResolvedValue([
+    {key:'f-101',source:'owner',kind:'file',name:'Таблица.xlsx',fileId:101,size:'123'},
+    {key:'e-102',source:'external',kind:'file',name:'Проект.vwx',libraryId:'library',nodeId:'a'.repeat(64),size:'321'},
+  ])
+  render(app())
+  expect((await screen.findByRole('button',{name:'Таблица.xlsx'})).closest('li')?.querySelector('[data-file-kind]')).toHaveAttribute('data-file-kind','spreadsheet')
+  expect((await screen.findByRole('button',{name:'Проект.vwx'})).closest('li')?.querySelector('[data-file-kind]')).toHaveAttribute('data-file-kind','cad')
+})
 function app() { return <MemoryRouter><ToastProvider><FavoritesProvider><Add/><FavoritesPage/></FavoritesProvider></ToastProvider></MemoryRouter> }
 it('adds/removes server-side, restores selection after remount and uses existing actions',async()=>{
   let pins:Favorite[]=[]

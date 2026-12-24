@@ -7,6 +7,7 @@ import { ActionMenu } from '../ui/ActionMenu'
 import { formatBytes } from '../ui/formatBytes'
 import { PreviewModal } from './PreviewModal'
 import { FileThumbnail } from './FileThumbnail'
+import { FileFormatIcon } from './FileFormatIcon'
 import {
   ShareDialog,
   type ShareDialogTarget,
@@ -429,11 +430,11 @@ function SearchPageContent({
           <FileThumbnail
             key={`${result.item.id}:${result.item.updatedAt}`}
             fileId={result.item.id}
+            name={result.item.name}
+            mimeType={result.item.mimeType}
           />
         ) : (
-          <span className={`file-icon file-icon-${result.kind === 'folder' ? 'folder' : result.item.mimeType?.startsWith('image/') ? 'image' : 'file'}`}>
-            <Icon name={result.kind === 'folder' ? 'folder' : result.item.mimeType?.startsWith('image/') ? 'image' : 'file'} />
-          </span>
+          <FileFormatIcon name={result.item.name} isFolder={result.kind === 'folder'} mimeType={result.kind === 'file' ? result.item.mimeType : undefined} />
         )}
       <div className="search-result-copy"><button className="search-result-name" aria-label={result.item.name} disabled={resultsDisabled} onClick={() => openResult(result)} type="button"><HighlightedName name={result.item.name} query={committed ?? ''} /></button><div className="search-result-meta">{result.kind === 'folder' ? 'Папка' : `${fileType(result.item.mimeType)} · ${formatBytes(result.item.size)}`}<span aria-hidden="true"> · </span><time dateTime={result.item.updatedAt}>{formatDate(result.item.updatedAt)}</time></div></div>
       <button className="button button--ghost search-result-path" disabled={resultsDisabled} onClick={() => setPath(current => current?.result.kind === result.kind && current.result.item.id === result.item.id ? null : { result, status: 'loading', crumbs: [] })} aria-expanded={path?.result.kind === result.kind && path.result.item.id === result.item.id} aria-controls="search-result-location" aria-label={`Путь: ${result.item.name}`} type="button"><Icon name="folder" /><span>{result.item.parentId === null ? 'Мои файлы' : 'Расположение'}</span></button>

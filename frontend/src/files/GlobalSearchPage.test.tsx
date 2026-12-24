@@ -57,7 +57,7 @@ describe('GlobalSearchPage through authenticated App and API client', () => {
     await user.type(input, '  report  ')
     expect(searches()).toHaveLength(0)
     await user.keyboard('{Enter}')
-    expect(await screen.findByRole('button', { name: 'report.txt' })).toBeInTheDocument()
+    expect((await screen.findByRole('button', { name: 'report.txt' })).closest('li')?.querySelector('[data-file-kind]')).toHaveAttribute('data-file-kind', 'document')
     expect(screen.getByTestId('location')).toHaveTextContent('/files/search?q=report')
     expect(searches()).toHaveLength(1)
     expect(searches()[0].params).toEqual({ q: 'report', limit: 20, offset: 0 })

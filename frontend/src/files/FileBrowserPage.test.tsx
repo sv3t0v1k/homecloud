@@ -46,6 +46,31 @@ describe('FileBrowserPage', () => {
     } finally { cleanup(); vi.unstubAllGlobals() }
   })
 
+  it('uses the same local format icon in list and tile views with no thumbnail traffic', async () => {
+    const formats = [['Смета.xlsx','spreadsheet'],['Дом.vwx','cad'],['archive.zip','archive'],['notes.txt','document'],['unknown.bin','file']] as const
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/files/folders') return ok(config, [])
+      if (config.url === '/files') return ok(config, formats.map(([name], index) => ({
+        ...file(220 + index, name, '100'), mimeType: 'application/octet-stream',
+      })))
+      throw new Error(`Unexpected request for local icon: ${config.url}`)
+    }
+    renderPage('/files')
+    const check = async () => {
+      for (const [name, kind] of formats) {
+        const row = (await screen.findByRole('button', { name })).closest('tr')!
+        const icon = row.querySelector('[data-file-kind]')
+        expect(icon).toHaveAttribute('data-file-kind', kind)
+        expect(icon).toHaveAttribute('aria-hidden', 'true')
+        expect(icon?.querySelector('svg')).toBeInTheDocument()
+        expect(row.querySelector('[data-thumbnail-status]')).toBeNull()
+      }
+    }
+    await check()
+    await userEvent.click(screen.getByRole('button', { name: 'Плитка' }))
+    await check()
+  })
+
   it('loads root folders and files, then navigates with the FolderEntity id', async () => {
     const nestedParentIds: number[] = []
     apiClient.defaults.adapter = async (config) => {

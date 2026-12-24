@@ -7,7 +7,8 @@
 .external-libraries__row{display:flex;gap:.7rem;align-items:center;text-align:left;width:100%;border:0;border-radius:.65rem;background:color-mix(in srgb,currentColor 6%,transparent);color:inherit;padding:.75rem;cursor:pointer}
 .external-libraries__row:not(:disabled):hover{background:color-mix(in srgb,currentColor 12%,transparent)}
 .external-libraries__row:disabled{opacity:.55;cursor:not-allowed}
-.external-libraries__row span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.external-libraries__row > span:not(.external-libraries__row-icon){flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.external-libraries__row-icon{display:inline-flex;flex:none}
 .external-libraries__row svg{flex:none}
 .external-libraries__form label,.external-libraries__policy label{display:grid;gap:.35rem}
 .external-libraries__policy{display:grid;gap:.65rem;max-width:38rem}

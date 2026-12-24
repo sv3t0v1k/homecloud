@@ -7,6 +7,7 @@ import { libraryFavoriteKey } from '../favorites/favoriteTypes'
 import { ActionMenu } from '../ui/ActionMenu'
 import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
 import { Icon } from '../ui/Icon'
+import { FileFormatIcon } from '../files/FileFormatIcon'
 import { formatBytes } from '../ui/formatBytes'
 import { downloadLibraryFile } from './libraryContent'
 import { LibraryFolderDialog } from './LibraryFolderDialog'
@@ -230,7 +231,7 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
           onClick={event => { if (!(event.target as HTMLElement).closest('.file-actions')) setSelected(entry.id) }}
           onContextMenu={event => { setSelected(entry.id); openContext(event, entry) }}
           onKeyDown={event => keyboardContext(event, entry)}>
-          <td className="file-name-cell"><span className={`file-icon file-icon-${entry.kind}`}><Icon name={entry.kind} /></span>
+          <td className="file-name-cell"><FileFormatIcon name={entry.name} isFolder={isFolder} />
             <ObjectName name={entry.name} onOpen={() => open(entry)} />
           </td>
           <td className={`file-meta${isFolder ? ' file-meta-empty' : ''}`}>{isFolder ? '—' : formatBytes(entry.bytes)}</td>
