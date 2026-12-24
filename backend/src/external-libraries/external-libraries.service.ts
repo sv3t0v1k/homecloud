@@ -50,6 +50,7 @@ import {
 } from "./nfs/nfs-library-adapter";
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import { AppendOperationRepository } from "./nfs-append/nfs-append-operations";
+import { NfsAppendCatalogue } from "./nfs-append/nfs-append-catalogue";
 import type { LibrarySnapshotStore } from "./library-index";
 import {
   SqlLibrarySnapshotStore,
@@ -182,6 +183,7 @@ export class ExternalLibrariesService {
   private readonly scanning = new Set<string>();
   private readonly nfsRegistry: NfsLibraryRegistry;
   private readonly writeKeys: ReadonlySet<string>;
+  private readonly appendCatalogue?: NfsAppendCatalogue;
 
   constructor(
     private readonly db: DataSource,
@@ -197,6 +199,12 @@ export class ExternalLibrariesService {
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES"),
       new AppendOperationRepository(this.db),
     );
+    // Dormant until the signed v3 deployment explicitly enables owner
+    // writes. The v3 reader, all v2 and local routes remain unchanged.
+    if (
+      config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED") === "1"
+    )
+      this.appendCatalogue = new NfsAppendCatalogue(this.db, this.nfsRegistry);
     this.writeKeys = parseWriterKeys(
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_WRITERS"),
     );
@@ -281,6 +289,21 @@ export class ExternalLibrariesService {
     });
   }
 
+  async resolveAppendUploadTarget(actor: UserInfo, id: string, key: string) {
+    if (!this.appendCatalogue) throw new NotFoundException();
+    return this.appendCatalogue.resolve(actor, id, key);
+  }
+  async refreshAfterNfsAppend(
+    actor: UserInfo,
+    id: string,
+    key: string,
+    operationId: string,
+  ) {
+    return (
+      this.appendCatalogue?.refreshAfterDone(actor, id, key, operationId) ??
+      false
+    );
+  }
   async isNfsLibrary(id: string) {
     requireLibraryId(id);
     const [row] = await this.db.query<{ source_identity: string }[]>(
@@ -542,8 +565,26 @@ export class ExternalLibrariesService {
               if (!(error instanceof NotFoundException)) throw error;
             }
           }
+          // Only bindings actually verified in this request may advertise
+          // append permission. A child indexed under a viewed root must be
+          // opened before its target capability is shown.
+          const allowed = new Set<string>();
+          if (this.appendCatalogue)
+            for (const binding of bindings)
+              if (await this.appendCatalogue.canAppend(manager, actor, binding))
+                allowed.add(binding.key);
           // Keep the underlying page cursor, even when protected items are omitted.
-          return { ...fresh, entries };
+          return {
+            ...fresh,
+            ...(parent !== null && allowed.has(parent)
+              ? { canAppend: true }
+              : {}),
+            entries: entries.map((e) =>
+              e.kind === "folder" && allowed.has(e.id)
+                ? { ...e, canAppend: true }
+                : e,
+            ),
+          };
         },
       );
       return {
@@ -802,8 +843,38 @@ export class ExternalLibrariesService {
           },
         )
       : folders.slice(0, 100);
+    let appendTarget: string | undefined;
+    if (
+      this.appendCatalogue &&
+      isNfsAppendSourceIdentity(library.source_identity)
+    ) {
+      const bound = await this.db.transaction(
+        "REPEATABLE READ",
+        async (manager) => {
+          await assertNfsActor(manager, actor, true);
+          await this.assertNfsGeneration(manager, library);
+          const profile = this.nfsRegistry.source(library.source_identity);
+          if (profile.version !== 3) return undefined;
+          const key = libraryPathKey([profile.uploadDirectory]);
+          if (!entries.some((e) => e.id === key)) return undefined;
+          const b = await this.nfsBinding(manager, id, key, "folder");
+          return this.appendCatalogue?.signedTarget(b) ? b : undefined;
+        },
+      );
+      if (bound) {
+        await this.verifyNfs(bound);
+        await this.db.transaction(async (manager) => {
+          await assertNfsActor(manager, actor, true);
+          await this.assertNfsGeneration(manager, bound.library);
+          await this.nfsRegistry.assertVisible(manager, bound);
+        });
+        appendTarget = bound.key;
+      }
+    }
     return {
-      entries,
+      entries: entries.map((e) =>
+        e.id === appendTarget ? { ...e, appendTarget: true } : e,
+      ),
       nextOffset: folders.length > 100 ? offset + 100 : null,
     };
   }
@@ -821,7 +892,10 @@ export class ExternalLibrariesService {
     const data = parseFolderPolicy(input);
     let nfsBinding: NfsNodeBinding | undefined;
     if (await this.isNfsLibrary(id)) {
-      if (data.uploadUsers !== null || data.publishUsers !== null)
+      if (
+        data.publishUsers !== null ||
+        (data.uploadUsers !== null && !this.appendCatalogue)
+      )
         throw new BadRequestException("NFS library is read-only");
       nfsBinding = await this.db.transaction(
         "REPEATABLE READ",
@@ -830,6 +904,11 @@ export class ExternalLibrariesService {
           const binding = await this.nfsBinding(manager, id, folder, "folder");
           if (binding.identity !== data.expectedIdentity)
             throw new ConflictException("Folder changed; reload its settings");
+          if (
+            data.uploadUsers !== null &&
+            !this.appendCatalogue?.signedTarget(binding)
+          )
+            throw new BadRequestException("NFS library is read-only");
           return binding;
         },
       );
@@ -846,6 +925,11 @@ export class ExternalLibrariesService {
         if (!nfsBinding || !sameNfsGeneration(library, nfsBinding.library))
           throw new ConflictException("Folder changed; reload its settings");
         await this.nfsRegistry.assertVisible(manager, nfsBinding);
+        if (
+          data.uploadUsers !== null &&
+          !this.appendCatalogue?.signedTarget(nfsBinding)
+        )
+          throw new BadRequestException("NFS library is read-only");
       } else {
         if (nfsBinding)
           throw new ConflictException("Folder changed; reload its settings");

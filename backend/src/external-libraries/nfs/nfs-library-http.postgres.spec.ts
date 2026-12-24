@@ -59,7 +59,7 @@ import {
   appendFixtureSource,
   appendFixtureSha,
 } from "./nfs-append-reader.fixture";
-import { createNfsAppendOperationsSchema } from "../nfs-append/nfs-append-operations";
+import { createNfsAppendOperationsSchema } from "../nfs-append/nfs-append-schema";
 import { reserveAppend, prepareAppend } from "../nfs-append/nfs-append-intent";
 const database = process.env.HOMECLOUD_TEST_DATABASE_URL;
 const postgres = database ? describe : describe.skip;
@@ -351,7 +351,7 @@ postgres(
       );
       await createLibraryTables(db.manager);
       await createExternalDeliverySchema(db.manager);
-      await createNfsAppendOperationsSchema(db);
+      await createNfsAppendOperationsSchema(db.manager);
       const runner = db.createQueryRunner();
       await new CreateUserFavorites1792833300000().up(runner);
       await runner.release();
@@ -360,6 +360,7 @@ postgres(
         JWT_SECRET: secret,
         NODE_ENV: "production",
         HOMECLOUD_EXTERNAL_LIBRARY_SOURCES: "[]",
+        HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED: "1",
         HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES: JSON.stringify([
           rawAppend,
         ]),
@@ -722,6 +723,103 @@ postgres(
       expect(view.body.entries.map((r: { id: string }) => r.id)).toEqual([
         completeKey,
       ]);
+    });
+    it("only exact fresh declared v3 folder can advertise/configure explicit append; all legacy write/guest flags denied", async () => {
+      await enrollAppend();
+      await scan().expect(201);
+      await policy(rootKey, appendFixtureSource.identity, "users").expect(200);
+      const browsed = await call("get", library() + "/entries")
+        .query({ parent: appendFolder })
+        .expect(200);
+      expect(browsed.body.canAppend).toBeUndefined();
+      const admin = await call(
+        "get",
+        library().replace(
+          "/external-libraries/",
+          "/external-libraries/admin/",
+        ) + "/folders",
+        2,
+      ).expect(200);
+      const targets = admin.body.entries.filter(
+        (e: { appendTarget?: boolean }) => e.appendTarget === true,
+      );
+      expect(targets.map((e: { id: string }) => e.id)).toEqual([appendFolder]);
+      const uploadPolicy = (
+        key: string,
+        identity: string,
+        uploadUsers: number[] | null,
+        publishUsers: number[] | null,
+      ) =>
+        call(
+          "put",
+          api +
+            "/external-libraries/admin/" +
+            libraryId +
+            "/folders/" +
+            key +
+            "/policy",
+          2,
+        ).send({
+          expectedIdentity: identity,
+          readMode: "users",
+          readUsers: [1],
+          uploadUsers,
+          publishUsers,
+        });
+      const targetIdentity = targets[0].identity;
+      await uploadPolicy(
+        rootKey,
+        appendFixtureSource.identity,
+        [1],
+        null,
+      ).expect(400);
+      await uploadPolicy(appendFolder, targetIdentity, [1], [1]).expect(400);
+      await uploadPolicy(appendFolder, targetIdentity, [1], null).expect(200);
+      const view = await call("get", library() + "/entries")
+        .query({ parent: appendFolder })
+        .expect(200);
+      expect(view.body).toMatchObject({
+        readOnly: true,
+        canAppend: true,
+        canUpload: false,
+        canPublish: false,
+      });
+      expect(
+        (
+          await call("get", library() + "/entries")
+            .query({ parent: rootKey })
+            .expect(200)
+        ).body.canAppend,
+      ).toBeUndefined();
+      const denied = new ExternalLibrariesService(
+        db,
+        new ConfigService({
+          HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES: JSON.stringify([
+            rawAppend,
+          ]),
+        }),
+      );
+      await expect(
+        denied.resolveAppendUploadTarget(
+          { userId: 1, email: "fixture1@example.test", sessionVersion: "1" },
+          libraryId,
+          appendFolder,
+        ),
+      ).rejects.toThrow();
+      const verified = await libraries.resolveAppendUploadTarget(
+        { userId: 1, email: "fixture1@example.test", sessionVersion: "1" },
+        libraryId,
+        appendFolder,
+      );
+      expect(verified.identity).toBe(appendFixtureSource.identity);
+      await uploadPolicy(appendFolder, targetIdentity, [], null).expect(200);
+      expect(
+        (
+          await call("get", library() + "/entries")
+            .query({ parent: appendFolder })
+            .expect(200)
+        ).body.canAppend,
+      ).toBeUndefined();
     });
     it("v3 never activates the old guest/deposit routes despite stale write ACL", async () => {
       await enrollAppend();
