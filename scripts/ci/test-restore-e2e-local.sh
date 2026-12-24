@@ -681,8 +681,8 @@ require(
 
 # Reviewed backend/src/migrations export classes as [timestamp, class name] in
 # application order. JSON framing preserves row boundaries and multiplicity.
-EXPECTED_MIGRATION_COUNT = 51
-EXPECTED_MIGRATION_SHA256 = "e1740d7175e56d4723d7be636a13678f2752ae9a6a0cc7a5787a3726359329fc"
+EXPECTED_MIGRATION_COUNT = 52
+EXPECTED_MIGRATION_SHA256 = "c3d8b9f1315675f30288157bb1a8c8179322c736409847bf0eef3a5614eea19b"
 
 
 def require_fixture_migrations(message):
