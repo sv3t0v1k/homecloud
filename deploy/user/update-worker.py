@@ -7685,6 +7685,385 @@ def retry_retention_cleanup(config, deps, public_der):
         )
 
 
+SSD_RETENTION_FORMAT = 'homecloud-ssd-update-retention-v1'
+SSD_RETENTION_LIMIT = 32
+
+
+def ssd_retention_path():
+    return BASE_DIR / 'status' / 'ssd-rollback-retention.json'
+
+
+def ssd_retention_roots(config, identity):
+    """Existing owned paths only; historical inspection must never mkdir."""
+    require(type(identity) is str and HASH.fullmatch(identity), 'invalid SSD retention identity')
+    return {
+        'checkpoint': BASE_DIR / 'checkpoints' / identity,
+        'deployment': Path(config['compose_project_dir']).parent / '.homecloud-updater' / identity,
+    }
+
+
+def ssd_retention_pair_present(config, identity):
+    return all(os.path.lexists(path) for path in (
+        *ssd_retention_roots(config, identity).values(),
+        ssd_terminal_receipt_path({'candidate': identity}),
+        ssd_retired_journal_path({'candidate': identity}),
+    ))
+
+
+def read_ssd_retired_entry(identity):
+    path = ssd_retired_journal_path({'candidate': identity})
+    verify_deployment_parents(path)
+    raw = read_upload_config_bytes(path, 0o600, 16384)
+    entry = json.loads(raw, object_pairs_hook=unique_upload_json)
+    ssd_rollback_entry_keys(entry, published=True, recovery=True, dispatch_only=True)
+    require(entry['step'] == 'COMPLETE' and entry['candidate'] == identity,
+            'SSD retention requires the exact retired COMPLETE journal')
+    return entry, raw
+
+
+def verify_ssd_archived_success(identity):
+    """Separate durable user-facing receipt, archived only after retirement."""
+    archive = BASE_DIR / 'status' / 'archive'
+    verify_deployment_parents(archive)
+    verify_deployment_directory(archive, evidence=True)
+    found = []
+    for path in archive.iterdir():
+        if not re.fullmatch(identity + r'-[a-f0-9]{16}\.json', path.name):
+            continue
+        status = read_json_root(path, 0o640, GID, 4096)
+        require(status.get('manifestSha256') == identity
+                and type(status.get('updatedAt')) is str
+                and len(status['updatedAt']) <= 64
+                and receipt_archive_name(status) == path.name,
+                'SSD retained receipt filename or identity differs')
+        if (status.get('status'), status.get('phase')) == ('INSTALLED', 'COMPLETE'):
+            require(set(status) == {'format', 'manifestSha256', 'status', 'phase', 'updatedAt'}
+                    and status['format'] == STATUS_FORMAT,
+                    'invalid SSD archived success receipt')
+            found.append(path)
+    require(len(found) == 1, 'unique SSD archived success receipt required')
+
+
+def ssd_retention_file_seals(root, tree):
+    """Detect same-inode edits before cleanup, including after a crash."""
+    seals = {}
+    for name, identity in tree.items():
+        if identity[2] == 'file':
+            info = (root / name).lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and [info.st_dev, info.st_ino, 'file'] == identity,
+                    'SSD retained file identity changed')
+            seals[name] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return seals
+
+
+def verify_retired_ssd_kit(config, deps, public_der, signed_candidate, *, verify_bytes):
+    """Historical receipt/bytes proof, never a live restore or startup admission.
+
+    The candidate is the active signed deployment or the independently signed
+    previous deployment inside its successor's exact kit. The original host
+    checkpoint intent is gone; authenticate its bound canonical bytes without
+    recreating it. Historical physical profiles are evidence, not live paths.
+    """
+    candidate, candidate_payload = signed_candidate
+    identity = candidate['manifest_sha256']
+    entry, journal_raw = read_ssd_retired_entry(identity)
+    verify_ssd_archived_success(identity)
+    roots = ssd_retention_roots(config, identity)
+    directory, stage = roots['checkpoint'], roots['deployment']
+    for root in roots.values():
+        verify_deployment_parents(root)
+        verify_deployment_directory(root.parent, evidence=True)
+        verify_deployment_directory(root, evidence=True)
+        require(root.resolve(strict=True) == root, 'noncanonical SSD retention path')
+    trees = {role: retention_tree(root) for role, root in roots.items()}
+    seals = {role: ssd_retention_file_seals(root, trees[role]) for role, root in roots.items()}
+    names = rollback_names(entry['backup_id'])
+    require({p.name for p in directory.iterdir()} == set(names.values()) | {'capture.json', *SSD_CHECKPOINT_FILES}
+            and {p.name for p in stage.iterdir()} == {'previous', 'runtime.env', ROLLBACK_RUNTIME},
+            'SSD retention artifact inventory differs')
+    digest = lambda raw: hashlib.sha256(raw).hexdigest()
+    original = read_upload_config_bytes(stage / ROLLBACK_RUNTIME, 0o600, 65536)
+    desired = read_upload_config_bytes(stage / 'runtime.env', 0o600, 65536)
+    require(digest(original) == entry['runtime_sha256'] and digest(desired) == entry['candidate_runtime_sha256'],
+            'SSD retained runtime differs from retired journal')
+    previous_config = dict(config, compose_project_dir=str(stage / 'previous'),
+                           runtime_env=str(stage / ROLLBACK_RUNTIME))
+    previous, payload = verify_local_deployment(previous_config, deps, public_der)
+    require(previous['manifest_sha256'] == entry['previous'], 'SSD retained previous signature differs')
+    assert_runtime_identity(previous_config, previous)
+    assert_runtime_identity(dict(config, runtime_env=str(stage / 'runtime.env')), candidate)
+    proof_path = directory / SSD_ROLLBACK_PROOF
+    proof_raw = read_upload_config_bytes(proof_path, 0o600, 16384)
+    proof = json.loads(proof_raw, object_pairs_hook=unique_upload_json)
+    require(type(proof) is dict and proof_raw == (canonical(proof) + '\n').encode()
+            and digest(proof_raw) == entry['ssd_rollback_sha256'], 'SSD retained proof hash mismatch')
+    external_sha256 = proof.get(EXTERNAL_AUTHORITY_KEY)
+    require(external_sha256 is None or type(external_sha256) is str and HASH.fullmatch(external_sha256),
+            'invalid historical external authority')
+    helper = load_signed_module(previous_config, previous, 'update-backup.py')
+    require(all(callable(helper.get(key)) for key in ('read_ssd_record', 'ssd_capture_intent', 'parse_capture'))
+            and helper.get('SSD_INTENT_FILE') == SSD_CHECKPOINT_FILES[0]
+            and helper.get('SSD_RECEIPT_FILE') == SSD_CHECKPOINT_FILES[1],
+            'retained signed helper lacks SSD checkpoint contract')
+    if external_sha256 is not None:
+        require_external_checkpoint_helper(helper)
+    environment = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': entry['previous'],
+                   'HOMECLOUD_RECOVERY_RUNTIME_SHA256': entry['runtime_sha256']}
+    if external_sha256 is not None:
+        environment[EXTERNAL_AUTHORITY_HANDOFF] = external_sha256
+    capture_raw = read_upload_config_bytes(directory / 'capture.json', 0o600, 4096)
+    capture = helper['parse_capture'](capture_raw, environment)
+    intent, intent_sha = helper['read_ssd_record'](directory, SSD_CHECKPOINT_FILES[0])
+    receipt, receipt_sha = helper['read_ssd_record'](directory, SSD_CHECKPOINT_FILES[1])
+    evidence = intent['evidence']
+    require(intent == helper['ssd_capture_intent'](directory, environment, evidence)
+            and capture['operation_id'] == intent['operation_id'] == entry['ssd_operation_id']
+            and intent['capture_sha256'] == digest(capture_raw), 'historical SSD capture intent differs')
+    metadata_sha = verify_rollback_metadata(directory, entry['previous'], entry['backup_id'],
+                                            verify_bytes=verify_bytes, runtime=original)
+    metadata = json.loads(read_upload_config_bytes(directory / names['meta'], 0o600, 16384),
+                          object_pairs_hook=unique_upload_json)
+    require(metadata['format_version'] == '2' and metadata['share_policy']['version'] == 1
+            and receipt == {'format': helper['SSD_RECEIPT_FORMAT'], 'operation_id': entry['ssd_operation_id'],
+                            'intent_sha256': intent_sha, 'backup_id': entry['backup_id'],
+                            'metadata_sha256': metadata_sha}
+            and receipt_sha == entry['ssd_checkpoint_sha256'], 'historical SSD receipt differs')
+    contract = evidence['upload_contract']
+    physical = evidence['upload_physical']
+    require(type(proof.get('startup_gate_sha256')) is str and HASH.fullmatch(proof['startup_gate_sha256']),
+            'invalid historical SSD startup gate hash')
+    bound_intent = {'candidate': identity, 'previous': entry['previous'], 'upload_contract': contract}
+    expected_proof = {
+        'format': 'homecloud-ssd-rollback-v1',
+        **{key: value for key, value in entry.items() if key not in ('format', 'step', 'ssd_rollback_sha256')},
+        'capture_sha256': digest(capture_raw), 'intent_sha256': intent_sha,
+        'checkpoint_intent_sha256': digest(canonical(bound_intent).encode()),
+        'metadata_sha256': metadata_sha, 'upload_contract': contract,
+        'startup_gate_sha256': proof['startup_gate_sha256'],
+        'upload_device': {key: physical[key] for key in ('uuid', 'mount_source', 'filesystem_type')},
+        'upload_physical': physical, 'workspace_inventory_sha256': evidence['workspace_inventory_sha256'],
+        'pending_guard_sha256': evidence['pending_guard_sha256'],
+    }
+    if external_sha256 is not None:
+        expected_proof[EXTERNAL_AUTHORITY_KEY] = external_sha256
+    require(proof == expected_proof, 'historical SSD rollback proof differs from capture')
+    terminal_path = ssd_terminal_receipt_path(entry)
+    verify_deployment_parents(terminal_path)
+    terminal_raw = read_upload_config_bytes(terminal_path, 0o600, 16384)
+    terminal = json.loads(terminal_raw, object_pairs_hook=unique_upload_json)
+    require(type(terminal) is dict and set(terminal) == {
+                'format', 'entry', 'project', 'services', 'marker', 'upload_contract',
+                'candidate_payload_sha256', 'proof_sha256'}
+            and terminal_raw == (canonical(terminal) + '\n').encode()
+            and terminal['format'] == 'homecloud-ssd-terminal-v1' and terminal['entry'] == entry
+            and terminal['candidate_payload_sha256'] == digest(candidate_payload)
+            and terminal['proof_sha256'] == digest(canonical(proof).encode())
+            and terminal['upload_contract'] == contract and terminal['marker'] == capture['marker_identity']
+            and terminal['project'] == parse_runtime_values(desired).get('COMPOSE_PROJECT_NAME'),
+            'historical SSD terminal receipt differs')
+    services = terminal['services']
+    require(type(services) is dict and set(services) in (
+                {'db', 'backend', 'frontend', 'ingress'},
+                {'db', 'backend', 'frontend', 'ingress', 'preview-worker'}),
+            'invalid SSD retained service inventory')
+    for service in services.values():
+        require(type(service) is dict and set(service) == {'container_id', 'image_id', 'config_hash'}
+                and type(service['container_id']) is str and HASH.fullmatch(service['container_id'])
+                and type(service['config_hash']) is str and HASH.fullmatch(service['config_hash'])
+                and type(service['image_id']) is str and DIGEST.fullmatch(service['image_id']),
+                'invalid SSD retained service identity')
+    db_path = ssd_forward_db_binding_path(entry)
+    raw_db = read_upload_config_bytes(db_path, 0o600, 4096)
+    disk = json.loads(raw_db, object_pairs_hook=unique_upload_json)['disk']
+    require(type(disk) is list and len(disk) == 4 and helper['valid_marker'](disk[:2])
+            and disk[2:] == capture['service_identities']['db']
+            and raw_db == ssd_forward_db_binding_bytes(entry, terminal['project'], disk, services['db']),
+            'historical SSD database binding differs')
+    for role, service in services.items():
+        if role != 'db':
+            require(read_upload_config_bytes(ssd_forward_role_path(entry, role), 0o600, 4096)
+                    == ssd_forward_role_bytes(entry, role, terminal['project'], service),
+                    'historical SSD service binding differs')
+    require(read_upload_config_bytes(terminal_path, 0o600, 16384) == terminal_raw
+            and read_ssd_retired_entry(identity) == (entry, journal_raw)
+            and read_upload_config_bytes(proof_path, 0o600, 16384) == proof_raw
+            and {role: retention_tree(root) for role, root in roots.items()} == trees
+            and {role: ssd_retention_file_seals(root, trees[role]) for role, root in roots.items()} == seals,
+            'SSD retention authority changed during verification')
+    return {'entry': entry, 'trees': trees, 'seals': seals}, (previous, payload), proof
+
+
+def verify_ssd_retention_idle(descriptors):
+    verify_ssd_rollback_locks(descriptors)
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(), BASE_DIR / 'status/current.json', BASE_DIR / 'status/archiving.json',
+        BASE_DIR / 'inbox/request.json')),
+        'active or unretired update prevents SSD retention')
+    assert_no_foreign_operation()
+
+
+def verify_ssd_retention_current(config, deps, public_der, signed_candidate, kit, proof, upload):
+    lock, payload = signed_candidate
+    require(read_installed_lock() == signed_candidate
+            and verify_local_deployment(config, deps, public_der) == signed_candidate,
+            'SSD retention current signed installation changed')
+    project, runtime_hash = verify_recovery_runtime(config, public_der, signed_updates=True)
+    startup = read_ssd_startup_binding(config, lock)
+    require(runtime_hash == kit['entry']['candidate_runtime_sha256']
+            and require_qualified_ssd_update_source(config, deps, lock, lock, project) == upload
+            and all(startup[key] == proof[key] for key in ('upload_contract', 'startup_gate_sha256', 'upload_device'))
+            and proof['upload_contract'] == upload
+            and external_authority_sha256(qualified_external_compose(config, lock)) == proof.get(EXTERNAL_AUTHORITY_KEY),
+            'SSD retention current rollback authority changed')
+    smoke_https(config, deps)
+
+
+def read_ssd_retention_registry():
+    path = ssd_retention_path()
+    if not os.path.lexists(path):
+        return None
+    verify_deployment_parents(path)
+    raw = read_upload_config_bytes(path, 0o600, MAX_BODY)
+    registry = json.loads(raw, object_pairs_hook=unique_upload_json)
+    require(type(registry) is dict and set(registry) == {'format', 'protected', 'obsolete'}
+            and registry['format'] == SSD_RETENTION_FORMAT and type(registry['obsolete']) is list
+            and 0 < len(registry['obsolete']) <= SSD_RETENTION_LIMIT
+            and raw == canonical(registry).encode(), 'invalid SSD retention registry')
+    kits = [*registry['obsolete'], registry['protected']]
+    for kit in kits:
+        require(type(kit) is dict and set(kit) == {'entry', 'trees', 'seals'}, 'invalid SSD registered kit')
+        entry = kit['entry']
+        ssd_rollback_entry_keys(entry, published=True, recovery=True, dispatch_only=True)
+        rollback_names(entry['backup_id'])
+        require(entry['step'] == 'COMPLETE' and type(kit['trees']) is dict
+                and set(kit['trees']) == {'checkpoint', 'deployment'}
+                and type(kit['seals']) is dict and set(kit['seals']) == set(kit['trees']),
+                'invalid SSD registered inventory')
+        for role, tree in kit['trees'].items():
+            require(type(tree) is dict and '.' in tree and tree['.'][2] == 'directory'
+                    and all(type(name) is str and str(Path(name)) == name and not Path(name).is_absolute()
+                            and '..' not in Path(name).parts and type(item) is list and len(item) == 3
+                            and all(type(number) is int and number >= 0 for number in item[:2])
+                            and item[2] in ('directory', 'file') for name, item in tree.items()),
+                    'invalid SSD registered filesystem inventory')
+            seals = kit['seals'][role]
+            require(type(seals) is dict and set(seals) == {name for name, item in tree.items() if item[2] == 'file'}
+                    and all(type(seal) is list and len(seal) == 3 and all(type(number) is int for number in seal)
+                            for seal in seals.values()), 'invalid SSD registered file seals')
+    entries = [kit['entry'] for kit in kits]
+    require(len({entry['candidate'] for entry in entries}) == len(entries)
+            and all(newer['previous'] == older['candidate'] for older, newer in zip(entries, entries[1:])),
+            'SSD retention registry is not an exact generation chain')
+    return registry
+
+
+def precheck_ssd_registered_tree(root, expected, seals):
+    """Before deleting either half, validate both original/quarantined states."""
+    quarantine = root.with_name('.prune-' + root.name)
+    verify_deployment_parents(root)
+    verify_deployment_directory(root.parent, evidence=True)
+    require(not root.is_symlink() and not quarantine.is_symlink(), 'unsafe SSD retained cleanup path')
+    if os.path.lexists(root):
+        require(not os.path.lexists(quarantine) and retention_tree(root) == expected
+                and ssd_retention_file_seals(root, expected) == seals,
+                'SSD registered rollback tree changed')
+    elif os.path.lexists(quarantine):
+        remaining = retention_tree(quarantine)
+        require(remaining.get('.') == expected.get('.')
+                and all(expected.get(name) == item for name, item in remaining.items())
+                and all(seals.get(name) == seal for name, seal in ssd_retention_file_seals(quarantine, remaining).items()),
+                'SSD quarantined tree has unregistered objects')
+
+
+def cleanup_ssd_retention(config, deps, public_der, descriptors, signed_candidate, upload):
+    """Only a successful signed SSD archive pass may rotate verified updater kits."""
+    verify_ssd_retention_idle(descriptors)
+    identity = signed_candidate[0]['manifest_sha256']
+    registry = read_ssd_retention_registry()
+    if registry is None:
+        if not ssd_retention_pair_present(config, identity):
+            return
+        entry, _ = read_ssd_retired_entry(identity)
+        if not ssd_retention_pair_present(config, entry['previous']):
+            return  # No eligible predecessor: never rehash the current archive on the timer.
+    else:
+        require(identity not in {kit['entry']['candidate'] for kit in registry['obsolete']},
+                'SSD retention cannot prune a rolled-back installed generation')
+    current, previous, proof = verify_retired_ssd_kit(config, deps, public_der, signed_candidate, verify_bytes=False)
+    if registry is None:
+        # Validate/record the whole reachable chain before any tree can disappear.
+        obsolete = []
+        seen = {identity}
+        while ssd_retention_pair_present(config, previous[0]['manifest_sha256']):
+            ancestor_id = previous[0]['manifest_sha256']
+            require(ancestor_id not in seen and len(obsolete) < SSD_RETENTION_LIMIT,
+                    'SSD retention chain is cyclic or exceeds its bound')
+            try:
+                kit, previous, _ = verify_retired_ssd_kit(config, deps, public_der, previous, verify_bytes=True)
+            except Exception:
+                # No authority to adopt a broken historical kit or anything beyond it.
+                print('UPDATE_SSD_RETENTION_HISTORICAL_KIT_UNVERIFIED', file=sys.stderr)
+                break
+            seen.add(ancestor_id)
+            obsolete.append(kit)
+        if not obsolete:
+            return
+        registry = {'format': SSD_RETENTION_FORMAT, 'protected': current, 'obsolete': list(reversed(obsolete))}
+        registered = False
+    else:
+        registered = True
+        # A newer install can complete while cleanup is pending. Never accept a
+        # rollback or unrelated generation as renewed permission to prune.
+        target = registry['protected']
+        cursor = current
+        seen = {identity}
+        while cursor['entry']['candidate'] != target['entry']['candidate']:
+            ancestor_id = previous[0]['manifest_sha256']
+            require(ancestor_id not in seen and len(seen) <= SSD_RETENTION_LIMIT,
+                    'SSD pending retention is not an ancestor of installed generation')
+            seen.add(ancestor_id)
+            cursor, previous, _ = verify_retired_ssd_kit(config, deps, public_der, previous, verify_bytes=False)
+        require(cursor == target, 'SSD protected registered rollback tree changed')
+    # The latest rollback data must still be byte-complete and its live source
+    # qualified; do not rehash when the predecessor/registry was absent.
+    checked, _, checked_proof = verify_retired_ssd_kit(config, deps, public_der, signed_candidate, verify_bytes=True)
+    require(checked == current and checked_proof == proof, 'last SSD rollback kit changed')
+    verify_ssd_retention_current(config, deps, public_der, signed_candidate, current, proof, upload)
+    verify_ssd_retention_idle(descriptors)
+    if not registered:
+        payload = canonical(registry).encode()
+        require(len(payload) <= MAX_BODY, 'SSD retention inventory exceeds budget')
+        write_private_file(ssd_retention_path(), payload, gid=ROOT_GID)
+        require(read_ssd_retention_registry() == registry, 'SSD retention registry publication differs')
+    for kit in registry['obsolete']:
+        verify_ssd_retention_idle(descriptors)
+        require(read_installed_lock() == signed_candidate, 'SSD retained installation changed')
+        for role, root in ssd_retention_roots(config, identity).items():
+            require(retention_tree(root) == current['trees'][role]
+                    and ssd_retention_file_seals(root, current['trees'][role]) == current['seals'][role],
+                    'protected SSD rollback kit changed before cleanup')
+        roots = ssd_retention_roots(config, kit['entry']['candidate'])
+        for role, root in roots.items():
+            precheck_ssd_registered_tree(root, kit['trees'][role], kit['seals'][role])
+        for role, root in roots.items():
+            remove_registered_tree(root, kit['trees'][role])
+    # The durable registry is removed only after both halves of all registered
+    # obsolete trees are absent. The protected kit and all receipts stay intact.
+    ssd_retention_path().unlink()
+    fsync_dir(ssd_retention_path().parent)
+    print('UPDATE_SSD_RETENTION_CLEANUP_COMPLETE')
+
+
+def retry_ssd_retention_cleanup(config, deps, public_der, descriptors, signed_candidate, upload):
+    try:
+        cleanup_ssd_retention(config, deps, public_der, descriptors, signed_candidate, upload)
+    except Exception:
+        # Keep the healthy installation and any durable pending cleanup authority.
+        # Do not expose private paths, runtime values or backup names in logs.
+        print('UPDATE_SSD_RETENTION_CLEANUP_PENDING', file=sys.stderr)
+
+
 def finish_completed_bundle(config, deps, public_der, entry):
     require(
         entry['step'] == 'COMPLETE',
@@ -9354,7 +9733,7 @@ def archive(deps, *, ssd_channel=None):
             deployment, payload = verify_local_deployment(config, deps, key)
             require(payload == installed_payload, 'SSD installed signature differs from deployment')
             project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-            require_qualified_ssd_update_source(config, deps, installed, deployment, project)
+            upload = require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         else:
             assert_upload_lifecycle_off()
             if checkpoint_intent().exists():
@@ -9400,8 +9779,13 @@ def archive(deps, *, ssd_channel=None):
                         'STALE_RUN', deps)
                     return
 
+        def rotate_ssd():
+            if ssd_channel is not None:
+                retry_ssd_retention_cleanup(config, deps, key, lock_fds, (deployment, payload), upload)
+
         if not status_path.exists():
             if not marker_path.exists():
+                rotate_ssd()
                 return
             marker = read_json_root(marker_path, 0o640, GID, 4096)
             identity = marker.get('manifestSha256')
@@ -9415,6 +9799,7 @@ def archive(deps, *, ssd_channel=None):
             require(archived.get('manifestSha256') == identity, 'archived receipt differs from marker')
             os.unlink(marker_path)
             fsync_dir(status_dir)
+            rotate_ssd()
             return
         receipt = read_json_root(status_path, 0o640, GID, 4096, (1, 2))
         require(set(receipt) - {'reasonCode'} == {'format', 'status', 'manifestSha256', 'phase', 'updatedAt'} and
@@ -9451,6 +9836,7 @@ def archive(deps, *, ssd_channel=None):
         fsync_dir(status_dir)
         os.unlink(marker_path)
         fsync_dir(status_dir)
+        rotate_ssd()
     finally:
         release_operation_locks(lock_fds)
 
