@@ -18,6 +18,7 @@ import {
   type AppendWorkerAction,
   type ReapedAppendChild,
 } from "./nfs-append-supervision";
+import { isWriterSocketReap } from "./nfs-append-writer-client";
 import { NFS_APPEND_PENDING_READ_LIMIT } from "./nfs-append-read-policy";
 
 // Draft schema solely for the separately qualified durable operations block.
@@ -462,6 +463,50 @@ export class AppendOperationRepository {
       });
     });
   }
+  // Actual writer service path: commit the current DB-only authorization,
+  // immutable intent and *consumed* generation-specific launch claim in one
+  // CAS. There is no network/filesystem I/O or callable child inside the txn.
+  async claimPublish(
+    profile: NfsAppendSource,
+    input: AppendOperationRef,
+    revision: string,
+    generationId: string,
+    authorize: AppendAuthorize,
+  ): Promise<AppendOperation> {
+    return this.locked(profile, input, revision, async (m, o) => {
+      check(isUuid(generationId) && !o.claim && !o.holdReason && o.prepared);
+      check(
+        o.phase === "prepared" ||
+          (o.phase === "publishing" &&
+            ((o.linkAllowed && o.admission?.generationId === generationId) ||
+              (!o.linkAllowed && o.recovery === "retry-exact-intent"))),
+      );
+      const approval = parseAdmission(await authorize(m, o));
+      const admission = parseBoundAdmission({ ...approval, generationId });
+      const intent =
+        o.intent ?? createAppendPublishIntent(profile, o.prepared, approval);
+      const claim = parseAppendWorkerClaim({
+        claimId: randomUUID(),
+        operationId: o.reservation.operationId,
+        ownerId: o.reservation.ownerId,
+        sourceIdentity: profile.identity,
+        generationId,
+        action: "link",
+        revision: next(o.revision),
+        intentDigest: intent.intentDigest,
+      });
+      return this.save(m, profile, o, {
+        phase: "publishing",
+        intent,
+        admission,
+        claim,
+        stageAllowed: false,
+        linkAllowed: false,
+        holdReason: null,
+        recovery: null,
+      });
+    });
+  }
   async authorizePublish(
     profile: NfsAppendSource,
     input: AppendOperationRef,
@@ -520,7 +565,7 @@ export class AppendOperationRepository {
     input: AppendOperationRef,
     observation: unknown,
   ): Promise<AppendOperation> {
-    check(isReapedAppendChild(observation));
+    check(isReapedAppendChild(observation) || isWriterSocketReap(observation));
     return this.locked(
       profile,
       input,
