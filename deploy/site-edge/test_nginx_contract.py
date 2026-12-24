@@ -39,6 +39,7 @@ class RealNginxContractTest(unittest.TestCase):
         self.sock = self.root / 'edge.sock'
         self.upstream = self.root / 'upstream.sock'
         self.ready = self.root / 'READY'
+        self.manual=self.root/'OPEN';self.manual.touch()
         assets = self.root / 'assets'
         assets.mkdir()
         for name in ('maintenance.html', 'maintenance.json'):
@@ -48,7 +49,7 @@ class RealNginxContractTest(unittest.TestCase):
         maps, gate, locations = render_nginx_contract()
         # Relocate the two controlled production paths only, no route/header
         # behavioral changes in this harness.
-        gate = gate.replace('/run/homecloud-site-edge/READY', str(self.ready))
+        gate = gate.replace('/run/homecloud-site-edge/READY', str(self.ready)).replace('/run/homecloud-site-manual/OPEN',str(self.manual))
         locations = locations.replace('/usr/share/homecloud-site-edge/', str(assets) + '/')
         config = self.root / 'nginx.conf'
         config.write_text(f'''pid {self.root}/nginx.pid;

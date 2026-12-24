@@ -26,6 +26,7 @@ class BootReadyTest(unittest.TestCase):
         self.root=Path(tmp.name).resolve();assets=self.root/'assets';assets.mkdir(mode=0o755)
         for name in ('maintenance.html','maintenance.json'):
             shutil.copyfile(ROOT/name,assets/name)
+        manual=self.root/'manual';manual.mkdir();(manual/'OPEN').touch()
         startup,control=render_edge_boot_scripts()
         (self.root/'startup.sh').write_text(startup)
         (self.root/'control.sh').write_text(control)
@@ -48,6 +49,7 @@ server {{
                            '--mount',f'type=bind,src={self.root}/control.sh,dst=/edge-control.sh,readonly',
                            '--mount',f'type=bind,src={self.root}/fixture.conf,dst=/etc/nginx/conf.d/default.conf,readonly',
                            '--mount',f'type=bind,src={assets},dst=/usr/share/homecloud-site-edge,readonly',
+                           '--mount',f'type=bind,src={manual},dst=/run/homecloud-site-manual,readonly',
                            '--entrypoint','/bin/sh',IMAGE,'/edge-startup.sh')
         self.assertEqual(result.returncode,0,result.stderr.decode())
         self.cid=result.stdout.decode().strip();self.assertRegex(self.cid,r'^[0-9a-f]{64}$')

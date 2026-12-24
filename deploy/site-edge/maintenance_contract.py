@@ -4,12 +4,14 @@ The host supplies already verified authority and owns any READY marker. This
 module does not verify signatures, inspect Docker, change ports, or grant access.
 """
 from dataclasses import dataclass
+import base64
+import hashlib
 import re
 from typing import Optional
 
 # Exact browser navigation routes at v1.0.9 (frontend/src/App.tsx). Unknown
 # routes, assets, API and downloads must not be rewritten into an HTML body.
-DOCUMENT_ROUTE = r'^(?:/|/login/?|/files/?|/files/(?:folders/[^/]+|trash|favorites|search|libraries(?:/[^/]+)?|preview/holidays)/?|/(?:share|library-share)/[^/]+/?)$'
+DOCUMENT_ROUTE = r'^(?:/|/login/?|/maintenance-admin|/files/?|/files/(?:folders/[^/]+|trash|favorites|search|libraries(?:/[^/]+)?|preview/holidays)/?|/(?:share|library-share)/[^/]+/?)$'
 # Respect an explicitly unacceptable HTML media range (q=0). Content
 # negotiation never changes the independently allowlisted API/path boundary.
 HTML_ACCEPT = r'(?:^|,\s*)text/html(?=\s*(?:;|,|$))(?![^,]*;\s*q\s*=\s*0(?:\.0*)?(?=\s*(?:;|,|$)))'
@@ -56,6 +58,11 @@ map "$hc_maintenance_document_method$hc_maintenance_no_range$hc_maintenance_docu
     default maintenance.json;
     1111 maintenance.html;
 }}
+map "$request_method:$uri" $hc_manual_recovery_allowed {{
+    default 0;
+    "~^POST:/api/v1/auth/(login|logout)$" 1;
+    "~^(GET|PUT):/api/v1/admin/site-maintenance$" 1;
+}}
 '''
     # nginx's dynamic file check misses invalid content by design: READY is a
     # positive marker, in a root-governed per-edge process tmpfs, not user input.
@@ -65,6 +72,9 @@ map "$hc_maintenance_document_method$hc_maintenance_no_range$hc_maintenance_docu
 proxy_intercept_errors off;
 error_page 503 =503 /__hc_site_edge__/$hc_maintenance_asset;
 if (!-f /run/homecloud-site-edge/READY) { return 503; }
+set $hc_manual_gate 1;
+if (!-f /run/homecloud-site-manual/OPEN) { set $hc_manual_gate $hc_manual_recovery_allowed; }
+if ($hc_manual_gate = 0) { return 503; }
 '''
     security = '''    add_header Retry-After 60 always;
     add_header Cache-Control "no-store" always;
@@ -88,10 +98,45 @@ if (!-f /run/homecloud-site-edge/READY) { return 503; }
     return maps, gate, locations
 
 
+def render_manual_recovery_location(admin_page: bytes):
+    """Only a single exact signed inline script, never arbitrary script-src.
+
+    This location is available solely under the verified host READY in the
+    manual-closed state; login and admin API authorization are still backend
+    JWT/role checks. Automatic outage never reaches any recovery API.
+    """
+    if type(admin_page) is not bytes or not 0 < len(admin_page) <= 32768:
+        raise ValueError('invalid signed maintenance recovery asset')
+    scripts=re.findall(br'<script>(.*?)</script>',admin_page,re.S)
+    if len(scripts)!=1 or len(re.findall(br'<script(?:\s|>)',admin_page,re.I))!=1:
+        raise ValueError('unsupported signed recovery script layout')
+    script_hash=base64.b64encode(hashlib.sha256(scripts[0]).digest()).decode('ascii')
+    return f'''location = /maintenance-admin {{
+    open_file_cache off;
+    error_page 503 =503 /__hc_site_edge__/$hc_maintenance_asset;
+    if (!-f /run/homecloud-site-edge/READY) {{ return 503; }}
+    if (-f /run/homecloud-site-manual/OPEN) {{ return 404; }}
+    if ($request_method !~ ^(GET|HEAD)$) {{ return 503; }}
+    if ($http_range != "") {{ return 503; }}
+    alias /usr/share/homecloud-site-edge/maintenance-admin.html;
+    types {{ }}
+    default_type text/html;
+    charset utf-8;
+    add_header Cache-Control "no-store" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'sha256-{script_hash}'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
+}}
+'''
+
+
 PRIVATE_INGRESS_SOCKET = '/run/homecloud-site-private/ingress.sock'
 
 
-def render_private_transport(legacy_template: str):
+def render_private_transport(legacy_template: str, admin_page: bytes):
     """Derive outer and inner nginx configs from the *verified signed* template.
 
     This structural transform deliberately accepts only the v1.0.9 listener
@@ -119,6 +164,7 @@ def render_private_transport(legacy_template: str):
     )
     # The final server is the trusted TLS host (the other two are the original
     # HTTP/ACME and unknown-host TLS boundaries). Error assets are internal.
+    locations += render_manual_recovery_location(admin_page)
     outer = outer.rstrip()[:-1] + '\n' + '\n'.join('  ' + line for line in locations.strip().splitlines()) + '\n}\n'
 
     # The inner keeps its existing loopback HTTPS healthcheck, but exposes no

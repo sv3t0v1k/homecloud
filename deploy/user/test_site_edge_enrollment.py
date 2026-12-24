@@ -34,7 +34,7 @@ VALUES = dict(PUBLIC_HOST='hc.example', PUBLIC_BIND_IP='192.168.3.120',
 CONFIG = dict(public_host='hc.example', https_port=8443,
               compose_project_dir=str(Path(__file__).resolve().parents[2]))
 ASSETS = ('deploy/site-edge/maintenance_contract.py', 'deploy/site-edge/maintenance.html',
-          'deploy/site-edge/maintenance.json')
+          'deploy/site-edge/maintenance.json', 'deploy/site-edge/maintenance-admin.html')
 
 
 def release_lock():
@@ -106,6 +106,9 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(worker, 'verify_deployment_parents'))
         self.stack.enter_context(mock.patch.object(worker, 'ROOT_UID', __import__('os').getuid()))
         self.stack.enter_context(mock.patch.object(worker, 'ROOT_GID', __import__('os').getgid()))
+        self.stack.enter_context(mock.patch.object(worker, 'GID',os.getgid()))
+        self.stack.enter_context(mock.patch.object(worker, 'BACKEND_UID',os.getuid()))
+        os.chown(worker.BASE_DIR/'inbox',os.getuid(),os.getgid());(worker.BASE_DIR/'inbox').chmod(0o770)
         source = Path(__file__).resolve().parents[2]
         assets = {name:(source/name).read_bytes() for name in ASSETS}
         self.lock['source_files'] = {name:hashlib.sha256(payload).hexdigest() for name,payload in assets.items()}
@@ -680,6 +683,20 @@ networks:
         with self.assertRaises(worker.Refusal):worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
         self.assertTrue(worker.site_edge_pending_path().exists());self.assertFalse(worker.site_edge_active_path().exists())
 
+    def test_manual_directory_available_only_after_active_and_open_cause_survives_reconcile(self):
+        root,intent,ops=self.active_fixture();context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
+        manual=context['manual'];self.assertFalse((manual/'AVAILABLE').exists())
+        self.assertTrue(worker.site_edge_manual_open(manual))
+        worker.publish_site_edge_active(self.config,object(),(3,4),intent,ops)
+        self.assertTrue((manual/'AVAILABLE').is_file());self.assertEqual(manual.stat().st_mode & 0o7777,0o1775)
+        (manual/'OPEN').unlink()
+        context=worker.qualified_active_site_edge(self.config,deps=object())
+        self.assertFalse(worker.site_edge_manual_open(context['manual']))
+        # Host requalification cannot silently reset the administrator's flag.
+        self.assertFalse((manual/'OPEN').exists())
+        old=manual.with_name('old-manual');manual.rename(old);manual.mkdir(mode=0o1775)
+        with self.assertRaises(worker.Refusal):worker.qualified_active_site_edge(self.config,deps=object())
+
     def test_outer_plan_has_no_app_network_credentials_or_writable_host_mounts(self):
         root,intent=self.setup_intent()
         context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)
@@ -694,6 +711,7 @@ networks:
             '/etc/nginx/nginx.conf','/etc/nginx/conf.d/default.conf','/etc/nginx/conf.d/00-site-edge-maps.conf',
             '/etc/nginx/conf.d/upgrade.conf','/edge-startup.sh','/edge-control.sh',
             '/usr/share/homecloud-site-edge/maintenance.html','/usr/share/homecloud-site-edge/maintenance.json',
+            '/usr/share/homecloud-site-edge/maintenance-admin.html','/run/homecloud-site-manual',
             '/run/homecloud-site-private','/etc/nginx/tls','/var/www/acme'})
         args=worker.site_edge_outer_create_args(plan)
         self.assertIn('--read-only',args);self.assertIn('--cap-drop',args)
@@ -844,7 +862,7 @@ networks:
 
     def setup_qualification(self):
         self.stack = ExitStack(); self.addCleanup(self.stack.close)
-        base = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        base = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         (base / 'status').mkdir(); (base / 'inbox').mkdir()
         self.stack.enter_context(mock.patch.object(worker, 'BASE_DIR', base))
         lock = release_lock(); self.lock = lock

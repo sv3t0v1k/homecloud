@@ -47,7 +47,7 @@ def main():
     project='hc-edge-lab-'+uuid.uuid4().hex[:8];identity=hashlib.sha256(project.encode()).hexdigest()
     app=root/'app';app.mkdir();etc=root/'etc';etc.mkdir(mode=0o700)
     updater=root/'updater';(updater/'status'/'archive').mkdir(parents=True,mode=0o700)
-    (updater/'inbox').mkdir(mode=0o700);(etc/'maintenance').mkdir();(etc/'maintenance').chmod(0o711)
+    (updater/'inbox').mkdir(mode=0o770);os.chown(updater/'inbox',0,worker.GID);os.chmod(updater/'inbox',0o770);(etc/'maintenance').mkdir();(etc/'maintenance').chmod(0o711)
     http_port,https_port=port(),port()
     while https_port==http_port: https_port=port()
     tls=root/'tls';(tls/'current').mkdir(parents=True);acme=root/'acme';acme.mkdir()

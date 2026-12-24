@@ -12,7 +12,7 @@ import textwrap
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / 'deploy/user/update-worker.py'
 FILES = ('deploy/site-edge/maintenance_contract.py', 'deploy/site-edge/maintenance.html',
-         'deploy/site-edge/maintenance.json')
+         'deploy/site-edge/maintenance.json', 'deploy/site-edge/maintenance-admin.html')
 START = '# BEGIN GENERATED SITE EDGE CAPSULE\n'
 END = '# END GENERATED SITE EDGE CAPSULE\n'
 

@@ -79,10 +79,10 @@ class MaintenanceContractTest(unittest.TestCase):
 
     def test_signed_legacy_template_derives_outer_and_loopback_unix_inner_without_other_ports(self):
         legacy = (ROOT.parent / 'ingress' / 'default.conf.template').read_text(encoding='utf-8')
-        maps, outer, inner = self.contract.render_private_transport(legacy)
+        maps, outer, inner = self.contract.render_private_transport(legacy,(ROOT/'maintenance-admin.html').read_bytes())
         self.assertIn('map $uri $hc_maintenance_document_route', maps)
         self.assertEqual(outer.count('proxy_pass http://unix:/run/homecloud-site-private/ingress.sock:;'), 3)
-        self.assertEqual(outer.count('if (!-f /run/homecloud-site-edge/READY) { return 503; }'), 3)
+        self.assertEqual(outer.count('if (!-f /run/homecloud-site-edge/READY) { return 503; }'), 4)
         for line in ('listen 80 default_server;', 'listen 443 ssl default_server;', 'listen 443 ssl;',
                      'client_max_body_size 1024m;', 'proxy_read_timeout 3600s;',
                      'proxy_set_header Range $http_range;'):
@@ -103,7 +103,24 @@ class MaintenanceContractTest(unittest.TestCase):
                         legacy.replace('listen 80 default_server;', 'listen 81 default_server;'),
                         legacy.replace('listen 443 ssl;', 'listen 443 ssl; listen 444 ssl;')):
             with self.assertRaises(ValueError):
-                self.contract.render_private_transport(changed)
+                self.contract.render_private_transport(changed,(ROOT/'maintenance-admin.html').read_bytes())
+
+    def test_manual_gate_independent_and_recovery_csp_uses_exact_signed_script(self):
+        import base64, hashlib, re
+        page=(ROOT/'maintenance-admin.html').read_bytes()
+        maps,gate,locations=self.contract.render_nginx_contract()
+        self.assertIn('if (!-f /run/homecloud-site-manual/OPEN)',gate)
+        self.assertIn('~^POST:/api/v1/auth/(login|logout)$',maps)
+        self.assertIn('~^(GET|PUT):/api/v1/admin/site-maintenance$',maps)
+        self.assertNotIn('/api/v1/files',maps)
+        recovery=self.contract.render_manual_recovery_location(page)
+        script=re.search(br'<script>(.*?)</script>',page,re.S).group(1)
+        expected='sha256-'+base64.b64encode(hashlib.sha256(script).digest()).decode()
+        self.assertIn(expected,recovery);self.assertIn("connect-src 'self'",recovery)
+        self.assertIn('if (!-f /run/homecloud-site-edge/READY) { return 503; }',recovery)
+        self.assertIn('location = /maintenance-admin',recovery)
+        self.assertIn('if (-f /run/homecloud-site-manual/OPEN) { return 404; }',recovery)
+        with self.assertRaises(ValueError):self.contract.render_manual_recovery_location(page+b'<script>bad</script>')
 
     def test_per_start_gate_scripts_require_ephemeral_root_owned_state_and_nonce(self):
         startup, control = self.contract.render_edge_boot_scripts()

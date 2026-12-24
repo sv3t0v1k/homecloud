@@ -32,6 +32,7 @@ class RealPrivateTransportTest(unittest.TestCase):
         self.private_socket = self.root/'inner.sock'
         self.frontend_socket = self.root/'frontend.sock'
         self.ready = self.root/'READY'
+        self.manual=self.root/'OPEN';self.manual.touch()
         self.outer_tls = loopback_port()
         self.outer_http = loopback_port()
         self.inner_tls = loopback_port()
@@ -42,10 +43,10 @@ class RealPrivateTransportTest(unittest.TestCase):
                         '-subj','/CN=hc.test','-keyout',str(self.key),'-out',str(self.certificate)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
         assets = self.root/'assets'; assets.mkdir()
-        for name in ('maintenance.html', 'maintenance.json'):
+        for name in ('maintenance.html', 'maintenance.json','maintenance-admin.html'):
             shutil.copyfile(ROOT/name, assets/name)
         template = (ROOT.parent/'ingress'/'default.conf.template').read_text(encoding='utf-8')
-        maps, outer, inner = render_private_transport(template)
+        maps, outer, inner = render_private_transport(template,(ROOT/'maintenance-admin.html').read_bytes())
         # Only relocate fixture socket paths, certificate paths, listener ports
         # and actual frontend DNS name. Preserve the generated trust/proxy rules.
         def common(conf):
@@ -61,6 +62,7 @@ class RealPrivateTransportTest(unittest.TestCase):
                  .replace('listen 80 default_server;', f'listen 127.0.0.1:{self.outer_http} default_server;')
                  .replace('listen 443 ssl', f'listen 127.0.0.1:{self.outer_tls} ssl')
                  .replace('/run/homecloud-site-edge/READY', str(self.ready))
+                 .replace('/run/homecloud-site-manual/OPEN', str(self.manual))
                  .replace('/usr/share/homecloud-site-edge/', str(assets)+'/'))
         upgrade = (ROOT.parent/'ingress'/'upgrade.conf').read_text(encoding='utf-8')
         frontend = f'''server {{
@@ -168,6 +170,24 @@ http {{
         status, _, body = self.https(self.outer_tls,'/api/v1/files/1/download',
                                       Accept='text/html',Range='bytes=8-32')
         self.assertEqual(status,503);self.assertEqual(json.loads(body)['code'],'SITE_MAINTENANCE')
+
+    def test_manual_closed_allows_only_admin_recovery_when_host_ready(self):
+        self.ready.touch();self.manual.unlink()
+        for path in ('/share/known','/library-share/unknown','/api/v1/files/1/download'):
+            self.assertEqual(self.https(self.outer_tls,path,Accept='text/html')[0],503)
+        status,headers,body=self.https(self.outer_tls,'/maintenance-admin',Accept='text/html')
+        self.assertEqual(status,200);self.assertEqual(body,(ROOT/'maintenance-admin.html').read_bytes())
+        self.assertIn('sha256-',headers['content-security-policy']);self.assertEqual(headers['cache-control'],'no-store')
+        for method,path in (('POST','/api/v1/auth/login'),('POST','/api/v1/auth/logout'),('GET','/api/v1/admin/site-maintenance'),('PUT','/api/v1/admin/site-maintenance')):
+            self.assertEqual(self.https(self.outer_tls,path,method=method)[0],200)
+        for method,path in (('GET','/api/v1/auth/login'),('POST','/api/v1/auth/refresh'),('POST','/api/v1/admin/site-maintenance'),('GET','/api/v1/admin/site-maintenance/'),('GET','/api/v1/admin/SITE-MAINTENANCE')):
+            self.assertEqual(self.https(self.outer_tls,path,method=method)[0],503)
+        self.ready.unlink()
+        for method,path in (('GET','/maintenance-admin'),('POST','/api/v1/auth/login'),('PUT','/api/v1/admin/site-maintenance')):
+            self.assertEqual(self.https(self.outer_tls,path,method=method,Accept='text/html')[0],503)
+        self.ready.touch();self.manual.touch()
+        self.assertEqual(self.https(self.outer_tls,'/maintenance-admin')[0],404)
+        self.assertEqual(self.https(self.outer_tls,'/share/previously-shared')[0],200)
 
 
 if __name__ == '__main__':
