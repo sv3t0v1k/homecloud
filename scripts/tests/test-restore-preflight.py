@@ -28,7 +28,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 49 or MIGRATIONS[-8:] != [
+if len(MIGRATIONS) != 50 or MIGRATIONS[-9:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -37,6 +37,7 @@ if len(MIGRATIONS) != 49 or MIGRATIONS[-8:] != [
     "1792832900000:OwnerAdmissionReceipts1792832900000",
     "1792833000000:UploadAdmissionSettings1792833000000",
     "1792833100000:NativeDownloadContinuation1792833100000",
+    "1792833200000:ActiveSessionManagement1792833200000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -175,6 +176,7 @@ docker() {
         *"SELECT count(*) FROM public.migrations"*) printf '1\n' ;;
         *"SELECT string_agg"*) printf 'id,storagePath\n' ;;
         *"-qAt -f -") cat >/dev/null; printf 't\n' ;;
+        *"Exact active session management catalog"*) printf 't\n' ;;
         *"Exact native download continuation catalog"*) printf 't\n' ;;
         *"Exact upload admission settings catalog"*) printf 'eb8c4d756d1f2584b8e76937409b7679833d252074de0a5ca652f86b9d4896c2\n' ;;
         *"Exact upload admission settings singleton"*) printf 't\n' ;;

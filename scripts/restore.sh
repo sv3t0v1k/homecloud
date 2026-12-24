@@ -363,11 +363,13 @@ except (ValueError, TypeError):
 1792833000000:UploadAdmissionSettings1792833000000"
         local EXPECTED_NATIVE_MIGRATIONS="$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS
 1792833100000:NativeDownloadContinuation1792833100000"
+        local EXPECTED_ACTIVE_SESSIONS_MIGRATIONS="$EXPECTED_NATIVE_MIGRATIONS
+1792833200000:ActiveSessionManagement1792833200000"
         local WITH_UPLOAD_ADMISSION=false
-        if [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ]; then
           WITH_UPLOAD_ADMISSION=true
         fi
-        if [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ]; then
           local NATIVE_CATALOG
           NATIVE_CATALOG=$(validation_psql -qAt -c "$(cat <<'NATIVE_SQL'
 /* Exact native download continuation catalog */
@@ -390,7 +392,31 @@ NATIVE_SQL
           )") || die "Native download continuation catalog check failed"
           [ "$NATIVE_CATALOG" = t ] || die "Native download catalog differs or transient grants were restored"
         fi
-        if { [ "$TABLE_COUNT" = 28 ] && [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ]; } || {
+        if [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ]; then
+          local SESSION_CATALOG
+          SESSION_CATALOG=$(validation_psql -qAt -c "$(cat <<'SESSION_SQL'
+/* Exact active session management catalog */
+WITH cols AS (
+  SELECT a.attrelid AS rel, a.attname AS name, format_type(a.atttypid,a.atttypmod) AS typ,
+         a.attnotnull AS required, a.attidentity = '' AND a.attgenerated = '' AS ordinary,
+         pg_get_expr(d.adbin,d.adrelid,false) AS def
+  FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+  WHERE a.attnum>0 AND NOT a.attisdropped AND (
+    (a.attrelid='public.users'::regclass AND a.attname='legacyAccessRevoked') OR
+    (a.attrelid='public.refresh_tokens'::regclass AND a.attname='deviceLabel'))
+)
+SELECT count(*)=2 AND COALESCE(bool_and(ordinary AND (
+  (rel='public.users'::regclass AND typ='boolean' AND required AND def IS NOT DISTINCT FROM 'false') OR
+  (rel='public.refresh_tokens'::regclass AND typ='character varying(64)' AND NOT required AND def IS NULL)
+)),false) FROM cols;
+SESSION_SQL
+          )") || die "Active session management catalog check failed"
+          [ "$SESSION_CATALOG" = t ] || die "Active session management catalog differs from confirmed schema"
+        fi
+        if { [ "$TABLE_COUNT" = 28 ] && [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ]; } || {
+          [ "$TABLE_COUNT" = 28 ] && [ "${1:-historical}" != current ] &&
+            [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ];
+        } || {
           [ "$TABLE_COUNT" = 28 ] && [ "${1:-historical}" != current ] &&
             [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ];
         } || {

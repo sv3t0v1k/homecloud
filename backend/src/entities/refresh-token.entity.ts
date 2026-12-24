@@ -25,6 +25,9 @@ export class RefreshTokenEntity {
   @Column({ type: "uuid", nullable: true })
   authFamilyId?: string | null;
 
+  @Column({ type: "varchar", length: 64, nullable: true })
+  deviceLabel?: string | null;
+
   @Column({ default: false })
   revoked!: boolean;
 

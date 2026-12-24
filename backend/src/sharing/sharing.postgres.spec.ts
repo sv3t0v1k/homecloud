@@ -1,3 +1,4 @@
+import { ActiveSessionManagement1792833200000 } from "../migrations/1792833200000-ActiveSessionManagement";
 import { StorageLocationEntity } from "../entities/storage-location.entity";
 import { randomUUID } from "node:crypto";
 import { ForbiddenException, NotFoundException, UnauthorizedException } from "@nestjs/common";
@@ -99,6 +100,7 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     }
     await new PublicShareAppearance1792832400000().up(migrationRunner);
     await new PublicFolderShowcase1792832600000().up(migrationRunner);
+    await new ActiveSessionManagement1792833200000().up(migrationRunner);
     await dataSource.query(
       `INSERT INTO "${schema}"."users" ("id", "email", "password", "isActive") VALUES ($1, $2, $3, $4)`,
       [testUserId, "test@test", "test-password", true],

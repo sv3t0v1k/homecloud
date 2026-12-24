@@ -497,14 +497,24 @@ describe("AuthService - Phase 3", () => {
       expect(harness.revokeAllExecute).toHaveBeenCalledTimes(1);
     });
 
-    it("should revoke all user tokens when reuse is detected", async () => {
+    it("should revoke all user tokens when reuse is detected in a live family", async () => {
       const oldHash = refreshTokenDigest("token-a");
+      const family = "a41e9702-33b9-4aea-9407-fc1b59002124";
       const harness = useTransaction([
         {
           id: 1,
           tokenHash: oldHash,
           userId: 1,
           revoked: true,
+          authFamilyId: family,
+          expiresAt: new Date(Date.now() + 86400000),
+        },
+        {
+          id: 2,
+          tokenHash: refreshTokenDigest("replacement"),
+          userId: 1,
+          revoked: false,
+          authFamilyId: family,
           expiresAt: new Date(Date.now() + 86400000),
         },
       ]);
@@ -665,9 +675,10 @@ describe("AuthService - Phase 3", () => {
       await service.logout(1, "token-a", "1");
 
       await expect(service.refresh(1, "token-a")).rejects.toThrow(
-        "Refresh token was reused",
+        "Invalid refresh token",
       );
       expect(harness.records[0].revoked).toBe(true);
+      expect(harness.revokeAllExecute).not.toHaveBeenCalled();
     });
   });
 

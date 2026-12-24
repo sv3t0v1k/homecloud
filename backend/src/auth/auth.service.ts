@@ -1,13 +1,17 @@
 import {
   Injectable,
   UnauthorizedException,
+  ConflictException,
+  NotFoundException,
   Logger,
   OnModuleInit,
   OnModuleDestroy,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository, EntityManager, LessThan } from "typeorm";
+import { Repository, EntityManager, LessThan, MoreThan, Not, IsNull } from "typeorm";
 import { UserEntity } from "../entities/user.entity";
+import type { UserInfo } from "./jwt.strategy";
+import { deviceLabel } from "./session-device";
 import { hasActiveAuthFamily } from "./auth-family";
 import { normalizeUserEmail } from "../users/user-email";
 import {
@@ -81,7 +85,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async login(email: string, password: string): Promise<Tokens> {
+  async login(email: string, password: string, agent?: string): Promise<Tokens> {
     const canonicalEmail = await normalizeUserEmail(
       this.userRepository.manager,
       email,
@@ -118,12 +122,12 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           throw new UnauthorizedException("Invalid credentials");
         }
 
-        return this.generateTokens(manager, user);
+        return this.generateTokens(manager, user, agent);
       },
     );
   }
 
-  async refresh(userId: number, refreshToken: string): Promise<Tokens> {
+  async refresh(userId: number, refreshToken: string, agent?: string): Promise<Tokens> {
     const verified = await this.verifyRefreshToken(refreshToken);
 
     if (verified.sub !== userId) {
@@ -153,6 +157,14 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         );
 
         if (!storedToken) {
+          throw new UnauthorizedException("Invalid refresh token");
+        }
+
+        // Restore deliberately clears family identifiers, including valid
+        // refresh rows. A live row can recover a new family, never a sidless JWT.
+        // A revoked row without an identifiable live family (including a
+        // closed family after restore) cannot revoke the surviving account.
+        if (storedToken.revoked && !storedToken.authFamilyId) {
           throw new UnauthorizedException("Invalid refresh token");
         }
 
@@ -196,6 +208,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           expiresAt: issued.expiresAt,
           userId,
           authFamilyId,
+          deviceLabel: storedToken.deviceLabel ?? deviceLabel(agent),
         });
 
         await manager.save(entity);
@@ -226,7 +239,8 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       if (
         !user ||
         !user.isActive ||
-        !sessionVersionMatches(sessionVersion, user.sessionVersion)
+        !sessionVersionMatches(sessionVersion, user.sessionVersion) ||
+        (!authFamilyId && user.legacyAccessRevoked)
       ) {
         throw new UnauthorizedException();
       }
@@ -293,6 +307,60 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  private async lockManagingSession(manager: EntityManager, actor: UserInfo) {
+    const user = await lockSessionUser(manager, actor.userId);
+    if (!user || !user.isActive || !sessionVersionMatches(actor.sessionVersion, user.sessionVersion)) {
+      throw new UnauthorizedException();
+    }
+    if (!actor.authFamilyId) {
+      if (user.legacyAccessRevoked) throw new UnauthorizedException();
+      throw new ConflictException({ code: "SESSION_UPGRADE_REQUIRED", message: "Refresh your session before managing devices" });
+    }
+    if (!await hasActiveAuthFamily(manager, user.id, actor.authFamilyId)) throw new UnauthorizedException();
+    return { user, current: actor.authFamilyId };
+  }
+
+  async listSessions(actor: UserInfo, page: number) {
+    const pageSize = 25;
+    return this.refreshTokenRepository.manager.transaction(async manager => {
+      const { user, current } = await this.lockManagingSession(manager, actor);
+      const active = { userId: user.id, revoked: false, expiresAt: MoreThan(new Date()) };
+      const select = { authFamilyId: true, deviceLabel: true, createdAt: true } as const;
+      const activeCurrent = await manager.findOne(RefreshTokenEntity, { where: { ...active, authFamilyId: current }, select });
+      if (!activeCurrent) throw new UnauthorizedException();
+      const [others, total] = await manager.findAndCount(RefreshTokenEntity, {
+        where: { ...active, authFamilyId: Not(current) }, select,
+        order: { createdAt: "DESC", authFamilyId: "ASC" }, take: pageSize, skip: (page - 1) * pageSize,
+      });
+      const legacyCount = await manager.countBy(RefreshTokenEntity, { ...active, authFamilyId: IsNull() });
+      const view = (row: RefreshTokenEntity, current: boolean) => ({
+        id: row.authFamilyId!, deviceLabel: row.deviceLabel ?? null, lastActivityAt: row.createdAt, current,
+      });
+      return { current: view(activeCurrent, true), items: others.map(row => view(row, false)), page, pageSize, total, legacyCount };
+    });
+  }
+
+  async revokeSession(actor: UserInfo, targetFamily: string) {
+    return this.refreshTokenRepository.manager.transaction(async manager => {
+      const { user, current } = await this.lockManagingSession(manager, actor);
+      if (targetFamily === current) throw new ConflictException("Cannot revoke current session");
+      if (!await hasActiveAuthFamily(manager, user.id, targetFamily)) throw new NotFoundException("Session unavailable");
+      await this.closeAuthFamily(manager, user.id, targetFamily);
+      return { revoked: true };
+    });
+  }
+
+  async revokeOtherSessions(actor: UserInfo) {
+    return this.refreshTokenRepository.manager.transaction(async manager => {
+      const { user, current } = await this.lockManagingSession(manager, actor);
+      await manager.update(UserEntity, { id: user.id }, { legacyAccessRevoked: true });
+      await manager.createQueryBuilder().update(RefreshTokenEntity).set({ revoked: true, revokedAt: new Date() })
+        .where('user_id = :userId AND "authFamilyId" IS DISTINCT FROM :current AND revoked = false', { userId: user.id, current }).execute();
+      await manager.query('DELETE FROM viewer_capabilities WHERE "userId"=$1 AND "authFamilyId" IS DISTINCT FROM $2', [user.id, current]);
+      return { revoked: true };
+    });
+  }
+
   async revokeAllUserTokens(userId: number): Promise<void> {
     await this.refreshTokenRepository.manager.transaction(
       async (manager) => {
@@ -326,6 +394,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     oldPassword: string,
     newPassword: string,
     sessionVersion: string,
+    authFamilyId?: string,
   ): Promise<void> {
     const snapshot = await this.userRepository.findOne({
       where: { id: userId },
@@ -355,7 +424,8 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
           !user ||
           !user.isActive ||
           user.password !== snapshot.password ||
-          !sessionVersionMatches(sessionVersion, user.sessionVersion)
+          !sessionVersionMatches(sessionVersion, user.sessionVersion) ||
+          (authFamilyId ? !await hasActiveAuthFamily(manager, userId, authFamilyId) : user.legacyAccessRevoked)
         ) {
           throw new UnauthorizedException();
         }
@@ -478,6 +548,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
   private async generateTokens(
     manager: EntityManager,
     user: UserEntity,
+    agent?: string,
   ): Promise<Tokens> {
     const authFamilyId = randomUUID();
     const issued = await this.issueTokens(user, authFamilyId);
@@ -487,6 +558,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       expiresAt: issued.expiresAt,
       userId: user.id,
       authFamilyId,
+      deviceLabel: deviceLabel(agent),
     });
 
     await manager.save(entity);
