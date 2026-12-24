@@ -14,7 +14,7 @@ type AdminPanel = {
 type Folder = {
   id: string; path: string[]; identity: string; replaced: boolean;
   readMode: 'closed' | 'all' | 'users' | null; readUsers: number[] | null;
-  uploadUsers: number[] | null; publishUsers: number[] | null
+  uploadUsers: number[] | null; publishUsers: number[] | null; appendTarget?: boolean
 }
 
 const listError = 'Не удалось получить список библиотек.'
@@ -190,7 +190,7 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
   return <form className="external-libraries__policy" onSubmit={(event) => {
     event.preventDefault()
     if (folder.replaced && !confirmed) return
-    save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers: readOnly ? null : uploadUsers, publishUsers: readOnly ? null : publishUsers })
+    save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers: readOnly ? (folder.appendTarget === true ? uploadUsers : null) : uploadUsers, publishUsers: readOnly ? null : publishUsers })
   }}>
     {loadError ? <p role="alert">Список пользователей не удалось загрузить.</p> : null}
     {folder.replaced ? <label><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.currentTarget.checked)} /> Применить настройки к новой папке</label> : null}
@@ -198,7 +198,11 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
       <option value="">Наследовать</option><option value="closed">Запретить</option><option value="all">Всем вошедшим</option><option value="users">Выбранным пользователям</option>
     </select></label>
     {readMode === 'users' ? selectUsers(readUsers, setReadUsers, 'Кто может читать') : null}
-    {readOnly ? <p className="muted">NFS доступна только для чтения. Загрузка и гостевые ссылки отключены.</p> : <>
+    {readOnly ? (folder.appendTarget === true ? <>
+      <p className="muted">Разрешить добавление новых файлов только в эту папку. Замена файлов и гостевые ссылки отключены.</p>
+      {selectUsers(uploadUsers ?? [], setUploadUsers, 'Кто может добавлять файлы')}
+      {uploadUsers && uploadUsers.length > 0 ? <button type="button" className="button button--ghost" disabled={busy} onClick={() => setUploadUsers([])}>Отключить добавление</button> : null}
+    </> : <p className="muted">NFS доступна только для чтения. Загрузка и гостевые ссылки отключены.</p>) : <>
     <label>Загрузка<select value={uploadUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setUploadUsers(event.currentTarget.value === 'inherit' ? null : [])}>
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>

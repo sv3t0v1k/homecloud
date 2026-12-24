@@ -53,3 +53,13 @@
   .library-directory .library-directory__list .file-meta:nth-child(2) { margin-inline-start: 30px; }
   .library-directory .library-directory__list .file-actions { flex: 0 0 auto; }
 }
+
+/* Same dialog controls and typography; keep proof state and progress distinct. */
+.nfs-append-upload,.nfs-append-upload label,.nfs-append-upload__progress { display:grid; gap:var(--space-2); min-width:0; }
+.nfs-append-upload { gap:var(--space-3); }
+.nfs-append-upload p { margin:0; overflow-wrap:anywhere; }
+.nfs-append-upload__receipt { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-2); border:1px solid var(--divider); border-radius:.65rem; padding:var(--space-3); min-width:0; }
+.nfs-append-upload__receipt strong { overflow-wrap:anywhere; min-width:0; }
+.nfs-append-upload__receipt small { color:var(--text-secondary); }
+.nfs-append-upload__receipt p { grid-column:1/-1; }
+.nfs-append-upload progress { width:100%; min-width:0; }
