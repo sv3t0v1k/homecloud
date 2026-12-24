@@ -325,10 +325,8 @@ export class ExternalLibrariesService {
   async list(actor: UserInfo) {
     if (!this.allSources.length) return [];
     const identities = this.allSources.map(({ identity }) => identity);
-    const rows = await this.db.query<
-      Pick<LibraryRow, "id" | "name" | "source_identity">[]
-    >(
-      "SELECT id, name, source_identity FROM external_libraries WHERE source_identity = ANY($1::text[]) ORDER BY name,id",
+    const rows = await this.db.query<LibraryRow[]>(
+      "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE source_identity = ANY($1::text[]) ORDER BY name,id",
       [identities],
     );
     const result: {
@@ -337,6 +335,7 @@ export class ExternalLibrariesService {
       available: boolean;
       readOnly?: true;
     }[] = [];
+    const verified = new Map<string, NfsLibraryGeneration>();
     const nfsSignal = AbortSignal.timeout(15_000);
     for (const row of rows) {
       if (isNfsSourceIdentity(row.source_identity)) {
@@ -348,6 +347,7 @@ export class ExternalLibrariesService {
               await assertNfsActor(manager, actor);
               const current = await readNfsGeneration(manager, row.id);
               if (
+                current.source_identity !== row.source_identity ||
                 !(await readNavigationSnapshot(
                   manager,
                   row.id,
@@ -378,6 +378,7 @@ export class ExternalLibrariesService {
         } catch {
           continue;
         }
+        verified.set(row.id, baseline);
         result.push({ id: row.id, name: row.name, available, readOnly: true });
         continue;
       }
@@ -396,9 +397,46 @@ export class ExternalLibrariesService {
       } catch {
         available = false;
       }
+      verified.set(row.id, row);
       result.push({ id: row.id, name: row.name, available });
     }
-    return result;
+    if (
+      !result.length ||
+      !rows.some((row) => isNfsSourceIdentity(row.source_identity))
+    )
+      return result;
+    // A later probe can outlive an earlier result's ACL. Revalidate ALL
+    // candidate shelf rows (including local ones) at one final MVCC cut after
+    // remote I/O; no NFS call or local descriptor check in this transaction.
+    return this.db.transaction("REPEATABLE READ", async (manager) => {
+      await assertNfsActor(manager, actor);
+      const current = new Map(
+        (
+          await manager.query<LibraryRow[]>(
+            "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE id=ANY($1::uuid[])",
+            [[...verified.keys()]],
+          )
+        ).map((row) => [row.id, row]),
+      );
+      const visible: typeof result = [];
+      for (const entry of result) {
+        const row = current.get(entry.id);
+        if (!row || !sameNfsGeneration(row, verified.get(entry.id)!)) continue;
+        if (
+          !(await readNavigationSnapshot(
+            manager,
+            entry.id,
+            String(actor.userId),
+            null,
+            0,
+            1,
+          ))
+        )
+          continue;
+        visible.push({ ...entry, name: row.name });
+      }
+      return visible;
+    });
   }
 
   async browse(

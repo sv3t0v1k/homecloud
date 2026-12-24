@@ -1,4 +1,16 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+  mkdtempSync,
+  writeFileSync,
+  statSync,
+  openSync,
+  closeSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { libraryDescriptorIdentity } from "../library-scan";
+import type { LibrarySource } from "../library-source";
 import type { INestApplication } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { JwtService } from "@nestjs/jwt";
@@ -60,17 +72,31 @@ const profile = {
 const source = parseNfsReadOnlyProfile(profile);
 const mount =
   "42 19 0:54 / /external-libraries/lab/export ro,nosuid,nodev,noexec - nfs4 10.77.0.1:/ ro,vers=4.2,hard,proto=tcp,sec=sys,lookupcache=none,addr=10.77.0.1";
+const profileTwo = {
+  ...profile,
+  key: "lab-two",
+  server: "10.77.0.3",
+  rootHandleSha256: digest("root-two"),
+  markerSha256: digest("marker-two"),
+};
+const sourceTwo = parseNfsReadOnlyProfile(profileTwo);
 const rootKey = libraryPathKey([]),
   folderKey = libraryPathKey(["reports"]),
   fileKey = libraryPathKey(["reports", "notes.txt"]);
 const fixtureBytes = Buffer.alloc(NFS_READ_LIMIT * 2 + 17);
 for (let i = 0; i < fixtureBytes.length; i++) fixtureBytes[i] = i % 251;
 
-function workerFixture() {
+function workerFixture(config = profile) {
+  const second = config.key === profileTwo.key;
+  const marker = second ? "marker-two" : "marker";
   let file = Buffer.from(fixtureBytes),
     fileHandle = "file",
     folderHandle = "folder",
-    mountInfo = mount;
+    mountInfo = second
+      ? mount
+          .replace("/lab/export", "/lab-two/export")
+          .replaceAll("10.77.0.1", "10.77.0.3")
+      : mount;
   let hook: ((op: string) => Promise<void>) | undefined;
   const calls: string[] = [];
   const ranges: { offset: number; length: number }[] = [];
@@ -80,14 +106,20 @@ function workerFixture() {
       type: folder ? "directory" : "file",
       handleSha256: digest(
         fd === 1
-          ? "root"
+          ? second
+            ? "root-two"
+            : "root"
           : fd === 2
             ? "marker-file"
             : fd === 3
               ? folderHandle
               : fileHandle,
       ),
-      size: folder ? "4096" : fd === 2 ? "6" : String(file.length),
+      size: folder
+        ? "4096"
+        : fd === 2
+          ? String(marker.length)
+          : String(file.length),
       mtime: "1:0",
       ctime: "2:0",
       mode: folder ? 16877 : 33188,
@@ -111,7 +143,7 @@ function workerFixture() {
     close: () => undefined,
     read: (fd, offset, length) =>
       fd === 2
-        ? Buffer.from("marker").subarray(offset, offset + length)
+        ? Buffer.from(marker).subarray(offset, offset + length)
         : file.subarray(offset, offset + length),
     *entries(fd) {
       if (fd === 1) {
@@ -122,7 +154,7 @@ function workerFixture() {
       else throw new Error("fixture directory");
     },
   };
-  const client = new NfsReadOnlyWorkerClient(profile, "42", {
+  const client = new NfsReadOnlyWorkerClient(config, "42", {
     async run(_key, raw) {
       const req = raw as { op: string; offset?: number; length?: number };
       calls.push(req.op);
@@ -207,6 +239,7 @@ postgres(
     let app: INestApplication;
     let libraries: ExternalLibrariesService;
     let worker: ReturnType<typeof workerFixture>;
+    let workerTwo: ReturnType<typeof workerFixture>;
     let libraryId: string;
     let tokens: Record<number, string>;
     let jwt: JwtService;
@@ -317,7 +350,10 @@ postgres(
         JWT_SECRET: secret,
         NODE_ENV: "production",
         HOMECLOUD_EXTERNAL_LIBRARY_SOURCES: "[]",
-        HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES: JSON.stringify([profile]),
+        HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES: JSON.stringify([
+          profile,
+          profileTwo,
+        ]),
       });
       jwt = new JwtService({ secret });
       tokens = Object.fromEntries(
@@ -355,9 +391,9 @@ postgres(
       jest
         .spyOn(NfsLibraryRegistry.prototype, "client")
         .mockImplementation((identity) => {
-          if (identity !== source.identity)
-            throw new Error("unexpected NFS identity");
-          return worker.client;
+          if (identity === source.identity) return worker.client;
+          if (identity === sourceTwo.identity) return workerTwo.client;
+          throw new Error("unexpected NFS identity");
         });
       const uploads = new ExternalLibraryUploadsService(db, libraries);
       const registry = new GuestLinkRegistry();
@@ -402,6 +438,7 @@ postgres(
           [id, `fixture${id}@example.test`, id === 2 ? "ADMIN" : "USER"],
         );
       worker = workerFixture();
+      workerTwo = workerFixture(profileTwo);
       libraryId = "";
       const enrolled = await call("post", api + "/external-libraries/admin", 2)
         .send({ name: "NAS fixture", sourceKey: "lab" })
@@ -429,6 +466,7 @@ postgres(
       ).expect(200);
       expect(admin.body.sources).toEqual([
         { key: "lab", available: true, registered: true, readOnly: true },
+        { key: "lab-two", available: true, registered: false, readOnly: true },
       ]);
       expect(admin.body.libraries[0]).toMatchObject({
         id: libraryId,
@@ -498,6 +536,142 @@ postgres(
         .get(t.path)
         .set("Cookie", t.cookie)
         .expect(404);
+    });
+    it("revalidates every earlier NFS shelf row after a later live probe observes ACL withdrawal", async () => {
+      const enrolled = await call("post", api + "/external-libraries/admin", 2)
+        .send({ name: "NAS second fixture", sourceKey: profileTwo.key })
+        .expect(201);
+      const secondId: string = enrolled.body.id;
+      await call(
+        "post",
+        api + "/external-libraries/admin/" + secondId + "/scan",
+        2,
+      ).expect(201);
+      await call(
+        "put",
+        api +
+          "/external-libraries/admin/" +
+          secondId +
+          "/folders/" +
+          rootKey +
+          "/policy",
+        2,
+      )
+        .send({
+          expectedIdentity: sourceTwo.identity,
+          readMode: "users",
+          readUsers: [1],
+          uploadUsers: null,
+          publishUsers: null,
+        })
+        .expect(200);
+      expect(
+        (await call("get", api + "/external-libraries").expect(200)).body.map(
+          (r: { id: string }) => r.id,
+        ),
+      ).toEqual([libraryId, secondId]);
+      let changed = false;
+      workerTwo.setHook(async (op) => {
+        if (op !== "probe" || changed) return;
+        changed = true;
+        await noSqlLocks();
+        await db.transaction(async (manager) => {
+          await manager.query(
+            "UPDATE external_library_acl SET read_mode='closed',read_users=NULL WHERE library_id=$1",
+            [libraryId],
+          );
+          await manager.query(
+            "UPDATE external_libraries SET revision=revision+1 WHERE id=$1",
+            [libraryId],
+          );
+        });
+      });
+      const rows = (await call("get", api + "/external-libraries").expect(200))
+        .body;
+      expect(changed).toBe(true);
+      expect(rows).toEqual([
+        {
+          id: secondId,
+          name: "NAS second fixture",
+          available: true,
+          readOnly: true,
+        },
+      ]);
+    });
+    it("does not return a local external favorite revoked during a later NFS proof", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "hc-nfs-local-pin-"));
+      const name = "private-local.txt",
+        localPath = join(dir, name),
+        localId = "00000000-0000-4000-8000-000000000001",
+        localIdentity = "local-fixture",
+        localKey = libraryPathKey([name]),
+        generation = randomUUID();
+      writeFileSync(localPath, "fixture");
+      const checkSource = jest
+        .spyOn(libraries, "checkSource")
+        .mockImplementation((identity) => {
+          if (identity !== localIdentity) throw new Error("offline");
+          return {
+            open(parts: string[]) {
+              const fd = openSync(join(dir, ...parts), "r");
+              return { fd, close: () => closeSync(fd) };
+            },
+          } as unknown as LibrarySource;
+        });
+      try {
+        await db.query(
+          "INSERT INTO external_libraries(id,name,source_identity,generation) VALUES($1,'Local fixture',$2,$3)",
+          [localId, localIdentity, generation],
+        );
+        await db.query(
+          `INSERT INTO external_library_nodes(library_id,generation,path_key,parent_key,node_path,kind,identity,bytes) VALUES($1,$2,decode($3,'hex'),decode($4,'hex'),ARRAY[$5]::text[],'file',$6,7)`,
+          [
+            localId,
+            generation,
+            localKey,
+            rootKey,
+            name,
+            libraryDescriptorIdentity(
+              statSync(localPath, { bigint: true }),
+              "file",
+            ),
+          ],
+        );
+        await db.query(
+          "INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,read_users) VALUES($1,decode($2,'hex'),$3,'users',ARRAY[1])",
+          [localId, rootKey, localIdentity],
+        );
+        const localPin = `l-${localId}-${localKey}`;
+        await call("put", api + "/favorites/" + localPin).expect(200);
+        await call("put", api + "/favorites/" + favorite()).expect(200);
+        expect(
+          (await call("get", api + "/favorites").expect(200)).body.map(
+            (r: { key: string }) => r.key,
+          ),
+        ).toEqual([favorite(), localPin]);
+        let changed = false;
+        worker.setHook(async (op) => {
+          if (op !== "inspect" || changed) return;
+          changed = true;
+          await noSqlLocks();
+          await db.transaction(async (manager) => {
+            await manager.query(
+              "UPDATE external_library_acl SET read_mode='closed',read_users=NULL WHERE library_id=$1",
+              [localId],
+            );
+            await manager.query(
+              "UPDATE external_libraries SET revision=revision+1 WHERE id=$1",
+              [localId],
+            );
+          });
+        });
+        const rows = (await call("get", api + "/favorites").expect(200)).body;
+        expect(changed).toBe(true);
+        expect(rows.map((r: { key: string }) => r.key)).toEqual([favorite()]);
+      } finally {
+        checkSource.mockRestore();
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
     it("does not expose bytes after ACL change during the child read and never holds SQL locks across I/O", async () => {
       const t = await ticket();

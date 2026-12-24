@@ -141,8 +141,7 @@ export class FavoritesService {
         return visible;
       },
     );
-    const visible: Favorite[] = [];
-    const verifiedNfs: Resolved[] = [];
+    const verified: Resolved[] = [];
     // A disconnected hard NFS export must not delay the ordinary favorites
     // forever or consume one worker per pin. Keep the whole NFS validation
     // budget bounded; a stale pin does not hide unrelated valid favorites.
@@ -152,28 +151,55 @@ export class FavoritesService {
         if (signal.aborted) continue;
         try {
           await this.libraries.verifyNfs(entry.nfs, signal);
-          verifiedNfs.push(entry);
         } catch {
           continue;
         }
-      } else visible.push(entry.favorite);
-    }
-    // Do the fresh SQL checks AFTER all external calls, so later, slow NFS
-    // proofs cannot reopen the metadata window of earlier results.
-    if (snapshots.some((entry) => entry.nfs))
-      await this.db.transaction((manager) => this.owner(manager, actor, false));
-    for (const entry of verifiedNfs) {
-      try {
-        await this.libraries.recheckNfs(
-          actor,
-          entry.nfs!,
-          entry.favorite.pinVersion,
-        );
-        visible.push(entry.favorite);
-      } catch {
-        /* Hide stale/withdrawn pins, retaining ordinary favorites. */
       }
+      verified.push(entry);
     }
+    // After any slow NFS proof, re-read *every* candidate pin at a single
+    // fresh SQL snapshot, including local and ordinary favorites. Re-resolve
+    // permissions and current pin identity; no NFS worker in this transaction.
+    const visible: Favorite[] = snapshots.some((entry) => entry.nfs)
+      ? await this.db.transaction("REPEATABLE READ", async (manager) => {
+          await this.owner(manager, actor, false);
+          const rows = new Map(
+            (
+              await manager.query<
+                { target_key: string; external_identity: string | null }[]
+              >(
+                "SELECT target_key,external_identity FROM user_favorites WHERE user_id=$1 AND target_key=ANY($2::text[])",
+                [actor.userId, verified.map((entry) => entry.favorite.key)],
+              )
+            ).map((row) => [row.target_key, row.external_identity]),
+          );
+          const access = new Map<string, Access>();
+          const fresh: Favorite[] = [];
+          for (const entry of verified) {
+            const key = entry.favorite.key;
+            if (!rows.has(key) || rows.get(key) !== (entry.pinIdentity ?? null))
+              continue;
+            const resolved = await this.resolve(
+              manager,
+              actor,
+              parseTarget(key),
+              access,
+            );
+            if (!resolved || (resolved.pinIdentity ?? null) !== rows.get(key))
+              continue;
+            if (entry.nfs || resolved.nfs) {
+              if (
+                !entry.nfs ||
+                !resolved.nfs ||
+                nfsBindingVersion(entry.nfs) !== nfsBindingVersion(resolved.nfs)
+              )
+                continue;
+            }
+            fresh.push(resolved.favorite);
+          }
+          return fresh;
+        })
+      : verified.map((entry) => entry.favorite);
     return visible.sort((a, b) =>
       a.kind === b.kind
         ? a.name.localeCompare(b.name) || a.key.localeCompare(b.key)
