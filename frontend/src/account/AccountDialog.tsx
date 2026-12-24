@@ -1,5 +1,6 @@
 import { ActiveSessionsSection } from './ActiveSessionsSection'
 import { UploadMaintenanceSection } from './UploadMaintenanceSection'
+import { SiteMaintenanceSection } from './SiteMaintenanceSection'
 import { Icon } from '../ui/Icon'
 import { InitialsAvatar } from '../ui/InitialsAvatar'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
@@ -215,7 +216,10 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
             session.updateUser({ ...session.user, ...updated, avatar: session.user.avatar })
           }}
         /> : null}
-        {activeSection === 'maintenance' && isAdmin ? <UploadMaintenanceSection onMutationBusyChange={setMutationBusy} /> : null}
+        {activeSection === 'maintenance' && isAdmin ? <>
+          <SiteMaintenanceSection key={`site-maintenance-${session.user?.id}`} busy={busy} onMutationBusyChange={setMutationBusy} />
+          <UploadMaintenanceSection key={`upload-maintenance-${session.user?.id}`} busy={busy} onMutationBusyChange={setMutationBusy} />
+        </> : null}
         {activeSection === 'libraries' && isAdmin ? <AdminLibraries onMutationBusyChange={setMutationBusy} onUpdate={onLibrariesChanged} /> : null}
         {activeSection === 'share-appearance' && isAdmin ? <ShareAppearanceSection onMutationBusyChange={setMutationBusy} /> : null}
 
