@@ -38,6 +38,38 @@ class RegisterTests(unittest.TestCase):
    self.assertEqual(w.register_qualified_append_generation({},None,{},'fixture',{}),fresh)
    self.assertEqual(register['retired-'+GEN+'.json']['phase'],'retired')
 
+class StartTests(unittest.TestCase):
+ def exercise(self, *, pending=False, active=None, boot=BOOT):
+  events=[];binding={'append_writer':{},'ssd':{'mode':'on'},'authority_sha256':AUTH};root=Path('/synthetic-ledger')
+  with contextlib.ExitStack() as stack:
+   stack.enter_context(mock.patch.object(w,'append_ledger_directory',return_value=root))
+   stack.enter_context(mock.patch.object(w,'qualified_compose_command',return_value=['docker','compose']))
+   stack.enter_context(mock.patch.object(w,'append_boot_id',return_value=boot))
+   stack.enter_context(mock.patch.object(w,'_nfs_profile_present',side_effect=lambda p:pending and p==root/'retirement.pending.json'))
+   state={'active':active}
+   stack.enter_context(mock.patch.object(w,'append_ledger_read',side_effect=lambda *_:state['active']))
+   def run(c,d,command,**kw):
+    if 'up' in command:events.append('up')
+    else:events.append('observe')
+    return ''
+   stack.enter_context(mock.patch.object(w,'check_output',side_effect=run))
+   def retire(d,old,**kw):
+    events.append('retired');state['active']=None;return {**old,'phase':'retired'}
+   stack.enter_context(mock.patch.object(w,'append_ledger_publish_retired',side_effect=retire))
+   stack.enter_context(mock.patch.object(w,'register_qualified_append_generation',side_effect=lambda *_:events.append('register')))
+   try:w.start_registered_append_writer({},None,{},'fixture',binding)
+   except w.Refusal:return events,False
+   return events,True
+ def test_retired_ipc_cleanup_before_journal_unlink_never_launches(self):
+  events,ok=self.exercise(pending=True)
+  self.assertFalse(ok);self.assertNotIn('up',events);self.assertNotIn('register',events)
+ def test_unexplained_same_boot_active_never_launches(self):
+  events,ok=self.exercise(active=RECEIPT)
+  self.assertFalse(ok);self.assertNotIn('up',events);self.assertNotIn('retired',events)
+ def test_proved_previous_boot_retirement_precedes_launch(self):
+  events,ok=self.exercise(active=RECEIPT,boot='20b14a75-2899-4ad5-980e-cfd42d756b18')
+  self.assertTrue(ok);self.assertLess(events.index('retired'),events.index('up'));self.assertEqual(events[-1],'register')
+
 class ActivationTests(unittest.TestCase):
  def test_partial_profile_and_overlay_publication_replays_exactly(self):
   old=b'legacy overlay';new=b'new overlay';h=w._nfs_sha

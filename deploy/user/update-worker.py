@@ -9903,6 +9903,11 @@ def publish_append_activation(root,binding,manifest,inventory,*,old_overlay=_NFS
 
 def start_registered_append_writer(config,deps,installed,project,binding):
     require('append_writer' in binding,'no signed NFS append writer plan')
+    directory=append_ledger_directory(create=True);journal=directory/'retirement.pending.json'
+    # A crash after exact IPC cleanup but before journal retirement is still
+    # an owned retirement, not permission to start a new process. Check before
+    # even trying Compose up; explicit retirement replay remains the authority.
+    require(not _nfs_profile_present(journal),'unfinished writer retirement requires signed replay')
     command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
     # Never force-recreate a live or old generation here. Retirement owns
     # Docker remove and exact private socket cleanup. Restart only after proof.
@@ -9910,8 +9915,22 @@ def start_registered_append_writer(config,deps,installed,project,binding):
     if current:
         require(HASH.fullmatch(current),'ambiguous NFS append writer selection')
         return register_qualified_append_generation(config,deps,installed,project,binding)
-    require(not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
-            'retired writer transport must be explicitly released before start')
+    def transport_absent():
+        return not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock')
+    require(transport_absent(),'retired writer transport must be explicitly released before start')
+    active=append_ledger_read(directory,'active.json');boot=append_boot_id()
+    if active is not None:
+        require(active['bootId']!=boot and active['authoritySha256']==binding['authority_sha256'],
+                'unexplained active writer generation requires signed retirement')
+        # A different kernel boot positively retires the old process generation.
+        # Publish that proof before launching any replacement; never infer it
+        # from a missing container, elapsed time or deleted socket alone.
+        require(append_ledger_publish_retired(directory,active,boot=boot,removed=False,cgroup_absent=False)==dict(active,phase='retired'),
+                'previous-boot writer retirement differs')
+    require(not _nfs_profile_present(journal) and append_ledger_read(directory,'active.json') is None
+            and append_boot_id()==boot and transport_absent()
+            and not check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10),
+            'writer launch authority changed')
     check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--no-deps','--wait','--wait-timeout','60',_APPEND_ROLE],timeout=90)
     return register_qualified_append_generation(config,deps,installed,project,binding)
 
