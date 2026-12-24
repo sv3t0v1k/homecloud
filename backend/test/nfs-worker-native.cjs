@@ -1,0 +1,53 @@
+'use strict';
+// Actual kernel NFS fixture, not the ordinary backend unit suite. Only run on
+// the disposable private namespace lab after mounting synthetic source.
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const {createHash}=require('node:crypto');
+assert.equal(os.hostname(),'hc110-nfs-lab');
+assert.equal(process.getuid(),1001);
+const {snapshot}=require('../native/nfs-identity.node');
+const {openRoot}=require('../native/external-read.node');
+const {hashNfsHandle}=require('../dist/external-libraries/nfs/nfs-native-port.js');
+const {NfsWorkerSupervisor}=require('../dist/external-libraries/nfs/nfs-supervisor.js');
+const {NfsReadOnlyWorkerClient}=require('../dist/external-libraries/nfs/nfs-worker-client.js');
+const src='/var/tmp/hc110-nfs-product/server';
+const root='/external-libraries/one/export';
+const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+(async()=>{
+  const fd=openRoot(root);let observed;try{observed=snapshot(fd);}finally{fs.closeSync(fd);}
+  const profile={version:2,kind:'nfs4-readonly',key:'one',server:'10.77.0.1',exportPath:'/',filesystemRoot:'/',minor:2,security:'sys',rootHandleSha256:hashNfsHandle(observed.handleType,observed.handle),markerSha256:digest('hc110-nfs-product-marker')};
+  const base={profile,runtimeMountId:observed.mountId};
+  const worker=new NfsWorkerSupervisor();
+  const run=async request=>JSON.parse((await worker.run('one',request)).toString());
+  const probe=await run({...base,op:'probe'});assert.equal(probe.op,'probe');
+  const inspect={...base,op:'inspect',parts:['folder','file'],kind:'file'};
+  const leaf=await run(inspect);assert.equal(leaf.size,'8');
+  const read={...base,op:'read',parts:inspect.parts,expectedIdentity:leaf.identity,expectedAncestors:leaf.ancestors,offset:2,length:4};
+  assert.equal(Buffer.from((await run(read)).bytes,'base64').toString(),'cdef');
+  const old=fs.statSync(`${src}/folder/file`);
+  fs.writeFileSync(`${src}/folder/replacement`,'12345678');fs.utimesSync(`${src}/folder/replacement`,old.atime,old.mtime);fs.renameSync(`${src}/folder/replacement`,`${src}/folder/file`);
+  await assert.rejects(run(read),/worker failed/i);
+  const newLeaf=await run(inspect);assert.notEqual(newLeaf.identity,leaf.identity);
+  const newRead={...read,expectedIdentity:newLeaf.identity,expectedAncestors:newLeaf.ancestors,offset:0,length:8};
+  assert.equal(Buffer.from((await run(newRead)).bytes,'base64').toString(),'12345678');
+  const client=new NfsReadOnlyWorkerClient(profile,observed.mountId);
+  assert.equal((await client.probe()).sourceIdentity,probe.sourceIdentity);
+  const clientLeaf=await client.inspect(['folder','file'],'file');
+  assert.equal((await client.read(['folder','file'],clientLeaf.identity,clientLeaf.ancestors,1,3)).toString(),'234');
+  fs.renameSync(`${src}/folder`,`${src}/old-folder`);fs.mkdirSync(`${src}/folder`);fs.writeFileSync(`${src}/folder/file`,'12345678');
+  await assert.rejects(run(newRead),/worker failed/i);
+  await assert.rejects(run({...inspect,parts:['symlink']}),/worker failed/i);
+  await assert.rejects(run({...inspect,parts:['hardlink']}),/worker failed/i);
+  await assert.rejects(run({...inspect,parts:['fifo']}),/worker failed/i);
+  await assert.rejects(run({...inspect,parts:['.homecloud-nfs-source']}),/worker failed/i);
+  await assert.rejects(run({...base,op:'probe',profile:{...profile,rootHandleSha256:'0'.repeat(64)}}),/worker failed/i);
+  fs.writeFileSync(`${src}/.homecloud-nfs-source`,'hc110-nfs-wrong-source!!');
+  await assert.rejects(run({...base,op:'probe'}),/worker failed/i);
+  fs.writeFileSync(`${src}/.homecloud-nfs-source`,'hc110-nfs-product-marker');
+  assert.equal((await run({...base,op:'probe'})).sourceIdentity,probe.sourceIdentity);
+  assert.equal(worker.activeCount,0);
+  fs.writeFileSync('/var/tmp/hc110-nfs-product/proof-request.json',JSON.stringify({...base,op:'probe'}));
+  console.log('NFS_PRODUCT_WORKER_NATIVE_PASS');
+})().catch(err=>{console.error(err);process.exitCode=1;});
