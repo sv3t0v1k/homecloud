@@ -465,6 +465,22 @@ networks:
         self.assertTrue((root/'maintenance'/'site-edge.pending.json').exists())
         ops.remove_owned_edge.assert_not_called();ops.restore_legacy.assert_not_called()
 
+    def test_legacy_recreate_lost_reply_replay_accepts_only_exact_legacy_owner(self):
+        _,intent=self.setup_intent();intent=self.advance(intent,'ROLLBACK_INTENT')
+        intent=self.advance(intent,'EDGE_RELEASED');intent=self.advance(intent,'LEGACY_RESTORE_INTENT')
+        handler=worker.SignedSiteEdgeHandoff(self.config,object(),(3,4))
+        restored='6'*64
+        context=handler.context(intent)
+        actual={'Config':{'Labels':{'com.docker.compose.config-hash':intent['enrollment']['legacy_ingress']['config_hash']}},
+                'State':{'Running':True}}
+        with mock.patch.object(handler,'outer_if_present',return_value=None),mock.patch.object(handler,'legacy_command',return_value=['docker','compose']),mock.patch.object(handler,'ingress_id',return_value=restored),mock.patch.object(handler,'inspect',return_value=actual),mock.patch.object(handler,'legacy_observation') as verify,mock.patch.object(handler,'wait_healthy'),mock.patch.object(handler,'output') as execute,mock.patch.object(handler,'private_command') as private:
+            self.assertEqual(handler.restore_legacy(intent),restored)
+            self.assertTrue(all(call.args[2]==restored for call in verify.call_args_list))
+            execute.assert_not_called();private.assert_not_called()
+            verify.side_effect=worker.Refusal('not exact owner')
+            with self.assertRaises(worker.Refusal):handler.restore_legacy(intent)
+            execute.assert_not_called()
+
     def test_profile_at_handoff_is_rederived_from_exact_signed_source(self):
         root,intent=self.setup_intent()
         context=worker.load_site_edge_handoff_profile(self.config,object(),(3,4),intent)

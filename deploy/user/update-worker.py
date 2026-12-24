@@ -11200,14 +11200,15 @@ class SignedSiteEdgeHandoff:
                 and actual.get('Image')==legacy['image_id'] and actual.get('Config',{}).get('Image')==legacy['image_ref'],
                 'unowned site edge ingress container')
 
-    def legacy_observation(self,receipt,context,identity,*,running):
+    def legacy_observation(self,receipt,context,identity,*,running,healthy=True):
         expected=receipt['enrollment']['legacy_ingress']
         actual=self.inspect(identity);self.check_ingress_owner(receipt,actual,expected['config_hash'])
         configured=actual['HostConfig'].get('PortBindings'); live=actual['NetworkSettings'].get('Ports')
         require(configured==expected['bindings'],'legacy site edge ingress configured ports differ')
         if running:
             require(actual['State'].get('Running') is True and actual['State'].get('Status')=='running'
-                    and actual['State'].get('Health',{}).get('Status')=='healthy','legacy site edge ingress not healthy')
+                    and (not healthy or actual['State'].get('Health',{}).get('Status')=='healthy'),
+                    'legacy site edge ingress not healthy')
             verify_site_edge_legacy_bindings(expected['bindings'],configured,live)
         else:
             require(actual['State'].get('Running') is False and actual['State'].get('Status') in ('created','exited')
@@ -11385,13 +11386,22 @@ class SignedSiteEdgeHandoff:
         require(self.outer_if_present(receipt,context) is None,'outer still owns site edge endpoint')
         cmd=self.legacy_command(context);identity=self.ingress_id(cmd)
         old=receipt['enrollment']['legacy_ingress']['container_id']
-        if identity==old:
-            state=self.inspect(old)['State']['Running']
+        # If the legacy recreate succeeded but the reply/journal advance was
+        # lost, the legitimate restored owner has a NEW ID. Classify using the
+        # recorded signed legacy config hash, then independently verify exact
+        # image/project/working directory/ports before start or trust. Never
+        # recreate an already recovered legacy container a second time.
+        actual=self.inspect(identity) if identity is not None else None
+        labels=actual.get('Config',{}).get('Labels',{}) if actual is not None else {}
+        legacy_hash=receipt['enrollment']['legacy_ingress']['config_hash']
+        if identity==old or (identity is not None and type(labels) is dict
+                             and labels.get('com.docker.compose.config-hash')==legacy_hash):
+            state=actual['State']['Running']
             require(type(state) is bool,'invalid legacy restore state')
-            self.legacy_observation(receipt,context,old,running=state)
+            self.legacy_observation(receipt,context,identity,running=state,healthy=False)
             if not state:
-                self.docker('container','start',old)
-                self.wait_healthy(old)
+                self.docker('container','start',identity)
+            self.wait_healthy(identity)
         else:
             if identity is not None:
                 private,candidate=self.private_command(context)
