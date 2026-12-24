@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { strict as assert } from "node:assert";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -40,6 +41,7 @@ describe("SSD upload service portable API orchestration", () => {
   let quota: number;
   let ownerActive: boolean;
   let updateAdmission: boolean | null;
+  let manualPaused: boolean;
   let copyReservedBytes: bigint;
   const bytes = Buffer.from("whole-file durable content");
   const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
@@ -48,7 +50,7 @@ describe("SSD upload service portable API orchestration", () => {
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "hc-ssd-service-"));
     hdd = fs.mkdtempSync(path.join(os.tmpdir(), "hc-hdd-service-"));
-    updateAdmission = true;
+    updateAdmission = true; manualPaused = false;
     sessions = []; chunks = []; inTransaction = false; reserved = false; free = 1000000n; quota = 1000000; ownerActive = true; copyReservedBytes = 0n;
     const sessionRepository = {
       create: jest.fn((data: any) => ({ origin: "owner", ...data, id: sessions.length + 1, createdAt: new Date() })),
@@ -65,9 +67,10 @@ describe("SSD upload service portable API orchestration", () => {
       delete: jest.fn(async ({ sessionId, chunkIndex }: any) => { chunks = chunks.filter((chunk) => chunk.sessionId !== sessionId || chunk.chunkIndex !== chunkIndex); }),
     };
     const repository = (entity: any) => entity === UploadSessionEntity ? sessionRepository : entity === UploadChunkEntity ? chunkRepository : entity === UploadWorkspaceEntity ? { findOneBy: jest.fn(async () => SSD_UPLOAD_WORKSPACE) } : { findOneBy: jest.fn(async () => null) };
-    const query = jest.fn(async (sql: string) => {
+    const query = jest.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("SELECT manual_paused")) return [{ manual_paused: manualPaused }];
       if (sql.includes("pg_try_advisory_xact_lock_shared")) {
-        expect(inTransaction).toBe(true);
+        if (!inTransaction) throw new Error("Admission lock requested outside a transaction");
         return updateAdmission === null ? [] : [{ acquired: updateAdmission }];
       }
       if (sql.includes("current_setting")) return [{ fsync: "on", pages: "on" }];
@@ -81,7 +84,7 @@ describe("SSD upload service portable API orchestration", () => {
           .reduce((sum, session) => sum + BigInt(session.totalSize), 0n);
 
         return [{
-          id: 7,
+          id: params?.[0] ?? 7,
           isActive: ownerActive,
           quota: String(quota),
           used: "0",
@@ -92,12 +95,13 @@ describe("SSD upload service portable API orchestration", () => {
           invalidCopies: "0",
         }];
       }
+      if (sql.includes('AS "hasData"')) return [{ hasData: reserved || chunks.some(c => c.sessionId === params?.[0]) }];
       if (sql.includes("ssd_finalization_operations")) return reserved ? [{ id: "existing-reservation" }] : [];
       return [];
     });
     manager = {
       query, getRepository: repository,
-      findOne: jest.fn(async (entity: any, options: any) => entity === UserEntity ? { id: 7, isActive: ownerActive, storageQuota: quota, storageUsed: 0 } : sessionRepository.findOneBy(options.where)),
+      findOne: jest.fn(async (entity: any, options: any) => entity === UserEntity ? { id: options.where.id, isActive: ownerActive, storageQuota: quota, storageUsed: 0 } : sessionRepository.findOneBy(options.where)),
       create: jest.fn((_entity: any, data: any) => sessionRepository.create(data)),
       save: sessionRepository.save,
     };
@@ -110,16 +114,28 @@ describe("SSD upload service portable API orchestration", () => {
       finally { inTransaction = false; }
     }) };
     const io = (callback: (...args: any[]) => any) => jest.fn((...args: any[]) => { expect(inTransaction).toBe(false); return callback(...args); });
+    const locked = new Map<number, string>();
+    const close = mutableFs.closeSync.bind(mutableFs);
+    jest.spyOn(mutableFs, "closeSync").mockImplementation(fd => { locked.delete(fd); close(fd); });
     storage = {
       getPreparedSsdRoot: jest.fn(() => root), getStoragePath: jest.fn(() => hdd),
       assertPreparedSsdPath: jest.fn((target: string) => { if (!(target === root || target.startsWith(root + path.sep))) throw new Error("Invalid path"); return target; }),
       boundary: {
         open: io((target, mode = "r") => fs.openSync(target, mode === "rw" ? "r+" : mode)),
         stat: io((target) => fs.lstatSync(target)),
-        mkdir: io((target) => fs.mkdirSync(target, { recursive: true, mode: 0o700 })),
+        mkdir: jest.fn((target: string) => {
+          if (!path.basename(target).startsWith("18dbe8ff-575a-8c11-b76e-")) assert.equal(inTransaction, false);
+          fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+        }),
         sync: io((target) => { const fd = fs.openSync(target, "r"); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }),
         rename: io((source, target) => fs.renameSync(source, target)),
+        directory: jest.fn((target: string) => fs.openSync(target, "r")),
+        lockShared: jest.fn(),
         lock: jest.fn(),
+        lockDirectory: jest.fn((target: string, fd: number) => {
+          if ([...locked.values()].includes(target)) throw Object.assign(new Error("lock busy"), { code: "EWOULDBLOCK" });
+          locked.set(fd, target);
+        }),
         removeOwned: io((target, fd) => { const actual = fs.lstatSync(target), owned = fs.fstatSync(fd); if (actual.ino !== owned.ino || actual.dev !== owned.dev) throw new Error("Identity changed"); fs.unlinkSync(target); }),
       },
     };
@@ -133,6 +149,22 @@ describe("SSD upload service portable API orchestration", () => {
     fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(hdd, { recursive: true, force: true });
   });
 
+  it("verifies the whole-file preflight with exactly one SHA-256 state across all chunks", async () => {
+    const parts = [Buffer.alloc(1024 * 1024 + 17, 0x5a), Buffer.alloc(17, 0x7b)];
+    const expected = createHash("sha256").update(Buffer.concat(parts)).digest("hex");
+    for (const [index, data] of parts.entries()) fs.writeFileSync(path.join(root, `profile-${index}`), data, { mode: 0o600 });
+    const crypto = jest.requireActual<typeof import("node:crypto")>("node:crypto");
+    const create = jest.spyOn(crypto, "createHash");
+    const session = { totalChunks: 2, totalSize: parts[0].length + parts[1].length, chunkSize: parts[0].length, expectedSha256: expected } as UploadSessionEntity;
+    try {
+      await service["verifySourceBeforeReservation"](session, index => fs.openSync(path.join(root, `profile-${index}`), "r"));
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith("sha256");
+      fs.writeFileSync(path.join(root, "profile-1"), Buffer.alloc(17, 0x7c));
+      await expect(service["verifySourceBeforeReservation"](session, index => fs.openSync(path.join(root, `profile-${index}`), "r"))).rejects.toThrow("Whole-file checksum mismatch");
+    } finally { create.mockRestore(); }
+  });
+
   it("uses one bounded MiB for finalization preflight while preserving the ordinary chunk digest", async () => {
     const data = Buffer.alloc(2 * 1024 * 1024 + 17, 0x5a);
     const filename = path.join(root, "profile-synthetic");
@@ -142,7 +174,7 @@ describe("SSD upload service portable API orchestration", () => {
     try {
       const expected = createHash("sha256").update(data).digest("hex");
       const whole = createHash("sha256");
-      expect(await service["digest"](fd, data.length, whole)).toBe(expected);
+      await service["hashChunk"](fd, data.length, whole, 1024 * 1024);
       expect(whole.digest("hex")).toBe(expected);
       expect(Math.max(...read.mock.calls.map(call => Number((call as unknown[])[3])))).toBe(1024 * 1024);
       read.mockClear();
@@ -187,16 +219,17 @@ describe("SSD upload service portable API orchestration", () => {
     expect(storage.getPreparedSsdRoot).not.toHaveBeenCalled();
     expect(db.transaction).not.toHaveBeenCalled();
   });
-  it("defers new SSD sessions without blocking chunks of an existing upload", async () => {
+  it.each(["host", "manual"])("defers new SSD sessions during a %s pause without blocking existing chunks", async kind => {
     const active = await service.createUploadSession(
       7, "active.bin", bytes.length, bytes.length, undefined, expectedSha256,
     );
-    updateAdmission = false;
+    updateAdmission = kind !== "host";
+    manualPaused = kind === "manual";
     await expect(service.createUploadSession(
       7, "waiting.bin", bytes.length, bytes.length, undefined, expectedSha256,
     )).rejects.toMatchObject({
       status: 503,
-      response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
+      response: { code: manualPaused ? "UPLOAD_MAINTENANCE_PAUSED" : "SSD_UPLOAD_ADMISSION_PAUSED" },
     });
 
     expect(sessions).toEqual([active]);
@@ -204,7 +237,7 @@ describe("SSD upload service portable API orchestration", () => {
     await service.uploadChunk(7, active.uploadId, 0, bytes);
     expect(fs.readFileSync(path.join(active.tempPath, "0"))).toEqual(bytes);
 
-    updateAdmission = true;
+    updateAdmission = true; manualPaused = false;
     await expect(service.createUploadSession(
       7, "waiting.bin", bytes.length, bytes.length, undefined, expectedSha256,
     )).resolves.toMatchObject({ status: "pending" });
@@ -409,30 +442,28 @@ describe("SSD upload service portable API orchestration", () => {
     await expect(service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256)).rejects.toThrow("capacity");
     expect(db.transaction).not.toHaveBeenCalled();
     free = 1000000n;
-    storage.boundary.lock.mockImplementation(() => { throw new Error("busy"); });
+    storage.boundary.lockShared.mockImplementation(() => { throw new Error("busy"); });
     await expect(service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256)).rejects.toThrow("busy");
-    expect(storage.boundary.lock).toHaveBeenCalledTimes(2);
+    expect(storage.boundary.lockShared).toHaveBeenCalledTimes(2);
   });
-  it("shares one retained root flock across at most four ingress requests for one owner upload", async () => {
+  it("admits another authenticated owner while four parts of the first owner's file hold their lease", async () => {
     const session = await service.createUploadSession(7, "file.txt", 4 * bytes.length, bytes.length, undefined, expectedSha256);
-    const other = await service.createUploadSession(7, "other.txt", bytes.length, bytes.length, undefined, expectedSha256);
-    const before = storage.boundary.lock.mock.calls.length;
+    const other = await service.createUploadSession(8, "other.txt", bytes.length, bytes.length, undefined, expectedSha256);
     const caps = await Promise.all(Array.from({ length: 4 }, () => service.acquireIngress(7, session.uploadId)));
     try {
-      expect(storage.boundary.lock).toHaveBeenCalledTimes(before + 1);
-      expect(new Set(caps).size).toBe(4);
       await expect(service.acquireIngress(7, session.uploadId)).rejects.toThrow("busy");
-      await expect(service.acquireIngress(7, other.uploadId)).rejects.toThrow("busy");
-      await expect(service.acquireIngress(8, session.uploadId)).rejects.toThrow("busy");
-      caps[0].release();
-      await expect(service.acquireIngress(7, other.uploadId)).rejects.toThrow("busy");
-      const replacement = await service.acquireIngress(7, session.uploadId);
-      replacement.release();
-      expect(storage.boundary.lock).toHaveBeenCalledTimes(before + 1);
+      await expect(service.acquireIngress(8, session.uploadId)).rejects.toThrow("not found");
+      const independent = await service.acquireIngress(8, other.uploadId);
+      try {
+        const accepted = await service.uploadChunk(8, other.uploadId, 0, bytes, independent);
+        expect(accepted.uploadedCount).toBe(1);
+        await expect(service.abortUpload(7, session.uploadId)).rejects.toThrow("busy");
+      } finally { independent.release(); }
+      await service.abortUpload(8, other.uploadId);
+      expect(other.status).toBe("aborted"); expect(session.status).toBe("pending");
+      caps[0].release(); const replacement = await service.acquireIngress(7, session.uploadId); replacement.release();
     } finally { caps.forEach(cap => cap.release()); }
-    const next = await service.acquireIngress(7, other.uploadId);
-    next.release();
-    expect(storage.boundary.lock).toHaveBeenCalledTimes(before + 2);
+    await service.abortUpload(7, session.uploadId); expect(session.status).toBe("aborted");
   });
   it("commits parallel parts and identical replays once without replacing trusted content", async () => {
     const whole = Buffer.concat([bytes, bytes]);
@@ -456,7 +487,7 @@ describe("SSD upload service portable API orchestration", () => {
     const session = await service.createUploadSession(7, "file.txt", whole.length, bytes.length, undefined, createHash("sha256").update(whole).digest("hex"));
     const first = await service.acquireIngress(7, session.uploadId);
     const second = await service.acquireIngress(7, session.uploadId);
-    const close = mutableFs.closeSync.bind(mutableFs);
+    const close = jest.mocked(mutableFs.closeSync).getMockImplementation()!;
     let injected = false;
     jest.spyOn(mutableFs, "closeSync").mockImplementation((fd) => {
       const isPart = fs.fstatSync(fd).isFile() && fs.fstatSync(fd).size === bytes.length;
@@ -473,10 +504,10 @@ describe("SSD upload service portable API orchestration", () => {
       expect(result.uploadedCount).toBe(2);
       expect(chunks).toHaveLength(2);
     } finally { first.release(); second.release(); }
-    const before = storage.boundary.lock.mock.calls.length;
+    const before = storage.boundary.lockShared.mock.calls.length;
     const final = await service.acquireIngress(7, session.uploadId);
     final.release();
-    expect(storage.boundary.lock).toHaveBeenCalledTimes(before + 1);
+    expect(storage.boundary.lockShared).toHaveBeenCalledTimes(before + 1);
   });
   it("falls back to a single ingress slot when extra multipart headroom is unavailable", async () => {
     const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);
@@ -492,9 +523,9 @@ describe("SSD upload service portable API orchestration", () => {
     const capability = await service.acquireIngress(7, session.uploadId);
     const target = path.join(capability.destination, "request.chunk");
     fs.writeFileSync(target, bytes);
-    const locks = storage.boundary.lock.mock.calls.length;
+    const locks = storage.boundary.lockShared.mock.calls.length;
     await service.uploadChunk(7, session.uploadId, 0, { path: target, size: bytes.length }, capability);
-    expect(storage.boundary.lock).toHaveBeenCalledTimes(locks);
+    expect(storage.boundary.lockShared).toHaveBeenCalledTimes(locks);
     capability.release();
     await expect(service.uploadChunk(7, session.uploadId, 0, bytes, capability)).rejects.toThrow("ownership");
     expect(fs.readFileSync(path.join(session.tempPath, "0"))).toEqual(bytes);
@@ -548,9 +579,22 @@ describe("SSD upload service portable API orchestration", () => {
     await service.uploadChunk(7, session.uploadId, 0, bytes);
     const failure = code === "slot" ? new Error("Isolated finalizer is busy") : new Error("root pin failed", { cause: Object.assign(new Error("native lock busy"), { code }) });
     const finalize = jest.spyOn(SsdCrossFsFinalizer.prototype, "finalize").mockRejectedValue(failure);
-    await expect(service.completeUpload(7, session.uploadId)).rejects.toMatchObject({ status: 503 });
+    const failureResponse = await service.completeUpload(7, session.uploadId).catch(error => error);
+    expect(failureResponse.getStatus()).toBe(503);
+    expect(failureResponse.getResponse().code).toBe(code === "slot" ? "SSD_FINALIZATION_BUSY" : undefined);
     expect(finalize).toHaveBeenCalledTimes(1);
     expect(session.status).toBe("uploading");
+  });
+  it("finishes an already stored upload when no new SSD bodies fit, but never when HDD headroom is exhausted", async () => {
+    const session = await service.createUploadSession(7, "final.txt", bytes.length, bytes.length, undefined, expectedSha256);
+    await service.uploadChunk(7, session.uploadId, 0, bytes);
+    const finish = jest.spyOn(SsdCrossFsFinalizer.prototype, "finalize").mockResolvedValue({ id: 11 } as FileEntity);
+    const lowStaging = jest.spyOn(mutableFs, "statfsSync");
+    lowStaging.mockImplementation(target => ({ bavail: target === root ? 0n : 100000n, bsize: 1n }) as fs.BigIntStatsFs);
+    await expect(service.completeUpload(7, session.uploadId)).resolves.toMatchObject({ id: 11 });
+    lowStaging.mockImplementation(() => ({ bavail: 0n, bsize: 1n }) as fs.BigIntStatsFs);
+    await expect(service.completeUpload(7, session.uploadId)).rejects.toThrow("HDD capacity");
+    expect(finish).toHaveBeenCalledTimes(1);
   });
   it("checks a personal upload's whole digest before reserving finalization", async () => {
     const wrongWhole = "0".repeat(64);
@@ -571,12 +615,11 @@ describe("SSD upload service portable API orchestration", () => {
   });
 
   it("retries only committed pending SSD cleanup on a later periodic pass", async () => {
+    const cleanupReads: [string, unknown][] = [];
     const original = db.query.getMockImplementation();
     db.query.mockImplementation((sql: string, ...args: unknown[]) => {
       if (sql.includes("op.state='committed'") && sql.includes(`op."cleanupState"='pending'`)) {
-        expect(sql).toContain('s."workspaceId"=$1');
-        expect(sql).toContain("LIMIT 1");
-        expect(args[0]).toEqual([SSD_UPLOAD_WORKSPACE.id]);
+        cleanupReads.push([sql, args[0]]);
         return [{ id: "committed-receipt" }];
       }
       return original(sql, ...args);
@@ -586,6 +629,12 @@ describe("SSD upload service portable API orchestration", () => {
       .mockResolvedValueOnce({ id: 1 } as FileEntity);
     await expect(service.cleanupExpiredSessions()).resolves.toBe(0);
     await expect(service.cleanupExpiredSessions()).resolves.toBe(1);
+    expect(cleanupReads).toHaveLength(2);
+    for (const [sql, parameters] of cleanupReads) {
+      expect(sql).toContain('s."workspaceId"=$1');
+      expect(sql).toContain("LIMIT 1");
+      expect(parameters).toEqual([SSD_UPLOAD_WORKSPACE.id]);
+    }
     expect(recovery.mock.calls).toEqual([["committed-receipt"], ["committed-receipt"]]);
   });
 
@@ -600,6 +649,37 @@ describe("SSD upload service portable API orchestration", () => {
     await expect(service.completeUpload(7, session.uploadId)).rejects.toBe(ambiguity);
     expect(recover).toHaveBeenCalledTimes(2);
     expect(session.status).toBe("pending");
+  });
+  it("aborts or expires a missing, never-prepared directory only behind an exclusive root fence", async () => {
+    const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);
+    fs.rmdirSync(session.tempPath); // DB committed, worker exited before mkdir.
+    await expect(service.abortUpload(8, session.uploadId)).rejects.toMatchObject({ status: 404 });
+    storage.boundary.lock.mockImplementationOnce(() => { throw Object.assign(new Error("root busy"), { code: "EWOULDBLOCK" }); });
+    await expect(service.abortUpload(7, session.uploadId)).rejects.toMatchObject({ status: 503 });
+    expect(session.status).toBe("pending");
+    storage.boundary.lock.mockImplementationOnce(() => { fs.mkdirSync(session.tempPath); });
+    await expect(service.abortUpload(7, session.uploadId)).rejects.toMatchObject({ status: 503 });
+    expect(storage.boundary.lock).toHaveBeenCalledTimes(2);
+    expect(session.status).toBe("pending"); // replay prepared it before EX; retry normally.
+    fs.rmdirSync(session.tempPath);
+    await service.abortUpload(7, session.uploadId);
+    await service.abortUpload(7, session.uploadId);
+    expect(session.status).toBe("aborted");
+    expect(fs.existsSync(session.tempPath)).toBe(false);
+    const expired = await service.createUploadSession(7, "expired.txt", bytes.length, bytes.length, undefined, expectedSha256);
+    fs.rmdirSync(expired.tempPath); expired.expiresAt = new Date(0);
+    await service.cleanupExpiredSessions(); expect(expired.status).toBe("aborted");
+  });
+  it("retains a missing directory for inspection if accounting, a journal, or a chunk claim exists", async () => {
+    const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);
+    fs.rmdirSync(session.tempPath);
+    session.uploadedCount = 1;
+    await expect(service.abortUpload(7, session.uploadId)).rejects.toMatchObject({ status: 503 });
+    session.uploadedCount = 0; reserved = true;
+    await expect(service.abortUpload(7, session.uploadId)).rejects.toMatchObject({ status: 503 });
+    reserved = false; chunks.push({ sessionId: session.id, chunkIndex: 0 });
+    await expect(service.abortUpload(7, session.uploadId)).rejects.toMatchObject({ status: 503 });
+    expect(session.status).toBe("pending"); expect(chunks).toHaveLength(1);
   });
   it("cancels and removes only content-verified manifest chunks, preserving unknown artifacts", async () => {
     const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);

@@ -50,7 +50,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     // Forward only explicitly approved status/code combinations.
     // Never forward arbitrary metadata, credentials or internal codes.
     const allowedCodes: Readonly<Record<number, readonly string[]>> = {
-      [HttpStatus.BAD_REQUEST]: ["VALIDATION_ERROR", "INVALID_QUOTA"],
+      [HttpStatus.BAD_REQUEST]: ["VALIDATION_ERROR", "INVALID_QUOTA", "VIDEO_THUMBNAIL_RANGE_REQUIRED"],
       [HttpStatus.UNAUTHORIZED]: ["UNAUTHORIZED"],
       [HttpStatus.FORBIDDEN]: ["REGISTRATION_DISABLED", "ADMIN_REQUIRED"],
       [HttpStatus.NOT_FOUND]: ["USER_NOT_FOUND"],
@@ -60,9 +60,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
         "LAST_ACTIVE_ADMIN",
         "CANNOT_DELETE_SELF",
         "USER_RECOVERY_REQUIRED",
+        "SESSION_UPGRADE_REQUIRED",
         "USER_STORAGE_OPERATIONS_ACTIVE",
       ],
-      [HttpStatus.SERVICE_UNAVAILABLE]: ["STORAGE_ACCOUNTING_UNAVAILABLE"],
+      [HttpStatus.SERVICE_UNAVAILABLE]: ["STORAGE_ACCOUNTING_UNAVAILABLE", "UPLOAD_MAINTENANCE_PAUSED", "SSD_UPLOAD_ADMISSION_PAUSED", "SSD_FINALIZATION_BUSY"],
     };
 
     const adminUserRequest = /^\/api\/v1\/admin\/users(?:\/|$)/i.test(

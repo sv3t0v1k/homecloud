@@ -20,6 +20,8 @@ import { PublicSharePage } from './sharing/PublicSharePage'
 import { GlobalSearchPage } from './files/GlobalSearchPage'
 import { SearchSessionProvider } from './files/useGlobalSearch'
 import { HolidayDecorAuto, HolidayLogoDecorAuto } from './holidays/HolidayDecor'
+import { FavoritesProvider } from "./favorites/FavoritesContext"
+import { FavoritesPage } from "./favorites/FavoritesPage"
 import { HolidayPreviewPage } from './holidays/HolidayPreviewPage'
 
 function App() {
@@ -34,6 +36,7 @@ function App() {
             <Route index element={<DirectoryRoute root />} />
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
+            <Route path="favorites" element={<FavoritesPage />} />
             <Route path="search" element={<GlobalSearchPage />} />
             <Route path="libraries" element={<Navigate to="/files" replace />} />
             <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
@@ -117,7 +120,7 @@ function FileBrowserLayout() {
   }, [modalOpen])
 
   function closeTrash() { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }
-  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider>
+  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
     <div className="app-shell ux-v2">
       {offline ? (
         <div className="offline-banner" role="status">
@@ -137,7 +140,7 @@ function FileBrowserLayout() {
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
     </div>
-  </FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
+  </FavoritesProvider></FileWorkspaceProvider></UploadQueueProvider></WorkspaceDockProvider></SearchSessionProvider>
 }
 
 function TrashDialog({ onClose }: { onClose(): void }) {
@@ -284,6 +287,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
+        <Link className="button button--ghost favorites-nav" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} to="/files/favorites"><Icon name="star" /><span className="favorites-nav-label">Избранное</span></Link>
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

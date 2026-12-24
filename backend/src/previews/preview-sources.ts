@@ -5,6 +5,7 @@ import { Repository } from "typeorm";
 import { FileEntity } from "../entities/file.entity";
 import { StorageService } from "../storage/storage.service";
 import { assertVisibleAncestors } from "../files/file-visibility";
+import { INPUT_LIMIT } from "./isolated-preview/contract";
 
 export type PreviewSource = {
   userId: number; fileId: number; generation: string; sha256: string;
@@ -295,6 +296,17 @@ export class PreviewSources {
 
       const { file, visibility } = snapshot;
       this.assertActive(signal);
+
+      // The isolated decoder receives a complete bounded input; never enlarge
+      // it to hold ordinary videos. The UI can request one native-range frame
+      // only for authorized, oversized formats supported by the existing viewer.
+      if (!file.isFolder && ["video/mp4", "video/webm"].includes(file.mimeType ?? "") &&
+          /^[0-9]{1,19}$/.test(String(file.size)) && BigInt(file.size) > BigInt(INPUT_LIMIT)) {
+        throw new BadRequestException({
+          code: "VIDEO_THUMBNAIL_RANGE_REQUIRED",
+          message: "Video thumbnail requires native viewer",
+        });
+      }
 
       // Все операции с хранилищем выполняются вне event loop
       // и вне SQL-транзакции, в общей ограниченной I/O lane.

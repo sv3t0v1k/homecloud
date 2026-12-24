@@ -6,6 +6,7 @@ import { Injectable, UnauthorizedException } from "@nestjs/common";
 import { UserEntity } from "../entities/user.entity";
 import { ConfigService } from "@nestjs/config";
 import { Request } from "express";
+import { hasActiveAuthFamily } from "./auth-family";
 import { bearerTokenFromHeader } from "./guards/bearer-token";
 
 import {
@@ -51,7 +52,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     if (
       !user ||
-      !sessionVersionMatches(claims.sv, user.sessionVersion)
+      !sessionVersionMatches(claims.sv, user.sessionVersion) ||
+      (claims.sid ? !await hasActiveAuthFamily(this.userRepository.manager, user.id, claims.sid) : user.legacyAccessRevoked)
     ) {
       throw new UnauthorizedException();
     }

@@ -1,3 +1,4 @@
+import { UploadAdmissionSettings1792833000000 } from "../migrations/1792833000000-UploadAdmissionSettings";
 import { SecureFilesystem } from "./secure-filesystem";
 import { UploadWorkspaceEntity, LEGACY_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { StorageLocationEntity, LEGACY_STORAGE_LOCATION } from "../entities/storage-location.entity";
@@ -67,6 +68,7 @@ describePostgres("UploadsService — реальный PostgreSQL", () => {
       await admissionRunner.connect();
       await admissionRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(admissionRunner);
+      await new UploadAdmissionSettings1792833000000().up(admissionRunner);
       await admissionRunner.commitTransaction();
     } catch (error) {
       if (admissionRunner.isTransactionActive) {
@@ -294,6 +296,21 @@ describePostgres("UploadsService — реальный PostgreSQL", () => {
     expect(Number((await dataSource.getRepository(UserEntity).findOneByOrFail({ id: user.id })).storageUsed)).toBe(content.length);
     expect(await dataSource.getRepository(UploadChunkEntity).countBy({ sessionId: session.id })).toBe(0);
     expect(fs.existsSync(session.tempPath)).toBe(false);
+  });
+
+  it("pauses new HDD sessions but accepts chunks, resume and completion from an admitted user", async () => {
+    const user = await makeUser(8);
+    const admitted = await service.createUploadSession(user.id, "admitted.bin", 2, 1);
+    await service.uploadChunk(user.id, admitted.uploadId, 0, Buffer.from("a"));
+    await dataSource.query("UPDATE upload_admission_settings SET manual_paused=true WHERE id=1");
+    try {
+      await expect(service.createUploadSession(user.id, "waiting.bin", 1, 1)).rejects.toMatchObject({ response: { code: "UPLOAD_MAINTENANCE_PAUSED" } });
+      expect((await service.reconcileUploadSession(user.id, admitted.uploadId)).chunks).toHaveLength(1);
+      await service.uploadChunk(user.id, admitted.uploadId, 1, Buffer.from("b"));
+      const file = await service.completeUpload(user.id, admitted.uploadId);
+      expect(fs.readFileSync(file.storagePath)).toEqual(Buffer.from("ab"));
+    } finally { await dataSource.query("UPDATE upload_admission_settings SET manual_paused=false WHERE id=1"); }
+    await expect(service.createUploadSession(user.id, "waiting.bin", 1, 1)).resolves.toMatchObject({ status: "pending" });
   });
 
   it("reconciles committed chunks, restricts ownership, and discovers uploading sessions", async () => {

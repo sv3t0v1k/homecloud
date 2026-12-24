@@ -1,3 +1,5 @@
+import { ActiveSessionsSection } from './ActiveSessionsSection'
+import { UploadMaintenanceSection } from './UploadMaintenanceSection'
 import { Icon } from '../ui/Icon'
 import { InitialsAvatar } from '../ui/InitialsAvatar'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
@@ -15,7 +17,7 @@ import { ShareAppearanceSection } from './ShareAppearanceSection'
 
 import { AdminLibraries } from '../external-libraries/ExternalLibrariesPage'
 
-type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries'
+type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance'
 
 const personalSections = [
   { id: 'profile', label: 'Профиль', icon: 'user' },
@@ -29,7 +31,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
   const [canUpdate, setCanUpdate] = useState(false)
   const isAdmin = session.user?.role === 'ADMIN'
   const activeSection =
-    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries') && !isAdmin) ? 'profile' : section
+    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries' || section === 'maintenance') && !isAdmin) ? 'profile' : section
   const lock = useRef(false)
   const close = () => { if (!lock.current) onClose() }
   const dialogRef = useDialogFocus(close)
@@ -82,7 +84,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
   }
   function selectSection(next: SettingsSection) {
     if (lock.current || next === activeSection) return
-    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance' || next === 'libraries') && !isAdmin)) return
+    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance' || next === 'libraries' || next === 'maintenance') && !isAdmin)) return
 
     setError(null)
     setNotice(null)
@@ -141,6 +143,10 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
                 <Icon name="download" />
                 <span>Обновления</span>
               </button> : null}
+              {isAdmin ? <button
+                aria-pressed={activeSection === 'maintenance'} className="settings-nav-button" disabled={busy}
+                onClick={event => { event.currentTarget.focus(); selectSection('maintenance') }} type="button"
+              ><Icon name="upload" /><span>Обслуживание</span></button> : null}
               {isAdmin ? <button
                 aria-pressed={activeSection === 'users'}
                 className="settings-nav-button"
@@ -209,9 +215,11 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
             session.updateUser({ ...session.user, ...updated, avatar: session.user.avatar })
           }}
         /> : null}
+        {activeSection === 'maintenance' && isAdmin ? <UploadMaintenanceSection onMutationBusyChange={setMutationBusy} /> : null}
         {activeSection === 'libraries' && isAdmin ? <AdminLibraries onMutationBusyChange={setMutationBusy} onUpdate={onLibrariesChanged} /> : null}
         {activeSection === 'share-appearance' && isAdmin ? <ShareAppearanceSection onMutationBusyChange={setMutationBusy} /> : null}
 
+        {activeSection === 'security' ? <ActiveSessionsSection busy={busy} onMutationBusyChange={setMutationBusy} /> : null}
         {activeSection === 'security' ? (
         <form className="account-section" aria-labelledby="account-security-title" onSubmit={(event) => void save(event, true)}><h3 id="account-security-title">Безопасность</h3><p className="account-hint">Смена пароля завершит все сеансы аккаунта. Вам потребуется войти заново на каждом устройстве.</p><label className="field">Текущий пароль<input autoComplete="current-password" className="input" disabled={busy} onChange={(event) => setOldPassword(event.target.value)} required type="password" value={oldPassword} /></label><label className="field">Новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setNewPassword(event.target.value)} required type="password" value={newPassword} /></label><label className="field">Повторите новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label><button className="button button--primary" disabled={busy} type="submit">Изменить пароль</button></form>
         ) : null}

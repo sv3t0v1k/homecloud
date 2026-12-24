@@ -662,6 +662,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
           JSON.stringify(input.binding),
         ],
       ).catch((error: unknown) => {
+        // Independent processes, or a previous committed receipt awaiting
+        // cleanup, can legitimately occupy the one durable HDD writer slot.
+        // Only its exact constraint is retryable. Never expose query params.
+        const pg = error as { code?: string; constraint?: string } | null;
+        if (pg?.code === "23505" && pg.constraint === "UQ_ssd_finalization_active")
+          throw Object.assign(new Error("Isolated finalizer is busy"), { code: "23505" });
         if (input.binding.temporaryOwnershipKey !== undefined)
           throw new Error("SSD finalization reservation was not confirmed");
         throw error;

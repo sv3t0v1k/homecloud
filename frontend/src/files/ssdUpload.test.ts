@@ -303,6 +303,23 @@ describe('SSD upload queue regression gates', () => {
     expect(backend.reservedBytes).toBe(0)
   })
 
+  it.each(['UPLOAD_MAINTENANCE_PAUSED', 'SSD_UPLOAD_ADMISSION_PAUSED'])('pauses a new session on explicit maintenance %s, then resumes without duplicate reservation', async (code) => {
+    const backend = server()
+    backend.failAdmissions(1, new ApiError('New uploads are paused for maintenance', 'server', 503, undefined, code))
+    const q = queue()
+    const [id] = q.enqueue([makeFile(bytesFor(100))])
+    await vi.waitFor(() => expect(item(q, id).state).toBe('paused'))
+    expect(backend.admissionCalls()).toHaveLength(1)
+    expect(backend.sessions.size).toBe(0)
+    expect(backend.reservedBytes).toBe(0)
+    expect(item(q, id).error).toContain('обслуживание')
+    q.resume(id)
+    await vi.waitFor(() => expect(item(q, id).state).toBe('completed'))
+    expect(backend.admissionCalls()).toHaveLength(2)
+    expect(backend.sessions.size).toBe(1)
+    expect(backend.publications).toBe(1)
+  })
+
   it.each(['SSD', 'HDD'])('does not retry capacity503 for %s and shows capacity rather than busy', async (tier) => {
     const backend = server()
     backend.failAdmissions(20, rejected503(`Insufficient ${tier} capacity`, '1'))
@@ -345,7 +362,7 @@ describe('SSD upload queue regression gates', () => {
     expect(backend.pendingCleanupCount).toBe(0)
   })
 
-  it('drives pending cleanup for a restored completed receipt before reporting UI100', async () => {
+  it.each([false, true])('drives pending cleanup for a restored completed receipt before reporting UI100 (without source=%s)', async (withoutSource) => {
     const backend = server()
     const bytes = bytesFor(100)
     const uploadId = backend.seedPublished(bytes)
@@ -358,7 +375,8 @@ describe('SSD upload queue regression gates', () => {
     backend.beforeCleanup = () => gate
     const q = queue(saved)
     const history = snapshots(q)
-    await q.reselect('restored', makeFile(bytes))
+    if (withoutSource) q.resume('restored')
+    else await q.reselect('restored', makeFile(bytes))
     await vi.waitFor(() => expect(backend.calls.filter((call) => call.url?.endsWith('/complete'))).toHaveLength(1))
     expect(backend.pendingCleanupCount).toBe(1)
     expect(history.some((entry) => entry.state === 'completed' || entry.percent === 100)).toBe(false)
@@ -426,7 +444,7 @@ describe('SSD upload queue regression gates', () => {
     changed[128 * 1024] ^= 0xff
     expect(sha256(changed)).not.toBe(sha256(original))
     const restored = queue(copied)
-    await restored.reselect(id, makeFile(changed))
+    expect(await restored.addOwnerFile(makeFile(changed))).toBe(id)
     await vi.waitFor(() => expect(item(restored, id).state).toBe('needs-file'))
     expect(item(restored, id).error).toContain('Контрольная сумма выбранного файла отличается')
     expect(backend.chunkCalls()).toHaveLength(1)

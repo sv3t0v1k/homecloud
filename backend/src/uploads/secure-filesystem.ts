@@ -19,6 +19,8 @@ interface NativeBoundary {
   remove(root: object, key: string, recursive: boolean): void;
   list(root: object, key: string): string[];
   lock(root: object, fd: number): void;
+  lockShared(root: object, fd: number): void;
+  lockDirectory(root: object, key: string, fd: number): void;
   removeOwned(root: object, key: string, fd: number): void;
   close(root: object): void;
 }
@@ -144,6 +146,13 @@ export class SecureFilesystem {
   lock(fd: number): void {
     if (this.closed) throw new Error("Secure upload filesystem closed");
     native().lock(this.capability, fd);
+  }
+  lockShared(fd: number): void {
+    if (this.closed) throw new Error("Secure upload filesystem closed");
+    native().lockShared(this.capability, fd);
+  }
+  lockDirectory(absolute: string, fd: number): void {
+    native().lockDirectory(this.capability, this.key(absolute), fd);
   }
   /** Delete one name only while it still identifies the caller's owned FD. */
   removeOwned(absolute: string, fd: number): void {

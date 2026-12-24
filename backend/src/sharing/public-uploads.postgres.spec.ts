@@ -195,6 +195,40 @@ pg(
       }
     });
 
+    it("lets only a current admin pause and resume new admissions over HTTP without cancelling a public session", async () => {
+      const server = app.getHttpServer();
+      const api = "/api/v1/admin/upload-maintenance";
+      const ordinary = await fixture(), operator = await fixture();
+      await db.query("UPDATE users SET role='ADMIN' WHERE id=$1", [operator.user.id]);
+      const headers = async (id: number) => {
+        const user = await db.getRepository(UserEntity).findOneByOrFail({ id });
+        const jwt = app.get(JwtService).sign({ sub: id, email: user.email, sv: user.sessionVersion, tokenUse: "access" });
+        return { Authorization: `Bearer ${jwt}`, "X-Forwarded-Proto": "https" };
+      };
+      const admin = await headers(operator.user.id), member = await headers(ordinary.user.id);
+      await request(server).get(api).set("X-Forwarded-Proto", "https").expect(401);
+      await request(server).get(api).set(member).expect(403);
+      await request(server).put(api).set(member).send({ paused: true }).expect(403);
+      await request(server).put(api).set(admin).send({ paused: "false" }).expect(400);
+      await request(server).put(api).set(admin).send({ paused: true, hostInhibited: false }).expect(400);
+      const initial = await request(server).get(api).set(admin).expect(200).expect('Cache-Control', 'private, no-store');
+      expect(initial.body.manualPaused).toBe(false);
+      const requestId = randomUUID();
+      const active = await start(ordinary, requestId);
+      try {
+        const closed = await request(server).put(api).set(admin).send({ paused: true }).expect(200);
+        expect(closed.body).toEqual({ manualPaused: true, hostInhibited: false, coordinationBusy: false, pending: initial.body.pending + 1 });
+        await request(server).post(http(ordinary)).set("X-Share-Upload-Proof", ordinary.proof).set("X-Forwarded-Proto", "https").set("Idempotency-Key", randomUUID()).send({ parentId: ordinary.mirror.folderId, filename: 'waiting.bin', totalSize: bytes.length, chunkSize: 2, expectedSha256: sha }).expect(503);
+        expect((await start(ordinary, requestId)).uploadId).toBe(active.uploadId);
+        for (const index of [0,1,2]) await uploads.chunk(ordinary.link.token, ordinary.proof, active.uploadId, index, bytes.subarray(index*2, index*2+2));
+        await uploads.complete(ordinary.link.token, ordinary.proof, active.uploadId);
+        const drained = await request(server).get(api).set(admin).expect(200);
+        expect(drained.body).toMatchObject({ manualPaused: true, pending: initial.body.pending });
+      } finally { await request(server).put(api).set(admin).send({ paused: false }).expect(200); }
+      const next = await start(ordinary, randomUUID(), { filename: 'next.bin' });
+      await uploads.abort(ordinary.link.token, ordinary.proof, next.uploadId);
+    });
+
     async function fixture(password?: string) {
       const user = await db
         .getRepository(UserEntity)

@@ -1,6 +1,8 @@
 # Самообновление пользовательского сервера — Этап 3
 
-Статус: реализация (2026-11-25). Основание: [`user-update-channel-design.md`](./user-update-channel-design.md), Этап 3; продолжение [`user-installer-phase2.md`](./user-installer-phase2.md).
+Статус: схема этапа 3 (2026-11-25); обычное обновление через UI подтверждено
+для публичного [перехода 1.0.7 → 1.0.8](https://github.com/sv3t0v1k/homecloud/actions/runs/51343330116).
+Для пользовательской установки см. [стабильные выпуски](https://github.com/sv3t0v1k/homecloud/releases/latest) и [заметки 1.0.8](../releases/1.0.8.md). Основание: [`user-update-channel-design.md`](./user-update-channel-design.md), Этап 3; продолжение [`user-installer-phase2.md`](./user-installer-phase2.md).
 
 ## Цель
 

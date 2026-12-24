@@ -548,3 +548,12 @@
     text-align: center;
   }
 }
+
+/* Active sessions use the existing settings panel, button and color tokens. */
+.active-sessions-list { list-style: none; padding: 0; margin: 0; }
+.active-sessions-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-md); padding: 12px 0; border-top: 1px solid var(--divider); }
+.active-sessions-info { display: flex; flex-direction: column; min-width: 0; gap: 4px; overflow-wrap: anywhere; }
+.active-sessions-current { color: var(--accent); font-weight: 600; }
+.active-sessions-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.active-sessions-confirm { display: grid; gap: 8px; border: 1px solid var(--border-subtle); padding: 12px; border-radius: var(--radius-sm); }
+.homecloud-settings .active-sessions button { white-space: normal; min-width: 0; min-height: 44px; }

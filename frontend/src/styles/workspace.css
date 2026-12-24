@@ -488,7 +488,8 @@
 
 /* Liquid menu: opaque fallback first. */
 .files-page :is(.files-page-header, .directory-list)
-.action-menu > .action-menu-popover {
+.action-menu > .action-menu-popover,
+.object-action-popover {
   border-radius: 20px;
 
   background: var(--surface-elevated);
@@ -502,7 +503,8 @@
 }
 
 .files-page :is(.files-page-header, .directory-list)
-.action-menu .action-menu-item {
+.action-menu .action-menu-item,
+.object-action-popover .action-menu-item {
   border-radius: 12px;
 }
 
@@ -512,7 +514,8 @@
   (-webkit-backdrop-filter: blur(16px))
 ) {
   .files-page :is(.files-page-header, .directory-list)
-  .action-menu > .action-menu-popover {
+  .action-menu > .action-menu-popover,
+  .object-action-popover {
     background: color-mix(
       in srgb,
       var(--surface-elevated) 72%,
@@ -538,9 +541,8 @@
   }
 
   .files-page :is(.files-page-header, .directory-list)
-  .action-menu .action-menu-item:is(
-    :hover, :focus-visible
-  ) {
+  .action-menu .action-menu-item:is(:hover, :focus-visible),
+  .object-action-popover .action-menu-item:is(:hover, :focus-visible) {
     background: color-mix(
       in srgb,
       var(--surface-primary) 78%,
@@ -552,13 +554,17 @@
 /* Preserve readability when transparency is reduced. */
 @media (prefers-reduced-transparency: reduce) {
   .files-page :is(.files-page-header, .directory-list)
-  .action-menu > .action-menu-popover {
+  .action-menu > .action-menu-popover,
+  .object-action-popover {
     background: var(--surface-elevated);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 }
 
+
+/* Portaled file menus follow an anchor; never animate their viewport coordinates. */
+.object-action-popover { transition-property: opacity; }
 
 /* UI foundation: liquid view switch */
 
@@ -928,6 +934,17 @@ and (min-width: 741px) {
 }
 
 /* Stable compact layout on phones and tablets. */
+
+/* Keep the actions at their touch size when the wordmark is the only flexible item. */
+@media (max-width: 360px) {
+  .ux-v2 .topbar .brand { min-width: 0; }
+  .ux-v2 .topbar .brand > span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
 
 @media (max-width: 600px) {
   .ux-v2 .topbar {

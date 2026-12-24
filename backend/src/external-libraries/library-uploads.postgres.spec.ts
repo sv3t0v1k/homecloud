@@ -1,3 +1,4 @@
+import { UploadAdmissionSettings1792833000000 } from "../migrations/1792833000000-UploadAdmissionSettings";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import {
@@ -50,6 +51,7 @@ postgres("external account upload transaction", () => {
       );
       await createLibraryTables(manager);
       await createExternalDeliverySchema(manager);
+      await new UploadAdmissionSettings1792833000000().up(manager.queryRunner!);
     });
     await db.query("INSERT INTO users VALUES (1,$1,1,true,'USER')", [
       actor.email,
@@ -216,6 +218,17 @@ postgres("external account upload transaction", () => {
       await expect(run(pending)).resolves.toMatchObject({ received: true });
     },
   );
+
+  it("refuses new external uploads during a manual pause but replays a completed deposit", async () => {
+    const done = randomUUID(), fresh = randomUUID();
+    await uploads.account(actor, id, root, upload(done));
+    await db.query("UPDATE upload_admission_settings SET manual_paused=true WHERE id=1");
+    try {
+      await expect(uploads.account(actor, id, root, upload(fresh))).rejects.toMatchObject({ response: { code: "UPLOAD_MAINTENANCE_PAUSED" } });
+      await expect(uploads.account(actor, id, root, upload(done))).resolves.toMatchObject({ received: true });
+      expect(await db.query("SELECT state FROM external_library_uploads WHERE request_id=$1", [fresh])).toEqual([]);
+    } finally { await db.query("UPDATE upload_admission_settings SET manual_paused=false WHERE id=1"); }
+  });
 
   it("passes the complete indexed directory chain to the publication gate", async () => {
     await expect(

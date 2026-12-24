@@ -406,6 +406,36 @@ describe('FileBrowserPage', () => {
     } finally { view.unmount(); localStorage.removeItem(storageKey) }
   })
 
+  it('keeps restored transfer totals and distinguishes bytes accepted from actual publication', async () => {
+    const owner=972, storageKey='homecloud.uploads.v1.owner.'+owner
+    const base={chunkSize:5,status:'uploading',expiresAt:'2030-01-01T00:00:00Z'}
+    const sessions=[
+      {...base,uploadId:'accepted',filename:'complete.bin',totalSize:10,totalChunks:2,uploadedSize:10},
+      {...base,uploadId:'partial',filename:'partial.bin',totalSize:20,totalChunks:4,uploadedSize:5},
+    ]
+    apiClient.defaults.adapter = async config => {
+      if(config.url==='/uploads/sessions') return ok(config,sessions)
+      throw new Error('Unexpected request '+config.url)
+    }
+    const view=render(<UploadQueueProvider ownerId={owner}><span/></UploadQueueProvider>)
+    try {
+      const row=await screen.findByRole('listitem',{name:'Загрузка: complete.bin'})
+      const summary=screen.getByRole('button',{name:'Пульт загрузок'})
+      expect(summary).toHaveTextContent('15 Б из 30 Б')
+      expect(summary).toHaveTextContent('50%')
+      expect(summary).toHaveTextContent('Готово: 0 из 2')
+      expect(row).toHaveTextContent('Все части переданы')
+      expect(within(row).getByRole('progressbar')).toHaveValue(100)
+      expect(row).toHaveTextContent('Сохранение ещё не подтверждено')
+      expect(within(row).getByRole('button',{name:'Завершить сохранение: complete.bin'})).toBeEnabled()
+      const partial=screen.getByRole('listitem',{name:'Загрузка: partial.bin'})
+      expect(within(partial).getByRole('progressbar')).toHaveValue(25)
+      expect(partial).toHaveTextContent('5 Б из 20 Б')
+      expect(within(partial).getByLabelText('Исходный файл: partial.bin')).toBeEnabled()
+      expect(summary).not.toHaveTextContent('Мбит/с')
+    } finally {view.unmount();localStorage.removeItem(storageKey)}
+  })
+
   it('accepts a mixed multi-select batch and isolates an empty-file failure', async () => {
     const sessions = new Map<string, { name: string; size: number }>()
     const createdNames: string[] = []
@@ -592,6 +622,8 @@ describe('FileBrowserPage', () => {
 
   it.each([
     [403, 'Storage quota exceeded', 'Недостаточно места'],
+    [404, 'Destination folder unavailable', 'Папка назначения недоступна'],
+    [400, 'Chunk already uploaded with different content', 'Содержимое частей не совпало'],
     [429, 'Too many requests', 'Сервер ограничил частоту запросов. Подождите и продолжите.'],
   ])('maps upload failure %i to an actionable message', async (status, message, expectedMessage) => {
     apiClient.defaults.adapter = async (config) => {
@@ -615,6 +647,26 @@ describe('FileBrowserPage', () => {
     expect(screen.getByRole('button', { name: 'Продолжить: small.png' })).toBeEnabled()
   })
 
+  it('shows an ordinary HDD wait in the owner upload dock, with Pause available before the next attempt', async () => {
+    apiClient.defaults.adapter = async (config) => {
+      if (['/files/folders', '/files', '/uploads/sessions'].includes(config.url!)) return ok(config, [])
+      if (config.url === '/uploads/limits') return ok(config, { effectiveMaxFileBytes: 100, maxChunkBytes: 10485760, maxChunks: 100000 })
+      if (config.url === '/uploads/session') return created(config, { uploadId: 'held', totalChunks: 1 })
+      if (config.url?.endsWith('/chunk')) return ok(config, {})
+      if (config.url?.endsWith('/complete')) {
+        throw responseFailure(config, 503, 'SSD finalization is busy', 'SSD_FINALIZATION_BUSY')
+      }
+      throw Error(`Unexpected request: ${config.url}`)
+    }
+    const view = renderPage('/files'); await screen.findByText('В этой папке пока пусто')
+    const user = userEvent.setup()
+    await user.upload(screen.getByLabelText('Выбрать файл для загрузки'), new File(['x'], 'hdd.txt'))
+    expect(await screen.findByText('Ожидает записи на HDD')).toBeVisible()
+    expect(screen.queryByText('Требуется действие')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Пауза: hdd.txt' }))
+    expect(await screen.findByRole('button', { name: 'Продолжить: hdd.txt' })).toBeEnabled()
+    view.unmount()
+  })
   it('rejects an oversized automatic upload before creating a session', async () => {
     let sessionCalls = 0
     apiClient.defaults.adapter = async (config) => {
@@ -749,6 +801,7 @@ describe('FileBrowserPage', () => {
 
   it('keeps an upload in the same queue and target when navigation changes folders', async () => {
     vi.spyOn(UploadSpeedTracker.prototype, 'read').mockReturnValue({ bytesPerSecond: 1_562_500, etaSeconds: 30 })
+    const sampleInterval=vi.spyOn(window,'setInterval')
     let completeCalls = 0
     let deleteCalls = 0
     let finishChunk!: () => void
@@ -804,6 +857,7 @@ describe('FileBrowserPage', () => {
       expect(screen.getByRole('button', { name: 'Пауза: moving.bin' })).toBeInTheDocument()
       expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('12,5 Мбит/с · осталось ≈ 30 с')
       expect(summary).toHaveTextContent('До конца передачи ≈ 30 с')
+      expect(sampleInterval).toHaveBeenCalledWith(expect.any(Function),1000)
       expect(deleteCalls).toBe(0)
       finishChunk()
       await waitFor(() => expect(finishSaving).toBeTypeOf('function'))
@@ -811,9 +865,11 @@ describe('FileBrowserPage', () => {
       expect(card).toHaveTextContent('Сохраняется')
       expect(summary).toHaveTextContent('Сохраняется: 1')
       expect(summary).not.toHaveTextContent('Мбит/с')
-      expect(summary).not.toHaveTextContent('Готово')
+      expect(summary).toHaveTextContent('Готово: 0 из 1')
+      expect(card).toHaveAttribute('data-upload-state','completing')
+      expect(card).toHaveTextContent('Сохранение ещё не подтверждено')
       expect(card).toHaveTextContent('1 Б из 1 Б')
-      expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '99')
+      expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '100')
       finishSaving()
       await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('Готово'))
       expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toHaveTextContent('Мбит/с')
@@ -2089,12 +2145,13 @@ function responseFailure(
   config: InternalAxiosRequestConfig,
   status: number,
   message = 'Request failed',
+  code?: string,
 ) {
   return new AxiosError('failed', undefined, config, undefined, {
     config,
     status,
     statusText: 'Error',
     headers: new AxiosHeaders(),
-    data: { statusCode: status, message },
+    data: { statusCode: status, message, ...(code ? { code } : {}) },
   })
 }

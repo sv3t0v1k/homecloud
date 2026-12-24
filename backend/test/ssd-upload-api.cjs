@@ -207,7 +207,7 @@ async function create(
     ...(digest === undefined ? {} : { expectedSha256: digest }),
   });
 }
-async function chunk(session, bytes, index = 0) {
+async function chunk(session, bytes, index = 0, headers = {}, status = 200) {
   const form = new FormData();
   form.set("chunkIndex", String(index));
   form.set(
@@ -218,8 +218,9 @@ async function chunk(session, bytes, index = 0) {
   return request(
     "POST",
     `/uploads/session/${session.uploadId}/chunk`,
-    200,
+    status,
     form,
+    headers,
   );
 }
 const complete = (session, status = 200) =>
@@ -453,26 +454,46 @@ async function run() {
       }
       return originalDigest.apply(this, args);
     };
+    const secondEmail = `${schema}-second@example.test`;
+    const [secondOwner] = await query(
+      `INSERT INTO users (email,password,name,role,"sessionVersion","isActive","storageQuota") VALUES ($1,$2,$3,'USER',1,true,1073741824) RETURNING id`,
+      [secondEmail, passwordHash, "Second fixture owner"],
+    );
+    assert.notEqual(secondOwner.id, userId);
+    const login = await request("POST", "/auth/login", 200, { email: secondEmail, password });
+    const headers = { Authorization: `Bearer ${login.accessToken}` };
     const uploadA = chunk(slow, slowBytes);
     try {
       await bounded(entered.promise, "real SSD ingress lock held by normal upload");
-      await request("POST", "/uploads/session", 503, {
-        filename: "batch-second.bin", totalSize: secondBytes.length,
-        chunkSize: secondBytes.length, expectedSha256: sha256(secondBytes),
-      });
-    } finally { released.resolve(); }
-    await uploadA;
-    service.digest = originalDigest;
-    const second = await create("batch-second.bin", secondBytes);
-    await chunk(second, secondBytes);
-    assert.notEqual(slow.uploadId, second.uploadId);
-    for (const [session, bytes] of [[slow, slowBytes], [second, secondBytes]]) {
-      const row = await sessionRow(session);
-      const entries = await query('SELECT sha256 FROM upload_chunks WHERE "sessionId"=$1', [row.id]);
-      assert.deepEqual(entries.map(row => row.sha256), [sha256(bytes)]);
-      await cancel(session);
-    }
-    record("ordinary-ssd-uploads-real-http-shared-lock", { overlappingCreate: 503, sequentialCreate: 201, verifiedDurableChunks: 2, finalization: "not qualified" });
+      const second = await request("POST", "/uploads/session", 201, {
+        filename: "batch-second.bin", totalSize: secondBytes.length, chunkSize: secondBytes.length, expectedSha256: sha256(secondBytes),
+      }, headers);
+      assert.notEqual(slow.uploadId, second.uploadId);
+      // A stream still owns its kernel slot. On a constrained SSD the second
+      // duplicate-sized multipart scratch allocation must wait; neither file
+      // reservation is discarded, and the same request resumes when space returns.
+      const statfs = fs.statfsSync;
+      try {
+        fs.statfsSync = function (target, options) {
+          const stats = statfs.call(fs, target, options);
+          return target === "/ssd" && options?.bigint ? { ...stats, bsize: 1n, bavail: 1049600n } : stats;
+        };
+        await chunk(second, secondBytes, 0, headers, 503);
+      } finally { fs.statfsSync = statfs; }
+      await chunk(second, secondBytes, 0, headers);
+      await chunk(second, secondBytes, 0, headers); // identical replay, no duplicate bytes
+      const rows = await query('SELECT sha256 FROM upload_chunks c JOIN upload_sessions s ON s.id=c."sessionId" WHERE s."uploadId"=$1 AND s."userId"=$2', [second.uploadId, secondOwner.id]);
+      assert.deepEqual(rows.map(row => row.sha256), [sha256(secondBytes)]);
+      await cancel(slow, 503);
+      const file = await request("POST", `/uploads/session/${second.uploadId}/complete`, 200, undefined, headers);
+      const download = await request("GET", `/files/${file.id}/download`, 200, undefined, headers, true);
+      assert.deepEqual(download.bytes, secondBytes); // A is still paused in its digest.
+    } finally { released.resolve(); await uploadA; service.digest = originalDigest; }
+    const first = await sessionRow(slow);
+    const rows = await query('SELECT sha256 FROM upload_chunks WHERE "sessionId"=$1', [first.id]);
+    assert.deepEqual(rows.map(row => row.sha256), [sha256(slowBytes)]);
+    await cancel(slow);
+    record("ordinary-multiowner-ssd-overlap", { owners: 2, overlappingCreate: 201, overlappingChunk: 200, overlappingComplete: 200, smallWorkspaceContender: 503, independentDownloadVerified: true, duplicateCountedOnce: true, firstCancelDuringTransfer: 503, firstCancelAfterDrain: 200 });
     const keyFolder = `${Date.now()}.${randomUUID()}`;
     const folderFirst = await request("POST", "/files/folders", 201, { name: "work", requestKey: keyFolder });
     // Two callers (e.g., a resumed tab and a retry) can observe the same receipt.
@@ -503,6 +524,33 @@ async function run() {
       stableFolderIds: true, stableSessionIds: true, reusedCommittedBytes: 4,
       conflictingPayloadRejected: 409, expiredKeyRejected: 410, cancelledReplayRejected: 404,
     });
+    // Stop exactly at the durable, retryable owner receipt, before mkdir.
+    const ws = require("../dist/entities/upload-workspace.entity").SSD_UPLOAD_WORKSPACE;
+    const boundary = service.prepared.filesystem(ws);
+    async function interrupted(filename) {
+      const payload = { ...admissionPayload, filename, requestKey: `${Date.now()}.${randomUUID()}` };
+      const original = boundary.mkdir;
+      try {
+        boundary.mkdir = function () { throw new Error("Injected fixture crash before mkdir"); };
+        await request("POST", "/uploads/session", 500, payload);
+      } finally { boundary.mkdir = original; }
+      const [row] = await query('SELECT * FROM upload_sessions WHERE filename=$1 AND "userId"=$2', [filename, userId]);
+      assert.equal(row.status, "pending"); assert.equal(fs.existsSync(row.tempPath), false);
+      return { row, payload };
+    }
+    const unprepared = await interrupted("missing-directory-cancel.bin");
+    const foreign = fs.openSync("/ssd", fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { boundary.lockShared(foreign); await cancel(unprepared.row, 503); } finally { fs.closeSync(foreign); }
+    assert.equal((await sessionRow(unprepared.row)).status, "pending");
+    await cancel(unprepared.row); await cancel(unprepared.row);
+    assert.equal((await sessionRow(unprepared.row)).status, "aborted");
+    await request("POST", "/uploads/session", 404, unprepared.payload);
+    assert.equal(fs.existsSync(unprepared.row.tempPath), false);
+    const expiring = await interrupted("missing-directory-expire.bin");
+    await query(`UPDATE upload_sessions SET "expiresAt"=clock_timestamp()-interval '1 minute' WHERE id=$1`, [expiring.row.id]);
+    await service.cleanupExpiredSessions();
+    assert.equal((await sessionRow(expiring.row)).status, "aborted"); assert.equal(fs.existsSync(expiring.row.tempPath), false);
+    record("unprepared-session-crash-cancel-and-expiry", { foreignSharedFence: 503, cancel: 200, repeatCancel: 200, admissionReplayAfterCancel: 404, expiryAborted: true, directoryNeverCreated: true });
     evidence.success = true;
     save();
     console.log(JSON.stringify(evidence));

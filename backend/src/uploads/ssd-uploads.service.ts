@@ -30,8 +30,15 @@ import { checkpointSsdMime } from "./ssd-mime";
 
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { SsdIngressCohort } from "./ssd-ingress-cohort";
+import { inspectBodySlots, lockSessionDirectory } from "./ssd-data-lease";
 
 type SsdRootLease = { root: string; filesystem: SecureFilesystem; release(): void };
+
+// This identity is issued only when the enrolled root is already locked and
+// opening the bound session directory itself (not the root) returned ENOENT.
+class MissingSsdSessionDirectory extends ServiceUnavailableException {
+  constructor() { super("SSD upload directory not prepared"); }
+}
 
 export interface SsdIngressCapability {
   root: string;
@@ -41,8 +48,8 @@ export interface SsdIngressCapability {
   release(): void;
 }
 
-/** All payload I/O runs outside transactions. The independent native root flock
- * fences admission, multipart ingress, chunks, cancellation and finalization. */
+/** No transaction is held across file I/O. Root SH fences host maintenance;
+ * an independent UUID-directory EX fences mutations of the same session. */
 @Injectable()
 export class SsdUploadsService {
   readonly enabled: boolean;
@@ -101,9 +108,10 @@ export class SsdUploadsService {
       throw new ServiceUnavailableException("SSD workspace is not enrolled");
     return record;
   }
-  private async lock(): Promise<SsdRootLease> {
+  private async lock(sessionDirectory?: string, exclusiveRoot = false): Promise<SsdRootLease> {
     const record = await this.workspace();
     let fd: number | undefined;
+    let sessionFd: number | undefined;
     try {
       const root = this.prepared.root(record);
       const filesystem = this.prepared.filesystem(record);
@@ -111,13 +119,26 @@ export class SsdUploadsService {
       fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
       const actual = fs.fstatSync(fd);
       if (actual.dev !== expected.dev || actual.ino !== expected.ino) throw new Error("SSD root changed");
-      filesystem.lock(fd);
+      if (exclusiveRoot) filesystem.lock(fd); else filesystem.lockShared(fd);
+      if (sessionDirectory !== undefined) {
+        try { sessionFd = lockSessionDirectory(filesystem, sessionDirectory); }
+        catch (error) {
+          if ((error as { code?: string }).code === "ENOENT") throw new MissingSsdSessionDirectory();
+          throw error;
+        }
+      }
       const owned = fd;
       fd = undefined;
       let released = false;
-      return { root, filesystem, release: () => { if (!released) { released = true; fs.closeSync(owned); } } };
+      return { root, filesystem, release: () => {
+        if (released) return;
+        released = true;
+        try { if (sessionFd !== undefined) fs.closeSync(sessionFd); }
+        finally { fs.closeSync(owned); }
+      } };
     } catch (error) {
       if (fd !== undefined) fs.closeSync(fd);
+      if (error instanceof MissingSsdSessionDirectory) throw error;
       throw new ServiceUnavailableException("SSD workspace unavailable or busy", { cause: error });
     }
   }
@@ -159,7 +180,7 @@ export class SsdUploadsService {
     return stat.bavail * stat.bsize;
   }
 
-  private async headroom(root: string | null, manager = this.db.manager): Promise<bigint> {
+  private async headroom(root: string | null, manager = this.db.manager, options: { occupied?: number; finalizing?: boolean } = {}): Promise<bigint> {
     // All uploads need a final file on HDD. Legacy sessions also need space
     // there for chunks that have not yet been written.
     const [totals] = await manager.query(
@@ -171,12 +192,19 @@ export class SsdUploadsService {
       [SSD_UPLOAD_WORKSPACE.id],
     );
     const chunk = BigInt(this.maxChunkSize);
-    // Duplicate multipart requests also consume ingress space. Only SSD
-    // ingress is serialized by the native root lock.
+    // The HDD journal still allows only one final assembly. Legacy uploads
+    // can also stage their multipart bodies on the HDD.
     const slots = root === null || totals.legacy ? UPLOAD_RATE_POLICY.maxConcurrent : 1;
     const destination = this.freeBytes(this.storage.getStoragePath()) - BigInt(totals.hdd) - BigInt(slots) * chunk;
-    if (root === null) return destination;
-    const staging = this.freeBytes(root) - BigInt(totals.remaining) - chunk;
+    // Finalization reads existing SSD chunks and reclaims them after commit;
+    // do not strand a complete upload just because another body fills staging.
+    if (root === null || options.finalizing) return destination;
+    // All workers, including one that lost its DB connection, retain their
+    // kernel slot until payload cleanup settles. Count duplicate multipart
+    // bodies as well as future manifest bytes. Reserve one lane at idle, not
+    // 16 idle maximum-size chunks that would strand smaller workspaces.
+    const held = options.occupied ?? inspectBodySlots(root, this.prepared.filesystem(SSD_UPLOAD_WORKSPACE)).occupied;
+    const staging = this.freeBytes(root) - BigInt(totals.remaining) - BigInt(Math.max(1, held)) * chunk;
     return staging < destination ? staging : destination;
   }
 
@@ -307,21 +335,31 @@ export class SsdUploadsService {
     } finally { capability.release(); }
   }
   async acquireIngress(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<SsdIngressCapability> {
-    // Public ingress keeps its original exclusive behavior. Authenticated
-    // parts may share one root flock for a bounded, single-session cohort.
-    const cohort = access ? undefined : await this.ingress.acquire(userId, uploadId, () => this.lock());
-    const lock = cohort ?? await this.lock();
+    const lock = await this.ingress.acquire(userId, uploadId, async () => {
+      const session = await this.getUploadSession(userId, uploadId, access);
+      this.active(session);
+      return this.lock(session.tempPath);
+    }, !!access);
+    let slot: number | undefined;
+    const release = () => {
+      try { if (slot !== undefined) { const owned = slot; slot = undefined; fs.closeSync(owned); } }
+      finally { lock.release(); }
+    };
     try {
+      // Re-read authorization, state and journal under the file lease. A share
+      // can be revoked or a finishing/aborting worker can win the race to it.
       const session = await this.getUploadSession(userId, uploadId, access);
       this.active(session);
       await this.requireUnreserved(session.id);
-      if (cohort && cohort.slots > 1) {
-        // The ordinary headroom includes one full multipart slot. Reserve
-        // additional worst-case ingress bytes, including duplicate requests.
-        const extra = BigInt(cohort.slots - 1) * BigInt(this.maxChunkSize);
-        if (await this.headroom(lock.root) < extra)
-          throw new ServiceUnavailableException("SSD ingress busy: extra multipart headroom unavailable");
-      } else await this.capacity(lock.root, 0);
+      // Serialize only metadata admission. No body I/O or hashing holds the
+      // transaction, and closing its connection cannot free the kernel slot.
+      await this.db.transaction("READ COMMITTED", async manager => {
+        await this.lockAdmission(manager);
+        const slots = inspectBodySlots(lock.root, lock.filesystem, true);
+        slot = slots.fd;
+        if (await this.headroom(lock.root, manager, { occupied: slots.occupied }) < 0n)
+          throw new ServiceUnavailableException("SSD ingress busy: multipart headroom unavailable");
+      });
       const destination = this.prepared.ingress(SSD_UPLOAD_WORKSPACE);
       lock.filesystem.mkdir(destination);
       lock.filesystem.sync(lock.root, true);
@@ -335,35 +373,35 @@ export class SsdUploadsService {
           const state = this.capabilities.get(capability);
           if (!state) return;
           state.releaseRequested = true;
-          if (state.users === 0) { this.capabilities.delete(capability); lock.release(); }
+          if (state.users === 0) { this.capabilities.delete(capability); release(); }
         },
       };
       this.capabilities.set(capability, { userId, uploadId, users: 0, releaseRequested: false,
-        enterCommit: cohort ? cohort.enterCommit : async () => () => undefined });
+        enterCommit: lock.enterCommit });
       return capability;
-    } catch (error) { lock.release(); throw error; }
+    } catch (error) { release(); throw error; }
   }
   private async requireUnreserved(sessionId: number, manager: EntityManager = this.db.manager): Promise<void> {
     const rows = await manager.query(`SELECT id FROM ssd_finalization_operations WHERE "sessionId"=$1 AND "cleanupState"='pending'`, [sessionId]);
     if (rows.length) throw new ServiceUnavailableException("Upload finalization is reserved; recovery required");
   }
-  private async digest(fd: number, expectedSize: number, whole?: ReturnType<typeof createHash>): Promise<string> {
+  private async hashChunk(fd: number, expectedSize: number, hash: ReturnType<typeof createHash>, bufferSize: number): Promise<void> {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.size !== expectedSize) throw new BadRequestException("Chunk size or type changed");
-    const hash = createHash("sha256");
-    // Only the exclusive finalization preflight needs the larger sequential
-    // buffer; ordinary parallel ingress keeps its original memory bound.
-    const buffer = Buffer.allocUnsafe(whole ? FINALIZER_BUFFER_BYTES : 64 * 1024);
+    const buffer = Buffer.allocUnsafe(bufferSize);
     for (let offset = 0; offset < expectedSize;) {
       const count = await new Promise<number>((resolve, reject) => fs.read(fd, buffer, 0, Math.min(buffer.length, expectedSize - offset), offset, (error, count) => error ? reject(error) : resolve(count)));
       if (!count) throw new BadRequestException("Truncated chunk");
-      const block = buffer.subarray(0, count);
-      hash.update(block);
-      whole?.update(block);
+      hash.update(buffer.subarray(0, count));
       offset += count;
     }
     const after = fs.fstatSync(fd);
     if (after.dev !== stats.dev || after.ino !== stats.ino || after.size !== stats.size || after.mtimeMs !== stats.mtimeMs || after.ctimeMs !== stats.ctimeMs) throw new BadRequestException("Chunk changed while hashing");
+  }
+  private async digest(fd: number, expectedSize: number): Promise<string> {
+    const hash = createHash("sha256");
+    // Ordinary parallel ingress retains its existing 64 KiB memory bound.
+    await this.hashChunk(fd, expectedSize, hash, 64 * 1024);
     return hash.digest("hex");
   }
   async uploadChunk(userId: number, uploadId: string, chunkIndex: number, data: Buffer | IngressChunkFile, capability?: SsdIngressCapability, access?: PublicUploadAccess): Promise<UploadSessionEntity> {
@@ -457,7 +495,11 @@ export class SsdUploadsService {
       let cause: unknown = error;
       for (let depth = 0; depth < 8 && cause && typeof cause === "object"; depth++) {
         const failure = cause as { code?: string; message?: string; cause?: unknown };
-        if (failure.code === "EWOULDBLOCK" || failure.code === "EAGAIN" || failure.message === "Isolated finalizer is busy")
+        // Long, retryable HDD-slot contention, not host maintenance, low
+        // space, a suspended writer, or an ambiguous database error.
+        if (failure.message === "Isolated finalizer is busy")
+          throw new ServiceUnavailableException({ code: "SSD_FINALIZATION_BUSY", message: "SSD finalization is busy" }, { cause: error });
+        if (failure.code === "EWOULDBLOCK" || failure.code === "EAGAIN")
           throw new ServiceUnavailableException("SSD finalization is busy", { cause: error });
         cause = failure.cause;
       }
@@ -472,7 +514,9 @@ export class SsdUploadsService {
     for (let index = 0; index < session.totalChunks; index++) {
       const size = Math.min(session.chunkSize, session.totalSize - index * session.chunkSize);
       const fd = openChunk(index);
-      try { await this.digest(fd, size, whole); }
+      // Preflight authenticates only the complete ordered byte sequence. The
+      // journal-backed assembly independently verifies each part and the whole file.
+      try { await this.hashChunk(fd, size, whole, FINALIZER_BUFFER_BYTES); }
       finally { fs.closeSync(fd); }
     }
     if (whole.digest("hex") !== session.expectedSha256)
@@ -498,7 +542,9 @@ export class SsdUploadsService {
     await this.getUploadSession(userId, uploadId, access);
     this.active(session);
     if (session.uploadedCount !== session.totalChunks || session.uploadedSize !== session.totalSize) throw new BadRequestException("Upload is incomplete");
-    await this.capacity(this.prepared.root(await this.workspace()), 0);
+    const root = this.prepared.root(await this.workspace());
+    if (await this.headroom(root, this.db.manager, { finalizing: true }) < 0n)
+      throw new ServiceUnavailableException("Insufficient HDD capacity for finalization");
     const file = await this.finalizationAttempt(() => new SsdCrossFsFinalizer(
       store, this.filesystem(), (fd, operation) => checkpointSsdMime(store, fd, operation),
     ).finalize(
@@ -514,15 +560,30 @@ export class SsdUploadsService {
     }
     return file;
   }
-  async abortUpload(userId: number, uploadId: string, expiredOnly = false, access?: PublicUploadAccess): Promise<void> {
-    const lock = await this.lock();
+  private async abortLease(directory: string): Promise<{ lock: SsdRootLease; missing: boolean }> {
+    try { return { lock: await this.lock(directory), missing: false }; }
+    catch (error) { if (!(error instanceof MissingSsdSessionDirectory)) throw error; }
+    // A worker may have died between committing its reservation and creating
+    // the directory. Exclude host maintenance AND in-flight create/replay.
+    const lock = await this.lock(undefined, true);
     try {
-      // Expiry is internal maintenance. A revoked link cannot authorize itself.
-      const session = expiredOnly
-        ? await this.db.getRepository(UploadSessionEntity).findOneBy({ userId, uploadId, workspaceId: SSD_UPLOAD_WORKSPACE.id })
-        : await this.getUploadSession(userId, uploadId, access);
-      if (!session) throw new NotFoundException("Upload session not found");
-      if (expiredOnly) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
+      try { lock.filesystem.stat(directory, true); }
+      catch (error) {
+        if ((error as { code?: string }).code === "ENOENT") return { lock, missing: true };
+        throw error;
+      }
+      throw new ServiceUnavailableException("SSD upload directory changed; retry");
+    } catch (error) { lock.release(); throw error; }
+  }
+  async abortUpload(userId: number, uploadId: string, expiredOnly = false, access?: PublicUploadAccess): Promise<void> {
+    // Expiry is internal maintenance. A revoked link cannot authorize itself.
+    const session = expiredOnly
+      ? await this.db.getRepository(UploadSessionEntity).findOneBy({ userId, uploadId, workspaceId: SSD_UPLOAD_WORKSPACE.id })
+      : await this.getUploadSession(userId, uploadId, access);
+    if (!session) throw new NotFoundException("Upload session not found");
+    if (expiredOnly) this.prepared.resolve(session, SSD_UPLOAD_WORKSPACE);
+    const { lock, missing } = await this.abortLease(session.tempPath);
+    try {
       await this.db.transaction(async (manager) => {
         await this.durable(manager);
         const current = await manager.findOne(UploadSessionEntity, { where: { id: session.id }, lock: { mode: "pessimistic_write" } });
@@ -530,9 +591,26 @@ export class SsdUploadsService {
         if (expiredOnly && (!current.expiresAt || current.expiresAt > new Date())) return;
         if (!expiredOnly) await this.authorize(manager, current, access, true);
         if (current.status === "completed") throw new BadRequestException("Cannot abort a completed upload");
-        await this.requireUnreserved(current.id, manager);
-        current.status = "aborted"; await manager.save(current);
+        if (missing) {
+          // No filesystem mutation or data reconstruction on this path. Reject
+          // inconsistent evidence, even after an earlier cancellation.
+          if (current.userId !== userId || current.uploadId !== uploadId || current.workspaceId !== SSD_UPLOAD_WORKSPACE.id ||
+              current.tempPath !== session.tempPath || current.origin !== session.origin ||
+              !["pending", "aborted"].includes(current.status) || current.accountingInitialized !== true ||
+              current.uploadedCount !== 0 || current.uploadedSize !== 0)
+            throw new ServiceUnavailableException("Missing SSD session has recorded data; inspection required");
+          const [row] = await manager.query(
+            `SELECT (EXISTS(SELECT 1 FROM upload_chunks WHERE "sessionId"=$1)
+                    OR EXISTS(SELECT 1 FROM ssd_finalization_operations WHERE "sessionId"=$1)
+                    OR EXISTS(SELECT 1 FROM files WHERE "userId"=$2 AND "uploadId"=$3)
+                    OR EXISTS(SELECT 1 FROM upload_sessions WHERE id=$1 AND "uploadedChunks" IS DISTINCT FROM '[]'::jsonb)) AS "hasData"`,
+            [current.id, userId, uploadId],
+          );
+          if (row?.hasData !== false) throw new ServiceUnavailableException("Missing SSD session has recorded data; inspection required");
+        } else await this.requireUnreserved(current.id, manager);
+        if (current.status !== "aborted") { current.status = "aborted"; await manager.save(current); }
       });
+      if (missing) return;
       const current = await this.db.getRepository(UploadSessionEntity).findOneByOrFail({ id: session.id });
       if (current.status !== "aborted") return;
       const chunks = await this.db.getRepository(UploadChunkEntity).find({ where: { sessionId: session.id }, order: { chunkIndex: "ASC" }, take: this.maxChunks });

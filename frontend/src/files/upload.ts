@@ -1,4 +1,4 @@
-import { ApiError, isUploadCapacityError, isUploadBusyError } from '../api/errors'
+import { ApiError, isUploadCapacityError, isUploadBusyError, isUploadMaintenanceError, isSsdFinalizationBusy } from '../api/errors'
 import { apiRequest } from '../api/client'
 import type { FileItem } from '../types/files'
 import { hashFileSha256 } from './wholeSha256'
@@ -291,7 +291,7 @@ export async function withChunkRetry<T>(
 
 function isRetryable(error: unknown): error is ApiError {
   return error instanceof ApiError &&
-    !isUploadCapacityError(error) &&
+    !isUploadCapacityError(error) && !isUploadMaintenanceError(error) &&
     (error.kind === 'network' || error.kind === 'server' || error.kind === 'busy' || error.kind === 'rate-limit')
 }
 
@@ -301,7 +301,7 @@ function retryFailure(error: ApiError) {
     : error
 }
 
-function retryAfterDelay(value: string | undefined): number | null {
+export function retryAfterDelay(value: string | undefined): number | null {
   if (!value) return null
   const header = value.trim()
   if (/^\d+$/.test(header)) {
@@ -356,7 +356,7 @@ function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError')
 }
 
-function abortableDelay(milliseconds: number, signal?: AbortSignal) {
+export function abortableDelay(milliseconds: number, signal?: AbortSignal) {
   throwIfAborted(signal)
   if (milliseconds <= 0) return Promise.resolve()
   return new Promise<void>((resolve, reject) => {
@@ -397,7 +397,7 @@ export async function completeUploadSession(uploadId: string, signal?: AbortSign
   try {
     return await apiRequest<FileItem>({ method: 'POST', url: `/uploads/session/${encodeURIComponent(uploadId)}/complete`, signal, timeout: timeoutMs })
   } catch (error) {
-    if (error instanceof ApiError && ['network', 'server', 'busy'].includes(error.kind)) {
+    if (error instanceof ApiError && !isSsdFinalizationBusy(error) && ['network', 'server', 'busy'].includes(error.kind)) {
       try {
         const receipt = await apiRequest<{ status: string; file?: FileItem }>({
           method: 'GET', url: `/uploads/session/${encodeURIComponent(uploadId)}`, signal, timeout: Math.min(120_000, timeoutMs) })

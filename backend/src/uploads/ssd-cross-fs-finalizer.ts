@@ -45,7 +45,7 @@ export class SsdCrossFsFinalizer {
     try {
       const id = randomUUID();
       const binding = this.filesystem.prepare(input.userId, input.uploadId, id);
-      // Keep the native root lock from public checksum preflight through
+      // Keep the native session lock from public checksum preflight through
       // journal creation. A bad client digest must not occupy the global slot.
       if (beforeReservation)
         await beforeReservation(index => this.filesystem.openChunk(binding, index));

@@ -1011,7 +1011,7 @@ docker exec "$DB_CID" \
   validate_restored_database current
 
   test "$(validator_sql -c \
-    "SELECT count(*) FROM migrations;")" = 47
+    "SELECT count(*) FROM migrations;")" = 48
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM file_copy_operations WHERE state='released';")" = 2
@@ -1329,7 +1329,21 @@ docker run --rm --pull never --platform "$PLATFORM" --network "$NET" \
       try {
         const [row] = await db.query("SELECT current_database() AS db, name FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(row.db, "hc_validator");
-        assert.equal(row.name, "OwnerAdmissionReceipts1792832900000");
+        assert.equal(row.name, "CreateUserFavorites1792833300000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [sessions] = await db.query("SELECT name, to_regclass($$user_favorites$$) AS favorites FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(sessions.name, "ActiveSessionManagement1792833200000");
+        assert.equal(sessions.favorites, null);
+        await db.undoLastMigration({ transaction: "all" });
+        const [native] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(native.name, "NativeDownloadContinuation1792833100000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [admission] = await db.query("SELECT name FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(admission.name, "UploadAdmissionSettings1792833000000");
+        await db.undoLastMigration({ transaction: "all" });
+        const [owner] = await db.query("SELECT name, to_regclass($$upload_admission_settings$$) AS settings FROM migrations ORDER BY id DESC LIMIT 1");
+        assert.equal(owner.name, "OwnerAdmissionReceipts1792832900000");
+        assert.equal(owner.settings, null);
         await db.undoLastMigration({ transaction: "all" });
         const [deliveries] = await db.query("SELECT name, to_regclass($$owner_admission_receipts$$) AS receipts FROM migrations ORDER BY id DESC LIMIT 1");
         assert.equal(deliveries.name, "ExternalLibraryDeliveries1792832800000");
@@ -1450,7 +1464,7 @@ docker exec "$DB_CID" \
       --transaction all
 
   test "$(validator_sql -c \
-    'SELECT count(*) FROM public.migrations')" = 47
+    'SELECT count(*) FROM public.migrations')" = 48
 
   test "$(validator_sql -c \
     "SELECT count(*) FROM public.migrations
@@ -1472,7 +1486,7 @@ test "$(validator_sql -c \
 
 validate_restored_database historical
 
-echo "PREVIEW_HISTORICAL_35_TO_47_REPLAY_PASS"
+echo "PREVIEW_HISTORICAL_35_TO_48_REPLAY_PASS"
 
 echo "=== VALIDATOR CASE 6: HISTORICAL 15-TABLE SCHEMA ==="
 
@@ -1489,7 +1503,7 @@ echo "=== VALIDATOR CASE 7: HISTORICAL IS NOT CURRENT ==="
 
 validator_refuses \
   current \
-  "Migration compatibility failed: expected current 27-table schema"
+  "Migration compatibility failed: expected current 29-table schema"
 
 echo "=== VERIFY ORIGINAL E2E DATABASE UNCHANGED ==="
 
@@ -1500,7 +1514,7 @@ test "$(sql \
   "SELECT count(*) FROM file_copy_operations WHERE state='reserved'")" = 2
 
 test "$(sql \
-  "SELECT count(*) FROM migrations")" = 47
+  "SELECT count(*) FROM migrations")" = 48
 
 echo "PASS: original E2E fixtures remain intact"
 echo "=== PASS: 11/11 REAL RESTORE VALIDATOR SCENARIOS ==="

@@ -9,16 +9,16 @@ import './library-preview.css'
 const PREVIEW_TIMEOUT_MS = 30_000
 const failureText = 'Не удалось открыть файл. Проверьте подключение библиотеки и права доступа или попробуйте скачать оригинал.'
 
-type Props = { libraryId: string; node: LibraryPreviewNode; onClose: () => void }
+type Props = { libraryId: string; node: LibraryPreviewNode; favoriteVersion?: string; onClose: () => void }
 type LoadState = { loading: true } | { error: true } | { content: LibraryPreview }
 type PdfDocument = Awaited<PdfDocumentHandle['ready']>
 
 export function LibraryPreviewDialog(props: Props) {
   // Library changes must not flash the preceding file even for one frame.
-  return <LibraryPreviewBody key={JSON.stringify([props.libraryId, props.node.id, props.node.name, props.node.bytes])} {...props} />
+  return <LibraryPreviewBody key={JSON.stringify([props.libraryId, props.node.id, props.node.name, props.node.bytes, props.favoriteVersion])} {...props} />
 }
 
-function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, onClose }: Props) {
+function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVersion, onClose }: Props) {
   const titleId = useId()
   const closeButton = useRef<HTMLButtonElement>(null)
   const dialog = useDialogFocus(onClose, closeButton)
@@ -33,7 +33,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, onClose }: P
       controller.abort()
       setLoad({ error: true })
     }, PREVIEW_TIMEOUT_MS)
-    void fetchLibraryPreview(libraryId, { id, name, bytes }, controller.signal).then(
+    void fetchLibraryPreview(libraryId, { id, name, bytes }, controller.signal, ...(favoriteVersion !== undefined ? [favoriteVersion] : [])).then(
       (content) => { if (!controller.signal.aborted) setLoad({ content }) },
       () => { if (!controller.signal.aborted) setLoad({ error: true }) },
     ).finally(() => clearTimeout(timer))
@@ -42,7 +42,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, onClose }: P
       controller.abort()
       downloadRequest.current?.abort()
     }
-  }, [libraryId, id, name, bytes])
+  }, [libraryId, id, name, bytes, favoriteVersion])
 
   async function download() {
     if (downloadRequest.current) return
@@ -51,7 +51,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, onClose }: P
     setDownloading(true)
     setDownloadError(false)
     try {
-      await downloadLibraryFile(libraryId, id, controller.signal)
+      await downloadLibraryFile(libraryId, id, controller.signal, ...(favoriteVersion !== undefined ? [favoriteVersion] : []))
     } catch {
       if (!controller.signal.aborted) setDownloadError(true)
     } finally {

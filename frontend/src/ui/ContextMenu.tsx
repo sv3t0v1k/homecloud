@@ -1,5 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
 import { Icon } from './Icon'
+import { ObjectActionSheet } from './ObjectActionSheet'
+import { touchObjectActions } from './objectActionMode'
 
 export interface ContextMenuItem {
   label: string
@@ -13,13 +16,24 @@ export interface ContextMenuItem {
  * Контекстное меню у курсора. Переиспользует внешний вид ActionMenu,
  * но позиционируется по координатам указателя с ограничением по вьюпорту.
  */
-export function ContextMenu({ label, x, y, items, onClose }: {
+interface ContextMenuProps {
+  objectName?: string
   label: string
   x: number
   y: number
   items: ContextMenuItem[]
   onClose(): void
-}) {
+}
+
+export function ContextMenu(props: ContextMenuProps) {
+  if (props.objectName && touchObjectActions()) {
+    return <ObjectActionSheet name={props.objectName} items={props.items} onClose={props.onClose} />
+  }
+  const popup = <PointerContextMenu {...props} />
+  return props.objectName ? createPortal(popup, document.body) : popup
+}
+
+function PointerContextMenu({ label, x, y, items, onClose }: ContextMenuProps) {
   const menu = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<CSSProperties>({
     position: 'fixed', left: x, top: y,
@@ -50,7 +64,11 @@ export function ContextMenu({ label, x, y, items, onClose }: {
     function outside(event: PointerEvent) {
       if (event.target instanceof Node && !menu.current?.contains(event.target)) onClose()
     }
-    function dismiss() { onClose() }
+    function dismiss(event: Event) {
+      // A long menu can scroll itself. Scrolling the page still dismisses it.
+      if (event.target instanceof Node && menu.current?.contains(event.target)) return
+      onClose()
+    }
     document.addEventListener('pointerdown', outside)
     window.addEventListener('scroll', dismiss, true)
     window.addEventListener('resize', dismiss)
@@ -65,6 +83,7 @@ export function ContextMenu({ label, x, y, items, onClose }: {
     <div
       aria-label={label}
       className="action-menu-popover context-menu-popover"
+      onClick={event => event.stopPropagation()}
       onKeyDown={(event) => {
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); return }
         if (event.key === 'Tab') { onClose(); return }
