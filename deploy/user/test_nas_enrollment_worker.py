@@ -46,6 +46,16 @@ class NasInboxTests(unittest.TestCase):
         self.path.unlink(); (self.base/'outside').write_text('{}'); self.path.symlink_to(self.base/'outside')
         with self.assertRaises((OSError,w.Refusal)):w.read_nas_inbox()
 
+    def test_policy_absent_or_strict_root_file(self):
+        config=self.base/'config';config.mkdir(mode=0o700)
+        parser=mock.Mock(return_value=frozenset({'192.168.20.25'}))
+        with mock.patch.object(w,'CONFIG_PATH',config/'update-worker.json'), mock.patch.object(w,'verify_deployment_parents'), mock.patch.object(w,'verify_deployment_directory'):
+            self.assertEqual(w.read_nas_policy({'parse_nas_enrollment_policy':parser}),(None,frozenset()))
+            policy=config/'nas-enrollment-policy.json';policy.write_bytes(b'{"version":1,"allowedServers":["192.168.20.25"]}');policy.chmod(0o600)
+            self.assertEqual(w.read_nas_policy({'parse_nas_enrollment_policy':parser}),(policy.read_bytes(),frozenset({'192.168.20.25'})))
+            policy.chmod(0o644)
+            with self.assertRaises(w.Refusal):w.read_nas_policy({'parse_nas_enrollment_policy':parser})
+
     def test_status_is_atomic_typed_and_does_not_expose_host_details(self):
         request={'requestId':'9ced6fe1-852e-4e51-95a0-db4a87c9b337','sourceKey':'nas','server':'192.168.20.25',
                  'exportPath':'/exports/media','mode':'read-only','markerSha256':'a'*64,'unexpected':'private path'}

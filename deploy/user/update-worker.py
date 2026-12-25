@@ -460,6 +460,56 @@ def consume_nas_inbox(raw, identity):
     path=BASE_DIR/'inbox'/'request.json';path.unlink();fsync_dir(path.parent)
 
 
+def read_nas_policy(preflight):
+    root=CONFIG_PATH.parent;verify_deployment_parents(root);verify_deployment_directory(root,evidence=True)
+    path=root/'nas-enrollment-policy.json'
+    if not _nfs_profile_present(path):return None,frozenset()
+    raw=read_upload_config_bytes(path,0o600,4096)
+    try: allowed=preflight['parse_nas_enrollment_policy'](raw)
+    except (ValueError,TypeError,KeyError) as error:raise Refusal('invalid NAS operator policy') from error
+    require(type(allowed) is frozenset and 1<=len(allowed)<=16,'invalid NAS operator approvals')
+    return raw,allowed
+
+
+def nas_authorities():
+    root=CONFIG_PATH.parent
+    return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384),
+            'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
+            'append':_nfs_read_optional(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,16384),
+            'overlay':_nfs_read_optional(root/EXTERNAL_OVERLAY_NAME,32768)}
+
+
+def nas_private_directory():
+    root=CONFIG_PATH.parent;verify_deployment_parents(root);verify_deployment_directory(root,evidence=True)
+    directory=root/'nas-enrollment';directory.mkdir(mode=0o700,exist_ok=True)
+    verify_deployment_directory(directory,evidence=True)
+    require(directory.lstat().st_gid==ROOT_GID,'invalid NAS private directory group')
+    fsync_dir(root)
+    return directory
+
+
+def nas_pending_state():
+    return CONFIG_PATH.parent/'nas-enrollment'/'pending.json'
+
+
+def nas_pending_activation():
+    return CONFIG_PATH.parent/'maintenance'/'nas-enrollment.pending.json'
+
+
+def nas_write_state(state):
+    directory=nas_private_directory()
+    raw=(canonical(state)+'\n').encode('ascii')
+    require(0<len(raw)<=65536,'NAS enrollment state too large')
+    write_private_file(directory/'pending.json',raw,gid=ROOT_GID)
+
+
+def nas_read_state():
+    path=nas_pending_state()
+    if not _nfs_profile_present(path):return None
+    verify_deployment_parents(path);verify_deployment_directory(path.parent,evidence=True)
+    return json.loads(read_upload_config_bytes(path,0o600,65536),object_pairs_hook=unique_upload_json)
+
+
 def publish_nas_status(state, allowed_servers, request=None, *, receipt=None, reason=None):
     require(state in NAS_ENROLLMENT_STATES and (reason is None or reason in NAS_ENROLLMENT_REASONS)
             and type(allowed_servers) is frozenset and (receipt is None or type(receipt) is str and HASH.fullmatch(receipt)),
@@ -644,6 +694,7 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_acti
         'replacement.pending.json',
         'postgres-transition.pending.json',
         'site-edge.pending.json',
+        'nas-enrollment.pending.json',
     }
     if site_edge_receipt is not None:
         require(read_site_edge_enrollment_intent() == site_edge_receipt,
