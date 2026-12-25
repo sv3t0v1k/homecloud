@@ -162,6 +162,111 @@ class NasJobTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.probe()
         self.assertEqual(self.state['phase'],'probing');self.assertEqual(self.status.call_args.args[0],'manual-recovery-required')
 
+    def append_probe(self):
+        self.request.update(mode='append-only',uploadDirectory='Incoming',
+                            serverDurability='operator-confirmed-sync',exportIsolation='operator-confirmed-no-alias')
+        self.mounts=[{'mountId':'42','devMajor':'0','devMinor':'3'},
+                     {'mountId':'43','devMajor':'0','devMinor':'3'}]
+        w.nas_observe.return_value=(self.profile,self.mounts)
+        with mock.patch.object(w,'require_append_tmpfiles'),mock.patch.object(w,'nas_verify_append_ipc'):
+            self.probe()
+
+    def reconcile_mounted(self, *, recover=False, host_mounts=None):
+        from contextlib import ExitStack
+        host_mounts=self.mounts if host_mounts is None else host_mounts
+        with ExitStack() as stack:
+            fixture=Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            patches={
+                'journal_exists':dict(return_value=False),
+                'checkpoint_intent':dict(return_value=fixture/'checkpoint-intent.json'),
+                'load_signed_module':dict(return_value=self.preflight),
+                '_nfs_profile_present':dict(return_value=False),
+                'assert_no_foreign_operation':dict(),
+                'verify_recovery_runtime':dict(return_value=('fixture','fingerprint')),
+                'require_qualified_ssd_update_source':dict(return_value={'mode':'on'}),
+                'nas_host_mount_identity':dict(return_value=('/',host_mounts)),
+                'nas_partial_host_mounts':dict(return_value=('/',host_mounts)),
+                'require_append_tmpfiles':dict(), 'nas_verify_append_ipc':dict(),
+            }
+            for name,options in patches.items():stack.enter_context(mock.patch.object(w,name,**options))
+            return w.nas_reconcile_pending({},mock.Mock(),(1,2),recover=recover)
+
+    def test_append_probe_defers_observation_until_fresh_archive_namespace(self):
+        # The install service may see RW propagated reader even after PID1
+        # has remounted RO. It must not invoke the signed observer there.
+        w.nas_observe.side_effect=ValueError('stale service namespace reader is rw')
+        self.append_probe(); self.assertEqual(self.state['phase'],'mounted')
+        self.assertEqual(self.state['ownedMounts'],self.mounts)
+        self.assertIsNone(self.state['receiptSha256']); self.assertIsNone(self.state['profileHex'])
+        self.assertEqual(self.status.call_args.args[0],'probing'); w.nas_observe.assert_not_called()
+        self.assertEqual(self.consumed.call_count,1)
+        w.nas_observe.side_effect=None
+        self.assertTrue(self.reconcile_mounted()); self.assertEqual(self.state['phase'],'verified')
+        w.nas_observe.assert_called_once_with(self.preflight,self.request,self.authorities)
+        self.assertEqual(self.state['mountIds'],self.mounts); self.assertEqual(self.state['receiptSha256'],'f'*64)
+        self.assertEqual(self.status.call_args.args[0],'verified'); self.cleanup.assert_not_called()
+        self.assertTrue(self.reconcile_mounted()); self.assertEqual(w.nas_observe.call_count,1)
+        self.assertEqual(self.status.call_args.args[0],'verified')
+
+    def test_deferred_policy_revocation_cleans_owned_mounts_without_observation(self):
+        self.append_probe(); self.policy=None; self.allowed=frozenset()
+        self.assertTrue(self.reconcile_mounted()); self.assertIsNone(self.state)
+        self.cleanup.assert_called_once_with(self.preflight,self.request,self.mounts)
+        w.nas_observe.assert_not_called();self.assertEqual(self.status.call_args.args[0],'disabled')
+
+    def test_deferred_wrong_host_mount_identity_is_not_cleaned_or_observed(self):
+        self.append_probe();before=self.state.copy()
+        changed=[self.mounts[0],dict(self.mounts[1],mountId='44')]
+        self.assertTrue(self.reconcile_mounted(host_mounts=changed));self.assertEqual(self.state,before)
+        w.nas_observe.assert_not_called();self.cleanup.assert_not_called()
+        self.assertEqual(self.status.call_args.args[0],'manual-recovery-required')
+
+    def test_deferred_observation_refusal_cleans_exact_owned_mounts(self):
+        self.append_probe();w.nas_observe.side_effect=ValueError('identity mismatch')
+        self.assertTrue(self.reconcile_mounted());self.assertIsNone(self.state)
+        self.cleanup.assert_called_once_with(self.preflight,self.request,self.mounts)
+        self.assertEqual(self.status.call_args.kwargs['reason'],'IDENTITY_MISMATCH')
+        self.assertFalse(self.reconcile_mounted())
+
+    def test_deferred_policy_change_during_observation_never_publishes_receipt(self):
+        self.append_probe()
+        def observe(*_args):
+            self.policy=None;self.allowed=frozenset()
+            return self.profile,self.mounts
+        w.nas_observe.side_effect=observe
+        self.assertTrue(self.reconcile_mounted());self.assertIsNone(self.state)
+        self.cleanup.assert_called_once_with(self.preflight,self.request,self.mounts)
+        self.assertEqual(self.status.call_args.args[0],'disabled')
+        self.assertNotIn('verified',[call.args[0] for call in self.status.call_args_list])
+
+    def test_deferred_lost_verified_status_replays_receipt_without_observing_or_cleaning(self):
+        self.append_probe()
+        def publish(state,*args,**kwargs):
+            if state=='verified':raise OSError('lost status publication')
+        self.status.side_effect=publish
+        self.assertTrue(self.reconcile_mounted());self.assertEqual(self.state['phase'],'verified')
+        self.assertEqual(self.state['receiptSha256'],'f'*64);self.cleanup.assert_not_called()
+        self.status.side_effect=None
+        self.assertTrue(self.reconcile_mounted());self.assertEqual(self.status.call_args.args[0],'verified')
+        self.assertEqual(w.nas_observe.call_count,1);self.cleanup.assert_not_called()
+
+    def test_deferred_explicit_recovery_cancels_without_observation(self):
+        self.append_probe(); self.assertTrue(self.reconcile_mounted(recover=True)); self.assertIsNone(self.state)
+        w.nas_observe.assert_not_called();self.cleanup.assert_called_once_with(self.preflight,self.request,self.mounts)
+        self.assertEqual(self.status.call_args.kwargs['reason'],'CANCELLED')
+
+    def test_deferred_changed_signed_generation_or_active_authority_is_preserved(self):
+        for changed in ('generation','authority'):
+            with self.subTest(changed=changed):
+                self.append_probe();before=self.state.copy()
+                if changed=='generation':self.installed={'manifest_sha256':'2'*64}
+                else:self.authorities=dict(self.authorities,nfs=b'new source')
+                self.assertTrue(self.reconcile_mounted());self.assertEqual(self.state,before)
+                w.nas_observe.assert_not_called();self.cleanup.assert_not_called()
+                self.assertEqual(self.status.call_args.args[0],'manual-recovery-required')
+                self.state=None
+                self.installed={'manifest_sha256':'1'*64};self.authorities={'local':None,'nfs':None,'append':None,'overlay':None}
+
     def test_unmatched_confirmation_cannot_touch_host(self):
         self.probe(); previous=self.state.copy()
         cancel={'action':'cancel','requestId':self.request['requestId'],'receiptSha256':'e'*64}
