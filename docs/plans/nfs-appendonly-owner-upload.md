@@ -185,3 +185,40 @@ in addition to existing pending/FH visibility; unreadable child and absent
 name now produce the same result. Readable child remains positive; native
 EEXIST authoritative. 6/6 catalogue tests GREEN, backend build/ESLint PASS.
 No frontend change from the Chromium-qualified exact D4.
+
+## Signed owner transport compatibility (frontend)
+
+The earlier /:operation/body, /advance, /cancel paths above were local
+draft routes. Active signed ingress pins its exact configuration. Do not
+change it to enable this feature. Frontend splits metadata and heavy work:
+
+- GET exact base outstanding, GET base/:operation status and POST base
+  reservation remain unchanged.
+- Heavy stage/advance/cancel: POST exact
+  `/api/v1/external-libraries/:id/folders/:folder/upload`, the existing
+  owner upload streaming location, with all three strict headers:
+  `X-HomeCloud-NFS-Append-Action: stage|advance|cancel`,
+  `X-HomeCloud-NFS-Append-Operation: <canonical exact UUID>`,
+  `X-HomeCloud-NFS-Append-Revision: <canonical decimal revision>`.
+  No query selector and no legacy X-Upload-Name/X-Upload-Request headers.
+- Stage sends only original File, Content-Type application/octet-stream.
+  Advance/cancel use application/json, exact {revision} or explicit
+  {revision,kind:"discard-conflict"}. Header/body revision identical.
+  Response remains the same owner UploadView. No automatic replay on an
+  unknown outcome. Browser operation deadline 240s, below signed ingress
+  245s; backend writer/HTTP deadline must be aligned separately.
+
+Exact base `80db638786d4969c26c2400d63eb6b9e26dbec37`. Frontend RED
+with old routes 6/9 failed, then 9/9 GREEN; all 45/45 external-library
+frontend tests, production build and focused ESLint completed. Actual
+Chromium 153.0.8010.12 loopback HTTP mock inspected the transmitted
+headers/content type/original file length & SHA; no legacy headers/query.
+Real tab close/reopen selected same UUID with no mutation; another
+explicit upload got a different UUID, previous body never replayed;
+offline recovery exact empty cancel. Exactly 2 reservations, 2 raw bodies,
+2 advance, 1 cancel. No live NAS, VM, TEST/PROD or publication.
+
+Local evidence SHA256:
+script 3ca0fb323b8446bc3439986dee8c1e7c2cf3a9d7accc82fd8f923ebe9636ab24
+log 59b817b1d2a3af82a003d1093d4f919031515a385c9c3bc95169f6975d749998
+dist/index.html 09d89bf521f6e9f7e8eeb15850a45d3e79d4e888412bae83c09fd82a6bd4f484

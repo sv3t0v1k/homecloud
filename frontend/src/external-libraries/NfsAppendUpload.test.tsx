@@ -10,6 +10,7 @@ import { tokenStorage } from '../auth/tokenStorage'
 vi.mock('../api/client',()=>({apiRequest:vi.fn()}))
 vi.mock('../files/wholeSha256',()=>({hashFileSha256:vi.fn()}))
 const path='/external-libraries/11111111-1111-4111-8111-111111111111/folders/'+'a'.repeat(64)+'/nfs-append'
+const transport=path.replace(/nfs-append$/,'upload')
 const key='homecloud.nfsAppend.operation:21:'+path
 const id='22222222-2222-4222-8222-222222222222',second='33333333-3333-4333-8333-333333333333'
 const name='document.txt',sha256='3'.repeat(64)
@@ -21,6 +22,20 @@ const submit=()=>fireEvent.click(screen.getByRole('button',{name:/^(Загруз
 function mount(ownerId='21',onUploaded=vi.fn(),recoveryOnly=false){return render(<NfsAppendUploadForm ownerId={ownerId} path={path} onUploaded={onUploaded} recoveryOnly={recoveryOnly}/>)}
 const paths=()=>vi.mocked(apiRequest).mock.calls.map(([x])=>[x.method??'GET',x.url])
 const postCalls=()=>vi.mocked(apiRequest).mock.calls.map(([x])=>x).filter(x=>x.method==='POST')
+type Call=Parameters<typeof apiRequest>[0]
+const header=(c:Call,name:string)=>(c.headers as Record<string,unknown>|undefined)?.[name]
+function action(c:Call,action:string,operationId=id,revision?:string){
+  if(c.url!==transport||c.method!=='POST'||header(c,'X-HomeCloud-NFS-Append-Action')!==action)return false
+  expect(header(c,'X-HomeCloud-NFS-Append-Operation')).toBe(operationId)
+  expect(header(c,'X-HomeCloud-NFS-Append-Revision')).toBe(revision??c.data?.revision)
+  expect(c.params).toBeUndefined()
+  expect(header(c,'X-Upload-Request')).toBeUndefined()
+  expect(header(c,'X-Upload-Name')).toBeUndefined()
+  expect(header(c,'Content-Type')).toBe(action==='stage'?'application/octet-stream':'application/json')
+  expect(c.timeout).toBeLessThan(245_000)
+  return true
+}
+
 beforeEach(()=>{
   vi.clearAllMocks();sessionStorage.clear();localStorage.clear()
   vi.spyOn(crypto,'randomUUID').mockReturnValue(id)
@@ -31,17 +46,18 @@ it('looks up outstanding before new, uses exact hash and raw file, only reports 
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
     if(cfg.url===path&&!cfg.method)return [] as never
     if(cfg.url===path){expect(sessionStorage.getItem(key)).toBe(id);return receipt('ready','0') as never}
-    if(cfg.url===path+'/'+id+'/body')return receipt('prepared','2') as never
-    if(cfg.url===path+'/'+id+'/advance')return (cfg.data.revision==='2'?receipt('reconcile','4'):receipt('done','6',true)) as never
+    if(action(cfg,'stage',id,'0'))return receipt('prepared','2') as never
+    if(action(cfg,'advance'))return (cfg.data.revision==='2'?receipt('reconcile','4'):receipt('done','6',true)) as never
     throw Error()
   })
   const changed=vi.fn();mount('21',changed);await pick();submit()
   await screen.findByText('Файл добавлен.')
   expect(changed).toHaveBeenCalledTimes(1)
-  expect(paths()).toEqual([['GET',path],['POST',path],['POST',path+'/'+id+'/body'],['POST',path+'/'+id+'/advance'],['POST',path+'/'+id+'/advance']])
+  expect(paths()).toEqual([['GET',path],['POST',path],['POST',transport],['POST',transport],['POST',transport]])
   const calls=postCalls()
   expect(calls[0].data).toEqual({operationId:id,finalName:name,size:'3',sha256})
-  expect(calls[1].data).toBe(file);expect(calls[1].headers).toEqual({'Content-Type':'application/octet-stream'})
+  expect(calls[1].data).toBe(file);expect(action(calls[1],'stage',id,'0')).toBe(true)
+  expect(action(calls[2],'advance',id,'2')).toBe(true);expect(action(calls[3],'advance',id,'4')).toBe(true)
   expect(calls.every(c=>c.skipRefresh===true&&c.ownerGenerationUsed===tokenStorage.getOwnerGeneration())).toBe(true)
   expect(readNfsAppendTargets('21')).toEqual([path]);expect(readNfsAppendTargets('22')).toEqual([])
   expect(JSON.stringify([...Array(localStorage.length)].map((_,i)=>[localStorage.key(i),localStorage.getItem(localStorage.key(i)!)]))).not.toContain(name)
@@ -51,9 +67,9 @@ it('browser close loses tab storage, but server lookup recovers exact ID without
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
     if(cfg.url===path&&!cfg.method)return (reserved?[meta('waiting','1')]:[]) as never
     if(cfg.url===path){reserved=true;return receipt('ready','0') as never}
-    if(cfg.url===path+'/'+id+'/body')throw Error('network')
+    if(action(cfg,'stage',id,'0'))throw Error('network')
     if(cfg.url===path+'/'+id)return receipt('waiting','1') as never
-    if(cfg.url===path+'/'+id+'/advance')return receipt('inspect','2') as never
+    if(action(cfg,'advance',id,'1'))return receipt('inspect','2') as never
     throw Error()
   })
   const view=mount();await pick();submit();await screen.findByRole('alert')
@@ -71,15 +87,15 @@ it('another tab sees the prior active ID and starts a distinct independent uploa
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
     if(cfg.url===path&&!cfg.method)return [meta('waiting','1')] as never
     if(cfg.url===path&&cfg.method==='POST'){expect(cfg.data.operationId).toBe(second);return receipt('ready','0',undefined,second) as never}
-    if(cfg.url===path+'/'+second+'/body')return receipt('prepared','2',undefined,second) as never
-    if(cfg.url===path+'/'+second+'/advance')return receipt('done','4',true,second) as never
+    if(action(cfg,'stage',second,'0'))return receipt('prepared','2',undefined,second) as never
+    if(action(cfg,'advance',second,'2'))return receipt('done','4',true,second) as never
     throw Error()
   })
   mount();await screen.findByRole('button',{name:/№ 22222222/})
   expect(screen.queryByLabelText('Файл для загрузки')).toBeNull();expect(postCalls()).toHaveLength(0)
   fireEvent.click(screen.getByRole('button',{name:'Начать отдельную загрузку'}))
   await pick();submit();await screen.findByText('Файл добавлен.')
-  expect(postCalls().every(c=>c.url===path||c.url?.includes(second))).toBe(true)
+  expect(postCalls().every(c=>c.url===path||header(c,'X-HomeCloud-NFS-Append-Operation')===second)).toBe(true)
   expect(screen.getByRole('button',{name:/№ 22222222/})).toBeVisible()
 })
 it('offline or withdrawn ACL recovery shelf still offers exact empty cancel from owner metadata, never raw write',async()=>{
@@ -87,7 +103,7 @@ it('offline or withdrawn ACL recovery shelf still offers exact empty cancel from
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
     if(cfg.url===path&&!cfg.method)return [meta('ready','0')] as never
     if(cfg.url===path+'/'+id)throw new ApiError('offline','network')
-    if(cfg.url===path+'/'+id+'/cancel'){expect(cfg.data).toEqual({revision:'0'});return receipt('cancelled','1') as never}
+    if(action(cfg,'cancel',id,'0')){expect(cfg.data).toEqual({revision:'0'});return receipt('cancelled','1') as never}
     throw Error()
   })
   render(<NfsAppendRecoveryShelf ownerId="21"/>)
@@ -104,7 +120,7 @@ it('conflict cleanup always explicit, waiting collection repeats same discard, n
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
     if(cfg.url===path&&!cfg.method)return [meta('discard-conflict','4')] as never
     if(cfg.url===path+'/'+id)return receipt('discard-conflict','4') as never
-    if(cfg.url===path+'/'+id+'/cancel'){
+    if(action(cfg,'cancel')){
       expect(cfg.data.kind).toBe('discard-conflict')
       return (cfg.data.revision==='4'?receipt('discard-waiting','5'):cfg.data.revision==='5'?receipt('discard-conflict','6'):receipt('cancelled-conflict','8')) as never
     }
@@ -124,12 +140,12 @@ it('confirmed done with pending index may advance only the same DONE operation',
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
     if(cfg.url===path)return [] as never
     if(cfg.url===path+'/'+id)return receipt('done','6',false) as never
-    if(cfg.url===path+'/'+id+'/advance')return receipt('done','6',true) as never
+    if(action(cfg,'advance',id,'6'))return receipt('done','6',true) as never
     throw Error()
   })
   mount();fireEvent.click(await screen.findByRole('button',{name:'Обновить список'}))
   await screen.findByText('Файл добавлен.')
-  expect(postCalls()).toHaveLength(1);expect(postCalls()[0].url).toBe(path+'/'+id+'/advance')
+  expect(postCalls()).toHaveLength(1);expect(action(postCalls()[0],'advance',id,'6')).toBe(true)
 })
 it('known indexed conflict sends no body and preserves exact ID until a fresh lookup',async()=>{
   vi.mocked(apiRequest).mockImplementation(async cfg=>{
