@@ -208,4 +208,66 @@ class PrecaptureAbortAdmissionTests(unittest.TestCase):
     with self.assertRaises(w.Refusal):w.nfs_append_precapture_abort({'compose_project_dir':str(app)},None,(),{'candidate':identity})
     start.assert_not_called();publish.assert_not_called()
     self.assertTrue((directory/'capture.json').exists())
+class PrecaptureTerminalReplayTests(unittest.TestCase):
+ def test_recover_wrapper_does_not_overwrite_archived_terminal_after_edge_failure(self):
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   base=Path(td);identity='5'*64;entry={'candidate':identity,'previous':'6'*64,'upload_contract':{'mode':'on'}}
+   status=base/'status';status.mkdir();intent=status/'checkpoint-intent.json';intent.write_text('{}')
+   (status/('nfs-append-checkpoint-'+identity+'.json')).write_text('{}')
+   capture=base/'checkpoints'/identity;capture.mkdir(parents=True);(capture/'capture.json').write_text('{}')
+   for name,value in [('BASE_DIR',base),('read_checkpoint_intent',mock.Mock(return_value=(entry,b'fixture'))),('verify_ssd_rollback_locks',mock.Mock()),('journal_exists',mock.Mock(return_value=False)),('verify_deployment_parents',mock.Mock()),('verify_deployment_directory',mock.Mock())]:
+    stack.enter_context(mock.patch.object(w,name,value))
+   def crash(*args):
+    intent.unlink()
+    raise OSError('crash after archive, before edge')
+   stack.enter_context(mock.patch.object(w,'nfs_append_precapture_abort',side_effect=crash))
+   replay=stack.enter_context(mock.patch.object(w,'replay_nfs_append_precapture_terminal',return_value=True))
+   publish=stack.enter_context(mock.patch.object(w,'publish_status'))
+   self.assertTrue(w.recover_checkpoint({},None,(),resume=True))
+   replay.assert_called_once_with({},None,(),identity)
+   publish.assert_not_called()
+ def test_archived_terminal_gate_failure_preserves_stop_and_exact_replay(self):
+  import json,hashlib
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   base=Path(td);identity='5'*64;previous='6'*64
+   status=base/'status';status.mkdir();capture=base/'checkpoints'/identity;capture.mkdir(parents=True)
+   fresh={**RECEIPT,'generationId':'ae81c4a0-898f-481f-8b78-65a455db9b75','containerId':'4'*64,'cgroup':'/system.slice/docker-'+'4'*64+'.scope'}
+   upload={'mode':'on'};intent={'candidate':identity,'previous':previous,'upload_contract':upload}
+   intent_raw=w.canonical(intent).encode();cap=b'fixture capture'
+   archived=status/('nfs-append-aborted-intent-'+identity+'.json');archived.write_bytes(intent_raw)
+   (capture/'capture.json').write_bytes(cap)
+   gen={'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':RECEIPT}
+   (status/('nfs-append-checkpoint-'+identity+'.json')).write_text(w.canonical(gen)+'\n')
+   receipt={'format':'homecloud-nfs-append-precapture-abort-v1','candidate':identity,'previous':previous,
+     'captureSha256':hashlib.sha256(cap).hexdigest(),'intentSha256':hashlib.sha256(intent_raw).hexdigest(),
+     'generation':RECEIPT,'phase':'writer-ready','replacement':fresh}
+   (status/('nfs-append-precapture-abort-'+identity+'.json')).write_text(w.canonical(receipt)+'\n')
+   installed={'manifest_sha256':previous};payload=b'previous signed fixture'
+   services={'db':['1'*64,'sha256:'+'1'*64]}
+   binding={'append_writer':{},'ssd':upload,'authority_sha256':AUTH}
+   terminal={'format':w.STATUS_FORMAT,'manifestSha256':identity,'status':'STOP','phase':'ROLLBACK','reasonCode':'BACKUP_FAILED'}
+   stubs={'BASE_DIR':base,'verify_ssd_rollback_locks':mock.Mock(),'assert_no_foreign_operation':mock.Mock(),
+    'journal_exists':mock.Mock(return_value=False),'read_json_root':mock.Mock(return_value=terminal),
+    'read_upload_config_bytes':mock.Mock(side_effect=lambda path,*a,**kw:path.read_bytes()),
+    'verify_deployment_parents':mock.Mock(),'verify_deployment_directory':mock.Mock(),
+    'load_public_key':mock.Mock(return_value=b'fixture'),'verify_local_deployment':mock.Mock(return_value=(installed,payload)),
+    'read_installed_lock':mock.Mock(return_value=(installed,payload)),'read_upload_lifecycle_contract':mock.Mock(return_value=upload),
+    'verify_recovery_runtime':mock.Mock(return_value=('project','8'*64)),
+    'qualified_external_compose':mock.Mock(return_value=binding),
+    'load_signed_module':mock.Mock(return_value={'parse_capture':lambda *a:{'service_identities':services}}),
+    'append_ledger_directory':mock.Mock(return_value=status),
+    'append_ledger_read':mock.Mock(side_effect=lambda d,name:fresh if name=='active.json' else dict(RECEIPT,phase='retired')),
+    'inspect_qualified_append_writer':mock.Mock(return_value={'receipt':fresh}),
+    'qualify_upload_runtime':mock.Mock(return_value={'containers':{'db':{'container_id':services['db'][0],'image_id':services['db'][1]}}}),
+    'fsync_dir':mock.Mock(),'qualified_active_site_edge':mock.Mock(return_value={'edge':True})}
+   for name,value in stubs.items():stack.enter_context(mock.patch.object(w,name,value))
+   edge=stack.enter_context(mock.patch.object(w,'open_active_site_edge',side_effect=[w.Refusal('edge not ready'),True]))
+   publish=stack.enter_context(mock.patch.object(w,'publish_status'))
+   self.assertTrue(w.replay_nfs_append_precapture_terminal({},None,(),identity))
+   self.assertTrue(w.replay_nfs_append_precapture_terminal({},None,(),identity))
+   self.assertEqual(edge.call_count,2);publish.assert_not_called()
+   archived.write_bytes(b'{}')
+   with self.assertRaises(w.Refusal):w.replay_nfs_append_precapture_terminal({},None,(),identity)
+   self.assertEqual(edge.call_count,2);publish.assert_not_called()
+
 if __name__=='__main__':unittest.main()

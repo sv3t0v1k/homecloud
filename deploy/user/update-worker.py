@@ -4924,8 +4924,82 @@ def nfs_append_precapture_abort(config,deps,descriptors,entry):
                     and not _nfs_profile_present(checkpoint_intent()),'pre-capture abort intent not retired')
         drive_nfs_append_precapture_abort(base,prior,confirm=confirm,persist=persist,start_writer=start_writer,
                                           clear_marker=clear_marker,archive=archive)
-    if qualified_active_site_edge(config,deps=deps) is not None:
-        open_active_site_edge(config,deps,descriptors)
+    require(replay_nfs_append_precapture_terminal(config,deps,descriptors,identity),
+            'pre-capture abort terminal replay unavailable')
+    return True
+
+
+def replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
+    """Recognize only the exact completed abort; use existing signed edge checks."""
+    require(type(identity) is str and HASH.fullmatch(identity),'invalid pre-capture terminal identity')
+    archived=BASE_DIR/'status'/('nfs-append-aborted-intent-'+identity+'.json')
+    receipt_path=BASE_DIR/'status'/('nfs-append-precapture-abort-'+identity+'.json')
+    if _nfs_profile_present(checkpoint_intent()) or not _nfs_profile_present(archived):
+        return False
+    verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+    require(not journal_exists(),'pre-capture terminal foreign journal')
+    status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+    require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+            and (status.get('status'),status.get('phase'),status.get('reasonCode'))==('STOP','ROLLBACK','BACKUP_FAILED'),
+            'pre-capture terminal status differs')
+    intent_raw=read_upload_config_bytes(archived,0o600,4096)
+    intent=json.loads(intent_raw,object_pairs_hook=unique_upload_json)
+    require(type(intent) is dict and set(intent)=={'candidate','previous','upload_contract'}
+            and intent['candidate']==identity and type(intent['previous']) is str and HASH.fullmatch(intent['previous'])
+            and intent['candidate']!=intent['previous'],'pre-capture archived intent differs')
+    receipt_raw=read_upload_config_bytes(receipt_path,0o600,16384)
+    receipt=json.loads(receipt_raw,object_pairs_hook=unique_upload_json)
+    require(type(receipt) is dict and set(receipt)=={'format','candidate','previous','captureSha256','intentSha256','generation','phase','replacement'}
+            and receipt_raw==(canonical(receipt)+'\n').encode('ascii')
+            and receipt['format']=='homecloud-nfs-append-precapture-abort-v1'
+            and receipt['candidate']==identity and receipt['previous']==intent['previous']
+            and receipt['phase']=='writer-ready' and receipt['intentSha256']==hashlib.sha256(intent_raw).hexdigest(),
+            'pre-capture terminal receipt differs')
+    old=validate_append_generation_receipt(receipt['generation'])
+    fresh=validate_append_generation_receipt(receipt['replacement'])
+    require(old['phase']==fresh['phase']=='active' and old['generationId']!=fresh['generationId']
+            and old['containerId']!=fresh['containerId'] and old['sourceIdentity']==fresh['sourceIdentity']
+            and old['authoritySha256']==fresh['authoritySha256'],'pre-capture terminal writer identity differs')
+    directory=BASE_DIR/'checkpoints'/identity
+    verify_deployment_parents(directory);verify_deployment_directory(directory,evidence=True)
+    require(set(p.name for p in directory.iterdir())=={'capture.json'},'pre-capture terminal backup evidence differs')
+    capture_raw=read_upload_config_bytes(directory/'capture.json',0o600,4096)
+    require(hashlib.sha256(capture_raw).hexdigest()==receipt['captureSha256'],'pre-capture terminal capture differs')
+    generation_raw=read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)
+    require(generation_raw==(canonical({'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':old})+'\n').encode('ascii'),
+            'pre-capture terminal checkpoint writer differs')
+    key=load_public_key();installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==intent['previous'] and read_installed_lock()==(installed,payload),
+            'pre-capture terminal installed generation differs')
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==intent['upload_contract'] and upload['mode']=='on','pre-capture terminal SSD authority differs')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    binding=qualified_external_compose(config,installed)
+    require(external_binding_has_append(binding) and binding['authority_sha256']==old['authoritySha256'],
+            'pre-capture terminal external authority differs')
+    helper=load_signed_module(config,installed,'update-backup.py')
+    capture=helper['parse_capture'](capture_raw,{'HOMECLOUD_RECOVERY_MANIFEST_SHA256':intent['previous'],
+        'HOMECLOUD_RECOVERY_RUNTIME_SHA256':runtime_hash,EXTERNAL_AUTHORITY_HANDOFF:external_authority_sha256(binding)})
+    ledger=append_ledger_directory()
+    require(append_ledger_read(ledger,'retired-'+old['generationId']+'.json')==dict(old,phase='retired')
+            and append_ledger_read(ledger,'active.json')==fresh
+            and not _nfs_profile_present(ledger/'retirement.pending.json')
+            and inspect_qualified_append_writer(config,deps,installed,project,binding)['receipt']==fresh,
+            'pre-capture terminal retirement/replacement differs')
+    live=qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)
+    require({role:[v['container_id'],v['image_id']] for role,v in live['containers'].items()}==capture['service_identities'],
+            'pre-capture terminal original services changed')
+    require(read_upload_config_bytes(archived,0o600,4096)==intent_raw
+            and read_upload_config_bytes(receipt_path,0o600,16384)==receipt_raw
+            and not _nfs_profile_present(checkpoint_intent()),'pre-capture terminal evidence changed')
+    fsync_dir(archived.parent)
+    # The signed archive timer retries the same gate after STOP rotation.
+    # An edge refusal must not overwrite the proven terminal STOP.
+    try:
+        if qualified_active_site_edge(config,deps=deps) is not None:
+            open_active_site_edge(config,deps,descriptors)
+    except Exception:
+        print('SITE_EDGE_REOPEN_DEFERRED',file=sys.stderr)
     return True
 
 
@@ -5217,6 +5291,13 @@ def recover_checkpoint(
             verify_ssd_rollback_locks(descriptors)
 
         except Exception as error:
+            # Lost reply after archival must not erase the proven terminal STOP.
+            if resume and not _nfs_profile_present(checkpoint_intent()):
+                try:
+                    if replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
+                        return True
+                except Exception:
+                    pass  # unproved archived authority remains manual review
             publish_status(identity, 'MANUAL_RECOVERY_REQUIRED',
                            'RECOVER', deps, 'RECOVERY_REQUIRED')
             if isinstance(error, RecoveryRequired):
@@ -9920,6 +10001,11 @@ def resume_ssd(deps, *, channel):
     descriptors = acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors)
+        if not _nfs_profile_present(checkpoint_intent()):
+            status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+            require(replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
+                    'SSD resume requires bound checkpoint or exact archived abort')
+            return True
         intent, _ = read_checkpoint_intent()
         require(intent.get('upload_contract', {}).get('mode') == 'on',
                 'SSD resume requires bound checkpoint')
@@ -16506,7 +16592,9 @@ def main(argv=None, deps=None):
         resume_ssd(deps, channel='test')
     elif args.mode == 'resume':
         channel = signed_ssd_lifecycle_channel()
-        if channel is not None and os.path.lexists(checkpoint_intent()):
+        if channel is not None:
+            # SSD resume also recognizes its own exact archived pre-capture
+            # terminal after an interrupted public-edge reopen.
             return resume_ssd(deps, channel=channel)
         require(os.geteuid() == 0, 'requires root')
         if not os.path.lexists(checkpoint_intent()):
