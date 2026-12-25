@@ -363,6 +363,58 @@ def _reviewed_synthetic_fixture(finding):
     return None
 
 
+# RELEASE dry-run 51809354066: three exact reports for the same
+# historical Markdown paragraph enumerating NFS regression checks.
+# The reported text is English prose, not a credential or test token.
+# Nothing else in this path, rule, history, or neighboring source qualifies.
+def _reviewed_public_prose(finding):
+    path = "docs/plans/nfs-appendonly-operations.md"
+    commits = (
+        "8fc34d48ca935816d803" "0804c01494a82ea024eb",
+        "ac11a52e53b4c5b7c6d" "831b7624d2464cf57cd73",
+        "2d26bb9c96778534755" "9efd67059dbbbfab58563",
+    )
+    commit = finding["Commit"]
+    if (commit not in commits or finding["File"] != path
+            or finding["RuleID"] != "generic-api-key"
+            or finding["Secret"] != "REDACTED"
+            or (finding["StartLine"], finding["EndLine"]) != (92, 92)
+            or (finding["StartColumn"], finding["EndColumn"]) != (40, 74)
+            or finding["Fingerprint"] != f"{commit}:{path}:generic-api-key:92"):
+        return None
+    try:
+        # Resolve the original immutable commit/tree/blob, ignoring replace
+        # refs, and verify both full blob bytes and the exact scanner span.
+        blob = _checkpoint_blob(commit, path)
+        blob_digest = (
+            "d0e678ed14e13ca2c60bbbc039509f458"
+            "cff595819c91fe70170a2b7d3cd9be8"
+        )
+        span_digest = (
+            "a907df9726a6383d675fc22d828c62a8"
+            "8683cea7dd45d26b98c896d4a1680e69"
+        )
+        if hashlib.sha256(blob).hexdigest() != blob_digest:
+            return None
+        line = blob.splitlines()[91]
+        # The pinned Git scanner counts the leading diff marker as one column.
+        expected_line = (
+            b"  forged/replayed receipt deny, stage "
+            b"auth deny, "
+            b"missing/prepared/partial"
+        )
+        if (line != expected_line
+                or hashlib.sha256(line[38:73]).hexdigest() != span_digest):
+            return None
+        return dict(kind="EXACT_HISTORICAL_PUBLIC_TEST_SUMMARY",
+                    verification="EXACT_GIT_OBJECT_CHAIN_AND_PROSE_SHA256",
+                    source_commit=commit, source_file=path, source_line_number=92,
+                    source_blob_sha256=blob_digest, source_span_sha256=span_digest)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, UnicodeError,
+            subprocess.SubprocessError):
+        return None
+
+
 def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_line, verify_upstream=upstream, verify_local=local_commit, check_context=historical_context):
     if type(scanner_exit) is not int or scanner_exit not in (0,42) or not isinstance(findings,list) or (scanner_exit == 0) != (len(findings) == 0):
         raise ValueError('Scanner failure or inconsistent report')
@@ -461,6 +513,16 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
                 record.update(classification="VERIFIED_SYNTHETIC_TEST_FIXTURE",
                               reason="EXACT_REVIEWED_HISTORICAL_TEST_INPUT", proof=fixture_proof)
 
+        if record["classification"] == "BLOCKED_UNCLASSIFIED_FINDING":
+            prose_proof = _reviewed_public_prose(finding)
+            if prose_proof is not None:
+                prose_proof.update(finding_fingerprint=finding["Fingerprint"],
+                                    raw_report_sha256=raw_report_sha256,
+                                    source_columns=record["columns"])
+                record.update(classification="VERIFIED_PUBLIC_PROSE",
+                              reason="EXACT_REVIEWED_HISTORICAL_TEST_SUMMARY",
+                              proof=prose_proof)
+
         records.append(record)
     public_count = sum(
         r["classification"] == "VERIFIED_PUBLIC_GIT_REFERENCE"
@@ -478,9 +540,10 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
     )
 
     fixture_count = sum(r["classification"] == "VERIFIED_SYNTHETIC_TEST_FIXTURE" for r in records)
+    prose_count = sum(r["classification"] == "VERIFIED_PUBLIC_PROSE" for r in records)
     blocked = (
         len(findings) - public_count
-        - source_count - public_name_count - fixture_count
+        - source_count - public_name_count - fixture_count - prose_count
     )
 
     if blocked < 0:
@@ -494,6 +557,7 @@ def qualify(findings, scanner_exit, raw_report_sha256=None, read_line=source_lin
         verified_source_hashes=source_count,
         verified_public_names=public_name_count,
         verified_synthetic_test_fixtures=fixture_count,
+        verified_public_prose=prose_count,
         unresolved_findings=blocked,
         findings=records,
         status="BLOCKED" if blocked else "PASS",
