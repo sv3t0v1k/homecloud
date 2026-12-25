@@ -109,7 +109,25 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
     if(terminal(v.state)){setFile(null);if(inputRef.current)inputRef.current.value='';if(v.state==='done')notify.current()}
     return v
   }
-  function options(signal:AbortSignal,generation:number){return {signal,ownerGenerationUsed:generation,skipRefresh:true,timeout:310_000}}
+  function options(signal:AbortSignal,generation:number){return {signal,ownerGenerationUsed:generation,skipRefresh:true,timeout:240_000}}
+  // The installed signed outer ingress already admits the exact owner
+  // /upload location (bounded streaming body and 245s response timeout).
+  // NFS actions use that transport, never a generic ingress exception,
+  // legacy upload name/request headers or a query-based discriminator.
+  function ownerTransport(action:'stage'|'advance'|'cancel',id:string,revision:string){
+    if(!/^\/external-libraries\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/folders\/[a-f0-9]{64}\/nfs-append$/.test(path)||
+       !uuid.test(id)||!/^(0|[1-9][0-9]{0,18})$/.test(revision)||BigInt(revision)>9223372036854775807n)throw Error('Invalid append transport')
+    return {
+      method:'POST' as const,
+      url:path.replace(/\/nfs-append$/,'/upload'),
+      headers:{
+        'Content-Type':action==='stage'?'application/octet-stream':'application/json',
+        'X-HomeCloud-NFS-Append-Action':action,
+        'X-HomeCloud-NFS-Append-Operation':id,
+        'X-HomeCloud-NFS-Append-Revision':revision,
+      }
+    }
+  }
   function url(id:string){return path+'/'+encodeURIComponent(id)}
   function remember(id:string,required=true){
     try{
@@ -156,7 +174,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
   }
   async function step(id:string,v:Receipt,signal:AbortSignal,generation:number){
     setLabel(v.state==='prepared'||v.state==='retry-publish'?'Добавляем файл в папку…':'Проверяем сохранение…')
-    return apply(verified(await apiRequest<unknown>({method:'POST',url:url(id)+'/advance',data:{revision:v.revision},...options(signal,generation)}),id),signal,generation)
+    return apply(verified(await apiRequest<unknown>({...ownerTransport('advance',id,v.revision),data:{revision:v.revision},...options(signal,generation)}),id),signal,generation)
   }
   const selected=operation?(receipt??list?.find(x=>x.operationId===operation)):undefined
   const canPick=list!==null&&(operation
@@ -176,8 +194,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
       if(reserved.name!==picked.name||reserved.size!==String(picked.size))throw Error()
       setLabel('Передаём файл…');setProgress(0)
       let staged=apply(verified(await apiRequest<unknown>({
-        method:'POST',url:url(id)+'/body',params:{revision:reserved.revision},data:picked,
-        headers:{'Content-Type':'application/octet-stream'},...options(signal,generation),
+        ...ownerTransport('stage',id,reserved.revision),data:picked,...options(signal,generation),
         onUploadProgress:e=>{if(!signal.aborted&&e.total){const n=Math.floor(100*e.loaded/e.total);setProgress(Math.min(99,n));if(n>=100)setLabel('Проверяем запись на диске…')}}
       }),id),signal,generation)
       setProgress(null)
@@ -195,7 +212,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
     const state=selected.state
     void run(async(signal,generation)=>{
       setLabel(kind==='empty'?'Отменяем пустую загрузку…':state==='discard-waiting'?'Проверяем удаление временной копии…':'Удаляем только свою временную копию…')
-      const v=verified(await apiRequest<unknown>({method:'POST',url:url(id)+'/cancel',data:kind==='empty'?{revision}:{revision,kind},...options(signal,generation)}),id)
+      const v=verified(await apiRequest<unknown>({...ownerTransport('cancel',id,revision),data:kind==='empty'?{revision}:{revision,kind},...options(signal,generation)}),id)
       apply(v,signal,generation)
     })
   }
