@@ -23,7 +23,9 @@ import {
 export const WRITER_SOCKET = "/run/homecloud-nfs-append/writer.sock";
 export const FRAME_MAX = 16 * 1024;
 export const PIPE_CHUNK = 64 * 1024;
-export const WRITER_TOTAL_MS = 300_000;
+// Leave both local handshakes and foreground HTTP overhead inside the
+// retained signed owner upload transport (245s).
+export const WRITER_TOTAL_MS = 220_000;
 export const WRITER_IDLE_MS = 15_000;
 export const HANDSHAKE_MS = 5000;
 export type WireErrorCode =

@@ -14,25 +14,25 @@ def matching(patterns, path):
     return [body for pattern, body in patterns if re.fullmatch(pattern, path)]
 
 class ExternalLibraryProxy(unittest.TestCase):
-    def test_nfs_append_exact_body_and_small_finalization_routes(self):
+    def test_nfs_owner_transport_reuses_only_retained_signed_owner_route(self):
         library='4966eb10-a713-4f2c-9e48-c8bcc8bad7e2'
         operation='26605e17-15b7-4257-9e42-165dbd4a9fb3'
-        base=f"/api/v1/external-libraries/{library}/folders/{FOLDER}/nfs-append"
+        folder=f"/api/v1/external-libraries/{library}/folders/{FOLDER}"
         for config in TEMPLATES:
             with self.subTest(config=config.name):
-                routes=re.findall(r'location ~ "([^"]+)"\s*\{([^}]+)\}', config.read_text())
-                matched=matching(routes,base+f"/{operation}/body")
-                self.assertEqual(len(matched),1)
-                for directive in ('client_max_body_size 1024m;', 'proxy_request_buffering off;', 'proxy_buffering off;', 'proxy_read_timeout 320s;', 'proxy_next_upstream off;'):
-                    self.assertIn(directive,matched[0])
-                for action in ('advance','cancel'):
-                    matches=matching(routes,base+f"/{operation}/{action}")
-                    self.assertEqual(len(matches),1)
-                    self.assertIn('client_max_body_size 16k;',matches[0])
-                    self.assertIn('proxy_read_timeout 320s;',matches[0])
-                    self.assertIn('proxy_next_upstream off;',matches[0])
-                for path in (base,base+f"/{operation}",base+f"/{operation}/body/extra",base+"/bad/body",base+"/"+"a"*36+"/body",f"/api/v1/external-library-guest/{FOLDER}/{operation}/body"):
-                    self.assertFalse(any('1024m' in body or '320s' in body for body in matching(routes,path)))
+                text=config.read_text()
+                routes=re.findall(r'location ~ "([^"]+)"\s*\{([^}]+)\}', text)
+                match=matching(routes,folder+'/upload')
+                self.assertEqual(len(match),1)
+                for directive in ('client_max_body_size 1024m;', 'proxy_request_buffering off;', 'proxy_buffering off;', 'proxy_read_timeout 245s;'):
+                    self.assertIn(directive,match[0])
+                # No new large/long public route and no new private-edge
+                # upstream: actual retained profile still uses the three.
+                for action in ('body','advance','cancel'):
+                    self.assertFalse(any('1024m' in b or '245s' in b for b in matching(routes,folder+f"/nfs-append/{operation}/{action}")))
+                self.assertNotIn('/nfs-append/',text)
+                if config==TEMPLATES[1]:
+                    self.assertEqual(text.count('    proxy_pass http://frontend:80;'),3)
 
     def test_only_external_uploads_get_their_bounded_streaming_allowance(self):
         for config in TEMPLATES:

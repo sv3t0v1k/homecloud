@@ -17,6 +17,10 @@ import { parseNfsAppendProfile } from "./nfs-append-profile";
 import { nfsAppendDirectoryIdentity } from "./nfs-append-directory-identity";
 import { createNfsAppendOperationsSchema } from "./nfs-append-schema";
 import { NfsAppendUploadController } from "./nfs-append-upload.controller";
+import { ExternalLibrariesController } from "../external-libraries.controller";
+import { ExternalLibrariesService } from "../external-libraries.service";
+import { ExternalLibraryGuestService } from "../library-guest.service";
+import { ExternalLibraryUploadsService } from "../library-uploads.service";
 import {
   NfsAppendUploadService,
   NFS_APPEND_UPLOAD_TARGET,
@@ -62,8 +66,9 @@ const make = () => ({
   size: "3",
   sha256: hash("abc"),
 });
-pg("unregistered append HTTP controller on isolated PG", () => {
+pg("pinned owner append HTTP transport on isolated PG", () => {
   let app: INestApplication, db: DataSource;
+  const legacyAccount = jest.fn().mockResolvedValue({ legacy: true });
   let resolution = 0,
     refreshes = 0,
     readiness = 0,
@@ -89,9 +94,15 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     await createExternalLibrarySchema(db.manager);
     await createNfsAppendOperationsSchema(db.manager);
     const m = await Test.createTestingModule({
-      controllers: [NfsAppendUploadController],
+      controllers: [NfsAppendUploadController, ExternalLibrariesController],
       providers: [
         NfsAppendUploadService,
+        { provide: ExternalLibrariesService, useValue: {} },
+        { provide: ExternalLibraryGuestService, useValue: {} },
+        {
+          provide: ExternalLibraryUploadsService,
+          useValue: { account: legacyAccount },
+        },
         { provide: DataSource, useValue: db },
         {
           provide: NFS_APPEND_UPLOAD_TARGET,
@@ -160,6 +171,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     readiness = 0;
     readyAllowed = true;
     nameExists = false;
+    legacyAccount.mockClear();
     await db.query(
       `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
     );
@@ -194,6 +206,15 @@ pg("unregistered append HTTP controller on isolated PG", () => {
   });
   afterEach(() => jest.restoreAllMocks());
   const http = () => request(app.getHttpServer());
+  const mutate = (url: string, action: string, revision: string) =>
+    http()
+      .post(route.replace(/nfs-append$/, "upload"))
+      .set("X-HomeCloud-NFS-Append-Action", action)
+      .set(
+        "X-HomeCloud-NFS-Append-Operation",
+        url.slice(url.lastIndexOf("/") + 1),
+      )
+      .set("X-HomeCloud-NFS-Append-Revision", revision);
   async function reserve(o = make()) {
     const response = await http()
       .post(route)
@@ -203,6 +224,43 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     expect(response.headers["cache-control"]).toContain("no-store");
     return { o, url: route + "/" + o.operationId };
   }
+  it("legacy exact owner path is unchanged, partial/mixed v3 never reaches either publisher, old v3 body path is gone", async () => {
+    const body = Buffer.from("abc"),
+      path = route.replace(/nfs-append$/, "upload");
+    const legacy = await http()
+      .post(path)
+      .set("Authorization", "Bearer fixture-one")
+      .set("X-Upload-Request", make().operationId)
+      .set("X-Upload-Name", "legacy.bin")
+      .set("Content-Type", "application/octet-stream")
+      .send(body)
+      .expect(201);
+    expect(legacy.body).toEqual({ legacy: true });
+    expect(legacyAccount).toHaveBeenCalledTimes(1);
+    expect(resolution).toBe(0);
+    const o = make();
+    await http()
+      .post(path)
+      .set("Authorization", "Bearer fixture-one")
+      .set("X-HomeCloud-NFS-Append-Action", "stage")
+      .set("Content-Type", "application/octet-stream")
+      .send(body)
+      .expect(400);
+    await mutate(route + "/" + o.operationId, "stage", "0")
+      .set("Authorization", "Bearer fixture-one")
+      .set("X-Upload-Name", "legacy.bin")
+      .set("Content-Type", "application/octet-stream")
+      .send(body)
+      .expect(400);
+    await http()
+      .post(route + "/" + o.operationId + "/body?revision=0")
+      .set("Authorization", "Bearer fixture-one")
+      .set("Content-Type", "application/octet-stream")
+      .send(body)
+      .expect(404);
+    expect(legacyAccount).toHaveBeenCalledTimes(1);
+    expect(resolution).toBe(0);
+  });
   it("only JWT guard + registered target + DB owner can reserve and inspect; no caller owner/hash/path leakage", async () => {
     const o = make();
     await http().post(route).send(o).expect(401);
@@ -237,8 +295,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
       .get(url)
       .set("Authorization", "Bearer fixture-one")
       .expect(404);
-    await http()
-      .post(url + "/advance")
+    await mutate(url, "advance", "0")
       .set("Authorization", "Bearer fixture-one")
       .send({ revision: "0" })
       .expect(404);
@@ -262,19 +319,16 @@ pg("unregistered append HTTP controller on isolated PG", () => {
         };
       });
     const good = () =>
-      http()
-        .post(url + "/body?revision=0")
+      mutate(url, "stage", "0")
         .set("Authorization", "Bearer fixture-one")
         .set("Content-Type", "application/octet-stream");
     await good().send(Buffer.from("ab")).expect(400);
-    await http()
-      .post(url + "/body?revision=6")
+    await mutate(url, "stage", "6")
       .set("Authorization", "Bearer fixture-one")
       .set("Content-Type", "application/octet-stream")
       .send(Buffer.from("abc"))
       .expect(409);
-    await http()
-      .post(url + "/body?revision=0")
+    await mutate(url, "stage", "0")
       .set("Authorization", "Bearer fixture-two")
       .set("Content-Type", "application/octet-stream")
       .send(Buffer.from("abc"))
@@ -284,8 +338,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     expect(response.body.state).toBe("prepared");
     expect(stage).toHaveBeenCalledTimes(1);
     expect(refreshes).toBe(0);
-    await http()
-      .post(url + "/advance")
+    await mutate(url, "advance", "0")
       .set("Authorization", "Bearer fixture-one")
       .send({ revision: "0", action: "link" })
       .expect(400);
@@ -309,8 +362,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     const { url } = await reserve(o);
     await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
     const cancel = (owner: string, revision: string) =>
-      http()
-        .post(url + "/cancel")
+      mutate(url, "cancel", revision)
         .set("Authorization", "Bearer fixture-" + owner)
         .send({ revision });
     await cancel("two", "0").expect(404);
@@ -320,8 +372,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     const again = await cancel("one", "0").expect(200);
     expect(again.body).toEqual(first.body);
     await db.query("UPDATE external_library_acl SET upload_users=ARRAY[1,2]");
-    await http()
-      .post(url + "/body?revision=" + first.body.revision)
+    await mutate(url, "stage", first.body.revision)
       .set("Authorization", "Bearer fixture-one")
       .set("Content-Type", "application/octet-stream")
       .send(Buffer.from("abc"))
@@ -341,8 +392,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
       repo = new AppendOperationRepository(db, undefined, a.stage, a.reserve);
     const ref = { operationId: o.operationId, ownerId: "1" },
       claimed = await repo.claim(p, ref, "0", randomUUID(), "stage");
-    await http()
-      .post(url + "/cancel")
+    await mutate(url, "cancel", claimed.revision)
       .set("Authorization", "Bearer fixture-one")
       .send({ revision: claimed.revision })
       .expect(409);
@@ -353,8 +403,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
       .spyOn(generationRegistry, "verifyRetiredNfsAppendGeneration")
       .mockResolvedValue(false);
     const next = () =>
-      http()
-        .post(url + "/advance")
+      mutate(url, "advance", claimed.revision)
         .set("Authorization", "Bearer fixture-one")
         .send({ revision: claimed.revision });
     await next().expect(503);
@@ -398,8 +447,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
       .get(first.url)
       .set("Authorization", "Bearer fixture-one")
       .expect(404);
-    await http()
-      .post(first.url + "/cancel")
+    await mutate(first.url, "cancel", "0")
       .set("Authorization", "Bearer fixture-one")
       .send({ revision: "0" })
       .expect(200);
@@ -493,16 +541,17 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     ]);
     expect(
       (
-        await http()
-          .post(url + "/advance")
+        await mutate(url, "advance", "0")
           .set("Authorization", "Bearer fixture-one")
           .send({ revision: "0" })
           .expect(200)
       ).body.state,
     ).toBe("discard-conflict");
-    const cancel = (owner: string, body: object) =>
-      http()
-        .post(url + "/cancel")
+    const cancel = (
+      owner: string,
+      body: { revision: string; kind?: string; foreignHandleSha256?: string },
+    ) =>
+      mutate(url, "cancel", body.revision)
         .set("Authorization", "Bearer fixture-" + owner)
         .send(body);
     await cancel("one", { revision: "0" }).expect(409);

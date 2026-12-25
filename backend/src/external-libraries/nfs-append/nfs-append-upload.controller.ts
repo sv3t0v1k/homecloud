@@ -6,7 +6,6 @@ import {
   HttpCode,
   Param,
   Post,
-  Query,
   Req,
   UseGuards,
 } from "@nestjs/common";
@@ -51,72 +50,5 @@ export class NfsAppendUploadController {
     @Param("operation") operation: string,
   ) {
     return this.uploads.status(req.user, id, folder, operation);
-  }
-  @Post(":operation/body")
-  @HttpCode(200)
-  @Header("Cache-Control", "private, no-store")
-  stage(
-    @Req() req: AccountRequest,
-    @Param("id") id: string,
-    @Param("folder") folder: string,
-    @Param("operation") operation: string,
-    @Query("revision") revision: unknown,
-  ) {
-    return this.uploads.stage(req.user, id, folder, operation, revision, req);
-  }
-  @Post(":operation/cancel")
-  @HttpCode(200)
-  @Header("Cache-Control", "private, no-store")
-  cancel(
-    @Req() req: AccountRequest,
-    @Param("id") id: string,
-    @Param("folder") folder: string,
-    @Param("operation") operation: string,
-    @Body() input: unknown,
-  ) {
-    const body = input as { revision?: unknown; kind?: unknown } | null;
-    const valid =
-      body &&
-      typeof body === "object" &&
-      !Array.isArray(body) &&
-      Object.hasOwn(body, "revision");
-    const discard =
-      valid &&
-      Object.keys(body).length === 2 &&
-      body.kind === "discard-conflict";
-    const empty = valid && Object.keys(body).length === 1;
-    return this.uploads.cancel(
-      req.user,
-      id,
-      folder,
-      operation,
-      discard || empty ? body.revision : undefined,
-      discard ? "discard-conflict" : "empty",
-    );
-  }
-  @Post(":operation/advance")
-  @HttpCode(200)
-  @Header("Cache-Control", "private, no-store")
-  advance(
-    @Req() req: AccountRequest,
-    @Param("id") id: string,
-    @Param("folder") folder: string,
-    @Param("operation") operation: string,
-    @Body() input: unknown,
-  ) {
-    const body = input as { revision?: unknown } | null;
-    // Strict metadata, no client-provided action or arbitrary next state.
-    return this.uploads.advance(
-      req.user,
-      id,
-      folder,
-      operation,
-      body &&
-        typeof body === "object" &&
-        !Array.isArray(body) &&
-        Object.keys(body).length === 1
-        ? body.revision
-        : undefined,
-    );
   }
 }
