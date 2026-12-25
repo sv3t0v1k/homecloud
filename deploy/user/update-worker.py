@@ -9128,6 +9128,10 @@ def ssd_checkpoint_transaction_window(config, deps, public_der, deployment, inst
     paths = {
         'recovery_config': 'scripts/recovery_config.py',
         'recovery_storage': 'scripts/recovery_storage.py',
+        # The NFS reference fence lazily imports the mountinfo decoder and
+        # local external mount identity helper. restore_storage itself imports
+        # recovery_storage; load it only after that signed module is executed.
+        'restore_storage': 'scripts/restore_storage.py',
         'update_backup': 'deploy/user/update-backup.py',
     }
     modules = {}
@@ -9145,7 +9149,7 @@ def ssd_checkpoint_transaction_window(config, deps, public_der, deployment, inst
         code[name] = compile(raw, str(path), 'exec')
 
     def signed_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if level == 0 and name in ('recovery_config', 'recovery_storage'):
+        if level == 0 and name in ('recovery_config', 'recovery_storage', 'restore_storage'):
             return modules[name]
         return builtins.__import__(name, globals, locals, fromlist, level)
 
