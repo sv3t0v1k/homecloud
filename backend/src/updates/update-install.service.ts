@@ -8,6 +8,7 @@ import { link, lstat, open, unlink } from "fs/promises";
 import { randomUUID } from "crypto";
 import { dirname, isAbsolute, join } from "path";
 import { UpdatesService } from "./updates.service";
+import { nasEnrollmentBlocksUpdate } from "../external-libraries/nas-enrollment/nas-enrollment.bridge";
 
 const HASH = /^[a-f0-9]{64}$/;
 const STATUS_FORMAT = "homecloud-update-status-v1";
@@ -90,6 +91,9 @@ export class UpdateInstallService {
           if ((requestError as { code?: string }).code !== "ENOENT") {
             return { status: "UNKNOWN_REQUIRES_REVIEW", manifestSha256: null, phase: null, updatedAt: null };
           }
+        }
+        if (await nasEnrollmentBlocksUpdate(this.config)) {
+          return { status: "UNKNOWN_REQUIRES_REVIEW", manifestSha256: null, phase: "NAS_ENROLLMENT", updatedAt: null };
         }
         return { status: "NO_JOB", manifestSha256: null, phase: null, updatedAt: null };
       }

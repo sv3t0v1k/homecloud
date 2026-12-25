@@ -54,6 +54,20 @@ export function configuredNasBridge(
   );
 }
 
+/** Shared updater inlet: distinguish no NAS capability yet from a present
+ * root receipt which must be reconciled before another ordinary update. */
+export async function nasEnrollmentBlocksUpdate(config: ConfigService): Promise<boolean> {
+  if (config.get("UPDATE_REQUEST_INBOX") !== inlet ||
+      config.get("UPDATE_STATUS_FILE") !== join(receipts,"current.json") ||
+      config.get("UPDATE_INSTALL_BRIDGE_ENABLED") !== "true") return false;
+  try {
+    if (!(await exists(join(receipts,"nas-enrollment.json")))) return false;
+    const status = await configuredNasBridge(config).status();
+    return ["queued","probing","verified","activating","manual-recovery-required"].includes(status.state)
+      || status.reasonCode === "UNAVAILABLE";
+  } catch { return true; }
+}
+
 async function exists(path: string) {
   try {
     await fs.lstat(path);

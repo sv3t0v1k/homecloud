@@ -11032,6 +11032,58 @@ def nas_cancel_job(preflight,allowed,request,state,raw,identity):
         raise
 
 
+def dispatch_nas_inbox(config,deps,descriptors,installed,payload,project,job):
+    raw,identity=job;state=nas_read_state()
+    preflight,ssd=nas_context(config,deps,installed,payload,project)
+    policy,allowed=read_nas_policy(preflight)
+    if not allowed:
+        require(state is None,'disabled NAS policy has unfinished root operation')
+        publish_nas_status('disabled',allowed,reason='POLICY_DISABLED');consume_nas_inbox(raw,identity);return
+    request=None
+    try:
+        request=preflight['parse_nas_enrollment_request'](raw)
+        assert_no_foreign_operation(**({'nas_state':state} if state is not None else {}))
+        if request['action']=='probe':
+            return nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,policy,allowed,request,raw,identity)
+        if request['action']=='cancel':
+            return nas_cancel_job(preflight,allowed,request,state,raw,identity)
+        return nas_activate_job(config,deps,descriptors,installed,payload,project,preflight,ssd,policy,allowed,request,state,raw,identity)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        # If a job already consumed the inlet, it owns its independently
+        # persisted outcome. Otherwise acknowledge only the exact refused job;
+        # never let stale confirmations overwrite a live receipt.
+        if read_nas_inbox()==job:
+            if nas_read_state()==state:
+                if state is not None and state.get('phase')=='verified':
+                    original=state['request']
+                    if original['server'] in allowed:
+                        publish_nas_status('verified',allowed,original,receipt=state['receiptSha256'],reason='STALE_RECEIPT')
+                    else:publish_nas_status('manual-recovery-required',allowed,reason='ADDRESS_NOT_ALLOWED')
+                elif state is None:
+                    reason='INVALID_SOURCE' if request is None else ('ADDRESS_NOT_ALLOWED' if request.get('server') not in allowed and request['action']=='probe' else 'SOURCE_CONFLICT')
+                    publish_nas_status('failed',allowed,reason=reason)
+                else:publish_nas_status('manual-recovery-required',allowed,reason='RECOVERY_REQUIRED')
+                consume_nas_inbox(raw,identity)
+        raise
+
+
+def refresh_nas_policy_status(deps):
+    require(os.geteuid()==0 and sys.platform=='linux' and signed_ssd_lifecycle_channel() is not None,
+            'NAS policy refresh requires signed SSD Linux host')
+    config=load_config();descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and not any(os.path.lexists(path) for path in (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'current.json',BASE_DIR/'status'/'archiving.json')),
+                'NAS policy refresh requires idle signed host')
+        installed,payload=read_installed_lock();project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+        preflight,_=nas_context(config,deps,installed,payload,project)
+        _,allowed=read_nas_policy(preflight)
+        publish_nas_status('idle' if allowed else 'disabled',allowed,reason=None if allowed else 'POLICY_DISABLED')
+        print('NAS_ENROLLMENT_POLICY_REFRESHED')
+    finally:release_operation_locks(descriptors)
+
+
 def install_ssd(deps, *, channel):
     """Use only the existing authenticated admin inbox on a qualified SSD host."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD install requires root Linux host')
@@ -11042,19 +11094,23 @@ def install_ssd(deps, *, channel):
         verify_ssd_rollback_locks(descriptors)
         require(not os.path.lexists(checkpoint_intent()) and not journal_exists(),
                 'interrupted SSD TEST update requires reconciliation')
-        assert_no_foreign_operation()
         directory = BASE_DIR / 'status'
         require(not any(os.path.lexists(directory / name) for name in ('current.json', 'archiving.json')),
                 'prior SSD attempt must be archived or reconciled')
         request = BASE_DIR / 'inbox' / 'request.json'
         if not os.path.lexists(request):
             return
+        nas_job=read_nas_inbox()
+        if nas_job is None:
+            assert_no_foreign_operation()
         installed, installed_payload = read_installed_lock()
         key = load_public_key()
         deployment, payload = verify_local_deployment(config, deps, key)
         require(payload == installed_payload, 'SSD installed signature differs from deployment')
         project, _ = verify_recovery_runtime(config, key, signed_updates=True)
         require_qualified_ssd_update_source(config, deps, installed, deployment, project)
+        if nas_job is not None:
+            return dispatch_nas_inbox(config,deps,descriptors,installed,installed_payload,project,nas_job)
         identity = read_request(channel)
         publish_status(identity, 'VALIDATION_REQUIRED', None, deps)
         request.unlink()
@@ -16944,7 +17000,7 @@ def main(argv=None, deps=None):
                                         'activate-external-libraries', 'activate-external-libraries-test',
                                         'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
                                         'activate-external-nfs-append-libraries', 'activate-external-nfs-append-libraries-test',
-                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer',
+                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer','refresh-nas-policy',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
@@ -17019,6 +17075,8 @@ def main(argv=None, deps=None):
         return activate_external_libraries(deps)
     if args.mode == 'activate-external-libraries-test':
         return activate_external_libraries(deps, channel='test')
+    if args.mode == 'refresh-nas-policy':
+        return refresh_nas_policy_status(deps)
     if args.mode == 'install':
         channel = signed_ssd_lifecycle_channel()
         if channel is not None and not os.path.lexists(checkpoint_intent()):
