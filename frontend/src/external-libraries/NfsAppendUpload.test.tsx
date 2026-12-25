@@ -157,6 +157,48 @@ it('known indexed conflict sends no body and preserves exact ID until a fresh lo
   expect(postCalls()).toHaveLength(1);expect(sessionStorage.getItem(key)).toBe(id)
   expect(screen.queryByLabelText('Файл для загрузки')).toBeNull()
 })
+it('duplicate reserve with no journal can be checked after reopen, then explicitly reset to a distinct file and ID',async()=>{
+  let reserved=0
+  const another=new File(['xyz'],'other.txt',{type:'text/plain'})
+  vi.mocked(apiRequest).mockImplementation(async cfg=>{
+    if(cfg.url===path&&!cfg.method)return [] as never
+    if(cfg.url===path+'/'+id)throw new ApiError('missing','unknown',404,undefined,'NFS_APPEND_OPERATION_ABSENT')
+    if(cfg.url===path&&cfg.method==='POST'){
+      if(++reserved===1)throw new ApiError('exists','unknown',409,undefined,'NFS_APPEND_NAME_EXISTS')
+      expect(cfg.data.operationId).toBe(second)
+      expect(cfg.data.finalName).toBe(another.name)
+      return {...receipt('ready','0',undefined,second),name:another.name} as never
+    }
+    if(action(cfg,'stage',second,'0'))return {...receipt('prepared','2',undefined,second),name:another.name} as never
+    if(action(cfg,'advance',second,'2'))return {...receipt('done','4',true,second),name:another.name} as never
+    throw Error()
+  })
+  const view=mount();await pick();submit();await screen.findByText(/Это имя уже есть/)
+  expect(sessionStorage.getItem(key)).toBe(id)
+  view.unmount();mount()
+  const reset=await screen.findByRole('button',{name:'Загрузить другой файл'})
+  expect(postCalls()).toHaveLength(1)
+  expect(screen.queryByLabelText('Файл для загрузки')).toBeNull()
+  fireEvent.click(reset);expect(sessionStorage.getItem(key)).toBeNull()
+  vi.spyOn(crypto,'randomUUID').mockReturnValue(second)
+  fireEvent.change(await screen.findByLabelText('Файл для загрузки'),{target:{files:[another]}})
+  submit();await screen.findByText('Файл добавлен.')
+  expect(postCalls()).toHaveLength(4)
+  expect(postCalls()[2].data).toBe(another)
+})
+it.each([new ApiError('offline','network'),new ApiError('hidden','unknown',404),new ApiError('busy','server',503)])('absence in outstanding list alone cannot reset after ambiguous exact lookup failure %s',async failure=>{
+  sessionStorage.setItem(key,id)
+  vi.mocked(apiRequest).mockImplementation(async cfg=>{
+    if(cfg.url===path&&!cfg.method)return [] as never
+    if(cfg.url===path+'/'+id)throw failure
+    throw Error()
+  })
+  mount();await screen.findByRole('alert')
+  expect(screen.queryByLabelText('Файл для загрузки')).toBeNull()
+  expect(screen.queryByRole('button',{name:'Загрузить другой файл'})).toBeNull()
+  expect(sessionStorage.getItem(key)).toBe(id)
+  expect(postCalls()).toHaveLength(0)
+})
 it('malformed/oversized owner lookup fails closed, no new upload or storage mutation',async()=>{
   vi.mocked(apiRequest).mockResolvedValueOnce(Array.from({length:101},()=>meta('ready','0')) as never)
   mount();await screen.findByRole('alert');expect(screen.queryByLabelText('Файл для загрузки')).toBeNull()

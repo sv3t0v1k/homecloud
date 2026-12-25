@@ -185,9 +185,17 @@ export class NfsAppendUploadService {
   async status(actor: UserInfo, id: string, folder: string, operation: string) {
     try {
       const { p, repo, ref } = await this.context(actor, id, folder, operation);
-      const row = expectCurrent(await repo.load(p, ref));
+      const row = await repo.load(p, ref);
       const verified = await this.context(actor, id, folder, operation);
       if (verified.p.identity !== p.identity) throw new NotFoundException();
+      // Only a missing owner-scoped journal after both authority checks can
+      // prove that this local operation pointer has no server receipt.
+      // Ordinary not-found (withdrawn ACL, hidden target) stays ambiguous.
+      if (!row)
+        throw new NotFoundException({
+          code: "NFS_APPEND_OPERATION_ABSENT",
+          message: "No append operation exists for this owner and target",
+        });
       return uploadView(row);
     } catch (e) {
       appendError(e);

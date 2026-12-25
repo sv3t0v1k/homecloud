@@ -13,7 +13,7 @@ import { downloadLibraryFile } from './libraryContent'
 import { LibraryFolderDialog } from './LibraryFolderDialog'
 import { LibraryPreviewDialog } from './LibraryPreviewDialog'
 
-export type Library = { id: string; name: string; available: boolean; readOnly?: boolean }
+export type Library = { id: string; name: string; available: boolean; readOnly?: boolean; appendOnly?: boolean }
 type Entry = {
   id: string
   name: string
@@ -78,7 +78,7 @@ export function LibraryMount({ library }: { library: Library }) {
     onKeyDown={library.available ? event => keyboardContext(event, library) : undefined}>
     <span className="file-icon file-icon-folder"><Icon name="folder" /></span>
     {library.available ? <>
-      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}{library.readOnly ? <small className="library-mount__mode">NFS · Только чтение</small> : null}</span></Link>
+      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}{library.readOnly ? <small className="library-mount__mode">{library.appendOnly===true ? 'NFS · Добавление файлов по правам' : 'NFS · Только чтение'}</small> : null}</span></Link>
       <ActionMenu objectName={library.name} label={label} items={items} />
       {context ? <ContextMenu x={context.x} y={context.y} objectName={library.name} label={label} items={items} onClose={closeContext} /> : null}
     </> : <><span className="library-mount__name" title={library.name}>{library.name}</span><small>Диск недоступен</small></>}
