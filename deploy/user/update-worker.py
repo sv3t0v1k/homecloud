@@ -4790,6 +4790,7 @@ def nfs_append_precapture_abort(config,deps,descriptors,entry):
     for path in (stage,directory):
         verify_deployment_directory(path,evidence=True)
     require(not journal_exists() and not _nfs_profile_present(retired_intent)
+            and not any(_nfs_profile_present(path) for path in (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'archiving.json'))
             and set(p.name for p in directory.iterdir())=={'capture.json'}
             and set(p.name for p in stage.iterdir())=={'repo','runtime.env'}
             and ssd_rollback_layout(root,stage)[0]=='PREVIOUS_ACTIVE',
@@ -4831,6 +4832,14 @@ def nfs_append_precapture_abort(config,deps,descriptors,entry):
     prior_raw=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
     prior=json.loads(prior_raw,object_pairs_hook=unique_upload_json) if prior_raw is not None else None
     require(prior_raw is None or prior_raw==(canonical(prior)+'\n').encode('ascii'),'invalid pre-capture abort receipt')
+    def confirm_status():
+        status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+        state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
+        require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+                and (state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')
+                     or (prior_raw is not None and state==('STOP','ROLLBACK','BACKUP_FAILED'))),
+                'pre-capture abort status differs from owned failed update')
+    confirm_status()
     storage=load_ssd_restart_storage(config,installed)
     _,inventory,inventory_raw=read_upload_lifecycle_inventory()
     require(hashlib.sha256(inventory_raw).hexdigest()==upload['inventory_sha256'],'pre-capture abort inventory differs')
@@ -4854,7 +4863,9 @@ def nfs_append_precapture_abort(config,deps,descriptors,entry):
             require(not any(p.name.startswith(('.checkpoint-inhibit-','ssd-update-start.'))
                             for p in marker.parent.iterdir()),'pre-capture abort foreign marker/lease')
             visible_receipt=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+            confirm_status()
             require(visible_receipt==prior_raw and not journal_exists() and read_checkpoint_intent()==(intent,intent_raw)
+                    and not any(_nfs_profile_present(path) for path in (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'archiving.json'))
                     and set(p.name for p in directory.iterdir())=={'capture.json'}
                     and read_upload_config_bytes(capture_path,0o600,4096)==capture_raw
                     and read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)==generation_raw
