@@ -120,6 +120,22 @@ class EnrollmentProfileTests(unittest.TestCase):
                      serverDurability="operator-confirmed-sync",
                      exportIsolation="operator-confirmed-no-alias")
 
+    def test_unit_content_is_deterministic_bounded_and_only_exact_mounts(self):
+        render = P["nas_enrollment_units"]
+        ro = render(probe())
+        self.assertEqual(len(ro), 1)
+        self.assertEqual(ro[0]["name"], r"mnt-homecloud\x2dexternal-nas\x2dlab-export.mount")
+        self.assertIn("What=192.168.20.25:/exports/media\n", ro[0]["content"])
+        self.assertIn("TimeoutSec=15s\n", ro[0]["content"])
+        self.assertIn("WantedBy=remote-fs.target\n", ro[0]["content"])
+        pair = render(self.append())
+        self.assertEqual(len(pair), 2)
+        self.assertIn("Requires=" + pair[0]["name"] + "\n", pair[1]["content"])
+        self.assertIn("After=" + pair[0]["name"] + "\n", pair[1]["content"])
+        self.assertIn("What=/mnt/homecloud-external-rw/nas-lab/export\n", pair[1]["content"])
+        with self.assertRaises(ValueError):
+            render(probe(exportPath="/exports/media\nExecStart=/bin/sh"))
+
     def test_receipt_binds_signed_policy_profiles_and_physical_mounts(self):
         context = dict(manifest_sha256="1"*64, policy_sha256="2"*64,
                        authorities={"local": None, "nfs": "3"*64, "append": None,

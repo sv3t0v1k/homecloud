@@ -1986,6 +1986,32 @@ def nas_enrollment_mount_plan(request):
              "options": "bind,ro,nosuid,nodev,noexec,_netdev,nofail"}]
 
 
+def nas_enrollment_units(request):
+    """Render exact mount units for the already validated, fixed path plan.
+
+    PID1, not the updater's private mount namespace, performs the mounts.
+    No command, user-defined option, shell or arbitrary systemd property.
+    """
+    units = []
+    for plan in nas_enrollment_mount_plan(request):
+        path = plan["where"]
+        if not re.fullmatch(r"/[a-zA-Z0-9_/-]+", path):
+            raise ValueError("Invalid NAS mount unit path")
+        # systemd-escape --path: hyphens within a component are escaped,
+        # slashes delimit components. Other characters are restricted above.
+        name = path[1:].replace("-", r"\x2d").replace("/", "-") + ".mount"
+        dependency = ""
+        if units:
+            dependency = "Requires=" + units[0]["name"] + "\nAfter=" + units[0]["name"] + "\n"
+        content = ("[Unit]\nDescription=HomeCloud verified external NAS mount\n"
+                   "After=network-online.target\nWants=network-online.target\n" + dependency
+                   + "\n[Mount]\nWhat=" + plan["what"] + "\nWhere=" + path
+                   + "\nType=" + plan["type"] + "\nOptions=" + plan["options"]
+                   + "\nTimeoutSec=15s\n\n[Install]\nWantedBy=remote-fs.target\n")
+        units.append({"name": name, "content": content, "where": path})
+    return units
+
+
 def nas_enrollment_precheck(request, *, local_raw, nfs_raw, append_raw):
     """Refuse collisions before any physical mount; preserve current enrollment limits."""
     source = _nas_probe_request(request)
