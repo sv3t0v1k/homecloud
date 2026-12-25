@@ -14,7 +14,22 @@ map $realip_remote_addr $authoritative_host {
   default $host;
   ${INGRESS_PROXY_IP} $http_x_forwarded_host;
 }
+# The app always starts online. Preserve stricter upstream responses and add
+# no-store to private API/streaming responses which do not already declare it.
+# Hashed public assets are not affected by this rule.
+map $upstream_http_cache_control $hc_private_cache {
+  default "private, no-store";
+  "~*(?:^|,)[[:blank:]]*no-store[[:blank:]]*(?:,|$)" "";
+}
+map $uri $hc_response_cache {
+  default "";
+  /index.html "no-store";
+  /manifest.webmanifest "no-cache";
+  "~^/(?:favicon\.svg|(?:apple-touch-icon|icon-(?:192|512|1024|maskable-192|maskable-512))\.png)$" "no-cache";
+  "~*^/(?:api|socket\.io)(?:/|$)" $hc_private_cache;
+}
 server {
+  add_header Cache-Control $hc_response_cache always;
   access_log /dev/stdout homecloud_private;
   error_log /dev/null;
   listen 80;
@@ -36,6 +51,15 @@ server {
       application/octet-stream bcmap pfb;
     }
     default_type application/octet-stream;
+    try_files $uri =404;
+  }
+
+  location = /manifest.webmanifest {
+    types { application/manifest+json webmanifest; }
+    default_type application/manifest+json;
+    try_files $uri =404;
+  }
+  location ~ ^/(?:favicon\.svg|(?:apple-touch-icon|icon-(?:192|512|1024|maskable-192|maskable-512))\.png)$ {
     try_files $uri =404;
   }
 
