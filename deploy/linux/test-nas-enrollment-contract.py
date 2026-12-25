@@ -168,6 +168,7 @@ class EnrollmentProfileTests(unittest.TestCase):
         self.assertEqual(ro[0]["name"], r"mnt-homecloud\x2dexternal-nas\x2dlab-export.mount")
         self.assertIn("What=192.168.20.25:/exports/media\n", ro[0]["content"])
         self.assertIn("TimeoutSec=15s\n", ro[0]["content"])
+        self.assertIn("Before=docker.service\n", ro[0]["content"])
         self.assertIn("WantedBy=remote-fs.target\n", ro[0]["content"])
         pair = render(self.append())
         self.assertEqual(len(pair), 2)

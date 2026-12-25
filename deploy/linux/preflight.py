@@ -2004,7 +2004,7 @@ def nas_enrollment_units(request):
         if units:
             dependency = "Requires=" + units[0]["name"] + "\nAfter=" + units[0]["name"] + "\n"
         content = ("[Unit]\nDescription=HomeCloud verified external NAS mount\n"
-                   "After=network-online.target\nWants=network-online.target\n" + dependency
+                   "After=network-online.target\nWants=network-online.target\nBefore=docker.service\n" + dependency
                    + "\n[Mount]\nWhat=" + plan["what"] + "\nWhere=" + path
                    + "\nType=" + plan["type"] + "\nOptions=" + plan["options"]
                    + "\nTimeoutSec=15s\n\n[Install]\nWantedBy=remote-fs.target\n")

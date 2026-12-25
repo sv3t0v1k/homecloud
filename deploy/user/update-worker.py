@@ -10939,6 +10939,23 @@ def nas_remove_state(state):
     path=nas_pending_state();path.unlink();fsync_dir(path.parent)
 
 
+def nas_terminal_state(state, outcome, reason=None):
+    require(nas_read_state()==state and outcome in ('connected','failed'),'invalid NAS terminal state')
+    finished=dict(state,phase='finished',outcome=outcome,reason=reason)
+    nas_write_state(finished)
+    return finished
+
+
+def nas_deliver_terminal(state,allowed):
+    require(nas_read_state()==state and state.get('phase')=='finished','NAS terminal receipt changed')
+    original=state['request'];visible=original if original.get('server') in allowed else None
+    if not allowed:
+        publish_nas_status('disabled',allowed,reason='POLICY_DISABLED')
+    else:
+        publish_nas_status(state['outcome'],allowed,visible,receipt=state['receiptSha256'] if state['outcome']=='connected' and visible else None,reason=state.get('reason'))
+    nas_remove_state(state)
+
+
 def nas_ensure_pending_available(authorities):
     root=CONFIG_PATH.parent
     for name,kind in ((EXTERNAL_PENDING_NAME,'local'),(EXTERNAL_NFS_PENDING_NAME,'nfs'),(EXTERNAL_NFS_APPEND_PENDING_NAME,'append')):
@@ -10988,8 +11005,8 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
         try:
             confirm_state()
             if claimed:nas_cleanup_unverified_mounts(preflight,request,state['ownedMounts'])
-            nas_remove_state(state)
-            publish_nas_status('failed',allowed,request,reason='IDENTITY_MISMATCH' if stage_complete else 'MOUNT_FAILED')
+            finished=nas_terminal_state(state,'failed','IDENTITY_MISMATCH' if stage_complete else 'MOUNT_FAILED')
+            nas_deliver_terminal(finished,allowed)
         except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
             # Never guess after a lost reply. Exact root evidence remains for
             # recovery if stopping the owned mount or proving underlay failed.
@@ -11065,8 +11082,9 @@ def nas_retire_activation(state):
     require(nas_read_state()==state,'NAS activation journal changed')
     nas_verify_activation_fence(state)
     require(state.get('phase')=='committing','NAS activation cannot retire before readiness')
+    finished=nas_terminal_state(state,'connected')
     marker=nas_pending_activation();marker.unlink();fsync_dir(marker.parent)
-    nas_remove_state(state)
+    return finished
 
 
 def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight,ssd,policy,allowed,request,state,raw,identity):
@@ -11120,8 +11138,8 @@ def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight
         require(activating.get('phase')=='starting' and nas_read_state()==activating,'NAS startup handoff was not performed')
         committing=dict(activating,phase='committing');nas_write_state(committing)
         require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'NAS application readiness not confirmed')
-        nas_retire_activation(committing)
-        publish_nas_status('connected',allowed,original,receipt=state['receiptSha256'])
+        finished=nas_retire_activation(committing)
+        nas_deliver_terminal(finished,allowed)
     except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
         if activating is None and not stop_started and nas_read_state()==state:
             # Drain could not start: exact proposal remains valid, no writer or
@@ -11149,8 +11167,7 @@ def nas_cancel_job(preflight,allowed,request,state,raw,identity):
     publish_nas_status('activating',allowed,original,receipt=state['receiptSha256']);consume_nas_inbox(raw,identity)
     try:
         nas_release_staged_mounts(preflight,original,state['mountIds'])
-        nas_remove_state(cancelling)
-        publish_nas_status('failed',allowed,original,reason='CANCELLED')
+        finished=nas_terminal_state(cancelling,'failed','CANCELLED');nas_deliver_terminal(finished,allowed)
     except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
         publish_nas_status('manual-recovery-required',allowed,original,reason='RECOVERY_REQUIRED')
         raise
