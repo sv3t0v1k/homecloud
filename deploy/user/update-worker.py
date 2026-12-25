@@ -10012,12 +10012,18 @@ def resume_ssd(deps, *, channel):
     descriptors = acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors)
-        if not _nfs_profile_present(checkpoint_intent()):
+        try:
+            intent, _ = read_checkpoint_intent()
+        except FileNotFoundError:
+            # The existing bound receipt remains the primary authority.
+            # Only a genuinely absent pathname with no live bundle can
+            # select the separate exact archived pre-capture terminal.
+            require(not _nfs_profile_present(checkpoint_intent()) and not journal_exists(),
+                    'SSD resume missing bound checkpoint with active authority')
             status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
             require(replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
                     'SSD resume requires bound checkpoint or exact archived abort')
             return True
-        intent, _ = read_checkpoint_intent()
         require(intent.get('upload_contract', {}).get('mode') == 'on',
                 'SSD resume requires bound checkpoint')
         identity = intent['candidate']

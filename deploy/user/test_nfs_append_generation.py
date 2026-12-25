@@ -270,4 +270,20 @@ class PrecaptureTerminalReplayTests(unittest.TestCase):
    with self.assertRaises(w.Refusal):w.replay_nfs_append_precapture_terminal({},None,(),identity)
    self.assertEqual(edge.call_count,2);publish.assert_not_called()
 
+ def test_resume_missing_intent_requires_absent_path_and_no_bundle_before_archived_replay(self):
+  identity='5'*64
+  for present,journal in ((False,False),(True,False),(False,True)):
+   with self.subTest(present=present,journal=journal),contextlib.ExitStack() as stack:
+    for name,value in [('load_config',mock.Mock(return_value={})),('check_ssd_setup',mock.Mock()),('acquire_operation_locks',mock.Mock(return_value=(3,4))),('release_operation_locks',mock.Mock()),('verify_ssd_rollback_locks',mock.Mock()),('read_checkpoint_intent',mock.Mock(side_effect=FileNotFoundError())),('_nfs_profile_present',mock.Mock(return_value=present)),('journal_exists',mock.Mock(return_value=journal)),('read_json_root',mock.Mock(return_value={'manifestSha256':identity})),('replay_nfs_append_precapture_terminal',mock.Mock(return_value=True))]:
+     stack.enter_context(mock.patch.object(w,name,value))
+    stack.enter_context(mock.patch.object(w.os,'geteuid',return_value=0))
+    stack.enter_context(mock.patch.object(w.sys,'platform','linux'))
+    stack.enter_context(mock.patch.object(w,'__homecloud_ssd_launcher_protocol__',w.SSD_LAUNCHER_PROTOCOL,create=True))
+    if present or journal:
+     with self.assertRaises(w.Refusal):w.resume_ssd(None,channel='test')
+     w.read_json_root.assert_not_called();w.replay_nfs_append_precapture_terminal.assert_not_called()
+    else:
+     self.assertTrue(w.resume_ssd(None,channel='test'))
+     w.replay_nfs_append_precapture_terminal.assert_called_once_with({},None,(3,4),identity)
+    w.release_operation_locks.assert_called_once_with((3,4))
 if __name__=='__main__':unittest.main()
