@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 340" preserveAspectRatio="none">
+  <defs>
+    <radialGradient id="light" cx="96%" cy="28%" r="66%">
+      <stop stop-color="#b3c663" stop-opacity=".47"/>
+      <stop offset=".48" stop-color="#859d45" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#62773e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crest" gradientUnits="userSpaceOnUse" x1="866" y1="110" x2="907" y2="252">
+      <stop stop-color="#dbed97" stop-opacity="0"/>
+      <stop offset=".39" stop-color="#d8ec8b" stop-opacity=".07"/>
+      <stop offset=".53" stop-color="#b6ce64" stop-opacity=".34"/>
+      <stop offset=".77" stop-color="#a7ca62" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#97b046" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="783" y1="51" x2="841" y2="166">
+      <stop stop-color="#b2c26f" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#b7cd71" stop-opacity=".04"/>
+      <stop offset=".77" stop-color="#e1ff9d" stop-opacity=".29"/>
+      <stop offset="1" stop-color="#c5e083" stop-opacity=".015"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#dbe593" stop-opacity="0"/>
+      <stop offset=".4" stop-color="#cde884" stop-opacity=".15"/>
+      <stop offset=".82" stop-color="#ebffa6" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#cce075" stop-opacity=".06"/>
+    </linearGradient>
+    <radialGradient id="silk" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(1260 116) rotate(-17) scale(470 74)">
+      <stop stop-color="#edff94" stop-opacity=".71"/>
+      <stop offset=".17" stop-color="#d9ec80" stop-opacity=".45"/>
+      <stop offset=".59" stop-color="#cce581" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#cae673" stop-opacity="0"/>
+    </radialGradient>
+    <path id="edge" d="M385 338 C675 281 732 189 1006 175 S1369 83 1510 44"/>
+  </defs>
+  <rect width="1440" height="340" fill="url(#light)"/>
+  <path fill="url(#fold)" d="M140 183 C439 352 615 58 880 59 Q1001 51 1085 -60 L1427 -60 Q1133 134 897 180 T140 183"/>
+  <path fill="url(#crest)" d="M308 329 Q873 213 1064 -35 L914 -76 Q912 185 308 329"/>
+  <path fill="url(#fold)" d="M383 340 C756 221 977 121 1062 -51 L1540 -51 L1540 127 Q1261 264 1008 191 Q883 153 383 340"/>
+  <path fill="url(#crest)" d="M221 338 C519 373 733 189 1006 175 S1369 83 1510 44 L1510 300 Q1220 326 967 202 C811 131 673 333 221 338"/>
+  <rect width="1440" height="340" fill="url(#silk)"/>
+  <use href="#edge" stroke="url(#rim)" stroke-width="1.5" fill="none"/>
+  <path fill="url(#silk)" d="M692 180 Q1131 222 1495 12 L1495 50 Q1064 289 692 180"/>
+  <path fill="url(#rim)" opacity=".37" d="M632 243 Q904 167 1054 -14 Q921 150 632 243"/>
+</svg>

@@ -91,9 +91,21 @@ export class HttpExceptionFilter implements ExceptionFilter {
       request.method === "GET" &&
       Boolean(request.user) &&
       /^\/api\/v1\/external-libraries\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/folders\/[a-f0-9]{64}\/nfs-append\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.path ?? "");
+    const nasAdminPath = /^\/api\/v1\/external-libraries\/admin\/nas(?:\/(?:probe|activate|cancel))?$/.test(request.path ?? "");
+    // These condition codes describe a private operator policy/receipt. Never
+    // expand the global error-code vocabulary for ordinary or guest endpoints.
+    const nasActionCodes: Readonly<Record<number, readonly string[]>> = {
+      [HttpStatus.BAD_REQUEST]: ["INVALID_SOURCE"],
+      [HttpStatus.FORBIDDEN]: ["ADDRESS_NOT_ALLOWED"],
+      [HttpStatus.CONFLICT]: ["HOST_BUSY", "STALE_RECEIPT"],
+      [HttpStatus.SERVICE_UNAVAILABLE]: ["POLICY_DISABLED", "UNAVAILABLE"],
+    };
+    const nasActionCode = nasAdminPath && request.method === "POST" && Boolean(request.user) &&
+      !request.path?.endsWith("/nas") && requestedCode !== undefined &&
+      nasActionCodes[status]?.includes(requestedCode);
     const safeCode =
       requestedCode !== undefined &&
-      (allowedCodes[status]?.includes(requestedCode) || nfsAppendAbsent)
+      (allowedCodes[status]?.includes(requestedCode) || nfsAppendAbsent || nasActionCode)
         ? requestedCode
         : adminUserRequest && status === HttpStatus.UNAUTHORIZED
           ? "UNAUTHORIZED"
@@ -116,7 +128,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       /^\/api\/v1\/(external-library-guest|external-library-downloads)(?:\/|$)/i.exec(
         request.path ?? "",
       );
-    if (privateLibraryCapability) {
+    if (privateLibraryCapability || nasAdminPath) {
       response.setHeader("Cache-Control", "private, no-store");
       response.setHeader("Referrer-Policy", "no-referrer");
     }
@@ -131,7 +143,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       // search terms or unexpected fields. Do not reflect them.
       path: privateLibraryCapability
         ? `/api/v1/${privateLibraryCapability[1]}/[redacted]`
-        : adminUserRequest
+        : adminUserRequest || nasAdminPath
           ? request.path
           : request.url,
     });

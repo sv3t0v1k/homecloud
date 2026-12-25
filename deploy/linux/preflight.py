@@ -1840,6 +1840,360 @@ def _ext_parse_append_profile(raw):
     return {source["key"]:source}
 
 
+
+# Administrative NAS enrollment contract. A web request is untrusted;
+# the root-owned operator policy is checked independently by the host.
+# This layer only parses data; it never creates, mounts or probes a path.
+NAS_ENROLLMENT_FORMAT = "homecloud-nas-enrollment-v1"
+_NAS_ENROLLMENT_MAX = 4096
+_NAS_ENROLLMENT_BOOKEND = re.compile(
+    r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+)
+_NAS_ENROLLMENT_PROBE_FIELDS = {
+    "format", "action", "requestId", "mode", "sourceKey",
+    "server", "exportPath", "markerSha256",
+}
+_NAS_ENROLLMENT_APPEND_FIELDS = {
+    "uploadDirectory", "serverDurability", "exportIsolation",
+}
+_NAS_ENROLLMENT_RECEIPT_FIELDS = {
+    "format", "action", "requestId", "receiptSha256",
+}
+
+
+def _nas_enrollment_object(raw):
+    if type(raw) is not bytes or not 1 <= len(raw) <= _NAS_ENROLLMENT_MAX:
+        raise ValueError("Invalid NAS enrollment payload size")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_ext_json_object)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError("Invalid NAS enrollment JSON") from None
+    if type(value) is not dict:
+        raise ValueError("Invalid NAS enrollment object")
+    return value
+
+
+def _nas_enrollment_digest(value):
+    return (type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value)
+            and value != "0" * 64)
+
+
+def _nas_enrollment_private_server(value):
+    import ipaddress
+    if type(value) is not str:
+        raise ValueError("Expected a canonical private NAS IPv4 address")
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        raise ValueError("Expected a canonical private NAS IPv4 address") from None
+    a, b = addr.packed[:2]
+    # Explicit RFC1918; ipaddress.is_private includes additional IANA ranges.
+    if str(addr) != value or not (a == 10 or (a == 172 and 16 <= b <= 31)
+                                 or (a == 192 and b == 168)):
+        raise ValueError("Expected a canonical private NAS IPv4 address")
+    return value
+
+
+def parse_nas_enrollment_policy(raw):
+    """Parse independent operator configuration (file ownership checked by caller)."""
+    value = _nas_enrollment_object(raw)
+    if (set(value) != {"version", "allowedServers"}
+            or type(value["version"]) is not int or value["version"] != 1
+            or type(value["allowedServers"]) is not list
+            or not 1 <= len(value["allowedServers"]) <= 16):
+        raise ValueError("Invalid NAS enrollment operator policy")
+    servers = [_nas_enrollment_private_server(addr) for addr in value["allowedServers"]]
+    if len(set(servers)) != len(servers):
+        raise ValueError("Duplicate NAS enrollment operator endpoint")
+    return frozenset(servers)
+
+
+def parse_nas_enrollment_request(raw):
+    """Parse one exact probe or receipt action without deriving mount arguments."""
+    value = _nas_enrollment_object(raw)
+    if (value.get("format") != NAS_ENROLLMENT_FORMAT
+            or type(value.get("requestId")) is not str
+            or not _NAS_ENROLLMENT_BOOKEND.fullmatch(value["requestId"])):
+        raise ValueError("Invalid NAS enrollment request identity")
+    action = value.get("action")
+    if action in ("activate", "cancel"):
+        if (set(value) != _NAS_ENROLLMENT_RECEIPT_FIELDS
+                or not _nas_enrollment_digest(value["receiptSha256"])):
+            raise ValueError("Expected exact NAS enrollment receipt")
+        return value
+    if action != "probe":
+        raise ValueError("Unknown NAS enrollment action")
+    mode = value.get("mode")
+    if mode not in ("read-only", "append-only"):
+        raise ValueError("Unknown NAS enrollment access mode")
+    fields = _NAS_ENROLLMENT_PROBE_FIELDS | (
+        _NAS_ENROLLMENT_APPEND_FIELDS if mode == "append-only" else set()
+    )
+    if (set(value) != fields
+            or type(value["sourceKey"]) is not str
+            or not _EXT_KEY.fullmatch(value["sourceKey"])
+            or not _ext_nfs_path(value["exportPath"])
+            or not _nas_enrollment_digest(value["markerSha256"])):
+        raise ValueError("Invalid NAS enrollment probe")
+    _nas_enrollment_private_server(value["server"])
+    if mode == "append-only":
+        if (value["serverDurability"] != "operator-confirmed-sync"
+                or value["exportIsolation"] != "operator-confirmed-no-alias"):
+            raise ValueError("Missing NFS append operator attestation")
+        _ext_append_name(value["uploadDirectory"])
+    return value
+
+
+def authorize_nas_enrollment_probe(request, allowed_servers):
+    """The host must reparse request bytes and the policy on every admission."""
+    if (type(request) is not dict or request.get("action") != "probe"
+            or type(allowed_servers) is not frozenset
+            or request.get("server") not in allowed_servers):
+        raise ValueError("NAS address is not approved by the host operator")
+    # Keep this callable safe for independent callers, not just the inbox reader.
+    parsed = parse_nas_enrollment_request(
+        json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if parsed["server"] not in allowed_servers:
+        raise ValueError("NAS address is not approved by the host operator")
+    return parsed
+
+
+def _nas_probe_request(request):
+    if type(request) is not dict:
+        raise ValueError("Invalid NAS enrollment probe")
+    parsed = parse_nas_enrollment_request(
+        json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if parsed["action"] != "probe":
+        raise ValueError("NAS enrollment requires a probe request")
+    return parsed
+
+
+def nas_enrollment_mount_plan(request):
+    """Fixed host paths and options; this function never mounts anything."""
+    source = _nas_probe_request(request)
+    key = source["sourceKey"]
+    common = "hard,vers=4.2,proto=tcp,sec=sys,lookupcache=none,nosuid,nodev,noexec,_netdev,nofail"
+    what = source["server"] + ":" + source["exportPath"]
+    if source["mode"] == "read-only":
+        return [{"where": str(_EXT_BASE / key / "export"), "what": what,
+                 "type": "nfs", "options": "ro," + common}]
+    writer = str(_EXT_APPEND_BASE / key / "export")
+    reader = str(_EXT_APPEND_READ_BASE / key / "export")
+    return [{"where": writer, "what": what, "type": "nfs", "options": "rw," + common},
+            {"where": reader, "what": writer, "type": "none",
+             "options": "bind,ro,nosuid,nodev,noexec,_netdev,nofail"}]
+
+
+def nas_enrollment_units(request):
+    """Render exact mount units for the already validated, fixed path plan.
+
+    PID1, not the updater's private mount namespace, performs the mounts.
+    No command, user-defined option, shell or arbitrary systemd property.
+    """
+    units = []
+    for plan in nas_enrollment_mount_plan(request):
+        path = plan["where"]
+        if not re.fullmatch(r"/[a-zA-Z0-9_/-]+", path):
+            raise ValueError("Invalid NAS mount unit path")
+        # systemd-escape --path: hyphens within a component are escaped,
+        # slashes delimit components. Other characters are restricted above.
+        name = path[1:].replace("-", r"\x2d").replace("/", "-") + ".mount"
+        dependency = ""
+        if units:
+            dependency = "Requires=" + units[0]["name"] + "\nAfter=" + units[0]["name"] + "\n"
+        content = ("[Unit]\nDescription=HomeCloud verified external NAS mount\n"
+                   "After=network-online.target\nWants=network-online.target\nBefore=docker.service\n" + dependency
+                   + "\n[Mount]\nWhat=" + plan["what"] + "\nWhere=" + path
+                   + "\nType=" + plan["type"] + "\nOptions=" + plan["options"]
+                   + "\nTimeoutSec=15s\n\n[Install]\nWantedBy=remote-fs.target\n")
+        units.append({"name": name, "content": content, "where": path})
+    return units
+
+
+def _nas_enrollment_observation_source(request, filesystem_root):
+    request = _nas_probe_request(request)
+    source = {"version": 2, "kind": "nfs4-readonly", "key": request["sourceKey"],
+              "server": request["server"], "exportPath": request["exportPath"],
+              "filesystemRoot": filesystem_root, "minor": 2, "security": "sys",
+              "markerSha256": request["markerSha256"], "rootHandleSha256": "0" * 64}
+    if request["mode"] == "append-only":
+        source.update(version=3, kind="nfs4-appendonly", uploadDirectory=request["uploadDirectory"])
+        source.update({field: str(i)*64 for i, field in enumerate(_EXT_APPEND_HANDLES)})
+        return _ext_append_source(source)
+    return _ext_nfs_source(source)
+
+
+def nas_enrollment_empty_mounts(request, mountinfo):
+    """Before any mkdir or mount, prove the intended wrappers have local ancestry."""
+    request = _nas_probe_request(request)
+    source = _nas_enrollment_observation_source(request, "/")
+    if request["mode"] == "append-only":
+        pair = _ext_append_mount_pair(source, mountinfo)
+        if pair != {"writer": None, "reader": None}:
+            raise ValueError("NAS mount point is already occupied")
+    elif _ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo) is not None:
+        raise ValueError("NAS mount point is already occupied")
+
+
+def nas_enrollment_partial_mount_identity(request, mountinfo):
+    """Derive FSROOT and verify existing strict physical mount contracts."""
+    request = _nas_probe_request(request)
+    paths = [plan["where"] for plan in nas_enrollment_mount_plan(request)]
+    if type(mountinfo) is not str or len(mountinfo.encode("utf-8", "surrogateescape")) > 256*1024:
+        raise ValueError("Invalid NAS mount table")
+    roots = {}
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        if len(fields) < 6 or len(fs) != 3:
+            raise ValueError("Invalid NAS mount table")
+        point = _ext_decode(fields[4])
+        if point in paths:
+            root = _ext_decode(fields[3])
+            if point in roots or not _ext_nfs_path(root):
+                raise ValueError("Invalid NAS physical mount root")
+            roots[point] = root
+    if len(set(roots.values())) > 1:
+        raise ValueError("NAS physical mount roots differ")
+    root = next(iter(roots.values()), "/")
+    source = _nas_enrollment_observation_source(request, root)
+    if request["mode"] == "append-only":
+        pair = _ext_append_mount_pair(source, mountinfo)
+        mounts = [pair["writer"], pair["reader"]]
+    else:
+        mounts = [_ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo)]
+    return root, mounts
+
+
+
+def nas_enrollment_mount_identity(request, mountinfo):
+    root, mounts = nas_enrollment_partial_mount_identity(request, mountinfo)
+    if any(mount is None for mount in mounts):
+        raise ValueError("NAS physical mount unavailable")
+    return root, mounts
+
+def observe_nas_enrollment(request, *, local_raw, nfs_raw, append_raw):
+    """Use the existing bounded identity probe, without publishing any profile."""
+    if os.geteuid() != 0 or platform.system() != "Linux":
+        raise ValueError("NAS observation requires local root Linux")
+    request = _nas_probe_request(request)
+    nas_enrollment_precheck(request, local_raw=local_raw, nfs_raw=nfs_raw, append_raw=append_raw)
+    table = _ext_mountinfo()
+    config_mounts = _ext_append_observation_config_mounts(table)
+    root, mounts = nas_enrollment_mount_identity(request, table)
+    source = _nas_enrollment_observation_source(request, root)
+    key = request["sourceKey"]
+    if request["mode"] == "append-only":
+        pair = dict(zip(("writer", "reader"), mounts))
+        handles = _observe_append_handles(source, pair)
+    else:
+        handles = {"rootHandleSha256": _ext_nfs_probe(_EXT_BASE/key, source,
+                   _EXT_APPEND_OBSERVATION_LOCK, physical_mount=mounts[0], observe=True)}
+    current = _ext_mountinfo()
+    if (_ext_append_observation_config_mounts(current) != config_mounts
+            or nas_enrollment_mount_identity(request, current) != (root, mounts)):
+        raise ValueError("NAS mount authority changed during observation")
+    profile = nas_enrollment_profile(request, root, handles, local_raw=local_raw,
+                                     nfs_raw=nfs_raw, append_raw=append_raw)
+    return profile, mounts
+
+
+def nas_enrollment_precheck(request, *, local_raw, nfs_raw, append_raw):
+    """Refuse collisions before any physical mount; preserve current enrollment limits."""
+    source = _nas_probe_request(request)
+    local = _ext_parse_profile(local_raw)[0] if local_raw is not None else {}
+    nfs = _ext_parse_nfs_profile(nfs_raw) if nfs_raw is not None else {}
+    if append_raw is not None:
+        _ext_parse_append_profile(append_raw)
+        # Existing signed v2 and v3 enrollment entrypoints deliberately refuse
+        # changing an active append approval. Do not silently relax them.
+        raise ValueError("Active NFS append authority requires its own enrollment procedure")
+    if (source["sourceKey"] in local or source["sourceKey"] in nfs
+            or len(local) + len(nfs) >= 16):
+        raise ValueError("NAS enrollment key or capacity conflicts with existing libraries")
+    for previous in nfs.values():
+        if source["markerSha256"] == previous["markerSha256"]:
+            raise ValueError("NAS marker already approved")
+        if source["server"] == previous["server"]:
+            a, b = source["exportPath"], previous["exportPath"]
+            if (source["mode"] == "append-only" or a == b
+                    or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")):
+                raise ValueError("NAS export overlaps an existing approval")
+    return nfs
+
+
+def nas_enrollment_profile(request, filesystem_root, handles, *, local_raw, nfs_raw, append_raw):
+    """Build the exact pending profile from independently observed, non-placeholder handles."""
+    source = _nas_probe_request(request)
+    old = nas_enrollment_precheck(source, local_raw=local_raw, nfs_raw=nfs_raw,
+                                  append_raw=append_raw)
+    if not _ext_nfs_path(filesystem_root) or type(handles) is not dict:
+        raise ValueError("Invalid observed NAS filesystem root or handles")
+    common = {
+        "version": 2, "kind": "nfs4-readonly", "key": source["sourceKey"],
+        "server": source["server"], "exportPath": source["exportPath"],
+        "filesystemRoot": filesystem_root, "minor": 2, "security": "sys",
+        "markerSha256": source["markerSha256"],
+    }
+    append = source["mode"] == "append-only"
+    fields = set(_EXT_APPEND_HANDLES) if append else {"rootHandleSha256"}
+    if (set(handles) != fields
+            or any(not _nas_enrollment_digest(value) for value in handles.values())
+            or (append and (len(set(handles.values())) != 4
+                            or any(value in {str(i)*64 for i in range(4)}
+                                   for value in handles.values())))):
+        raise ValueError("NAS enrollment requires observed non-placeholder handles")
+    common.update(handles)
+    if append:
+        common.update(version=3, kind="nfs4-appendonly",
+                      uploadDirectory=source["uploadDirectory"])
+        value = {"version": 3, "sources": [common],
+                 "serverDurability": source["serverDurability"],
+                 "exportIsolation": source["exportIsolation"]}
+    else:
+        value = {"version": 2, "sources": [*old.values(), common]}
+    payload = (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    if append:
+        _ext_parse_append_profile(payload)
+        for previous in old.values():
+            if common["rootHandleSha256"] == previous["rootHandleSha256"]:
+                raise ValueError("Observed NAS handle aliases existing approval")
+    else:
+        parsed = _ext_parse_nfs_profile(payload)
+        if any(parsed[key] != previous for key, previous in old.items()):
+            raise ValueError("Existing NAS approval would change")
+    return payload
+
+
+def nas_enrollment_receipt(request, *, manifest_sha256, policy_sha256, authorities,
+                           profile_sha256, mount_ids):
+    """Domain-separated confirmation, not trust in client-supplied receipts."""
+    request = _nas_probe_request(request)
+    if (not all(_nas_enrollment_digest(d) for d in (manifest_sha256, policy_sha256, profile_sha256))
+            or type(authorities) is not dict or set(authorities) != {"local", "nfs", "append", "overlay"}
+            or any(d is not None and not _nas_enrollment_digest(d) for d in authorities.values())
+            or type(mount_ids) is not list
+            or len(mount_ids) != (2 if request["mode"] == "append-only" else 1)):
+        raise ValueError("Invalid NAS enrollment receipt authority")
+    for mount in mount_ids:
+        if (type(mount) is not dict or set(mount) != {"mountId", "devMajor", "devMinor"}
+                or type(mount["mountId"]) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", mount["mountId"])
+                or int(mount["mountId"]) >= 2**64
+                or any(type(mount[k]) is not str or not re.fullmatch(r"(0|[1-9][0-9]{0,9})", mount[k])
+                       or int(mount[k]) >= 2**32 for k in ("devMajor", "devMinor"))):
+            raise ValueError("Invalid NAS enrollment receipt mount")
+    if len(mount_ids) == 2:
+        a, b = mount_ids
+        if a["mountId"] == b["mountId"] or any(a[k] != b[k] for k in ("devMajor", "devMinor")):
+            raise ValueError("NAS append receipt requires separate VFS mounts on one device")
+    canonical = json.dumps(["homecloud-nas-enrollment-receipt-v1", request, manifest_sha256,
+                            policy_sha256, authorities, profile_sha256, mount_ids],
+                           sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def _ext_append_identity(raw):
     source=_ext_append_source(raw)
     payload=["nfs-append-v1"]+[source[field] for field in _EXT_APPEND_FIELDS]+[".homecloud-nfs-staging",1001,65533]
@@ -1906,6 +2260,25 @@ def _ext_append_observation_config_mounts(mountinfo):
     return seen
 
 
+def _observe_append_handles(source, pair):
+    key = source["key"]
+    placeholders = {field: str(i)*64 for i, field in enumerate(_EXT_APPEND_HANDLES)}
+    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
+        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
+        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
+    prefix=b'NFS_APPEND_OBSERVATION '
+    try:
+        if code!=0 or not output.startswith(prefix) or not output.endswith(b'\n') or len(output)>1024:raise ValueError()
+        result=json.loads(output[len(prefix):-1].decode('ascii'),object_pairs_hook=_ext_json_object)
+        if (type(result) is not dict or set(result)!=set(placeholders) or len(set(result.values()))!=4
+                or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) or v in placeholders.values() for v in result.values())
+                or output!=prefix+json.dumps(result,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'):
+            raise ValueError()
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        raise ValueError("NFS append observation refused") from None
+    return result
+
+
 def observe_nfs_append_source(pending_profile,key):
     """Explicit read-only candidate handles; never approve or write a profile."""
     if os.geteuid()!=0 or platform.system()!='Linux':
@@ -1923,19 +2296,7 @@ def observe_nfs_append_source(pending_profile,key):
     pair=_ext_append_mount_pair(source,current)
     if pair['writer'] is None or pair['reader'] is None:
         raise ValueError("NFS append observation requires both live mounts")
-    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
-        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
-        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
-    prefix=b'NFS_APPEND_OBSERVATION '
-    try:
-        if code!=0 or not output.startswith(prefix) or not output.endswith(b'\n') or len(output)>1024:raise ValueError()
-        result=json.loads(output[len(prefix):-1].decode('ascii'),object_pairs_hook=_ext_json_object)
-        if (type(result) is not dict or set(result)!=set(placeholders) or len(set(result.values()))!=4
-                or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) or v in placeholders.values() for v in result.values())
-                or output!=prefix+json.dumps(result,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'):
-            raise ValueError()
-    except (ValueError,TypeError,UnicodeError,RecursionError):
-        raise ValueError("NFS append observation refused") from None
+    result = _observe_append_handles(source, pair)
     current=_ext_mountinfo()
     if (_ext_append_observation_config_mounts(current)!=config_mounts or _ext_append_mount_pair(source,current)!=pair
             or _ext_read_profile(profile)!=raw):

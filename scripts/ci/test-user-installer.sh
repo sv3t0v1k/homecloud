@@ -72,6 +72,7 @@ ruby scripts/ci/test-signing-workflows.rb
 
 run_tests deploy/user/test_update_worker.py
 run_tests deploy/user/test_nfs_update_worker.py
+run_tests deploy/user/test_nas_enrollment_worker.py
 run_tests deploy/user/test_site_edge_enrollment.py --fast
 run_tests deploy/site-edge/test_maintenance_contract.py
 python3 -B scripts/ci/generate-site-edge-capsule.py
@@ -97,6 +98,7 @@ run_tests deploy/linux/test-external-libraries-plan.py
 run_tests deploy/linux/test-nfs-profile.py
 run_tests deploy/linux/test-nfs-host-probe.py
 run_tests deploy/linux/test-nfs-append-profile.py
+run_tests deploy/linux/test-nas-enrollment-contract.py
 run_tests deploy/linux/test-nfs-append-host-probe.py
 run_tests deploy/user/test_nfs_append_compose.py
 run_tests deploy/user/test_nfs_append_generation.py

@@ -7639,6 +7639,7 @@ class UploadLifecycleBarrierTests(UploadLifecycleFixture):
                 verify_recovery_runtime=mock.Mock(return_value=('fixture', 'id')),
                 require_qualified_ssd_update_source=mock.Mock(
                     side_effect=worker.Refusal('old source') if reject else None),
+                read_nas_inbox=mock.Mock(return_value=None),
                 read_request=mock.Mock(return_value='f' * 64),
                 publish_status=mock.Mock(),
                 install_signed_bundle=mock.Mock(return_value='fixture-completed')):

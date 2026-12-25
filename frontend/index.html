@@ -12,6 +12,26 @@
     <title>HomeCloud</title>
   </head>
   <body>
+    <!-- Сдвиг фона к центру на краях линзы. Красный канал задаёт X, зелёный — Y. -->
+    <svg aria-hidden="true" focusable="false" width="0" height="0" style="position:absolute">
+      <defs>
+        <filter id="hc-lens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+          <feFlood flood-color="red" result="x"/>
+          <feFlood flood-color="lime" result="y"/>
+          <feOffset in="x" dx="-7" result="left"/>
+          <feOffset in="x" dx="7" result="right"/>
+          <feOffset in="y" dy="-7" result="top"/>
+          <feOffset in="y" dy="7" result="bottom"/>
+          <feComposite in="left" in2="top" operator="arithmetic" k2="1" k3="1" result="near"/>
+          <feComposite in="right" in2="bottom" operator="arithmetic" k2="1" k3="1" result="far"/>
+          <feComposite in="near" in2="far" operator="arithmetic" k2=".5" k3="-.5" k4=".5" result="delta"/>
+          <feFlood flood-color="black" result="base"/>
+          <feComposite in="delta" in2="base" operator="over"/>
+          <feGaussianBlur stdDeviation="3" edgeMode="duplicate" result="map"/>
+          <feDisplacementMap in="SourceGraphic" in2="map" scale="16" xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+    </svg>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
