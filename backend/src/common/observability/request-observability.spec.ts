@@ -1,5 +1,5 @@
 import express from "express";
-import { ArgumentsHost, HttpException, ServiceUnavailableException } from "@nestjs/common";
+import { ArgumentsHost, HttpException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { HttpExceptionFilter } from "../errors/http-exception.filter";
 import request from "supertest";
 import { requestContext, resolveRequestId } from "./request-context";
@@ -184,6 +184,29 @@ describe("request observability", () => {
       const value=json.mock.calls.at(-1)?.[0];
       expect(value).toMatchObject({statusCode:status});
       expect(value.code).toBe(allowed ? code : undefined);
+    }
+    expect(JSON.stringify(json.mock.calls)).not.toContain("private-token");
+  });
+  it("exposes NFS append absence only for authenticated exact GET status and typed 404", () => {
+    const path = `/api/v1/external-libraries/12345678-1234-1234-1234-123456789abc/folders/${"a".repeat(64)}/nfs-append/12345678-1234-4234-8234-123456789abc`;
+    const body = {code: "NFS_APPEND_OPERATION_ABSENT", message: "Absent", internal: "private-token"};
+    const json = jest.fn();
+    for (const [req, exception, allowed] of [
+      [{path, method: "GET", user: {}}, new NotFoundException(body), true],
+      [{path, method: "GET"}, new NotFoundException(body), false],
+      [{path, method: "POST", user: {}}, new NotFoundException(body), false],
+      [{path: path + "/extra", method: "GET", user: {}}, new NotFoundException(body), false],
+      [{path: "/api/v1/users/me", method: "GET", user: {}}, new NotFoundException(body), false],
+      [{path, method: "GET", user: {}}, new NotFoundException(), false],
+      [{path, method: "GET", user: {}}, new HttpException(body, 404), false],
+      [{path, method: "GET", user: {}}, new HttpException(body, 409), false],
+    ] as const) {
+      const host = {switchToHttp: () => ({
+        getResponse: () => ({status: () => ({json})}),
+        getRequest: () => req,
+      })} as unknown as ArgumentsHost;
+      new HttpExceptionFilter().catch(exception, host);
+      expect(json.mock.calls.at(-1)?.[0].code).toBe(allowed ? body.code : undefined);
     }
     expect(JSON.stringify(json.mock.calls)).not.toContain("private-token");
   });
