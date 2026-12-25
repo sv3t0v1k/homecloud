@@ -495,9 +495,82 @@ static napi_value remove_owned(napi_env e,napi_callback_info info) {
  if(rc==0)rc=unlinkat(p,leaf,0);int err=errno;close(current);
  if(rc==0){rc=fsync(p);err=errno;}close(p);errno=err;return rc<0?fail(e):nothing(e);
 }
+/* Optional Linux writeback scheduling only. Never a durability primitive:
+ * the original writer retains its full fsync and all journal/identity checks.
+ * The syscall may block, so run on a worker with an owned duplicate FD. */
+#define WRITEBACK_RANGE (8LL*1024*1024)
+typedef struct {
+  int fd, error;
+  off_t offset;
+  napi_deferred deferred;
+  napi_async_work work;
+} writeback_hint;
+static void execute_writeback(napi_env e,void *data) {
+  (void)e;
+  writeback_hint *hint=data;
+  if(sync_file_range(hint->fd,hint->offset,WRITEBACK_RANGE,SYNC_FILE_RANGE_WRITE)<0)
+    hint->error=errno;
+}
+static void complete_writeback(napi_env e,napi_status status,void *data) {
+  writeback_hint *hint=data;
+  int err=status==napi_ok ? hint->error : EIO;
+  napi_value value,code,message;
+  close(hint->fd);
+  if(!err || err==ENOSYS || err==EOPNOTSUPP || err==EINVAL) {
+    napi_get_boolean(e,!err,&value);
+    napi_resolve_deferred(e,hint->deferred,value);
+  } else {
+    /* In particular, never consume a reported writeback EIO or ENOSPC. */
+    napi_create_string_utf8(e,"EWRITEBACK",NAPI_AUTO_LENGTH,&code);
+    napi_create_string_utf8(e,strerror(err),NAPI_AUTO_LENGTH,&message);
+    napi_create_error(e,code,message,&value);
+    napi_reject_deferred(e,hint->deferred,value);
+  }
+  napi_delete_async_work(e,hint->work);
+  free(hint);
+}
+static napi_value hint_writeback(napi_env e,napi_callback_info info) {
+  napi_value v[4],promise,label;
+  root_cap *c=args(e,info,v,4);
+  char key[4096]; int32_t fd; double raw;
+  struct stat expected,actual;
+  if(!c)return fail(e);
+  if(text_arg(e,v[1],key,sizeof(key))<0 || !key_ok(key)
+     || exact_descriptor(e,v[2],&fd)<0 || napi_get_value_double(e,v[3],&raw)!=napi_ok
+     || !(raw>=0 && raw<=9007199254740991.0-WRITEBACK_RANGE)) {
+    errno=EINVAL;return fail(e);
+  }
+  off_t offset=(off_t)raw;
+  if((double)offset!=raw || offset%WRITEBACK_RANGE) {errno=EINVAL;return fail(e);}
+  int flags=fcntl(fd,F_GETFL);
+  if(flags<0)return fail(e);
+  if((flags&O_ACCMODE)==O_RDONLY) {errno=EPERM;return fail(e);}
+  if(ssd_temporary_inode(c->fd,fd,1,0,&expected)<0)return fail(e);
+  if(expected.st_size<offset+WRITEBACK_RANGE) {errno=EINVAL;return fail(e);}
+  int current=safe_open(c->fd,key,O_RDONLY);
+  if(current<0)return fail(e);
+  int rc=ssd_temporary_inode(c->fd,current,1,0,&actual),err=errno;
+  close(current);
+  if(rc<0){errno=err;return fail(e);}
+  if(!same_inode(&expected,&actual)){errno=EPERM;return fail(e);}
+  int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,3);
+  if(duplicate<0)return fail(e);
+  writeback_hint *hint=calloc(1,sizeof(*hint));
+  if(!hint){close(duplicate);errno=ENOMEM;return fail(e);}
+  hint->fd=duplicate;hint->offset=offset;
+  if(napi_create_promise(e,&hint->deferred,&promise)!=napi_ok
+     || napi_create_string_utf8(e,"ssdWriteback",NAPI_AUTO_LENGTH,&label)!=napi_ok
+     || napi_create_async_work(e,NULL,label,execute_writeback,complete_writeback,hint,&hint->work)!=napi_ok) {
+    close(duplicate);free(hint);errno=ENOMEM;return fail(e);
+  }
+  if(napi_queue_async_work(e,hint->work)!=napi_ok) {
+    napi_delete_async_work(e,hint->work);close(duplicate);free(hint);errno=EIO;return fail(e);
+  }
+  return promise;
+}
 static napi_value init(napi_env e,napi_value exports) {
  napi_property_descriptor props[]={
- {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"lockShared",0,lock_shared,0,0,0,napi_default,0},{"lockDirectory",0,lock_directory,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
+ {"root",0,root,0,0,0,napi_default,0},{"rootFromFd",0,root_from_fd,0,0,0,napi_default,0},{"rootDescriptor",0,root_descriptor,0,0,0,napi_default,0},{"openReadLease",0,open_read_lease,0,0,0,napi_default,0},{"open",0,open_file,0,0,0,napi_default,0},{"openAnonymousSsdTemporary",0,open_anonymous_ssd_temporary,0,0,0,napi_default,0},{"sealSsdTemporary",0,seal_ssd_temporary,0,0,0,napi_default,0},{"linkSsdTemporary",0,link_ssd_temporary,0,0,0,napi_default,0},{"readSsdTemporarySeal",0,read_ssd_temporary_seal,0,0,0,napi_default,0},{"ssdTemporaryBirth",0,ssd_temporary_birth,0,0,0,napi_default,0},{"directory",0,dir,0,0,0,napi_default,0},{"mkdir",0,mkdir_key,0,0,0,napi_default,0},{"rename",0,rename_key,0,0,0,napi_default,0},{"remove",0,remove_key,0,0,0,napi_default,0},{"list",0,list,0,0,0,napi_default,0},{"lock",0,lock_root,0,0,0,napi_default,0},{"lockShared",0,lock_shared,0,0,0,napi_default,0},{"lockDirectory",0,lock_directory,0,0,0,napi_default,0},{"ssdStartupLease",0,ssd_startup_lease,0,0,0,napi_default,0},{"removeOwned",0,remove_owned,0,0,0,napi_default,0},{"hintWriteback",0,hint_writeback,0,0,0,napi_default,0},{"close",0,close_root,0,0,0,napi_default,0}};
  napi_define_properties(e,exports,sizeof(props)/sizeof(props[0]),props);return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)
