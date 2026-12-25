@@ -16,8 +16,8 @@ import { JwtGuard } from "../../auth/guards/jwt.guard";
 import { NfsAppendUploadService } from "./nfs-append-upload.service";
 type AccountRequest = Request & { user: UserInfo };
 
-// Not registered in ExternalLibrariesModule in this slice. No generic
-// deposit/public/guest mutation path, DELETE, target path or owner argument.
+// Separate owner-only controller: no generic deposit/public/guest
+// mutation path, DELETE, target path or owner argument.
 @Controller("external-libraries/:id/folders/:folder/nfs-append")
 @UseGuards(JwtGuard)
 export class NfsAppendUploadController {

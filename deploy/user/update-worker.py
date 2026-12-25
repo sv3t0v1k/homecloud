@@ -1512,8 +1512,9 @@ EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = 'external-nfs-appendonly-v3'
 EXTERNAL_NFS_APPEND_PROFILE_NAME = 'external-libraries-nfs-append.json'
 EXTERNAL_NFS_APPEND_PENDING_NAME = 'external-libraries-nfs-append.pending.json'
 EXTERNAL_NFS_APPEND_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
-# Clear only after signed writer update, backup and restore lifecycle qualification.
-NFS_APPEND_RUNTIME_ENABLED = False
+# Runtime is opt-in via the exact root-owned v3 approval and signed lifecycle.
+# Without that profile ordinary local/v2 plans never acquire a writer role.
+NFS_APPEND_RUNTIME_ENABLED = True
 EXTERNAL_NFS_APPEND_ACTIVATION_NAME = 'external-libraries-nfs-append.activation.json'
 
 

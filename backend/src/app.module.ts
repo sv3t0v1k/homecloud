@@ -12,6 +12,7 @@ import { PreviewsModule } from "./previews/previews.module";
 import { StorageModule } from "./storage/storage.module";
 import { UpdatesModule } from "./updates/updates.module";
 import { ExternalLibrariesModule } from "./external-libraries/external-libraries.module";
+import { NfsAppendUploadModule } from "./external-libraries/nfs-append/nfs-append-upload.module";
 import { FavoritesModule } from "./favorites/favorites.module";
 import { CommonModule } from "./common/common.module";
 import { MetricsController } from "./common/observability/metrics.controller";
@@ -55,6 +56,7 @@ import { HealthController } from "./common/health.controller";
     StorageModule,
     UpdatesModule,
     ExternalLibrariesModule,
+    NfsAppendUploadModule,
     FavoritesModule,
     CommonModule,
   ],

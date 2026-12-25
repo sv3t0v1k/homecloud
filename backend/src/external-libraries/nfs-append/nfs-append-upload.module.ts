@@ -7,8 +7,8 @@ import {
   NfsAppendUploadService,
   NFS_APPEND_UPLOAD_TARGET,
 } from "./nfs-append-upload.service";
-// Explicit integration module. NOT imported in AppModule until the signed
-// host/reader/writer/backup/ingress acceptance gates are jointly approved.
+// The target resolver requires the exact signed v3 source and explicit
+// append flag. Ordinary local/v2 installations never grant this API access.
 @Module({
   imports: [AuthModule, ExternalLibrariesModule],
   controllers: [NfsAppendUploadController],

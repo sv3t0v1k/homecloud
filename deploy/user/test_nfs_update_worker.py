@@ -75,7 +75,8 @@ class NfsSignedAuthorityTests(unittest.TestCase):
         expect={'format':'external-libraries-parity-v3','local_profile_sha256':None,'nfs_profile_sha256':None,'nfs_append_profile_sha256':sha(raw),'overlay_sha256':sha(payload)}
         self.assertEqual(binding['authority_sha256'],sha(w.canonical(expect).encode('ascii')))
         self.assertEqual(binding,enrolled);self.assertEqual(binding['append_writer'],plan['services']['nfs-append-writer'])
-        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+        self.assertEqual(w.qualified_external_compose(self.config,{}),binding)
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},append_qualification=False)
         del self.preflight['qualify_external_append_sources']
         with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},append_qualification=True)
         self.preflight['qualify_external_append_sources']=signed;self.overlay.write_bytes(b'wrong')
