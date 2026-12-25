@@ -556,6 +556,26 @@ def nas_validate_owned_unit(directory, unit):
     return path
 
 
+def nas_local_wrapper(path, *, existing=False):
+    """The signed systemd worker has UMask=0077; service UID needs 0755
+    local wrappers. Never chmod a mounted export or an existing directory.
+    Caller first proves the entire fresh unmounted path via host mountinfo.
+    """
+    try:path.mkdir(mode=0o755)
+    except FileExistsError:
+        require(existing,'NAS wrapper already exists')
+    else:
+        fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            require(os.path.samestat(os.fstat(fd),path.lstat()),'NAS local wrapper identity changed')
+            os.fchown(fd,ROOT_UID,ROOT_GID);os.fchmod(fd,0o755);os.fsync(fd)
+        finally:os.close(fd)
+        fsync_dir(path.parent)
+    verify_deployment_directory(path)
+    info=path.lstat()
+    require(info.st_gid==ROOT_GID and stat.S_IMODE(info.st_mode)==0o755,'NAS wrapper needs exact root-owned 0755 mode')
+
+
 def nas_stage_mounts(preflight, request, confirm_state, claim_fresh):
     units=preflight['nas_enrollment_units'](request)
     table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
@@ -568,13 +588,15 @@ def nas_stage_mounts(preflight, request, confirm_state, claim_fresh):
         require(not _nfs_profile_present(path) and not _nfs_profile_present(where.parent), 'NAS mount path is reserved')
         require(nas_unit_fragment(unit['name'])=={'LoadState':'not-found','FragmentPath':''},'NAS mount unit already exists')
         verify_deployment_parents(base)
-        if _nfs_profile_present(base): verify_deployment_directory(base)
+        if _nfs_profile_present(base):
+            verify_deployment_directory(base)
+            require(base.lstat().st_gid==ROOT_GID and stat.S_IMODE(base.lstat().st_mode)==0o755,'existing NAS mount base requires root-owned 0755')
     claim_fresh()
     for unit in units:
         confirm_state();where=Path(unit['where']);base=where.parent.parent
-        base.mkdir(mode=0o755,exist_ok=True);verify_deployment_directory(base)
-        where.parent.mkdir(mode=0o755);verify_deployment_directory(where.parent)
-        where.mkdir(mode=0o755);verify_deployment_directory(where)
+        nas_local_wrapper(base,existing=True)
+        nas_local_wrapper(where.parent)
+        nas_local_wrapper(where)
         fsync_dir(base);fsync_dir(where.parent)
         path=directory/unit['name'];write_private_file(path,unit['content'].encode('ascii'),gid=ROOT_GID)
         nas_systemctl('link',str(path));nas_systemctl('daemon-reload')

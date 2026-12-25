@@ -46,6 +46,15 @@ class NasInboxTests(unittest.TestCase):
         self.path.unlink(); (self.base/'outside').write_text('{}'); self.path.symlink_to(self.base/'outside')
         with self.assertRaises((OSError,w.Refusal)):w.read_nas_inbox()
 
+    def test_local_wrapper_preserves_exact_traversal_under_worker_umask(self):
+        path=self.base/'new-wrapper';previous=os.umask(0o077)
+        try:w.nas_local_wrapper(path)
+        finally:os.umask(previous)
+        self.assertEqual(path.stat().st_mode & 0o777,0o755)
+        path.chmod(0o700)
+        with self.assertRaises(w.Refusal):w.nas_local_wrapper(path,existing=True)
+        self.assertEqual(path.stat().st_mode & 0o777,0o700)
+
     def test_policy_absent_or_strict_root_file(self):
         config=self.base/'config';config.mkdir(mode=0o700)
         parser=mock.Mock(return_value=frozenset({'192.168.20.25'}))
