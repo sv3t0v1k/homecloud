@@ -10999,6 +10999,19 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
     try:
         nas_stage_mounts(preflight,request,confirm_state,claim_fresh,record_mounts)
         stage_complete=True
+        if request['mode']=='append-only':
+            # PID1 creates bind,ro via bind then readonly remount. The
+            # initial RW bind propagates into this already-running service
+            # namespace, but the per-mount RO remount does not. Do not observe
+            # or relax the local readonly fence here. Persist exact ownership
+            # and let the next stock archive invocation inherit the final RO
+            # projection in its fresh mount namespace.
+            confirm_state()
+            require(state['claimedFresh'] is True and len(state['ownedMounts'])==2
+                    and all(item is not None for item in state['ownedMounts']),
+                    'NAS append staged mount ownership incomplete')
+            nas_write_state(dict(state,phase='mounted'))
+            return
         profile,mounts=nas_observe(preflight,request,authorities)
         confirm_state();require(mounts==state['ownedMounts'],'NAS observed mount was not claimed by this operation')
         require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS source generation changed')
@@ -11345,6 +11358,78 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     finished=nas_retire_activation(committing);nas_deliver_terminal(finished,allowed)
 
 
+def nas_assert_mounted_probe(state,installed):
+    require(state.get('phase')=='mounted' and state['request'].get('mode')=='append-only'
+            and state.get('claimedFresh') is True and type(state.get('ownedMounts')) is list
+            and len(state['ownedMounts'])==2 and all(type(item) is dict for item in state['ownedMounts'])
+            and state.get('profileHex') is None and state.get('mountIds') is None
+            and state.get('receiptSha256') is None and state.get('manifestSha256')==installed['manifest_sha256'],
+            'NAS staged append journal authority changed')
+
+
+def nas_complete_mounted_probe(config,deps,descriptors,installed,payload,preflight,policy,allowed,state):
+    """Complete only the owned staged append probe from a fresh archive service.
+
+    PID1's stable pair is the durable mount identity; the original strict
+    bounded observer independently verifies the fresh service's physical RO
+    projection. No authority is granted by the intermediate journal.
+    """
+    nas_assert_mounted_probe(state,installed)
+    original=state['request'];authorities=nas_authorities()
+    require({name:_nfs_sha(value) for name,value in authorities.items()}==state['authorities'],
+            'NAS active authorities changed during deferred observation')
+    assert_no_foreign_operation(nas_state=state)
+    require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+            and not _nfs_profile_present(nas_pending_activation()),'different operation prevents NAS observation')
+    nas_ensure_pending_available(authorities)
+
+    def confirm_owned():
+        verify_ssd_rollback_locks(descriptors)
+        require(nas_read_state()==state and read_installed_lock()==(installed,payload)
+                and nas_authorities()==authorities and not _nfs_profile_present(nas_pending_activation())
+                and not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and nas_host_mount_identity(preflight,original)[1]==state['ownedMounts'],
+                'NAS deferred observation lost staged mount authority')
+
+    def confirm_policy():
+        confirm_owned()
+        require(read_nas_policy(preflight)==(policy,allowed) and state['policySha256']==_nfs_sha(policy)
+                and original['server'] in allowed,'NAS deferred observation policy changed')
+
+    def clean_failed(reason):
+        # Revoking the address forbids observation/approval, but does not
+        # transfer ownership of the exact staged pair. If ownership, signed
+        # source or active authority changed, the outer recovery fence wins.
+        confirm_owned()
+        require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),
+                'NAS signed source changed before staged cleanup')
+        nas_cleanup_unverified_mounts(preflight,original,state['ownedMounts'])
+        finished=nas_terminal_state(state,'failed',reason)
+        try:_,current_allowed=read_nas_policy(preflight)
+        except (Refusal,OSError,ValueError,TypeError,KeyError):current_allowed=frozenset()
+        nas_deliver_terminal(finished,current_allowed)
+
+    confirm_owned()
+    if state['policySha256']!=_nfs_sha(policy) or original['server'] not in allowed:
+        clean_failed('ADDRESS_NOT_ALLOWED' if original['server'] not in allowed else 'STALE_RECEIPT')
+        return
+    try:
+        confirm_policy()
+        preflight['authorize_nas_enrollment_probe'](original,allowed)
+        project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+        require_qualified_ssd_update_source(config,deps,installed,installed,project)
+        require_append_tmpfiles();nas_verify_append_ipc()
+        profile,mounts=nas_observe(preflight,original,authorities)
+        confirm_policy()
+        require(mounts==state['ownedMounts'] and verify_local_deployment(config,deps,load_public_key())==(installed,payload),
+                'NAS deferred observation authority changed')
+        receipt=nas_receipt(preflight,original,installed,policy,authorities,profile,mounts)
+        verified=dict(state,phase='verified',profileHex=profile.hex(),mountIds=mounts,receiptSha256=receipt)
+        nas_write_state(verified);publish_nas_status('verified',allowed,original,receipt=receipt)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        clean_failed('IDENTITY_MISMATCH')
+
+
 def nas_reconcile_pending(config,deps,descriptors,*,recover=False):
     """The archive timer owns both locks, so a nonterminal left-over job is
     not still in flight. Recover only exact terminal/owned local cleanup.
@@ -11356,13 +11441,18 @@ def nas_reconcile_pending(config,deps,descriptors,*,recover=False):
     installed,payload=read_installed_lock()
     require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS recovery installed authority changed')
     preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
-    try:_,allowed=read_nas_policy(preflight)
-    except (Refusal,OSError,ValueError,TypeError,KeyError):allowed=frozenset()
+    try:policy,allowed=read_nas_policy(preflight)
+    except (Refusal,OSError,ValueError,TypeError,KeyError):policy,allowed=None,frozenset()
     original=state.get('request',{})
     try:
         require(state.get('format')=='homecloud-nas-private-v1' and type(original) is dict
                 and preflight['parse_nas_enrollment_request'](canonical(original).encode('ascii'))==original,
                 'NAS recovery private journal invalid')
+        if state['phase']=='mounted':
+            nas_assert_mounted_probe(state,installed)
+            if not recover:
+                nas_complete_mounted_probe(config,deps,descriptors,installed,payload,preflight,policy,allowed,state)
+                return True
         if state['phase']=='finished':
             if state['outcome']=='connected':
                 path=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME)
@@ -11383,7 +11473,7 @@ def nas_reconcile_pending(config,deps,descriptors,*,recover=False):
             nas_deliver_terminal(state,allowed);return True
         if state['phase']=='verified' and not recover and original.get('server') in allowed:
             publish_nas_status('verified',allowed,original,receipt=state['receiptSha256']);return True
-        if state['phase'] in ('probing','cancelling','verified') and (recover or state['phase']!='verified'):
+        if state['phase'] in ('probing','mounted','cancelling','verified') and (recover or state['phase']!='verified'):
             require(not _nfs_profile_present(nas_pending_activation()) and {name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
                     'NAS cleanup would affect changed active authority')
             if state.get('claimedFresh'):
