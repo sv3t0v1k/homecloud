@@ -187,6 +187,7 @@ export class ExternalLibrariesService {
   private readonly nfsRegistry: NfsLibraryRegistry;
   private readonly writeKeys: ReadonlySet<string>;
   private readonly appendCatalogue?: NfsAppendCatalogue;
+  private readonly recentNfsProbe = new Map<string, { at:number; available:boolean }>();
 
   constructor(
     private readonly db: DataSource,
@@ -221,8 +222,35 @@ export class ExternalLibrariesService {
   }
 
   private async probeNfs(identity: string, signal?: AbortSignal) {
-    const client = this.nfsRegistry.client(identity);
-    await nfsIo(() => client.probe(signal), signal);
+    try {
+      const client = this.nfsRegistry.client(identity);
+      await nfsIo(() => client.probe(signal), signal);
+      this.noteNfsDiagnostic(identity,true);
+    } catch (error) {
+      // Only passive evidence from the existing authorized path. A cancelled
+      // request is not evidence that the remote filesystem failed.
+      if (!signal?.aborted) this.noteNfsDiagnostic(identity,false);
+      throw error;
+    }
+  }
+
+  private noteNfsDiagnostic(identity:string, available:boolean) {
+    try { if(this.nfsRegistry.registered(identity)) this.recentNfsProbe.set(identity,{at:Date.now(),available}); }
+    catch { /* Passive observation must not change library behavior. */ }
+  }
+
+  /** Aggregate configuration and ordinary probe evidence; no NFS call here. */
+  storageDiagnostics() {
+    const now=Date.now(), freshnessSeconds=120;
+    let readOnly=0, appendConfigured=0, available=0, unavailable=0, unknown=0;
+    for (const {identity, source, client} of this.nfsRegistry.sources.values()) {
+      if (source.version===3 && this.appendCatalogue) appendConfigured++; else readOnly++;
+      const last=this.recentNfsProbe.get(identity);
+      if (!client) unavailable++;
+      else if (!last || now<last.at || now-last.at>freshnessSeconds*1000) unknown++;
+      else if (last.available) available++; else unavailable++;
+    }
+    return {localConfigured:this.sources.size,nasConfigured:this.nfsRegistry.sources.size,readOnly,appendConfigured,available,unavailable,unknown,freshnessSeconds};
   }
 
   // These methods allow Favorites to snapshot within its short transaction,

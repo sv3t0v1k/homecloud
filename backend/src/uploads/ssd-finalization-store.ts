@@ -1,3 +1,4 @@
+import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DataSource, EntityManager } from "typeorm";
@@ -746,7 +747,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
   }
 
   async commit(operationId: string): Promise<FileEntity> {
-    return this.db.transaction(async (manager) => {
+    let newCommittedBytes = 0;
+    const result = await this.db.transaction(async (manager) => {
       await this.requireDurability(manager);
       const [row]: JournalRow[] = await manager.query(
         `SELECT * FROM ssd_finalization_operations WHERE id=$1 FOR UPDATE`,
@@ -845,9 +847,12 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       // Locks prevent revocation and moves, but a proof or link can still
       // expire while waiting for namespace allocation or quota updates.
       if (this.access) await this.authorize(manager, session, false);
+      if (this.mode === "ssd") newCommittedBytes = operation.totalSize;
       return Object.assign(new FileEntity(), file, {
         size: operation.totalSize,
       });
     });
+    if (newCommittedBytes > 0) recordStorageBytes("durable", newCommittedBytes);
+    return result;
   }
 }
