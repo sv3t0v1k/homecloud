@@ -576,7 +576,7 @@ def nas_local_wrapper(path, *, existing=False):
     require(info.st_gid==ROOT_GID and stat.S_IMODE(info.st_mode)==0o755,'NAS wrapper needs exact root-owned 0755 mode')
 
 
-def nas_stage_mounts(preflight, request, confirm_state, claim_fresh):
+def nas_stage_mounts(preflight, request, confirm_state, claim_fresh, record_mounts):
     units=preflight['nas_enrollment_units'](request)
     table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
     preflight['nas_enrollment_empty_mounts'](request,table)
@@ -603,27 +603,36 @@ def nas_stage_mounts(preflight, request, confirm_state, claim_fresh):
         nas_validate_owned_unit(directory,unit)
         nas_systemctl('start',unit['name'])
         nas_validate_owned_unit(directory,unit)
+        _,mounts=nas_partial_host_mounts(preflight,request)
+        record_mounts(mounts)
     confirm_state()
     return units
 
 
-def nas_cleanup_unverified_mounts(preflight,request):
-    """Only after the entire previously-empty plan was claimed under host lock.
-    Stop exactly our linked fragment; don't remove or stat a remote underlay.
-    """
+def nas_partial_host_mounts(preflight,request):
+    return preflight['nas_enrollment_partial_mount_identity'](request,Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape'))
+
+
+def nas_cleanup_unverified_mounts(preflight,request,expected_mounts):
+    """Stop only recorded identities; a lost mount reply cannot confer ownership."""
     units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
-    for unit in reversed(units):
-        path=directory/unit['name'];properties=nas_unit_fragment(unit['name'])
+    require(type(expected_mounts) is list and len(expected_mounts)==len(units),'NAS cleanup mount evidence missing')
+    remaining=list(expected_mounts)
+    for index in reversed(range(len(units))):
+        unit=units[index];path=directory/unit['name'];properties=nas_unit_fragment(unit['name'])
+        require(nas_partial_host_mounts(preflight,request)[1]==remaining,'NAS staged mount identity changed; refusing stop')
         if _nfs_profile_present(path):
             require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS staged unit changed')
             if properties['LoadState']=='loaded':
                 nas_validate_owned_unit(directory,unit)
-                nas_systemctl('stop',unit['name']);nas_systemctl('disable',unit['name'])
-            else:require(properties=={'LoadState':'not-found','FragmentPath':''},'NAS staged unit has uncertain manager state')
-        else:require(properties=={'LoadState':'not-found','FragmentPath':''},'unexpected NAS fragment')
+                nas_systemctl('stop',unit['name']);remaining[index]=None
+                require(nas_partial_host_mounts(preflight,request)[1]==remaining,'NAS stage did not unmount exactly')
+                nas_systemctl('disable',unit['name'])
+            else:require(properties=={'LoadState':'not-found','FragmentPath':''} and remaining[index] is None,'NAS staged unit has uncertain manager state')
+        else:require(properties=={'LoadState':'not-found','FragmentPath':''} and remaining[index] is None,'unexpected NAS fragment')
     nas_systemctl('daemon-reload')
-    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
-    preflight['nas_enrollment_empty_mounts'](request,table)
+    for mount_table in ('/proc/1/mountinfo','/proc/self/mountinfo'):
+        preflight['nas_enrollment_empty_mounts'](request,Path(mount_table).read_text(encoding='utf-8',errors='surrogateescape'))
     for unit in units:
         path=directory/unit['name'];where=Path(unit['where'])
         if _nfs_profile_present(path):
@@ -643,24 +652,7 @@ def nas_enable_mounts(preflight, request):
 
 def nas_release_staged_mounts(preflight, request, mount_ids):
     """Cancel only a fully verified, staged job. Never guess after a lost reply."""
-    units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
-    for unit in units:nas_validate_owned_unit(directory,unit)
-    # Prove both exact mount identities using the host kernel before changing
-    # anything. A remount, outage or partial stage is an operator recovery.
-    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
-    require(preflight['nas_enrollment_mount_identity'](request,table)[1]==mount_ids,
-            'NAS cancellation mount identity changed')
-    for unit in reversed(units):
-        nas_validate_owned_unit(directory,unit)
-        nas_systemctl('stop',unit['name']);nas_systemctl('disable',unit['name'])
-    nas_systemctl('daemon-reload')
-    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
-    preflight['nas_enrollment_empty_mounts'](request,table)
-    for unit in units:
-        path=directory/unit['name'];where=Path(unit['where'])
-        require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS unit changed during cancellation')
-        path.unlink();fsync_dir(directory)
-        for item in (where,where.parent):verify_deployment_directory(item);item.rmdir();fsync_dir(item.parent)
+    nas_cleanup_unverified_mounts(preflight,request,mount_ids)
 
 
 def publish_nas_status(state, allowed_servers, request=None, *, receipt=None, reason=None):
@@ -10897,7 +10889,7 @@ def nas_context(config, deps, installed, payload, project):
     require(all(callable(preflight.get(name)) for name in ('parse_nas_enrollment_request',
        'parse_nas_enrollment_policy','authorize_nas_enrollment_probe','nas_enrollment_precheck',
        'nas_enrollment_units','observe_nas_enrollment','nas_enrollment_receipt',
-       'nas_enrollment_mount_identity','nas_enrollment_empty_mounts')),'signed NAS enrollment capability unavailable')
+       'nas_enrollment_mount_identity','nas_enrollment_partial_mount_identity','nas_enrollment_empty_mounts')),'signed NAS enrollment capability unavailable')
     return preflight,ssd
 
 
@@ -10958,7 +10950,8 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
     state={'format':'homecloud-nas-private-v1','phase':'probing','request':request,
            'manifestSha256':installed['manifest_sha256'],'policySha256':_nfs_sha(policy),
            'authorities':{name:_nfs_sha(value) for name,value in authorities.items()},
-           'profileHex':None,'mountIds':None,'receiptSha256':None}
+           'profileHex':None,'mountIds':None,'receiptSha256':None,'claimedFresh':False,
+           'ownedMounts':[None]* (2 if request['mode']=='append-only' else 1)}
     nas_write_state(state);publish_nas_status('probing',allowed,request);consume_nas_inbox(raw,identity)
     def confirm_state():
         verify_ssd_rollback_locks(descriptors)
@@ -10968,12 +10961,17 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
     claimed=False;stage_complete=False
     def claim_fresh():
         nonlocal claimed
-        confirm_state();claimed=True
+        confirm_state();state['claimedFresh']=True;nas_write_state(state);claimed=True
+    def record_mounts(mounts):
+        confirm_state();previous=state['ownedMounts']
+        require(type(mounts) is list and len(mounts)==len(previous) and all(old is None or old==new for old,new in zip(previous,mounts)),
+                'NAS stage mount identity changed')
+        state['ownedMounts']=mounts;nas_write_state(state)
     try:
-        nas_stage_mounts(preflight,request,confirm_state,claim_fresh)
+        nas_stage_mounts(preflight,request,confirm_state,claim_fresh,record_mounts)
         stage_complete=True
         profile,mounts=nas_observe(preflight,request,authorities)
-        confirm_state()
+        confirm_state();require(mounts==state['ownedMounts'],'NAS observed mount was not claimed by this operation')
         require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS source generation changed')
         receipt=nas_receipt(preflight,request,installed,policy,authorities,profile,mounts)
         verified=dict(state,phase='verified',profileHex=profile.hex(),mountIds=mounts,receiptSha256=receipt)
@@ -10981,7 +10979,7 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
     except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
         try:
             confirm_state()
-            if claimed:nas_cleanup_unverified_mounts(preflight,request)
+            if claimed:nas_cleanup_unverified_mounts(preflight,request,state['ownedMounts'])
             nas_remove_state(state)
             publish_nas_status('failed',allowed,request,reason='IDENTITY_MISMATCH' if stage_complete else 'MOUNT_FAILED')
         except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):

@@ -108,7 +108,7 @@ class NasJobTests(unittest.TestCase):
             'load_public_key':lambda:b'key','verify_local_deployment':lambda *args:(self.installed,self.payload),
             'nas_observe':mock.Mock(return_value=(self.profile,self.mounts)),
             'nas_cleanup_unverified_mounts':self.cleanup,'nas_release_staged_mounts':mock.Mock(),
-            'nas_stage_mounts':mock.Mock(side_effect=lambda p,r,confirm,claim:(claim(),confirm())),
+            'nas_stage_mounts':mock.Mock(side_effect=lambda p,r,confirm,claim,record:(claim(),record(self.mounts),confirm())),
         }
         for name,value in original.items():
             patcher=mock.patch.object(w,name,value);patcher.start();self.addCleanup(patcher.stop)
@@ -129,7 +129,7 @@ class NasJobTests(unittest.TestCase):
     def test_probe_marker_mismatch_cleans_own_mounts_and_returns_retriable_failure(self):
         w.nas_observe.side_effect=ValueError('bad marker')
         with self.assertRaises(ValueError):self.probe()
-        self.cleanup.assert_called_once_with(self.preflight,self.request)
+        self.cleanup.assert_called_once_with(self.preflight,self.request,self.mounts)
         self.assertIsNone(self.state);self.assertEqual(self.status.call_args.kwargs['reason'],'IDENTITY_MISMATCH')
 
     def test_unqualified_cleanup_preserves_root_journal(self):

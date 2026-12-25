@@ -2037,7 +2037,7 @@ def nas_enrollment_empty_mounts(request, mountinfo):
         raise ValueError("NAS mount point is already occupied")
 
 
-def nas_enrollment_mount_identity(request, mountinfo):
+def nas_enrollment_partial_mount_identity(request, mountinfo):
     """Derive FSROOT and verify existing strict physical mount contracts."""
     request = _nas_probe_request(request)
     paths = [plan["where"] for plan in nas_enrollment_mount_plan(request)]
@@ -2055,19 +2055,24 @@ def nas_enrollment_mount_identity(request, mountinfo):
             if point in roots or not _ext_nfs_path(root):
                 raise ValueError("Invalid NAS physical mount root")
             roots[point] = root
-    if set(roots) != set(paths) or len(set(roots.values())) != 1:
-        raise ValueError("NAS physical mount missing or roots differ")
-    root = roots[paths[0]]
+    if len(set(roots.values())) > 1:
+        raise ValueError("NAS physical mount roots differ")
+    root = next(iter(roots.values()), "/")
     source = _nas_enrollment_observation_source(request, root)
     if request["mode"] == "append-only":
         pair = _ext_append_mount_pair(source, mountinfo)
         mounts = [pair["writer"], pair["reader"]]
     else:
         mounts = [_ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo)]
+    return root, mounts
+
+
+
+def nas_enrollment_mount_identity(request, mountinfo):
+    root, mounts = nas_enrollment_partial_mount_identity(request, mountinfo)
     if any(mount is None for mount in mounts):
         raise ValueError("NAS physical mount unavailable")
     return root, mounts
-
 
 def observe_nas_enrollment(request, *, local_raw, nfs_raw, append_raw):
     """Use the existing bounded identity probe, without publishing any profile."""
