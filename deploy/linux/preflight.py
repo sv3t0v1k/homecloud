@@ -1418,7 +1418,7 @@ except Exception:sys.exit(2)
 '''
 # Same signed bounded child, FD/wrapper helpers and interprocess host lock;
 # v3 adds paired VFS modes and enrollment-only private capability proof.
-_EXT_APPEND_PROBE_PROGRAM=_EXT_NFS_PROBE_COMMON+r'''
+_EXT_APPEND_PROBE_COMMON=_EXT_NFS_PROBE_COMMON+r'''
 import contextlib
 import errno
 
@@ -1583,7 +1583,57 @@ def append_main():
                     finally:os.close(root)
     sys.stdout.write('NFS_APPEND_PROBE_OK\n')
 
-try:append_main()
+'''
+_EXT_APPEND_PROBE_PROGRAM=_EXT_APPEND_PROBE_COMMON+r'''try:append_main()
+except Exception:sys.exit(2)
+'''
+
+# An explicit pending-profile observation is read-only. Derive candidate
+# opaque handles, compare both independent mounted projections and repeat
+# the exact fresh authority checks. No capability scratch or profile write.
+_EXT_APPEND_OBSERVE_PROGRAM=_EXT_APPEND_PROBE_COMMON+r'''
+def append_observe_main():
+    check_privilege()
+    request=json.loads(sys.argv[1]);source=dict(request['source']);expected=request['physicalMounts']
+    names=(('rootHandleSha256','export','directory'),('markerHandleSha256','.homecloud-nfs-source','file'),
+           ('stagingHandleSha256','.homecloud-nfs-staging','directory'),('uploadHandleSha256',source['uploadDirectory'],'directory'))
+    require(all(source[field]==str(i)*64 for i,(field,_,_) in enumerate(names))
+            and expected['writer'] is not None and expected['reader'] is not None)
+    paths=(request['writerWrapper'],request['readerWrapper'],request['ipc'])
+    def opened(stack):
+        fds=[]
+        for path,opener in zip(paths,(wrapper_fd,wrapper_fd,append_ipc_fd)):
+            fd=opener(path);stack.callback(os.close,fd);fds.append(fd)
+        return tuple(fds)
+    def prove(fds):
+        a=append_physical_probe(fds[0],source,expected['writer'],False)
+        b=append_physical_probe(fds[1],source,expected['reader'],True)
+        require(a==b);return a
+    with contextlib.ExitStack() as stack:
+        fds=opened(stack);authority=tuple(wrapper_signature(fd) for fd in fds)
+        root=safe_open(fds[0],'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE);stack.callback(os.close,root)
+        hashes={names[0][0]:append_snapshot(root,'directory',expected['writer'],False)[0]}
+        for field,name,kind in names[1:]:
+            fd=safe_open(root,name,os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV);stack.callback(os.close,fd)
+            hashes[field]=append_snapshot(fd,kind,expected['writer'],False)[0]
+        require(len(set(hashes.values()))==4 and not any(value in {str(i)*64 for i in range(4)} for value in hashes.values()))
+        source.update(hashes)
+        # Verifies known marker SHA-256, exact directory permissions and FH,
+        # without calling append_capability_probe (default capability=False).
+        proof=prove(fds)
+        with contextlib.ExitStack() as fresh:
+            current=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in current)==authority and prove(current)==proof)
+        with contextlib.ExitStack() as fresh:
+            visible=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in visible)==authority)
+            for fd,role in ((visible[0],'writer'),(visible[1],'reader')):
+                current_root=safe_open(fd,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE)
+                try:require(append_snapshot(current_root,'directory',expected[role],role=='reader')[0]==proof[0])
+                finally:os.close(current_root)
+    sys.stdout.write('NFS_APPEND_OBSERVATION '+json.dumps(hashes,sort_keys=True,separators=(',',':'))+'\n')
+
+try:append_observe_main()
 except Exception:sys.exit(2)
 '''
 
@@ -1829,6 +1879,38 @@ def _ext_append_probe(source,lock_path,*,physical_mounts=None):
     if code!=0 or output!=b"NFS_APPEND_PROBE_OK\n":
         raise ValueError("NFS append host probe refused")
 
+
+
+def observe_nfs_append_source(pending_profile,key):
+    """Explicit read-only candidate handles; never approve or write a profile."""
+    if os.geteuid()!=0 or platform.system()!='Linux':
+        raise ValueError("NFS append observation requires local root Linux")
+    profile=_ext_canonical_path(str(pending_profile))
+    if profile.name!='external-libraries-nfs-append.pending.json':
+        raise ValueError("NFS append observation requires pending approval")
+    raw=_ext_read_profile(profile);sources=_ext_parse_append_profile(raw)
+    placeholders={field:str(i)*64 for i,field in enumerate(_EXT_APPEND_HANDLES)}
+    if type(key) is not str or key not in sources or any(sources[key][field]!=value for field,value in placeholders.items()):
+        raise ValueError("NFS append observation requires explicit placeholder handles")
+    source=sources[key];pair=_ext_append_mount_pair(source,_ext_mountinfo())
+    if pair['writer'] is None or pair['reader'] is None:
+        raise ValueError("NFS append observation requires both live mounts")
+    output,code=_ext_locked_nfs_child(profile.parent/_EXT_NFS_PROBE_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
+        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
+        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
+    prefix=b'NFS_APPEND_OBSERVATION '
+    try:
+        if code!=0 or not output.startswith(prefix) or not output.endswith(b'\n') or len(output)>1024:raise ValueError()
+        result=json.loads(output[len(prefix):-1].decode('ascii'),object_pairs_hook=_ext_json_object)
+        if (type(result) is not dict or set(result)!=set(placeholders) or len(set(result.values()))!=4
+                or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) or v in placeholders.values() for v in result.values())
+                or output!=prefix+json.dumps(result,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'):
+            raise ValueError()
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        raise ValueError("NFS append observation refused") from None
+    if _ext_append_mount_pair(source,_ext_mountinfo())!=pair or _ext_read_profile(profile)!=raw:
+        raise ValueError("NFS append observation authority changed")
+    return result
 
 
 def qualify_external_append_sources(local_profile,nfs_profile,append_profile,*,protected_paths=(),enrollment=False):

@@ -73,6 +73,34 @@ class AppendProbeTests(unittest.TestCase):
         finally:
             for fd in held:os.close(fd)
 
+class AppendObservationTests(unittest.TestCase):
+    def exercise(self, *, approved=False, incomplete=False, changed=False, malformed=False):
+        placeholders={'rootHandleSha256':'0'*64,'markerHandleSha256':'1'*64,'stagingHandleSha256':'2'*64,'uploadHandleSha256':'3'*64}
+        hashes=dict(zip(placeholders,('a'*64,'b'*64,'c'*64,'d'*64)))
+        source=SOURCE if approved else dict(SOURCE,**placeholders)
+        raw=json.dumps({'version':3,'serverDurability':'operator-confirmed-sync','exportIsolation':'operator-confirmed-no-alias','sources':[source]}).encode()
+        profile=Path('/etc/homecloud/external-libraries-nfs-append.pending.json')
+        pair=dict(PAIR,reader=None) if incomplete else PAIR
+        output=b'NFS_APPEND_OBSERVATION '+json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()+b'\n'
+        if malformed:output+=b'unexpected'
+        with (patch.object(p.os,'geteuid',return_value=0),patch.object(p.platform,'system',return_value='Linux'),
+              patch.object(p,'_ext_read_profile',side_effect=[raw,b'changed' if changed else raw]),
+              patch.object(p,'_ext_mountinfo',return_value='fixture'),patch.object(p,'_ext_append_mount_pair',return_value=pair),
+              patch.object(p,'_ext_locked_nfs_child',return_value=(output,0)) as run):
+            if approved or incomplete or changed or malformed:
+                with self.assertRaises(ValueError):p.observe_nfs_append_source(profile,'nas')
+                self.assertEqual(run.call_count,0 if approved or incomplete else 1)
+            else:
+                self.assertEqual(p.observe_nfs_append_source(profile,'nas'),hashes)
+                self.assertEqual(run.call_args.args[0],profile.parent/'external-nfs-probe.lock')
+                self.assertEqual(run.call_args.args[1],p._EXT_APPEND_OBSERVE_PROGRAM)
+                self.assertEqual(run.call_args.args[2]['physicalMounts'],PAIR)
+                self.assertEqual(run.call_args.args[2]['source'],source)
+    def test_explicit_placeholder_read_only_observation(self):self.exercise()
+    def test_observation_rejects_approved_incomplete_changed_and_malformed(self):
+        for options in ({'approved':True},{'incomplete':True},{'changed':True},{'malformed':True}):
+            with self.subTest(options=options):self.exercise(**options)
+
 class AppendChildScopeTests(unittest.TestCase):
     def namespace(self):
         ns={'__name__':'synthetic-host-child'}
@@ -90,6 +118,31 @@ class AppendChildScopeTests(unittest.TestCase):
         req={'writerWrapper':list(paths)[0],'readerWrapper':list(paths)[1],'ipc':'/run/homecloud-nfs-append/transport','source':SOURCE,'physicalMounts':None}
         with patch.object(sys,'argv',['child',json.dumps(req)]),patch.object(sys,'stdout',io.StringIO()) as out:
             ns['append_main']();self.assertEqual(out.getvalue(),'NFS_APPEND_PROBE_OK\n')
+    def test_observe_child_checks_both_projections_never_creates_scratch(self):
+        import sys
+        ns={'__name__':'synthetic-observe-child'}
+        exec(compile(p._EXT_APPEND_OBSERVE_PROGRAM.rsplit('try:append_observe_main()',1)[0],'<signed-append-observe-child>','exec'),ns)
+        ns['check_privilege']=lambda:None
+        paths={'/mnt/homecloud-external-rw/nas':10,'/mnt/homecloud-external-append-read/nas':20}
+        ns['wrapper_fd']=lambda path:paths[path];ns['append_ipc_fd']=lambda path:30
+        ns['wrapper_signature']=lambda fd:(1,fd,0o40755,'19')
+        names={'export':101,'.homecloud-nfs-source':102,'.homecloud-nfs-staging':103,'Входящие':104}
+        hashes={'rootHandleSha256':'a'*64,'markerHandleSha256':'b'*64,'stagingHandleSha256':'c'*64,'uploadHandleSha256':'d'*64}
+        by_fd=dict(zip(names.values(),hashes.values()))
+        ns['safe_open']=lambda fd,name,*args:names[name]
+        ns['append_snapshot']=lambda fd,*args:(by_fd[fd],)
+        seen=[]
+        def prove(fd,source,expected,reader,capability=False):
+            self.assertFalse(capability);self.assertEqual({k:source[k] for k in hashes},hashes);seen.append(reader);return tuple(hashes.values())
+        ns['append_physical_probe']=prove
+        ns['append_capability_probe']=lambda *args,**kw:self.fail('observer must not create scratch')
+        ns['os']=SimpleNamespace(close=lambda fd:None,O_RDONLY=os.O_RDONLY,O_DIRECTORY=os.O_DIRECTORY,O_CLOEXEC=os.O_CLOEXEC,O_PATH=0x200000)
+        source=dict(SOURCE,rootHandleSha256='0'*64,markerHandleSha256='1'*64,stagingHandleSha256='2'*64,uploadHandleSha256='3'*64)
+        req={'writerWrapper':list(paths)[0],'readerWrapper':list(paths)[1],'ipc':'/run/homecloud-nfs-append/transport','source':source,'physicalMounts':PAIR}
+        with patch.object(sys,'argv',['child',json.dumps(req)]),patch.object(sys,'stdout',io.StringIO()) as out:
+            ns['append_observe_main']();self.assertEqual(out.getvalue(),'NFS_APPEND_OBSERVATION '+json.dumps(hashes,sort_keys=True,separators=(',',':'))+'\n')
+        self.assertIn(True,seen);self.assertIn(False,seen)
+
     def test_fresh_absolute_wrapper_swap_fails_before_success(self):
         import sys
         ns=self.namespace();ns['check_privilege']=lambda:None
