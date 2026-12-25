@@ -1,9 +1,10 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { getAdminUsers, type AdminUser } from '../account/api'
 import { useSession } from '../auth/SessionContext'
 import { LibraryDirectory, LibraryMount, type Library } from './LibraryDirectory'
+import { NasEnrollment } from './NasEnrollment'
 import { NfsAppendRecoveryShelf } from './NfsAppendRecoveryShelf'
 import './external-libraries.css'
 
@@ -88,13 +89,30 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
   const [folder, setFolder] = useState<Folder | null>(null)
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [libraryBusy, setBusy] = useState(false)
+  const [nasSending, setNasSending] = useState(false)
+  const busy = libraryBusy || nasSending
+  const preferredSource = useRef<string | null>(null)
+  const onNasSending = useCallback((value:boolean) => {
+    setNasSending(value); onMutationBusyChange(value)
+  }, [onMutationBusyChange])
+  const onNasConnected = useCallback((sourceKey:string) => {
+    preferredSource.current=sourceKey; setRevision(n => n + 1)
+  }, [])
   const [revision, setRevision] = useState(0)
 
   useEffect(() => {
     const controller = new AbortController()
     void apiRequest<AdminPanel>({ url: endpoint + '/admin', signal: controller.signal }).then(
-      (result) => { if (!controller.signal.aborted) setPanel(result) },
+      (result) => {
+        if (controller.signal.aborted) return
+        setPanel(result)
+        const candidate = preferredSource.current
+        if (candidate && result.sources.some(s => s.key === candidate && s.available && !s.registered)) {
+          setKey(previous => previous || candidate)
+          preferredSource.current=null
+        }
+      },
       () => { if (!controller.signal.aborted) setError('Настройки библиотек недоступны.') },
     )
     return () => controller.abort()
@@ -128,6 +146,7 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
 
   return <div className="external-libraries__admin">
     <h2>Настройки библиотек</h2>
+    <NasEnrollment blocked={libraryBusy} onSending={onNasSending} onConnected={onNasConnected}/>
     {error ? <p role="alert" className="inline-alert">{error}</p> : null}
     {status ? <p role="status">{status}</p> : null}
     {panel?.sources.length === 0 ? <p>Нет дисков, подготовленных оператором сервера.</p> : null}
