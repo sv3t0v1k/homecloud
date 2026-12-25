@@ -11193,7 +11193,6 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     require(nas_read_state()==state and state['manifestSha256']==installed['manifest_sha256']
             and read_installed_lock()==(installed,payload),'NAS recovery generation changed')
     nas_verify_activation_fence(state)
-    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS recovery mount ID changed')
     desired=bytes.fromhex(state['profileHex']);append=original['mode']=='append-only'
     active_path=root/(EXTERNAL_NFS_APPEND_PROFILE_NAME if append else EXTERNAL_NFS_PROFILE_NAME)
     pending_path=root/(EXTERNAL_NFS_APPEND_PENDING_NAME if append else EXTERNAL_NFS_PENDING_NAME)
@@ -11201,36 +11200,46 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     current=nas_authorities();old_unchanged={k:_nfs_sha(v) for k,v in current.items()}==state['authorities']
     project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
     ssd=read_upload_lifecycle_contract(config,installed);require(ssd['mode']=='on','NAS recovery requires SSD ON')
-    if state['phase']=='activating':
-        if old_unchanged and not _nfs_profile_present(operation_journal):
-            # Nothing has been published: restore only an exact proposal that
-            # this job wrote, leaving all older approvals byte-for-byte intact.
-            previous=bytes.fromhex(state['pendingBeforeHex']) if state['pendingBeforeHex'] is not None else None
-            pending=_nfs_read_optional(pending_path,16384)
-            require(pending in (previous,desired),'NAS recovery found unrelated pending source')
-            if pending!=previous:
-                if previous is None:pending_path.unlink();fsync_dir(root)
-                else:write_private_file(pending_path,previous,gid=ROOT_GID)
-            old_binding=qualified_external_compose(config,installed)
-            command=qualified_compose_command(config,old_binding,upload_receipt=ssd)
+    if state.get('rollback') or (state['phase']=='activating' and old_unchanged and not _nfs_profile_present(operation_journal)):
+        require(old_unchanged and not _nfs_profile_present(operation_journal),'NAS old-stack recovery authority changed')
+        previous=bytes.fromhex(state['pendingBeforeHex']) if state['pendingBeforeHex'] is not None else None
+        pending=_nfs_read_optional(pending_path,16384)
+        require(pending in (previous,desired),'NAS recovery found unrelated pending source')
+        if pending!=previous:
+            if previous is None:pending_path.unlink();fsync_dir(root)
+            else:write_private_file(pending_path,previous,gid=ROOT_GID)
+        old_binding=qualified_external_compose(config,installed)
+        command=qualified_compose_command(config,old_binding,upload_receipt=ssd)
+        if state['phase']=='activating':
+            state.update(rollback=True);nas_write_state(state)
             nas_release_inhibitor_for_start(state)
-            check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--wait','--wait-timeout','180'],timeout=240)
-            qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
-            nas_release_staged_mounts(preflight,original,state['mountIds'])
-            committing=dict(state,phase='committing');nas_write_state(committing)
-            require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'old signed site did not reopen')
-            # Rollback recovered exactly the original authority; keep the
-            # original terminal failure until the root journal is removed.
-            finished=nas_terminal_state(committing,'failed','ACTIVATION_FAILED')
-            marker=nas_pending_activation();nas_verify_fence_file(marker,nas_activation_marker(finished),finished['activationIdentity']);marker.unlink();fsync_dir(marker.parent)
-            nas_deliver_terminal(finished,allowed);return
-        require(_nfs_profile_present(operation_journal) and _nfs_read_optional(pending_path,16384)==desired,
-                'NAS partial publication lacks exact existing activation journal')
-        # The existing signed coordinator independently qualifies mixed old/new
-        # authority, demands stopped containers and rolls forward only this
-        # exact stored pending profile. No external process is stopped here.
-        activate=activate_external_nfs_append_libraries if append else activate_external_nfs_libraries
-        activate(deps,channel=active_channel(config),nas_state=state,held_descriptors=descriptors)
+        check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--wait','--wait-timeout','180'],timeout=240)
+        qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+        _,mounts=nas_partial_host_mounts(preflight,original)
+        require(len(mounts)==len(state['mountIds']) and all(now is None or now==old for now,old in zip(mounts,state['mountIds'])),
+                'NAS rollback found a replaced mount')
+        nas_cleanup_unverified_mounts(preflight,original,mounts)
+        committing=dict(state,phase='committing');nas_write_state(committing)
+        require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'old signed site did not reopen')
+        finished=nas_terminal_state(committing,'failed','ACTIVATION_FAILED')
+        marker=nas_pending_activation();nas_verify_fence_file(marker,nas_activation_marker(finished),finished['activationIdentity']);marker.unlink();fsync_dir(marker.parent)
+        nas_deliver_terminal(finished,allowed);return
+    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS recovery mount ID changed')
+    if state['phase']=='activating':
+        if _nfs_profile_present(operation_journal):
+            require(_nfs_read_optional(pending_path,16384)==desired,'NAS partial publication changed exact pending profile')
+            # The existing signed coordinator independently qualifies mixed old/new
+            # authority, demands stopped containers and rolls forward only this
+            # exact stored pending profile. No external process is stopped here.
+            activate=activate_external_nfs_append_libraries if append else activate_external_nfs_libraries
+            activate(deps,channel=active_channel(config),nas_state=state,held_descriptors=descriptors)
+        else:
+            # The signed coordinator may have durably retired its journal before
+            # the wrapper enabled the mounts or opened the startup gate.
+            unchanged_names={'local','nfs'} if append else {'local','append'}
+            require(_nfs_read_optional(active_path,16384)==desired and all(_nfs_sha(current[name])==state['authorities'][name] for name in unchanged_names)
+                    and qualified_external_compose(config,installed) is not None,'NAS committed profile lacks exact prior authority')
+            nas_enable_before_start(config,installed,state);nas_release_inhibitor_for_start(state)
     require(state['phase'] in ('starting','committing') and read_upload_config_bytes(active_path,0o600,16384)==desired,
             'NAS recovery lacks the exact committed profile')
     binding=qualified_external_compose(config,installed)
@@ -11278,7 +11287,9 @@ def nas_reconcile_pending(config,deps,descriptors,*,recover=False):
             else:
                 require(state['outcome']=='failed' and {name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
                         'NAS failure terminal authority changed')
-                require(not _nfs_profile_present(nas_pending_activation()),'NAS failed terminal must not hide activation')
+                if _nfs_profile_present(nas_pending_activation()):
+                    require(state.get('rollback') is True and not _nfs_profile_present(CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'),'NAS failed terminal must not hide activation')
+                    marker=nas_pending_activation();nas_verify_fence_file(marker,nas_activation_marker(state),state['activationIdentity']);marker.unlink();fsync_dir(marker.parent)
             nas_deliver_terminal(state,allowed);return True
         if state['phase']=='verified' and not recover and original.get('server') in allowed:
             publish_nas_status('verified',allowed,original,receipt=state['receiptSha256']);return True
