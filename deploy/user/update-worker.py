@@ -10652,7 +10652,9 @@ def activate_external_nfs_append_libraries(deps,*,channel=None, nas_state=None, 
         require(state=='complete' and final==receipt and read_upload_config_bytes(journal,0o600,8192)==(canonical(receipt)+'\n').encode('ascii'),'NFS append activation not durable')
         journal.unlink();fsync_dir(root)
         require(qualified_external_compose(config,installed)==binding,'NFS append final configuration differs')
-        if nas_state is not None:nas_release_inhibitor_for_start(nas_state)
+        if nas_state is not None:
+            nas_enable_before_start(config,installed,nas_state)
+            nas_release_inhibitor_for_start(nas_state)
         start_registered_append_writer(config,deps,installed,project,binding)
         roles=[r for r in rendered['services'] if r!=_APPEND_ROLE]
         check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--force-recreate','--wait','--wait-timeout','180',*roles],timeout=240)
@@ -10871,7 +10873,9 @@ def activate_external_nfs_libraries(deps, *, channel=None, nas_state=None, held_
         fsync_dir(root)
         require(qualified_external_compose(config, deployment) == binding,
                 'NFS enrollment differs from published configuration')
-        if nas_state is not None:nas_release_inhibitor_for_start(nas_state)
+        if nas_state is not None:
+            nas_enable_before_start(config,installed,nas_state)
+            nas_release_inhibitor_for_start(nas_state)
         check_output(config, deps, qualified_compose_command(config, binding, 'up', '--detach',
                      '--no-build', '--pull', 'never', '--force-recreate', '--wait',
                      '--wait-timeout', '180', upload_receipt=ssd), timeout=240)
@@ -10946,6 +10950,10 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
     require(nas_read_state() is None,'previous NAS proposal requires confirmation or cancellation')
     preflight['authorize_nas_enrollment_probe'](request,allowed)
     authorities=nas_authorities();nas_ensure_pending_available(authorities)
+    if request['mode']=='append-only':
+        try:require_append_tmpfiles();nas_verify_append_ipc()
+        except (Refusal,OSError,ValueError):
+            publish_nas_status('failed',allowed,request,reason='NAS_PREPARATION_REQUIRED');consume_nas_inbox(raw,identity);return
     preflight['nas_enrollment_precheck'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
     state={'format':'homecloud-nas-private-v1','phase':'probing','request':request,
            'manifestSha256':installed['manifest_sha256'],'policySha256':_nfs_sha(policy),
@@ -11019,6 +11027,16 @@ def nas_verify_activation_fence(state):
                 'NAS startup inhibitor remains or belongs to another operation')
 
 
+def nas_enable_before_start(config,installed,state):
+    require(nas_read_state()==state,'NAS persistent mount handoff journal changed')
+    nas_verify_activation_fence(state)
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    original=state['request']
+    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS mount changed before enabling')
+    nas_enable_mounts(preflight,original)
+    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS mount changed while enabling')
+
+
 def nas_release_inhibitor_for_start(state):
     """After exact profile commit, permit the existing unmodified startup gate.
     The separate NAS intent, both operation locks and closed public edge still
@@ -11054,6 +11072,7 @@ def nas_retire_activation(state):
 def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight,ssd,policy,allowed,request,state,raw,identity):
     original=nas_match_confirmation(preflight,request,state)
     preflight['authorize_nas_enrollment_probe'](original,allowed)
+    if original['mode']=='append-only':require_append_tmpfiles();nas_verify_append_ipc()
     authorities=nas_authorities();nas_ensure_pending_available(authorities)
     # Approval is not merely a hash from the API: re-open the exact same
     # marker and file handles, check current signed generation and root policy.
@@ -11098,7 +11117,6 @@ def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight
         activate(deps,channel=active_channel(config),nas_state=activating,held_descriptors=descriptors)
         require(read_upload_config_bytes(CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME),0o600,16384)==profile,
                 'NAS activation did not publish the exact verified profile')
-        nas_enable_mounts(preflight,original)
         require(activating.get('phase')=='starting' and nas_read_state()==activating,'NAS startup handoff was not performed')
         committing=dict(activating,phase='committing');nas_write_state(committing)
         require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'NAS application readiness not confirmed')
@@ -11173,6 +11191,33 @@ def dispatch_nas_inbox(config,deps,descriptors,installed,payload,project,job):
         raise
 
 
+def nas_verify_append_ipc():
+    for path,uid,gid,mode in ((_APPEND_IPC.parent,ROOT_UID,ROOT_GID,0o755),(_APPEND_IPC,BACKEND_UID,GID,0o700)):
+        info=path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid==uid and info.st_gid==gid and stat.S_IMODE(info.st_mode)==mode,
+                'NAS append local IPC prerequisites do not match signed recipe')
+
+
+def nas_prepare_append_ipc():
+    # The explicit root policy refresh is outside the protected systemd worker.
+    # Do NOT modify any existing unrelated tmpfiles recipe or directory.
+    verify_deployment_parents(_APPEND_TMPFILES)
+    for path,uid,gid,mode in ((_APPEND_IPC.parent,ROOT_UID,ROOT_GID,0o755),(_APPEND_IPC,BACKEND_UID,GID,0o700)):
+        if _nfs_profile_present(path):
+            info=path.lstat();require(stat.S_ISDIR(info.st_mode) and info.st_uid==uid and info.st_gid==gid and stat.S_IMODE(info.st_mode)==mode,
+                                      'existing NAS append IPC path is not safely prepared')
+    if not _nfs_profile_present(_APPEND_TMPFILES):
+        fd=os.open(_APPEND_TMPFILES,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o644)
+        with os.fdopen(fd,'wb') as stream:
+            os.fchown(stream.fileno(),ROOT_UID,ROOT_GID);os.fchmod(stream.fileno(),0o644)
+            stream.write(_APPEND_TMPFILES_BODY);stream.flush();os.fsync(stream.fileno())
+        fsync_dir(_APPEND_TMPFILES.parent)
+    require_append_tmpfiles()
+    result=subprocess.run(['/usr/bin/systemd-tmpfiles','--create',str(_APPEND_TMPFILES)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15,check=False)
+    require(result.returncode==0,'NAS append recipe could not prepare IPC')
+    nas_verify_append_ipc()
+
+
 def refresh_nas_policy_status(deps):
     require(os.geteuid()==0 and sys.platform=='linux' and signed_ssd_lifecycle_channel() is not None,
             'NAS policy refresh requires signed SSD Linux host')
@@ -11185,6 +11230,7 @@ def refresh_nas_policy_status(deps):
         installed,payload=read_installed_lock();project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
         preflight,_=nas_context(config,deps,installed,payload,project)
         _,allowed=read_nas_policy(preflight)
+        if allowed:nas_prepare_append_ipc()
         publish_nas_status('idle' if allowed else 'disabled',allowed,reason=None if allowed else 'POLICY_DISABLED')
         print('NAS_ENROLLMENT_POLICY_REFRESHED')
     finally:release_operation_locks(descriptors)
