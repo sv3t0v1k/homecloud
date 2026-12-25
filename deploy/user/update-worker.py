@@ -11079,15 +11079,67 @@ def nas_complete_inhibitor_handoff(state):
         marker.unlink();fsync_dir(marker.parent)
     nas_verify_activation_fence(state)
 
+def nas_marker_stage(state,kind):
+    request_id=state['request']['requestId']
+    require(type(request_id) is str and _APPEND_UUID.fullmatch(request_id),'invalid NAS marker stage identity')
+    require(kind in ('activation','inhibitor'),'unknown NAS marker stage')
+    return nas_private_directory()/(request_id+'.'+kind+'.stage')
+
+
+def nas_stage_file_identity(path,payload):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno());visible=path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==ROOT_UID and info.st_gid==ROOT_GID
+                and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink in (1,2)
+                and os.path.samestat(info,visible) and stream.read(1025)==payload,
+                'NAS marker staging authority changed')
+        require(os.path.samestat(os.fstat(stream.fileno()),path.lstat()),'NAS marker staging path changed')
+        return [info.st_dev,info.st_ino],info.st_nlink
+
+
+def nas_prepare_marker_stage(state,kind,payload):
+    path=nas_marker_stage(state,kind)
+    if not _nfs_profile_present(path):nas_exclusive_private_file(path,payload)
+    identity,links=nas_stage_file_identity(path,payload)
+    require(links==1,'NAS marker stage already published')
+    return identity
+
+
+def nas_publish_marker_stage(state,kind,path,payload,identity):
+    require(nas_read_state()==state,'NAS marker publication journal changed')
+    stage=nas_marker_stage(state,kind)
+    if not _nfs_profile_present(path):
+        require(nas_stage_file_identity(stage,payload)==(identity,1),'NAS marker before publication differs')
+        os.link(stage,path,follow_symlinks=False);fsync_dir(path.parent)
+    observed,links=nas_stage_file_identity(path,payload)
+    require(observed==identity,'NAS activation marker belongs to another operation')
+    if _nfs_profile_present(stage):
+        require(links==2 and nas_stage_file_identity(stage,payload)==(identity,2),'NAS staged marker publication ambiguous')
+        stage.unlink();fsync_dir(stage.parent)
+    nas_verify_fence_file(path,payload,identity)
+
+
+def nas_finish_marker_publication(state):
+    require(state.get('phase')=='activating' and nas_read_state()==state,'NAS marker publication requires exact activation journal')
+    root=CONFIG_PATH.parent/'maintenance'
+    nas_publish_marker_stage(state,'activation',nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+    nas_publish_marker_stage(state,'inhibitor',root/'maintenance.inhibit',b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
+    nas_verify_activation_fence(state)
+
+
 def nas_begin_activation(state):
-    root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
+    root=CONFIG_PATH.parent/'maintenance'
     previous=nas_read_state()
     require(type(previous) is dict and previous.get('phase')=='verified' and {k:v for k,v in state.items() if k!='pendingBeforeHex'}==previous,'NAS activation proposal changed')
-    activating=dict(state,phase='activating');nas_write_state(activating)
-    activate_id=nas_exclusive_private_file(nas_pending_activation(),nas_activation_marker(activating))
-    inhibit_id=nas_exclusive_private_file(marker,b'homecloud-maintenance-v1\n')
-    activating.update(inhibitorIdentity=inhibit_id,activationIdentity=activate_id)
-    nas_write_state(activating);nas_verify_activation_fence(activating)
+    require(not _nfs_profile_present(nas_pending_activation()) and not _nfs_profile_present(root/'maintenance.inhibit'),'NAS activation fence already exists')
+    activating=dict(state,phase='activating')
+    # Persist both exact inode identities BEFORE making either marker visible.
+    # An interrupted hard-link publication is recoverable, never an excuse to
+    # adopt a generic inhibitor from another operation.
+    activating['activationIdentity']=nas_prepare_marker_stage(activating,'activation',nas_activation_marker(activating))
+    activating['inhibitorIdentity']=nas_prepare_marker_stage(activating,'inhibitor',b'homecloud-maintenance-v1\n')
+    nas_write_state(activating);nas_finish_marker_publication(activating)
     return activating
 
 
@@ -11204,6 +11256,7 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     require(nas_read_state()==state and state['manifestSha256']==installed['manifest_sha256']
             and read_installed_lock()==(installed,payload),'NAS recovery generation changed')
     inhibitor=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    if state['phase']=='activating':nas_finish_marker_publication(state)
     if state['phase']=='starting' and _nfs_profile_present(inhibitor):
         nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
         nas_verify_fence_file(inhibitor,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
