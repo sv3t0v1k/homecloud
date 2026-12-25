@@ -427,8 +427,8 @@ NAS_ENROLLMENT_REASONS = frozenset({'POLICY_DISABLED','ADDRESS_NOT_ALLOWED','INV
 
 
 def nas_inbox_identity(info):
-    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
-            info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,
+            info.st_size,info.st_mtime_ns)
 
 
 def read_nas_inbox():
@@ -444,8 +444,10 @@ def read_nas_inbox():
                 and stat.S_IMODE(info.st_mode)==0o600 and 1<=info.st_nlink<=2
                 and 0<info.st_size<=4096,'unsafe shared NAS inbox request')
         identity=nas_inbox_identity(info);raw=os.read(descriptor,4097)
-        require(len(raw)==info.st_size and nas_inbox_identity(os.fstat(descriptor))==identity
-                and nas_inbox_identity(path.lstat())==identity,'shared NAS inbox request changed')
+        after=os.fstat(descriptor);visible=path.lstat()
+        require(len(raw)==info.st_size and 1<=after.st_nlink<=2 and 1<=visible.st_nlink<=2
+                and nas_inbox_identity(after)==identity and nas_inbox_identity(visible)==identity,
+                'shared NAS inbox request changed')
         try: item=json.loads(raw,object_pairs_hook=unique_upload_json)
         except (ValueError,TypeError,UnicodeError,RecursionError): return None
         if type(item) is not dict or item.get('format')!=NAS_ENROLLMENT_FORMAT:return None
@@ -554,7 +556,7 @@ def nas_validate_owned_unit(directory, unit):
     return path
 
 
-def nas_stage_mounts(preflight, request, confirm_state):
+def nas_stage_mounts(preflight, request, confirm_state, claim_fresh):
     units=preflight['nas_enrollment_units'](request)
     table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
     preflight['nas_enrollment_empty_mounts'](request,table)
@@ -567,6 +569,7 @@ def nas_stage_mounts(preflight, request, confirm_state):
         require(nas_unit_fragment(unit['name'])=={'LoadState':'not-found','FragmentPath':''},'NAS mount unit already exists')
         verify_deployment_parents(base)
         if _nfs_profile_present(base): verify_deployment_directory(base)
+    claim_fresh()
     for unit in units:
         confirm_state();where=Path(unit['where']);base=where.parent.parent
         base.mkdir(mode=0o755,exist_ok=True);verify_deployment_directory(base)
@@ -580,6 +583,32 @@ def nas_stage_mounts(preflight, request, confirm_state):
         nas_validate_owned_unit(directory,unit)
     confirm_state()
     return units
+
+
+def nas_cleanup_unverified_mounts(preflight,request):
+    """Only after the entire previously-empty plan was claimed under host lock.
+    Stop exactly our linked fragment; don't remove or stat a remote underlay.
+    """
+    units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
+    for unit in reversed(units):
+        path=directory/unit['name'];properties=nas_unit_fragment(unit['name'])
+        if _nfs_profile_present(path):
+            require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS staged unit changed')
+            if properties['LoadState']=='loaded':
+                nas_validate_owned_unit(directory,unit)
+                nas_systemctl('stop',unit['name']);nas_systemctl('disable',unit['name'])
+            else:require(properties=={'LoadState':'not-found','FragmentPath':''},'NAS staged unit has uncertain manager state')
+        else:require(properties=={'LoadState':'not-found','FragmentPath':''},'unexpected NAS fragment')
+    nas_systemctl('daemon-reload')
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    preflight['nas_enrollment_empty_mounts'](request,table)
+    for unit in units:
+        path=directory/unit['name'];where=Path(unit['where'])
+        if _nfs_profile_present(path):
+            require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS staged unit changed')
+            path.unlink();fsync_dir(directory)
+        for item in (where,where.parent):
+            if _nfs_profile_present(item):verify_deployment_directory(item);item.rmdir();fsync_dir(item.parent)
 
 
 def nas_enable_mounts(preflight, request):
@@ -617,6 +646,7 @@ def publish_nas_status(state, allowed_servers, request=None, *, receipt=None, re
             and type(allowed_servers) is frozenset and (receipt is None or type(receipt) is str and HASH.fullmatch(receipt)),
             'invalid NAS status')
     request=request or {}
+    require(bool(allowed_servers)==(state!='disabled') and (request.get('server') is None or request['server'] in allowed_servers), 'NAS status policy mismatch')
     require(state!='verified' or receipt is not None,'verified NAS status requires receipt')
     result={'format':NAS_ENROLLMENT_STATUS_FORMAT,'enabled':bool(allowed_servers),
             'state':state,'allowedServers':sorted(allowed_servers),'receiptSha256':receipt,
@@ -10889,8 +10919,13 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
         require(nas_read_state()==state and read_nas_policy(preflight)==(policy,allowed)
                 and read_installed_lock()==(installed,payload) and nas_authorities()==authorities,
                 'NAS probe authority changed')
+    claimed=False;stage_complete=False
+    def claim_fresh():
+        nonlocal claimed
+        confirm_state();claimed=True
     try:
-        nas_stage_mounts(preflight,request,confirm_state)
+        nas_stage_mounts(preflight,request,confirm_state,claim_fresh)
+        stage_complete=True
         profile,mounts=nas_observe(preflight,request,authorities)
         confirm_state()
         require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS source generation changed')
@@ -10898,9 +10933,15 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
         verified=dict(state,phase='verified',profileHex=profile.hex(),mountIds=mounts,receiptSha256=receipt)
         nas_write_state(verified);publish_nas_status('verified',allowed,request,receipt=receipt)
     except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
-        # Never roll back unknown partial mounts or mutate an active authority.
-        # The durable root state retains the exact plan for bounded recovery.
-        publish_nas_status('manual-recovery-required',allowed,request,reason='RECOVERY_REQUIRED')
+        try:
+            confirm_state()
+            if claimed:nas_cleanup_unverified_mounts(preflight,request)
+            nas_remove_state(state)
+            publish_nas_status('failed',allowed,request,reason='IDENTITY_MISMATCH' if stage_complete else 'MOUNT_FAILED')
+        except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+            # Never guess after a lost reply. Exact root evidence remains for
+            # recovery if stopping the owned mount or proving underlay failed.
+            publish_nas_status('manual-recovery-required',allowed,request,reason='RECOVERY_REQUIRED')
         raise
 
 

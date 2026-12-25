@@ -14,6 +14,7 @@ import { UserRole } from "../../entities/user.entity";
 import {
   NasEnrollmentBridge,
   configuredNasBridge,
+  nasEnrollmentBlocksUpdate,
 } from "./nas-enrollment.bridge";
 import { NasEnrollmentService } from "./nas-enrollment.service";
 
@@ -69,6 +70,29 @@ const unavailable = {
   requestId: null,
   receiptSha256: null,
 };
+describe("NAS and ordinary updater mutual exclusion", () => {
+  const config = new ConfigService({
+    UPDATE_INSTALL_BRIDGE_ENABLED: "true",
+    UPDATE_REQUEST_INBOX: "/run/homecloud-update/inbox",
+    UPDATE_STATUS_FILE: "/run/homecloud-update/status/current.json",
+    UPDATE_INSTALLED_LOCK_PATH: "/run/homecloud-update/status/installed-lock.json",
+  });
+  afterEach(() => jest.restoreAllMocks());
+  it("blocks pending and invalid present root receipts but not absent legacy capability", async () => {
+    const lstat = jest.spyOn(fs, "lstat").mockResolvedValue({} as never);
+    const status = jest.spyOn(NasEnrollmentBridge.prototype, "status");
+    for (const state of ["queued", "probing", "verified", "activating", "manual-recovery-required"] as const) {
+      status.mockResolvedValue({ ...verified, state } as never);
+      await expect(nasEnrollmentBlocksUpdate(config)).resolves.toBe(true);
+    }
+    status.mockResolvedValue({ ...idle } as never);
+    await expect(nasEnrollmentBlocksUpdate(config)).resolves.toBe(false);
+    status.mockResolvedValue({ ...unavailable } as never);
+    await expect(nasEnrollmentBlocksUpdate(config)).resolves.toBe(true);
+    lstat.mockRejectedValue(Object.assign(new Error("absent"), { code: "ENOENT" }));
+    await expect(nasEnrollmentBlocksUpdate(config)).resolves.toBe(false);
+  });
+});
 describe("NAS enrollment: bounded shared host bridge", () => {
   let base: string,
     inbox: string,
