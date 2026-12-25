@@ -608,9 +608,16 @@ def reference_blocked_mounts(inventory):
                     or not re.fullmatch(r'[A-Za-z0-9_.+-]+',fs[0])):
                 raise ValueError()
             ids.add(fields[0])
-            for encoded in fields[3:5]:
+            for index, encoded in enumerate(fields[3:5]):
                 if re.search(r'\\(?!040|011|012|134)',encoded):
                     raise ValueError()
+                # Docker bind-mounts Linux network namespace descriptors. An
+                # nsfs root is the kernel pseudo-name net:[inode], not a path.
+                # This exception applies only to the root field, never to the
+                # mount point or another filesystem (especially NFS/autofs).
+                if (index == 0 and fs[0] == 'nsfs'
+                        and re.fullmatch(r'net:\[[1-9][0-9]{0,19}\]', encoded)):
+                    continue
                 value = mount_path(encoded)
                 if (not value.startswith('/') or str(PurePosixPath(value)) != value
                         or '..' in PurePosixPath(value).parts or '\x00' in value):
