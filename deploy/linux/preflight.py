@@ -2012,6 +2012,51 @@ def nas_enrollment_units(request):
     return units
 
 
+def _nas_enrollment_observation_source(request, filesystem_root):
+    request = _nas_probe_request(request)
+    source = {"version": 2, "kind": "nfs4-readonly", "key": request["sourceKey"],
+              "server": request["server"], "exportPath": request["exportPath"],
+              "filesystemRoot": filesystem_root, "minor": 2, "security": "sys",
+              "markerSha256": request["markerSha256"], "rootHandleSha256": "0" * 64}
+    if request["mode"] == "append-only":
+        source.update(version=3, kind="nfs4-appendonly", uploadDirectory=request["uploadDirectory"])
+        source.update({field: str(i)*64 for i, field in enumerate(_EXT_APPEND_HANDLES)})
+        return _ext_append_source(source)
+    return _ext_nfs_source(source)
+
+
+def nas_enrollment_mount_identity(request, mountinfo):
+    """Derive FSROOT and verify existing strict physical mount contracts."""
+    request = _nas_probe_request(request)
+    paths = [plan["where"] for plan in nas_enrollment_mount_plan(request)]
+    if type(mountinfo) is not str or len(mountinfo.encode("utf-8", "surrogateescape")) > 256*1024:
+        raise ValueError("Invalid NAS mount table")
+    roots = {}
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        if len(fields) < 6 or len(fs) != 3:
+            raise ValueError("Invalid NAS mount table")
+        point = _ext_decode(fields[4])
+        if point in paths:
+            root = _ext_decode(fields[3])
+            if point in roots or not _ext_nfs_path(root):
+                raise ValueError("Invalid NAS physical mount root")
+            roots[point] = root
+    if set(roots) != set(paths) or len(set(roots.values())) != 1:
+        raise ValueError("NAS physical mount missing or roots differ")
+    root = roots[paths[0]]
+    source = _nas_enrollment_observation_source(request, root)
+    if request["mode"] == "append-only":
+        pair = _ext_append_mount_pair(source, mountinfo)
+        mounts = [pair["writer"], pair["reader"]]
+    else:
+        mounts = [_ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo)]
+    if any(mount is None for mount in mounts):
+        raise ValueError("NAS physical mount unavailable")
+    return root, mounts
+
+
 def nas_enrollment_precheck(request, *, local_raw, nfs_raw, append_raw):
     """Refuse collisions before any physical mount; preserve current enrollment limits."""
     source = _nas_probe_request(request)

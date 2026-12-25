@@ -120,6 +120,20 @@ class EnrollmentProfileTests(unittest.TestCase):
                      serverDurability="operator-confirmed-sync",
                      exportIsolation="operator-confirmed-no-alias")
 
+    def test_observed_mount_root_is_taken_from_exact_kernel_mount(self):
+        root = "19 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        where = "/mnt/homecloud-external/nas-lab/export"
+        mount = (f"42 19 0:54 /volume/media {where} ro,nosuid,nodev,noexec - nfs4 "
+                 "192.168.20.25:/exports/media ro,vers=4.2,hard,proto=tcp,sec=sys,lookupcache=none,addr=192.168.20.25\n")
+        result = P["nas_enrollment_mount_identity"](probe(), root + mount)
+        self.assertEqual(result, ("/volume/media", [{"mountId":"42","devMajor":"0","devMinor":"54"}]))
+        for invalid in (root, root+mount+mount.replace("42 19", "43 19"),
+                        root+mount.replace("ro,nosuid", "rw,nosuid"),
+                        root+mount.replace("192.168.20.25:/exports/media", "192.168.20.25:/exports/other"),
+                        root+mount.replace("/volume/media", "/volume/../media")):
+            with self.assertRaises(ValueError):
+                P["nas_enrollment_mount_identity"](probe(), invalid)
+
     def test_unit_content_is_deterministic_bounded_and_only_exact_mounts(self):
         render = P["nas_enrollment_units"]
         ro = render(probe())
