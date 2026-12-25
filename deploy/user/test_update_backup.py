@@ -1230,7 +1230,7 @@ class CheckpointInterruptionTests(unittest.TestCase):
 
 
 class SSDDrainCheckpointTransportTests(unittest.TestCase):
-    def run_peer(self, body, notify, timeout=3):
+    def run_peer(self, body, notify, timeout=3, append_recovery=False):
         prefix = (
             'import os, socket\n'
             's = socket.socket(fileno=int(os.environ["DRAIN_FD"]))\n'
@@ -1244,8 +1244,22 @@ class SSDDrainCheckpointTransportTests(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
                 env={"DRAIN_FD": str(child.fileno())},
                 pass_fds=(child.fileno(),), drain_channel=(parent, child, handoff),
+                append_recovery=append_recovery,
             )
         return result
+
+    def test_append_only_fourth_phase_requires_explicit_parent_ack(self):
+        phases=[]
+        body='for code in (b"I", b"S", b"F", b"R"): ask(code)\nprint("complete")\n'
+        result=self.run_peer(body,phases.append,append_recovery=True)
+        self.assertEqual(phases,['before-intent','before-stop','writers-fenced','before-restart'])
+        self.assertEqual(result.returncode,0)
+        with self.assertRaises((ValueError,TimeoutError)):
+            self.run_peer('for code in (b"I", b"S", b"R"): ask(code)\n',lambda _:None,append_recovery=True)
+        def refuse(phase):
+            if phase=='before-restart':raise ValueError('writer registration failed')
+        with self.assertRaisesRegex(ValueError,'writer registration failed'):
+            self.run_peer(body,refuse,append_recovery=True)
 
     def test_child_cannot_move_to_next_phase_before_parent_confirms(self):
         phases = []

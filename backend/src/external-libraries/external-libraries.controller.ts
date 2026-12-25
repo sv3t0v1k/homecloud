@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   NotFoundException,
+  Optional,
   HttpCode,
   Body,
   Controller,
@@ -33,6 +34,11 @@ import {
   externalGuestToken,
 } from "./library-guest.service";
 import { ExternalLibraryUploadsService } from "./library-uploads.service";
+import { NfsAppendUploadService } from "./nfs-append/nfs-append-upload.service";
+import {
+  appendOwnerTransport,
+  runAppendHttp,
+} from "./nfs-append/nfs-append-upload-transport";
 import {
   ExternalLibrariesService,
   type PreparedLibraryDownload,
@@ -59,6 +65,7 @@ export class ExternalLibrariesController {
     private readonly libraries: ExternalLibrariesService,
     private readonly uploads: ExternalLibraryUploadsService,
     private readonly guest: ExternalLibraryGuestService,
+    @Optional() private readonly nfsAppend?: NfsAppendUploadService,
   ) {}
 
   @Get()
@@ -125,8 +132,31 @@ export class ExternalLibrariesController {
     @Req() req: AccountRequest,
     @Param("id") id: string,
     @Param("folder") folder: string,
+    @Res({ passthrough: true }) response: Response,
   ) {
-    return this.uploads.account(req.user, id, folder, req);
+    const selected = appendOwnerTransport(req);
+    if (!selected) return this.uploads.account(req.user, id, folder, req);
+    const nfsAppend = this.nfsAppend;
+    if (!nfsAppend) throw new NotFoundException();
+    // The existing signed owner transport, not a second upload route. The
+    // exact v3 discriminator never falls through to a local/guest publisher.
+    response.status(200);
+    response.setHeader("Cache-Control", "private, no-store");
+    return runAppendHttp(() => {
+      const { action, operation, revision } = selected;
+      if (action === "stage")
+        return nfsAppend.stage(req.user, id, folder, operation, revision, req);
+      if (action === "cancel")
+        return nfsAppend.cancel(
+          req.user,
+          id,
+          folder,
+          operation,
+          revision,
+          selected.kind,
+        );
+      return nfsAppend.advance(req.user, id, folder, operation, revision);
+    });
   }
 
   @Post(":id/folders/:folder/links")

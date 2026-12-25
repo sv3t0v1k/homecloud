@@ -13,7 +13,7 @@ set -euo pipefail
 #   - Old storage data is NEVER deleted before new data is verified in staging.
 #   - Storage switch uses atomic rename (mv) on the same filesystem.
 #   - DB restore is fail-closed: ON_ERROR_STOP=1, schema wipe, post-restore
-#     validation (known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29-table schemas, column and pending-SSD checks).
+#     validation (known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30-table schemas, column and pending-SSD checks).
 #   - Checksum/size mismatches, malformed .meta, unsupported format_version
 #     all abort BEFORE any destructive operation.
 #   - Migration failure aborts restore (no WARNING+continue).
@@ -193,8 +193,8 @@ validate_restored_database() {
     13) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks" ;;
     15) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities" ;;
     17) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations" ;;
-    18|19|20|21|24|26|27|28|29) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
-    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29-table schema, found $TABLE_COUNT" ;;
+    18|19|20|21|24|26|27|28|29|30) EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_chunks download_capabilities storage_locations upload_workspaces ssd_finalization_operations ssd_finalization_chunks public_share_operations archive_download_capabilities file_copy_admission file_copy_operations user_deletion_operations" ;;
+    *) die "Database validation failed: expected a known 7/8/9/10/11/13/15/17/18/19/20/21/24/26/27/28/29/30-table schema, found $TABLE_COUNT" ;;
   esac
   if [ "$TABLE_COUNT" -ge 19 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES viewer_capabilities"
@@ -217,8 +217,11 @@ validate_restored_database() {
   if [ "$TABLE_COUNT" -ge 28 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES upload_admission_settings"
   fi
-  if [ "$TABLE_COUNT" = 29 ]; then
+  if [ "$TABLE_COUNT" -ge 29 ]; then
     EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES user_favorites"
+  fi
+  if [ "$TABLE_COUNT" = 30 ]; then
+    EXPECTED_TABLE_NAMES="$EXPECTED_TABLE_NAMES nfs_append_operations"
   fi
   for t in $EXPECTED_TABLE_NAMES; do
     EXISTS=$(validation_psql -tAc \
@@ -370,11 +373,13 @@ except (ValueError, TypeError):
 1792833200000:ActiveSessionManagement1792833200000"
         local EXPECTED_FAVORITES_MIGRATIONS="$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS
 1792833300000:CreateUserFavorites1792833300000"
+        local EXPECTED_NFS_APPEND_MIGRATIONS="$EXPECTED_FAVORITES_MIGRATIONS
+1792833400000:CreateNfsAppendOperations1792833400000"
         local WITH_UPLOAD_ADMISSION=false
-        if [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_UPLOAD_ADMISSION_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; then
           WITH_UPLOAD_ADMISSION=true
         fi
-        if [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_NATIVE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; then
           local NATIVE_CATALOG
           NATIVE_CATALOG=$(validation_psql -qAt -c "$(cat <<'NATIVE_SQL'
 /* Exact native download continuation catalog */
@@ -397,7 +402,7 @@ NATIVE_SQL
           )") || die "Native download continuation catalog check failed"
           [ "$NATIVE_CATALOG" = t ] || die "Native download catalog differs or transient grants were restored"
         fi
-        if [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; then
           local SESSION_CATALOG
           SESSION_CATALOG=$(validation_psql -qAt -c "$(cat <<'SESSION_SQL'
 /* Exact active session management catalog */
@@ -418,7 +423,7 @@ SESSION_SQL
           )") || die "Active session management catalog check failed"
           [ "$SESSION_CATALOG" = t ] || die "Active session management catalog differs from confirmed schema"
         fi
-        if [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ]; then
+        if [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; then
           local FAVORITES_CATALOG
           FAVORITES_CATALOG=$(validation_psql -qAt -c "$(cat <<'FAVORITES_SQL'
 /* Exact user favorites catalog */
@@ -438,7 +443,34 @@ FAVORITES_SQL
           )") || die "Favorites catalog check failed"
           [ "$FAVORITES_CATALOG" = "758e7c3f76c05f5de3a1c8756e6696e7360950ee8ee88d46210167228ba0f590" ] || die "Favorites catalog differs from confirmed schema"
         fi
-        if { [ "$TABLE_COUNT" = 29 ] && [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ]; } || {
+        if [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; then
+          local NFS_APPEND_CATALOG
+          NFS_APPEND_CATALOG=$(validation_psql -qAt -c "$(cat <<'NFS_APPEND_SQL'
+/* Exact NFS append operation catalog */
+SET search_path=pg_catalog;
+WITH t AS (
+  SELECT c.oid,c.relname,c.relkind,c.relpersistence,c.relispartition,c.relrowsecurity,c.relforcerowsecurity
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='nfs_append_operations'
+), inventory AS (
+ SELECT jsonb_build_array('table',relname,relkind,relpersistence,relispartition,relrowsecurity,relforcerowsecurity)::text AS line FROM t
+ UNION ALL SELECT jsonb_build_array('column',a.attnum,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid,false))::text
+ FROM t JOIN pg_attribute a ON a.attrelid=t.oid LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attnum>0 AND NOT a.attisdropped
+ UNION ALL SELECT jsonb_build_array('constraint',conname,pg_get_constraintdef(k.oid,false),convalidated,condeferrable,condeferred,connoinherit)::text FROM t JOIN pg_constraint k ON k.conrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('index',pg_get_indexdef(i.indexrelid,0,false),i.indisvalid,i.indisready,i.indislive)::text FROM t JOIN pg_index i ON i.indrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('trigger',g.tgname,pg_get_triggerdef(g.oid,false),g.tgenabled)::text FROM t JOIN pg_trigger g ON g.tgrelid=t.oid WHERE NOT g.tgisinternal
+ UNION ALL SELECT jsonb_build_array('policy',p.polname,p.polcmd,p.polpermissive,p.polroles,pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))::text FROM t JOIN pg_policy p ON p.polrelid=t.oid
+ UNION ALL SELECT jsonb_build_array('rule',r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))::text FROM t JOIN pg_rewrite r ON r.ev_class=t.oid
+ UNION ALL SELECT jsonb_build_array('inheritance',i.inhseqno)::text FROM t JOIN pg_inherits i ON i.inhrelid=t.oid OR i.inhparent=t.oid
+)
+SELECT CASE WHEN (SELECT count(*) FROM t)=1 THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'UTF8')),'hex') ELSE 'incomplete' END FROM inventory;
+NFS_APPEND_SQL
+          )") || die "NFS append catalog check failed"
+          [ "$NFS_APPEND_CATALOG" = "06098d614802f1690eeca6a1f554ffd19947c2249bfee730cae1f22b037c2514" ] || die "NFS append catalog differs from confirmed schema"
+        fi
+        if { [ "$TABLE_COUNT" = 30 ] && [ "$MIGRATIONS" = "$EXPECTED_NFS_APPEND_MIGRATIONS" ]; } || {
+          [ "$TABLE_COUNT" = 29 ] && [ "${1:-historical}" != current ] &&
+            [ "$MIGRATIONS" = "$EXPECTED_FAVORITES_MIGRATIONS" ];
+        } || {
           [ "$TABLE_COUNT" = 28 ] && [ "${1:-historical}" != current ] &&
             [ "$MIGRATIONS" = "$EXPECTED_ACTIVE_SESSIONS_MIGRATIONS" ];
         } || {
@@ -1075,7 +1107,7 @@ PREVIEW_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$TABLE_COUNT" = 29 ] || die "Migration compatibility failed: expected current 29-table schema"
+    [ "$TABLE_COUNT" = 30 ] || die "Migration compatibility failed: expected current 30-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \

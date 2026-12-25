@@ -36,6 +36,7 @@ import {
   NfsLibraryRegistry,
   NfsLibraryScan,
   isNfsSourceIdentity,
+  isNfsAppendSourceIdentity,
   assertNfsActor,
   readNfsGeneration,
   readNfsBinding,
@@ -44,9 +45,16 @@ import {
   nfsBindingVersion,
   nfsIo,
   type NfsNodeBinding,
+  type AppendVisibilityCut,
   type NfsLibraryGeneration,
 } from "./nfs/nfs-library-adapter";
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
+import { AppendOperationRepository } from "./nfs-append/nfs-append-operations";
+import { NfsAppendCatalogue } from "./nfs-append/nfs-append-catalogue";
+import { assertActiveNfsAppendGeneration } from "./nfs-append/nfs-append-generation-registry";
+import { openWriterChannel } from "./nfs-append/nfs-append-writer-client";
+import type { NfsAppendSource } from "./nfs-append/nfs-append-profile";
+import type { LibrarySnapshotStore } from "./library-index";
 import {
   SqlLibrarySnapshotStore,
   libraryPathKey,
@@ -178,6 +186,7 @@ export class ExternalLibrariesService {
   private readonly scanning = new Set<string>();
   private readonly nfsRegistry: NfsLibraryRegistry;
   private readonly writeKeys: ReadonlySet<string>;
+  private readonly appendCatalogue?: NfsAppendCatalogue;
 
   constructor(
     private readonly db: DataSource,
@@ -189,7 +198,16 @@ export class ExternalLibrariesService {
     this.nfsRegistry = new NfsLibraryRegistry(
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES"),
       new Set(this.sources.keys()),
+      undefined,
+      config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES"),
+      new AppendOperationRepository(this.db),
     );
+    // Dormant until the signed v3 deployment explicitly enables owner
+    // writes. The v3 reader, all v2 and local routes remain unchanged.
+    if (
+      config.get("HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED") === "1"
+    )
+      this.appendCatalogue = new NfsAppendCatalogue(this.db, this.nfsRegistry);
     this.writeKeys = parseWriterKeys(
       config.get("HOMECLOUD_EXTERNAL_LIBRARY_WRITERS"),
     );
@@ -214,14 +232,15 @@ export class ExternalLibrariesService {
     id: string,
     key: string,
     kind?: "file" | "folder",
+    cuts?: Map<string, AppendVisibilityCut>,
   ) {
-    return readNfsBinding(
-      manager,
-      this.nfsRegistry,
-      await readNfsGeneration(manager, id),
-      key,
-      kind,
-    );
+    const library = await readNfsGeneration(manager, id);
+    let cut = cuts?.get(library.source_identity);
+    if (cuts && !cut && isNfsAppendSourceIdentity(library.source_identity)) {
+      cut = await this.nfsRegistry.visibility(library.source_identity, manager);
+      if (cut) cuts.set(library.source_identity, cut);
+    }
+    return readNfsBinding(manager, this.nfsRegistry, library, key, kind, cut);
   }
 
   verifyNfs(binding: NfsNodeBinding, signal?: AbortSignal) {
@@ -269,9 +288,65 @@ export class ExternalLibrariesService {
       await assertNfsActor(manager, actor);
       await this.assertNfsGeneration(manager, binding.library);
       await this.assertNfsFavorite(manager, actor, binding, favoriteVersion);
+      await this.nfsRegistry.assertVisible(manager, binding);
     });
   }
 
+  async resolveAppendUploadTarget(actor: UserInfo, id: string, key: string) {
+    if (!this.appendCatalogue) throw new NotFoundException();
+    return this.appendCatalogue.resolve(actor, id, key);
+  }
+  async resolveAppendCancellationTarget(
+    actor: UserInfo,
+    id: string,
+    key: string,
+  ) {
+    if (!this.appendCatalogue) throw new NotFoundException();
+    return this.appendCatalogue.cancellationTarget(actor, id, key);
+  }
+  async knownAppendName(
+    actor: UserInfo,
+    id: string,
+    key: string,
+    p: NfsAppendSource,
+    name: string,
+  ) {
+    if (!this.appendCatalogue) throw new NotFoundException();
+    return this.appendCatalogue.knownExisting(actor, id, key, p, name);
+  }
+  async assertAppendWriterReady(
+    actor: UserInfo,
+    p: NfsAppendSource,
+    operationId: string,
+  ) {
+    if (
+      !this.appendCatalogue ||
+      this.nfsRegistry.registered(p.identity)?.source.version !== 3
+    )
+      throw new NotFoundException();
+    const ch = await openWriterChannel(p, {
+      operationId,
+      ownerId: String(actor.userId),
+      sourceIdentity: p.identity,
+      action: "stage",
+    });
+    try {
+      await assertActiveNfsAppendGeneration(p, ch.generationId);
+    } finally {
+      ch.close();
+    }
+  }
+  async refreshAfterNfsAppend(
+    actor: UserInfo,
+    id: string,
+    key: string,
+    operationId: string,
+  ) {
+    return (
+      this.appendCatalogue?.refreshAfterDone(actor, id, key, operationId) ??
+      false
+    );
+  }
   async isNfsLibrary(id: string) {
     requireLibraryId(id);
     const [row] = await this.db.query<{ source_identity: string }[]>(
@@ -466,6 +541,12 @@ export class ExternalLibrariesService {
               ? view.entries.filter((e) => e.kind === "folder").map((e) => e.id)
               : [parent];
           const bindings: NfsNodeBinding[] = [];
+          const cut = isNfsAppendSourceIdentity(baseline.source_identity)
+            ? await this.nfsRegistry.visibility(
+                baseline.source_identity,
+                manager,
+              )
+            : undefined;
           for (const key of keys)
             bindings.push(
               await readNfsBinding(
@@ -474,6 +555,7 @@ export class ExternalLibrariesService {
                 baseline,
                 key,
                 "folder",
+                cut,
               ),
             );
           return { view, baseline, bindings };
@@ -486,16 +568,74 @@ export class ExternalLibrariesService {
       if (!bindings.length)
         await this.probeNfs(baseline.source_identity, signal);
       for (const binding of bindings) await this.verifyNfs(binding, signal);
-      await this.db.transaction(async (manager) => {
-        await assertNfsActor(manager, actor);
-        await this.assertNfsGeneration(manager, baseline);
-      });
+      const currentView = await this.db.transaction(
+        isNfsAppendSourceIdentity(baseline.source_identity)
+          ? "REPEATABLE READ"
+          : "READ COMMITTED",
+        async (manager) => {
+          await assertNfsActor(manager, actor);
+          await this.assertNfsGeneration(manager, baseline);
+          if (!isNfsAppendSourceIdentity(baseline.source_identity)) return view;
+          // The catalogue is only a cache: after descriptor proof use a single
+          // new ACL/generation/pending cut before publishing any indexed names.
+          const cut = await this.nfsRegistry.visibility(
+            baseline.source_identity,
+            manager,
+          );
+          for (const binding of bindings)
+            await this.nfsRegistry.assertVisible(manager, binding, cut);
+          const fresh = await readNavigationSnapshot(
+            manager,
+            id,
+            String(actor.userId),
+            parent,
+            offset,
+          );
+          if (!fresh) throw new NotFoundException();
+          const entries: (typeof fresh.entries)[number][] = [];
+          for (const entry of fresh.entries) {
+            try {
+              await readNfsBinding(
+                manager,
+                this.nfsRegistry,
+                baseline,
+                entry.id,
+                entry.kind,
+                cut,
+              );
+              entries.push(entry);
+            } catch (error) {
+              if (!(error instanceof NotFoundException)) throw error;
+            }
+          }
+          // Only bindings actually verified in this request may advertise
+          // append permission. A child indexed under a viewed root must be
+          // opened before its target capability is shown.
+          const allowed = new Set<string>();
+          if (this.appendCatalogue)
+            for (const binding of bindings)
+              if (await this.appendCatalogue.canAppend(manager, actor, binding))
+                allowed.add(binding.key);
+          // Keep the underlying page cursor, even when protected items are omitted.
+          return {
+            ...fresh,
+            ...(parent !== null && allowed.has(parent)
+              ? { canAppend: true }
+              : {}),
+            entries: entries.map((e) =>
+              e.kind === "folder" && allowed.has(e.id)
+                ? { ...e, canAppend: true }
+                : e,
+            ),
+          };
+        },
+      );
       return {
-        ...view,
+        ...currentView,
         readOnly: true,
         canUpload: false,
         canPublish: false,
-        entries: view.entries.map((entry) =>
+        entries: currentView.entries.map((entry) =>
           entry.kind === "folder"
             ? { ...entry, canUpload: false, canPublish: false }
             : entry,
@@ -626,18 +766,33 @@ export class ExternalLibrariesService {
         );
       }
       const signal = AbortSignal.timeout(120_000);
-      const store = new SqlLibrarySnapshotStore(
-        this.db,
-        row,
-        nfs && actor
-          ? (manager) => assertNfsActor(manager, actor, true)
-          : undefined,
-      );
+      const append = isNfsAppendSourceIdentity(row.source_identity);
+      const store: LibrarySnapshotStore = {
+        publish: (libraryId, snapshot) =>
+          new SqlLibrarySnapshotStore(
+            this.db,
+            row,
+            nfs && actor
+              ? async (manager) => {
+                  await assertNfsActor(manager, actor, true);
+                  if (append)
+                    await this.nfsRegistry.assertSnapshotVisible(
+                      manager,
+                      row.source_identity,
+                      snapshot.entries,
+                    );
+                }
+              : undefined,
+          ).publish(libraryId, snapshot),
+      };
       const scan = nfs
         ? new NfsLibraryScan(
             row.source_identity,
             this.nfsRegistry.client(row.source_identity),
             signal,
+            append
+              ? { registry: this.nfsRegistry, manager: this.db.manager }
+              : undefined,
           )
         : DescriptorLibraryScan.fromSource(
             row.source_identity,
@@ -697,13 +852,72 @@ export class ExternalLibrariesService {
       ORDER BY d.path,d.path_key LIMIT 101 OFFSET $3`,
       [id, libraryPathKey([]), offset],
     );
-    if (nfs)
-      await this.db.transaction(async (manager) => {
-        await assertNfsActor(manager, actor, true);
-        await this.assertNfsGeneration(manager, library);
-      });
+    const entries = nfs
+      ? await this.db.transaction(
+          isNfsAppendSourceIdentity(library.source_identity)
+            ? "REPEATABLE READ"
+            : "READ COMMITTED",
+          async (manager) => {
+            await assertNfsActor(manager, actor, true);
+            await this.assertNfsGeneration(manager, library);
+            if (!isNfsAppendSourceIdentity(library.source_identity))
+              return folders.slice(0, 100);
+            const cut = await this.nfsRegistry.visibility(
+              library.source_identity,
+              manager,
+            );
+            const visible: typeof folders = [];
+            for (const folder of folders.slice(0, 100)) {
+              try {
+                const binding = await readNfsBinding(
+                  manager,
+                  this.nfsRegistry,
+                  library,
+                  folder.id,
+                  "folder",
+                  cut,
+                );
+                if (binding.identity === folder.identity) visible.push(folder);
+              } catch (error) {
+                if (!(error instanceof NotFoundException)) throw error;
+              }
+            }
+            return visible;
+          },
+        )
+      : folders.slice(0, 100);
+    let appendTarget: string | undefined;
+    if (
+      this.appendCatalogue &&
+      isNfsAppendSourceIdentity(library.source_identity)
+    ) {
+      const bound = await this.db.transaction(
+        "REPEATABLE READ",
+        async (manager) => {
+          await assertNfsActor(manager, actor, true);
+          await this.assertNfsGeneration(manager, library);
+          const profile = this.nfsRegistry.source(library.source_identity);
+          if (profile.version !== 3) return undefined;
+          const key = libraryPathKey([profile.uploadDirectory]);
+          if (!entries.some((e) => e.id === key)) return undefined;
+          const b = await this.nfsBinding(manager, id, key, "folder");
+          return this.appendCatalogue?.signedTarget(b) ? b : undefined;
+        },
+      );
+      if (bound) {
+        await this.verifyNfs(bound);
+        await this.db.transaction(async (manager) => {
+          await assertNfsActor(manager, actor, true);
+          await this.assertNfsGeneration(manager, bound.library);
+          await this.nfsRegistry.assertVisible(manager, bound);
+        });
+        appendTarget = bound.key;
+      }
+    }
     return {
-      entries: folders.slice(0, 100),
+      entries: entries.map((e) =>
+        e.id === appendTarget ? { ...e, appendTarget: true } : e,
+      ),
       nextOffset: folders.length > 100 ? offset + 100 : null,
     };
   }
@@ -721,7 +935,10 @@ export class ExternalLibrariesService {
     const data = parseFolderPolicy(input);
     let nfsBinding: NfsNodeBinding | undefined;
     if (await this.isNfsLibrary(id)) {
-      if (data.uploadUsers !== null || data.publishUsers !== null)
+      if (
+        data.publishUsers !== null ||
+        (data.uploadUsers !== null && !this.appendCatalogue)
+      )
         throw new BadRequestException("NFS library is read-only");
       nfsBinding = await this.db.transaction(
         "REPEATABLE READ",
@@ -730,6 +947,11 @@ export class ExternalLibrariesService {
           const binding = await this.nfsBinding(manager, id, folder, "folder");
           if (binding.identity !== data.expectedIdentity)
             throw new ConflictException("Folder changed; reload its settings");
+          if (
+            data.uploadUsers !== null &&
+            !this.appendCatalogue?.signedTarget(binding)
+          )
+            throw new BadRequestException("NFS library is read-only");
           return binding;
         },
       );
@@ -745,6 +967,12 @@ export class ExternalLibrariesService {
       if (isNfsSourceIdentity(library.source_identity)) {
         if (!nfsBinding || !sameNfsGeneration(library, nfsBinding.library))
           throw new ConflictException("Folder changed; reload its settings");
+        await this.nfsRegistry.assertVisible(manager, nfsBinding);
+        if (
+          data.uploadUsers !== null &&
+          !this.appendCatalogue?.signedTarget(nfsBinding)
+        )
+          throw new BadRequestException("NFS library is read-only");
       } else {
         if (nfsBinding)
           throw new ConflictException("Folder changed; reload its settings");

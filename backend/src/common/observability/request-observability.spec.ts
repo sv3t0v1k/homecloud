@@ -1,5 +1,5 @@
 import express from "express";
-import { ArgumentsHost, ServiceUnavailableException } from "@nestjs/common";
+import { ArgumentsHost, HttpException, ServiceUnavailableException } from "@nestjs/common";
 import { HttpExceptionFilter } from "../errors/http-exception.filter";
 import request from "supertest";
 import { requestContext, resolveRequestId } from "./request-context";
@@ -167,6 +167,24 @@ describe("request observability", () => {
     }
     expect(json.mock.calls[0][0]).toMatchObject({ code: "SSD_FINALIZATION_BUSY", statusCode: 503 });
     expect(json.mock.calls[1][0]).not.toHaveProperty("code");
+    expect(JSON.stringify(json.mock.calls)).not.toContain("private-token");
+  });
+  it("preserves exact public NFS owner contention/name codes only for the corresponding status", () => {
+    const json = jest.fn();
+    const host = {switchToHttp: () => ({
+      getResponse: () => ({status: () => ({json})}),
+      getRequest: () => ({path: "/api/v1/external-libraries/id/folders/key/nfs-append"}),
+    })} as unknown as ArgumentsHost;
+    for (const [status, code, allowed] of [
+      [409, "NFS_APPEND_NAME_EXISTS", true], [429, "NFS_APPEND_BUSY", true],
+      [429, "NFS_APPEND_NAME_EXISTS", false], [409, "NFS_APPEND_BUSY", false],
+      [429, "PRIVATE_FAILURE", false],
+    ] as const) {
+      new HttpExceptionFilter().catch(new HttpException({code, message:"Unavailable", internal:"private-token"}, status), host);
+      const value=json.mock.calls.at(-1)?.[0];
+      expect(value).toMatchObject({statusCode:status});
+      expect(value.code).toBe(allowed ? code : undefined);
+    }
     expect(JSON.stringify(json.mock.calls)).not.toContain("private-token");
   });
   it("exposes only allowlisted startup diagnostics", () => {

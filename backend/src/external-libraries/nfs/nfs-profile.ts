@@ -234,13 +234,10 @@ export function canonicalNfsParts(input: unknown): string[] {
   }
   return parts;
 }
-export function deriveNfsNodeIdentity(
-  source: string,
+export function nfsNodeMetadataSuffix(
   metadata: NfsNodeMetadata,
-): string {
+): readonly (string | number)[] {
   if (
-    typeof source !== "string" ||
-    !sourceId.test(source) ||
     typeof metadata !== "object" ||
     metadata === null ||
     !sha256.test(metadata.handleSha256) ||
@@ -258,16 +255,23 @@ export function deriveNfsNodeIdentity(
       : metadata.type !== "directory" || (metadata.mode & 0xf000) !== 0x4000)
   )
     throw new Error("Invalid NFS identity");
-  const suffix =
-    metadata.type === "directory"
-      ? []
-      : [
-          metadata.size,
-          metadata.mtime,
-          metadata.ctime,
-          metadata.mode,
-          metadata.nlink,
-        ];
+  return metadata.type === "directory"
+    ? []
+    : [
+        metadata.size,
+        metadata.mtime,
+        metadata.ctime,
+        metadata.mode,
+        metadata.nlink,
+      ];
+}
+export function deriveNfsNodeIdentity(
+  source: string,
+  metadata: NfsNodeMetadata,
+): string {
+  if (typeof source !== "string" || !sourceId.test(source))
+    throw new Error("Invalid NFS identity");
+  const suffix = nfsNodeMetadataSuffix(metadata);
   return `nfs-node-v1:${digest(["nfs-node-v1", source, metadata.type, metadata.handleSha256, ...suffix])}`;
 }
 

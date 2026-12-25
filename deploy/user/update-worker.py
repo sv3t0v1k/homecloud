@@ -545,17 +545,19 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation(*, allow_nfs_activation=False, site_edge_receipt=None):
+def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, site_edge_receipt=None):
     """Reject unfinished maintenance while holding both locks.
 
     Specialized recovery may bypass only its own exact intent; never both.
     All existing operations use the default and remain fenced.
     """
-    require(not (allow_nfs_activation and site_edge_receipt is not None),
+    require(sum((bool(allow_nfs_activation),bool(allow_append_activation),site_edge_receipt is not None))<=1,
             'maintenance recovery cannot bypass two operation intents')
     require(allow_nfs_activation or not _nfs_profile_present(
         CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
         'unfinished NFS activation requires exact signed replay')
+    require(allow_append_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'unfinished NFS append activation requires the signed v3 coordinator')
     root = CONFIG_PATH.parent / 'maintenance'
 
     verify_deployment_parents(root)
@@ -1504,6 +1506,16 @@ EXTERNAL_NFS_PENDING_NAME = 'external-libraries-nfs.pending.json'
 EXTERNAL_NFS_ACTIVATION_NAME = 'external-libraries-nfs.activation.json'
 EXTERNAL_NFS_PROBE_LOCK = 'external-nfs-probe.lock'
 EXTERNAL_NFS_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
+# Draft v3 host planner cannot be activated by old v2 maintenance/restore
+# paths; the complete signed drain+writer compatibility gate must opt in.
+EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = 'external-nfs-appendonly-v3'
+EXTERNAL_NFS_APPEND_PROFILE_NAME = 'external-libraries-nfs-append.json'
+EXTERNAL_NFS_APPEND_PENDING_NAME = 'external-libraries-nfs-append.pending.json'
+EXTERNAL_NFS_APPEND_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
+# Runtime is opt-in via the exact root-owned v3 approval and signed lifecycle.
+# Without that profile ordinary local/v2 plans never acquire a writer role.
+NFS_APPEND_RUNTIME_ENABLED = True
+EXTERNAL_NFS_APPEND_ACTIVATION_NAME = 'external-libraries-nfs-append.activation.json'
 
 
 def _nfs_profile_present(path):
@@ -1515,10 +1527,22 @@ def _nfs_profile_present(path):
         return False
 
 
-def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False):
+def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False, append_qualification=None, append_enrollment=False):
     """Use only the exact root-managed fragment produced by signed preflight."""
     root = CONFIG_PATH.parent
-    require(not (enrollment and nfs_enrollment), 'ambiguous external enrollment')
+    if append_qualification is None:append_qualification=NFS_APPEND_RUNTIME_ENABLED
+    require(all(type(flag) is bool for flag in (enrollment,nfs_enrollment,append_qualification,append_enrollment))
+            and (not append_enrollment or append_qualification)
+            and sum((enrollment,nfs_enrollment,append_enrollment)) <= 1,
+            'ambiguous external enrollment')
+    append_profile = root / (EXTERNAL_NFS_APPEND_PENDING_NAME if append_enrollment else EXTERNAL_NFS_APPEND_PROFILE_NAME)
+    append_present = _nfs_profile_present(append_profile)
+    require(append_qualification or (not append_present and not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME)),
+            'NFS append requires complete signed writer and reference-only drain qualification')
+    require(append_enrollment or not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'unfinished NFS append activation requires exact signed replay')
+    require(not append_enrollment or append_present, 'NFS append pending approval missing')
+    require(not append_present or not (enrollment or nfs_enrollment), 'existing NFS append authority cannot be changed by earlier enrollment')
     profile = root / (EXTERNAL_PENDING_NAME if enrollment else EXTERNAL_PROFILE_NAME)
     nfs_profile = root / (EXTERNAL_NFS_PENDING_NAME if nfs_enrollment else EXTERNAL_NFS_PROFILE_NAME)
     overlay = root / EXTERNAL_OVERLAY_NAME
@@ -1528,7 +1552,7 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
     has_nfs = _nfs_profile_present(nfs_profile)
     require(not nfs_enrollment or has_nfs, 'NFS pending approval missing')
     require(not (enrollment and has_nfs), 'local enrollment cannot change active NFS approval')
-    if not has_local and not has_nfs:
+    if not has_local and not has_nfs and not append_present:
         require(enrollment or not os.path.lexists(overlay), 'external library profile missing')
         return None
     configured_channel(config)
@@ -1539,13 +1563,20 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
             verify_deployment_parents(profile)
         if has_nfs:
             verify_deployment_parents(nfs_profile)
+        if append_present:
+            verify_deployment_parents(append_profile)
         verify_deployment_directory(root, evidence=True)
         if verified_lock is None:
             verified_lock, _ = verify_local_deployment(config, Deps(), load_public_key())
         require_clean_ssd_baseline(config, verified_lock)
         preflight = load_signed_module(config, verified_lock, 'preflight.py',
                                        directory='deploy/linux')
-        if has_nfs:
+        if append_present:
+            require(preflight.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL') == EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,
+                    'signed generation lacks NFS append profile support')
+            qualify=preflight.get('qualify_external_append_sources')
+            require(callable(qualify), 'signed generation lacks paired NFS append qualification')
+        elif has_nfs:
             require(preflight.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
                     'signed generation lacks NFS read-only profile support')
             qualify = preflight.get('qualify_external_sources')
@@ -1567,25 +1598,34 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
                     protected.append(Path(entry[field]))
         approval = read_upload_config_bytes(profile, 0o600, 16384) if has_local else None
         nfs_approval = read_upload_config_bytes(nfs_profile, 0o600, 16384) if has_nfs else None
-        planned = (qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
+        append_approval=read_upload_config_bytes(append_profile,0o600,16384) if append_present else None
+        planned = (qualify(profile,nfs_profile,append_profile,protected_paths=protected,enrollment=append_enrollment)
+                   if append_present else qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
                    if has_nfs else qualify(profile, protected_paths=protected))
         require(type(planned) is dict and set(planned) == {'services'}
-                and type(planned['services']) is dict and set(planned['services']) == {'backend'}
+                and type(planned['services']) is dict and set(planned['services']) == ({'backend','nfs-append-writer'} if append_present else {'backend'})
                 and type(planned['services']['backend']) is dict,
                 'invalid signed external library plan')
         wanted = (canonical(planned) + '\n').encode('ascii')
         require(len(wanted) <= 32768, 'external library overlay too large')
-        if not enrollment and not nfs_enrollment:
+        if not enrollment and not nfs_enrollment and not append_enrollment:
             require(read_upload_config_bytes(overlay, 0o600, 32768) == wanted,
                     'external library overlay does not match the current approved mount')
         require(read_upload_lifecycle_inventory()[2] == raw
                 and (read_upload_config_bytes(profile, 0o600, 16384) == approval if has_local
                      else not os.path.lexists(profile))
                 and (read_upload_config_bytes(nfs_profile, 0o600, 16384) == nfs_approval if has_nfs
-                     else not _nfs_profile_present(nfs_profile)),
+                     else not _nfs_profile_present(nfs_profile))
+                and (read_upload_config_bytes(append_profile,0o600,16384)==append_approval if append_present else not _nfs_profile_present(append_profile)),
                 'protected disks or approval changed during external library qualification')
         overlay_sha256 = hashlib.sha256(wanted).hexdigest()
-        if has_nfs:
+        if append_present:
+            authority={'format':'external-libraries-parity-v3',
+                       'local_profile_sha256':hashlib.sha256(approval).hexdigest() if has_local else None,
+                       'nfs_profile_sha256':hashlib.sha256(nfs_approval).hexdigest() if has_nfs else None,
+                       'nfs_append_profile_sha256':hashlib.sha256(append_approval).hexdigest(),
+                       'overlay_sha256':overlay_sha256}
+        elif has_nfs:
             authority = {'format': 'external-libraries-parity-v2',
                          'local_profile_sha256': hashlib.sha256(approval).hexdigest() if has_local else None,
                          'nfs_profile_sha256': hashlib.sha256(nfs_approval).hexdigest(),
@@ -1596,27 +1636,340 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False, 
         return {'path': str(overlay), 'sha256': overlay_sha256,
                 'authority_sha256': hashlib.sha256(canonical(authority).encode('ascii')).hexdigest(),
                 'backend': planned['services']['backend'], 'payload': wanted,
-                'ssd': ssd}
+                'ssd': ssd, **({'append_writer':planned['services']['nfs-append-writer']} if append_present else {})}
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         raise Refusal('external library profile or mounts unavailable') from error
+
+
+# Durable root generation authority. Stored inside the existing persistent,
+# read-only backend maintenance bind; service UID has no write access.
+_APPEND_UUID=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}')
+_APPEND_SOURCE=re.compile(r'nfs-append-v1:[0-9a-f]{64}')
+_APPEND_GENERATION_FORMAT='homecloud-nfs-append-generation-v1'
+_APPEND_ROLE='nfs-append-writer'
+_APPEND_IPC=Path('/run/homecloud-nfs-append/transport')
+
+_APPEND_TMPFILES=Path('/etc/tmpfiles.d/homecloud-nfs-append.conf')
+_APPEND_TMPFILES_BODY=(b'd /run/homecloud-nfs-append 0755 root root -\n'
+                      b'd /run/homecloud-nfs-append/transport 0700 1001 65533 -\n')
+
+def require_append_tmpfiles():
+    # Explicit root-managed boot prerequisite. Do not repair or adopt a
+    # foreign /run directory, create a systemd unit or mount a NAS silently.
+    verify_deployment_parents(_APPEND_TMPFILES)
+    require(read_upload_config_bytes(_APPEND_TMPFILES,0o644,4096)==_APPEND_TMPFILES_BODY,
+            'install the exact NFS append local IPC boot recipe before activation')
+
+def validate_append_generation_receipt(value):
+    require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerId','bootId','authoritySha256','phase','startedAt','cgroup'},
+            'invalid NFS append generation receipt')
+    require(value['format']==_APPEND_GENERATION_FORMAT and value['phase'] in ('active','retired')
+            and all(type(value[k]) is str and _APPEND_UUID.fullmatch(value[k]) for k in ('generationId','bootId'))
+            and all(type(value[k]) is str and HASH.fullmatch(value[k]) for k in ('containerId','authoritySha256'))
+            and type(value['sourceIdentity']) is str and _APPEND_SOURCE.fullmatch(value['sourceIdentity'])
+            and type(value['startedAt']) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z',value['startedAt'])
+            and not value['startedAt'].startswith('0001-')
+            and value['cgroup'] in ('/system.slice/docker-'+value['containerId']+'.scope','/docker/'+value['containerId']),
+            'invalid NFS append generation identity')
+    return dict(value)
+
+def append_retirement_decision(receipt,*,boot,removed,cgroup_absent):
+    receipt=validate_append_generation_receipt(receipt)
+    require(receipt['phase']=='active' and type(boot) is str and _APPEND_UUID.fullmatch(boot)
+            and type(removed) is bool and type(cgroup_absent) is bool
+            and (receipt['bootId']!=boot or (removed and cgroup_absent)),
+            'NFS append generation retirement not proved')
+    return dict(receipt,phase='retired')
+
+def append_ledger_directory(*,create=False):
+    root=CONFIG_PATH.parent/'maintenance';verify_deployment_parents(root)
+    initial=root.lstat();require(stat.S_ISDIR(initial.st_mode) and (initial.st_uid,initial.st_gid,stat.S_IMODE(initial.st_mode))==(ROOT_UID,ROOT_GID,0o711),
+            'invalid NFS append root authority directory')
+    directory=root/'nfs-append-generations'
+    if create and not _nfs_profile_present(directory):
+        directory.mkdir(mode=0o755);os.chmod(directory,0o755);fsync_dir(root)
+    verify_deployment_directory(directory)
+    info=directory.lstat();require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(ROOT_UID,ROOT_GID,0o755)
+            and os.path.samestat(initial,root.lstat()), 'invalid NFS append ledger authority')
+    return directory
+
+def append_ledger_read(directory,name):
+    require(name=='active.json' or re.fullmatch(r'retired-[0-9a-f-]{36}\.json',name),'invalid NFS append ledger key')
+    path=directory/name
+    if not _nfs_profile_present(path):return None
+    raw=read_upload_config_bytes(path,0o644,4096)
+    value=validate_append_generation_receipt(json.loads(raw,object_pairs_hook=unique_upload_json))
+    require(raw==(canonical(value)+'\n').encode('ascii') and (name=='active.json' and value['phase']=='active' or
+            name=='retired-'+value['generationId']+'.json' and value['phase']=='retired'),'invalid NFS append ledger content')
+    return value
+
+def append_ledger_publish_retired(directory,active,*,boot,removed,cgroup_absent):
+    require(append_ledger_read(directory,'active.json')==active,'NFS append active receipt changed')
+    retired=append_retirement_decision(active,boot=boot,removed=removed,cgroup_absent=cgroup_absent)
+    name='retired-'+retired['generationId']+'.json'
+    existing=append_ledger_read(directory,name)
+    if existing is None:write_private_file(directory/name,(canonical(retired)+'\n').encode('ascii'),mode=0o644,gid=ROOT_GID)
+    else:require(existing==retired,'NFS append retired receipt changed')
+    require(append_ledger_read(directory,name)==retired and append_ledger_read(directory,'active.json')==active,
+            'NFS append retirement publication changed')
+    (directory/'active.json').unlink();fsync_dir(directory)
+    return retired
+
+def append_boot_id():
+    boot=Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    require(_APPEND_UUID.fullmatch(boot),'invalid NFS append boot identity');return boot
+
+def append_host_cgroup(pid,container):
+    require(type(pid) is int and pid>0 and type(container) is str and HASH.fullmatch(container),'invalid NFS append container process')
+    path=Path('/proc')/str(pid)/'cgroup'
+    raw=path.read_text(encoding='ascii');matches=re.fullmatch(r'0::([^\n]+)\n',raw)
+    expected=('/system.slice/docker-'+container+'.scope','/docker/'+container)
+    require(matches and matches[1] in expected,'NFS append cgroup not exclusively owned')
+    group=Path('/sys/fs/cgroup')/matches[1].lstrip('/')
+    require(group.is_dir() and str(pid) in (group/'cgroup.procs').read_text(encoding='ascii').split(),
+            'NFS append cgroup process unavailable')
+    return matches[1]
+
+def append_ipc_snapshot():
+    # Never traverse the export. Walk the fixed local IPC path one component at
+    # a time, before accessing service-owned entries. Host signed preflight
+    # also proves IPC local FS type and excludes path aliases.
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    fd=os.open('/',flags)
+    try:
+        for part in _APPEND_IPC.parts[1:]:
+            info=os.fstat(fd);require(info.st_uid==ROOT_UID and not info.st_mode&0o022,'unsafe NFS append IPC parent')
+            child=os.open(part,flags,dir_fd=fd);os.close(fd);fd=child
+        info=os.fstat(fd);require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(1001,65533,0o700),'invalid NFS append IPC directory')
+        visible=os.stat(_APPEND_IPC,follow_symlinks=False);require(os.path.samestat(info,visible),'NFS append IPC moved')
+        before=os.stat('generation.json',dir_fd=fd,follow_symlinks=False)
+        permit=lambda v: stat.S_ISREG(v.st_mode) and (v.st_uid,v.st_gid,stat.S_IMODE(v.st_mode),v.st_nlink)==(1001,65533,0o600,1) and 0<v.st_size<=1024
+        require(permit(before),'invalid writer generation identity file')
+        g=os.open('generation.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+        try:
+            actual=os.fstat(g);require(permit(actual) and os.path.samestat(before,actual),'writer generation file replaced')
+            raw=os.read(g,1025);require(len(raw)==actual.st_size and os.path.samestat(actual,os.stat('generation.json',dir_fd=fd,follow_symlinks=False)), 'writer generation file changed')
+        finally:os.close(g)
+        value=json.loads(raw,object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerHostname'}
+                and value['format']=='homecloud-nfs-append-writer-v1' and type(value['generationId']) is str and _APPEND_UUID.fullmatch(value['generationId'])
+                and type(value['sourceIdentity']) is str and _APPEND_SOURCE.fullmatch(value['sourceIdentity'])
+                and type(value['containerHostname']) is str and re.fullmatch(r'[a-f0-9]{12}',value['containerHostname']), 'invalid writer generation identity')
+        socket=os.stat('writer.sock',dir_fd=fd,follow_symlinks=False)
+        require(stat.S_ISSOCK(socket.st_mode) and (socket.st_uid,socket.st_gid,stat.S_IMODE(socket.st_mode),socket.st_nlink)==(1001,65533,0o600,1),'invalid writer local socket')
+        require(os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)),'writer IPC changed')
+        return {'generation':value,'directory':[info.st_dev,info.st_ino],'file':[before.st_dev,before.st_ino],'socket':[socket.st_dev,socket.st_ino]}
+    finally:os.close(fd)
+
+def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allow_stopped=False):
+    """Use only signed exact Compose application image and actual capless writer.
+    No export observation or network call to the NAS occurs here.
+    """
+    require(type(binding) is dict and 'append_writer' in binding,'NFS append writer not approved')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    docker=command[:command.index('compose')]
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json'],timeout=15))
+    compat=load_signed_module(config,installed,'update-compatibility.py')
+    normalize_external_compose(compat,rendered,binding)
+    require(rendered.get('name')==project,'NFS append project changed')
+    role=_APPEND_ROLE
+    cid=check_output(config,deps,command+['ps','--all','-q',role],timeout=10)
+    require(HASH.fullmatch(cid),'expected exactly one NFS append writer container')
+    item=json.loads(check_output(config,deps,docker+['container','inspect','--format','{{json .}}',cid],timeout=10))
+    actual=item['Config'];host=item['HostConfig'];state=item['State'];labels=actual['Labels']
+    rendered_service=rendered['services'][role]
+    image=lock_image_refs(installed)[0];hash_row=check_output(config,deps,command+['config','--hash',role],timeout=10).split()
+    files=[command[i+1] for i in range(len(command)-1) if command[i]=='-f']
+    require(item['Id']==cid and labels.get('com.docker.compose.project')==project and labels.get('com.docker.compose.service')==role
+            and labels.get('com.docker.compose.oneoff')=='False' and labels.get('com.docker.compose.project.working_dir')==config['compose_project_dir']
+            and labels.get('com.docker.compose.project.config_files')==','.join(files) and len(hash_row)==2 and hash_row[0]==role
+            and HASH.fullmatch(hash_row[1]) and labels.get('com.docker.compose.config-hash')==hash_row[1], 'untrusted writer project or Compose identity')
+    require(actual.get('Image')==image==rendered_service['image'] and actual.get('User')=='1001:65533' and actual.get('Hostname')==cid[:12]
+            and actual.get('Entrypoint')==rendered_service['entrypoint'] and actual.get('Cmd') in ([],None), 'untrusted NFS append writer image/entrypoint')
+    require(check_output(config,deps,docker+['image','inspect','--format','{{.Id}} {{.Os}}/{{.Architecture}}',image],timeout=10)==item['Image']+' linux/amd64','NFS append writer image changed')
+    expected={'NetworkMode':'none','ReadonlyRootfs':True,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true'],
+              'Memory':268435456,'MemorySwap':268435456,'NanoCpus':1000000000,'PidsLimit':32,'PidMode':'','IpcMode':'private','CgroupnsMode':'private','Init':True}
+    require(all(host.get(k)==v for k,v in expected.items()) and not any(host.get(k) for k in ('CapAdd','Privileged','Devices','Links','ExtraHosts','VolumesFrom','DeviceRequests','PortBindings')),
+            'untrusted NFS append writer sandbox')
+    require(host.get('RestartPolicy')=={'Name':'unless-stopped','MaximumRetryCount':0},'invalid writer restart policy')
+    health=actual.get('Healthcheck');require(type(health) is dict and health.get('Test')==rendered_service['healthcheck']['test']
+            and health.get('Interval')==5000000000 and health.get('Timeout')==3000000000 and health.get('Retries')==5
+            and health.get('StartPeriod',0)==0 and not health.get('Disable',False),'untrusted NFS append writer readiness command')
+    require(type(item.get('Mounts')) is list and all(m.get('Type')=='bind' and m.get('Propagation')=='rprivate' for m in item['Mounts']),
+            'untrusted writer mount propagation')
+    env={}
+    for value in actual.get('Env',[]):
+        k,sep,v=value.partition('=');require(sep and k not in env,'invalid writer environment');env[k]=v
+    raw=rendered_service['environment']['HOMECLOUD_NFS_APPEND_WRITER_SOURCES']
+    require(env.pop('HOMECLOUD_NFS_APPEND_WRITER_SOURCES',None)==raw and all(k in ('PATH','HOSTNAME','HOME','NODE_VERSION','YARN_VERSION','NODE_ENV','LANG') or k=='UV_USE_IO_URING' and v=='0' for k,v in env.items()),
+            'untrusted writer environment')
+    verify_recovery_mounts(config,deps,docker,role,cid,rendered_service,read_runtime_values(config))
+    require(state.get('Paused') is False and state.get('Restarting') is False and state.get('Dead') is False,'invalid NFS append writer state')
+    if allow_stopped and state.get('Status')=='exited' and state.get('Running') is False and state.get('Pid')==0:
+        return {'containerId':cid,'startedAt':state['StartedAt'],'stopped':True}
+    require(state.get('Running') is True and state.get('Status')=='running' and state.get('Health',{}).get('Status')=='healthy','writer not locally ready')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux');identity=preflight['_ext_append_identity'](json.loads(raw)[0])
+    ipc=append_ipc_snapshot();g=ipc['generation'];require(g['sourceIdentity']==identity and g['containerHostname']==cid[:12],'writer generation source/container mismatch')
+    proof=validate_append_generation_receipt({'format':_APPEND_GENERATION_FORMAT,'phase':'active','generationId':g['generationId'],'sourceIdentity':identity,
+          'containerId':cid,'bootId':append_boot_id(),'startedAt':state['StartedAt'],'authoritySha256':binding['authority_sha256'],'cgroup':append_host_cgroup(state['Pid'],cid)})
+    require(check_output(config,deps,command+['ps','--all','-q',role],timeout=10)==cid and append_ipc_snapshot()==ipc,'NFS append writer changed during qualification')
+    return {'receipt':proof,'ipc':ipc,'stopped':False}
+
+def register_qualified_append_generation(config,deps,installed,project,binding):
+    # Caller owns both signed host operation locks. A previous boot can never
+    # relaunch the old process generation; same-boot mismatch needs retirement.
+    current=inspect_qualified_append_writer(config,deps,installed,project,binding)
+    receipt=current['receipt'];directory=append_ledger_directory(create=True)
+    require(not _nfs_profile_present(directory/'retirement.pending.json'),'unfinished writer retirement requires signed replay')
+    old=append_ledger_read(directory,'active.json')
+    if old!=receipt:
+        if old is not None:
+            append_ledger_publish_retired(directory,old,boot=receipt['bootId'],removed=False,cgroup_absent=False)
+        require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json') is None,'retired generation cannot reactivate')
+        require(inspect_qualified_append_writer(config,deps,installed,project,binding)==current,'writer runtime changed before registration')
+        write_private_file(directory/'active.json',(canonical(receipt)+'\n').encode('ascii'),mode=0o644,gid=ROOT_GID)
+    require(append_ledger_read(directory,'active.json')==receipt and inspect_qualified_append_writer(config,deps,installed,project,binding)==current,'writer generation registration changed')
+    return receipt
+
+
+def append_cleanup_retired_ipc(ipc):
+    """Remove only the exact old generation's private two local entries.
+    Caller has already proved retirement and immutable root receipt.
+    """
+    fd=os.open(_APPEND_IPC,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        info=os.fstat(fd)
+        require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(1001,65533,0o700)
+                and [info.st_dev,info.st_ino]==ipc['directory'] and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)),
+                'retired writer IPC directory changed')
+        require(set(os.listdir(fd))<= {'generation.json','writer.sock'},'unexpected retired writer IPC entry')
+        for name,key,kind in (('writer.sock','socket',stat.S_ISSOCK),('generation.json','file',stat.S_ISREG)):
+            try:value=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            except FileNotFoundError:continue # exact journal permits interrupted cleanup replay
+            require(kind(value.st_mode) and [value.st_dev,value.st_ino]==ipc[key]
+                    and (value.st_uid,value.st_gid,stat.S_IMODE(value.st_mode),value.st_nlink)==(1001,65533,0o600,1),
+                    'retired writer IPC identity changed')
+            os.unlink(name,dir_fd=fd)
+        os.fsync(fd)
+        require(not os.listdir(fd) and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)), 'retired writer IPC changed after cleanup')
+    finally:os.close(fd)
+
+def append_stopped_writer_matches(receipt,current,*,explicit_stopped_restart=False):
+    if not (type(current) is dict and current.get('stopped') is True
+            and current.get('containerId')==receipt['containerId']):return False
+    if current.get('startedAt')==receipt['startedAt']:return True
+    if not explicit_stopped_restart:return False
+    # Docker's automatic restart can change StartedAt without granting a new
+    # generation: the fixed writer refuses any pre-existing private transport.
+    # Only the explicit stopped recovery path may accept that same container;
+    # its original generation IPC and later exact removal remain mandatory.
+    try:validate_append_generation_receipt(dict(receipt,startedAt=current.get('startedAt')))
+    except Refusal:return False
+    return True
+
+
+def retire_qualified_append_generation(config,deps,installed,project,binding,confirm_closed,*,explicit_stopped_restart=False):
+    """Owned drain/retirement only. Hold durable admission closure and exact
+    host locks through this function. Do not equate absence to successful stop.
+    Replay after stop/rm/receipt/IPC removal using only the root-owned intent.
+    """
+    require(callable(confirm_closed) and type(explicit_stopped_restart) is bool,'missing closed NFS append admission proof')
+    confirm_closed()
+    directory=append_ledger_directory();journal=directory/'retirement.pending.json'
+    old=append_ledger_read(directory,'active.json');prior=None
+    if _nfs_profile_present(journal):
+        prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
+        require(type(prior) is dict and set(prior)=={'format','receipt','ipc'} and prior['format']=='homecloud-nfs-append-retirement-v1',
+                'invalid NFS append retirement intent')
+        receipt=validate_append_generation_receipt(prior['receipt']);require(receipt['phase']=='active','invalid writer retirement phase')
+        require(old==receipt or (old is None and append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==dict(receipt,phase='retired')),
+                'retiring writer generation authority changed')
+        ipc=prior['ipc']
+    else:
+        require(old is not None,'no registered writer generation to retire')
+        receipt=old;current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        if current['stopped']:
+            require(append_stopped_writer_matches(receipt,current,explicit_stopped_restart=explicit_stopped_restart),'stopped writer identity changed')
+            ipc=append_ipc_snapshot()
+            require(ipc['generation']['generationId']==receipt['generationId'] and ipc['generation']['sourceIdentity']==receipt['sourceIdentity']
+                    and ipc['generation']['containerHostname']==receipt['containerId'][:12],'stopped writer IPC identity differs')
+        else:
+            require(current['receipt']==receipt,'writer generation changed before retirement');ipc=current['ipc']
+        prior={'format':'homecloud-nfs-append-retirement-v1','receipt':receipt,'ipc':ipc}
+        write_private_file(journal,(canonical(prior)+'\n').encode('ascii'),gid=ROOT_GID)
+    require(receipt['authoritySha256']==binding['authority_sha256'], 'NFS append retirement scope changed')
+    boot=append_boot_id()
+    if receipt['bootId']!=boot:
+        # Reboot retired the old PID namespace/cgroup and /run transport.
+        # Never unlink a new boot's socket using pre-reboot inode evidence.
+        require(_nfs_profile_present(journal),'missing interrupted writer retirement intent')
+        confirm_closed()
+        retired=dict(receipt,phase='retired')
+        if append_ledger_read(directory,'active.json') is not None:
+            require(append_ledger_publish_retired(directory,receipt,boot=boot,removed=False,cgroup_absent=False)==retired,'old boot retirement receipt differs')
+        else:require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==retired,'missing old boot retirement')
+        journal.unlink();fsync_dir(directory)
+        return retired
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd']);docker=docker_prefix(config);cid=receipt['containerId']
+    def selected():
+        current=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+        require(not current or current==cid,'another writer appears during retirement');return current
+    confirm_closed()
+    if selected():
+        runtime=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        if not runtime['stopped']:
+            require(not explicit_stopped_restart and runtime['receipt']==receipt and runtime['ipc']==ipc,'writer changed before stop')
+            check_output(config,deps,docker+['stop','--time','15',cid],timeout=25)
+        else:
+            require(append_stopped_writer_matches(receipt,runtime,explicit_stopped_restart=explicit_stopped_restart),'stopped writer identity changed')
+        stopped=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        require(append_stopped_writer_matches(receipt,stopped,explicit_stopped_restart=explicit_stopped_restart)
+                and (not runtime['stopped'] or stopped==runtime) and append_ipc_snapshot()==ipc,'writer stop or original IPC not proved')
+        confirm_closed()
+        require(inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)==stopped
+                and append_ipc_snapshot()==ipc,'stopped writer changed before removal')
+        check_output(config,deps,docker+['rm',cid],timeout=20)
+    require(not selected(),'removed writer still selected')
+    # Docker's exact ID filter plus owned cgroup absence, not just missing PID.
+    require(not check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc','--filter','id='+cid],timeout=10), 'retired writer still exists')
+    path=Path('/sys/fs/cgroup')/receipt['cgroup'].lstrip('/')
+    require(not _nfs_profile_present(path),'retired writer cgroup still exists')
+    confirm_closed()
+    retired=dict(receipt,phase='retired')
+    if append_ledger_read(directory,'active.json') is not None:
+        require(append_ledger_publish_retired(directory,receipt,boot=append_boot_id(),removed=True,cgroup_absent=True)==retired,'writer retirement publication differs')
+    else:require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==retired,'missing writer retirement proof')
+    append_cleanup_retired_ipc(ipc)
+    require(not selected() and append_ledger_read(directory,'active.json') is None,'retired writer changed during cleanup')
+    journal.unlink();fsync_dir(directory)
+    return retired
 
 
 def external_authority_sha256(binding):
     return None if binding is None else binding['authority_sha256']
 
 
+def external_binding_has_append(binding):
+    return binding is not None and 'append_writer' in binding
+
 def external_binding_has_nfs(binding):
     return binding is not None and EXTERNAL_NFS_ENV in binding['backend']['environment']
 
 
-def require_external_checkpoint_helper(helper, *, nfs=False):
+def require_external_checkpoint_helper(helper, *, nfs=False, append=False):
     require(helper.get('EXTERNAL_AUTHORITY_HANDOFF') == EXTERNAL_AUTHORITY_HANDOFF,
             'signed helper cannot bind external library checkpoint authority')
     require(not nfs or helper.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
             'signed helper cannot preserve reference-only NFS sources')
+    require(not append or helper.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL') == EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,
+            'signed helper cannot preserve NFS append lifecycle')
 
 
 def normalize_external_compose(compatibility, project, binding):
+    if binding is not None and 'append_writer' in binding:
+        helper=compatibility.get('without_qualified_append_external')
+        require(callable(helper),'signed generation cannot preserve NFS append projection')
+        return helper(project,binding['backend'],binding['append_writer'])
     helper = compatibility.get('without_qualified_external')
     if helper is None:
         require(binding is None, 'signed generation cannot preserve external libraries')
@@ -2208,10 +2561,14 @@ def qualify_upload_compose_pair(config, deps, installed_lock, staged, candidate_
         if external_binding_has_nfs(before):
             require(next_worker.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
                     'candidate signed worker cannot resume NFS read-only profiles')
+        if external_binding_has_append(before):
+            require(next_worker.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL')==EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL
+                    and next_worker.get('NFS_APPEND_RUNTIME_ENABLED') is True,
+                    'candidate signed worker cannot resume NFS append profiles')
         require_external_checkpoint_helper(load_signed_module(config, installed_lock, 'update-backup.py'),
-                                           nfs=external_binding_has_nfs(before))
+                                           nfs=external_binding_has_nfs(before), **({'append':True} if external_binding_has_append(before) else {}))
         require_external_checkpoint_helper(load_signed_module(staged, candidate_lock, 'update-backup.py'),
-                                           nfs=external_binding_has_nfs(before))
+                                           nfs=external_binding_has_nfs(before), **({'append':True} if external_binding_has_append(before) else {}))
     installed = normalize_external_compose(module, installed, before)
     candidate = normalize_external_compose(module, candidate, before)
     options = dict(installed_root=config['compose_project_dir'],
@@ -3661,8 +4018,11 @@ def require_bound_rollback_kit(
 def runtime_roles(config, deps):
     services = render_release(config, deps)['services']
     roles = ('db', 'backend', 'frontend', 'ingress')
-    require(set(services) in (set(roles), set(roles) | {'preview-worker'}),
-            'unsupported runtime service topology')
+    actual=set(services)
+    if _APPEND_ROLE in actual:
+        require(external_binding_has_append(qualified_external_compose(config)),'unqualified auxiliary writer')
+        actual.remove(_APPEND_ROLE)
+    require(actual in (set(roles), set(roles) | {'preview-worker'}), 'unsupported runtime service topology')
     return roles + (('preview-worker',) if 'preview-worker' in services else ())
 
 
@@ -4343,6 +4703,31 @@ def checkpoint_directory(identity):
     return directory
 
 
+_APPEND_HANDOFF='HOMECLOUD_ORDINARY_APPEND_GENERATION'
+
+def append_checkpoint_generation_path(identity):
+    require(type(identity) is str and HASH.fullmatch(identity),'invalid append checkpoint identity')
+    return BASE_DIR/'status'/('nfs-append-checkpoint-'+identity+'.json')
+
+def append_checkpoint_generation_record(identity,external,*,active=None):
+    path=append_checkpoint_generation_path(identity);directory=append_ledger_directory()
+    if active is not None:
+        require(active==append_ledger_read(directory,'active.json') and active['phase']=='active' and active['authoritySha256']==external_authority_sha256(external),'NFS append checkpoint active authority changed')
+        wanted={'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':active}
+        raw=(canonical(wanted)+'\n').encode('ascii')
+        if _nfs_profile_present(path):require(read_upload_config_bytes(path,0o600,8192)==raw,'NFS append checkpoint generation differs')
+        else:write_private_file(path,raw,gid=ROOT_GID)
+        return active
+    raw=read_upload_config_bytes(path,0o600,8192);wanted=json.loads(raw,object_pairs_hook=unique_upload_json)
+    require(type(wanted) is dict and set(wanted)=={'format','candidate','generation'} and wanted['format']=='homecloud-nfs-append-checkpoint-v1'
+            and wanted['candidate']==identity and raw==(canonical(wanted)+'\n').encode('ascii'),'invalid append checkpoint generation authority')
+    generation=validate_append_generation_receipt(wanted['generation'])
+    require(generation['phase']=='active' and generation['authoritySha256']==external_authority_sha256(external)
+            and append_ledger_read(directory,'retired-'+generation['generationId']+'.json')==dict(generation,phase='retired')
+            and append_ledger_read(directory,'active.json') is None,'append checkpoint writer generation not retired')
+    return generation
+
+
 def checkpoint_call(config, public_der, deployment, installed,
                     descriptors, identity, action, *, plan=None,
                     allow_ssd_capture=False, drain_handoff=None, expected_external=None):
@@ -4393,7 +4778,7 @@ def checkpoint_call(config, public_der, deployment, installed,
     backup = load_signed_module(helper_config, helper_lock, 'update-backup.py')
     if upload['mode'] == 'on':
         if expected_external is not None:
-            require_external_checkpoint_helper(backup, nfs=external_binding_has_nfs(expected_external))
+            require_external_checkpoint_helper(backup, nfs=external_binding_has_nfs(expected_external), **({'append':True} if external_binding_has_append(expected_external) else {}))
         require(backup.get('SSD_CHECKPOINT_HANDOFF')
                 == 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
                 'installed helper lacks SSD checkpoint handoff')
@@ -4436,6 +4821,12 @@ def checkpoint_call(config, public_der, deployment, installed,
                         'SSD durable checkpoint intent changed')
             verify_ssd_rollback_locks(descriptors)
             environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'] = canonical(upload)
+            append_generation=None
+            if external_binding_has_append(expected_external):
+                require(drain_handoff is not None,'NFS append checkpoint requires owned live drain')
+                append_generation=append_ledger_read(append_ledger_directory(),'active.json')
+                require(append_generation is not None and append_generation['authoritySha256']==external_authority_sha256(expected_external),'NFS append checkpoint generation unavailable')
+                environment[_APPEND_HANDOFF]=canonical(append_generation)
 
         if drain_handoff is None:
             return backup[action](config, inherited, environment, directory)
@@ -4456,6 +4847,9 @@ def checkpoint_call(config, public_der, deployment, installed,
                 # This is the first durable intent; do not write when drain
                 # refuses. A subsequent crash is explicitly marked SSD ON.
                 write_private_file(checkpoint_intent(), payload, gid=ROOT_GID)
+                if append_generation is not None:append_checkpoint_generation_record(identity,expected_external,active=append_generation)
+            if phase=='writers-fenced' and append_generation is not None:
+                require(append_checkpoint_generation_record(identity,expected_external)==append_generation,'NFS append checkpoint retirement changed')
             require(read_checkpoint_intent() == (bound, payload),
                     'SSD durable checkpoint intent changed')
 
@@ -6837,6 +7231,9 @@ def ssd_candidate_app_roles(config, deps, authority):
             and type(rendered.get('services')) is dict, 'invalid SSD forward project')
     roles = set(rendered['services'])
     base = {'db', 'backend', 'frontend', 'ingress'}
+    if _APPEND_ROLE in roles:
+        require(external_binding_has_append(qualified_external_compose(config)),'unqualified auxiliary writer')
+        roles.remove(_APPEND_ROLE)
     require(roles in (base, base | {'preview-worker'}), 'invalid SSD forward service topology')
     return tuple(role for role in SSD_APP_ROLES if role in roles)
 
@@ -6988,8 +7385,9 @@ def signed_ssd_terminal_restart_policies(config, deps, project, upload, roles):
     rendered = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
     require(type(rendered) is dict and rendered.get('name') == project
             and type(rendered.get('services')) is dict
-            and set(rendered['services']) == roles, 'SSD terminal restart topology changed')
-    policies = {role: service.get('restart', 'no') for role, service in rendered['services'].items()}
+            and (set(rendered['services']) == roles or (set(rendered['services']) == roles | {_APPEND_ROLE}
+                and external_binding_has_append(qualified_external_compose(config)))), 'SSD terminal restart topology changed')
+    policies = {role: service.get('restart', 'no') for role, service in rendered['services'].items() if role in roles}
     require(all(value in ('no', 'unless-stopped') for value in policies.values()),
             'unqualified SSD terminal restart policy')
     return policies
@@ -7116,6 +7514,15 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
         verify_journal()
         write_installed_lock(payload)
     require(read_installed_lock() == candidate_result, 'SSD terminal candidate lock not durable')
+    external=qualified_external_compose(config,candidate) if _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME) else None
+    if external_binding_has_append(external):
+        # Base DB/app services already proved ready. Writer is auxiliary and must
+        # register the new generation under the still owned durable inhibitor.
+        verify_journal()
+        if os.path.lexists(marker):
+            verify_ssd_restart_inhibitor(marker,binding['marker'],operation_id=entry['ssd_operation_id'],running=False)
+            start_registered_append_writer(config,deps,candidate,binding['project'],external)
+        else:register_qualified_append_generation(config,deps,candidate,binding['project'],external)
 
     if os.path.lexists(marker):
         verify_journal()
@@ -8452,6 +8859,8 @@ def ssd_checkpoint_transaction_window(config, deps, public_der, deployment, inst
             'BACKUP_DIR': str(directory),
             'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT': canonical(upload),
         })
+        external=qualified_external_compose(config,deployment) if _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME) else None
+        if external_binding_has_append(external):environment[_APPEND_HANDOFF]=canonical(append_checkpoint_generation_record(identity,external))
         previous_environment = os.environ.copy()
         try:
             os.environ.clear()
@@ -8586,8 +8995,9 @@ class SSDDrainPostgresSession:
     All SQL here is constant, read-only apart from advisory locks/settings.
     """
 
-    def __init__(self, argv, env, deadline, *, external=False):
+    def __init__(self, argv, env, deadline, *, external=False, append=False):
         self.external = external
+        self.append = append
         require(time.monotonic() < deadline, 'SSD drain connection deadline expired')
         self.process = subprocess.Popen(
             argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -8659,6 +9069,7 @@ class SSDDrainPostgresSession:
             + (" OR EXISTS (SELECT 1 FROM public.external_library_uploads "
                "WHERE state IN ('capturing','prepared','uncertain'))"
                if getattr(self, 'external', False) else "")
+            + (" OR EXISTS (SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))" if getattr(self,'append',False) else "")
             + " THEN 'busy' ELSE 'idle' END", deadline)
         require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')
         return value.decode('ascii')
@@ -8719,8 +9130,9 @@ def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edg
 
     def open_session(deadline):
         confirm_runtime()
-        external = qualified_external_compose(config, installed) is not None
-        options = {'external': True} if external else {}
+        external = qualified_external_compose(config, installed)
+        options = {'external': True} if external is not None else {}
+        if external_binding_has_append(external):options['append']=True
         return SSDDrainPostgresSession(argv, compose_env(config), deadline, **options)
 
     return open_session, confirm_runtime
@@ -8791,7 +9203,7 @@ def ssd_update_drain(open_session, confirm_runtime, *, timeout=60, interval=1,
 
 @contextmanager
 def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase, *,
-                             action, generation):
+                             action, generation, retire_append=None, restart_append=None):
     """Transfer the same PG admission lock to an independently owned writer fence.
 
     The native caller supplies exact local receipt/lock/physical observations
@@ -8803,7 +9215,9 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
             type(generation) is str and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',generation))
             and all(callable(func) for func in (open_session,confirm_runtime,verify_owned_phase)),
             'invalid ordinary SSD writer drain authority')
-    phases = ('before-intent','before-stop','writers-fenced')
+    append=retire_append is not None or restart_append is not None
+    require(not append or callable(retire_append) and callable(restart_append),'invalid append drain bridge')
+    phases = ('before-intent','before-stop','writers-fenced') + (('before-restart',) if append else ())
     with ExitStack() as stack:
         index = 0
         active = True
@@ -8829,6 +9243,12 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
                 verify_owned_phase('owned-pre-stop')
                 confirm_idle()
                 stop_deadline = time.monotonic() + 120
+                if append:retire_append(confirm_idle)
+            elif phase=='before-restart':
+                require(append and stop_deadline is not None,'missing append retired writer phase')
+                verify_owned_phase('owned-before-restart')
+                restart_append()
+                verify_owned_phase('owned-before-restart')
             else:
                 require(live_session is not None and stop_deadline is not None,
                         'ordinary SSD drain lease missing')
@@ -8959,6 +9379,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                     verify_ssd_rollback_locks(descriptors)
                     if phase == 'before-intent':
                         publish_status(identity, 'RUNNING', 'BACKUP', deps)
+                    if phase=='before-stop' and external_binding_has_append(external):
+                        retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
                     seen.append(phase)
 
                 backup = checkpoint_call(
@@ -9456,6 +9878,203 @@ def publish_nfs_activation_authority(root,binding,manifest,inventory_raw,ssd,par
         current,state=recheck()
     require(state == 'complete','NFS activation authority incomplete')
     return receipt
+
+
+APPEND_ACTIVATION_FORMAT='homecloud-nfs-append-v3-activation-v1'
+
+def append_activation_snapshot(root):
+    return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384), 'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
+            'active':_nfs_read_optional(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,16384),'overlay':_nfs_read_optional(root/EXTERNAL_OVERLAY_NAME,32768),
+            'pending':read_upload_config_bytes(root/EXTERNAL_NFS_APPEND_PENDING_NAME,0o600,16384)}
+
+def append_activation_state(snapshot,binding,manifest,inventory,*,prior=None,old_overlay=_NFS_NO_OLD_PROOF):
+    require(type(snapshot) is dict and set(snapshot)=={'local','nfs','active','overlay','pending'} and type(binding) is dict and 'append_writer' in binding
+            and type(manifest) is str and HASH.fullmatch(manifest) and type(inventory) is bytes,'NFS append activation authority unavailable')
+    require(snapshot['active'] is None or snapshot['active']==snapshot['pending'],'approved NFS append profile immutable')
+    require(prior is not None or old_overlay is not _NFS_NO_OLD_PROOF,'missing previous verified overlay identity')
+    expected={'format':APPEND_ACTIVATION_FORMAT,'manifest_sha256':manifest,'inventory_sha256':_nfs_sha(inventory),
+              'ssd_contract_sha256':_nfs_sha(canonical(binding['ssd']).encode('ascii')),'local_profile_sha256':_nfs_sha(snapshot['local']),
+              'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),'desired_profile_sha256':_nfs_sha(snapshot['pending']),
+              'desired_overlay_sha256':binding['sha256'],'desired_authority_sha256':binding['authority_sha256'],
+              'old_overlay_sha256':prior.get('old_overlay_sha256') if prior is not None else old_overlay}
+    require(all(v is None or (type(v) is str and HASH.fullmatch(v)) for k,v in expected.items() if k!='format')
+            and _nfs_sha(binding['payload'])==binding['sha256'] and (prior is None or prior==expected), 'NFS append activation receipt changed')
+    overlay=_nfs_sha(snapshot['overlay'])
+    if snapshot['active'] is None:
+        require(overlay==expected['old_overlay_sha256'],'prior NFS append overlay differs');state='before'
+    elif overlay==expected['desired_overlay_sha256']:
+        state='complete'
+    else:
+        require(overlay==expected['old_overlay_sha256'],'unqualified NFS append overlay');state='profile'
+    return expected,state
+
+def publish_append_activation(root,binding,manifest,inventory,*,old_overlay=_NFS_NO_OLD_PROOF):
+    journal=root/EXTERNAL_NFS_APPEND_ACTIVATION_NAME
+    raw=_nfs_read_optional(journal,8192)
+    prior=json.loads(raw,object_pairs_hook=unique_upload_json) if raw is not None else None
+    if raw is not None:require(type(prior) is dict and raw==(canonical(prior)+'\n').encode('ascii'),'invalid NFS append activation journal')
+    receipt,state=append_activation_state(append_activation_snapshot(root),binding,manifest,inventory,prior=prior,old_overlay=old_overlay)
+    expected=(canonical(receipt)+'\n').encode('ascii')
+    if prior is None:write_private_file(journal,expected,gid=ROOT_GID)
+    def recheck():
+        require(read_upload_config_bytes(journal,0o600,8192)==expected,'NFS append activation intent changed')
+        snap=append_activation_snapshot(root);checked,step=append_activation_state(snap,binding,manifest,inventory,prior=receipt)
+        require(checked==receipt,'NFS append activation authority changed')
+        return snap,step
+    snap,state=recheck()
+    if state=='before':
+        write_private_file(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,snap['pending'],gid=ROOT_GID)
+        snap,state=recheck()
+    if state=='profile':
+        write_private_file(root/EXTERNAL_OVERLAY_NAME,binding['payload'],gid=ROOT_GID)
+        snap,state=recheck()
+    require(state=='complete','NFS append activation incomplete')
+    return receipt
+
+
+def start_registered_append_writer(config,deps,installed,project,binding):
+    require('append_writer' in binding,'no signed NFS append writer plan')
+    directory=append_ledger_directory(create=True);journal=directory/'retirement.pending.json'
+    # A crash after exact IPC cleanup but before journal retirement is still
+    # an owned retirement, not permission to start a new process. Check before
+    # even trying Compose up; explicit retirement replay remains the authority.
+    require(not _nfs_profile_present(journal),'unfinished writer retirement requires signed replay')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    # Never force-recreate a live or old generation here. Retirement owns
+    # Docker remove and exact private socket cleanup. Restart only after proof.
+    current=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+    if current:
+        require(HASH.fullmatch(current),'ambiguous NFS append writer selection')
+        return register_qualified_append_generation(config,deps,installed,project,binding)
+    def transport_absent():
+        return not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock')
+    require(transport_absent(),'retired writer transport must be explicitly released before start')
+    active=append_ledger_read(directory,'active.json');boot=append_boot_id()
+    if active is not None:
+        require(active['bootId']!=boot and active['authoritySha256']==binding['authority_sha256'],
+                'unexplained active writer generation requires signed retirement')
+        # A different kernel boot positively retires the old process generation.
+        # Publish that proof before launching any replacement; never infer it
+        # from a missing container, elapsed time or deleted socket alone.
+        require(append_ledger_publish_retired(directory,active,boot=boot,removed=False,cgroup_absent=False)==dict(active,phase='retired'),
+                'previous-boot writer retirement differs')
+    require(not _nfs_profile_present(journal) and append_ledger_read(directory,'active.json') is None
+            and append_boot_id()==boot and transport_absent()
+            and not check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10),
+            'writer launch authority changed')
+    check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--no-deps','--wait','--wait-timeout','60',_APPEND_ROLE],timeout=90)
+    return register_qualified_append_generation(config,deps,installed,project,binding)
+
+def recover_stopped_nfs_append_writer(deps,*,channel=None,restart=False):
+    """Explicit host-only retirement of a deliberately stopped/crashed writer.
+    Existing unresolved DB operations are retained for exact owner reconciliation.
+    Never stop a running writer in this recovery mode and never delete NAS bytes.
+    """
+    require(NFS_APPEND_RUNTIME_ENABLED,'NFS append lifecycle is not yet qualified')
+    require(os.geteuid()==0 and sys.platform=='linux' and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
+            'NFS append retirement requires permanent signed Linux launcher')
+    config=load_config();channel=configured_channel(config) if channel is None else channel;check_ssd_setup(config,channel)
+    descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()),'finish existing signed maintenance first')
+        key=load_public_key();installed,payload=read_installed_lock()
+        require(verify_local_deployment(config,deps,key)==(installed,payload),'writer recovery requires installed signed source')
+        require_bound_runtime_launcher(config,installed);project,_=verify_recovery_runtime(config,key,signed_updates=True)
+        binding=qualified_external_compose(config,installed);require(external_binding_has_append(binding),'no approved NFS append writer')
+        directory=append_ledger_directory();journal=directory/'retirement.pending.json'
+        active=append_ledger_read(directory,'active.json')
+        if active is None:
+            require(_nfs_profile_present(journal),'no registered stopped generation to retire')
+            prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
+            active=validate_append_generation_receipt(prior['receipt'])
+        command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+        observed_stopped=None
+        def stopped():
+            nonlocal observed_stopped
+            verify_ssd_rollback_locks(descriptors)
+            require(qualified_external_compose(config,installed)==binding and read_installed_lock()==(installed,payload), 'writer recovery authority changed')
+            selected=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+            if selected:
+                current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+                require(append_stopped_writer_matches(active,current,explicit_stopped_restart=True)
+                        and (observed_stopped is None or observed_stopped==current),
+                        'stop the exact writer before explicit retirement')
+                observed_stopped=current
+            else:require(_nfs_profile_present(journal),'writer disappearance is not an owned retirement')
+        stopped()
+        retire_qualified_append_generation(config,deps,installed,project,binding,stopped,explicit_stopped_restart=True)
+        if restart:
+            start_registered_append_writer(config,deps,installed,project,binding)
+        print('NFS_APPEND_STOPPED_GENERATION_RETIRED')
+    finally:release_operation_locks(descriptors)
+
+
+def activate_external_nfs_append_libraries(deps,*,channel=None):
+    """Explicit host-only approval; one immutable writable export, stopped stack.
+    No arbitrary path or implicit v2 migration. Reconnect repeats same receipt.
+    """
+    require(NFS_APPEND_RUNTIME_ENABLED,'NFS append lifecycle is not yet qualified')
+    require(os.geteuid()==0 and sys.platform=='linux' and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
+            'NFS append enrollment requires permanent signed Linux launcher')
+    config=load_config();channel=configured_channel(config) if channel is None else channel;check_ssd_setup(config,channel)
+    descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(allow_append_activation=True)
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()) and not os.path.lexists(BASE_DIR/'inbox'/'request.json')
+                and not os.path.lexists(BASE_DIR/'status'/'archiving.json'),'NFS append requires idle signed updater')
+        root=CONFIG_PATH.parent;key=load_public_key();installed,payload=read_installed_lock()
+        require(verify_local_deployment(config,deps,key)==(installed,payload),'NFS append signed deployment changed')
+        verify_ssd_update_source_protocol(config,installed);require_bound_runtime_launcher(config,installed)
+        helper=load_signed_module(config,installed,'update-backup.py');require(helper.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL')==EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,'signed recovery lacks append reference fence')
+        project,_=verify_recovery_runtime(config,key,signed_updates=True);ssd=read_upload_lifecycle_contract(config,installed)
+        require(ssd['mode']=='on','NFS append enrollment requires SSD ON')
+        require_append_tmpfiles()
+        inventory=read_upload_lifecycle_inventory()[2];snapshot=append_activation_snapshot(root)
+        base=base_compose_command(config,upload_receipt=ssd);docker=base[:base.index('compose')];listed=check_output(config,deps,docker+['ps','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project])
+        require(not listed,'stop the verified stack before NFS append enrollment')
+        journal=root/EXTERNAL_NFS_APPEND_ACTIVATION_NAME;proof={}
+        if not _nfs_profile_present(journal):
+            old=qualified_external_compose(config,installed,append_qualification=True)
+            before=external_authority_sha256(old);old_sha=old['sha256'] if old else None
+            require(old_sha==_nfs_sha(snapshot['overlay']),'previous external overlay changed')
+            proof['old_overlay']=old_sha
+            if old and 'append_writer' in old:
+                # Explicit same-profile reactivation must have retired existing
+                # local transport already; no activation is allowed to discard it.
+                require(not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
+                        'retire previous NFS append writer before remount/reactivation')
+        probe=root/EXTERNAL_NFS_PROBE_LOCK;marker=b'homecloud-nfs-probe-v1\n'
+        if not _nfs_profile_present(probe):
+            require(snapshot['active'] is None and snapshot['nfs'] is None and not _nfs_profile_present(journal),'missing original NFS probe lock')
+            write_private_file(probe,marker,gid=ROOT_GID)
+        require(read_upload_config_bytes(probe,0o600,128)==marker,'invalid NFS probe lock')
+        binding=qualified_external_compose(config,installed,append_qualification=True,append_enrollment=True)
+        require(binding is not None and 'append_writer' in binding and binding['ssd']==ssd,'no qualified paired NFS append profile')
+        receipt=publish_append_activation(root,binding,installed['manifest_sha256'],inventory,**proof)
+        command=qualified_compose_command(config,binding,upload_receipt=ssd)
+        rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+        compat=load_signed_module(config,installed,'update-compatibility.py');comparison=normalize_external_compose(compat,rendered,binding)
+        baseline=json.loads(check_output(config,deps,base_compose_command(config,upload_receipt=ssd)+['config','--format','json']))
+        # Active site edge is also a signed overlay. Compare with same overlay
+        # except the already independently verified external projection.
+        edge=qualified_active_site_edge(config)
+        if edge is not None:
+            baseline=json.loads(check_output(config,deps,base_compose_command(config,upload_receipt=ssd)+['-f',edge['path'],'config','--format','json']))
+        require(comparison==baseline and rendered.get('name')==project,'NFS append enrollment changed base project')
+        require(qualified_external_compose(config,installed,append_qualification=True,append_enrollment=True)==binding
+                and read_upload_lifecycle_inventory()[2]==inventory and verify_local_deployment(config,deps,key)==(installed,payload)
+                and read_installed_lock()==(installed,payload),'NFS append enrollment authority changed')
+        final,state=append_activation_state(append_activation_snapshot(root),binding,installed['manifest_sha256'],inventory,prior=receipt)
+        require(state=='complete' and final==receipt and read_upload_config_bytes(journal,0o600,8192)==(canonical(receipt)+'\n').encode('ascii'),'NFS append activation not durable')
+        journal.unlink();fsync_dir(root)
+        require(qualified_external_compose(config,installed)==binding,'NFS append final configuration differs')
+        start_registered_append_writer(config,deps,installed,project,binding)
+        roles=[r for r in rendered['services'] if r!=_APPEND_ROLE]
+        check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--force-recreate','--wait','--wait-timeout','180',*roles],timeout=240)
+        qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+        print('EXTERNAL_NFS_APPEND_COMPOSE_READY')
+    finally:release_operation_locks(descriptors)
 
 
 def activate_external_libraries(deps, *, channel=None):
@@ -12224,7 +12843,17 @@ def reconcile_site_edge_after_archive(config,deps,lock_fds):
         # All qualification and drain occur while the original public ingress
         # is still healthy. Existing active uploads may postpone enrollment;
         # the ordinary archive timer retries without disrupting those uploads.
-        proof=qualify_site_edge_enrollment_after_update(config,deps,lock_fds)
+        try:
+            proof=qualify_site_edge_enrollment_after_update(config,deps,lock_fds)
+        except (Refusal,OSError,subprocess.SubprocessError):
+            # This qualification is read-only and precedes durable ownership.
+            # Keep the working legacy ingress and allow the ordinary archive
+            # timer to refresh the independently verified signed candidate.
+            # Once either authority exists, even as a broken symlink, exact
+            # reconciliation must succeed instead of deferring the failure.
+            if any(os.path.lexists(path) for path in (site_edge_pending_path(),site_edge_active_path())):raise
+            print('SITE_EDGE_ENROLLMENT_DEFERRED',file=sys.stderr)
+            return False
         begin_site_edge_enrollment_intent(config,deps,lock_fds,proof)
     operations=SignedSiteEdgeHandoff(config,deps,lock_fds)
     result=drive_site_edge_enrollment(config,deps,lock_fds,operations)
@@ -12308,6 +12937,21 @@ def archive(deps, *, ssd_channel=None):
         if os.path.lexists(checkpoint_intent()):
             if dispatch_bound_ssd_recovery(load_config(), deps, lock_fds):
                 return
+        if (NFS_APPEND_RUNTIME_ENABLED and _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME)
+                and not journal_exists() and not os.path.lexists(checkpoint_intent())):
+            # Register only a writer that actually restarted via Docker's
+            # existing policy after boot. Never launch an absent one: the
+            # operator may deliberately have retired it before a safe remount.
+            # Failure denies v3 writes only; ordinary receipt rotation proceeds.
+            try:
+                cfg=load_config();key=load_public_key();installed,payload=read_installed_lock()
+                verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation()
+                require(verify_local_deployment(cfg,deps,key)==(installed,payload),'writer cold-boot signed source changed')
+                project,_=verify_recovery_runtime(cfg,key,signed_updates=True)
+                binding=qualified_external_compose(cfg,installed)
+                register_qualified_append_generation(cfg,deps,installed,project,binding)
+            except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                print('NFS_APPEND_WRITER_OFFLINE_OR_REQUIRES_RETIREMENT',file=sys.stderr)
         if ssd_channel is not None:
             config = load_config()
             check_ssd_setup(config, ssd_channel)
@@ -12998,9 +13642,11 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     services = rendered.get('services')
     if upload_receipt is not None:
         required_roles = ('db', 'backend', 'frontend', 'ingress')
-        require(type(services) is dict and set(services) in (
-            set(required_roles), set(required_roles) | {'preview-worker'}),
-            'unsupported upload runtime service topology')
+        require(type(services) is dict,'unsupported upload runtime service topology')
+        actual=set(services)
+        if _APPEND_ROLE in actual:
+            require(external_binding_has_append(external),'unqualified auxiliary writer');actual.remove(_APPEND_ROLE)
+        require(actual in (set(required_roles),set(required_roles)|{'preview-worker'}),'unsupported upload runtime service topology')
         available_roles = required_roles + (
             ('preview-worker',) if 'preview-worker' in services else ())
         if roles is None:
@@ -13610,18 +14256,19 @@ class ManualSSDRecoveryWindow(NamedTuple):
     verify_readiness: Callable[[], None]
     reference_only_nfs_sources: int = 0
     local_external_sources: Optional[int] = None
+    reference_only_nfs_append_sources: int = 0
 
 
 def nfs_recovery_counts(binding):
-    if not external_binding_has_nfs(binding):
+    if not external_binding_has_nfs(binding) and not external_binding_has_append(binding):
         return 0, None
     env = binding['backend']['environment']
     try:
-        nfs = json.loads(env[EXTERNAL_NFS_ENV], object_pairs_hook=unique_upload_json)
+        nfs = json.loads(env.get(EXTERNAL_NFS_ENV,'[]'), object_pairs_hook=unique_upload_json)
         local = json.loads(env['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'],
                            object_pairs_hook=unique_upload_json)
-        require(type(nfs) is list and type(local) is list and 1 <= len(nfs)
-                and len(nfs)+len(local) <= 16, 'invalid NFS recovery source counts')
+        require(type(nfs) is list and type(local) is list and (0 if external_binding_has_append(binding) else 1) <= len(nfs)
+                and len(nfs)+len(local)+(1 if external_binding_has_append(binding) else 0) <= 16, 'invalid NFS recovery source counts')
         keys = [source['key'] for source in nfs + local]
         require(all(type(key) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', key)
                     for key in keys) and len(set(keys)) == len(keys),
@@ -13634,19 +14281,22 @@ def nfs_recovery_counts(binding):
 def ordinary_source_receipt_fields(window):
     return {'verified_sources'} | (
         {'reference_only_nfs_sources','nfs_contents_included'}
-        if window.reference_only_nfs_sources else set())
+        if window.reference_only_nfs_sources or window.reference_only_nfs_append_sources else set()) | (
+        {'reference_only_nfs_append_sources','nfs_append_contents_included'} if window.reference_only_nfs_append_sources else set())
 
 
 def ordinary_source_receipt_matches(result, window):
     local = result.get('verified_sources')
     if type(local) is not int or not 0 <= local <= 16:
         return False
-    if not window.reference_only_nfs_sources:
+    if not window.reference_only_nfs_sources and not window.reference_only_nfs_append_sources:
         return bool(local) == window.external_profile
     return (type(result.get('reference_only_nfs_sources')) is int
             and result['reference_only_nfs_sources'] == window.reference_only_nfs_sources
             and local == window.local_external_sources
-            and result.get('nfs_contents_included') is False)
+            and result.get('nfs_contents_included') is False
+            and (not window.reference_only_nfs_append_sources or (type(result.get('reference_only_nfs_append_sources')) is int
+                 and result['reference_only_nfs_append_sources']==window.reference_only_nfs_append_sources and result.get('nfs_append_contents_included') is False)))
 
 
 @contextmanager
@@ -13685,9 +14335,10 @@ def manual_ssd_recovery_window(deps, *, action, generation=None):
         require(external is None or external['ssd'] == upload,
                 'external and SSD recovery authorities differ')
         nfs_count, local_count = nfs_recovery_counts(external)
-        if nfs_count:
+        append_count=1 if external_binding_has_append(external) else 0
+        if nfs_count or append_count:
             require_external_checkpoint_helper(
-                load_signed_module(config, deployment, 'update-backup.py'), nfs=True)
+                load_signed_module(config, deployment, 'update-backup.py'), nfs=bool(nfs_count), **({'append':True} if append_count else {}))
         before = qualify_upload_runtime(config, deps, installed, project, expected_receipt=upload)
         compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
         check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
@@ -13724,10 +14375,14 @@ def manual_ssd_recovery_window(deps, *, action, generation=None):
             environment = recovery_child_environment(
                 config, identity, runtime_hash, inherited, manual_intent=intent,
             )
+            if append_count and action in ('backup','restore'):
+                active=append_ledger_read(append_ledger_directory(),'active.json')
+                require(active is not None and active==inspect_qualified_append_writer(config,deps,installed,project,external)['receipt'],'NFS append generation unavailable before recovery')
+                environment[_APPEND_HANDOFF]=canonical(active)
             try:
                 yield ManualSSDRecoveryWindow(
                     identity, external is not None, environment, inherited, verify_readiness,
-                    nfs_count, local_count,
+                    nfs_count, local_count, append_count,
                 )
             finally:
                 opened = False
@@ -13860,8 +14515,9 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
             require(captured_marker is None,'ordinary writer cannot claim another operation marker')
             captured_marker = owned
             return
-        require(phase == 'owned-stopped' and captured_marker == owned,
+        require(phase in ('owned-stopped','owned-before-restart') and captured_marker == owned,
                 'ordinary writer lost its maintenance marker')
+        if phase=='owned-before-restart':return
         for role, container in service_ids.items():
             current = check_output(config,deps,compose_command(
                 config,'ps','--all','-q',role,upload_receipt=upload))
@@ -13879,7 +14535,25 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
     root = Path(window.environment['HOMECLOUD_RECOVERY_ROOT'])
     arguments = (['backup-ordinary-application'] if action == 'backup'
                  else ['restore-ordinary-application',generation])
-    with ordinary_ssd_writer_drain(factory,confirm_runtime,prove_owned,action=action,generation=generation) as handoff:
+    append=external_binding_has_append(external)
+    options={}
+    if append:
+        active=validate_append_generation_receipt(json.loads(window.environment[_APPEND_HANDOFF],object_pairs_hook=unique_upload_json))
+        def retire_writer(confirm_idle):
+            require(append_ledger_read(append_ledger_directory(),'active.json')==active,'ordinary writer generation changed before stop')
+            retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
+        def restart_writer():
+            require(append_ledger_read(append_ledger_directory(),'retired-'+active['generationId']+'.json')==dict(active,phase='retired'),'ordinary writer retirement missing')
+            # Exact current signed DB, not pre-restore identity. Child has proved
+            # PDO restore and holds marker; query zero unresolved again here.
+            database=qualify_upload_runtime(config,deps,installed,project,roles=('db',),expected_receipt=upload)['containers']['db']['container_id']
+            result=check_output(config,deps,docker_prefix(config)+['exec',database,'/bin/sh','-ec',
+                'test -n "$POSTGRES_USER"; exec env -i PATH=/usr/local/bin:/usr/bin:/bin PGCONNECT_TIMEOUT=3 psql -X -Atqw -v ON_ERROR_STOP=1 -h /var/run/postgresql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"',
+                'nfs-append-check',"SELECT NOT EXISTS(SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))"],timeout=10)
+            require(result=='t','NFS append pending operations after restore or backup')
+            start_registered_append_writer(config,deps,installed,project,external)
+        options={'retire_append':retire_writer,'restart_append':restart_writer}
+    with ordinary_ssd_writer_drain(factory,confirm_runtime,prove_owned,action=action,generation=generation,**options) as handoff:
         with transport['open_ssd_drain_channel'](handoff) as channel:
             parent, child, notify = channel
             environment = {**window.environment,'HOMECLOUD_ORDINARY_DRAIN_FD':str(child.fileno())}
@@ -13889,6 +14563,7 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
                 cwd=str(root),env=environment,pass_fds=(*window.descriptors,child.fileno()),
                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                 timeout=24*3600,drain_channel=(parent,child,notify),drain_prepare_timeout=24*3600,
+                **({'append_recovery':True} if append else {}),
             )
     require(outcome.returncode == 0 and 1 <= len(outcome.stdout) <= 4096,
             'ordinary writer operation did not complete; inspect retained maintenance')
@@ -15527,6 +16202,8 @@ def main(argv=None, deps=None):
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
                                         'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
+                                        'activate-external-nfs-append-libraries', 'activate-external-nfs-append-libraries-test',
+                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
@@ -15587,6 +16264,12 @@ def main(argv=None, deps=None):
 
     require(args.generation is None, 'unexpected worker argument')
 
+    if args.mode in ('retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer'):
+        require(args.generation is None,'unexpected writer retirement selector')
+        return recover_stopped_nfs_append_writer(deps,restart=args.mode.startswith('recover-'))
+    if args.mode in ('activate-external-nfs-append-libraries','activate-external-nfs-append-libraries-test'):
+        require(args.generation is None,'unexpected NFS append enrollment selector')
+        return activate_external_nfs_append_libraries(deps,**({'channel':'test'} if args.mode.endswith('-test') else {}))
     if args.mode == 'activate-external-nfs-libraries':
         return activate_external_nfs_libraries(deps)
     if args.mode == 'activate-external-nfs-libraries-test':

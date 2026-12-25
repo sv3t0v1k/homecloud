@@ -23,6 +23,7 @@ import {
   isNfsSourceIdentity,
   nfsBindingVersion,
   type NfsNodeBinding,
+  type AppendVisibilityCut,
 } from "../external-libraries/nfs/nfs-library-adapter";
 
 type Target =
@@ -123,6 +124,7 @@ export class FavoritesService {
           [actor.userId, LIMIT],
         );
         const access = new Map<string, Access>();
+        const cuts = new Map<string, AppendVisibilityCut>();
         const visible: Resolved[] = [];
         for (const row of rows) {
           const resolved = await this.resolve(
@@ -130,6 +132,7 @@ export class FavoritesService {
             actor,
             parseTarget(row.target_key),
             access,
+            cuts,
           );
           if (
             !resolved ||
@@ -174,6 +177,7 @@ export class FavoritesService {
             ).map((row) => [row.target_key, row.external_identity]),
           );
           const access = new Map<string, Access>();
+          const cuts = new Map<string, AppendVisibilityCut>();
           const fresh: Favorite[] = [];
           for (const entry of verified) {
             const key = entry.favorite.key;
@@ -184,6 +188,7 @@ export class FavoritesService {
               actor,
               parseTarget(key),
               access,
+              cuts,
             );
             if (!resolved || (resolved.pinIdentity ?? null) !== rows.get(key))
               continue;
@@ -331,6 +336,7 @@ export class FavoritesService {
     actor: UserInfo,
     target: Target,
     access: Map<string, Access>,
+    cuts?: Map<string, AppendVisibilityCut>,
   ): Promise<Resolved | undefined> {
     if ("fileId" in target) {
       const [file] = await manager.query<OwnRow[]>(
@@ -429,6 +435,7 @@ export class FavoritesService {
           libraryId,
           nodeId,
           entry.kind,
+          cuts,
         );
       } catch {
         return;

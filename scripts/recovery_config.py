@@ -650,7 +650,191 @@ def load_signed_recovery_preflight(storage, root, manifest):
     return preflight
 
 
+# Separate v3 reference planning and recovery admission. A metadata plan is
+# not authority to touch an archive or its data. Actual recovery requires both
+# signed host locks, the exact root-owned retired generation, and the signed DB
+# pending-state guard under the existing writer inhibitor. Legacy paths still
+# refuse v3 rather than treating remote wrappers as local source bytes.
+_APPEND_ENV='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
+_APPEND_WRITER_ENV='HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
+_APPEND_UPLOAD_ENABLE='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED'
+ORDINARY_APPEND_GENERATION='HOMECLOUD_ORDINARY_APPEND_GENERATION'
+_APPEND_PROFILE_FIELDS=("version","kind","key","server","exportPath","filesystemRoot",
+    "minor","security","rootHandleSha256","markerHandleSha256","markerSha256",
+    "stagingHandleSha256","uploadDirectory","uploadHandleSha256")
+
+
+def _ordinary_reject_unwired_append(external):
+    if external is not None and ('append_writer' in external or _APPEND_ENV in external['backend']['environment'] or _APPEND_UPLOAD_ENABLE in external['backend']['environment']):
+        raise ConfigError('ordinary recovery requires signed drained NFS append reference-only coordinator')
+
+
+def _ordinary_append_identity(profile):
+    import ipaddress
+    if (type(profile) is not dict or set(profile)!=set(_APPEND_PROFILE_FIELDS)
+            or type(profile['version']) is not int or profile['version']!=3
+            or profile['kind']!='nfs4-appendonly' or type(profile['minor']) is not int or profile['minor']!=2
+            or profile['security']!='sys' or type(profile['key']) is not str
+            or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',profile['key'])
+            or type(profile['server']) is not str or str(ipaddress.IPv4Address(profile['server']))!=profile['server']
+            or int(profile['server'].split('.')[0]) in (0,127) or int(profile['server'].split('.')[0])>=224):
+        raise ValueError()
+    for field in ('exportPath','filesystemRoot'):
+        value=profile[field]
+        if (type(value) is not str or len(value)>255 or not re.fullmatch(r'/(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?',value)
+                or any(part in ('.','..') for part in value.split('/'))):
+            raise ValueError()
+    handles=('rootHandleSha256','markerHandleSha256','stagingHandleSha256','uploadHandleSha256')
+    if (any(type(profile[field]) is not str or not re.fullmatch(r'[a-f0-9]{64}',profile[field]) for field in handles+('markerSha256',))
+            or len({profile[field] for field in handles})!=4):
+        raise ValueError()
+    name=profile['uploadDirectory']
+    if (type(name) is not str or not name or len(name.encode('utf-8'))>255 or '/' in name or chr(92) in name
+            or name in ('.','..','.homecloud-nfs-source','.homecloud-nfs-staging')
+            or any(ord(char)<32 or ord(char)==127 for char in name)):
+        raise ValueError()
+    stable=['nfs-append-v1']+[profile[field] for field in _APPEND_PROFILE_FIELDS]+['.homecloud-nfs-staging',1001,65533]
+    return 'nfs-append-v1:'+hashlib.sha256(json.dumps(stable,separators=(',',':'),ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def ordinary_ssd_append_reference_inventory(external):
+    """Metadata-only plan; not authorization to capture or replay application data."""
+    if external is None:return None
+    try:
+        backend=external['backend'];env=backend['environment']
+        if _APPEND_ENV not in env:
+            if 'append_writer' in external or _APPEND_UPLOAD_ENABLE in env:raise ValueError()
+            return None
+        if env.get(_APPEND_UPLOAD_ENABLE) != '1':raise ValueError()
+        raw=env[_APPEND_ENV]
+        if type(raw) is not str or not 0<len(raw)<=16384:raise ValueError()
+        profiles=json.loads(raw)
+        if (type(profiles) is not list or len(profiles)!=1
+                or json.dumps(profiles,sort_keys=True,separators=(',',':'),ensure_ascii=True)!=raw):raise ValueError()
+        profile=profiles[0];identity=_ordinary_append_identity(profile);key=profile['key']
+        authority=external['authority_sha256']
+        if type(authority) is not str or not re.fullmatch(r'[a-f0-9]{64}',authority):raise ValueError()
+        rw='/mnt/homecloud-external-rw/'+key;ro='/mnt/homecloud-external-append-read/'+key;ipc='/run/homecloud-nfs-append/transport'
+        target='/run/homecloud-nfs-append'
+        def bind(source,target,readonly):
+            return {'type':'bind','source':source,'target':target,'read_only':readonly,'bind':{'create_host_path':False}}
+        expected_writer={'image':'${RELEASE_BACKEND_IMAGE}','entrypoint':['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'],
+            'command':[],'user':'1001:65533','network_mode':'none','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],
+            'restart':'unless-stopped','platform':'linux/amd64','init':True,'cpus':1.0,'mem_limit':'256m','memswap_limit':'256m','pids_limit':32,
+            'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},
+            'environment':{_APPEND_WRITER_ENV:raw},
+            'volumes':[bind(rw,'/external-libraries-rw/'+key,False),bind(ipc,target,False)]}
+        if external['append_writer']!=expected_writer:raise ValueError()
+        expected_reader=[bind(ro,'/external-libraries-append/'+key,True),bind(ipc,target,True)]
+        mounts=backend['volumes']
+        if type(mounts) is not list or any(mounts.count(item)!=1 for item in expected_reader):raise ValueError()
+        old=[]
+        def overlaps(a,b):return a==b or a.startswith(b.rstrip('/')+'/') or b.startswith(a.rstrip('/')+'/')
+        for m in mounts:
+            if m in expected_reader:continue
+            if (type(m) is not dict or m.get('type')!='bind' or type(m.get('source')) is not str or type(m.get('target')) is not str
+                    or any(overlaps(m['source'],path) for path in (rw,ro,ipc))
+                    or any(overlaps(m['target'],path) for path in ('/external-libraries-rw','/external-libraries-append',target))):raise ValueError()
+            old.append(m)
+        legacy={'authority_sha256':authority,'backend':{'environment':{k:v for k,v in env.items() if k not in (_APPEND_ENV,_APPEND_UPLOAD_ENABLE)},'volumes':old}}
+        nfs=ordinary_ssd_nfs_references(legacy)
+        local=json.loads(env['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'])
+        if type(local) is not list:raise ValueError()
+        entries=ordinary_ssd_external_entries(legacy) if local or nfs is not None else []
+        previous=nfs['nfs_sources'] if nfs is not None else []
+        if key in {row['key'] for row in entries}|{row['source_key'] for row in previous} or len(entries)+len(previous)+1>16:raise ValueError()
+        return {'reference':{'nfs_authority_sha256':authority,'nfs_sources':previous,
+                            'nfs_append_sources':[{'source_key':key,'source_identity':identity,'contents':'reference-only'}]},
+                'nas_wrapper_paths':sorted([ro,rw]),'ipc_path':ipc,'legacy':legacy}
+    except (ValueError,TypeError,KeyError,RecursionError,UnicodeError):
+        raise ConfigError('NFS append reference-only writer fence or paired projection unavailable') from None
+
+def ordinary_ssd_append_reference_plan(external,write_fence):
+    """Only a trusted closed generation and zero unresolved operations admit capture."""
+    inventory=ordinary_ssd_append_reference_inventory(external)
+    if inventory is None:return None
+    reference=inventory['reference'];f=write_fence
+    if (type(f) is not dict or set(f)!={'format','authority_sha256','source_identity','writer_generation',
+            'admission_closed','generation_retired','all_children_reaped','unresolved_operations'}
+            or f['format']!='homecloud-nfs-append-drain-v1' or f['authority_sha256']!=reference['nfs_authority_sha256']
+            or f['source_identity']!=reference['nfs_append_sources'][0]['source_identity']
+            or type(f['writer_generation']) is not str or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',f['writer_generation'])
+            or any(f[k] is not True for k in ('admission_closed','generation_retired','all_children_reaped'))
+            or type(f['unresolved_operations']) is not int or f['unresolved_operations']!=0):
+        raise ConfigError('NFS append reference-only writer fence unavailable')
+    return {k:v for k,v in inventory.items() if k!='legacy'}
+
+
+def ordinary_append_retirement_evidence(active,retired,current,reference):
+    """Compare only exact, already validated receipts (never archive fields)."""
+    if (type(active) is not dict or active.get('phase')!='active' or current is not None
+            or retired!=dict(active,phase='retired')
+            or active.get('authoritySha256')!=reference['nfs_authority_sha256']
+            or active.get('sourceIdentity')!=reference['nfs_append_sources'][0]['source_identity']):
+        raise ConfigError('Exact NFS append generation has not permanently retired')
+    return {'writer_generation':active['generationId'],'authority_sha256':active['authoritySha256'],
+            'source_identity':active['sourceIdentity']}
+
+
+def _verify_append_retired(environment,reference,confirm_scope):
+    """Use only the original signed worker and durable root ledger under both locks."""
+    import recovery_storage as storage
+    locks=storage.verify_user_recovery_locks(environment)
+    _runtime,manifest=storage.verify_user_recovery_identity(environment,include_manifest=True)
+    root=storage.user_recovery_runtime_root(environment)
+    relative='deploy/user/update-worker.py'
+    raw=signed_recovery_source(storage,root,manifest,relative)
+    worker={'__name__':'homecloud_signed_append_retirement','__file__':str(root/relative)}
+    exec(compile(raw,str(root/relative),'exec'),worker)
+    if (not isinstance(worker.get('Refusal'),type) or not issubclass(worker['Refusal'],Exception)
+            or not all(callable(worker.get(k)) for k in ('append_ledger_read','append_ledger_directory','validate_append_generation_receipt','unique_upload_json','_nfs_profile_present'))):
+        raise ConfigError('Signed NFS append retirement authority unavailable')
+    try:
+        handoff=environment[ORDINARY_APPEND_GENERATION]
+        if type(handoff) is not str or not 1<=len(handoff)<=4096 or not handoff.isascii():raise ValueError()
+        active=worker['validate_append_generation_receipt'](json.loads(handoff,object_pairs_hook=worker['unique_upload_json']))
+        if (handoff!=json.dumps(active,sort_keys=True,separators=(',',':'),ensure_ascii=True)
+                or handoff!=os.environ.get(ORDINARY_APPEND_GENERATION)):raise ValueError()
+        directory=worker['append_ledger_directory']()
+        if worker['_nfs_profile_present'](directory/'retirement.pending.json'):raise ValueError()
+        read=worker['append_ledger_read']
+        retired=read(directory,'retired-'+active['generationId']+'.json')
+        evidence=ordinary_append_retirement_evidence(active,retired,read(directory,'active.json'),reference)
+        if (read(directory,'retired-'+active['generationId']+'.json')!=retired or read(directory,'active.json') is not None
+                or worker['_nfs_profile_present'](directory/'retirement.pending.json')):
+            raise ValueError()
+        if storage.verify_user_recovery_locks(environment)!=locks or not confirm_scope():raise ValueError()
+        return evidence
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,worker['Refusal']):
+        raise ConfigError('Exact NFS append retirement evidence unavailable') from None
+
+
+def verify_ordinary_append_retired(environment,approved):
+    reference=approved['plan'].get('manual_nfs_reference',{})
+    if 'nfs_append_sources' not in reference:
+        if ORDINARY_APPEND_GENERATION in environment:raise ConfigError('Unexpected NFS append recovery generation')
+        return None
+    intent=read_manual_ssd_recovery_intent(environment)
+    if intent!=approved['intent'] or intent['action'] not in ('backup','restore'):
+        raise ConfigError('NFS append retirement proof requires owned writer operation')
+    return _verify_append_retired(environment,reference,lambda:read_manual_ssd_recovery_intent(environment)==intent)
+
+
+def verify_checkpoint_append_retired(environment,plan):
+    reference=plan.get('checkpoint_nfs_reference')
+    if reference is None:
+        if ORDINARY_APPEND_GENERATION in environment:raise ConfigError('Unexpected NFS append checkpoint generation')
+        return None
+    if (read_manual_ssd_recovery_intent(environment) is not None
+            or 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' not in environment
+            or reference['nfs_authority_sha256'] != environment.get('HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256')):
+        raise ConfigError('NFS append retirement proof requires signed update checkpoint')
+    return _verify_append_retired(environment,reference,lambda:qualify_user_upload_recovery_config(
+        environment,verify_physical='upload_physical' in plan)==plan)
+
+
 def ordinary_ssd_external_paths(external):
+    _ordinary_reject_unwired_append(external)
     roots = set()
     if external is not None:
         volumes = external['backend']['volumes']
@@ -668,6 +852,7 @@ def ordinary_ssd_nfs_references(external):
     No remote path, mount state or bytes are consulted; the worker's combined
     authority binds the exact raw NFS profile and canonical Compose overlay.
     """
+    _ordinary_reject_unwired_append(external)
     if external is None:
         return None
     env = external['backend']['environment']
@@ -902,7 +1087,8 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
         fixed_path = config_dir / 'external-libraries.compose.json'
         expected_external = manual['external'] if manual is not None else None
         profile_present = (os.path.lexists(fixed_path) or os.path.lexists(config_dir / 'external-libraries.json')
-                           or os.path.lexists(config_dir / 'external-libraries-nfs.json'))
+                           or os.path.lexists(config_dir / 'external-libraries-nfs.json')
+                           or os.path.lexists(config_dir / 'external-libraries-nfs-append.json'))
         if manual is not None and profile_present and expected_external is None:
             raise ConfigError('manual SSD recovery omits the locally enrolled external library')
         if (expected_external is not None or external_key in environment or authority_key in environment
@@ -911,7 +1097,9 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
             if not callable(qualify_external) or contract['mode'] != 'on':
                 raise ConfigError('signed recovery lacks external library support')
             try:
-                external = qualify_external(config, manifest)
+                external = (qualify_external(config, manifest, append_qualification=True)
+                            if (manual is not None or 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in environment) and os.path.lexists(config_dir / 'external-libraries-nfs-append.json')
+                            else qualify_external(config, manifest))
             except worker['Refusal']:
                 raise ConfigError('external library recovery mount qualification refused') from None
             expected_overlay = (expected_external['overlay_sha256'] if manual is not None
@@ -949,7 +1137,8 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
         }
         if external is not None:
             try:
-                if qualify_external(config, manifest) != external:
+                if (qualify_external(config,manifest,append_qualification=True) if 'append_writer' in external
+                    else qualify_external(config,manifest)) != external:
                     raise ConfigError('external library checkpoint authority changed')
             except worker['Refusal']:
                 raise ConfigError('external library checkpoint qualification refused') from None
@@ -958,20 +1147,40 @@ def qualify_user_upload_recovery_config(environment, *, verify_physical=False):
                 plan['external_authority_sha256'] = external['authority_sha256']
         if verify_physical:
             plan['upload_physical'] = physical
+        if manual is None and external is not None and 'append_writer' in external:
+            if ('HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' not in environment or
+                    ORDINARY_APPEND_GENERATION not in environment):
+                raise ConfigError('NFS append update checkpoint requires exact generation handoff')
+            append=ordinary_ssd_append_reference_inventory(external)
+            legacy=append['legacy']
+            if not legacy['backend']['volumes']:legacy=None
+            wrappers=ordinary_ssd_nfs_wrapper_paths(legacy)
+            plan['checkpoint_nfs_reference']=append['reference']
+            plan['checkpoint_nfs_wrapper_paths']=sorted(set(wrappers+append['nas_wrapper_paths']+[append['ipc_path']]))
+            plan['checkpoint_external_paths']=sorted(set(ordinary_ssd_external_paths(legacy))-set(wrappers))
         if manual is not None:
             if read_manual_ssd_recovery_intent(environment) != manual:
                 raise ConfigError('manual SSD recovery handoff changed during qualification')
             plan['manual_ssd_intent'] = manual
             if manual['action'] != 'admission':
-                plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, external)
-                nfs = ordinary_ssd_nfs_references(external)
-                wrappers = ordinary_ssd_nfs_wrapper_paths(external)
-                plan['manual_external_paths'] = sorted(set(ordinary_ssd_external_paths(external))-set(wrappers))
+                append = ordinary_ssd_append_reference_inventory(external)
+                legacy = append['legacy'] if append is not None else external
+                if append is not None and not legacy['backend']['volumes']:
+                    legacy=None
+                plan['manual_data_roots'] = ordinary_ssd_data_roots(inventory, legacy)
+                nfs = ordinary_ssd_nfs_references(legacy)
+                wrappers = ordinary_ssd_nfs_wrapper_paths(legacy)
+                plan['manual_external_paths'] = sorted(set(ordinary_ssd_external_paths(legacy))-set(wrappers))
+                if append is not None:
+                    nfs=append['reference']
+                    # Both NFS wrappers and the dedicated local IPC path are
+                    # protected from backup destinations, keys and writer scans.
+                    wrappers=sorted(set(wrappers+append['nas_wrapper_paths']+[append['ipc_path']]))
                 if nfs is not None:
                     plan['manual_nfs_reference'] = nfs
                     plan['manual_nfs_wrapper_paths'] = wrappers
-                plan['manual_external_entries'] = ordinary_ssd_external_entries(external)
-                plan['manual_live_sources'] = ordinary_ssd_live_sources(external,plan['manual_external_entries'])
+                plan['manual_external_entries'] = ordinary_ssd_external_entries(legacy)
+                plan['manual_live_sources'] = ordinary_ssd_live_sources(legacy,plan['manual_external_entries'])
         return plan
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as error:
         if isinstance(error, ConfigError):

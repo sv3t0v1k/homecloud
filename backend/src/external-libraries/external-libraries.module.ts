@@ -11,6 +11,11 @@ import { ExternalLibraryGuestService } from "./library-guest.service";
 import { ExternalLibraryUploadsService } from "./library-uploads.service";
 import { LibraryDownloadTickets } from "./library-download-ticket";
 import { ExternalLibrariesService } from "./external-libraries.service";
+import { NfsAppendUploadController } from "./nfs-append/nfs-append-upload.controller";
+import {
+  NfsAppendUploadService,
+  NFS_APPEND_UPLOAD_TARGET,
+} from "./nfs-append/nfs-append-upload.service";
 
 @Module({
   imports: [AuthModule],
@@ -19,6 +24,7 @@ import { ExternalLibrariesService } from "./external-libraries.service";
     ExternalLibrariesController,
     ExternalLibraryGuestController,
     ExternalLibraryDownloadsController,
+    NfsAppendUploadController,
   ],
   providers: [
     {
@@ -33,6 +39,11 @@ import { ExternalLibrariesService } from "./external-libraries.service";
     LibraryDownloadTickets,
     ExternalLibraryGuestService,
     ExternalLibraryUploadsService,
+    NfsAppendUploadService,
+    {
+      provide: NFS_APPEND_UPLOAD_TARGET,
+      useExisting: ExternalLibrariesService,
+    },
   ],
 })
 export class ExternalLibrariesModule {}

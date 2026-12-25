@@ -53,6 +53,36 @@ class NfsSignedAuthorityTests(unittest.TestCase):
         self.preflight['qualify_external_sources']=self.combined
         self.overlay.write_bytes(b'old overlay')
         with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{})
+    def test_unwired_append_active_profile_or_activation_fail_closed(self):
+        for name in ('external-libraries-nfs-append.json','external-libraries-nfs-append.activation.json'):
+            path=self.root/name;path.write_bytes(b'v3')
+            try:
+                with self.assertRaisesRegex(w.Refusal,'append'):
+                    w.qualified_external_compose(self.config,{})
+                self.legacy.assert_not_called();self.combined.assert_not_called()
+            finally:path.unlink()
+    def test_v3_opt_in_combined_authority_and_prospective_gate(self):
+        append=self.root/w.EXTERNAL_NFS_APPEND_PROFILE_NAME;pending=self.root/w.EXTERNAL_NFS_APPEND_PENDING_NAME
+        raw=b'{"version":3,"synthetic":"profile"}'
+        plan={'services':{'backend':{'environment':{w.EXTERNAL_NFS_APPEND_ENV:'fixture'},'volumes':[]},'nfs-append-writer':{'fixture':True}}}
+        signed=mock.Mock(return_value=plan)
+        self.preflight.update(EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL=w.EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,qualify_external_append_sources=signed)
+        pending.write_bytes(raw)
+        enrolled=w.qualified_external_compose(self.config,{},append_qualification=True,append_enrollment=True)
+        self.assertEqual(signed.call_args.args,(self.local,self.nfs,pending));self.assertTrue(signed.call_args.kwargs['enrollment'])
+        append.write_bytes(raw);payload=self.publish(plan)
+        binding=w.qualified_external_compose(self.config,{},append_qualification=True)
+        expect={'format':'external-libraries-parity-v3','local_profile_sha256':None,'nfs_profile_sha256':None,'nfs_append_profile_sha256':sha(raw),'overlay_sha256':sha(payload)}
+        self.assertEqual(binding['authority_sha256'],sha(w.canonical(expect).encode('ascii')))
+        self.assertEqual(binding,enrolled);self.assertEqual(binding['append_writer'],plan['services']['nfs-append-writer'])
+        self.assertEqual(w.qualified_external_compose(self.config,{}),binding)
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},append_qualification=False)
+        del self.preflight['qualify_external_append_sources']
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},append_qualification=True)
+        self.preflight['qualify_external_append_sources']=signed;self.overlay.write_bytes(b'wrong')
+        with self.assertRaises(w.Refusal):w.qualified_external_compose(self.config,{},append_qualification=True)
+        self.legacy.assert_not_called();self.combined.assert_not_called()
+
     def test_prospective_enrollment_uses_pending_and_pending_journal_fences_other_modes(self):
         self.pending.write_bytes(NFS_RAW);self.journal.write_bytes(b'activation')
         with self.assertRaisesRegex(w.Refusal,'NFS activation'):w.qualified_external_compose(self.config,{})
