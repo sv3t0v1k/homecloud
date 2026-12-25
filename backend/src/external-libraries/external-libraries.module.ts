@@ -1,5 +1,11 @@
 import { Module } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import {
+  NasEnrollmentBridge,
+  configuredNasBridge,
+} from "./nas-enrollment/nas-enrollment.bridge";
+import { NasEnrollmentService } from "./nas-enrollment/nas-enrollment.service";
+import { NasEnrollmentController } from "./nas-enrollment/nas-enrollment.controller";
 import { AuthModule } from "../auth/auth.module";
 import { GuestLinkRegistry } from "./library-guest-registry";
 import {
@@ -21,12 +27,19 @@ import {
   imports: [AuthModule],
   exports: [ExternalLibrariesService],
   controllers: [
+    NasEnrollmentController,
     ExternalLibrariesController,
     ExternalLibraryGuestController,
     ExternalLibraryDownloadsController,
     NfsAppendUploadController,
   ],
   providers: [
+    {
+      provide: NasEnrollmentBridge,
+      inject: [ConfigService],
+      useFactory: configuredNasBridge,
+    },
+    NasEnrollmentService,
     {
       provide: GuestLinkRegistry,
       inject: [ConfigService],

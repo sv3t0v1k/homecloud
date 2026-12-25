@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import { isDesignatedUpdateAdmin } from "./update-admin";
 import { createHash } from "crypto";
 import { constants } from "fs";
 import { open, readFile } from "fs/promises";
@@ -345,8 +346,7 @@ export class UpdatesService {
   constructor(private readonly config: ConfigService) {}
 
   isAdmin(userId: number): boolean {
-    const id = this.config.get<string>("UPDATE_ADMIN_USER_ID");
-    return !!id && /^[1-9]\d*$/.test(id) && Number(id) === userId;
+    return isDesignatedUpdateAdmin(this.config, userId);
   }
 
   async check() {
