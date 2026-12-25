@@ -1958,6 +1958,101 @@ def authorize_nas_enrollment_probe(request, allowed_servers):
         raise ValueError("NAS address is not approved by the host operator")
     return parsed
 
+
+def _nas_probe_request(request):
+    if type(request) is not dict:
+        raise ValueError("Invalid NAS enrollment probe")
+    parsed = parse_nas_enrollment_request(
+        json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if parsed["action"] != "probe":
+        raise ValueError("NAS enrollment requires a probe request")
+    return parsed
+
+
+def nas_enrollment_mount_plan(request):
+    """Fixed host paths and options; this function never mounts anything."""
+    source = _nas_probe_request(request)
+    key = source["sourceKey"]
+    common = "hard,vers=4.2,proto=tcp,sec=sys,lookupcache=none,nosuid,nodev,noexec,_netdev,nofail"
+    what = source["server"] + ":" + source["exportPath"]
+    if source["mode"] == "read-only":
+        return [{"where": str(_EXT_BASE / key / "export"), "what": what,
+                 "type": "nfs", "options": "ro," + common}]
+    writer = str(_EXT_APPEND_BASE / key / "export")
+    reader = str(_EXT_APPEND_READ_BASE / key / "export")
+    return [{"where": writer, "what": what, "type": "nfs", "options": "rw," + common},
+            {"where": reader, "what": writer, "type": "none",
+             "options": "bind,ro,nosuid,nodev,noexec,_netdev,nofail"}]
+
+
+def nas_enrollment_precheck(request, *, local_raw, nfs_raw, append_raw):
+    """Refuse collisions before any physical mount; preserve current enrollment limits."""
+    source = _nas_probe_request(request)
+    local = _ext_parse_profile(local_raw)[0] if local_raw is not None else {}
+    nfs = _ext_parse_nfs_profile(nfs_raw) if nfs_raw is not None else {}
+    if append_raw is not None:
+        _ext_parse_append_profile(append_raw)
+        # Existing signed v2 and v3 enrollment entrypoints deliberately refuse
+        # changing an active append approval. Do not silently relax them.
+        raise ValueError("Active NFS append authority requires its own enrollment procedure")
+    if (source["sourceKey"] in local or source["sourceKey"] in nfs
+            or len(local) + len(nfs) >= 16):
+        raise ValueError("NAS enrollment key or capacity conflicts with existing libraries")
+    for previous in nfs.values():
+        if source["markerSha256"] == previous["markerSha256"]:
+            raise ValueError("NAS marker already approved")
+        if source["server"] == previous["server"]:
+            a, b = source["exportPath"], previous["exportPath"]
+            if (source["mode"] == "append-only" or a == b
+                    or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")):
+                raise ValueError("NAS export overlaps an existing approval")
+    return nfs
+
+
+def nas_enrollment_profile(request, filesystem_root, handles, *, local_raw, nfs_raw, append_raw):
+    """Build the exact pending profile from independently observed, non-placeholder handles."""
+    source = _nas_probe_request(request)
+    old = nas_enrollment_precheck(source, local_raw=local_raw, nfs_raw=nfs_raw,
+                                  append_raw=append_raw)
+    if not _ext_nfs_path(filesystem_root) or type(handles) is not dict:
+        raise ValueError("Invalid observed NAS filesystem root or handles")
+    common = {
+        "version": 2, "kind": "nfs4-readonly", "key": source["sourceKey"],
+        "server": source["server"], "exportPath": source["exportPath"],
+        "filesystemRoot": filesystem_root, "minor": 2, "security": "sys",
+        "markerSha256": source["markerSha256"],
+    }
+    append = source["mode"] == "append-only"
+    fields = set(_EXT_APPEND_HANDLES) if append else {"rootHandleSha256"}
+    if (set(handles) != fields
+            or any(not _nas_enrollment_digest(value) for value in handles.values())
+            or (append and (len(set(handles.values())) != 4
+                            or any(value in {str(i)*64 for i in range(4)}
+                                   for value in handles.values())))):
+        raise ValueError("NAS enrollment requires observed non-placeholder handles")
+    common.update(handles)
+    if append:
+        common.update(version=3, kind="nfs4-appendonly",
+                      uploadDirectory=source["uploadDirectory"])
+        value = {"version": 3, "sources": [common],
+                 "serverDurability": source["serverDurability"],
+                 "exportIsolation": source["exportIsolation"]}
+    else:
+        value = {"version": 2, "sources": [*old.values(), common]}
+    payload = (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    if append:
+        _ext_parse_append_profile(payload)
+        for previous in old.values():
+            if common["rootHandleSha256"] == previous["rootHandleSha256"]:
+                raise ValueError("Observed NAS handle aliases existing approval")
+    else:
+        parsed = _ext_parse_nfs_profile(payload)
+        if any(parsed[key] != previous for key, previous in old.items()):
+            raise ValueError("Existing NAS approval would change")
+    return payload
+
+
 def _ext_append_identity(raw):
     source=_ext_append_source(raw)
     payload=["nfs-append-v1"]+[source[field] for field in _EXT_APPEND_FIELDS]+[".homecloud-nfs-staging",1001,65533]

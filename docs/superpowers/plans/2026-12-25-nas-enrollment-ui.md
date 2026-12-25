@@ -2,18 +2,18 @@
 
 **Goal:** Add a NAS via the administrator UI on LG 2.0 without manual Compose or changing the tested NFS authorities.
 
-**Architecture:** one strict, bounded host-job queue separate from update requests, using root-owned policy and status, verified installed signed generation and established NFS profile activation. Backend authorizes and publishes typed requests, not mounts.
+**Architecture:** one strict, bounded typed host job using the existing mutually exclusive updater inlet, using root-owned policy and status, verified installed signed generation and established NFS profile activation. Backend authorizes and publishes typed requests, not mounts.
 
 **Spec:** docs/superpowers/specs/2026-12-25-nas-enrollment-ui-design.md.
 
 ## Shared contract (v1)
 
 - Operator policy file /etc/homecloud/nas-enrollment-policy.json (root:root 0600), exact private IPv4 list. No API for editing policy. Missing policy = disabled.
-- Host inlet /var/lib/homecloud-update/inbox/nas-enrollment/request.json (directory root:65533 0770, request 1001:65533 0600, atomic exclusive publication, max 4096 bytes); backend sees existing inbox bind /run/homecloud-update/inbox/nas-enrollment/request.json.
+- Host inlet /var/lib/homecloud-update/inbox/request.json (existing directory and path watcher, request 1001:65533 0600, atomic exclusive publication, max 4096 bytes for NAS only); backend uses the existing inbox bind /run/homecloud-update/inbox/request.json. Discriminate exact NAS format from existing update request without changing ordinary update validation.
 - Host receipt /var/lib/homecloud-update/status/nas-enrollment.json (root:65533 0640, atomic, versioned, bounded; backend read-only via existing status mount). Format 'homecloud-nas-enrollment-status-v1'. Fields:
   - enabled: boolean; state: disabled|idle|queued|probing|verified|activating|connected|failed|manual-recovery-required
   - allowedServers: string[] (approved IPv4 only)
-  - requestId, sourceKey, server, exportPath, mode, receiptSha256, reasonCode, updatedAt: strings or null. mode read-only|append-only|null. Do not expose paths other than the approved user-provided export, secrets or subprocess output.
+  - requestId, sourceKey, server, exportPath, mode, markerSha256, uploadDirectory, receiptSha256, reasonCode, updatedAt: strings or null. mode read-only|append-only|null; uploadDirectory only for append. Do not expose paths other than the approved user-provided export, secrets or subprocess output.
   - reasonCode enum POLICY_DISABLED, ADDRESS_NOT_ALLOWED, INVALID_SOURCE, SOURCE_CONFLICT, MOUNT_FAILED, IDENTITY_MISMATCH, UPLOADS_BUSY, HOST_BUSY, PROBE_TIMEOUT, ACTIVATION_FAILED, RECOVERY_REQUIRED, STALE_RECEIPT, PROBE_FAILED, CANCELLED, NETWORK_UNREACHABLE, NAS_PREPARATION_REQUIRED, UNAVAILABLE (or null).
 - /external-libraries/admin/nas: GET returns normalized status. POST /probe receives mode, sourceKey, server, exportPath, markerSha256, and ONLY append-only: uploadDirectory, serverDurability='operator-confirmed-sync', exportIsolation='operator-confirmed-no-alias'. Backend generates requestId(UUIDv4) and adds format='homecloud-nas-enrollment-v1', action='probe'. POST /activate or /cancel receives requestId, receiptSha256, backend adds format and action. All responses same status shape. Use configured signed updater admin ID + live DB administrator access; do not authorize stateless role claims alone. Missing/unsafe bridge fails closed. Probe only idle/connected/failed (terminal states only after host consumed request); activate/cancel only verified and exact receipt. No arbitrary path or options. No duplicate job.
 - Human workflow: check (no existing file writes/active-profile mutation); show result and independent marker/attestation; explicitly activate (or cancel); polling must tolerate maintenance, no blind resubmission; connected source then existing registration/name, index and ACL.

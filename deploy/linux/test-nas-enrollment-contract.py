@@ -103,5 +103,85 @@ class EnrollmentContractTests(unittest.TestCase):
                 self.policy(raw(value))
 
 
+class EnrollmentProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.assertIn("nas_enrollment_profile", P)
+        self.plan = P["nas_enrollment_profile"]
+        self.mounts = P["nas_enrollment_mount_plan"]
+
+    def existing_ro(self):
+        return {"version": 2, "kind": "nfs4-readonly", "key": "older",
+                "server": "192.168.20.25", "exportPath": "/exports/archive",
+                "filesystemRoot": "/", "minor": 2, "security": "sys",
+                "rootHandleSha256": "b"*64, "markerSha256": "c"*64}
+
+    def append(self):
+        return probe(mode="append-only", uploadDirectory="Входящие",
+                     serverDurability="operator-confirmed-sync",
+                     exportIsolation="operator-confirmed-no-alias")
+
+    def test_existing_read_approval_is_byte_semantically_unchanged(self):
+        old = self.existing_ro()
+        previous = raw({"version": 2, "sources": [old]})
+        profile = self.plan(probe(), "/", {"rootHandleSha256": "f"*64},
+                            local_raw=None, nfs_raw=previous, append_raw=None)
+        parsed = P["_ext_parse_nfs_profile"](profile)
+        self.assertEqual(parsed["older"], old)
+        self.assertEqual(parsed["nas-lab"]["rootHandleSha256"], "f"*64)
+        self.assertEqual(parsed["nas-lab"]["markerSha256"], HASH)
+        mounts = self.mounts(probe())
+        self.assertEqual(mounts, [{"where": "/mnt/homecloud-external/nas-lab/export",
+                                  "what": "192.168.20.25:/exports/media",
+                                  "type": "nfs", "options": "ro,hard,vers=4.2,proto=tcp,sec=sys,lookupcache=none,nosuid,nodev,noexec,_netdev,nofail"}])
+
+    def test_append_plan_has_separate_ro_projection_and_exact_immutable_scope(self):
+        request = self.append()
+        handles = dict(zip(("rootHandleSha256","markerHandleSha256","stagingHandleSha256","uploadHandleSha256"),
+                           ("a"*64,"b"*64,"c"*64,"d"*64)))
+        profile = self.plan(request, "/", handles, local_raw=None, nfs_raw=None, append_raw=None)
+        source = P["_ext_parse_append_profile"](profile)["nas-lab"]
+        self.assertEqual(source["uploadDirectory"], "Входящие")
+        self.assertEqual(source["server"], "192.168.20.25")
+        self.assertEqual({k:source[k] for k in handles}, handles)
+        mounts = self.mounts(request)
+        self.assertEqual(mounts[0]["where"], "/mnt/homecloud-external-rw/nas-lab/export")
+        self.assertTrue(mounts[0]["options"].startswith("rw,hard,vers=4.2,"))
+        self.assertEqual(mounts[1]["where"], "/mnt/homecloud-external-append-read/nas-lab/export")
+        self.assertEqual(mounts[1]["what"], mounts[0]["where"])
+        self.assertEqual(mounts[1]["options"], "bind,ro,nosuid,nodev,noexec,_netdev,nofail")
+
+    def test_existing_key_marker_overlapping_export_or_writable_are_never_replaced(self):
+        old = self.existing_ro()
+        previous = raw({"version": 2, "sources": [old]})
+        for request in (probe(sourceKey="older"), probe(markerSha256=old["markerSha256"]),
+                        probe(exportPath="/exports"), probe(exportPath="/exports/archive/child"),
+                        self.append()):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.plan(request, "/", {"rootHandleSha256": "f"*64},
+                          local_raw=None,nfs_raw=previous,append_raw=None)
+        local = {"version":1,"sources":[{"key":"nas-lab","filesystemUuid":"12345678-1234-1234-1234-123456789abc",
+                 "filesystemRoot":"/","filesystemType":"ext4","inode":"12","birthtimeNs":"123"}],
+                 "writers":[],"guestRegistry":None}
+        with self.assertRaises(ValueError):
+            self.plan(probe(), "/", {"rootHandleSha256": "f"*64},
+                      local_raw=raw(local),nfs_raw=None,append_raw=None)
+        old_append = self.plan(self.append(), "/", {
+            "rootHandleSha256":"a"*64,"markerHandleSha256":"b"*64,
+            "stagingHandleSha256":"c"*64,"uploadHandleSha256":"d"*64},
+            local_raw=None,nfs_raw=None,append_raw=None)
+        with self.assertRaises(ValueError):
+            self.plan(probe(server="10.77.0.1"), "/", {"rootHandleSha256":"f"*64},
+                      local_raw=None,nfs_raw=None,append_raw=old_append)
+
+    def test_unobserved_or_placeholder_handles_not_published(self):
+        for handles in ({}, {"rootHandleSha256": "0"*64},
+                        {"rootHandleSha256":"f"*64,"extra":"x"}):
+            with self.subTest(handles=handles),self.assertRaises(ValueError):
+                self.plan(probe(), "/", handles, local_raw=None,nfs_raw=None,append_raw=None)
+        with self.assertRaises(ValueError):
+            self.plan(probe(), "/a/..", {"rootHandleSha256":"f"*64},
+                      local_raw=None,nfs_raw=None,append_raw=None)
+
+
 if __name__ == "__main__":
     unittest.main()
