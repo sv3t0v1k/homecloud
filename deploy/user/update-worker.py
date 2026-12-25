@@ -758,7 +758,7 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, site_edge_receipt=None, checkpoint_capture=None):
+def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, site_edge_receipt=None, checkpoint_capture=None, nas_state=None):
     """Reject unfinished maintenance while holding both locks.
 
     Specialized recovery may bypass only its own exact intent; never both.
@@ -771,6 +771,11 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_acti
         'unfinished NFS activation requires exact signed replay')
     require(allow_append_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
             'unfinished NFS append activation requires the signed v3 coordinator')
+    if nas_state is None:
+        require(not _nfs_profile_present(nas_pending_state()),'unfinished NAS operation requires reconciliation')
+    else:
+        require(nas_read_state()==nas_state and site_edge_receipt is None and checkpoint_capture is None,
+                'NAS operation lacks its exact root journal')
     root = CONFIG_PATH.parent / 'maintenance'
 
     verify_deployment_parents(root)
@@ -805,6 +810,11 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_acti
     if checkpoint_capture is not None:
         verify_ssd_restart_inhibitor(root/'maintenance.inhibit',checkpoint_capture['marker_identity'],
                                      operation_id=checkpoint_capture['operation_id'],running=False)
+        blocked.remove('maintenance.inhibit')
+
+    if nas_state is not None and nas_state.get('phase') in ('activating','committing'):
+        nas_verify_activation_fence(nas_state)
+        blocked.remove('nas-enrollment.pending.json')
         blocked.remove('maintenance.inhibit')
 
     for name in os.listdir(root):
@@ -10538,7 +10548,7 @@ def recover_stopped_nfs_append_writer(deps,*,channel=None,restart=False):
     finally:release_operation_locks(descriptors)
 
 
-def activate_external_nfs_append_libraries(deps,*,channel=None):
+def activate_external_nfs_append_libraries(deps,*,channel=None, nas_state=None, held_descriptors=None):
     """Explicit host-only approval; one immutable writable export, stopped stack.
     No arbitrary path or implicit v2 migration. Reconnect repeats same receipt.
     """
@@ -10546,9 +10556,10 @@ def activate_external_nfs_append_libraries(deps,*,channel=None):
     require(os.geteuid()==0 and sys.platform=='linux' and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
             'NFS append enrollment requires permanent signed Linux launcher')
     config=load_config();channel=configured_channel(config) if channel is None else channel;check_ssd_setup(config,channel)
-    descriptors=acquire_operation_locks()
+    require((nas_state is None)==(held_descriptors is None),'NAS operation must borrow and verify its exact locks')
+    descriptors=held_descriptors if held_descriptors is not None else acquire_operation_locks()
     try:
-        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(allow_append_activation=True)
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(allow_append_activation=True,**({"nas_state":nas_state} if nas_state is not None else {}))
         require(not journal_exists() and not os.path.lexists(checkpoint_intent()) and not os.path.lexists(BASE_DIR/'inbox'/'request.json')
                 and not os.path.lexists(BASE_DIR/'status'/'archiving.json'),'NFS append requires idle signed updater')
         root=CONFIG_PATH.parent;key=load_public_key();installed,payload=read_installed_lock()
@@ -10602,7 +10613,8 @@ def activate_external_nfs_append_libraries(deps,*,channel=None):
         check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--force-recreate','--wait','--wait-timeout','180',*roles],timeout=240)
         qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
         print('EXTERNAL_NFS_APPEND_COMPOSE_READY')
-    finally:release_operation_locks(descriptors)
+    finally:
+        if held_descriptors is None:release_operation_locks(descriptors)
 
 
 def activate_external_libraries(deps, *, channel=None):
@@ -10696,7 +10708,7 @@ def activate_external_libraries(deps, *, channel=None):
         release_operation_locks(descriptors)
 
 
-def activate_external_nfs_libraries(deps, *, channel=None):
+def activate_external_nfs_libraries(deps, *, channel=None, nas_state=None, held_descriptors=None):
     """Approve an append-only NFS v2 profile on a deliberately stopped stack."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'NFS enrollment requires root Linux host')
     require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
@@ -10706,10 +10718,11 @@ def activate_external_nfs_libraries(deps, *, channel=None):
     check_ssd_setup(config, channel)
     ready = ('EXTERNAL_NFS_LIBRARIES_TEST_COMPOSE_READY' if channel == 'test'
              else 'EXTERNAL_NFS_LIBRARIES_COMPOSE_READY')
-    descriptors = acquire_operation_locks()
+    require((nas_state is None)==(held_descriptors is None),'NAS operation must borrow and verify its exact locks')
+    descriptors = held_descriptors if held_descriptors is not None else acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors)
-        assert_no_foreign_operation(allow_nfs_activation=True)
+        assert_no_foreign_operation(allow_nfs_activation=True,**({"nas_state":nas_state} if nas_state is not None else {}))
         require(not journal_exists() and not os.path.lexists(checkpoint_intent())
                 and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json')
                 and not os.path.lexists(BASE_DIR / 'status' / 'archiving.json'),
@@ -10787,6 +10800,9 @@ def activate_external_nfs_libraries(deps, *, channel=None):
             comparison, json.loads(ssd_raw, object_pairs_hook=unique_upload_json)['services']['backend'])
         baseline = json.loads(check_output(config, deps, base_compose_command(
             config, upload_receipt=ssd) + ['config', '--format', 'json']))
+        edge=qualified_active_site_edge(config)
+        if edge is not None:
+            baseline=json.loads(check_output(config,deps,base_compose_command(config,upload_receipt=ssd)+['-f',edge['path'],'config','--format','json']))
         roles = {'db', 'backend', 'frontend', 'ingress'}
         require(comparison == baseline and rendered.get('name') == project
                 and set(rendered['services']) in (roles, roles | {'preview-worker'}),
@@ -10816,7 +10832,7 @@ def activate_external_nfs_libraries(deps, *, channel=None):
         qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
         print(ready)
     finally:
-        release_operation_locks(descriptors)
+        if held_descriptors is None:release_operation_locks(descriptors)
 
 
 def nas_context(config, deps, installed, payload, project):
@@ -10885,6 +10901,110 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
         # Never roll back unknown partial mounts or mutate an active authority.
         # The durable root state retains the exact plan for bounded recovery.
         publish_nas_status('manual-recovery-required',allowed,request,reason='RECOVERY_REQUIRED')
+        raise
+
+
+def nas_exclusive_private_file(path, payload):
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    with os.fdopen(fd,'wb') as stream:
+        os.fchown(stream.fileno(),ROOT_UID,ROOT_GID);os.fchmod(stream.fileno(),0o600)
+        stream.write(payload);stream.flush();os.fsync(stream.fileno());info=os.fstat(stream.fileno())
+    fsync_dir(path.parent)
+    return [info.st_dev,info.st_ino]
+
+
+def nas_activation_marker(state):
+    return (canonical({'format':'homecloud-nas-activation-v1','receiptSha256':state['receiptSha256']})+'\n').encode('ascii')
+
+
+def nas_verify_activation_fence(state):
+    root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
+    for path,payload,identity in ((marker,b'homecloud-maintenance-v1\n',state.get('inhibitorIdentity')),
+                        (nas_pending_activation(),nas_activation_marker(state),state.get('activationIdentity'))):
+        require(type(identity) is list and len(identity)==2 and all(type(value) is int for value in identity),
+                'NAS fence identity missing')
+        require(read_upload_config_bytes(path,0o600,1024)==payload,'NAS fence content changed')
+        info=path.lstat();require([info.st_dev,info.st_ino]==identity,'NAS fence inode changed')
+
+
+def nas_begin_activation(state):
+    root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
+    activating=dict(state,phase='activating');nas_write_state(activating)
+    activate_id=nas_exclusive_private_file(nas_pending_activation(),nas_activation_marker(activating))
+    inhibit_id=nas_exclusive_private_file(marker,b'homecloud-maintenance-v1\n')
+    activating.update(inhibitorIdentity=inhibit_id,activationIdentity=activate_id)
+    nas_write_state(activating);nas_verify_activation_fence(activating)
+    return activating
+
+
+def nas_retire_activation(state):
+    require(nas_read_state()==state,'NAS activation journal changed')
+    nas_verify_activation_fence(state)
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    marker.unlink();fsync_dir(marker.parent)
+    nas_pending_activation().unlink();fsync_dir(marker.parent)
+    nas_remove_state(state)
+
+
+def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight,ssd,policy,allowed,request,state,raw,identity):
+    original=nas_match_confirmation(preflight,request,state)
+    preflight['authorize_nas_enrollment_probe'](original,allowed)
+    authorities=nas_authorities();nas_ensure_pending_available(authorities)
+    # Approval is not merely a hash from the API: re-open the exact same
+    # marker and file handles, check current signed generation and root policy.
+    profile,mounts=nas_observe(preflight,original,authorities)
+    require(nas_receipt(preflight,original,installed,policy,authorities,profile,mounts)==state['receiptSha256']
+            and state['manifestSha256']==installed['manifest_sha256'] and state['policySha256']==_nfs_sha(policy)
+            and state['authorities']=={name:_nfs_sha(value) for name,value in authorities.items()}
+            and state['profileHex']==profile.hex() and state['mountIds']==mounts,'NAS verified receipt changed')
+    require(qualified_active_site_edge(config,deps=deps) is not None,'NAS online enrollment requires the signed site edge')
+    old_binding=qualified_external_compose(config,installed)
+    require(not external_binding_has_append(old_binding),'existing append writer requires its own enrollment procedure')
+    verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(nas_state=state)
+    command=qualified_compose_command(config,old_binding,upload_receipt=ssd)
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+    roles=set(rendered['services']);require(roles in ({'db','backend','frontend','ingress'},{'db','backend','frontend','ingress','preview-worker'}),'unexpected NAS source roles')
+    factory, confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,ssd)
+    publish_nas_status('activating',allowed,original,receipt=state['receiptSha256']);consume_nas_inbox(raw,identity)
+    activating=None;stop_started=False
+    try:
+        # Do not stop or publish pending profiles if active writes fail to drain.
+        with ssd_update_drain(factory,confirm_runtime) as confirm_handoff:
+            confirm_handoff()
+            activating=nas_begin_activation(state)
+            require(close_active_site_edge(config,deps,lock_fds=descriptors),'NAS edge close did not succeed')
+            confirm_handoff()
+            require(read_nas_policy(preflight)==(policy,allowed) and nas_authorities()==authorities
+                    and nas_read_state()==activating,'NAS enrollment authority changed before stop')
+            nas_verify_activation_fence(activating)
+            stop_started=True
+            # The DB session stays locked while all application writers stop.
+            # PostgreSQL itself stops only after the drain transport releases.
+            check_output(config,deps,command+['stop','--timeout','30',*sorted(roles-{'db'})],timeout=150)
+        check_output(config,deps,command+['stop','--timeout','30','db'],timeout=60)
+        require(read_nas_policy(preflight)==(policy,allowed) and nas_authorities()==authorities
+                and nas_read_state()==activating,'NAS enrollment authority changed before profile publication')
+        nas_verify_activation_fence(activating)
+        require(nas_observe(preflight,original,authorities)==(profile,mounts),'NAS mount changed under stopped application')
+        nas_ensure_pending_available(authorities)
+        pending=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PENDING_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PENDING_NAME)
+        write_private_file(pending,profile,gid=ROOT_GID)
+        activate=(activate_external_nfs_append_libraries if original['mode']=='append-only' else activate_external_nfs_libraries)
+        activate(deps,channel=active_channel(config),nas_state=activating,held_descriptors=descriptors)
+        require(read_upload_config_bytes(CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME),0o600,16384)==profile,
+                'NAS activation did not publish the exact verified profile')
+        nas_enable_mounts(preflight,original)
+        committing=dict(activating,phase='committing');nas_write_state(committing)
+        require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'NAS application readiness not confirmed')
+        nas_retire_activation(committing)
+        publish_nas_status('connected',allowed,original,receipt=state['receiptSha256'])
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        if activating is None and not stop_started and nas_read_state()==state:
+            # Drain could not start: exact proposal remains valid, no writer or
+            # mount has been changed. Retry requires another explicit click.
+            publish_nas_status('verified',allowed,original,receipt=state['receiptSha256'],reason='UPLOADS_BUSY')
+        else:
+            publish_nas_status('manual-recovery-required',allowed,original,reason='RECOVERY_REQUIRED')
         raise
 
 
@@ -13260,8 +13380,8 @@ def close_active_site_edge(config,deps,*,lock_fds=None):
     return True
 
 
-def require_site_edge_host_idle(lock_fds):
-    verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation()
+def require_site_edge_host_idle(lock_fds, *, nas_state=None):
+    verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation(**({"nas_state":nas_state} if nas_state is not None else {}))
     require(not journal_exists() and not any(os.path.lexists(path) for path in (
         checkpoint_intent(),BASE_DIR/'status'/'archiving.json',site_edge_pending_path(),
     )), 'site edge host maintenance remains active')
@@ -13293,7 +13413,7 @@ def site_edge_verify_public_after_open(config,deps,edge):
 
 
 
-def open_active_site_edge(config,deps,lock_fds):
+def open_active_site_edge(config,deps,lock_fds,*,nas_state=None):
     """Open the host READY gate only for exact signed, healthy current boot.
 
     Manual closure is independent at the outer request gate; the host never
@@ -13301,7 +13421,7 @@ def open_active_site_edge(config,deps,lock_fds):
     """
     edge=qualified_active_site_edge(config,deps=deps)
     if edge is None: return False
-    require_site_edge_host_idle(lock_fds)
+    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
     installed,payload=read_installed_lock()
     require(edge['installed']==installed and verify_local_deployment(config,deps,load_public_key())==(installed,payload),
             'site edge installed authority differs from active application')
@@ -13320,7 +13440,7 @@ def open_active_site_edge(config,deps,lock_fds):
             and read_installed_lock()==(installed,payload)
             and qualified_active_site_edge(config,deps=deps)==edge,
             'site edge signed application authority changed during health check')
-    require_site_edge_host_idle(lock_fds)
+    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
     require(handler.outer_if_present(intent,edge)['Id']==identity
             and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
             'site edge active boot changed during private smoke')
@@ -13338,7 +13458,7 @@ def open_active_site_edge(config,deps,lock_fds):
                 and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
                 'site edge READY generation or boot differs')
         site_edge_verify_public_after_open(config,deps,edge)
-        require_site_edge_host_idle(lock_fds)
+        require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
     except (Refusal,OSError,subprocess.SubprocessError):
         # If the boot already changed, its independent startup closes READY.
         # Never pass a fresh unverified nonce in a failed readiness operation.
