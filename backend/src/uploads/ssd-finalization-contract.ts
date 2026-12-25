@@ -72,6 +72,8 @@ export interface FinalizationFilesystem {
   /** Prepare only an anonymous inode; never create a name before reservation. */
   prepareTemporary?(binding: FinalizationBinding): void;
   createTemporary(binding: FinalizationBinding): number;
+  /** Optional, non-durable writeback hint for one completed 8MiB range. */
+  hintWriteback?(binding: FinalizationBinding, fd: number, offset: number): Promise<boolean>;
   openMetadata?(binding: FinalizationBinding): number;
   publish(binding: FinalizationBinding): void;
   close(): void;

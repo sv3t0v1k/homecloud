@@ -22,6 +22,7 @@ interface NativeBoundary {
   lockShared(root: object, fd: number): void;
   lockDirectory(root: object, key: string, fd: number): void;
   removeOwned(root: object, key: string, fd: number): void;
+  hintWriteback?(root: object, key: string, fd: number, offset: number): Promise<boolean>;
   close(root: object): void;
 }
 const loadNative = createRequire(__filename);
@@ -153,6 +154,12 @@ export class SecureFilesystem {
   }
   lockDirectory(absolute: string, fd: number): void {
     native().lockDirectory(this.capability, this.key(absolute), fd);
+  }
+  /** Older native builds remain functional without this performance hint. */
+  async hintWriteback(absolute: string, fd: number, offset: number): Promise<boolean> {
+    const key = this.key(absolute);
+    const addon = native();
+    return addon.hintWriteback ? addon.hintWriteback(this.capability, key, fd, offset) : false;
   }
   /** Delete one name only while it still identifies the caller's owned FD. */
   removeOwned(absolute: string, fd: number): void {

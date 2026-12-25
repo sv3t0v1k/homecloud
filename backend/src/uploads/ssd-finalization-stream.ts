@@ -9,6 +9,7 @@ import {
 import { ArtifactIdentity } from "./ssd-recovery-contract";
 // Bounded sequential I/O; one MiB reduces syscall and allocation overhead.
 export const FINALIZER_BUFFER_BYTES = 1024 * 1024;
+const WRITEBACK_RANGE_BYTES = 8 * FINALIZER_BUFFER_BYTES;
 const sha256 = /^[a-f0-9]{64}$/;
 const sync = (fd: number) =>
   new Promise<void>((resolve, reject) =>
@@ -80,16 +81,28 @@ export async function assemble(
   filesystem: {
     assertBinding(binding: FinalizationOperation["binding"]): void;
     openChunk(binding: FinalizationOperation["binding"], index: number): number;
+    hintWriteback?(binding: FinalizationOperation["binding"], fd: number, offset: number): Promise<boolean>;
   },
   targetFd: number,
 ): Promise<void> {
   let pendingWrite: Promise<void> | undefined;
+  let written = 0, submitted = 0;
+  let hintsEnabled = !!filesystem.hintWriteback;
   try {
     // Keep the same exclusively-created descriptor through size check and fsync.
     const writer = new Writable({
       highWaterMark: FINALIZER_BUFFER_BYTES,
       write(buffer: Buffer, _encoding, callback) {
-        pendingWrite = writeAll(targetFd, buffer);
+        pendingWrite = (async () => {
+          await writeAll(targetFd, buffer);
+          written += buffer.length;
+          while (hintsEnabled && written - submitted >= WRITEBACK_RANGE_BYTES) {
+            // Completed writes only; one bounded asynchronous hint in flight.
+            // This does not certify durability or replace the final full fsync.
+            hintsEnabled = await filesystem.hintWriteback!(operation.binding, targetFd, submitted);
+            submitted += WRITEBACK_RANGE_BYTES;
+          }
+        })();
         void pendingWrite.then(() => callback(), callback);
       },
     });

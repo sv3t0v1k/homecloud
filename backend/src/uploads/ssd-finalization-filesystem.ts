@@ -374,6 +374,16 @@ export class IsolatedSsdFinalizationFilesystem
     }
   }
 
+  async hintWriteback(binding: FinalizationBinding, fd: number, offset: number): Promise<boolean> {
+    this.assertBinding(binding);
+    if (!this.temporaryPin || this.published) throw new Error("Writeback target unavailable");
+    const stat = fs.fstatSync(fd, { bigint: true });
+    this.assertRegularFile(stat);
+    if (stat.dev.toString() !== this.temporaryPin.device || stat.ino.toString() !== this.temporaryPin.inode)
+      throw new Error("Writeback target identity changed");
+    return this.target!.hintWriteback(binding.temporaryPath, fd, offset);
+  }
+
   openMetadata(binding: FinalizationBinding): number {
     this.assertBinding(binding);
     if (!this.temporaryPin || this.published) throw new Error("Verified temporary unavailable");
