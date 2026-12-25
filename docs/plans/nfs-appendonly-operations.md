@@ -89,8 +89,8 @@ arbitrary привилегированный NAS admin вне trust model.
 Mac, отдельный PostgreSQL 16.15 Homebrew (Unix socket private temp
 cluster, listen_addresses пуст, fsync=on, synchronous_commit=on):
 - 9 PG tests: concurrent reservation/claim CAS, owner/source separation,
-  forged/replayed receipt deny, stage auth deny, missing/prepared/partial
-  stage, lost LINK ACK, reconcile + fresh ACL, different worker generation,
+  rejection of forged and replayed receipts; rejection of staging without permission;
+  missing, prepared and partial stages; lost LINK ACK, reconcile + fresh ACL, different worker generation,
   trusted orphan contract, source-bound pending visibility.
 - 4 tests с реальными Node children: witness после actual close, timeout
   + independent operation, bounded reply/foreign generation, spent

@@ -56,6 +56,58 @@ class Tests(unittest.TestCase):
             with patch.object(s, "_FIXTURE_ROWS", ((*row[:5], "0"*64, row[-1]),)):
                 self.assertEqual(qualified(finding)["status"], "BLOCKED")
 
+    def test_exact_three_historical_nfs_test_summary_findings(self):
+        path = "docs/plans/nfs-appendonly-operations.md"
+        commits = (
+            "8fc34d48ca935816d803" "0804c01494a82ea024eb",
+            "ac11a52e53b4c5b7c6d" "831b7624d2464cf57cd73",
+            "2d26bb9c96778534755" "9efd67059dbbbfab58563",
+        )
+        findings = [dict(RuleID="generic-api-key", Commit=commit, File=path,
+                         StartLine=92, EndLine=92, StartColumn=40, EndColumn=74,
+                         Secret="REDACTED", Fingerprint=f"{commit}:{path}:generic-api-key:92")
+                    for commit in commits]
+        result = s.qualify(findings, 42, REPORT_SHA)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["raw_findings"], 3)
+        self.assertEqual(result["verified_public_prose"], 3)
+        for finding, record in zip(findings, result["findings"]):
+            self.assertEqual(record["classification"], "VERIFIED_PUBLIC_PROSE")
+            self.assertEqual(record["proof"]["source_commit"], finding["Commit"])
+            self.assertEqual(record["proof"]["finding_fingerprint"], finding["Fingerprint"])
+            self.assertEqual(record["proof"]["raw_report_sha256"], REPORT_SHA)
+            self.assertEqual(record["proof"]["source_columns"], [40, 74])
+        self.assertNotIn("missing/prepared/partial", json.dumps(result))
+
+    def test_nfs_test_summary_rejects_changed_identity_span_blob_and_neighbor(self):
+        path = "docs/plans/nfs-appendonly-operations.md"
+        commit = "8fc34d48ca935816d803" "0804c01494a82ea024eb"
+        original = dict(RuleID="generic-api-key", Commit=commit, File=path,
+                        StartLine=92, EndLine=92, StartColumn=40, EndColumn=74,
+                        Secret="REDACTED", Fingerprint=f"{commit}:{path}:generic-api-key:92")
+        for changed in (
+            dict(Commit="c"*40, Fingerprint=f"{'c'*40}:{path}:generic-api-key:92"),
+            dict(File="docs/another-plan.md"),
+            dict(RuleID="aws-access-token"),
+            dict(StartLine=91, EndLine=91),
+            dict(EndLine=93), dict(StartColumn=39), dict(EndColumn=75),
+            dict(Fingerprint="different"),
+        ):
+            with self.subTest(changed=changed):
+                self.assertEqual(s.qualify([{**original, **changed}], 42, REPORT_SHA)["status"], "BLOCKED")
+        blob = s._checkpoint_blob(commit, path)
+        for changed in (blob + bytes((10,)) + b"neighbor", blob.replace(b"receipt deny", b"receipt pass")):
+            with patch.object(s, "_checkpoint_blob", return_value=changed):
+                self.assertEqual(s.qualify([original], 42, REPORT_SHA)["status"], "BLOCKED")
+        with patch.object(s, "_checkpoint_blob", side_effect=ValueError("Git object unavailable")):
+            self.assertEqual(s.qualify([original], 42, REPORT_SHA)["status"], "BLOCKED")
+        neighbor = {**original, "StartLine": 93, "EndLine": 93,
+                    "Fingerprint": f"{commit}:{path}:generic-api-key:93"}
+        mixed = s.qualify([original, neighbor], 42, REPORT_SHA)
+        self.assertEqual(mixed["status"], "BLOCKED")
+        self.assertEqual(mixed["verified_public_prose"], 1)
+        self.assertEqual(mixed["unresolved_findings"], 1)
+
     def test_exact_upstream_and_local_object(self):
         upstream_line='  "url": "'+URL+'",'
         result=self.check(upstream_line)
