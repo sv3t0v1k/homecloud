@@ -64,7 +64,7 @@ export async function nasEnrollmentBlocksUpdate(config: ConfigService): Promise<
     if (!(await exists(join(receipts,"nas-enrollment.json")))) return false;
     const status = await configuredNasBridge(config).status();
     return ["queued","probing","verified","activating","manual-recovery-required"].includes(status.state)
-      || status.reasonCode === "UNAVAILABLE";
+      || status.reasonCode === "UNAVAILABLE" || status.reasonCode === "RECOVERY_REQUIRED";
   } catch { return true; }
 }
 

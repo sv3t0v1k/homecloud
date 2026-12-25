@@ -11173,15 +11173,89 @@ def nas_cancel_job(preflight,allowed,request,state,raw,identity):
         raise
 
 
+def nas_publish_recovery_status(state, allowed):
+    original=state.get('request',{});visible=original if original.get('server') in allowed else None
+    if allowed:publish_nas_status('manual-recovery-required',allowed,visible,reason='RECOVERY_REQUIRED')
+    else:publish_nas_status('disabled',allowed,reason='RECOVERY_REQUIRED')
+
+
+def nas_reconcile_pending(config,deps,descriptors,*,recover=False):
+    """The archive timer owns both locks, so a nonterminal left-over job is
+    not still in flight. Recover only exact terminal/owned local cleanup.
+    An interrupted storage activation remains fenced rather than guessing.
+    """
+    state=nas_read_state()
+    if state is None:return False
+    verify_ssd_rollback_locks(descriptors)
+    installed,payload=read_installed_lock()
+    require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS recovery installed authority changed')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    try:_,allowed=read_nas_policy(preflight)
+    except (Refusal,OSError,ValueError,TypeError,KeyError):allowed=frozenset()
+    original=state.get('request',{})
+    try:
+        require(state.get('format')=='homecloud-nas-private-v1' and type(original) is dict
+                and preflight['parse_nas_enrollment_request'](canonical(original).encode('ascii'))==original,
+                'NAS recovery private journal invalid')
+        if state['phase']=='finished':
+            if state['outcome']=='connected':
+                path=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME)
+                require(read_upload_config_bytes(path,0o600,16384).hex()==state['profileHex']
+                        and nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS committed terminal authority changed')
+                project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+                require_qualified_ssd_update_source(config,deps,installed,installed,project)
+                if _nfs_profile_present(nas_pending_activation()):
+                    require(not _nfs_profile_present(CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'),'NAS terminal startup still inhibited')
+                    nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+                    marker=nas_pending_activation();marker.unlink();fsync_dir(marker.parent)
+            else:
+                require(state['outcome']=='failed' and {name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
+                        'NAS failure terminal authority changed')
+                require(not _nfs_profile_present(nas_pending_activation()),'NAS failed terminal must not hide activation')
+            nas_deliver_terminal(state,allowed);return True
+        if state['phase']=='verified' and not recover and original.get('server') in allowed:
+            publish_nas_status('verified',allowed,original,receipt=state['receiptSha256']);return True
+        if state['phase'] in ('probing','cancelling','verified') and (recover or state['phase']!='verified'):
+            require(not _nfs_profile_present(nas_pending_activation()) and {name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
+                    'NAS cleanup would affect changed active authority')
+            if state.get('claimedFresh'):
+                _,current=nas_partial_host_mounts(preflight,original)
+                recorded=state['ownedMounts']
+                require(len(current)==len(recorded) and all(now is None or now==old for now,old in zip(current,recorded)),
+                        'NAS cleanup found an unowned or remounted source')
+                nas_cleanup_unverified_mounts(preflight,original,current)
+            finished=nas_terminal_state(state,'failed','CANCELLED' if recover else 'PROBE_FAILED')
+            nas_deliver_terminal(finished,allowed);return True
+        nas_publish_recovery_status(state,allowed)
+        return True
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        nas_publish_recovery_status(state,allowed)
+        if recover:raise
+        return True
+
+
+def recover_nas_enrollment(deps):
+    require(os.geteuid()==0 and sys.platform=='linux' and signed_ssd_lifecycle_channel() is not None,
+            'NAS recovery requires signed SSD Linux host')
+    config=load_config();descriptors=acquire_operation_locks()
+    try:
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()),'different signed update requires recovery first')
+        require(nas_reconcile_pending(config,deps,descriptors,recover=True),'no NAS operation to recover')
+        require(nas_read_state() is None,'NAS activation authority needs exact stopped-state recovery')
+        print('NAS_ENROLLMENT_RECOVERED')
+    finally:release_operation_locks(descriptors)
+
+
 def dispatch_nas_inbox(config,deps,descriptors,installed,payload,project,job):
     raw,identity=job;state=nas_read_state()
-    preflight,ssd=nas_context(config,deps,installed,payload,project)
-    policy,allowed=read_nas_policy(preflight)
-    if not allowed:
-        require(state is None,'disabled NAS policy has unfinished root operation')
-        publish_nas_status('disabled',allowed,reason='POLICY_DISABLED');consume_nas_inbox(raw,identity);return
-    request=None
+    allowed=frozenset();request=None
     try:
+        preflight,ssd=nas_context(config,deps,installed,payload,project)
+        policy,allowed=read_nas_policy(preflight)
+        if not allowed:
+            if state is not None:nas_publish_recovery_status(state,allowed)
+            else:publish_nas_status('disabled',allowed,reason='POLICY_DISABLED')
+            consume_nas_inbox(raw,identity);return
         request=preflight['parse_nas_enrollment_request'](raw)
         assert_no_foreign_operation(**({'nas_state':state} if state is not None else {}))
         if request['action']=='probe':
@@ -11195,7 +11269,10 @@ def dispatch_nas_inbox(config,deps,descriptors,installed,payload,project,job):
         # never let stale confirmations overwrite a live receipt.
         if read_nas_inbox()==job:
             if nas_read_state()==state:
-                if state is not None and state.get('phase')=='verified':
+                if not allowed:
+                    if state is not None:nas_publish_recovery_status(state,allowed)
+                    else:publish_nas_status('disabled',allowed,reason='UNAVAILABLE')
+                elif state is not None and state.get('phase')=='verified':
                     original=state['request']
                     if original['server'] in allowed:
                         publish_nas_status('verified',allowed,original,receipt=state['receiptSha256'],reason='STALE_RECEIPT')
@@ -11271,15 +11348,20 @@ def install_ssd(deps, *, channel):
             return
         nas_job=read_nas_inbox()
         if nas_job is None:
+            if nas_read_state() is not None:
+                # A normal UI request can win the publication race just after a
+                # NAS job consumes its own inlet. Never strand or execute it.
+                read_request(channel);request.unlink();fsync_dir(request.parent)
+                print('UPDATE_DECLINED_NAS_ENROLLMENT_PENDING');return
             assert_no_foreign_operation()
         installed, installed_payload = read_installed_lock()
         key = load_public_key()
         deployment, payload = verify_local_deployment(config, deps, key)
         require(payload == installed_payload, 'SSD installed signature differs from deployment')
         project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-        require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         if nas_job is not None:
             return dispatch_nas_inbox(config,deps,descriptors,installed,installed_payload,project,nas_job)
+        require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         identity = read_request(channel)
         publish_status(identity, 'VALIDATION_REQUIRED', None, deps)
         request.unlink()
@@ -13903,6 +13985,8 @@ def archive(deps, *, ssd_channel=None):
         if os.path.lexists(checkpoint_intent()):
             if dispatch_bound_ssd_recovery(load_config(), deps, lock_fds):
                 return
+        if ssd_channel is not None and _nfs_profile_present(nas_pending_state()):
+            nas_reconcile_pending(load_config(),deps,lock_fds);return
         if (NFS_APPEND_RUNTIME_ENABLED and _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME)
                 and not journal_exists() and not os.path.lexists(checkpoint_intent())):
             # Register only a writer that actually restarted via Docker's
@@ -17169,7 +17253,7 @@ def main(argv=None, deps=None):
                                         'activate-external-libraries', 'activate-external-libraries-test',
                                         'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
                                         'activate-external-nfs-append-libraries', 'activate-external-nfs-append-libraries-test',
-                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer','refresh-nas-policy',
+                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer','refresh-nas-policy','recover-nas-enrollment',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
@@ -17244,6 +17328,8 @@ def main(argv=None, deps=None):
         return activate_external_libraries(deps)
     if args.mode == 'activate-external-libraries-test':
         return activate_external_libraries(deps, channel='test')
+    if args.mode == 'recover-nas-enrollment':
+        return recover_nas_enrollment(deps)
     if args.mode == 'refresh-nas-policy':
         return refresh_nas_policy_status(deps)
     if args.mode == 'install':
