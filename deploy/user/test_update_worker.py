@@ -11324,6 +11324,80 @@ class UploadStageIntegrationTests(UploadLifecycleFixture):
 
 
 
+class SSDTransactionSignedRestoreImportTests(unittest.TestCase):
+    def test_signed_window_resolves_transitive_restore_fence_without_ambient_module(self):
+        import builtins
+        import types
+        from contextlib import nullcontext
+
+        root = Path(__file__).resolve().parents[2]
+        relatives = ('scripts/recovery_config.py', 'scripts/recovery_storage.py',
+                     'scripts/restore_storage.py', 'deploy/user/update-backup.py')
+        deployment = {'manifest_sha256': 'a' * 64, 'source_files': {
+            name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+            for name in relatives}}
+        config = {'compose_project_dir': str(root)}
+        upload = {'mode': 'on'}
+        inventory = ('1 0 8:1 / / rw - ext4 /dev/fixture rw\n'
+                     '71 1 0:4 net:[4026532994] /run/docker/netns/test rw - nsfs nsfs rw\n'
+                     '72 1 0:54 / /mnt/nas-alias rw - nfs4 10.77.0.1:/ rw,hard\n')
+        private_prefix = '_homecloud_ssd_transaction_'
+        ambient = types.ModuleType('restore_storage')
+        ambient.mount_path = mock.Mock(side_effect=AssertionError('ambient restore module used'))
+        old_environment = os.environ.copy()
+        old_sys_path = list(sys.path)
+        class ProbeFinished(Exception):
+            pass
+
+        def probe():
+            storage = sys.modules[private_prefix + 'recovery_storage']
+            self.assertEqual(storage.reference_blocked_mounts(inventory), {Path('/mnt/nas-alias')})
+            restore = sys.modules[private_prefix + 'restore_storage']
+            self.assertIs(restore.storage, storage)
+            self.assertEqual(restore.mount_path('/mnt/has\\040space'), '/mnt/has space')
+            raise ProbeFinished()
+
+        def execute(source, namespace):
+            builtins.exec(source, namespace)
+            if namespace['__name__'] == private_prefix + 'recovery_config':
+                # Stop at the first native-boundary call after all authentic
+                # modules were loaded. Exercise the exact parser on signed code.
+                namespace['load_config'] = probe
+
+        with mock.patch.dict(sys.modules, {'restore_storage': ambient}), \
+             mock.patch.object(worker, 'verify_ssd_rollback_locks'), \
+             mock.patch.object(worker, 'verify_local_deployment', return_value=(deployment, b'lock')), \
+             mock.patch.object(worker, 'read_installed_lock', return_value=(deployment, b'lock')), \
+             mock.patch.object(worker, 'read_upload_lifecycle_contract', return_value=upload), \
+             mock.patch.object(worker, 'verify_recovery_runtime', return_value=('fixture', 'id')), \
+             mock.patch.object(worker, 'verify_deployment_directory'), \
+             mock.patch.object(worker, 'verify_deployment_parents'), \
+             mock.patch.object(worker, 'read_upload_config_bytes', side_effect=lambda path, *_: path.read_bytes()), \
+             mock.patch.object(worker, 'recovery_handoff_descriptors', return_value=nullcontext((10, 11))), \
+             mock.patch.object(worker, 'recovery_child_environment', return_value={}), \
+             mock.patch.object(worker, '_nfs_profile_present', return_value=False), \
+             mock.patch.object(worker, 'exec', side_effect=execute, create=True):
+            with self.assertRaises(ProbeFinished):
+                with worker.ssd_checkpoint_transaction_window(config, None, b'key', deployment,
+                        deployment, (10, 11), 'b' * 64, upload):
+                    self.fail('unexpected native transaction')
+            self.assertIs(sys.modules['restore_storage'], ambient)
+            ambient.mount_path.assert_not_called()
+            self.assertTrue(all(private_prefix + name not in sys.modules for name in
+                                ('recovery_config', 'recovery_storage', 'restore_storage', 'update_backup')))
+            self.assertEqual(os.environ.copy(), old_environment)
+            self.assertEqual(sys.path, old_sys_path)
+            deployment['source_files']['scripts/restore_storage.py'] = '0' * 64
+            with self.assertRaisesRegex(worker.Refusal, 'recovery source is not signed'):
+                with worker.ssd_checkpoint_transaction_window(config, None, b'key', deployment,
+                        deployment, (10, 11), 'b' * 64, upload):
+                    self.fail('unexpected unsigned module execution')
+            ambient.mount_path.assert_not_called()
+            self.assertEqual(os.environ.copy(), old_environment)
+            self.assertEqual(sys.path, old_sys_path)
+            self.assertTrue(all(private_prefix + name not in sys.modules for name in
+                                ('recovery_config', 'recovery_storage', 'restore_storage', 'update_backup')))
+
 class UploadCheckpointDispatchTests(UploadLifecycleFixture):
     def dispatch(self, config, lock, action='capture', allow=False, handoff=None):
         return worker.checkpoint_call(
