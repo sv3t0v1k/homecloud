@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 P = runpy.run_path(str(Path(__file__).with_name("preflight.py")))
 POLICY = {"version": 1, "allowedServers": ["192.168.20.25", "10.77.0.1"]}
@@ -133,6 +134,24 @@ class EnrollmentProfileTests(unittest.TestCase):
                         root+mount.replace("/volume/media", "/volume/../media")):
             with self.assertRaises(ValueError):
                 P["nas_enrollment_mount_identity"](probe(), invalid)
+
+    def test_observation_reuses_bounded_marker_probe_and_refuses_remount(self):
+        root = "19 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        where = "/mnt/homecloud-external/nas-lab/export"
+        mount = (f"42 19 0:54 /volume/media {where} ro,nosuid,nodev,noexec - nfs4 "
+                 "192.168.20.25:/exports/media ro,vers=4.2,hard,proto=tcp,sec=sys,lookupcache=none,addr=192.168.20.25\n")
+        observe = P["observe_nas_enrollment"]
+        with patch.object(P["os"], "geteuid", return_value=0), patch.object(P["platform"], "system", return_value="Linux"):
+            with patch.dict(observe.__globals__, {"_ext_mountinfo": lambda: root+mount}):
+                with patch.dict(observe.__globals__, {"_ext_nfs_probe": lambda wrapper, source, lock, **options: "f"*64}):
+                    profile, mounts = observe(probe(), local_raw=None, nfs_raw=None, append_raw=None)
+                    self.assertEqual(P["_ext_parse_nfs_profile"](profile)["nas-lab"]["rootHandleSha256"], "f"*64)
+                    self.assertEqual(mounts[0]["mountId"], "42")
+            table = iter([root+mount, root+mount.replace("42 19", "43 19")])
+            with patch.dict(observe.__globals__, {"_ext_mountinfo": lambda: next(table),
+                            "_ext_nfs_probe": lambda wrapper, source, lock, **options: "f"*64}):
+                with self.assertRaises(ValueError):
+                    observe(probe(), local_raw=None, nfs_raw=None, append_raw=None)
 
     def test_unit_content_is_deterministic_bounded_and_only_exact_mounts(self):
         render = P["nas_enrollment_units"]

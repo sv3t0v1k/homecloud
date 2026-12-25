@@ -2057,6 +2057,32 @@ def nas_enrollment_mount_identity(request, mountinfo):
     return root, mounts
 
 
+def observe_nas_enrollment(request, *, local_raw, nfs_raw, append_raw):
+    """Use the existing bounded identity probe, without publishing any profile."""
+    if os.geteuid() != 0 or platform.system() != "Linux":
+        raise ValueError("NAS observation requires local root Linux")
+    request = _nas_probe_request(request)
+    nas_enrollment_precheck(request, local_raw=local_raw, nfs_raw=nfs_raw, append_raw=append_raw)
+    table = _ext_mountinfo()
+    config_mounts = _ext_append_observation_config_mounts(table)
+    root, mounts = nas_enrollment_mount_identity(request, table)
+    source = _nas_enrollment_observation_source(request, root)
+    key = request["sourceKey"]
+    if request["mode"] == "append-only":
+        pair = dict(zip(("writer", "reader"), mounts))
+        handles = _observe_append_handles(source, pair)
+    else:
+        handles = {"rootHandleSha256": _ext_nfs_probe(_EXT_BASE/key, source,
+                   _EXT_APPEND_OBSERVATION_LOCK, physical_mount=mounts[0], observe=True)}
+    current = _ext_mountinfo()
+    if (_ext_append_observation_config_mounts(current) != config_mounts
+            or nas_enrollment_mount_identity(request, current) != (root, mounts)):
+        raise ValueError("NAS mount authority changed during observation")
+    profile = nas_enrollment_profile(request, root, handles, local_raw=local_raw,
+                                     nfs_raw=nfs_raw, append_raw=append_raw)
+    return profile, mounts
+
+
 def nas_enrollment_precheck(request, *, local_raw, nfs_raw, append_raw):
     """Refuse collisions before any physical mount; preserve current enrollment limits."""
     source = _nas_probe_request(request)
@@ -2217,6 +2243,25 @@ def _ext_append_observation_config_mounts(mountinfo):
     return seen
 
 
+def _observe_append_handles(source, pair):
+    key = source["key"]
+    placeholders = {field: str(i)*64 for i, field in enumerate(_EXT_APPEND_HANDLES)}
+    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
+        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
+        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
+    prefix=b'NFS_APPEND_OBSERVATION '
+    try:
+        if code!=0 or not output.startswith(prefix) or not output.endswith(b'\n') or len(output)>1024:raise ValueError()
+        result=json.loads(output[len(prefix):-1].decode('ascii'),object_pairs_hook=_ext_json_object)
+        if (type(result) is not dict or set(result)!=set(placeholders) or len(set(result.values()))!=4
+                or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) or v in placeholders.values() for v in result.values())
+                or output!=prefix+json.dumps(result,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'):
+            raise ValueError()
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        raise ValueError("NFS append observation refused") from None
+    return result
+
+
 def observe_nfs_append_source(pending_profile,key):
     """Explicit read-only candidate handles; never approve or write a profile."""
     if os.geteuid()!=0 or platform.system()!='Linux':
@@ -2234,19 +2279,7 @@ def observe_nfs_append_source(pending_profile,key):
     pair=_ext_append_mount_pair(source,current)
     if pair['writer'] is None or pair['reader'] is None:
         raise ValueError("NFS append observation requires both live mounts")
-    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
-        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
-        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
-    prefix=b'NFS_APPEND_OBSERVATION '
-    try:
-        if code!=0 or not output.startswith(prefix) or not output.endswith(b'\n') or len(output)>1024:raise ValueError()
-        result=json.loads(output[len(prefix):-1].decode('ascii'),object_pairs_hook=_ext_json_object)
-        if (type(result) is not dict or set(result)!=set(placeholders) or len(set(result.values()))!=4
-                or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) or v in placeholders.values() for v in result.values())
-                or output!=prefix+json.dumps(result,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'):
-            raise ValueError()
-    except (ValueError,TypeError,UnicodeError,RecursionError):
-        raise ValueError("NFS append observation refused") from None
+    result = _observe_append_handles(source, pair)
     current=_ext_mountinfo()
     if (_ext_append_observation_config_mounts(current)!=config_mounts or _ext_append_mount_pair(source,current)!=pair
             or _ext_read_profile(profile)!=raw):
