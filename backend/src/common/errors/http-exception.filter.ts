@@ -4,6 +4,7 @@ import {
   ArgumentsHost,
   HttpException,
   HttpStatus,
+  NotFoundException,
 } from "@nestjs/common";
 import { Request } from "express";
 import { requestContext } from "../observability/request-context";
@@ -80,9 +81,19 @@ export class HttpExceptionFilter implements ExceptionFilter {
         ? details.code
         : undefined;
 
+    // Only the authenticated, exact owner status route may distinguish an
+    // absent journal entry. The service emits this typed exception after both
+    // owner/target authority checks; ordinary hidden-resource 404 stays opaque.
+    const nfsAppendAbsent =
+      exception instanceof NotFoundException &&
+      status === HttpStatus.NOT_FOUND &&
+      requestedCode === "NFS_APPEND_OPERATION_ABSENT" &&
+      request.method === "GET" &&
+      Boolean(request.user) &&
+      /^\/api\/v1\/external-libraries\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/folders\/[a-f0-9]{64}\/nfs-append\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.path ?? "");
     const safeCode =
       requestedCode !== undefined &&
-      allowedCodes[status]?.includes(requestedCode)
+      (allowedCodes[status]?.includes(requestedCode) || nfsAppendAbsent)
         ? requestedCode
         : adminUserRequest && status === HttpStatus.UNAUTHORIZED
           ? "UNAUTHORIZED"

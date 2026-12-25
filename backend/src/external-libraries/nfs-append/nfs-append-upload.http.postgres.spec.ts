@@ -11,6 +11,7 @@ import {
 import { DataSource } from "typeorm";
 import request from "supertest";
 import { JwtGuard } from "../../auth/guards/jwt.guard";
+import { HttpExceptionFilter } from "../../common/errors/http-exception.filter";
 import { assertNfsActor } from "../nfs/nfs-library-adapter";
 import { createExternalLibrarySchema } from "../library-schema-v1";
 import { libraryPathKey, readLibraryAccess } from "../library-store";
@@ -60,7 +61,7 @@ const library = randomUUID(),
   folder = libraryPathKey([p.uploadDirectory]),
   identity = nfsAppendDirectoryIdentity(p, p.uploadHandleSha256);
 const route =
-  "/external-libraries/" + library + "/folders/" + folder + "/nfs-append";
+  "/api/v1/external-libraries/" + library + "/folders/" + folder + "/nfs-append";
 const hash = (v: string) => createHash("sha256").update(v).digest("hex");
 const make = () => ({
   operationId: randomUUID(),
@@ -165,6 +166,8 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
       })
       .compile();
     app = m.createNestApplication();
+    app.setGlobalPrefix("api/v1");
+    app.useGlobalFilters(new HttpExceptionFilter());
     await app.init();
   });
   beforeEach(async () => {
@@ -542,6 +545,22 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
       .set("Authorization", "Bearer fixture-one")
       .expect(404);
     expect(absent.body.code).toBe("NFS_APPEND_OPERATION_ABSENT");
+    const hiddenTarget = await http()
+      .get(route.replace(folder, "a".repeat(64)) + "/" + x.operationId)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(404);
+    expect(hiddenTarget.body).not.toHaveProperty("code");
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
+    const revoked = await http()
+      .get(route + "/" + x.operationId)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(404);
+    expect(revoked.body).not.toHaveProperty("code");
+    const unauthenticated = await http()
+      .get(route + "/" + x.operationId)
+      .expect(401);
+    expect(unauthenticated.body).not.toHaveProperty("code");
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[1,2]");
     expect(
       (
         await http()
