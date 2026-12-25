@@ -17,7 +17,7 @@ function headline(state: Admission) {
   return state.pending ? 'Ожидаем завершения загрузок' : 'Новые загрузки на паузе'
 }
 
-export function UploadMaintenanceSection({ onMutationBusyChange }: { onMutationBusyChange(busy: boolean): void }) {
+export function UploadMaintenanceSection({ busy = false, onMutationBusyChange }: { busy?: boolean; onMutationBusyChange(busy: boolean): void }) {
   const [state, setState] = useState<Admission | null>(null)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -51,7 +51,7 @@ export function UploadMaintenanceSection({ onMutationBusyChange }: { onMutationB
   }, [refresh, onMutationBusyChange])
 
   async function setPaused(paused: boolean) {
-    if (writer.current || !state) return
+    if (busy || writer.current || !state) return
     reader.current?.abort(); reader.current = null
     const request = new AbortController()
     writer.current = request
@@ -78,12 +78,12 @@ export function UploadMaintenanceSection({ onMutationBusyChange }: { onMutationB
       <p role="status"><strong>{headline(state)}</strong></p>
       <p>Незавершённые загрузки: {state.pending}</p>
       {state.hostInhibited || state.coordinationBusy ? <p className="account-hint">{state.hostInhibited ? 'Приём закрыт самим хостом. Администратор не может снять эту блокировку здесь.' : 'Сервер согласует приём загрузок. Попробуйте через несколько секунд.'} Ручная пауза: {state.manualPaused ? 'включена' : 'выключена'}.</p> : null}
-      <button className="button button--primary" disabled={saving || state.coordinationBusy || (state.hostInhibited && !state.manualPaused)} onClick={() => void setPaused(!state.manualPaused)} type="button">
+      <button className="button button--primary" disabled={busy || saving || state.coordinationBusy || (state.hostInhibited && !state.manualPaused)} onClick={() => void setPaused(!state.manualPaused)} type="button">
         {saving ? 'Сохраняем…' : state.manualPaused ? 'Снять ручную паузу' : 'Приостановить новые загрузки'}
       </button>
       <p className="account-hint">Пауза не останавливает другие операции с диском и не заменяет подготовку к его отключению.</p>
     </> : !error ? <p role="status">Проверяем приём загрузок…</p> : null}
     {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
-    <button className="button button--ghost" disabled={saving} onClick={() => void refresh()} type="button">Обновить состояние</button>
+    <button className="button button--ghost" disabled={busy || saving} onClick={() => void refresh()} type="button">Обновить состояние</button>
   </section>
 }

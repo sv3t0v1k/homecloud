@@ -40,7 +40,7 @@ import urllib.error
 import ssl
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone, timedelta
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Optional
 
 CONFIG_PATH = Path('/etc/homecloud/update-worker.json')
 PUBLIC_KEY_PATH = Path('/etc/homecloud/release-public.b64')
@@ -416,6 +416,263 @@ def read_request(channel='release'):
     return item['manifestSha256']
 
 
+NAS_ENROLLMENT_FORMAT = 'homecloud-nas-enrollment-v1'
+NAS_ENROLLMENT_STATUS_FORMAT = 'homecloud-nas-enrollment-status-v1'
+NAS_ENROLLMENT_STATES = frozenset({'disabled','idle','queued','probing','verified','activating',
+                                  'connected','failed','manual-recovery-required'})
+NAS_ENROLLMENT_REASONS = frozenset({'POLICY_DISABLED','ADDRESS_NOT_ALLOWED','INVALID_SOURCE',
+    'SOURCE_CONFLICT','MOUNT_FAILED','IDENTITY_MISMATCH','UPLOADS_BUSY','HOST_BUSY','PROBE_TIMEOUT',
+    'ACTIVATION_FAILED','RECOVERY_REQUIRED','STALE_RECEIPT','PROBE_FAILED','CANCELLED',
+    'NETWORK_UNREACHABLE','NAS_PREPARATION_REQUIRED','UNAVAILABLE'})
+
+
+def nas_inbox_identity(info):
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,
+            info.st_size,info.st_mtime_ns)
+
+
+def read_nas_inbox():
+    """Recognize only the typed NAS request; never relax ordinary update validation."""
+    path = BASE_DIR/'inbox'/'request.json'
+    try:
+        descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        info=os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==BACKEND_UID and info.st_gid==GID
+                and stat.S_IMODE(info.st_mode)==0o600 and 1<=info.st_nlink<=2
+                and 0<info.st_size<=4096,'unsafe shared NAS inbox request')
+        identity=nas_inbox_identity(info);raw=os.read(descriptor,4097)
+        after=os.fstat(descriptor);visible=path.lstat()
+        require(len(raw)==info.st_size and 1<=after.st_nlink<=2 and 1<=visible.st_nlink<=2
+                and nas_inbox_identity(after)==identity and nas_inbox_identity(visible)==identity,
+                'shared NAS inbox request changed')
+        try: item=json.loads(raw,object_pairs_hook=unique_upload_json)
+        except (ValueError,TypeError,UnicodeError,RecursionError): return None
+        if type(item) is not dict or item.get('format')!=NAS_ENROLLMENT_FORMAT:return None
+        return raw,identity
+    finally:os.close(descriptor)
+
+
+def consume_nas_inbox(raw, identity):
+    # The caller has persisted its root-owned operation state first. No
+    # authorization comes from the writable inbox after this recheck.
+    require(read_nas_inbox()==(raw,identity),'NAS inbox request changed before consumption')
+    path=BASE_DIR/'inbox'/'request.json';path.unlink();fsync_dir(path.parent)
+
+
+def read_nas_policy(preflight):
+    root=CONFIG_PATH.parent;verify_deployment_parents(root);verify_deployment_directory(root,evidence=True)
+    path=root/'nas-enrollment-policy.json'
+    if not _nfs_profile_present(path):return None,frozenset()
+    raw=read_upload_config_bytes(path,0o600,4096)
+    try: allowed=preflight['parse_nas_enrollment_policy'](raw)
+    except (ValueError,TypeError,KeyError) as error:raise Refusal('invalid NAS operator policy') from error
+    require(type(allowed) is frozenset and 1<=len(allowed)<=16,'invalid NAS operator approvals')
+    return raw,allowed
+
+
+def nas_authorities():
+    root=CONFIG_PATH.parent
+    return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384),
+            'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
+            'append':_nfs_read_optional(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,16384),
+            'overlay':_nfs_read_optional(root/EXTERNAL_OVERLAY_NAME,32768)}
+
+
+def nas_private_directory():
+    root=CONFIG_PATH.parent;verify_deployment_parents(root);verify_deployment_directory(root,evidence=True)
+    directory=root/'nas-enrollment';directory.mkdir(mode=0o700,exist_ok=True)
+    verify_deployment_directory(directory,evidence=True)
+    require(directory.lstat().st_gid==ROOT_GID,'invalid NAS private directory group')
+    fsync_dir(root)
+    return directory
+
+
+def nas_pending_state():
+    return CONFIG_PATH.parent/'nas-enrollment'/'pending.json'
+
+
+def nas_pending_activation():
+    return CONFIG_PATH.parent/'maintenance'/'nas-enrollment.pending.json'
+
+
+def nas_write_state(state):
+    directory=nas_private_directory()
+    raw=(canonical(state)+'\n').encode('ascii')
+    require(0<len(raw)<=65536,'NAS enrollment state too large')
+    write_private_file(directory/'pending.json',raw,gid=ROOT_GID)
+
+
+def nas_read_state():
+    path=nas_pending_state()
+    if not _nfs_profile_present(path):return None
+    verify_deployment_parents(path);verify_deployment_directory(path.parent,evidence=True)
+    return json.loads(read_upload_config_bytes(path,0o600,65536),object_pairs_hook=unique_upload_json)
+
+
+def nas_systemctl(*args, timeout=30):
+    """Fixed systemd operations in the host manager (not mount in this namespace)."""
+    result=subprocess.run(['/usr/bin/systemctl',*args],stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,
+                          env={'PATH':'/usr/bin:/usr/sbin:/bin:/sbin','LANG':'C'},check=False)
+    require(result.returncode==0 and len(result.stdout)<=8192,'NAS host unit operation refused')
+    return result.stdout.decode('utf-8','strict').strip()
+
+
+def nas_unit_fragment(name):
+    raw=nas_systemctl('show','--property=FragmentPath','--property=LoadState',name)
+    properties={}
+    for line in raw.splitlines():
+        key,sep,value=line.partition('=')
+        require(sep and key in ('FragmentPath','LoadState') and key not in properties,'invalid NAS unit properties')
+        properties[key]=value
+    require(set(properties)=={'FragmentPath','LoadState'},'incomplete NAS unit properties')
+    return properties
+
+
+def nas_unit_directory():
+    directory=nas_private_directory()/'units';directory.mkdir(mode=0o700,exist_ok=True)
+    verify_deployment_directory(directory,evidence=True)
+    require(directory.lstat().st_gid==ROOT_GID,'unsafe NAS unit directory group')
+    fsync_dir(directory.parent)
+    return directory
+
+
+def nas_validate_owned_unit(directory, unit):
+    path=directory/unit['name']
+    require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),
+            'NAS unit differs from root-owned mount plan')
+    properties=nas_unit_fragment(unit['name'])
+    require(properties['LoadState']=='loaded' and properties['FragmentPath'] in
+            (str(path),'/etc/systemd/system/'+unit['name']), 'NAS unit fragment not owned')
+    # The manager may report the linked name, or the backing file. Do not
+    # trust a same-name unit if it resolves to another fragment.
+    require(Path(properties['FragmentPath']).resolve(strict=True)==path,
+            'NAS linked unit points to another authority')
+    require(nas_systemctl('show','--property=DropInPaths','--value',unit['name'])=='',
+            'NAS unit has unqualified drop-ins')
+    return path
+
+
+def nas_local_wrapper(path, *, existing=False):
+    """The signed systemd worker has UMask=0077; service UID needs 0755
+    local wrappers. Never chmod a mounted export or an existing directory.
+    Caller first proves the entire fresh unmounted path via host mountinfo.
+    """
+    try:path.mkdir(mode=0o755)
+    except FileExistsError:
+        require(existing,'NAS wrapper already exists')
+    else:
+        fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            require(os.path.samestat(os.fstat(fd),path.lstat()),'NAS local wrapper identity changed')
+            os.fchown(fd,ROOT_UID,ROOT_GID);os.fchmod(fd,0o755);os.fsync(fd)
+        finally:os.close(fd)
+        fsync_dir(path.parent)
+    verify_deployment_directory(path)
+    info=path.lstat()
+    require(info.st_gid==ROOT_GID and stat.S_IMODE(info.st_mode)==0o755,'NAS wrapper needs exact root-owned 0755 mode')
+
+
+def nas_stage_mounts(preflight, request, confirm_state, claim_fresh, record_mounts):
+    units=preflight['nas_enrollment_units'](request)
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    preflight['nas_enrollment_empty_mounts'](request,table)
+    directory=nas_unit_directory()
+    # Refuse ANY prior key, manager fragment or wrapper; do not adopt an
+    # operator's existing mount. Journal ownership is established by caller.
+    for unit in units:
+        path=directory/unit['name'];where=Path(unit['where']);base=where.parent.parent
+        require(not _nfs_profile_present(path) and not _nfs_profile_present(where.parent), 'NAS mount path is reserved')
+        require(nas_unit_fragment(unit['name'])=={'LoadState':'not-found','FragmentPath':''},'NAS mount unit already exists')
+        verify_deployment_parents(base)
+        if _nfs_profile_present(base):
+            verify_deployment_directory(base)
+            require(base.lstat().st_gid==ROOT_GID and stat.S_IMODE(base.lstat().st_mode)==0o755,'existing NAS mount base requires root-owned 0755')
+    claim_fresh()
+    for unit in units:
+        confirm_state();where=Path(unit['where']);base=where.parent.parent
+        nas_local_wrapper(base,existing=True)
+        nas_local_wrapper(where.parent)
+        nas_local_wrapper(where)
+        fsync_dir(base);fsync_dir(where.parent)
+        path=directory/unit['name'];write_private_file(path,unit['content'].encode('ascii'),gid=ROOT_GID)
+        nas_systemctl('link',str(path));nas_systemctl('daemon-reload')
+        nas_validate_owned_unit(directory,unit)
+        nas_systemctl('start',unit['name'])
+        nas_validate_owned_unit(directory,unit)
+        _,mounts=nas_partial_host_mounts(preflight,request)
+        record_mounts(mounts)
+    confirm_state()
+    return units
+
+
+def nas_partial_host_mounts(preflight,request):
+    return preflight['nas_enrollment_partial_mount_identity'](request,Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape'))
+
+
+def nas_cleanup_unverified_mounts(preflight,request,expected_mounts):
+    """Stop only recorded identities; a lost mount reply cannot confer ownership."""
+    units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
+    require(type(expected_mounts) is list and len(expected_mounts)==len(units),'NAS cleanup mount evidence missing')
+    remaining=list(expected_mounts)
+    for index in reversed(range(len(units))):
+        unit=units[index];path=directory/unit['name'];properties=nas_unit_fragment(unit['name'])
+        require(nas_partial_host_mounts(preflight,request)[1]==remaining,'NAS staged mount identity changed; refusing stop')
+        if _nfs_profile_present(path):
+            require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS staged unit changed')
+            if properties['LoadState']=='loaded':
+                nas_validate_owned_unit(directory,unit)
+                nas_systemctl('stop',unit['name']);remaining[index]=None
+                require(nas_partial_host_mounts(preflight,request)[1]==remaining,'NAS stage did not unmount exactly')
+                nas_systemctl('disable',unit['name'])
+            else:require(properties=={'LoadState':'not-found','FragmentPath':''} and remaining[index] is None,'NAS staged unit has uncertain manager state')
+        else:require(properties=={'LoadState':'not-found','FragmentPath':''} and remaining[index] is None,'unexpected NAS fragment')
+    nas_systemctl('daemon-reload')
+    for mount_table in ('/proc/1/mountinfo','/proc/self/mountinfo'):
+        preflight['nas_enrollment_empty_mounts'](request,Path(mount_table).read_text(encoding='utf-8',errors='surrogateescape'))
+    for unit in units:
+        path=directory/unit['name'];where=Path(unit['where'])
+        if _nfs_profile_present(path):
+            require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS staged unit changed')
+            path.unlink();fsync_dir(directory)
+        for item in (where,where.parent):
+            if _nfs_profile_present(item):verify_deployment_directory(item);item.rmdir();fsync_dir(item.parent)
+
+
+def nas_enable_mounts(preflight, request):
+    units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
+    for unit in units:
+        path=nas_validate_owned_unit(directory,unit)
+        nas_systemctl('enable',str(path));nas_validate_owned_unit(directory,unit)
+        require(nas_systemctl('is-enabled',unit['name'])=='enabled','NAS mount persistence not confirmed')
+
+
+def nas_release_staged_mounts(preflight, request, mount_ids):
+    """Cancel only a fully verified, staged job. Never guess after a lost reply."""
+    nas_cleanup_unverified_mounts(preflight,request,mount_ids)
+
+
+def publish_nas_status(state, allowed_servers, request=None, *, receipt=None, reason=None):
+    require(state in NAS_ENROLLMENT_STATES and (reason is None or reason in NAS_ENROLLMENT_REASONS)
+            and type(allowed_servers) is frozenset and (receipt is None or type(receipt) is str and HASH.fullmatch(receipt)),
+            'invalid NAS status')
+    request=request or {}
+    require(bool(allowed_servers)==(state!='disabled') and (request.get('server') is None or request['server'] in allowed_servers), 'NAS status policy mismatch')
+    require(state!='verified' or receipt is not None,'verified NAS status requires receipt')
+    result={'format':NAS_ENROLLMENT_STATUS_FORMAT,'enabled':bool(allowed_servers),
+            'state':state,'allowedServers':sorted(allowed_servers),'receiptSha256':receipt,
+            'reasonCode':reason,'updatedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    for key in ('requestId','sourceKey','server','exportPath','mode','markerSha256','uploadDirectory'):
+        result[key]=request.get(key)
+    raw=(canonical(result)+'\n').encode('ascii')
+    require(0<len(raw)<=4096,'NAS status exceeds bounded record')
+    write_private_file(BASE_DIR/'status'/'nas-enrollment.json',raw,0o640,gid=GID)
+    return result
+
+
 def acquire_private_lock(path):
     """Acquire a persistent root-owned lock without following symlinks."""
     require(path.is_absolute(), 'lock path must be absolute')
@@ -545,8 +802,24 @@ def release_operation_locks(descriptors):
         os.close(shared)
 
 
-def assert_no_foreign_operation():
-    """Reject unfinished maintenance while holding both locks."""
+def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_activation=False, site_edge_receipt=None, checkpoint_capture=None, nas_state=None):
+    """Reject unfinished maintenance while holding both locks.
+
+    Specialized recovery may bypass only its own exact intent; never both.
+    All existing operations use the default and remain fenced.
+    """
+    require(sum((bool(allow_nfs_activation),bool(allow_append_activation),site_edge_receipt is not None,checkpoint_capture is not None))<=1,
+            'maintenance recovery cannot bypass two operation intents')
+    require(allow_nfs_activation or not _nfs_profile_present(
+        CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
+        'unfinished NFS activation requires exact signed replay')
+    require(allow_append_activation or not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'unfinished NFS append activation requires the signed v3 coordinator')
+    if nas_state is None:
+        require(not _nfs_profile_present(nas_pending_state()),'unfinished NAS operation requires reconciliation')
+    else:
+        require(nas_read_state()==nas_state and site_edge_receipt is None and checkpoint_capture is None,
+                'NAS operation lacks its exact root journal')
     root = CONFIG_PATH.parent / 'maintenance'
 
     verify_deployment_parents(root)
@@ -571,7 +844,22 @@ def assert_no_foreign_operation():
         'restore.pending.json',
         'replacement.pending.json',
         'postgres-transition.pending.json',
+        'site-edge.pending.json',
+        'nas-enrollment.pending.json',
     }
+    if site_edge_receipt is not None:
+        require(read_site_edge_enrollment_intent() == site_edge_receipt,
+                'site edge recovery does not own the current intent')
+        blocked.remove('site-edge.pending.json')
+    if checkpoint_capture is not None:
+        verify_ssd_restart_inhibitor(root/'maintenance.inhibit',checkpoint_capture['marker_identity'],
+                                     operation_id=checkpoint_capture['operation_id'],running=False)
+        blocked.remove('maintenance.inhibit')
+
+    if nas_state is not None and nas_state.get('phase') in ('activating','starting','committing'):
+        nas_verify_activation_fence(nas_state)
+        blocked.remove('nas-enrollment.pending.json')
+        if nas_state['phase']=='activating':blocked.remove('maintenance.inhibit')
 
     for name in os.listdir(root):
         require(
@@ -1482,29 +1770,92 @@ EXTERNAL_AUTHORITY_KEY = 'external_authority_sha256'
 MANUAL_SSD_INTENT = 'HOMECLOUD_RECOVERY_MANUAL_SSD_INTENT'
 # Signed worker capability, not a local profile schema version.
 EXTERNAL_PROFILE_PROTOCOL = 'external-libraries-parity-v1'
+# Additional capability; keep v1 parity exact so historical installed workers
+# with existing local libraries can update to a generation supporting NFS.
+EXTERNAL_NFS_PROFILE_PROTOCOL = 'external-nfs-readonly-v2'
+EXTERNAL_NFS_PROFILE_NAME = 'external-libraries-nfs.json'
+EXTERNAL_NFS_PENDING_NAME = 'external-libraries-nfs.pending.json'
+EXTERNAL_NFS_ACTIVATION_NAME = 'external-libraries-nfs.activation.json'
+EXTERNAL_NFS_PROBE_LOCK = 'external-nfs-probe.lock'
+EXTERNAL_NFS_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
+# Draft v3 host planner cannot be activated by old v2 maintenance/restore
+# paths; the complete signed drain+writer compatibility gate must opt in.
+EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = 'external-nfs-appendonly-v3'
+EXTERNAL_NFS_APPEND_PROFILE_NAME = 'external-libraries-nfs-append.json'
+EXTERNAL_NFS_APPEND_PENDING_NAME = 'external-libraries-nfs-append.pending.json'
+EXTERNAL_NFS_APPEND_ENV = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
+# Runtime is opt-in via the exact root-owned v3 approval and signed lifecycle.
+# Without that profile ordinary local/v2 plans never acquire a writer role.
+NFS_APPEND_RUNTIME_ENABLED = True
+EXTERNAL_NFS_APPEND_ACTIVATION_NAME = 'external-libraries-nfs-append.activation.json'
 
 
-def qualified_external_compose(config, verified_lock=None, *, enrollment=False):
+def _nfs_profile_present(path):
+    # Detect even a dangling symlink without following a potential network path.
+    try:
+        Path(path).lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def qualified_external_compose(config, verified_lock=None, *, enrollment=False, nfs_enrollment=False, append_qualification=None, append_enrollment=False):
     """Use only the exact root-managed fragment produced by signed preflight."""
     root = CONFIG_PATH.parent
+    if append_qualification is None:append_qualification=NFS_APPEND_RUNTIME_ENABLED
+    require(all(type(flag) is bool for flag in (enrollment,nfs_enrollment,append_qualification,append_enrollment))
+            and (not append_enrollment or append_qualification)
+            and sum((enrollment,nfs_enrollment,append_enrollment)) <= 1,
+            'ambiguous external enrollment')
+    append_profile = root / (EXTERNAL_NFS_APPEND_PENDING_NAME if append_enrollment else EXTERNAL_NFS_APPEND_PROFILE_NAME)
+    append_present = _nfs_profile_present(append_profile)
+    require(append_qualification or (not append_present and not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME)),
+            'NFS append requires complete signed writer and reference-only drain qualification')
+    require(append_enrollment or not _nfs_profile_present(root / EXTERNAL_NFS_APPEND_ACTIVATION_NAME),
+            'unfinished NFS append activation requires exact signed replay')
+    require(not append_enrollment or append_present, 'NFS append pending approval missing')
+    require(not append_present or not (enrollment or nfs_enrollment), 'existing NFS append authority cannot be changed by earlier enrollment')
     profile = root / (EXTERNAL_PENDING_NAME if enrollment else EXTERNAL_PROFILE_NAME)
+    nfs_profile = root / (EXTERNAL_NFS_PENDING_NAME if nfs_enrollment else EXTERNAL_NFS_PROFILE_NAME)
     overlay = root / EXTERNAL_OVERLAY_NAME
-    if not os.path.lexists(profile):
+    require(nfs_enrollment or not _nfs_profile_present(root / EXTERNAL_NFS_ACTIVATION_NAME),
+            'unfinished NFS activation requires exact signed replay')
+    has_local = os.path.lexists(profile)
+    has_nfs = _nfs_profile_present(nfs_profile)
+    require(not nfs_enrollment or has_nfs, 'NFS pending approval missing')
+    require(not (enrollment and has_nfs), 'local enrollment cannot change active NFS approval')
+    if not has_local and not has_nfs and not append_present:
         require(enrollment or not os.path.lexists(overlay), 'external library profile missing')
         return None
     configured_channel(config)
     require(config.get('runtime_env') == str(root / 'runtime.env'),
             'external library profile requires the signed local runtime authority')
     try:
-        verify_deployment_parents(profile)
+        if has_local:
+            verify_deployment_parents(profile)
+        if has_nfs:
+            verify_deployment_parents(nfs_profile)
+        if append_present:
+            verify_deployment_parents(append_profile)
         verify_deployment_directory(root, evidence=True)
         if verified_lock is None:
             verified_lock, _ = verify_local_deployment(config, Deps(), load_public_key())
         require_clean_ssd_baseline(config, verified_lock)
         preflight = load_signed_module(config, verified_lock, 'preflight.py',
                                        directory='deploy/linux')
-        qualify = preflight.get('qualify_external_profile')
-        require(callable(qualify), 'signed generation lacks external library profile support')
+        if append_present:
+            require(preflight.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL') == EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,
+                    'signed generation lacks NFS append profile support')
+            qualify=preflight.get('qualify_external_append_sources')
+            require(callable(qualify), 'signed generation lacks paired NFS append qualification')
+        elif has_nfs:
+            require(preflight.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
+                    'signed generation lacks NFS read-only profile support')
+            qualify = preflight.get('qualify_external_sources')
+            require(callable(qualify), 'signed generation lacks combined NFS profile support')
+        else:
+            qualify = preflight.get('qualify_external_profile')
+            require(callable(qualify), 'signed generation lacks external library profile support')
         _, inventory, raw = read_upload_lifecycle_inventory()
         ssd = read_upload_lifecycle_contract(config, verified_lock)
         require(ssd['mode'] == 'on' and type(inventory.get('upload')) is dict,
@@ -1517,41 +1868,380 @@ def qualified_external_compose(config, verified_lock=None, *, enrollment=False):
                     require(type(entry[field]) is str and Path(entry[field]).is_absolute(),
                             'invalid protected host disk path')
                     protected.append(Path(entry[field]))
-        approval = read_upload_config_bytes(profile, 0o600, 16384)
-        planned = qualify(profile, protected_paths=protected)
+        approval = read_upload_config_bytes(profile, 0o600, 16384) if has_local else None
+        nfs_approval = read_upload_config_bytes(nfs_profile, 0o600, 16384) if has_nfs else None
+        append_approval=read_upload_config_bytes(append_profile,0o600,16384) if append_present else None
+        planned = (qualify(profile,nfs_profile,append_profile,protected_paths=protected,enrollment=append_enrollment)
+                   if append_present else qualify(profile, nfs_profile, protected_paths=protected, enrollment=nfs_enrollment)
+                   if has_nfs else qualify(profile, protected_paths=protected))
         require(type(planned) is dict and set(planned) == {'services'}
-                and type(planned['services']) is dict and set(planned['services']) == {'backend'}
+                and type(planned['services']) is dict and set(planned['services']) == ({'backend','nfs-append-writer'} if append_present else {'backend'})
                 and type(planned['services']['backend']) is dict,
                 'invalid signed external library plan')
         wanted = (canonical(planned) + '\n').encode('ascii')
         require(len(wanted) <= 32768, 'external library overlay too large')
-        if not enrollment:
+        if not enrollment and not nfs_enrollment and not append_enrollment:
             require(read_upload_config_bytes(overlay, 0o600, 32768) == wanted,
                     'external library overlay does not match the current approved mount')
         require(read_upload_lifecycle_inventory()[2] == raw
-                and read_upload_config_bytes(profile, 0o600, 16384) == approval,
+                and (read_upload_config_bytes(profile, 0o600, 16384) == approval if has_local
+                     else not os.path.lexists(profile))
+                and (read_upload_config_bytes(nfs_profile, 0o600, 16384) == nfs_approval if has_nfs
+                     else not _nfs_profile_present(nfs_profile))
+                and (read_upload_config_bytes(append_profile,0o600,16384)==append_approval if append_present else not _nfs_profile_present(append_profile)),
                 'protected disks or approval changed during external library qualification')
         overlay_sha256 = hashlib.sha256(wanted).hexdigest()
-        authority = {'profile_sha256': hashlib.sha256(approval).hexdigest(),
-                     'overlay_sha256': overlay_sha256}
+        if append_present:
+            authority={'format':'external-libraries-parity-v3',
+                       'local_profile_sha256':hashlib.sha256(approval).hexdigest() if has_local else None,
+                       'nfs_profile_sha256':hashlib.sha256(nfs_approval).hexdigest() if has_nfs else None,
+                       'nfs_append_profile_sha256':hashlib.sha256(append_approval).hexdigest(),
+                       'overlay_sha256':overlay_sha256}
+        elif has_nfs:
+            authority = {'format': 'external-libraries-parity-v2',
+                         'local_profile_sha256': hashlib.sha256(approval).hexdigest() if has_local else None,
+                         'nfs_profile_sha256': hashlib.sha256(nfs_approval).hexdigest(),
+                         'overlay_sha256': overlay_sha256}
+        else:
+            authority = {'profile_sha256': hashlib.sha256(approval).hexdigest(),
+                         'overlay_sha256': overlay_sha256}
         return {'path': str(overlay), 'sha256': overlay_sha256,
                 'authority_sha256': hashlib.sha256(canonical(authority).encode('ascii')).hexdigest(),
                 'backend': planned['services']['backend'], 'payload': wanted,
-                'ssd': ssd}
+                'ssd': ssd, **({'append_writer':planned['services']['nfs-append-writer']} if append_present else {})}
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         raise Refusal('external library profile or mounts unavailable') from error
+
+
+# Durable root generation authority. Stored inside the existing persistent,
+# read-only backend maintenance bind; service UID has no write access.
+_APPEND_UUID=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}')
+_APPEND_SOURCE=re.compile(r'nfs-append-v1:[0-9a-f]{64}')
+_APPEND_GENERATION_FORMAT='homecloud-nfs-append-generation-v1'
+_APPEND_ROLE='nfs-append-writer'
+_APPEND_IPC=Path('/run/homecloud-nfs-append/transport')
+
+_APPEND_TMPFILES=Path('/etc/tmpfiles.d/homecloud-nfs-append.conf')
+_APPEND_TMPFILES_BODY=(b'd /run/homecloud-nfs-append 0755 root root -\n'
+                      b'd /run/homecloud-nfs-append/transport 0700 1001 65533 -\n')
+
+def require_append_tmpfiles():
+    # Explicit root-managed boot prerequisite. Do not repair or adopt a
+    # foreign /run directory, create a systemd unit or mount a NAS silently.
+    verify_deployment_parents(_APPEND_TMPFILES)
+    require(read_upload_config_bytes(_APPEND_TMPFILES,0o644,4096)==_APPEND_TMPFILES_BODY,
+            'install the exact NFS append local IPC boot recipe before activation')
+
+def validate_append_generation_receipt(value):
+    require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerId','bootId','authoritySha256','phase','startedAt','cgroup'},
+            'invalid NFS append generation receipt')
+    require(value['format']==_APPEND_GENERATION_FORMAT and value['phase'] in ('active','retired')
+            and all(type(value[k]) is str and _APPEND_UUID.fullmatch(value[k]) for k in ('generationId','bootId'))
+            and all(type(value[k]) is str and HASH.fullmatch(value[k]) for k in ('containerId','authoritySha256'))
+            and type(value['sourceIdentity']) is str and _APPEND_SOURCE.fullmatch(value['sourceIdentity'])
+            and type(value['startedAt']) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z',value['startedAt'])
+            and not value['startedAt'].startswith('0001-')
+            and value['cgroup'] in ('/system.slice/docker-'+value['containerId']+'.scope','/docker/'+value['containerId']),
+            'invalid NFS append generation identity')
+    return dict(value)
+
+def append_retirement_decision(receipt,*,boot,removed,cgroup_absent):
+    receipt=validate_append_generation_receipt(receipt)
+    require(receipt['phase']=='active' and type(boot) is str and _APPEND_UUID.fullmatch(boot)
+            and type(removed) is bool and type(cgroup_absent) is bool
+            and (receipt['bootId']!=boot or (removed and cgroup_absent)),
+            'NFS append generation retirement not proved')
+    return dict(receipt,phase='retired')
+
+def append_ledger_directory(*,create=False):
+    root=CONFIG_PATH.parent/'maintenance';verify_deployment_parents(root)
+    initial=root.lstat();require(stat.S_ISDIR(initial.st_mode) and (initial.st_uid,initial.st_gid,stat.S_IMODE(initial.st_mode))==(ROOT_UID,ROOT_GID,0o711),
+            'invalid NFS append root authority directory')
+    directory=root/'nfs-append-generations'
+    if create and not _nfs_profile_present(directory):
+        directory.mkdir(mode=0o755);os.chmod(directory,0o755);fsync_dir(root)
+    verify_deployment_directory(directory)
+    info=directory.lstat();require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(ROOT_UID,ROOT_GID,0o755)
+            and os.path.samestat(initial,root.lstat()), 'invalid NFS append ledger authority')
+    return directory
+
+def append_ledger_read(directory,name):
+    require(name=='active.json' or re.fullmatch(r'retired-[0-9a-f-]{36}\.json',name),'invalid NFS append ledger key')
+    path=directory/name
+    if not _nfs_profile_present(path):return None
+    raw=read_upload_config_bytes(path,0o644,4096)
+    value=validate_append_generation_receipt(json.loads(raw,object_pairs_hook=unique_upload_json))
+    require(raw==(canonical(value)+'\n').encode('ascii') and (name=='active.json' and value['phase']=='active' or
+            name=='retired-'+value['generationId']+'.json' and value['phase']=='retired'),'invalid NFS append ledger content')
+    return value
+
+def append_ledger_publish_retired(directory,active,*,boot,removed,cgroup_absent):
+    require(append_ledger_read(directory,'active.json')==active,'NFS append active receipt changed')
+    retired=append_retirement_decision(active,boot=boot,removed=removed,cgroup_absent=cgroup_absent)
+    name='retired-'+retired['generationId']+'.json'
+    existing=append_ledger_read(directory,name)
+    if existing is None:write_private_file(directory/name,(canonical(retired)+'\n').encode('ascii'),mode=0o644,gid=ROOT_GID)
+    else:require(existing==retired,'NFS append retired receipt changed')
+    require(append_ledger_read(directory,name)==retired and append_ledger_read(directory,'active.json')==active,
+            'NFS append retirement publication changed')
+    (directory/'active.json').unlink();fsync_dir(directory)
+    return retired
+
+def append_boot_id():
+    boot=Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    require(_APPEND_UUID.fullmatch(boot),'invalid NFS append boot identity');return boot
+
+def append_host_cgroup(pid,container):
+    require(type(pid) is int and pid>0 and type(container) is str and HASH.fullmatch(container),'invalid NFS append container process')
+    path=Path('/proc')/str(pid)/'cgroup'
+    raw=path.read_text(encoding='ascii');matches=re.fullmatch(r'0::([^\n]+)\n',raw)
+    expected=('/system.slice/docker-'+container+'.scope','/docker/'+container)
+    require(matches and matches[1] in expected,'NFS append cgroup not exclusively owned')
+    group=Path('/sys/fs/cgroup')/matches[1].lstrip('/')
+    require(group.is_dir() and str(pid) in (group/'cgroup.procs').read_text(encoding='ascii').split(),
+            'NFS append cgroup process unavailable')
+    return matches[1]
+
+def append_ipc_snapshot():
+    # Never traverse the export. Walk the fixed local IPC path one component at
+    # a time, before accessing service-owned entries. Host signed preflight
+    # also proves IPC local FS type and excludes path aliases.
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    fd=os.open('/',flags)
+    try:
+        for part in _APPEND_IPC.parts[1:]:
+            info=os.fstat(fd);require(info.st_uid==ROOT_UID and not info.st_mode&0o022,'unsafe NFS append IPC parent')
+            child=os.open(part,flags,dir_fd=fd);os.close(fd);fd=child
+        info=os.fstat(fd);require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(1001,65533,0o700),'invalid NFS append IPC directory')
+        visible=os.stat(_APPEND_IPC,follow_symlinks=False);require(os.path.samestat(info,visible),'NFS append IPC moved')
+        before=os.stat('generation.json',dir_fd=fd,follow_symlinks=False)
+        permit=lambda v: stat.S_ISREG(v.st_mode) and (v.st_uid,v.st_gid,stat.S_IMODE(v.st_mode),v.st_nlink)==(1001,65533,0o600,1) and 0<v.st_size<=1024
+        require(permit(before),'invalid writer generation identity file')
+        g=os.open('generation.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+        try:
+            actual=os.fstat(g);require(permit(actual) and os.path.samestat(before,actual),'writer generation file replaced')
+            raw=os.read(g,1025);require(len(raw)==actual.st_size and os.path.samestat(actual,os.stat('generation.json',dir_fd=fd,follow_symlinks=False)), 'writer generation file changed')
+        finally:os.close(g)
+        value=json.loads(raw,object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and set(value)=={'format','generationId','sourceIdentity','containerHostname'}
+                and value['format']=='homecloud-nfs-append-writer-v1' and type(value['generationId']) is str and _APPEND_UUID.fullmatch(value['generationId'])
+                and type(value['sourceIdentity']) is str and _APPEND_SOURCE.fullmatch(value['sourceIdentity'])
+                and type(value['containerHostname']) is str and re.fullmatch(r'[a-f0-9]{12}',value['containerHostname']), 'invalid writer generation identity')
+        socket=os.stat('writer.sock',dir_fd=fd,follow_symlinks=False)
+        require(stat.S_ISSOCK(socket.st_mode) and (socket.st_uid,socket.st_gid,stat.S_IMODE(socket.st_mode),socket.st_nlink)==(1001,65533,0o600,1),'invalid writer local socket')
+        require(os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)),'writer IPC changed')
+        return {'generation':value,'directory':[info.st_dev,info.st_ino],'file':[before.st_dev,before.st_ino],'socket':[socket.st_dev,socket.st_ino]}
+    finally:os.close(fd)
+
+def inspect_qualified_append_writer(config,deps,installed,project,binding,*,allow_stopped=False):
+    """Use only signed exact Compose application image and actual capless writer.
+    No export observation or network call to the NAS occurs here.
+    """
+    require(type(binding) is dict and 'append_writer' in binding,'NFS append writer not approved')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    docker=command[:command.index('compose')]
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json'],timeout=15))
+    compat=load_signed_module(config,installed,'update-compatibility.py')
+    normalize_external_compose(compat,rendered,binding)
+    require(rendered.get('name')==project,'NFS append project changed')
+    role=_APPEND_ROLE
+    cid=check_output(config,deps,command+['ps','--all','-q',role],timeout=10)
+    require(HASH.fullmatch(cid),'expected exactly one NFS append writer container')
+    item=json.loads(check_output(config,deps,docker+['container','inspect','--format','{{json .}}',cid],timeout=10))
+    actual=item['Config'];host=item['HostConfig'];state=item['State'];labels=actual['Labels']
+    rendered_service=rendered['services'][role]
+    image=lock_image_refs(installed)[0];hash_row=check_output(config,deps,command+['config','--hash',role],timeout=10).split()
+    files=[command[i+1] for i in range(len(command)-1) if command[i]=='-f']
+    require(item['Id']==cid and labels.get('com.docker.compose.project')==project and labels.get('com.docker.compose.service')==role
+            and labels.get('com.docker.compose.oneoff')=='False' and labels.get('com.docker.compose.project.working_dir')==config['compose_project_dir']
+            and labels.get('com.docker.compose.project.config_files')==','.join(files) and len(hash_row)==2 and hash_row[0]==role
+            and HASH.fullmatch(hash_row[1]) and labels.get('com.docker.compose.config-hash')==hash_row[1], 'untrusted writer project or Compose identity')
+    require(actual.get('Image')==image==rendered_service['image'] and actual.get('User')=='1001:65533' and actual.get('Hostname')==cid[:12]
+            and actual.get('Entrypoint')==rendered_service['entrypoint'] and actual.get('Cmd') in ([],None), 'untrusted NFS append writer image/entrypoint')
+    require(check_output(config,deps,docker+['image','inspect','--format','{{.Id}} {{.Os}}/{{.Architecture}}',image],timeout=10)==item['Image']+' linux/amd64','NFS append writer image changed')
+    expected={'NetworkMode':'none','ReadonlyRootfs':True,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true'],
+              'Memory':268435456,'MemorySwap':268435456,'NanoCpus':1000000000,'PidsLimit':32,'PidMode':'','IpcMode':'private','CgroupnsMode':'private','Init':True}
+    require(all(host.get(k)==v for k,v in expected.items()) and not any(host.get(k) for k in ('CapAdd','Privileged','Devices','Links','ExtraHosts','VolumesFrom','DeviceRequests','PortBindings')),
+            'untrusted NFS append writer sandbox')
+    require(host.get('RestartPolicy')=={'Name':'unless-stopped','MaximumRetryCount':0},'invalid writer restart policy')
+    health=actual.get('Healthcheck');require(type(health) is dict and health.get('Test')==rendered_service['healthcheck']['test']
+            and health.get('Interval')==5000000000 and health.get('Timeout')==3000000000 and health.get('Retries')==5
+            and health.get('StartPeriod',0)==0 and not health.get('Disable',False),'untrusted NFS append writer readiness command')
+    require(type(item.get('Mounts')) is list and all(m.get('Type')=='bind' and m.get('Propagation')=='rprivate' for m in item['Mounts']),
+            'untrusted writer mount propagation')
+    env={}
+    for value in actual.get('Env',[]):
+        k,sep,v=value.partition('=');require(sep and k not in env,'invalid writer environment');env[k]=v
+    raw=rendered_service['environment']['HOMECLOUD_NFS_APPEND_WRITER_SOURCES']
+    require(env.pop('HOMECLOUD_NFS_APPEND_WRITER_SOURCES',None)==raw and all(k in ('PATH','HOSTNAME','HOME','NODE_VERSION','YARN_VERSION','NODE_ENV','LANG') or k=='UV_USE_IO_URING' and v=='0' for k,v in env.items()),
+            'untrusted writer environment')
+    verify_recovery_mounts(config,deps,docker,role,cid,rendered_service,read_runtime_values(config))
+    require(state.get('Paused') is False and state.get('Restarting') is False and state.get('Dead') is False,'invalid NFS append writer state')
+    if allow_stopped and state.get('Status')=='exited' and state.get('Running') is False and state.get('Pid')==0:
+        return {'containerId':cid,'startedAt':state['StartedAt'],'stopped':True}
+    require(state.get('Running') is True and state.get('Status')=='running' and state.get('Health',{}).get('Status')=='healthy','writer not locally ready')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux');identity=preflight['_ext_append_identity'](json.loads(raw)[0])
+    ipc=append_ipc_snapshot();g=ipc['generation'];require(g['sourceIdentity']==identity and g['containerHostname']==cid[:12],'writer generation source/container mismatch')
+    proof=validate_append_generation_receipt({'format':_APPEND_GENERATION_FORMAT,'phase':'active','generationId':g['generationId'],'sourceIdentity':identity,
+          'containerId':cid,'bootId':append_boot_id(),'startedAt':state['StartedAt'],'authoritySha256':binding['authority_sha256'],'cgroup':append_host_cgroup(state['Pid'],cid)})
+    require(check_output(config,deps,command+['ps','--all','-q',role],timeout=10)==cid and append_ipc_snapshot()==ipc,'NFS append writer changed during qualification')
+    return {'receipt':proof,'ipc':ipc,'stopped':False}
+
+def register_qualified_append_generation(config,deps,installed,project,binding):
+    # Caller owns both signed host operation locks. A previous boot can never
+    # relaunch the old process generation; same-boot mismatch needs retirement.
+    current=inspect_qualified_append_writer(config,deps,installed,project,binding)
+    receipt=current['receipt'];directory=append_ledger_directory(create=True)
+    require(not _nfs_profile_present(directory/'retirement.pending.json'),'unfinished writer retirement requires signed replay')
+    old=append_ledger_read(directory,'active.json')
+    if old!=receipt:
+        if old is not None:
+            append_ledger_publish_retired(directory,old,boot=receipt['bootId'],removed=False,cgroup_absent=False)
+        require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json') is None,'retired generation cannot reactivate')
+        require(inspect_qualified_append_writer(config,deps,installed,project,binding)==current,'writer runtime changed before registration')
+        write_private_file(directory/'active.json',(canonical(receipt)+'\n').encode('ascii'),mode=0o644,gid=ROOT_GID)
+    require(append_ledger_read(directory,'active.json')==receipt and inspect_qualified_append_writer(config,deps,installed,project,binding)==current,'writer generation registration changed')
+    return receipt
+
+
+def append_cleanup_retired_ipc(ipc):
+    """Remove only the exact old generation's private two local entries.
+    Caller has already proved retirement and immutable root receipt.
+    """
+    fd=os.open(_APPEND_IPC,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        info=os.fstat(fd)
+        require((info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))==(1001,65533,0o700)
+                and [info.st_dev,info.st_ino]==ipc['directory'] and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)),
+                'retired writer IPC directory changed')
+        require(set(os.listdir(fd))<= {'generation.json','writer.sock'},'unexpected retired writer IPC entry')
+        for name,key,kind in (('writer.sock','socket',stat.S_ISSOCK),('generation.json','file',stat.S_ISREG)):
+            try:value=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            except FileNotFoundError:continue # exact journal permits interrupted cleanup replay
+            require(kind(value.st_mode) and [value.st_dev,value.st_ino]==ipc[key]
+                    and (value.st_uid,value.st_gid,stat.S_IMODE(value.st_mode),value.st_nlink)==(1001,65533,0o600,1),
+                    'retired writer IPC identity changed')
+            os.unlink(name,dir_fd=fd)
+        os.fsync(fd)
+        require(not os.listdir(fd) and os.path.samestat(info,os.stat(_APPEND_IPC,follow_symlinks=False)), 'retired writer IPC changed after cleanup')
+    finally:os.close(fd)
+
+def append_stopped_writer_matches(receipt,current,*,explicit_stopped_restart=False):
+    if not (type(current) is dict and current.get('stopped') is True
+            and current.get('containerId')==receipt['containerId']):return False
+    if current.get('startedAt')==receipt['startedAt']:return True
+    if not explicit_stopped_restart:return False
+    # Docker's automatic restart can change StartedAt without granting a new
+    # generation: the fixed writer refuses any pre-existing private transport.
+    # Only the explicit stopped recovery path may accept that same container;
+    # its original generation IPC and later exact removal remain mandatory.
+    try:validate_append_generation_receipt(dict(receipt,startedAt=current.get('startedAt')))
+    except Refusal:return False
+    return True
+
+
+def retire_qualified_append_generation(config,deps,installed,project,binding,confirm_closed,*,explicit_stopped_restart=False):
+    """Owned drain/retirement only. Hold durable admission closure and exact
+    host locks through this function. Do not equate absence to successful stop.
+    Replay after stop/rm/receipt/IPC removal using only the root-owned intent.
+    """
+    require(callable(confirm_closed) and type(explicit_stopped_restart) is bool,'missing closed NFS append admission proof')
+    confirm_closed()
+    directory=append_ledger_directory();journal=directory/'retirement.pending.json'
+    old=append_ledger_read(directory,'active.json');prior=None
+    if _nfs_profile_present(journal):
+        prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
+        require(type(prior) is dict and set(prior)=={'format','receipt','ipc'} and prior['format']=='homecloud-nfs-append-retirement-v1',
+                'invalid NFS append retirement intent')
+        receipt=validate_append_generation_receipt(prior['receipt']);require(receipt['phase']=='active','invalid writer retirement phase')
+        require(old==receipt or (old is None and append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==dict(receipt,phase='retired')),
+                'retiring writer generation authority changed')
+        ipc=prior['ipc']
+    else:
+        require(old is not None,'no registered writer generation to retire')
+        receipt=old;current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        if current['stopped']:
+            require(append_stopped_writer_matches(receipt,current,explicit_stopped_restart=explicit_stopped_restart),'stopped writer identity changed')
+            ipc=append_ipc_snapshot()
+            require(ipc['generation']['generationId']==receipt['generationId'] and ipc['generation']['sourceIdentity']==receipt['sourceIdentity']
+                    and ipc['generation']['containerHostname']==receipt['containerId'][:12],'stopped writer IPC identity differs')
+        else:
+            require(current['receipt']==receipt,'writer generation changed before retirement');ipc=current['ipc']
+        prior={'format':'homecloud-nfs-append-retirement-v1','receipt':receipt,'ipc':ipc}
+        write_private_file(journal,(canonical(prior)+'\n').encode('ascii'),gid=ROOT_GID)
+    require(receipt['authoritySha256']==binding['authority_sha256'], 'NFS append retirement scope changed')
+    boot=append_boot_id()
+    if receipt['bootId']!=boot:
+        # Reboot retired the old PID namespace/cgroup and /run transport.
+        # Never unlink a new boot's socket using pre-reboot inode evidence.
+        require(_nfs_profile_present(journal),'missing interrupted writer retirement intent')
+        confirm_closed()
+        retired=dict(receipt,phase='retired')
+        if append_ledger_read(directory,'active.json') is not None:
+            require(append_ledger_publish_retired(directory,receipt,boot=boot,removed=False,cgroup_absent=False)==retired,'old boot retirement receipt differs')
+        else:require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==retired,'missing old boot retirement')
+        journal.unlink();fsync_dir(directory)
+        return retired
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd']);docker=docker_prefix(config);cid=receipt['containerId']
+    def selected():
+        current=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+        require(not current or current==cid,'another writer appears during retirement');return current
+    confirm_closed()
+    if selected():
+        runtime=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        if not runtime['stopped']:
+            require(not explicit_stopped_restart and runtime['receipt']==receipt and runtime['ipc']==ipc,'writer changed before stop')
+            check_output(config,deps,docker+['stop','--time','15',cid],timeout=25)
+        else:
+            require(append_stopped_writer_matches(receipt,runtime,explicit_stopped_restart=explicit_stopped_restart),'stopped writer identity changed')
+        stopped=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+        require(append_stopped_writer_matches(receipt,stopped,explicit_stopped_restart=explicit_stopped_restart)
+                and (not runtime['stopped'] or stopped==runtime) and append_ipc_snapshot()==ipc,'writer stop or original IPC not proved')
+        confirm_closed()
+        require(inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)==stopped
+                and append_ipc_snapshot()==ipc,'stopped writer changed before removal')
+        check_output(config,deps,docker+['rm',cid],timeout=20)
+    require(not selected(),'removed writer still selected')
+    # Docker's exact ID filter plus owned cgroup absence, not just missing PID.
+    require(not check_output(config,deps,docker+['ps','--all','--quiet','--no-trunc','--filter','id='+cid],timeout=10), 'retired writer still exists')
+    path=Path('/sys/fs/cgroup')/receipt['cgroup'].lstrip('/')
+    require(not _nfs_profile_present(path),'retired writer cgroup still exists')
+    confirm_closed()
+    retired=dict(receipt,phase='retired')
+    if append_ledger_read(directory,'active.json') is not None:
+        require(append_ledger_publish_retired(directory,receipt,boot=append_boot_id(),removed=True,cgroup_absent=True)==retired,'writer retirement publication differs')
+    else:require(append_ledger_read(directory,'retired-'+receipt['generationId']+'.json')==retired,'missing writer retirement proof')
+    append_cleanup_retired_ipc(ipc)
+    require(not selected() and append_ledger_read(directory,'active.json') is None,'retired writer changed during cleanup')
+    journal.unlink();fsync_dir(directory)
+    return retired
 
 
 def external_authority_sha256(binding):
     return None if binding is None else binding['authority_sha256']
 
 
-def require_external_checkpoint_helper(helper):
+def external_binding_has_append(binding):
+    return binding is not None and 'append_writer' in binding
+
+def external_binding_has_nfs(binding):
+    return binding is not None and EXTERNAL_NFS_ENV in binding['backend']['environment']
+
+
+def require_external_checkpoint_helper(helper, *, nfs=False, append=False):
     require(helper.get('EXTERNAL_AUTHORITY_HANDOFF') == EXTERNAL_AUTHORITY_HANDOFF,
             'signed helper cannot bind external library checkpoint authority')
+    require(not nfs or helper.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
+            'signed helper cannot preserve reference-only NFS sources')
+    require(not append or helper.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL') == EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,
+            'signed helper cannot preserve NFS append lifecycle')
 
 
 def normalize_external_compose(compatibility, project, binding):
+    if binding is not None and 'append_writer' in binding:
+        helper=compatibility.get('without_qualified_append_external')
+        require(callable(helper),'signed generation cannot preserve NFS append projection')
+        return helper(project,binding['backend'],binding['append_writer'])
     helper = compatibility.get('without_qualified_external')
     if helper is None:
         require(binding is None, 'signed generation cannot preserve external libraries')
@@ -1589,7 +2279,7 @@ def base_compose_command(config, *, upload_receipt=None):
     return base
 
 
-def qualified_compose_command(config, binding, *args, upload_receipt=None):
+def qualified_compose_command(config, binding, *args, upload_receipt=None, include_site_edge=True):
     if binding is not None:
         require(upload_receipt is None or upload_receipt == binding['ssd'],
                 'external and SSD authorities differ')
@@ -1599,15 +2289,20 @@ def qualified_compose_command(config, binding, *args, upload_receipt=None):
         require(binding['path'] == str(CONFIG_PATH.parent / EXTERNAL_OVERLAY_NAME),
                 'invalid external library overlay reference')
         base += ['-f', binding['path']]
+    if include_site_edge:
+        edge=qualified_active_site_edge(config)
+        if edge is not None: base+=['-f',edge['path']]
     return base + list(args)
 
 
-def compose_command(config, *args, upload_receipt=None):
+def compose_command(config, *args, upload_receipt=None, include_site_edge=True):
     return qualified_compose_command(config, qualified_external_compose(config),
-                                     *args, upload_receipt=upload_receipt)
+                                     *args, upload_receipt=upload_receipt,include_site_edge=include_site_edge)
 
 
 def compose(config, deps, *args):
+    if args and args[0] in ('stop','down'):
+        close_active_site_edge(config,deps)
     result = deps.run(compose_command(config, *args), env=compose_env(config), timeout=900)
     require(result.returncode == 0, 'compose failed: ' + ' '.join(args[:1]))
 
@@ -1686,6 +2381,17 @@ def smoke(config, deps, lock):
 
 
 def smoke_https(config, deps):
+    edge=qualified_active_site_edge(config,deps=deps)
+    if edge is not None:
+        intent=edge['intent']
+        handler=SignedSiteEdgeHandoff(config,deps,None)
+        actual=handler.outer_if_present(intent,edge)
+        require(actual is not None and actual['State']['Running'] is True,
+                'active site edge public owner is not running')
+        # Do not mistake the expected public 503 for healthy application. The
+        # private ingress is separately checked during storage/update lifecycle.
+        site_edge_private_probe(edge['private'],config['public_host'])
+        return
     values = read_runtime_values(config)
 
     bind = ipaddress.IPv4Address(
@@ -2124,8 +2830,17 @@ def qualify_upload_compose_pair(config, deps, installed_lock, staged, candidate_
         next_worker = load_signed_module(staged, candidate_lock, 'update-worker.py')
         require(next_worker.get('EXTERNAL_PROFILE_PROTOCOL') == EXTERNAL_PROFILE_PROTOCOL,
                 'candidate signed worker cannot resume external libraries')
-        require_external_checkpoint_helper(load_signed_module(config, installed_lock, 'update-backup.py'))
-        require_external_checkpoint_helper(load_signed_module(staged, candidate_lock, 'update-backup.py'))
+        if external_binding_has_nfs(before):
+            require(next_worker.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL,
+                    'candidate signed worker cannot resume NFS read-only profiles')
+        if external_binding_has_append(before):
+            require(next_worker.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL')==EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL
+                    and next_worker.get('NFS_APPEND_RUNTIME_ENABLED') is True,
+                    'candidate signed worker cannot resume NFS append profiles')
+        require_external_checkpoint_helper(load_signed_module(config, installed_lock, 'update-backup.py'),
+                                           nfs=external_binding_has_nfs(before), **({'append':True} if external_binding_has_append(before) else {}))
+        require_external_checkpoint_helper(load_signed_module(staged, candidate_lock, 'update-backup.py'),
+                                           nfs=external_binding_has_nfs(before), **({'append':True} if external_binding_has_append(before) else {}))
     installed = normalize_external_compose(module, installed, before)
     candidate = normalize_external_compose(module, candidate, before)
     options = dict(installed_root=config['compose_project_dir'],
@@ -3575,8 +4290,11 @@ def require_bound_rollback_kit(
 def runtime_roles(config, deps):
     services = render_release(config, deps)['services']
     roles = ('db', 'backend', 'frontend', 'ingress')
-    require(set(services) in (set(roles), set(roles) | {'preview-worker'}),
-            'unsupported runtime service topology')
+    actual=set(services)
+    if _APPEND_ROLE in actual:
+        require(external_binding_has_append(qualified_external_compose(config)),'unqualified auxiliary writer')
+        actual.remove(_APPEND_ROLE)
+    require(actual in (set(roles), set(roles) | {'preview-worker'}), 'unsupported runtime service topology')
     return roles + (('preview-worker',) if 'preview-worker' in services else ())
 
 
@@ -4257,6 +4975,313 @@ def checkpoint_directory(identity):
     return directory
 
 
+_APPEND_HANDOFF='HOMECLOUD_ORDINARY_APPEND_GENERATION'
+
+def append_checkpoint_generation_path(identity):
+    require(type(identity) is str and HASH.fullmatch(identity),'invalid append checkpoint identity')
+    return BASE_DIR/'status'/('nfs-append-checkpoint-'+identity+'.json')
+
+def append_checkpoint_generation_record(identity,external,*,active=None):
+    path=append_checkpoint_generation_path(identity);directory=append_ledger_directory()
+    if active is not None:
+        require(active==append_ledger_read(directory,'active.json') and active['phase']=='active' and active['authoritySha256']==external_authority_sha256(external),'NFS append checkpoint active authority changed')
+        wanted={'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':active}
+        raw=(canonical(wanted)+'\n').encode('ascii')
+        if _nfs_profile_present(path):require(read_upload_config_bytes(path,0o600,8192)==raw,'NFS append checkpoint generation differs')
+        else:write_private_file(path,raw,gid=ROOT_GID)
+        return active
+    raw=read_upload_config_bytes(path,0o600,8192);wanted=json.loads(raw,object_pairs_hook=unique_upload_json)
+    require(type(wanted) is dict and set(wanted)=={'format','candidate','generation'} and wanted['format']=='homecloud-nfs-append-checkpoint-v1'
+            and wanted['candidate']==identity and raw==(canonical(wanted)+'\n').encode('ascii'),'invalid append checkpoint generation authority')
+    generation=validate_append_generation_receipt(wanted['generation'])
+    require(generation['phase']=='active' and generation['authoritySha256']==external_authority_sha256(external)
+            and append_ledger_read(directory,'retired-'+generation['generationId']+'.json')==dict(generation,phase='retired')
+            and append_ledger_read(directory,'active.json') is None,'append checkpoint writer generation not retired')
+    return generation
+
+
+def drive_nfs_append_precapture_abort(base, prior, *, confirm, persist, start_writer, clear_marker, archive):
+    """Small durable phase driver. confirm() proves current host authority."""
+    old=validate_append_generation_receipt(base['generation'])
+    require(old['phase']=='active','invalid pre-capture old generation')
+    def fresh(value):
+        value=validate_append_generation_receipt(value)
+        require(value['phase']=='active' and value['generationId']!=old['generationId']
+                and value['containerId']!=old['containerId']
+                and value['sourceIdentity']==old['sourceIdentity']
+                and value['authoritySha256']==old['authoritySha256'],
+                'pre-capture replacement writer differs from approved source')
+        return value
+    marker,active=confirm()
+    prepared=dict(base,phase='prepared',replacement=None)
+    if prior is None:
+        require(marker and active is None,'pre-capture abort requires original fenced retirement')
+        persist(prepared)
+        prior=prepared
+    else:
+        require(type(prior) is dict and prior.get('phase') in ('prepared','writer-ready')
+                and set(prior)==set(prepared) and all(prior[k]==v for k,v in base.items()),
+                'pre-capture abort receipt differs')
+    if prior['phase']=='prepared':
+        require(prior==prepared and marker,'pre-capture abort lost original inhibitor')
+        if active is not None:fresh(active)
+        replacement=fresh(start_writer())
+        marker,observed=confirm()
+        require(marker and observed==replacement,'pre-capture replacement registration changed')
+        prior=dict(base,phase='writer-ready',replacement=replacement)
+        persist(prior)
+    replacement=fresh(prior['replacement'])
+    marker,active=confirm()
+    require(active==replacement,'pre-capture writer-ready receipt changed')
+    if marker:clear_marker()
+    marker,active=confirm()
+    require(not marker and active==replacement,'pre-capture abort completion differs')
+    archive()
+    return True
+
+
+def nfs_append_precapture_abort(config,deps,descriptors,entry):
+    """Explicit resume of the narrow pre-stop failure: no backup or DB cutover.
+    All original services must still be healthy and unchanged. Never handles
+    partial capture, changed application, or unresolved NFS/SSD operations.
+    """
+    verify_ssd_rollback_locks(descriptors)
+    identity=entry['candidate']
+    root=Path(config['compose_project_dir']);stage=root.parent/'.homecloud-updater'/identity
+    directory=BASE_DIR/'checkpoints'/identity
+    capture_path=directory/'capture.json'
+    receipt_path=BASE_DIR/'status'/('nfs-append-precapture-abort-'+identity+'.json')
+    retired_intent=BASE_DIR/'status'/('nfs-append-aborted-intent-'+identity+'.json')
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    for path in (stage,directory,receipt_path,retired_intent):
+        verify_deployment_parents(path)
+    for path in (stage,directory):
+        verify_deployment_directory(path,evidence=True)
+    require(not journal_exists() and not _nfs_profile_present(retired_intent)
+            and not any(_nfs_profile_present(path) for path in (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'archiving.json'))
+            and set(p.name for p in directory.iterdir())=={'capture.json'}
+            and set(p.name for p in stage.iterdir())=={'repo','runtime.env'}
+            and ssd_rollback_layout(root,stage)[0]=='PREVIOUS_ACTIVE',
+            'pre-capture abort requires unmodified deployment and capture-only evidence')
+    intent,intent_raw=read_checkpoint_intent()
+    require(intent==entry,'pre-capture abort checkpoint differs')
+    key=load_public_key();installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==entry['previous'] and read_installed_lock()==(installed,payload),
+            'pre-capture abort installed source differs')
+    staged,_=verify_local_deployment(dict(config,compose_project_dir=str(stage/'repo')),deps,key)
+    require(staged['manifest_sha256']==identity,'pre-capture abort candidate source differs')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==entry['upload_contract'] and upload['mode']=='on','pre-capture abort SSD contract differs')
+    external=qualified_external_compose(config,installed)
+    require(external_binding_has_append(external) and external['ssd']==upload,'pre-capture abort source differs')
+    helper=load_signed_module(config,installed,'update-backup.py')
+    require_external_checkpoint_helper(helper, nfs=external_binding_has_nfs(external),append=True)
+    capture_raw=read_upload_config_bytes(capture_path,0o600,4096)
+    json.loads(capture_raw,object_pairs_hook=unique_upload_json)
+    capture=helper['parse_capture'](capture_raw,{
+        'HOMECLOUD_RECOVERY_MANIFEST_SHA256':entry['previous'],
+        'HOMECLOUD_RECOVERY_RUNTIME_SHA256':runtime_hash,
+        EXTERNAL_AUTHORITY_HANDOFF:external_authority_sha256(external)})
+    require(capture['marker_identity'] is not None,'pre-capture abort lacks owned marker evidence')
+    generation_raw=read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)
+    generation=json.loads(generation_raw,object_pairs_hook=unique_upload_json)
+    require(type(generation) is dict and set(generation)=={'format','candidate','generation'}
+            and generation['format']=='homecloud-nfs-append-checkpoint-v1'
+            and generation['candidate']==identity and generation_raw==(canonical(generation)+'\n').encode('ascii'),
+            'pre-capture abort writer checkpoint differs')
+    old=validate_append_generation_receipt(generation['generation'])
+    ledger=append_ledger_directory()
+    require(old['phase']=='active' and old['authoritySha256']==external_authority_sha256(external)
+            and old['bootId']==append_boot_id(),'pre-capture abort writer authority differs')
+    base={'format':'homecloud-nfs-append-precapture-abort-v1','candidate':identity,
+          'previous':entry['previous'],'captureSha256':hashlib.sha256(capture_raw).hexdigest(),
+          'intentSha256':hashlib.sha256(intent_raw).hexdigest(),'generation':old}
+    prior_raw=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+    prior=json.loads(prior_raw,object_pairs_hook=unique_upload_json) if prior_raw is not None else None
+    require(prior_raw is None or prior_raw==(canonical(prior)+'\n').encode('ascii'),'invalid pre-capture abort receipt')
+    def confirm_status():
+        status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+        state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
+        require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+                and (state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')
+                     or (prior_raw is not None and state==('STOP','ROLLBACK','BACKUP_FAILED'))),
+                'pre-capture abort status differs from owned failed update')
+    confirm_status()
+    storage=load_ssd_restart_storage(config,installed)
+    _,inventory,inventory_raw=read_upload_lifecycle_inventory()
+    require(hashlib.sha256(inventory_raw).hexdigest()==upload['inventory_sha256'],'pre-capture abort inventory differs')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    physical=storage['qualify_upload_physical'](inventory,preflight)
+    hdd=Path(inventory['hdd']['data']);hdd_info=hdd.lstat()
+    require(hdd.resolve(strict=True)==hdd and stat.S_ISDIR(hdd_info.st_mode)
+            and (hdd_info.st_uid,hdd_info.st_gid,stat.S_IMODE(hdd_info.st_mode))==(1001,65533,0o700)
+            and [hdd_info.st_dev,hdd_info.st_ino]==capture['storage_identity'],'pre-capture abort HDD changed')
+    compatibility=load_signed_module(config,installed,'update-compatibility.py')
+    check_applied_history(config,deps,compatibility,installed,upload_receipt=upload,
+          candidate_authority=installed,database_container=capture['service_identities']['db'][0])
+    factory,confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,upload)
+    with ssd_update_drain(factory,confirm_runtime,timeout=120) as idle:
+        def confirm():
+            verify_ssd_rollback_locks(descriptors)
+            present=_nfs_profile_present(marker)
+            # Only this exact capture owns the marker; all other maintenance
+            # remains blocked, including partial marker/startup publications.
+            assert_no_foreign_operation(checkpoint_capture=capture if present else None)
+            require(not any(p.name.startswith(('.checkpoint-inhibit-','ssd-update-start.'))
+                            for p in marker.parent.iterdir()),'pre-capture abort foreign marker/lease')
+            visible_receipt=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+            confirm_status()
+            require(visible_receipt==prior_raw and not journal_exists() and read_checkpoint_intent()==(intent,intent_raw)
+                    and not any(_nfs_profile_present(path) for path in (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'archiving.json'))
+                    and set(p.name for p in directory.iterdir())=={'capture.json'}
+                    and read_upload_config_bytes(capture_path,0o600,4096)==capture_raw
+                    and read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)==generation_raw
+                    and not _nfs_profile_present(retired_intent)
+                    and ssd_rollback_layout(root,stage)[0]=='PREVIOUS_ACTIVE'
+                    and set(p.name for p in stage.iterdir())=={'repo','runtime.env'}
+                    and verify_recovery_runtime(config,key,signed_updates=True)==(project,runtime_hash)
+                    and read_installed_lock()==(installed,payload)
+                    and read_upload_lifecycle_inventory()[2]==inventory_raw
+                    and os.path.samestat(hdd_info,hdd.lstat())
+                    and qualified_external_compose(config,installed)==external,
+                    'pre-capture abort authority changed')
+            require(storage['qualify_upload_physical'](inventory,preflight)==physical,
+                    'pre-capture abort SSD physical authority changed')
+            require(append_ledger_read(ledger,'retired-'+old['generationId']+'.json')==dict(old,phase='retired')
+                    and not _nfs_profile_present(ledger/'retirement.pending.json')
+                    and not check_output(config,deps,docker_prefix(config)+['ps','--all','--quiet','--no-trunc','--filter','id='+old['containerId']],timeout=10)
+                    and not _nfs_profile_present(Path('/sys/fs/cgroup')/old['cgroup'].lstrip('/')),
+                    'pre-capture abort retired writer not proved')
+            live=qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)
+            require({role:[v['container_id'],v['image_id']] for role,v in live['containers'].items()}==capture['service_identities'],
+                    'pre-capture abort original services changed')
+            idle()
+            active=append_ledger_read(ledger,'active.json')
+            if prior_raw is None:
+                selector=qualified_compose_command(config,external,upload_receipt=upload)
+                require(active is None and not check_output(config,deps,selector+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+                        and not _nfs_profile_present(_APPEND_IPC/'generation.json')
+                        and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
+                        'pre-capture abort found an unowned replacement writer')
+            if active is not None:
+                require(inspect_qualified_append_writer(config,deps,installed,project,external)['receipt']==active,
+                        'pre-capture abort registered writer changed')
+            return present,active
+        def persist(value):
+            nonlocal prior_raw
+            visible=read_upload_config_bytes(receipt_path,0o600,16384) if _nfs_profile_present(receipt_path) else None
+            require(visible==prior_raw,'pre-capture abort receipt changed')
+            wanted=(canonical(value)+'\n').encode('ascii')
+            write_private_file(receipt_path,wanted,gid=ROOT_GID)
+            require(read_upload_config_bytes(receipt_path,0o600,16384)==wanted,'pre-capture abort receipt not durable')
+            prior_raw=wanted
+        def start_writer():
+            require(confirm()[0],'pre-capture abort lost admission barrier')
+            return start_registered_append_writer(config,deps,installed,project,external)
+        def clear_marker():
+            require(confirm()[0],'pre-capture abort inhibitor disappeared')
+            fd=os.open(str(marker.parent),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:
+                require(os.path.samestat(os.fstat(fd),marker.parent.lstat()),'pre-capture marker parent changed')
+                verify_ssd_restart_inhibitor(marker,capture['marker_identity'],operation_id=capture['operation_id'],running=False)
+                info=os.stat(marker.name,dir_fd=fd,follow_symlinks=False)
+                require([info.st_dev,info.st_ino]==capture['marker_identity'],'pre-capture inhibitor changed')
+                os.unlink(marker.name,dir_fd=fd);os.fsync(fd)
+            finally:os.close(fd)
+        def archive():
+            require(not confirm()[0] and prior_raw is not None
+                    and read_upload_config_bytes(receipt_path,0o600,16384)==prior_raw,
+                    'pre-capture abort terminal evidence differs')
+            # Preserve the exact root-owned checkpoint and generation records.
+            # Only move the consumed intent to its own unique archival name.
+            publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
+            require(read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent),
+                    'pre-capture abort intent changed before archival')
+            os.rename(checkpoint_intent(),retired_intent);fsync_dir(retired_intent.parent)
+            require(read_upload_config_bytes(retired_intent,0o600,4096)==intent_raw
+                    and not _nfs_profile_present(checkpoint_intent()),'pre-capture abort intent not retired')
+        drive_nfs_append_precapture_abort(base,prior,confirm=confirm,persist=persist,start_writer=start_writer,
+                                          clear_marker=clear_marker,archive=archive)
+    require(replay_nfs_append_precapture_terminal(config,deps,descriptors,identity),
+            'pre-capture abort terminal replay unavailable')
+    return True
+
+
+def replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
+    """Recognize only the exact completed abort; use existing signed edge checks."""
+    require(type(identity) is str and HASH.fullmatch(identity),'invalid pre-capture terminal identity')
+    archived=BASE_DIR/'status'/('nfs-append-aborted-intent-'+identity+'.json')
+    receipt_path=BASE_DIR/'status'/('nfs-append-precapture-abort-'+identity+'.json')
+    if _nfs_profile_present(checkpoint_intent()) or not _nfs_profile_present(archived):
+        return False
+    verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+    require(not journal_exists(),'pre-capture terminal foreign journal')
+    status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+    require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
+            and (status.get('status'),status.get('phase'),status.get('reasonCode'))==('STOP','ROLLBACK','BACKUP_FAILED'),
+            'pre-capture terminal status differs')
+    intent_raw=read_upload_config_bytes(archived,0o600,4096)
+    intent=json.loads(intent_raw,object_pairs_hook=unique_upload_json)
+    require(type(intent) is dict and set(intent)=={'candidate','previous','upload_contract'}
+            and intent['candidate']==identity and type(intent['previous']) is str and HASH.fullmatch(intent['previous'])
+            and intent['candidate']!=intent['previous'],'pre-capture archived intent differs')
+    receipt_raw=read_upload_config_bytes(receipt_path,0o600,16384)
+    receipt=json.loads(receipt_raw,object_pairs_hook=unique_upload_json)
+    require(type(receipt) is dict and set(receipt)=={'format','candidate','previous','captureSha256','intentSha256','generation','phase','replacement'}
+            and receipt_raw==(canonical(receipt)+'\n').encode('ascii')
+            and receipt['format']=='homecloud-nfs-append-precapture-abort-v1'
+            and receipt['candidate']==identity and receipt['previous']==intent['previous']
+            and receipt['phase']=='writer-ready' and receipt['intentSha256']==hashlib.sha256(intent_raw).hexdigest(),
+            'pre-capture terminal receipt differs')
+    old=validate_append_generation_receipt(receipt['generation'])
+    fresh=validate_append_generation_receipt(receipt['replacement'])
+    require(old['phase']==fresh['phase']=='active' and old['generationId']!=fresh['generationId']
+            and old['containerId']!=fresh['containerId'] and old['sourceIdentity']==fresh['sourceIdentity']
+            and old['authoritySha256']==fresh['authoritySha256'],'pre-capture terminal writer identity differs')
+    directory=BASE_DIR/'checkpoints'/identity
+    verify_deployment_parents(directory);verify_deployment_directory(directory,evidence=True)
+    require(set(p.name for p in directory.iterdir())=={'capture.json'},'pre-capture terminal backup evidence differs')
+    capture_raw=read_upload_config_bytes(directory/'capture.json',0o600,4096)
+    require(hashlib.sha256(capture_raw).hexdigest()==receipt['captureSha256'],'pre-capture terminal capture differs')
+    generation_raw=read_upload_config_bytes(append_checkpoint_generation_path(identity),0o600,8192)
+    require(generation_raw==(canonical({'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':old})+'\n').encode('ascii'),
+            'pre-capture terminal checkpoint writer differs')
+    key=load_public_key();installed,payload=verify_local_deployment(config,deps,key)
+    require(installed['manifest_sha256']==intent['previous'] and read_installed_lock()==(installed,payload),
+            'pre-capture terminal installed generation differs')
+    upload=read_upload_lifecycle_contract(config,installed)
+    require(upload==intent['upload_contract'] and upload['mode']=='on','pre-capture terminal SSD authority differs')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    binding=qualified_external_compose(config,installed)
+    require(external_binding_has_append(binding) and binding['authority_sha256']==old['authoritySha256'],
+            'pre-capture terminal external authority differs')
+    helper=load_signed_module(config,installed,'update-backup.py')
+    capture=helper['parse_capture'](capture_raw,{'HOMECLOUD_RECOVERY_MANIFEST_SHA256':intent['previous'],
+        'HOMECLOUD_RECOVERY_RUNTIME_SHA256':runtime_hash,EXTERNAL_AUTHORITY_HANDOFF:external_authority_sha256(binding)})
+    ledger=append_ledger_directory()
+    require(append_ledger_read(ledger,'retired-'+old['generationId']+'.json')==dict(old,phase='retired')
+            and append_ledger_read(ledger,'active.json')==fresh
+            and not _nfs_profile_present(ledger/'retirement.pending.json')
+            and inspect_qualified_append_writer(config,deps,installed,project,binding)['receipt']==fresh,
+            'pre-capture terminal retirement/replacement differs')
+    live=qualify_upload_runtime(config,deps,installed,project,expected_receipt=upload)
+    require({role:[v['container_id'],v['image_id']] for role,v in live['containers'].items()}==capture['service_identities'],
+            'pre-capture terminal original services changed')
+    require(read_upload_config_bytes(archived,0o600,4096)==intent_raw
+            and read_upload_config_bytes(receipt_path,0o600,16384)==receipt_raw
+            and not _nfs_profile_present(checkpoint_intent()),'pre-capture terminal evidence changed')
+    fsync_dir(archived.parent)
+    # The signed archive timer retries the same gate after STOP rotation.
+    # An edge refusal must not overwrite the proven terminal STOP.
+    try:
+        if qualified_active_site_edge(config,deps=deps) is not None:
+            open_active_site_edge(config,deps,descriptors)
+    except Exception:
+        print('SITE_EDGE_REOPEN_DEFERRED',file=sys.stderr)
+    return True
+
+
 def checkpoint_call(config, public_der, deployment, installed,
                     descriptors, identity, action, *, plan=None,
                     allow_ssd_capture=False, drain_handoff=None, expected_external=None):
@@ -4307,7 +5332,7 @@ def checkpoint_call(config, public_der, deployment, installed,
     backup = load_signed_module(helper_config, helper_lock, 'update-backup.py')
     if upload['mode'] == 'on':
         if expected_external is not None:
-            require_external_checkpoint_helper(backup)
+            require_external_checkpoint_helper(backup, nfs=external_binding_has_nfs(expected_external), **({'append':True} if external_binding_has_append(expected_external) else {}))
         require(backup.get('SSD_CHECKPOINT_HANDOFF')
                 == 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT',
                 'installed helper lacks SSD checkpoint handoff')
@@ -4350,6 +5375,12 @@ def checkpoint_call(config, public_der, deployment, installed,
                         'SSD durable checkpoint intent changed')
             verify_ssd_rollback_locks(descriptors)
             environment['HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'] = canonical(upload)
+            append_generation=None
+            if external_binding_has_append(expected_external):
+                require(drain_handoff is not None,'NFS append checkpoint requires owned live drain')
+                append_generation=append_ledger_read(append_ledger_directory(),'active.json')
+                require(append_generation is not None and append_generation['authoritySha256']==external_authority_sha256(expected_external),'NFS append checkpoint generation unavailable')
+                environment[_APPEND_HANDOFF]=canonical(append_generation)
 
         if drain_handoff is None:
             return backup[action](config, inherited, environment, directory)
@@ -4370,6 +5401,9 @@ def checkpoint_call(config, public_der, deployment, installed,
                 # This is the first durable intent; do not write when drain
                 # refuses. A subsequent crash is explicitly marked SSD ON.
                 write_private_file(checkpoint_intent(), payload, gid=ROOT_GID)
+                if append_generation is not None:append_checkpoint_generation_record(identity,expected_external,active=append_generation)
+            if phase=='writers-fenced' and append_generation is not None:
+                require(append_checkpoint_generation_record(identity,expected_external)==append_generation,'NFS append checkpoint retirement changed')
             require(read_checkpoint_intent() == (bound, payload),
                     'SSD durable checkpoint intent changed')
 
@@ -4438,6 +5472,12 @@ def recover_checkpoint(
                 return True
 
         try:
+            if (resume and not journal_exists() and _nfs_profile_present(append_checkpoint_generation_path(identity))
+                    and _nfs_profile_present(directory)):
+                verify_deployment_parents(directory)
+                verify_deployment_directory(directory,evidence=True)
+                if set(p.name for p in directory.iterdir())=={'capture.json'}:
+                    return nfs_append_precapture_abort(config,deps,descriptors,entry)
             # Durable SSD recovery is separate from the legacy activator.
             if journal_exists():
                 pending = read_bundle_journal(ssd_recovery=True, dispatch_only=True)
@@ -4530,6 +5570,13 @@ def recover_checkpoint(
             verify_ssd_rollback_locks(descriptors)
 
         except Exception as error:
+            # Lost reply after archival must not erase the proven terminal STOP.
+            if resume and not _nfs_profile_present(checkpoint_intent()):
+                try:
+                    if replay_nfs_append_precapture_terminal(config,deps,descriptors,identity):
+                        return True
+                except Exception:
+                    pass  # unproved archived authority remains manual review
             publish_status(identity, 'MANUAL_RECOVERY_REQUIRED',
                            'RECOVER', deps, 'RECOVERY_REQUIRED')
             if isinstance(error, RecoveryRequired):
@@ -5426,7 +6473,7 @@ def inspect_ssd_rollback_binding(config, deps, public_der, entry, descriptors, *
                 else captured.get(EXTERNAL_AUTHORITY_KEY) == external_sha256),
             'external library checkpoint authority differs from the original capture')
     if external is not None:
-        require_external_checkpoint_helper(helper)
+        require_external_checkpoint_helper(helper, nfs=external_binding_has_nfs(external))
     environment = {'HOMECLOUD_RECOVERY_MANIFEST_SHA256': entry['previous'],
                    'HOMECLOUD_RECOVERY_RUNTIME_SHA256': entry['runtime_sha256']}
     if external_sha256 is not None:
@@ -6751,6 +7798,9 @@ def ssd_candidate_app_roles(config, deps, authority):
             and type(rendered.get('services')) is dict, 'invalid SSD forward project')
     roles = set(rendered['services'])
     base = {'db', 'backend', 'frontend', 'ingress'}
+    if _APPEND_ROLE in roles:
+        require(external_binding_has_append(qualified_external_compose(config)),'unqualified auxiliary writer')
+        roles.remove(_APPEND_ROLE)
     require(roles in (base, base | {'preview-worker'}), 'invalid SSD forward service topology')
     return tuple(role for role in SSD_APP_ROLES if role in roles)
 
@@ -6902,8 +7952,9 @@ def signed_ssd_terminal_restart_policies(config, deps, project, upload, roles):
     rendered = json.loads(check_output(config, deps, argv + ['config', '--format', 'json']))
     require(type(rendered) is dict and rendered.get('name') == project
             and type(rendered.get('services')) is dict
-            and set(rendered['services']) == roles, 'SSD terminal restart topology changed')
-    policies = {role: service.get('restart', 'no') for role, service in rendered['services'].items()}
+            and (set(rendered['services']) == roles or (set(rendered['services']) == roles | {_APPEND_ROLE}
+                and external_binding_has_append(qualified_external_compose(config)))), 'SSD terminal restart topology changed')
+    policies = {role: service.get('restart', 'no') for role, service in rendered['services'].items() if role in roles}
     require(all(value in ('no', 'unless-stopped') for value in policies.values()),
             'unqualified SSD terminal restart policy')
     return policies
@@ -7030,6 +8081,15 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
         verify_journal()
         write_installed_lock(payload)
     require(read_installed_lock() == candidate_result, 'SSD terminal candidate lock not durable')
+    external=qualified_external_compose(config,candidate) if _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME) else None
+    if external_binding_has_append(external):
+        # Base DB/app services already proved ready. Writer is auxiliary and must
+        # register the new generation under the still owned durable inhibitor.
+        verify_journal()
+        if os.path.lexists(marker):
+            verify_ssd_restart_inhibitor(marker,binding['marker'],operation_id=entry['ssd_operation_id'],running=False)
+            start_registered_append_writer(config,deps,candidate,binding['project'],external)
+        else:register_qualified_append_generation(config,deps,candidate,binding['project'],external)
 
     if os.path.lexists(marker):
         verify_journal()
@@ -7058,6 +8118,10 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
             'SSD terminal journal retirement differs')
     clear_checkpoint_intent()
     require(not os.path.lexists(checkpoint_intent()), 'SSD terminal checkpoint retirement failed')
+    if os.path.lexists(site_edge_active_path()):
+        try: open_active_site_edge(config,deps,descriptors)
+        except (Refusal,OSError,subprocess.SubprocessError):
+            print('SITE_EDGE_READY_RETRY',file=sys.stderr)
     return True
 
 
@@ -8332,6 +9396,10 @@ def ssd_checkpoint_transaction_window(config, deps, public_der, deployment, inst
     paths = {
         'recovery_config': 'scripts/recovery_config.py',
         'recovery_storage': 'scripts/recovery_storage.py',
+        # The NFS reference fence lazily imports the mountinfo decoder and
+        # local external mount identity helper. restore_storage itself imports
+        # recovery_storage; load it only after that signed module is executed.
+        'restore_storage': 'scripts/restore_storage.py',
         'update_backup': 'deploy/user/update-backup.py',
     }
     modules = {}
@@ -8349,7 +9417,7 @@ def ssd_checkpoint_transaction_window(config, deps, public_der, deployment, inst
         code[name] = compile(raw, str(path), 'exec')
 
     def signed_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if level == 0 and name in ('recovery_config', 'recovery_storage'):
+        if level == 0 and name in ('recovery_config', 'recovery_storage', 'restore_storage'):
             return modules[name]
         return builtins.__import__(name, globals, locals, fromlist, level)
 
@@ -8362,6 +9430,8 @@ def ssd_checkpoint_transaction_window(config, deps, public_der, deployment, inst
             'BACKUP_DIR': str(directory),
             'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT': canonical(upload),
         })
+        external=qualified_external_compose(config,deployment) if _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME) else None
+        if external_binding_has_append(external):environment[_APPEND_HANDOFF]=canonical(append_checkpoint_generation_record(identity,external))
         previous_environment = os.environ.copy()
         try:
             os.environ.clear()
@@ -8496,8 +9566,9 @@ class SSDDrainPostgresSession:
     All SQL here is constant, read-only apart from advisory locks/settings.
     """
 
-    def __init__(self, argv, env, deadline, *, external=False):
+    def __init__(self, argv, env, deadline, *, external=False, append=False):
         self.external = external
+        self.append = append
         require(time.monotonic() < deadline, 'SSD drain connection deadline expired')
         self.process = subprocess.Popen(
             argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -8569,6 +9640,7 @@ class SSDDrainPostgresSession:
             + (" OR EXISTS (SELECT 1 FROM public.external_library_uploads "
                "WHERE state IN ('capturing','prepared','uncertain'))"
                if getattr(self, 'external', False) else "")
+            + (" OR EXISTS (SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))" if getattr(self,'append',False) else "")
             + " THEN 'busy' ELSE 'idle' END", deadline)
         require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')
         return value.decode('ascii')
@@ -8589,9 +9661,14 @@ class SSDDrainPostgresSession:
             self.process.stdout.close()
 
 
-def bind_ssd_drain_session(config, deps, installed, project, upload):
-    """Provide one exact installed PostgreSQL target, not update admission."""
-    require(type(upload) is dict and upload.get('mode') == 'on',
+def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edge=False):
+    """Provide one exact installed PostgreSQL target, not update admission.
+
+    Site-edge enrollment explicitly reuses the same shared upload admission lock
+    on current qualified OFF/ON runtimes; existing SSD-only callers stay ON.
+    """
+    require(type(site_edge) is bool and type(upload) is dict and
+            (upload.get('mode') == 'on' or (site_edge and upload.get('mode') == 'off')),
             'SSD drain requires the qualified ON runtime')
 
     def inspect_runtime():
@@ -8624,8 +9701,9 @@ def bind_ssd_drain_session(config, deps, installed, project, upload):
 
     def open_session(deadline):
         confirm_runtime()
-        external = qualified_external_compose(config, installed) is not None
-        options = {'external': True} if external else {}
+        external = qualified_external_compose(config, installed)
+        options = {'external': True} if external is not None else {}
+        if external_binding_has_append(external):options['append']=True
         return SSDDrainPostgresSession(argv, compose_env(config), deadline, **options)
 
     return open_session, confirm_runtime
@@ -8696,7 +9774,7 @@ def ssd_update_drain(open_session, confirm_runtime, *, timeout=60, interval=1,
 
 @contextmanager
 def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase, *,
-                             action, generation):
+                             action, generation, retire_append=None, restart_append=None):
     """Transfer the same PG admission lock to an independently owned writer fence.
 
     The native caller supplies exact local receipt/lock/physical observations
@@ -8708,7 +9786,9 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
             type(generation) is str and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',generation))
             and all(callable(func) for func in (open_session,confirm_runtime,verify_owned_phase)),
             'invalid ordinary SSD writer drain authority')
-    phases = ('before-intent','before-stop','writers-fenced')
+    append=retire_append is not None or restart_append is not None
+    require(not append or callable(retire_append) and callable(restart_append),'invalid append drain bridge')
+    phases = ('before-intent','before-stop','writers-fenced') + (('before-restart',) if append else ())
     with ExitStack() as stack:
         index = 0
         active = True
@@ -8734,6 +9814,12 @@ def ordinary_ssd_writer_drain(open_session, confirm_runtime, verify_owned_phase,
                 verify_owned_phase('owned-pre-stop')
                 confirm_idle()
                 stop_deadline = time.monotonic() + 120
+                if append:retire_append(confirm_idle)
+            elif phase=='before-restart':
+                require(append and stop_deadline is not None,'missing append retired writer phase')
+                verify_owned_phase('owned-before-restart')
+                restart_append()
+                verify_owned_phase('owned-before-restart')
             else:
                 require(live_session is not None and stop_deadline is not None,
                         'ordinary SSD drain lease missing')
@@ -8864,6 +9950,8 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                     verify_ssd_rollback_locks(descriptors)
                     if phase == 'before-intent':
                         publish_status(identity, 'RUNNING', 'BACKUP', deps)
+                    if phase=='before-stop' and external_binding_has_append(external):
+                        retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
                     seen.append(phase)
 
                 backup = checkpoint_call(
@@ -9196,7 +10284,18 @@ def resume_ssd(deps, *, channel):
     descriptors = acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors)
-        intent, _ = read_checkpoint_intent()
+        try:
+            intent, _ = read_checkpoint_intent()
+        except FileNotFoundError:
+            # The existing bound receipt remains the primary authority.
+            # Only a genuinely absent pathname with no live bundle can
+            # select the separate exact archived pre-capture terminal.
+            require(not _nfs_profile_present(checkpoint_intent()) and not journal_exists(),
+                    'SSD resume missing bound checkpoint with active authority')
+            status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+            require(replay_nfs_append_precapture_terminal(config,deps,descriptors,status.get('manifestSha256')),
+                    'SSD resume requires bound checkpoint or exact archived abort')
+            return True
         require(intent.get('upload_contract', {}).get('mode') == 'on',
                 'SSD resume requires bound checkpoint')
         identity = intent['candidate']
@@ -9219,6 +10318,352 @@ def resume_ssd(deps, *, channel):
         release_operation_locks(descriptors)
 
 
+NFS_ACTIVATION_FORMAT = 'homecloud-nfs-append-activation-v1'
+_NFS_NO_OLD_PROOF = object()
+_NFS_ACTIVATION_FIELDS = {'format','manifest_sha256','inventory_sha256','ssd_contract_sha256',
+    'local_profile_sha256','old_profile_hex','old_overlay_sha256','desired_profile_sha256',
+    'desired_overlay_sha256','desired_authority_sha256'}
+
+
+def _nfs_sha(raw):
+    return None if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def _nfs_valid_sha(value):
+    return type(value) is str and re.fullmatch(r'[a-f0-9]{64}', value) is not None
+
+
+def _nfs_read_optional(path, limit):
+    return read_upload_config_bytes(path, 0o600, limit) if _nfs_profile_present(path) else None
+
+
+def _nfs_activation_snapshot(root):
+    return {'local': _nfs_read_optional(root / EXTERNAL_PROFILE_NAME, 16384),
+            'active': _nfs_read_optional(root / EXTERNAL_NFS_PROFILE_NAME, 16384),
+            'overlay': _nfs_read_optional(root / EXTERNAL_OVERLAY_NAME, 32768),
+            'pending': read_upload_config_bytes(root / EXTERNAL_NFS_PENDING_NAME, 0o600, 16384)}
+
+
+def validate_nfs_profile_append(old_raw, desired_raw, parse):
+    """The signed planner owns source validation; active approvals are immutable."""
+    require(callable(parse), 'signed NFS profile parser unavailable')
+    try:
+        desired = parse(desired_raw)
+        old = parse(old_raw) if old_raw is not None else {}
+    except (ValueError,TypeError,KeyError) as error:
+        raise Refusal('NFS approval profile invalid') from error
+    require(type(old) is dict and type(desired) is dict and 1 <= len(desired) <= 16
+            and set(old) <= set(desired) and all(desired[key] == old[key] for key in old)
+            and (old_raw is None or old_raw == desired_raw or len(old) < len(desired)),
+            'NFS activation must preserve every existing approved source')
+
+
+def _read_nfs_activation_journal(root):
+    raw=_nfs_read_optional(root / EXTERNAL_NFS_ACTIVATION_NAME, 65536)
+    if raw is None:
+        return None,None
+    try:
+        value=json.loads(raw,object_pairs_hook=unique_upload_json)
+    except (ValueError,RecursionError) as error:
+        raise Refusal('invalid NFS activation journal') from error
+    require(type(value) is dict and set(value) == _NFS_ACTIVATION_FIELDS
+            and value['format'] == NFS_ACTIVATION_FORMAT
+            and raw == (canonical(value)+'\n').encode('ascii'), 'invalid NFS activation journal')
+    return value,raw
+
+
+def _nfs_activation_old_profile(receipt):
+    value=receipt['old_profile_hex']
+    if value is None:
+        return None
+    require(type(value) is str and 0 < len(value) <= 32768 and len(value)%2 == 0
+            and re.fullmatch(r'[a-f0-9]+',value), 'invalid previous NFS approval receipt')
+    return bytes.fromhex(value)
+
+
+def _nfs_activation_state(snapshot,binding,manifest,inventory_raw,ssd,parse,prior=None,expected_old_overlay_sha256=_NFS_NO_OLD_PROOF):
+    require(type(binding) is dict and type(binding.get('payload')) is bytes
+            and 0 < len(binding['payload']) <= 32768 and _nfs_sha(binding['payload']) == binding.get('sha256')
+            and _nfs_valid_sha(binding.get('authority_sha256')) and binding.get('ssd') == ssd
+            and _nfs_valid_sha(manifest) and type(inventory_raw) is bytes,
+            'invalid signed NFS activation binding')
+    expected_authority={'format':'external-libraries-parity-v2',
+                        'local_profile_sha256':_nfs_sha(snapshot['local']),
+                        'nfs_profile_sha256':_nfs_sha(snapshot['pending']),
+                        'overlay_sha256':binding['sha256']}
+    require(_nfs_sha(canonical(expected_authority).encode('ascii')) == binding['authority_sha256'],
+            'NFS activation profile differs from qualified binding')
+    if prior is None:
+        old_raw=snapshot['active']
+        old_overlay_sha256=_nfs_sha(snapshot['overlay'])
+        require(expected_old_overlay_sha256 is not _NFS_NO_OLD_PROOF
+                and old_overlay_sha256 == expected_old_overlay_sha256,
+                'NFS activation lacks the previously qualified overlay receipt')
+    else:
+        old_raw=_nfs_activation_old_profile(prior)
+        old_overlay_sha256=prior['old_overlay_sha256']
+        require(expected_old_overlay_sha256 is _NFS_NO_OLD_PROOF or expected_old_overlay_sha256 == old_overlay_sha256,
+                'NFS activation previous overlay authority changed')
+    require((old_overlay_sha256 is not None) == (old_raw is not None or snapshot['local'] is not None)
+            and (old_overlay_sha256 is None or _nfs_valid_sha(old_overlay_sha256)),
+            'invalid previous NFS overlay state')
+    validate_nfs_profile_append(old_raw,snapshot['pending'],parse)
+    receipt={'format':NFS_ACTIVATION_FORMAT,'manifest_sha256':manifest,'inventory_sha256':_nfs_sha(inventory_raw),
+             'ssd_contract_sha256':_nfs_sha(canonical(ssd).encode('ascii')),
+             'local_profile_sha256':_nfs_sha(snapshot['local']),
+             'old_profile_hex':old_raw.hex() if old_raw is not None else None,
+             'old_overlay_sha256':old_overlay_sha256,'desired_profile_sha256':_nfs_sha(snapshot['pending']),
+             'desired_overlay_sha256':binding['sha256'],'desired_authority_sha256':binding['authority_sha256']}
+    require(prior is None or receipt == prior,'NFS activation replay context changed')
+    overlay_sha256=_nfs_sha(snapshot['overlay'])
+    if snapshot['active'] == snapshot['pending']:
+        if overlay_sha256 == binding['sha256']:
+            return receipt,'complete'
+        require(overlay_sha256 == old_overlay_sha256,'NFS activation overlay differs from journal')
+        return receipt,'profile'
+    require(snapshot['active'] == old_raw and overlay_sha256 == old_overlay_sha256,
+            'NFS activation profile/overlay differs from journal')
+    return receipt,'before'
+
+
+def publish_nfs_activation_authority(root,binding,manifest,inventory_raw,ssd,parse,*,expected_old_overlay_sha256=_NFS_NO_OLD_PROOF):
+    """Stopped, signed caller owns both operation locks. Publish exact append-only
+    pending authority. Keep journal until caller verifies rendered Compose.
+    Crash after either atomic write is replayable without touching local v1.
+    """
+    journal=root / EXTERNAL_NFS_ACTIVATION_NAME
+    prior,prior_raw=_read_nfs_activation_journal(root)
+    snapshot=_nfs_activation_snapshot(root)
+    receipt,state=_nfs_activation_state(snapshot,binding,manifest,inventory_raw,ssd,parse,prior,expected_old_overlay_sha256)
+    journal_raw=(canonical(receipt)+'\n').encode('ascii')
+    if prior is None:
+        require(not _nfs_profile_present(journal),'NFS activation journal unexpectedly appeared')
+        write_private_file(journal,journal_raw,gid=ROOT_GID)
+    else:
+        require(prior_raw == journal_raw,'NFS activation journal changed')
+
+    def recheck():
+        observed,raw=_read_nfs_activation_journal(root)
+        require(observed == receipt and raw == journal_raw,'NFS activation journal changed')
+        current=_nfs_activation_snapshot(root)
+        checked,next_state=_nfs_activation_state(current,binding,manifest,inventory_raw,ssd,parse,receipt)
+        require(checked == receipt,'NFS activation scope changed')
+        return current,next_state
+
+    current,state=recheck()
+    if state == 'before':
+        write_private_file(root / EXTERNAL_NFS_PROFILE_NAME,current['pending'],gid=ROOT_GID)
+        current,state=recheck()
+        require(state in ('profile','complete'),'NFS profile publication did not complete')
+    if state == 'profile':
+        write_private_file(root / EXTERNAL_OVERLAY_NAME,binding['payload'],gid=ROOT_GID)
+        current,state=recheck()
+    require(state == 'complete','NFS activation authority incomplete')
+    return receipt
+
+
+APPEND_ACTIVATION_FORMAT='homecloud-nfs-append-v3-activation-v1'
+
+def append_activation_snapshot(root):
+    return {'local':_nfs_read_optional(root/EXTERNAL_PROFILE_NAME,16384), 'nfs':_nfs_read_optional(root/EXTERNAL_NFS_PROFILE_NAME,16384),
+            'active':_nfs_read_optional(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,16384),'overlay':_nfs_read_optional(root/EXTERNAL_OVERLAY_NAME,32768),
+            'pending':read_upload_config_bytes(root/EXTERNAL_NFS_APPEND_PENDING_NAME,0o600,16384)}
+
+def append_activation_state(snapshot,binding,manifest,inventory,*,prior=None,old_overlay=_NFS_NO_OLD_PROOF):
+    require(type(snapshot) is dict and set(snapshot)=={'local','nfs','active','overlay','pending'} and type(binding) is dict and 'append_writer' in binding
+            and type(manifest) is str and HASH.fullmatch(manifest) and type(inventory) is bytes,'NFS append activation authority unavailable')
+    require(snapshot['active'] is None or snapshot['active']==snapshot['pending'],'approved NFS append profile immutable')
+    require(prior is not None or old_overlay is not _NFS_NO_OLD_PROOF,'missing previous verified overlay identity')
+    expected={'format':APPEND_ACTIVATION_FORMAT,'manifest_sha256':manifest,'inventory_sha256':_nfs_sha(inventory),
+              'ssd_contract_sha256':_nfs_sha(canonical(binding['ssd']).encode('ascii')),'local_profile_sha256':_nfs_sha(snapshot['local']),
+              'nfs_profile_sha256':_nfs_sha(snapshot['nfs']),'desired_profile_sha256':_nfs_sha(snapshot['pending']),
+              'desired_overlay_sha256':binding['sha256'],'desired_authority_sha256':binding['authority_sha256'],
+              'old_overlay_sha256':prior.get('old_overlay_sha256') if prior is not None else old_overlay}
+    require(all(v is None or (type(v) is str and HASH.fullmatch(v)) for k,v in expected.items() if k!='format')
+            and _nfs_sha(binding['payload'])==binding['sha256'] and (prior is None or prior==expected), 'NFS append activation receipt changed')
+    overlay=_nfs_sha(snapshot['overlay'])
+    if snapshot['active'] is None:
+        require(overlay==expected['old_overlay_sha256'],'prior NFS append overlay differs');state='before'
+    elif overlay==expected['desired_overlay_sha256']:
+        state='complete'
+    else:
+        require(overlay==expected['old_overlay_sha256'],'unqualified NFS append overlay');state='profile'
+    return expected,state
+
+def publish_append_activation(root,binding,manifest,inventory,*,old_overlay=_NFS_NO_OLD_PROOF):
+    journal=root/EXTERNAL_NFS_APPEND_ACTIVATION_NAME
+    raw=_nfs_read_optional(journal,8192)
+    prior=json.loads(raw,object_pairs_hook=unique_upload_json) if raw is not None else None
+    if raw is not None:require(type(prior) is dict and raw==(canonical(prior)+'\n').encode('ascii'),'invalid NFS append activation journal')
+    receipt,state=append_activation_state(append_activation_snapshot(root),binding,manifest,inventory,prior=prior,old_overlay=old_overlay)
+    expected=(canonical(receipt)+'\n').encode('ascii')
+    if prior is None:write_private_file(journal,expected,gid=ROOT_GID)
+    def recheck():
+        require(read_upload_config_bytes(journal,0o600,8192)==expected,'NFS append activation intent changed')
+        snap=append_activation_snapshot(root);checked,step=append_activation_state(snap,binding,manifest,inventory,prior=receipt)
+        require(checked==receipt,'NFS append activation authority changed')
+        return snap,step
+    snap,state=recheck()
+    if state=='before':
+        write_private_file(root/EXTERNAL_NFS_APPEND_PROFILE_NAME,snap['pending'],gid=ROOT_GID)
+        snap,state=recheck()
+    if state=='profile':
+        write_private_file(root/EXTERNAL_OVERLAY_NAME,binding['payload'],gid=ROOT_GID)
+        snap,state=recheck()
+    require(state=='complete','NFS append activation incomplete')
+    return receipt
+
+
+def start_registered_append_writer(config,deps,installed,project,binding):
+    require('append_writer' in binding,'no signed NFS append writer plan')
+    directory=append_ledger_directory(create=True);journal=directory/'retirement.pending.json'
+    # A crash after exact IPC cleanup but before journal retirement is still
+    # an owned retirement, not permission to start a new process. Check before
+    # even trying Compose up; explicit retirement replay remains the authority.
+    require(not _nfs_profile_present(journal),'unfinished writer retirement requires signed replay')
+    command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+    # Never force-recreate a live or old generation here. Retirement owns
+    # Docker remove and exact private socket cleanup. Restart only after proof.
+    current=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+    if current:
+        require(HASH.fullmatch(current),'ambiguous NFS append writer selection')
+        return register_qualified_append_generation(config,deps,installed,project,binding)
+    def transport_absent():
+        return not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock')
+    require(transport_absent(),'retired writer transport must be explicitly released before start')
+    active=append_ledger_read(directory,'active.json');boot=append_boot_id()
+    if active is not None:
+        require(active['bootId']!=boot and active['authoritySha256']==binding['authority_sha256'],
+                'unexplained active writer generation requires signed retirement')
+        # A different kernel boot positively retires the old process generation.
+        # Publish that proof before launching any replacement; never infer it
+        # from a missing container, elapsed time or deleted socket alone.
+        require(append_ledger_publish_retired(directory,active,boot=boot,removed=False,cgroup_absent=False)==dict(active,phase='retired'),
+                'previous-boot writer retirement differs')
+    require(not _nfs_profile_present(journal) and append_ledger_read(directory,'active.json') is None
+            and append_boot_id()==boot and transport_absent()
+            and not check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10),
+            'writer launch authority changed')
+    check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--no-deps','--wait','--wait-timeout','60',_APPEND_ROLE],timeout=90)
+    return register_qualified_append_generation(config,deps,installed,project,binding)
+
+def recover_stopped_nfs_append_writer(deps,*,channel=None,restart=False):
+    """Explicit host-only retirement of a deliberately stopped/crashed writer.
+    Existing unresolved DB operations are retained for exact owner reconciliation.
+    Never stop a running writer in this recovery mode and never delete NAS bytes.
+    """
+    require(NFS_APPEND_RUNTIME_ENABLED,'NFS append lifecycle is not yet qualified')
+    require(os.geteuid()==0 and sys.platform=='linux' and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
+            'NFS append retirement requires permanent signed Linux launcher')
+    config=load_config();channel=configured_channel(config) if channel is None else channel;check_ssd_setup(config,channel)
+    descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()),'finish existing signed maintenance first')
+        key=load_public_key();installed,payload=read_installed_lock()
+        require(verify_local_deployment(config,deps,key)==(installed,payload),'writer recovery requires installed signed source')
+        require_bound_runtime_launcher(config,installed);project,_=verify_recovery_runtime(config,key,signed_updates=True)
+        binding=qualified_external_compose(config,installed);require(external_binding_has_append(binding),'no approved NFS append writer')
+        directory=append_ledger_directory();journal=directory/'retirement.pending.json'
+        active=append_ledger_read(directory,'active.json')
+        if active is None:
+            require(_nfs_profile_present(journal),'no registered stopped generation to retire')
+            prior=json.loads(read_upload_config_bytes(journal,0o600,8192),object_pairs_hook=unique_upload_json)
+            active=validate_append_generation_receipt(prior['receipt'])
+        command=qualified_compose_command(config,binding,upload_receipt=binding['ssd'])
+        observed_stopped=None
+        def stopped():
+            nonlocal observed_stopped
+            verify_ssd_rollback_locks(descriptors)
+            require(qualified_external_compose(config,installed)==binding and read_installed_lock()==(installed,payload), 'writer recovery authority changed')
+            selected=check_output(config,deps,command+['ps','--all','-q',_APPEND_ROLE],timeout=10)
+            if selected:
+                current=inspect_qualified_append_writer(config,deps,installed,project,binding,allow_stopped=True)
+                require(append_stopped_writer_matches(active,current,explicit_stopped_restart=True)
+                        and (observed_stopped is None or observed_stopped==current),
+                        'stop the exact writer before explicit retirement')
+                observed_stopped=current
+            else:require(_nfs_profile_present(journal),'writer disappearance is not an owned retirement')
+        stopped()
+        retire_qualified_append_generation(config,deps,installed,project,binding,stopped,explicit_stopped_restart=True)
+        if restart:
+            start_registered_append_writer(config,deps,installed,project,binding)
+        print('NFS_APPEND_STOPPED_GENERATION_RETIRED')
+    finally:release_operation_locks(descriptors)
+
+
+def activate_external_nfs_append_libraries(deps,*,channel=None, nas_state=None, held_descriptors=None):
+    """Explicit host-only approval; one immutable writable export, stopped stack.
+    No arbitrary path or implicit v2 migration. Reconnect repeats same receipt.
+    """
+    require(NFS_APPEND_RUNTIME_ENABLED,'NFS append lifecycle is not yet qualified')
+    require(os.geteuid()==0 and sys.platform=='linux' and globals().get('__homecloud_ssd_launcher_protocol__')==SSD_LAUNCHER_PROTOCOL,
+            'NFS append enrollment requires permanent signed Linux launcher')
+    config=load_config();channel=configured_channel(config) if channel is None else channel;check_ssd_setup(config,channel)
+    require((nas_state is None)==(held_descriptors is None),'NAS operation must borrow and verify its exact locks')
+    descriptors=held_descriptors if held_descriptors is not None else acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(allow_append_activation=True,**({"nas_state":nas_state} if nas_state is not None else {}))
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()) and (nas_state is not None or not os.path.lexists(BASE_DIR/'inbox'/'request.json'))
+                and not os.path.lexists(BASE_DIR/'status'/'archiving.json'),'NFS append requires idle signed updater')
+        root=CONFIG_PATH.parent;key=load_public_key();installed,payload=read_installed_lock()
+        require(verify_local_deployment(config,deps,key)==(installed,payload),'NFS append signed deployment changed')
+        verify_ssd_update_source_protocol(config,installed);require_bound_runtime_launcher(config,installed)
+        helper=load_signed_module(config,installed,'update-backup.py');require(helper.get('EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL')==EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL,'signed recovery lacks append reference fence')
+        project,_=verify_recovery_runtime(config,key,signed_updates=True);ssd=read_upload_lifecycle_contract(config,installed)
+        require(ssd['mode']=='on','NFS append enrollment requires SSD ON')
+        require_append_tmpfiles()
+        inventory=read_upload_lifecycle_inventory()[2];snapshot=append_activation_snapshot(root)
+        base=base_compose_command(config,upload_receipt=ssd);docker=base[:base.index('compose')];listed=check_output(config,deps,docker+['ps','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+project])
+        require(not listed,'stop the verified stack before NFS append enrollment')
+        journal=root/EXTERNAL_NFS_APPEND_ACTIVATION_NAME;proof={}
+        if not _nfs_profile_present(journal):
+            old=qualified_external_compose(config,installed,append_qualification=True)
+            before=external_authority_sha256(old);old_sha=old['sha256'] if old else None
+            require(old_sha==_nfs_sha(snapshot['overlay']),'previous external overlay changed')
+            proof['old_overlay']=old_sha
+            if old and 'append_writer' in old:
+                # Explicit same-profile reactivation must have retired existing
+                # local transport already; no activation is allowed to discard it.
+                require(not _nfs_profile_present(_APPEND_IPC/'generation.json') and not _nfs_profile_present(_APPEND_IPC/'writer.sock'),
+                        'retire previous NFS append writer before remount/reactivation')
+        probe=root/EXTERNAL_NFS_PROBE_LOCK;marker=b'homecloud-nfs-probe-v1\n'
+        if not _nfs_profile_present(probe):
+            require(snapshot['active'] is None and snapshot['nfs'] is None and not _nfs_profile_present(journal),'missing original NFS probe lock')
+            write_private_file(probe,marker,gid=ROOT_GID)
+        require(read_upload_config_bytes(probe,0o600,128)==marker,'invalid NFS probe lock')
+        binding=qualified_external_compose(config,installed,append_qualification=True,append_enrollment=True)
+        require(binding is not None and 'append_writer' in binding and binding['ssd']==ssd,'no qualified paired NFS append profile')
+        receipt=publish_append_activation(root,binding,installed['manifest_sha256'],inventory,**proof)
+        command=qualified_compose_command(config,binding,upload_receipt=ssd)
+        rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+        compat=load_signed_module(config,installed,'update-compatibility.py');comparison=normalize_external_compose(compat,rendered,binding)
+        baseline=json.loads(check_output(config,deps,base_compose_command(config,upload_receipt=ssd)+['config','--format','json']))
+        # Active site edge is also a signed overlay. Compare with same overlay
+        # except the already independently verified external projection.
+        edge=qualified_active_site_edge(config)
+        if edge is not None:
+            baseline=json.loads(check_output(config,deps,base_compose_command(config,upload_receipt=ssd)+['-f',edge['path'],'config','--format','json']))
+        require(comparison==baseline and rendered.get('name')==project,'NFS append enrollment changed base project')
+        require(qualified_external_compose(config,installed,append_qualification=True,append_enrollment=True)==binding
+                and read_upload_lifecycle_inventory()[2]==inventory and verify_local_deployment(config,deps,key)==(installed,payload)
+                and read_installed_lock()==(installed,payload),'NFS append enrollment authority changed')
+        final,state=append_activation_state(append_activation_snapshot(root),binding,installed['manifest_sha256'],inventory,prior=receipt)
+        require(state=='complete' and final==receipt and read_upload_config_bytes(journal,0o600,8192)==(canonical(receipt)+'\n').encode('ascii'),'NFS append activation not durable')
+        journal.unlink();fsync_dir(root)
+        require(qualified_external_compose(config,installed)==binding,'NFS append final configuration differs')
+        if nas_state is not None:
+            nas_enable_before_start(config,installed,nas_state)
+            nas_release_inhibitor_for_start(nas_state)
+        start_registered_append_writer(config,deps,installed,project,binding)
+        roles=[r for r in rendered['services'] if r!=_APPEND_ROLE]
+        check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--force-recreate','--wait','--wait-timeout','180',*roles],timeout=240)
+        qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+        print('EXTERNAL_NFS_APPEND_COMPOSE_READY')
+    finally:
+        if held_descriptors is None:release_operation_locks(descriptors)
+
+
 def activate_external_libraries(deps, *, channel=None):
     """Apply or resume enrollment on a deliberately stopped signed stack."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'external enrollment requires root Linux host')
@@ -9236,6 +10681,8 @@ def activate_external_libraries(deps, *, channel=None):
                 and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json'),
                 'external enrollment requires an idle signed updater')
         root = CONFIG_PATH.parent
+        require(not _nfs_profile_present(root / EXTERNAL_NFS_PROFILE_NAME),
+                'local enrollment cannot change active NFS approval')
         approved = root / EXTERNAL_PROFILE_NAME
         overlay = root / EXTERNAL_OVERLAY_NAME
         pending = root / EXTERNAL_PENDING_NAME
@@ -9289,8 +10736,8 @@ def activate_external_libraries(deps, *, channel=None):
         ssd_raw = read_upload_config_bytes(Path(ssd['override']), 0o600, 16384)
         compatibility['without_qualified_upload'](
             comparison, json.loads(ssd_raw, object_pairs_hook=unique_upload_json)['services']['backend'])
-        baseline = json.loads(check_output(config, deps, base_compose_command(
-            config, upload_receipt=ssd) + ['config', '--format', 'json']))
+        baseline = json.loads(check_output(config, deps, qualified_compose_command(
+            config, None, 'config', '--format', 'json',upload_receipt=ssd)))
         roles = {'db', 'backend', 'frontend', 'ingress'}
         require(comparison == baseline and rendered.get('name') == project
                 and set(rendered['services']) in (roles, roles | {'preview-worker'}),
@@ -9308,6 +10755,841 @@ def activate_external_libraries(deps, *, channel=None):
         release_operation_locks(descriptors)
 
 
+def activate_external_nfs_libraries(deps, *, channel=None, nas_state=None, held_descriptors=None):
+    """Approve an append-only NFS v2 profile on a deliberately stopped stack."""
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'NFS enrollment requires root Linux host')
+    require(globals().get('__homecloud_ssd_launcher_protocol__') == SSD_LAUNCHER_PROTOCOL,
+            'NFS enrollment requires the permanent signed SSD launcher')
+    config = load_config()
+    channel = configured_channel(config) if channel is None else channel
+    check_ssd_setup(config, channel)
+    ready = ('EXTERNAL_NFS_LIBRARIES_TEST_COMPOSE_READY' if channel == 'test'
+             else 'EXTERNAL_NFS_LIBRARIES_COMPOSE_READY')
+    require((nas_state is None)==(held_descriptors is None),'NAS operation must borrow and verify its exact locks')
+    descriptors = held_descriptors if held_descriptors is not None else acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors)
+        assert_no_foreign_operation(allow_nfs_activation=True,**({"nas_state":nas_state} if nas_state is not None else {}))
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and (nas_state is not None or not os.path.lexists(BASE_DIR / 'inbox' / 'request.json'))
+                and not os.path.lexists(BASE_DIR / 'status' / 'archiving.json'),
+                'NFS enrollment requires an idle signed updater')
+        status = BASE_DIR / 'status' / 'current.json'
+        if os.path.lexists(status):
+            require(read_json_root(status, 0o640, GID, 4096).get('status') in ('INSTALLED', 'STOP'),
+                    'unfinished update receipt prevents NFS enrollment')
+        root = CONFIG_PATH.parent
+        key = load_public_key()
+        installed, installed_payload = read_installed_lock()
+        deployment, payload = verify_local_deployment(config, deps, key)
+        require(deployment == installed and payload == installed_payload,
+                'signed generation differs from installed lock')
+        verify_ssd_update_source_protocol(config, deployment)
+        require_external_checkpoint_helper(load_signed_module(config, deployment, 'update-backup.py'),
+                                           nfs=True)
+        preflight = load_signed_module(config, deployment, 'preflight.py', directory='deploy/linux')
+        parse = preflight.get('_ext_parse_nfs_profile')
+        require(preflight.get('EXTERNAL_NFS_PROFILE_PROTOCOL') == EXTERNAL_NFS_PROFILE_PROTOCOL
+                and callable(parse), 'signed generation lacks NFS enrollment capability')
+        require_bound_runtime_launcher(config, deployment)
+        project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+        ssd = read_upload_lifecycle_contract(config, deployment)
+        require(ssd['mode'] == 'on', 'NFS enrollment requires SSD ON')
+        inventory_raw = read_upload_lifecycle_inventory()[2]
+        snapshot = _nfs_activation_snapshot(root)
+        prior, _ = _read_nfs_activation_journal(root)
+        docker = ['docker', '--config', config['docker_config'],
+                  '--host', 'unix:///var/run/docker.sock']
+        listed = check_output(config, deps, docker + [
+            'ps', '--quiet', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + project,
+        ])
+        if listed:
+            require(prior is None and snapshot['active'] is not None
+                    and snapshot['active'] == snapshot['pending'] and snapshot['overlay'] is not None,
+                    'stop the verified stack before NFS enrollment')
+            binding = qualified_external_compose(config, deployment)
+            require(external_binding_has_nfs(binding) and binding['ssd'] == ssd,
+                    'stop the verified stack before refreshing its NFS binds')
+            qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
+            print(ready)
+            return
+
+        proof = {}
+        if prior is None:
+            validate_nfs_profile_append(snapshot['active'], snapshot['pending'], parse)
+            old_binding = qualified_external_compose(config, deployment)
+            old_sha = old_binding['sha256'] if old_binding is not None else None
+            require(old_sha == _nfs_sha(snapshot['overlay']),
+                    'NFS enrollment previous overlay identity changed')
+            proof['expected_old_overlay_sha256'] = old_sha
+        else:
+            validate_nfs_profile_append(_nfs_activation_old_profile(prior), snapshot['pending'], parse)
+
+        probe_lock = root / EXTERNAL_NFS_PROBE_LOCK
+        marker = b'homecloud-nfs-probe-v1\n'
+        if not _nfs_profile_present(probe_lock):
+            require(snapshot['active'] is None and prior is None,
+                    'active NFS approval lacks its original probe lock')
+            write_private_file(probe_lock, marker, gid=ROOT_GID)
+        require(read_upload_config_bytes(probe_lock, 0o600, 128) == marker,
+                'invalid NFS probe lock marker')
+        binding = qualified_external_compose(config, deployment, nfs_enrollment=True)
+        require(external_binding_has_nfs(binding) and binding['ssd'] == ssd,
+                'no qualified pending NFS profile')
+        receipt = publish_nfs_activation_authority(
+            root, binding, installed['manifest_sha256'], inventory_raw, ssd, parse, **proof)
+        rendered = json.loads(check_output(config, deps, qualified_compose_command(
+            config, binding, 'config', '--format', 'json', upload_receipt=ssd)))
+        compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
+        comparison = normalize_external_compose(compatibility, rendered, binding)
+        ssd_raw = read_upload_config_bytes(Path(ssd['override']), 0o600, 16384)
+        compatibility['without_qualified_upload'](
+            comparison, json.loads(ssd_raw, object_pairs_hook=unique_upload_json)['services']['backend'])
+        baseline = json.loads(check_output(config, deps, base_compose_command(
+            config, upload_receipt=ssd) + ['config', '--format', 'json']))
+        edge=qualified_active_site_edge(config)
+        if edge is not None:
+            baseline=json.loads(check_output(config,deps,base_compose_command(config,upload_receipt=ssd)+['-f',edge['path'],'config','--format','json']))
+        roles = {'db', 'backend', 'frontend', 'ingress'}
+        require(comparison == baseline and rendered.get('name') == project
+                and set(rendered['services']) in (roles, roles | {'preview-worker'}),
+                'NFS enrollment changed signed project identity')
+        for role, expected in zip(('backend', 'frontend'), lock_image_refs(installed)):
+            require(rendered['services'][role]['image'] == expected,
+                    'NFS enrollment changed signed runtime image')
+
+        require(qualified_external_compose(config, deployment, nfs_enrollment=True) == binding
+                and read_upload_lifecycle_inventory()[2] == inventory_raw
+                and read_upload_lifecycle_contract(config, deployment) == ssd
+                and read_installed_lock() == (installed, installed_payload)
+                and verify_local_deployment(config, deps, key) == (deployment, payload),
+                'NFS enrollment authority changed during Compose verification')
+        observed, _ = _read_nfs_activation_journal(root)
+        final, state = _nfs_activation_state(_nfs_activation_snapshot(root), binding,
+            installed['manifest_sha256'], inventory_raw, ssd, parse, prior=receipt)
+        require(observed == receipt == final and state == 'complete',
+                'NFS activation authority incomplete')
+        (root / EXTERNAL_NFS_ACTIVATION_NAME).unlink()
+        fsync_dir(root)
+        require(qualified_external_compose(config, deployment) == binding,
+                'NFS enrollment differs from published configuration')
+        if nas_state is not None:
+            nas_enable_before_start(config,installed,nas_state)
+            nas_release_inhibitor_for_start(nas_state)
+        check_output(config, deps, qualified_compose_command(config, binding, 'up', '--detach',
+                     '--no-build', '--pull', 'never', '--force-recreate', '--wait',
+                     '--wait-timeout', '180', upload_receipt=ssd), timeout=240)
+        qualify_upload_runtime(config, deps, installed, project, expected_receipt=ssd)
+        print(ready)
+    finally:
+        if held_descriptors is None:release_operation_locks(descriptors)
+
+
+def nas_context(config, deps, installed, payload, project):
+    require(verify_local_deployment(config,deps,load_public_key())==(installed,payload)
+            and read_installed_lock()==(installed,payload),'NAS installed authority changed')
+    ssd= require_qualified_ssd_update_source(config,deps,installed,installed,project)
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    require(all(callable(preflight.get(name)) for name in ('parse_nas_enrollment_request',
+       'parse_nas_enrollment_policy','authorize_nas_enrollment_probe','nas_enrollment_precheck',
+       'nas_enrollment_units','observe_nas_enrollment','nas_enrollment_receipt',
+       'nas_enrollment_mount_identity','nas_enrollment_partial_mount_identity','nas_enrollment_empty_mounts')),'signed NAS enrollment capability unavailable')
+    return preflight,ssd
+
+
+def nas_host_mount_identity(preflight,request):
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    return preflight['nas_enrollment_mount_identity'](request,table)
+
+
+def nas_observe_physical(preflight,request,authorities):
+    """The systemd worker has a new private mount namespace per invocation.
+    Local IDs authorize the bounded child only; PID1 IDs bind the durable
+    receipt across probe, activate and cancel. Both views must agree on the
+    exact export root, device and separate mount pair in each namespace.
+    """
+    host_root,host_mounts=nas_host_mount_identity(preflight,request)
+    profile,local_mounts=preflight['observe_nas_enrollment'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
+    require(len(local_mounts)==len(host_mounts) and all(all(local[field]==host[field] for field in ('devMajor','devMinor')) for local,host in zip(local_mounts,host_mounts)),
+            'NAS service mount namespace differs from host devices')
+    parse=preflight['_ext_parse_append_profile' if request['mode']=='append-only' else '_ext_parse_nfs_profile']
+    require(parse(profile)[request['sourceKey']]['filesystemRoot']==host_root
+            and nas_host_mount_identity(preflight,request)==(host_root,host_mounts),
+            'NAS host mount changed during bounded observation')
+    return profile,host_mounts
+
+
+def nas_observe(preflight, request, authorities):
+    root=CONFIG_PATH.parent;probe=root/EXTERNAL_NFS_PROBE_LOCK;marker=b'homecloud-nfs-probe-v1\n'
+    if not _nfs_profile_present(probe):
+        require(authorities['nfs'] is None and authorities['append'] is None,'original NAS probe lock missing')
+        write_private_file(probe,marker,gid=ROOT_GID)
+    require(read_upload_config_bytes(probe,0o600,128)==marker,'invalid NAS probe lock')
+    return nas_observe_physical(preflight,request,authorities)
+
+
+def nas_receipt(preflight,request,installed,policy,authorities,profile,mounts):
+    return preflight['nas_enrollment_receipt'](request,manifest_sha256=installed['manifest_sha256'],
+        policy_sha256=_nfs_sha(policy),authorities={name:_nfs_sha(value) for name,value in authorities.items()},
+        profile_sha256=_nfs_sha(profile),mount_ids=mounts)
+
+
+def nas_remove_state(state):
+    require(nas_read_state()==state,'NAS journal changed before retirement')
+    path=nas_pending_state();path.unlink();fsync_dir(path.parent)
+
+
+def nas_terminal_state(state, outcome, reason=None):
+    require(nas_read_state()==state and outcome in ('connected','failed'),'invalid NAS terminal state')
+    finished=dict(state,phase='finished',outcome=outcome,reason=reason)
+    nas_write_state(finished)
+    return finished
+
+
+def nas_deliver_terminal(state,allowed):
+    require(nas_read_state()==state and state.get('phase')=='finished','NAS terminal receipt changed')
+    original=state['request'];visible=original if original.get('server') in allowed else None
+    if not allowed:
+        publish_nas_status('disabled',allowed,reason='POLICY_DISABLED')
+    elif state['outcome']=='connected' and visible is None:
+        # Revoked enrollment policy does not undo an already committed active
+        # storage profile; don't emit an unusable connected receipt with no key.
+        publish_nas_status('idle',allowed)
+    else:
+        publish_nas_status(state['outcome'],allowed,visible,receipt=state['receiptSha256'] if state['outcome']=='connected' else None,reason=state.get('reason'))
+    nas_remove_state(state)
+
+
+def nas_ensure_pending_available(authorities):
+    root=CONFIG_PATH.parent
+    for name,kind in ((EXTERNAL_PENDING_NAME,'local'),(EXTERNAL_NFS_PENDING_NAME,'nfs'),(EXTERNAL_NFS_APPEND_PENDING_NAME,'append')):
+        raw=_nfs_read_optional(root/name,16384)
+        require(raw is None or raw==authorities[kind],'existing independent operator proposal prevents NAS enrollment')
+
+
+def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,policy,allowed,request,raw,identity):
+    require(nas_read_state() is None,'previous NAS proposal requires confirmation or cancellation')
+    preflight['authorize_nas_enrollment_probe'](request,allowed)
+    authorities=nas_authorities();nas_ensure_pending_available(authorities)
+    if request['mode']=='append-only':
+        try:require_append_tmpfiles();nas_verify_append_ipc()
+        except (Refusal,OSError,ValueError):
+            publish_nas_status('failed',allowed,request,reason='NAS_PREPARATION_REQUIRED');consume_nas_inbox(raw,identity);return
+    preflight['nas_enrollment_precheck'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
+    state={'format':'homecloud-nas-private-v1','phase':'probing','request':request,
+           'manifestSha256':installed['manifest_sha256'],'policySha256':_nfs_sha(policy),
+           'authorities':{name:_nfs_sha(value) for name,value in authorities.items()},
+           'profileHex':None,'mountIds':None,'receiptSha256':None,'claimedFresh':False,
+           'ownedMounts':[None]* (2 if request['mode']=='append-only' else 1)}
+    nas_write_state(state);publish_nas_status('probing',allowed,request);consume_nas_inbox(raw,identity)
+    def confirm_state():
+        verify_ssd_rollback_locks(descriptors)
+        require(nas_read_state()==state and read_nas_policy(preflight)==(policy,allowed)
+                and read_installed_lock()==(installed,payload) and nas_authorities()==authorities,
+                'NAS probe authority changed')
+    claimed=False;stage_complete=False
+    def claim_fresh():
+        nonlocal claimed
+        confirm_state();state['claimedFresh']=True;nas_write_state(state);claimed=True
+    def record_mounts(mounts):
+        confirm_state();previous=state['ownedMounts']
+        require(type(mounts) is list and len(mounts)==len(previous) and all(old is None or old==new for old,new in zip(previous,mounts)),
+                'NAS stage mount identity changed')
+        state['ownedMounts']=mounts;nas_write_state(state)
+    try:
+        nas_stage_mounts(preflight,request,confirm_state,claim_fresh,record_mounts)
+        stage_complete=True
+        if request['mode']=='append-only':
+            # PID1 creates bind,ro via bind then readonly remount. The
+            # initial RW bind propagates into this already-running service
+            # namespace, but the per-mount RO remount does not. Do not observe
+            # or relax the local readonly fence here. Persist exact ownership
+            # and let the next stock archive invocation inherit the final RO
+            # projection in its fresh mount namespace.
+            confirm_state()
+            require(state['claimedFresh'] is True and len(state['ownedMounts'])==2
+                    and all(item is not None for item in state['ownedMounts']),
+                    'NAS append staged mount ownership incomplete')
+            nas_write_state(dict(state,phase='mounted'))
+            return
+        profile,mounts=nas_observe(preflight,request,authorities)
+        confirm_state();require(mounts==state['ownedMounts'],'NAS observed mount was not claimed by this operation')
+        require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS source generation changed')
+        receipt=nas_receipt(preflight,request,installed,policy,authorities,profile,mounts)
+        verified=dict(state,phase='verified',profileHex=profile.hex(),mountIds=mounts,receiptSha256=receipt)
+        nas_write_state(verified);publish_nas_status('verified',allowed,request,receipt=receipt)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        try:
+            confirm_state()
+            if claimed:nas_cleanup_unverified_mounts(preflight,request,state['ownedMounts'])
+            finished=nas_terminal_state(state,'failed','IDENTITY_MISMATCH' if stage_complete else 'MOUNT_FAILED')
+            nas_deliver_terminal(finished,allowed)
+        except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+            # Never guess after a lost reply. Exact root evidence remains for
+            # recovery if stopping the owned mount or proving underlay failed.
+            publish_nas_status('manual-recovery-required',allowed,request,reason='RECOVERY_REQUIRED')
+        raise
+
+
+def nas_exclusive_private_file(path, payload, *, operation=None):
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    with os.fdopen(fd,'wb') as stream:
+        os.fchown(stream.fileno(),ROOT_UID,ROOT_GID);os.fchmod(stream.fileno(),0o600)
+        if operation is not None:
+            require(type(operation) is str and HASH.fullmatch(operation),'invalid NAS marker operation identity')
+            os.setxattr(stream.fileno(),'user.homecloud.update-operation',operation.encode('ascii'))
+        stream.write(payload);stream.flush();os.fsync(stream.fileno());info=os.fstat(stream.fileno())
+    fsync_dir(path.parent)
+    return [info.st_dev,info.st_ino]
+
+
+def nas_activation_marker(state):
+    return (canonical({'format':'homecloud-nas-activation-v1','receiptSha256':state['receiptSha256']})+'\n').encode('ascii')
+
+
+def nas_verify_fence_file(path,payload,identity,*,operation=None):
+    require(type(identity) is list and len(identity)==2 and all(type(value) is int for value in identity),
+            'NAS fence identity missing')
+    content=(read_upload_config_bytes(path,0o600,128,checkpoint_operation=operation) if operation is not None
+             else read_upload_config_bytes(path,0o600,1024))
+    require(content==payload,'NAS fence content changed')
+    info=path.lstat();require([info.st_dev,info.st_ino]==identity,'NAS fence inode changed')
+
+
+def nas_verify_activation_fence(state):
+    root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
+    nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state.get('activationIdentity'))
+    if state['phase']=='activating':
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state.get('inhibitorIdentity'),operation=state['receiptSha256'])
+    else:
+        require(state['phase'] in ('starting','committing') and not _nfs_profile_present(marker),
+                'NAS startup inhibitor remains or belongs to another operation')
+
+
+def nas_enable_before_start(config,installed,state):
+    require(nas_read_state()==state,'NAS persistent mount handoff journal changed')
+    nas_verify_activation_fence(state)
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    original=state['request']
+    active_path=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME)
+    require(read_upload_config_bytes(active_path,0o600,16384).hex()==state['profileHex'],'NAS committed active profile differs')
+    binding=qualified_external_compose(config,installed);require(binding is not None,'NAS committed overlay missing')
+    state.update(committedAuthoritySha256=binding['authority_sha256'],committedOverlaySha256=binding['sha256']);nas_write_state(state)
+    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS mount changed before enabling')
+    nas_enable_mounts(preflight,original)
+    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS mount changed while enabling')
+
+
+def nas_release_inhibitor_for_start(state):
+    """After exact profile commit, permit the existing unmodified startup gate.
+    The separate NAS intent, both operation locks and closed public edge still
+    fence all other host work until the new signed app is healthy.
+    """
+    require(state.get('phase')=='activating' and nas_read_state()==state,'NAS startup handoff journal changed')
+    nas_verify_activation_fence(state)
+    starting=dict(state,phase='starting');nas_write_state(starting)
+    state.clear();state.update(starting);nas_complete_inhibitor_handoff(state)
+
+
+
+def nas_complete_inhibitor_handoff(state):
+    require(state.get('phase')=='starting' and nas_read_state()==state,'NAS startup handoff receipt changed')
+    nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    if _nfs_profile_present(marker):
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'],operation=state['receiptSha256'])
+        marker.unlink();fsync_dir(marker.parent)
+    nas_verify_activation_fence(state)
+
+def nas_marker_stage(state,kind):
+    request_id=state['request']['requestId']
+    require(type(request_id) is str and _APPEND_UUID.fullmatch(request_id),'invalid NAS marker stage identity')
+    require(kind in ('activation','inhibitor'),'unknown NAS marker stage')
+    return nas_private_directory()/(request_id+'.'+kind+'.stage')
+
+
+def nas_stage_file_identity(path,payload,*,operation=None):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno());visible=path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==ROOT_UID and info.st_gid==ROOT_GID
+                and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink in (1,2)
+                and os.path.samestat(info,visible) and stream.read(1025)==payload,
+                'NAS marker staging authority changed')
+        attrs=os.listxattr(stream.fileno())
+        if operation is None:require(not attrs,'unexpected NAS staged marker attributes')
+        else:require(attrs==['user.homecloud.update-operation'] and os.getxattr(stream.fileno(),attrs[0])==operation.encode('ascii'),'NAS staged marker operation differs')
+        require(os.path.samestat(os.fstat(stream.fileno()),path.lstat()),'NAS marker staging path changed')
+        return [info.st_dev,info.st_ino],info.st_nlink
+
+
+def nas_prepare_marker_stage(state,kind,payload):
+    path=nas_marker_stage(state,kind);operation=state['receiptSha256'] if kind=='inhibitor' else None
+    if not _nfs_profile_present(path):nas_exclusive_private_file(path,payload,operation=operation)
+    identity,links=nas_stage_file_identity(path,payload,operation=operation)
+    require(links==1,'NAS marker stage already published')
+    return identity
+
+
+def nas_publish_marker_stage(state,kind,path,payload,identity):
+    require(nas_read_state()==state,'NAS marker publication journal changed')
+    stage=nas_marker_stage(state,kind);operation=state['receiptSha256'] if kind=='inhibitor' else None
+    if not _nfs_profile_present(path):
+        require(nas_stage_file_identity(stage,payload,operation=operation)==(identity,1),'NAS marker before publication differs')
+        os.link(stage,path,follow_symlinks=False);fsync_dir(path.parent)
+    observed,links=nas_stage_file_identity(path,payload,operation=operation)
+    require(observed==identity,'NAS activation marker belongs to another operation')
+    if _nfs_profile_present(stage):
+        require(links==2 and nas_stage_file_identity(stage,payload,operation=operation)==(identity,2),'NAS staged marker publication ambiguous')
+        stage.unlink();fsync_dir(stage.parent)
+    nas_verify_fence_file(path,payload,identity,operation=operation)
+
+
+def nas_finish_marker_publication(state):
+    require(state.get('phase')=='activating' and nas_read_state()==state,'NAS marker publication requires exact activation journal')
+    root=CONFIG_PATH.parent/'maintenance'
+    nas_publish_marker_stage(state,'activation',nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+    nas_publish_marker_stage(state,'inhibitor',root/'maintenance.inhibit',b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
+    nas_verify_activation_fence(state)
+
+
+def nas_begin_activation(state):
+    root=CONFIG_PATH.parent/'maintenance'
+    previous=nas_read_state()
+    require(type(previous) is dict and previous.get('phase')=='verified' and {k:v for k,v in state.items() if k!='pendingBeforeHex'}==previous,'NAS activation proposal changed')
+    require(not _nfs_profile_present(nas_pending_activation()) and not _nfs_profile_present(root/'maintenance.inhibit'),'NAS activation fence already exists')
+    activating=dict(state,phase='activating')
+    # Persist both exact inode identities BEFORE making either marker visible.
+    # An interrupted hard-link publication is recoverable, never an excuse to
+    # adopt a generic inhibitor from another operation.
+    activating['activationIdentity']=nas_prepare_marker_stage(activating,'activation',nas_activation_marker(activating))
+    activating['inhibitorIdentity']=nas_prepare_marker_stage(activating,'inhibitor',b'homecloud-maintenance-v1\n')
+    nas_write_state(activating);nas_finish_marker_publication(activating)
+    return activating
+
+
+def nas_retire_activation(state):
+    require(nas_read_state()==state,'NAS activation journal changed')
+    nas_verify_activation_fence(state)
+    require(state.get('phase')=='committing','NAS activation cannot retire before readiness')
+    finished=nas_terminal_state(state,'connected')
+    marker=nas_pending_activation();marker.unlink();fsync_dir(marker.parent)
+    return finished
+
+
+def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight,ssd,policy,allowed,request,state,raw,identity):
+    original=nas_match_confirmation(preflight,request,state)
+    preflight['authorize_nas_enrollment_probe'](original,allowed)
+    if original['mode']=='append-only':require_append_tmpfiles();nas_verify_append_ipc()
+    authorities=nas_authorities();nas_ensure_pending_available(authorities)
+    # Approval is not merely a hash from the API: re-open the exact same
+    # marker and file handles, check current signed generation and root policy.
+    profile,mounts=nas_observe(preflight,original,authorities)
+    require(nas_receipt(preflight,original,installed,policy,authorities,profile,mounts)==state['receiptSha256']
+            and state['manifestSha256']==installed['manifest_sha256'] and state['policySha256']==_nfs_sha(policy)
+            and state['authorities']=={name:_nfs_sha(value) for name,value in authorities.items()}
+            and state['profileHex']==profile.hex() and state['mountIds']==mounts,'NAS verified receipt changed')
+    require(qualified_active_site_edge(config,deps=deps) is not None,'NAS online enrollment requires the signed site edge')
+    old_binding=qualified_external_compose(config,installed)
+    require(not external_binding_has_append(old_binding),'existing append writer requires its own enrollment procedure')
+    verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(nas_state=state)
+    command=qualified_compose_command(config,old_binding,upload_receipt=ssd)
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+    roles=set(rendered['services']);require(roles in ({'db','backend','frontend','ingress'},{'db','backend','frontend','ingress','preview-worker'}),'unexpected NAS source roles')
+    factory, confirm_runtime=bind_ssd_drain_session(config,deps,installed,project,ssd)
+    publish_nas_status('activating',allowed,original,receipt=state['receiptSha256']);consume_nas_inbox(raw,identity)
+    activating=None;stop_started=False
+    try:
+        # Do not stop or publish pending profiles if active writes fail to drain.
+        with ssd_update_drain(factory,confirm_runtime) as confirm_handoff:
+            confirm_handoff()
+            pending_path=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PENDING_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PENDING_NAME)
+            previous_pending=_nfs_read_optional(pending_path,16384)
+            activation_state=dict(state,pendingBeforeHex=None if previous_pending is None else previous_pending.hex())
+            activating=nas_begin_activation(activation_state)
+            require(close_active_site_edge(config,deps,lock_fds=descriptors),'NAS edge close did not succeed')
+            confirm_handoff()
+            require(read_nas_policy(preflight)==(policy,allowed) and nas_authorities()==authorities
+                    and nas_read_state()==activating,'NAS enrollment authority changed before stop')
+            nas_verify_activation_fence(activating)
+            stop_started=True
+            # The DB session stays locked while all application writers stop.
+            # PostgreSQL itself stops only after the drain transport releases.
+            check_output(config,deps,command+['stop','--timeout','30',*sorted(roles-{'db'})],timeout=150)
+        check_output(config,deps,command+['stop','--timeout','30','db'],timeout=60)
+        require(read_nas_policy(preflight)==(policy,allowed) and nas_authorities()==authorities
+                and nas_read_state()==activating,'NAS enrollment authority changed before profile publication')
+        nas_verify_activation_fence(activating)
+        require(nas_observe(preflight,original,authorities)==(profile,mounts),'NAS mount changed under stopped application')
+        nas_ensure_pending_available(authorities)
+        pending=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PENDING_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PENDING_NAME)
+        write_private_file(pending,profile,gid=ROOT_GID)
+        activate=(activate_external_nfs_append_libraries if original['mode']=='append-only' else activate_external_nfs_libraries)
+        activate(deps,channel=active_channel(config),nas_state=activating,held_descriptors=descriptors)
+        require(read_upload_config_bytes(CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME),0o600,16384)==profile,
+                'NAS activation did not publish the exact verified profile')
+        require(activating.get('phase')=='starting' and nas_read_state()==activating,'NAS startup handoff was not performed')
+        committing=dict(activating,phase='committing');nas_write_state(committing)
+        require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'NAS application readiness not confirmed')
+        finished=nas_retire_activation(committing)
+        nas_deliver_terminal(finished,allowed)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        if activating is None and not stop_started and nas_read_state()==state:
+            # Drain could not start: exact proposal remains valid, no writer or
+            # mount has been changed. Retry requires another explicit click.
+            publish_nas_status('verified',allowed,original,receipt=state['receiptSha256'],reason='UPLOADS_BUSY')
+        else:
+            publish_nas_status('manual-recovery-required',allowed,original,reason='RECOVERY_REQUIRED')
+        raise
+
+
+def nas_match_confirmation(preflight,request,state):
+    require(type(state) is dict and state.get('format')=='homecloud-nas-private-v1' and state.get('phase')=='verified'
+            and state.get('receiptSha256')==request['receiptSha256'] and state['request']['requestId']==request['requestId'],
+            'NAS receipt is stale or no verified operation exists')
+    original=preflight['parse_nas_enrollment_request'](canonical(state['request']).encode('ascii'))
+    require(original['action']=='probe','invalid NAS recorded probe')
+    return original
+
+
+def nas_cancel_job(preflight,allowed,request,state,raw,identity):
+    original=nas_match_confirmation(preflight,request,state)
+    require({name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
+            'NAS active authorities changed before cancellation')
+    cancelling=dict(state,phase='cancelling');nas_write_state(cancelling)
+    publish_nas_status('activating',allowed,original,receipt=state['receiptSha256']);consume_nas_inbox(raw,identity)
+    try:
+        nas_release_staged_mounts(preflight,original,state['mountIds'])
+        finished=nas_terminal_state(cancelling,'failed','CANCELLED');nas_deliver_terminal(finished,allowed)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        publish_nas_status('manual-recovery-required',allowed,original,reason='RECOVERY_REQUIRED')
+        raise
+
+
+def nas_publish_recovery_status(state, allowed):
+    original=state.get('request',{});visible=original if original.get('server') in allowed else None
+    if allowed:publish_nas_status('manual-recovery-required',allowed,visible,reason='RECOVERY_REQUIRED')
+    else:publish_nas_status('disabled',allowed,reason='RECOVERY_REQUIRED')
+
+
+def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,preflight,state,allowed):
+    """Explicit operator recovery, never a speculative new source approval.
+    Reuse existing signed activation journal or restore the untouched old
+    stack. Do not repair a changed mount, profile, boot identity or writer.
+    """
+    original=state['request'];root=CONFIG_PATH.parent
+    require(nas_read_state()==state and state['manifestSha256']==installed['manifest_sha256']
+            and read_installed_lock()==(installed,payload),'NAS recovery generation changed')
+    inhibitor=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    if state['phase']=='activating':nas_finish_marker_publication(state)
+    if state['phase']=='starting' and _nfs_profile_present(inhibitor):
+        nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+        nas_verify_fence_file(inhibitor,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'],operation=state['receiptSha256'])
+    else:nas_verify_activation_fence(state)
+    desired=bytes.fromhex(state['profileHex']);append=original['mode']=='append-only'
+    active_path=root/(EXTERNAL_NFS_APPEND_PROFILE_NAME if append else EXTERNAL_NFS_PROFILE_NAME)
+    pending_path=root/(EXTERNAL_NFS_APPEND_PENDING_NAME if append else EXTERNAL_NFS_PENDING_NAME)
+    operation_journal=root/(EXTERNAL_NFS_APPEND_ACTIVATION_NAME if append else EXTERNAL_NFS_ACTIVATION_NAME)
+    current=nas_authorities();old_unchanged={k:_nfs_sha(v) for k,v in current.items()}==state['authorities']
+    project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+    ssd=read_upload_lifecycle_contract(config,installed);require(ssd['mode']=='on','NAS recovery requires SSD ON')
+    if state.get('rollback') or (state['phase']=='activating' and old_unchanged and not _nfs_profile_present(operation_journal)):
+        require(old_unchanged and not _nfs_profile_present(operation_journal),'NAS old-stack recovery authority changed')
+        previous=bytes.fromhex(state['pendingBeforeHex']) if state['pendingBeforeHex'] is not None else None
+        pending=_nfs_read_optional(pending_path,16384)
+        require(pending in (previous,desired),'NAS recovery found unrelated pending source')
+        if pending!=previous:
+            if previous is None:pending_path.unlink();fsync_dir(root)
+            else:write_private_file(pending_path,previous,gid=ROOT_GID)
+        old_binding=qualified_external_compose(config,installed)
+        command=qualified_compose_command(config,old_binding,upload_receipt=ssd)
+        if state['phase']=='activating':
+            state.update(rollback=True,rollbackAuthoritySha256=external_authority_sha256(old_binding));nas_write_state(state)
+            nas_release_inhibitor_for_start(state)
+        else:
+            require(external_authority_sha256(old_binding)==state.get('rollbackAuthoritySha256'),'NAS rollback binding changed')
+            if state['phase']=='starting':nas_complete_inhibitor_handoff(state)
+        check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--wait','--wait-timeout','180'],timeout=240)
+        qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+        _,mounts=nas_partial_host_mounts(preflight,original)
+        require(len(mounts)==len(state['mountIds']) and all(now is None or now==old for now,old in zip(mounts,state['mountIds'])),
+                'NAS rollback found a replaced mount')
+        nas_cleanup_unverified_mounts(preflight,original,mounts)
+        committing=dict(state,phase='committing');nas_write_state(committing)
+        require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'old signed site did not reopen')
+        finished=nas_terminal_state(committing,'failed','ACTIVATION_FAILED')
+        marker=nas_pending_activation();nas_verify_fence_file(marker,nas_activation_marker(finished),finished['activationIdentity']);marker.unlink();fsync_dir(marker.parent)
+        nas_deliver_terminal(finished,allowed);return
+    require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS recovery mount ID changed')
+    if state['phase']=='activating':
+        if _nfs_profile_present(operation_journal):
+            require(_nfs_read_optional(pending_path,16384)==desired,'NAS partial publication changed exact pending profile')
+            if _nfs_read_optional(active_path,16384)!=desired:
+                policy,live_allowed=read_nas_policy(preflight)
+                require(original['server'] in live_allowed and _nfs_sha(policy)==state['policySha256'],
+                        'NAS approval policy was revoked before publication; recovery cannot grant source')
+            # The existing signed coordinator independently qualifies mixed old/new
+            # authority, demands stopped containers and rolls forward only this
+            # exact stored pending profile. No external process is stopped here.
+            activate=activate_external_nfs_append_libraries if append else activate_external_nfs_libraries
+            activate(deps,channel=active_channel(config),nas_state=state,held_descriptors=descriptors)
+        else:
+            # The signed coordinator may have durably retired its journal before
+            # the wrapper enabled the mounts or opened the startup gate.
+            unchanged_names={'local','nfs'} if append else {'local','append'}
+            require(_nfs_read_optional(active_path,16384)==desired and all(_nfs_sha(current[name])==state['authorities'][name] for name in unchanged_names)
+                    and qualified_external_compose(config,installed) is not None,'NAS committed profile lacks exact prior authority')
+            nas_enable_before_start(config,installed,state);nas_release_inhibitor_for_start(state)
+    require(state['phase'] in ('starting','committing') and read_upload_config_bytes(active_path,0o600,16384)==desired,
+            'NAS recovery lacks the exact committed profile')
+    binding=qualified_external_compose(config,installed)
+    require(binding is not None and binding['authority_sha256']==state.get('committedAuthoritySha256')
+            and binding['sha256']==state.get('committedOverlaySha256'),'NAS committed overlay receipt changed')
+    if state['phase']=='starting':nas_complete_inhibitor_handoff(state)
+    command=qualified_compose_command(config,binding,upload_receipt=ssd)
+    if append:start_registered_append_writer(config,deps,installed,project,binding)
+    rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
+    roles=[r for r in rendered['services'] if r!=_APPEND_ROLE]
+    require(set(roles) in ({'db','backend','frontend','ingress'},{'db','backend','frontend','ingress','preview-worker'}),'NAS recovery roles changed')
+    check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--wait','--wait-timeout','180',*roles],timeout=240)
+    qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
+    committing=dict(state,phase='committing');nas_write_state(committing)
+    require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'NAS committed site did not reopen')
+    finished=nas_retire_activation(committing);nas_deliver_terminal(finished,allowed)
+
+
+def nas_assert_mounted_probe(state,installed):
+    require(state.get('phase')=='mounted' and state['request'].get('mode')=='append-only'
+            and state.get('claimedFresh') is True and type(state.get('ownedMounts')) is list
+            and len(state['ownedMounts'])==2 and all(type(item) is dict for item in state['ownedMounts'])
+            and state.get('profileHex') is None and state.get('mountIds') is None
+            and state.get('receiptSha256') is None and state.get('manifestSha256')==installed['manifest_sha256'],
+            'NAS staged append journal authority changed')
+
+
+def nas_complete_mounted_probe(config,deps,descriptors,installed,payload,preflight,policy,allowed,state):
+    """Complete only the owned staged append probe from a fresh archive service.
+
+    PID1's stable pair is the durable mount identity; the original strict
+    bounded observer independently verifies the fresh service's physical RO
+    projection. No authority is granted by the intermediate journal.
+    """
+    nas_assert_mounted_probe(state,installed)
+    original=state['request'];authorities=nas_authorities()
+    require({name:_nfs_sha(value) for name,value in authorities.items()}==state['authorities'],
+            'NAS active authorities changed during deferred observation')
+    assert_no_foreign_operation(nas_state=state)
+    require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+            and not _nfs_profile_present(nas_pending_activation()),'different operation prevents NAS observation')
+    nas_ensure_pending_available(authorities)
+
+    def confirm_owned():
+        verify_ssd_rollback_locks(descriptors)
+        require(nas_read_state()==state and read_installed_lock()==(installed,payload)
+                and nas_authorities()==authorities and not _nfs_profile_present(nas_pending_activation())
+                and not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and nas_host_mount_identity(preflight,original)[1]==state['ownedMounts'],
+                'NAS deferred observation lost staged mount authority')
+
+    def confirm_policy():
+        confirm_owned()
+        require(read_nas_policy(preflight)==(policy,allowed) and state['policySha256']==_nfs_sha(policy)
+                and original['server'] in allowed,'NAS deferred observation policy changed')
+
+    def clean_failed(reason):
+        # Revoking the address forbids observation/approval, but does not
+        # transfer ownership of the exact staged pair. If ownership, signed
+        # source or active authority changed, the outer recovery fence wins.
+        confirm_owned()
+        require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),
+                'NAS signed source changed before staged cleanup')
+        nas_cleanup_unverified_mounts(preflight,original,state['ownedMounts'])
+        finished=nas_terminal_state(state,'failed',reason)
+        try:_,current_allowed=read_nas_policy(preflight)
+        except (Refusal,OSError,ValueError,TypeError,KeyError):current_allowed=frozenset()
+        nas_deliver_terminal(finished,current_allowed)
+
+    confirm_owned()
+    if state['policySha256']!=_nfs_sha(policy) or original['server'] not in allowed:
+        clean_failed('ADDRESS_NOT_ALLOWED' if original['server'] not in allowed else 'STALE_RECEIPT')
+        return
+    try:
+        confirm_policy()
+        preflight['authorize_nas_enrollment_probe'](original,allowed)
+        project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+        require_qualified_ssd_update_source(config,deps,installed,installed,project)
+        require_append_tmpfiles();nas_verify_append_ipc()
+        profile,mounts=nas_observe(preflight,original,authorities)
+        confirm_policy()
+        require(mounts==state['ownedMounts'] and verify_local_deployment(config,deps,load_public_key())==(installed,payload),
+                'NAS deferred observation authority changed')
+        receipt=nas_receipt(preflight,original,installed,policy,authorities,profile,mounts)
+        verified=dict(state,phase='verified',profileHex=profile.hex(),mountIds=mounts,receiptSha256=receipt)
+        nas_write_state(verified);publish_nas_status('verified',allowed,original,receipt=receipt)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        clean_failed('IDENTITY_MISMATCH')
+
+
+def nas_reconcile_pending(config,deps,descriptors,*,recover=False):
+    """The archive timer owns both locks, so a nonterminal left-over job is
+    not still in flight. Recover only exact terminal/owned local cleanup.
+    An interrupted storage activation remains fenced rather than guessing.
+    """
+    state=nas_read_state()
+    if state is None:return False
+    verify_ssd_rollback_locks(descriptors)
+    installed,payload=read_installed_lock()
+    require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS recovery installed authority changed')
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    try:policy,allowed=read_nas_policy(preflight)
+    except (Refusal,OSError,ValueError,TypeError,KeyError):policy,allowed=None,frozenset()
+    original=state.get('request',{})
+    try:
+        require(state.get('format')=='homecloud-nas-private-v1' and type(original) is dict
+                and preflight['parse_nas_enrollment_request'](canonical(original).encode('ascii'))==original,
+                'NAS recovery private journal invalid')
+        if state['phase']=='mounted':
+            nas_assert_mounted_probe(state,installed)
+            if not recover:
+                nas_complete_mounted_probe(config,deps,descriptors,installed,payload,preflight,policy,allowed,state)
+                return True
+        if state['phase']=='finished':
+            if state['outcome']=='connected':
+                path=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME)
+                require(read_upload_config_bytes(path,0o600,16384).hex()==state['profileHex']
+                        and nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS committed terminal authority changed')
+                project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+                require_qualified_ssd_update_source(config,deps,installed,installed,project)
+                if _nfs_profile_present(nas_pending_activation()):
+                    require(not _nfs_profile_present(CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'),'NAS terminal startup still inhibited')
+                    nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+                    marker=nas_pending_activation();marker.unlink();fsync_dir(marker.parent)
+            else:
+                require(state['outcome']=='failed' and {name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
+                        'NAS failure terminal authority changed')
+                if _nfs_profile_present(nas_pending_activation()):
+                    require(state.get('rollback') is True and not _nfs_profile_present(CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'),'NAS failed terminal must not hide activation')
+                    marker=nas_pending_activation();nas_verify_fence_file(marker,nas_activation_marker(state),state['activationIdentity']);marker.unlink();fsync_dir(marker.parent)
+            nas_deliver_terminal(state,allowed);return True
+        if state['phase']=='verified' and not recover and original.get('server') in allowed:
+            publish_nas_status('verified',allowed,original,receipt=state['receiptSha256']);return True
+        if state['phase'] in ('probing','mounted','cancelling','verified') and (recover or state['phase']!='verified'):
+            require(not _nfs_profile_present(nas_pending_activation()) and {name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
+                    'NAS cleanup would affect changed active authority')
+            if state.get('claimedFresh'):
+                _,current=nas_partial_host_mounts(preflight,original)
+                recorded=state['ownedMounts']
+                require(len(current)==len(recorded) and all(now is None or now==old for now,old in zip(current,recorded)),
+                        'NAS cleanup found an unowned or remounted source')
+                nas_cleanup_unverified_mounts(preflight,original,current)
+            finished=nas_terminal_state(state,'failed','CANCELLED' if recover else 'PROBE_FAILED')
+            nas_deliver_terminal(finished,allowed);return True
+        if recover and state['phase'] in ('activating','starting','committing'):
+            nas_resume_stopped_activation(config,deps,descriptors,installed,payload,preflight,state,allowed);return True
+        nas_publish_recovery_status(state,allowed)
+        return True
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        nas_publish_recovery_status(state,allowed)
+        if recover:raise
+        return True
+
+
+def recover_nas_enrollment(deps):
+    require(os.geteuid()==0 and sys.platform=='linux' and signed_ssd_lifecycle_channel() is not None,
+            'NAS recovery requires signed SSD Linux host')
+    config=load_config();descriptors=acquire_operation_locks()
+    try:
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()),'different signed update requires recovery first')
+        require(nas_reconcile_pending(config,deps,descriptors,recover=True),'no NAS operation to recover')
+        require(nas_read_state() is None,'NAS activation authority needs exact stopped-state recovery')
+        print('NAS_ENROLLMENT_RECOVERED')
+    finally:release_operation_locks(descriptors)
+
+
+def dispatch_nas_inbox(config,deps,descriptors,installed,payload,project,job):
+    raw,identity=job;state=nas_read_state()
+    allowed=frozenset();request=None
+    try:
+        preflight,ssd=nas_context(config,deps,installed,payload,project)
+        policy,allowed=read_nas_policy(preflight)
+        if not allowed:
+            if state is not None:nas_publish_recovery_status(state,allowed)
+            else:publish_nas_status('disabled',allowed,reason='POLICY_DISABLED')
+            consume_nas_inbox(raw,identity);return
+        request=preflight['parse_nas_enrollment_request'](raw)
+        assert_no_foreign_operation(**({'nas_state':state} if state is not None else {}))
+        if request['action']=='probe':
+            return nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,policy,allowed,request,raw,identity)
+        if request['action']=='cancel':
+            return nas_cancel_job(preflight,allowed,request,state,raw,identity)
+        return nas_activate_job(config,deps,descriptors,installed,payload,project,preflight,ssd,policy,allowed,request,state,raw,identity)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        # If a job already consumed the inlet, it owns its independently
+        # persisted outcome. Otherwise acknowledge only the exact refused job;
+        # never let stale confirmations overwrite a live receipt.
+        if read_nas_inbox()==job:
+            if nas_read_state()==state:
+                if not allowed:
+                    if state is not None:nas_publish_recovery_status(state,allowed)
+                    else:publish_nas_status('disabled',allowed,reason='UNAVAILABLE')
+                elif state is not None and state.get('phase')=='verified':
+                    original=state['request']
+                    if original['server'] in allowed:
+                        publish_nas_status('verified',allowed,original,receipt=state['receiptSha256'],reason='STALE_RECEIPT')
+                    else:publish_nas_status('manual-recovery-required',allowed,reason='ADDRESS_NOT_ALLOWED')
+                elif state is None:
+                    reason='INVALID_SOURCE' if request is None else ('ADDRESS_NOT_ALLOWED' if request.get('server') not in allowed and request['action']=='probe' else 'SOURCE_CONFLICT')
+                    publish_nas_status('failed',allowed,reason=reason)
+                else:publish_nas_status('manual-recovery-required',allowed,reason='RECOVERY_REQUIRED')
+                consume_nas_inbox(raw,identity)
+        raise
+
+
+def nas_verify_append_ipc():
+    for path,uid,gid,mode in ((_APPEND_IPC.parent,ROOT_UID,ROOT_GID,0o755),(_APPEND_IPC,BACKEND_UID,GID,0o700)):
+        info=path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid==uid and info.st_gid==gid and stat.S_IMODE(info.st_mode)==mode,
+                'NAS append local IPC prerequisites do not match signed recipe')
+
+
+def nas_prepare_append_ipc():
+    # The explicit root policy refresh is outside the protected systemd worker.
+    # Do NOT modify any existing unrelated tmpfiles recipe or directory.
+    verify_deployment_parents(_APPEND_TMPFILES)
+    for path,uid,gid,mode in ((_APPEND_IPC.parent,ROOT_UID,ROOT_GID,0o755),(_APPEND_IPC,BACKEND_UID,GID,0o700)):
+        if _nfs_profile_present(path):
+            info=path.lstat();require(stat.S_ISDIR(info.st_mode) and info.st_uid==uid and info.st_gid==gid and stat.S_IMODE(info.st_mode)==mode,
+                                      'existing NAS append IPC path is not safely prepared')
+    if not _nfs_profile_present(_APPEND_TMPFILES):
+        fd=os.open(_APPEND_TMPFILES,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o644)
+        with os.fdopen(fd,'wb') as stream:
+            os.fchown(stream.fileno(),ROOT_UID,ROOT_GID);os.fchmod(stream.fileno(),0o644)
+            stream.write(_APPEND_TMPFILES_BODY);stream.flush();os.fsync(stream.fileno())
+        fsync_dir(_APPEND_TMPFILES.parent)
+    require_append_tmpfiles()
+    result=subprocess.run(['/usr/bin/systemd-tmpfiles','--create',str(_APPEND_TMPFILES)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15,check=False)
+    require(result.returncode==0,'NAS append recipe could not prepare IPC')
+    nas_verify_append_ipc()
+
+
+def refresh_nas_policy_status(deps):
+    require(os.geteuid()==0 and sys.platform=='linux' and signed_ssd_lifecycle_channel() is not None,
+            'NAS policy refresh requires signed SSD Linux host')
+    config=load_config();descriptors=acquire_operation_locks()
+    try:
+        verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent())
+                and not any(os.path.lexists(path) for path in (BASE_DIR/'inbox'/'request.json',BASE_DIR/'status'/'current.json',BASE_DIR/'status'/'archiving.json')),
+                'NAS policy refresh requires idle signed host')
+        installed,payload=read_installed_lock();project,_=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+        preflight,_=nas_context(config,deps,installed,payload,project)
+        _,allowed=read_nas_policy(preflight)
+        if allowed:nas_prepare_append_ipc()
+        publish_nas_status('idle' if allowed else 'disabled',allowed,reason=None if allowed else 'POLICY_DISABLED')
+        print('NAS_ENROLLMENT_POLICY_REFRESHED')
+    finally:release_operation_locks(descriptors)
+
+
 def install_ssd(deps, *, channel):
     """Use only the existing authenticated admin inbox on a qualified SSD host."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD install requires root Linux host')
@@ -9318,18 +11600,27 @@ def install_ssd(deps, *, channel):
         verify_ssd_rollback_locks(descriptors)
         require(not os.path.lexists(checkpoint_intent()) and not journal_exists(),
                 'interrupted SSD TEST update requires reconciliation')
-        assert_no_foreign_operation()
         directory = BASE_DIR / 'status'
         require(not any(os.path.lexists(directory / name) for name in ('current.json', 'archiving.json')),
                 'prior SSD attempt must be archived or reconciled')
         request = BASE_DIR / 'inbox' / 'request.json'
         if not os.path.lexists(request):
             return
+        nas_job=read_nas_inbox()
+        if nas_job is None:
+            if nas_read_state() is not None:
+                # A normal UI request can win the publication race just after a
+                # NAS job consumes its own inlet. Never strand or execute it.
+                read_request(channel);request.unlink();fsync_dir(request.parent)
+                print('UPDATE_DECLINED_NAS_ENROLLMENT_PENDING');return
+            assert_no_foreign_operation()
         installed, installed_payload = read_installed_lock()
         key = load_public_key()
         deployment, payload = verify_local_deployment(config, deps, key)
         require(payload == installed_payload, 'SSD installed signature differs from deployment')
         project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+        if nas_job is not None:
+            return dispatch_nas_inbox(config,deps,descriptors,installed,installed_payload,project,nas_job)
         require_qualified_ssd_update_source(config, deps, installed, deployment, project)
         identity = read_request(channel)
         publish_status(identity, 'VALIDATION_REQUIRED', None, deps)
@@ -9665,9 +11956,2239 @@ def bootstrap(deps, *, ssd_channel=None):
                     'signed SSD source changed before writing installed lock')
         else:
             smoke(config, deps, lock)
+        prepare_site_edge_bootstrap_receipt(lock,lock_bytes)
         write_installed_lock(lock_bytes)
     finally:
         release_operation_locks(lock_fds)
+
+
+
+# First site-edge enrollment is intentionally NOT invoked from archive until the
+# activation journal, private ingress transport and rollback controller are ready.
+# This is a read-only preflight for the *already installed* signed generation.
+SITE_EDGE_ENROLLMENT_ASSETS = (
+    'deploy/site-edge/maintenance_contract.py',
+    'deploy/site-edge/maintenance.html',
+    'deploy/site-edge/maintenance.json',
+    'deploy/site-edge/maintenance-admin.html',
+)
+SITE_EDGE_INGRESS_REPOSITORY = 'ghcr.io/sv3t0v1k/homecloud-sec03-ingress'
+
+
+# BEGIN GENERATED SITE EDGE CAPSULE
+SITE_EDGE_EMBEDDED_B64 = {
+    'deploy/site-edge/maintenance_contract.py': (
+        'IiIiSW5kZXBlbmRlbnQgSFRUUC9zdGF0ZSBwb2xpY3kgY2Fwc3VsZTsgbm90IHdpcmVkIGludG8gdGhlIGxpdmUg'
+        'aW5ncmVzcyB5ZXQuCgpUaGUgaG9zdCBzdXBwbGllcyBhbHJlYWR5IHZlcmlmaWVkIGF1dGhvcml0eSBhbmQgb3du'
+        'cyBhbnkgUkVBRFkgbWFya2VyLiBUaGlzCm1vZHVsZSBkb2VzIG5vdCB2ZXJpZnkgc2lnbmF0dXJlcywgaW5zcGVj'
+        'dCBEb2NrZXIsIGNoYW5nZSBwb3J0cywgb3IgZ3JhbnQgYWNjZXNzLgoiIiIKZnJvbSBkYXRhY2xhc3NlcyBpbXBv'
+        'cnQgZGF0YWNsYXNzCmltcG9ydCBiYXNlNjQKaW1wb3J0IGhhc2hsaWIKaW1wb3J0IHJlCmZyb20gdHlwaW5nIGlt'
+        'cG9ydCBPcHRpb25hbAoKIyBFeGFjdCBicm93c2VyIG5hdmlnYXRpb24gcm91dGVzIGF0IHYxLjAuOSAoZnJvbnRl'
+        'bmQvc3JjL0FwcC50c3gpLiBVbmtub3duCiMgcm91dGVzLCBhc3NldHMsIEFQSSBhbmQgZG93bmxvYWRzIG11c3Qg'
+        'bm90IGJlIHJld3JpdHRlbiBpbnRvIGFuIEhUTUwgYm9keS4KRE9DVU1FTlRfUk9VVEUgPSByJ14oPzovfC9sb2dp'
+        'bi8/fC9tYWludGVuYW5jZS1hZG1pbnwvZmlsZXMvP3wvZmlsZXMvKD86Zm9sZGVycy9bXi9dK3x0cmFzaHxmYXZv'
+        'cml0ZXN8c2VhcmNofGxpYnJhcmllcyg/Oi9bXi9dKyk/fHByZXZpZXcvaG9saWRheXMpLz98Lyg/OnNoYXJlfGxp'
+        'YnJhcnktc2hhcmUpL1teL10rLz8pJCcKIyBSZXNwZWN0IGFuIGV4cGxpY2l0bHkgdW5hY2NlcHRhYmxlIEhUTUwg'
+        'bWVkaWEgcmFuZ2UgKHE9MCkuIENvbnRlbnQKIyBuZWdvdGlhdGlvbiBuZXZlciBjaGFuZ2VzIHRoZSBpbmRlcGVu'
+        'ZGVudGx5IGFsbG93bGlzdGVkIEFQSS9wYXRoIGJvdW5kYXJ5LgpIVE1MX0FDQ0VQVCA9IHInKD86XnwsXHMqKXRl'
+        'eHQvaHRtbCg/PVxzKig/Ojt8LHwkKSkoPyFbXixdKjtccypxXHMqPVxzKjAoPzpcLjAqKT8oPz1ccyooPzo7fCx8'
+        'JCkpKScKSEVYNjQgPSByZS5jb21waWxlKHInWzAtOWEtZl17NjR9XFonKQpIRVgzMiA9IHJlLmNvbXBpbGUocidb'
+        'MC05YS1mXXszMn1cWicpCgoKZGVmIGNsb3NlZF9ib2R5KG1ldGhvZDogc3RyLCBub3JtYWxpemVkX3BhdGg6IHN0'
+        'ciwgYWNjZXB0OiBzdHIsIGJ5dGVfcmFuZ2U6IHN0ciA9ICcnKSAtPiBzdHI6CiAgICAiIiJSZWZlcmVuY2UgbW9k'
+        'ZWwgZm9yIHRoZSBzYW1lIHJlZ2V4IGFuZCBmbGFncyByZW5kZXJlZCBpbnRvIG5naW54IG1hcHMuIiIiCiAgICBp'
+        'c19kb2N1bWVudCA9ICgKICAgICAgICBtZXRob2QgaW4gKCdHRVQnLCAnSEVBRCcpCiAgICAgICAgYW5kIG5vdCBi'
+        'eXRlX3JhbmdlCiAgICAgICAgYW5kIHJlLmZ1bGxtYXRjaChET0NVTUVOVF9ST1VURSwgbm9ybWFsaXplZF9wYXRo'
+        'KSBpcyBub3QgTm9uZQogICAgICAgIGFuZCByZS5zZWFyY2goSFRNTF9BQ0NFUFQsIGFjY2VwdCwgZmxhZ3M9cmUu'
+        'SUdOT1JFQ0FTRSkgaXMgbm90IE5vbmUKICAgICkKICAgIHJldHVybiAnbWFpbnRlbmFuY2UuaHRtbCcgaWYgaXNf'
+        'ZG9jdW1lbnQgZWxzZSAnbWFpbnRlbmFuY2UuanNvbicKCgpkZWYgcmVuZGVyX25naW54X2NvbnRyYWN0KCk6CiAg'
+        'ICAiIiJSZXR1cm4gaHR0cC1jb250ZXh0IG1hcHMsIG9yZGluYXJ5LXJvdXRlIGdhdGUsIGludGVybmFsIHNlcnZl'
+        'ciBsb2NhdGlvbnMuCgogICAgQ2FsbGVycyBpbnRlZ3JhdGUgYSBnYXRlIE9OTFkgYWZ0ZXIgcHVibGljIGhvc3Qv'
+        'QUNNRS9vcGVyYXRpb25hbCByZXN0cmljdGlvbnMuCiAgICBFeGlzdGluZyBtYW51YWwtcmVjb3ZlcnkgYWxsb3ds'
+        'aXN0aW5nIGFuZCB0cnVzdGVkIHVwc3RyZWFtIGFyZSBzZXBhcmF0ZSB3b3JrLgogICAgTm8gcmVxdWVzdC9oZWFk'
+        'ZXIgaW50ZXJwb2xhdGlvbiBpbnRvIHN0YXRpYyBmaWxlIGNvbnRlbnQgb3IgZmlsZXN5c3RlbSBwYXRocy4KICAg'
+        'ICIiIgogICAgbWFwcyA9IGYnJydtYXAgJHJlcXVlc3RfbWV0aG9kICRoY19tYWludGVuYW5jZV9kb2N1bWVudF9t'
+        'ZXRob2Qge3sKICAgIGRlZmF1bHQgMDsKICAgIEdFVCAxOwogICAgSEVBRCAxOwp9fQptYXAgJGh0dHBfcmFuZ2Ug'
+        'JGhjX21haW50ZW5hbmNlX25vX3JhbmdlIHt7CiAgICBkZWZhdWx0IDA7CiAgICAiIiAxOwp9fQptYXAgJHVyaSAk'
+        'aGNfbWFpbnRlbmFuY2VfZG9jdW1lbnRfcm91dGUge3sKICAgIGRlZmF1bHQgMDsKICAgICJ+e0RPQ1VNRU5UX1JP'
+        'VVRFfSIgMTsKfX0KbWFwICRodHRwX2FjY2VwdCAkaGNfbWFpbnRlbmFuY2VfYWNjZXB0c19odG1sIHt7CiAgICBk'
+        'ZWZhdWx0IDA7CiAgICAifip7SFRNTF9BQ0NFUFR9IiAxOwp9fQptYXAgIiRoY19tYWludGVuYW5jZV9kb2N1bWVu'
+        'dF9tZXRob2QkaGNfbWFpbnRlbmFuY2Vfbm9fcmFuZ2UkaGNfbWFpbnRlbmFuY2VfZG9jdW1lbnRfcm91dGUkaGNf'
+        'bWFpbnRlbmFuY2VfYWNjZXB0c19odG1sIiAkaGNfbWFpbnRlbmFuY2VfYXNzZXQge3sKICAgIGRlZmF1bHQgbWFp'
+        'bnRlbmFuY2UuanNvbjsKICAgIDExMTEgbWFpbnRlbmFuY2UuaHRtbDsKfX0KbWFwICIkcmVxdWVzdF9tZXRob2Q6'
+        'JHVyaSIgJGhjX21hbnVhbF9yZWNvdmVyeV9hbGxvd2VkIHt7CiAgICBkZWZhdWx0IDA7CiAgICAifl5QT1NUOi9h'
+        'cGkvdjEvYXV0aC8obG9naW58bG9nb3V0KSQiIDE7CiAgICAifl4oR0VUfFBVVCk6L2FwaS92MS9hZG1pbi9zaXRl'
+        'LW1haW50ZW5hbmNlJCIgMTsKfX0KJycnCiAgICAjIG5naW54J3MgZHluYW1pYyBmaWxlIGNoZWNrIG1pc3NlcyBp'
+        'bnZhbGlkIGNvbnRlbnQgYnkgZGVzaWduOiBSRUFEWSBpcyBhCiAgICAjIHBvc2l0aXZlIG1hcmtlciwgaW4gYSBy'
+        'b290LWdvdmVybmVkIHBlci1lZGdlIHByb2Nlc3MgdG1wZnMsIG5vdCB1c2VyIGlucHV0LgogICAgIyBEbyBOT1Qg'
+        'ZW5hYmxlIG9wZW5fZmlsZV9jYWNoZTogZXZlcnkgcmVxdWVzdCBtdXN0IG9ic2VydmUgdGhlIGN1cnJlbnQgZ2F0'
+        'ZS4KICAgICMgTmF0aXZlIGFwcGxpY2F0aW9uIDUwMyBzdGF5cyB1bm1vZGlmaWVkIGJlY2F1c2UgaW50ZXJjZXB0'
+        'X2Vycm9ycyBpcyBvZmYuCiAgICBnYXRlID0gJycnb3Blbl9maWxlX2NhY2hlIG9mZjsKcHJveHlfaW50ZXJjZXB0'
+        'X2Vycm9ycyBvZmY7CmVycm9yX3BhZ2UgNTAzID01MDMgL19faGNfc2l0ZV9lZGdlX18vJGhjX21haW50ZW5hbmNl'
+        'X2Fzc2V0OwppZiAoIS1mIC9ydW4vaG9tZWNsb3VkLXNpdGUtZWRnZS9SRUFEWSkgeyByZXR1cm4gNTAzOyB9CnNl'
+        'dCAkaGNfbWFudWFsX2dhdGUgMTsKaWYgKCEtZiAvcnVuL2hvbWVjbG91ZC1zaXRlLW1hbnVhbC9PUEVOKSB7IHNl'
+        'dCAkaGNfbWFudWFsX2dhdGUgJGhjX21hbnVhbF9yZWNvdmVyeV9hbGxvd2VkOyB9CmlmICgkaGNfbWFudWFsX2dh'
+        'dGUgPSAwKSB7IHJldHVybiA1MDM7IH0KJycnCiAgICBzZWN1cml0eSA9ICcnJyAgICBhZGRfaGVhZGVyIFJldHJ5'
+        'LUFmdGVyIDYwIGFsd2F5czsKICAgIGFkZF9oZWFkZXIgQ2FjaGUtQ29udHJvbCAibm8tc3RvcmUiIGFsd2F5czsK'
+        'ICAgIGFkZF9oZWFkZXIgU3RyaWN0LVRyYW5zcG9ydC1TZWN1cml0eSAibWF4LWFnZT0zMTUzNjAwMCIgYWx3YXlz'
+        'OwogICAgYWRkX2hlYWRlciBYLUNvbnRlbnQtVHlwZS1PcHRpb25zICJub3NuaWZmIiBhbHdheXM7CiAgICBhZGRf'
+        'aGVhZGVyIFJlZmVycmVyLVBvbGljeSAibm8tcmVmZXJyZXIiIGFsd2F5czsKICAgIGFkZF9oZWFkZXIgWC1GcmFt'
+        'ZS1PcHRpb25zICJERU5ZIiBhbHdheXM7CiAgICBhZGRfaGVhZGVyIFBlcm1pc3Npb25zLVBvbGljeSAiY2FtZXJh'
+        'PSgpLCBtaWNyb3Bob25lPSgpLCBnZW9sb2NhdGlvbj0oKSIgYWx3YXlzOwogICAgYWRkX2hlYWRlciBDb250ZW50'
+        'LVNlY3VyaXR5LVBvbGljeSAiZGVmYXVsdC1zcmMgJ25vbmUnOyBzdHlsZS1zcmMgJ3Vuc2FmZS1pbmxpbmUnOyBm'
+        'cmFtZS1hbmNlc3RvcnMgJ25vbmUnOyBiYXNlLXVyaSAnbm9uZSc7IGZvcm0tYWN0aW9uICdub25lJyIgYWx3YXlz'
+        'OwonJycKICAgIGxvY2F0aW9ucyA9ICcnCiAgICBmb3Igc3VmZml4LCBtaW1lIGluICgoJ2h0bWwnLCAndGV4dC9o'
+        'dG1sJyksICgnanNvbicsICdhcHBsaWNhdGlvbi9qc29uJykpOgogICAgICAgIGxvY2F0aW9ucyArPSBmJycnbG9j'
+        'YXRpb24gPSAvX19oY19zaXRlX2VkZ2VfXy9tYWludGVuYW5jZS57c3VmZml4fSB7ewogICAgaW50ZXJuYWw7CiAg'
+        'ICBhbGlhcyAvdXNyL3NoYXJlL2hvbWVjbG91ZC1zaXRlLWVkZ2UvbWFpbnRlbmFuY2Uue3N1ZmZpeH07CiAgICB0'
+        'eXBlcyB7eyB9fQogICAgZGVmYXVsdF90eXBlIHttaW1lfTsKICAgIGNoYXJzZXQgdXRmLTg7CntzZWN1cml0eX19'
+        'fQonJycKICAgIHJldHVybiBtYXBzLCBnYXRlLCBsb2NhdGlvbnMKCgpkZWYgcmVuZGVyX21hbnVhbF9yZWNvdmVy'
+        'eV9sb2NhdGlvbihhZG1pbl9wYWdlOiBieXRlcyk6CiAgICAiIiJPbmx5IGEgc2luZ2xlIGV4YWN0IHNpZ25lZCBp'
+        'bmxpbmUgc2NyaXB0LCBuZXZlciBhcmJpdHJhcnkgc2NyaXB0LXNyYy4KCiAgICBUaGlzIGxvY2F0aW9uIGlzIGF2'
+        'YWlsYWJsZSBzb2xlbHkgdW5kZXIgdGhlIHZlcmlmaWVkIGhvc3QgUkVBRFkgaW4gdGhlCiAgICBtYW51YWwtY2xv'
+        'c2VkIHN0YXRlOyBsb2dpbiBhbmQgYWRtaW4gQVBJIGF1dGhvcml6YXRpb24gYXJlIHN0aWxsIGJhY2tlbmQKICAg'
+        'IEpXVC9yb2xlIGNoZWNrcy4gQXV0b21hdGljIG91dGFnZSBuZXZlciByZWFjaGVzIGFueSByZWNvdmVyeSBBUEku'
+        'CiAgICAiIiIKICAgIGlmIHR5cGUoYWRtaW5fcGFnZSkgaXMgbm90IGJ5dGVzIG9yIG5vdCAwIDwgbGVuKGFkbWlu'
+        'X3BhZ2UpIDw9IDMyNzY4OgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ2ludmFsaWQgc2lnbmVkIG1haW50ZW5h'
+        'bmNlIHJlY292ZXJ5IGFzc2V0JykKICAgIHNjcmlwdHM9cmUuZmluZGFsbChicic8c2NyaXB0PiguKj8pPC9zY3Jp'
+        'cHQ+JyxhZG1pbl9wYWdlLHJlLlMpCiAgICBpZiBsZW4oc2NyaXB0cykhPTEgb3IgbGVuKHJlLmZpbmRhbGwoYnIn'
+        'PHNjcmlwdCg/OlxzfD4pJyxhZG1pbl9wYWdlLHJlLkkpKSE9MToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCd1'
+        'bnN1cHBvcnRlZCBzaWduZWQgcmVjb3Zlcnkgc2NyaXB0IGxheW91dCcpCiAgICBzY3JpcHRfaGFzaD1iYXNlNjQu'
+        'YjY0ZW5jb2RlKGhhc2hsaWIuc2hhMjU2KHNjcmlwdHNbMF0pLmRpZ2VzdCgpKS5kZWNvZGUoJ2FzY2lpJykKICAg'
+        'IHJldHVybiBmJycnbG9jYXRpb24gPSAvbWFpbnRlbmFuY2UtYWRtaW4ge3sKICAgIG9wZW5fZmlsZV9jYWNoZSBv'
+        'ZmY7CiAgICBlcnJvcl9wYWdlIDUwMyA9NTAzIC9fX2hjX3NpdGVfZWRnZV9fLyRoY19tYWludGVuYW5jZV9hc3Nl'
+        'dDsKICAgIGlmICghLWYgL3J1bi9ob21lY2xvdWQtc2l0ZS1lZGdlL1JFQURZKSB7eyByZXR1cm4gNTAzOyB9fQog'
+        'ICAgaWYgKC1mIC9ydW4vaG9tZWNsb3VkLXNpdGUtbWFudWFsL09QRU4pIHt7IHJldHVybiA0MDQ7IH19CiAgICBp'
+        'ZiAoJHJlcXVlc3RfbWV0aG9kICF+IF4oR0VUfEhFQUQpJCkge3sgcmV0dXJuIDUwMzsgfX0KICAgIGlmICgkaHR0'
+        'cF9yYW5nZSAhPSAiIikge3sgcmV0dXJuIDUwMzsgfX0KICAgIGFsaWFzIC91c3Ivc2hhcmUvaG9tZWNsb3VkLXNp'
+        'dGUtZWRnZS9tYWludGVuYW5jZS1hZG1pbi5odG1sOwogICAgdHlwZXMge3sgfX0KICAgIGRlZmF1bHRfdHlwZSB0'
+        'ZXh0L2h0bWw7CiAgICBjaGFyc2V0IHV0Zi04OwogICAgYWRkX2hlYWRlciBDYWNoZS1Db250cm9sICJuby1zdG9y'
+        'ZSIgYWx3YXlzOwogICAgYWRkX2hlYWRlciBTdHJpY3QtVHJhbnNwb3J0LVNlY3VyaXR5ICJtYXgtYWdlPTMxNTM2'
+        'MDAwIiBhbHdheXM7CiAgICBhZGRfaGVhZGVyIFgtQ29udGVudC1UeXBlLU9wdGlvbnMgIm5vc25pZmYiIGFsd2F5'
+        'czsKICAgIGFkZF9oZWFkZXIgUmVmZXJyZXItUG9saWN5ICJuby1yZWZlcnJlciIgYWx3YXlzOwogICAgYWRkX2hl'
+        'YWRlciBYLUZyYW1lLU9wdGlvbnMgIkRFTlkiIGFsd2F5czsKICAgIGFkZF9oZWFkZXIgUGVybWlzc2lvbnMtUG9s'
+        'aWN5ICJjYW1lcmE9KCksIG1pY3JvcGhvbmU9KCksIGdlb2xvY2F0aW9uPSgpIiBhbHdheXM7CiAgICBhZGRfaGVh'
+        'ZGVyIENvbnRlbnQtU2VjdXJpdHktUG9saWN5ICJkZWZhdWx0LXNyYyAnbm9uZSc7IHNjcmlwdC1zcmMgJ3NoYTI1'
+        'Ni17c2NyaXB0X2hhc2h9JzsgY29ubmVjdC1zcmMgJ3NlbGYnOyBzdHlsZS1zcmMgJ3Vuc2FmZS1pbmxpbmUnOyBm'
+        'cmFtZS1hbmNlc3RvcnMgJ25vbmUnOyBiYXNlLXVyaSAnbm9uZSc7IGZvcm0tYWN0aW9uICdub25lJyIgYWx3YXlz'
+        'Owp9fQonJycKCgpQUklWQVRFX0lOR1JFU1NfU09DS0VUID0gJy9ydW4vaG9tZWNsb3VkLXNpdGUtcHJpdmF0ZS9p'
+        'bmdyZXNzLnNvY2snCgoKZGVmIHJlbmRlcl9wcml2YXRlX3RyYW5zcG9ydChsZWdhY3lfdGVtcGxhdGU6IHN0ciwg'
+        'YWRtaW5fcGFnZTogYnl0ZXMpOgogICAgIiIiRGVyaXZlIG91dGVyIGFuZCBpbm5lciBuZ2lueCBjb25maWdzIGZy'
+        'b20gdGhlICp2ZXJpZmllZCBzaWduZWQqIHRlbXBsYXRlLgoKICAgIFRoaXMgc3RydWN0dXJhbCB0cmFuc2Zvcm0g'
+        'ZGVsaWJlcmF0ZWx5IGFjY2VwdHMgb25seSB0aGUgdjEuMC45IGxpc3RlbmVyCiAgICBhbmQgdXBzdHJlYW0gY29u'
+        'dHJhY3QuIFRoZSBob3N0IG11c3QgYmluZCB0aGUgaW5wdXQgYnl0ZXMgdG8gdGhhdCBzaWduZWQKICAgIGdlbmVy'
+        'YXRpb24gYmVmb3JlIGNhbGxpbmcgaXQuIEl0IGRvZXMgbm90IGVucm9sbCBlaXRoZXIgY29udGFpbmVyLgogICAg'
+        'IiIiCiAgICBpZiB0eXBlKGxlZ2FjeV90ZW1wbGF0ZSkgaXMgbm90IHN0ciBvciBsZW4obGVnYWN5X3RlbXBsYXRl'
+        'KSA+IDY1NTM2OgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ3Vuc3VwcG9ydGVkIGxlZ2FjeSBpbmdyZXNzIHRl'
+        'bXBsYXRlJykKICAgIGxpc3RlbnMgPSByZS5maW5kYWxsKHInXGJsaXN0ZW5bIFx0XStbXjtdKzsnLCBsZWdhY3lf'
+        'dGVtcGxhdGUpCiAgICBwcm94aWVzID0gcmUuZmluZGFsbChyJ1xicHJveHlfcGFzc1sgXHRdK1teO10rOycsIGxl'
+        'Z2FjeV90ZW1wbGF0ZSkKICAgIGV4cGVjdGVkX2xpc3RlbnMgPSBbJ2xpc3RlbiA4MCBkZWZhdWx0X3NlcnZlcjsn'
+        'LCAnbGlzdGVuIDQ0MyBzc2wgZGVmYXVsdF9zZXJ2ZXI7JywgJ2xpc3RlbiA0NDMgc3NsOyddCiAgICBmcm9udGVu'
+        'ZCA9ICdwcm94eV9wYXNzIGh0dHA6Ly9mcm9udGVuZDo4MDsnCiAgICBpZiAobGlzdGVucyAhPSBleHBlY3RlZF9s'
+        'aXN0ZW5zIG9yIHByb3hpZXMgIT0gW2Zyb250ZW5kXSAqIDMKICAgICAgICAgICAgb3IgbGVnYWN5X3RlbXBsYXRl'
+        'LmNvdW50KCcgICAgJyArIGZyb250ZW5kKSAhPSAzCiAgICAgICAgICAgIG9yIG5vdCBsZWdhY3lfdGVtcGxhdGUu'
+        'cnN0cmlwKCkuZW5kc3dpdGgoJ30nKQogICAgICAgICAgICBvciAnc2V0X3JlYWxfaXBfZnJvbScgaW4gbGVnYWN5'
+        'X3RlbXBsYXRlIG9yICdyZWFsX2lwX2hlYWRlcicgaW4gbGVnYWN5X3RlbXBsYXRlCiAgICAgICAgICAgIG9yICdl'
+        'cnJvcl9wYWdlIDUwMycgaW4gbGVnYWN5X3RlbXBsYXRlKToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdsZWdh'
+        'Y3kgaW5ncmVzcyBsaXN0ZW5lci91cHN0cmVhbSBjb250cmFjdCBjaGFuZ2VkJykKCiAgICBtYXBzLCBnYXRlLCBs'
+        'b2NhdGlvbnMgPSByZW5kZXJfbmdpbnhfY29udHJhY3QoKQogICAgaW5kZW50ZWRfZ2F0ZSA9ICdcbicuam9pbign'
+        'ICAgICcgKyBsaW5lIGZvciBsaW5lIGluIGdhdGUuc3RyaXAoKS5zcGxpdGxpbmVzKCkpCiAgICBvdXRlciA9IGxl'
+        'Z2FjeV90ZW1wbGF0ZS5yZXBsYWNlKAogICAgICAgICcgICAgJyArIGZyb250ZW5kLAogICAgICAgIGluZGVudGVk'
+        'X2dhdGUgKyAnXG4gICAgcHJveHlfcGFzcyBodHRwOi8vdW5peDonICsgUFJJVkFURV9JTkdSRVNTX1NPQ0tFVCAr'
+        'ICc6OycsCiAgICApCiAgICAjIFRoZSBmaW5hbCBzZXJ2ZXIgaXMgdGhlIHRydXN0ZWQgVExTIGhvc3QgKHRoZSBv'
+        'dGhlciB0d28gYXJlIHRoZSBvcmlnaW5hbAogICAgIyBIVFRQL0FDTUUgYW5kIHVua25vd24taG9zdCBUTFMgYm91'
+        'bmRhcmllcykuIEVycm9yIGFzc2V0cyBhcmUgaW50ZXJuYWwuCiAgICBsb2NhdGlvbnMgKz0gcmVuZGVyX21hbnVh'
+        'bF9yZWNvdmVyeV9sb2NhdGlvbihhZG1pbl9wYWdlKQogICAgb3V0ZXIgPSBvdXRlci5yc3RyaXAoKVs6LTFdICsg'
+        'J1xuJyArICdcbicuam9pbignICAnICsgbGluZSBmb3IgbGluZSBpbiBsb2NhdGlvbnMuc3RyaXAoKS5zcGxpdGxp'
+        'bmVzKCkpICsgJ1xufVxuJwoKICAgICMgVGhlIGlubmVyIGtlZXBzIGl0cyBleGlzdGluZyBsb29wYmFjayBIVFRQ'
+        'UyBoZWFsdGhjaGVjaywgYnV0IGV4cG9zZXMgbm8KICAgICMgbmV0d29yayBsaXN0ZW5lciB0byB0aGUgYXBwIG5l'
+        'dHdvcmsgb3IgaG9zdC4gVGhlIHByaXZhdGUgc29ja2V0IGlzIHNoYXJlZAogICAgIyBvbmx5IGJ5IHRoZSB0d28g'
+        'cXVhbGlmaWVkIGNvbnRhaW5lcnMsIGluIGEgcm9vdC1nb3Zlcm5lZCBkaXJlY3RvcnkuIFRoZQogICAgIyBvdXRl'
+        'ciBvdmVyd3JpdGVzIGZvcndhcmRpbmcgbWV0YWRhdGE7IG9ubHkgdGhhdCBzb2NrZXQgaXMgdHJ1c3RlZCBoZXJl'
+        'LgogICAgaW5uZXIgPSBsZWdhY3lfdGVtcGxhdGUucmVwbGFjZSgnbGlzdGVuIDgwIGRlZmF1bHRfc2VydmVyOycs'
+        'ICdsaXN0ZW4gMTI3LjAuMC4xOjgwIGRlZmF1bHRfc2VydmVyOycpCiAgICBpbm5lciA9IGlubmVyLnJlcGxhY2Uo'
+        'J2xpc3RlbiA0NDMgc3NsIGRlZmF1bHRfc2VydmVyOycsCiAgICAgICAgICAgICAgICAgICAgICAgICAgJ2xpc3Rl'
+        'biAxMjcuMC4wLjE6NDQzIHNzbCBkZWZhdWx0X3NlcnZlcjtcbiAgbGlzdGVuIHVuaXg6JyArIFBSSVZBVEVfSU5H'
+        'UkVTU19TT0NLRVQgKyAnIGRlZmF1bHRfc2VydmVyOycpCiAgICBpbm5lciA9IGlubmVyLnJlcGxhY2UoJ2xpc3Rl'
+        'biA0NDMgc3NsOycsCiAgICAgICAgICAgICAgICAgICAgICAgICAgJ2xpc3RlbiAxMjcuMC4wLjE6NDQzIHNzbDtc'
+        'biAgbGlzdGVuIHVuaXg6JyArIFBSSVZBVEVfSU5HUkVTU19TT0NLRVQgKyAnO1xuJwogICAgICAgICAgICAgICAg'
+        'ICAgICAgICAgICcgIHNldF9yZWFsX2lwX2Zyb20gdW5peDo7XG4gIHJlYWxfaXBfaGVhZGVyIFgtRm9yd2FyZGVk'
+        'LUZvcjtcbiAgcmVhbF9pcF9yZWN1cnNpdmUgb2ZmOycpCiAgICByZXR1cm4gbWFwcywgb3V0ZXIsIGlubmVyCgoK'
+        'ZGVmIHJlbmRlcl9lZGdlX21haW5fY29uZmlnKCk6CiAgICAiIiJFeHBsaWNpdCBtYWluIGNvbmZpZyBhdm9pZHMg'
+        'b3ZlcmxhcHBpbmcgL3Zhci9ydW7ihpIvcnVuIHRtcGZzIG1vdW50cy4iIiIKICAgIHJldHVybiAiIiJ1c2VyIG5n'
+        'aW54Owp3b3JrZXJfcHJvY2Vzc2VzIGF1dG87CmVycm9yX2xvZyBzdGRlcnIgbm90aWNlOwpwaWQgL3J1bi9ob21l'
+        'Y2xvdWQtc2l0ZS1lZGdlL25naW54LnBpZDsKZXZlbnRzIHsgd29ya2VyX2Nvbm5lY3Rpb25zIDEwMjQ7IH0KaHR0'
+        'cCB7CiAgICBpbmNsdWRlIC9ldGMvbmdpbngvbWltZS50eXBlczsKICAgIGRlZmF1bHRfdHlwZSBhcHBsaWNhdGlv'
+        'bi9vY3RldC1zdHJlYW07CiAgICBhY2Nlc3NfbG9nIG9mZjsKICAgIHNlbmRmaWxlIG9uOwogICAga2VlcGFsaXZl'
+        'X3RpbWVvdXQgNjU7CiAgICBpbmNsdWRlIC9ldGMvbmdpbngvY29uZi5kLyouY29uZjsKfQoiIiIKCgpkZWYgcmVu'
+        'ZGVyX2VkZ2VfYm9vdF9zY3JpcHRzKCk6CiAgICAiIiJGaXhlZCByb290LW9ubHkgc2NyaXB0cyBmb3IgdGhlIGV4'
+        'YWN0IHN0YW5kYWxvbmUgZWRnZSBjb250YWluZXIuCgogICAgUkVBRFkgaXMgZGVsaWJlcmF0ZWx5IGVwaGVtZXJh'
+        'bCBpbiByb290LW93bmVkIHRtcGZzLiBFdmVuIHRoZSBzYW1lIERvY2tlcgogICAgY29udGFpbmVyIElEIG5lZWRz'
+        'IGEgZnJlc2ggc3RhcnQgbm9uY2UgYWZ0ZXIgYSByZXN0YXJ0LiBUaGUgaG9zdCBjaGVja3MKICAgIHNpZ25lZCBn'
+        'ZW5lcmF0aW9uLCBleGFjdCBvd25lcnNoaXAsIGFjdHVhbCBoZWFsdGggYW5kIGJvdGggbWFpbnRlbmFuY2UKICAg'
+        'IGNhdXNlcyBiZWZvcmUgY2FsbGluZyB0aGUgZ2F0ZSBzY3JpcHQ7IG5vbmNlIGNoZWNraW5nIGluc2lkZSB0aGUg'
+        'Y29udGFpbmVyCiAgICBjbG9zZXMgdGhlIGhvc3QtY2hlY2svZXhlYyByYWNlLiBUaGlzIGlzIG5vdCBhbiBhcHAv'
+        'YWRtaW4gY29tbWFuZCBpbnRlcmZhY2UuCiAgICAiIiIKICAgIGNvbW1vbiA9IHInJycjIS9iaW4vc2gKc2V0IC1l'
+        'dQpzdGF0ZT0vcnVuL2hvbWVjbG91ZC1zaXRlLWVkZ2UKdGVzdCAiJChpZCAtdSkiID0gMAp0ZXN0IC1kICIkc3Rh'
+        'dGUiICYmIHRlc3QgISAtTCAiJHN0YXRlIgp0ZXN0ICIkKHN0YXQgLWMgJyV1OiVnOiVhJyAiJHN0YXRlIikiID0g'
+        'JzA6MDo3NTUnCnRlc3QgIiQoc3RhdCAtZiAtYyAlVCAiJHN0YXRlIikiID0gdG1wZnMKdmFsaWRfbm9uY2UoKSB7'
+        'CiAgICB0ZXN0ICIkeyMxfSIgPSAzMiB8fCByZXR1cm4gMQogICAgY2FzZSAiJDEiIGluICpbITAtOWEtZl0qKSBy'
+        'ZXR1cm4gMTs7IGVzYWMKfQonJycKICAgIHN0YXJ0dXAgPSBjb21tb24gKyByJycndW1hc2sgMDc3CnJtIC1mIC0t'
+        'ICIkc3RhdGUvUkVBRFkiICIkc3RhdGUvU1RBUlQiCm5vbmNlPSQob2QgLUFuIC1OMTYgLXR4MSAvZGV2L3VyYW5k'
+        'b20gfCB0ciAtZCAnIFxuJykKdmFsaWRfbm9uY2UgIiRub25jZSIKcHJpbnRmICclc1xuJyAiJG5vbmNlIiA+ICIk'
+        'c3RhdGUvU1RBUlQiCmV4ZWMgL3Vzci9zYmluL25naW54IC1nICdkYWVtb24gb2ZmOycKJycnCiAgICBjb250cm9s'
+        'ID0gY29tbW9uICsgcicnJ3Rlc3QgIiQjIiAtZ2UgMgpvcGVyYXRpb249JDEKZXhwZWN0ZWQ9JDIKdmFsaWRfbm9u'
+        'Y2UgIiRleHBlY3RlZCIKdGVzdCAtZiAiJHN0YXRlL1NUQVJUIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9TVEFSVCIK'
+        'dGVzdCAiJChzdGF0IC1jICcldTolZzolYScgIiRzdGF0ZS9TVEFSVCIpIiA9ICcwOjA6NjAwJwp0ZXN0ICIkKGNh'
+        'dCAiJHN0YXRlL1NUQVJUIikiID0gIiRleHBlY3RlZCIKY2FzZSAiJG9wZXJhdGlvbiIgaW4KICAgIGNsb3NlKQog'
+        'ICAgICAgIHRlc3QgIiQjIiA9IDIKICAgICAgICBybSAtZiAtLSAiJHN0YXRlL1JFQURZIgogICAgICAgIHRlc3Qg'
+        'ISAtZSAiJHN0YXRlL1JFQURZIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9SRUFEWSIKICAgICAgICA7OwogICAgb3Bl'
+        'bikKICAgICAgICB0ZXN0ICIkIyIgPSAzCiAgICAgICAgZ2VuZXJhdGlvbj0kMwogICAgICAgIHRlc3QgIiR7I2dl'
+        'bmVyYXRpb259IiA9IDY0CiAgICAgICAgY2FzZSAiJGdlbmVyYXRpb24iIGluICpbITAtOWEtZl0qKSBleGl0IDE7'
+        'OyBlc2FjCiAgICAgICAgaWYgdGVzdCAtZSAiJHN0YXRlL1JFQURZIiB8fCB0ZXN0IC1MICIkc3RhdGUvUkVBRFki'
+        'OyB0aGVuCiAgICAgICAgICAgIHRlc3QgLWYgIiRzdGF0ZS9SRUFEWSIgJiYgdGVzdCAhIC1MICIkc3RhdGUvUkVB'
+        'RFkiCiAgICAgICAgICAgIHRlc3QgIiQoc3RhdCAtYyAnJXU6JWc6JWEnICIkc3RhdGUvUkVBRFkiKSIgPSAnMDow'
+        'OjY0NCcKICAgICAgICBmaQogICAgICAgIHVtYXNrIDA3NwogICAgICAgIHRlbXBvcmFyeT0kKG1rdGVtcCAiJHN0'
+        'YXRlLy5SRUFEWS1YWFhYWFgiKQogICAgICAgIHRyYXAgJ3JtIC1mIC0tICIkdGVtcG9yYXJ5IicgRVhJVAogICAg'
+        'ICAgIHByaW50ZiAnJXMgJXNcbicgIiRleHBlY3RlZCIgIiRnZW5lcmF0aW9uIiA+ICIkdGVtcG9yYXJ5IgogICAg'
+        'ICAgIGNobW9kIDY0NCAiJHRlbXBvcmFyeSIKICAgICAgICBtdiAtZiAtLSAiJHRlbXBvcmFyeSIgIiRzdGF0ZS9S'
+        'RUFEWSIKICAgICAgICA7OwogICAgKikgZXhpdCAxOzsKZXNhYwonJycKICAgIHJldHVybiBzdGFydHVwLCBjb250'
+        'cm9sCgoKQGRhdGFjbGFzcyhmcm96ZW49VHJ1ZSkKY2xhc3MgUmVhZGluZXNzUHJvb2Y6CiAgICBtYW5pZmVzdDog'
+        'c3RyCiAgICBlZGdlX2luc3RhbmNlOiBzdHIKICAgIHN0YXJ0OiBzdHIKICAgIHByaXZhdGVfc21va2Vfb2s6IGJv'
+        'b2wKCgpkZWYgb3Blbl9wZXJtaXR0ZWQoKiwgaG9zdF9jbG9zZWQ6IGJvb2wsIG1hbnVhbF9jbG9zZWQ6IGJvb2ws'
+        'CiAgICAgICAgICAgICAgICAgICBhY3RpdmF0aW9uX2NvbXBsZXRlOiBib29sLCBtYW5pZmVzdDogc3RyLCBlZGdl'
+        'X2luc3RhbmNlOiBzdHIsCiAgICAgICAgICAgICAgICAgICBjdXJyZW50X3N0YXJ0OiBzdHIsIHByb29mOiBPcHRp'
+        'b25hbFtSZWFkaW5lc3NQcm9vZl0pIC0+IGJvb2w6CiAgICAiIiJDb25zZXJ2YXRpdmUgcHVyZSBnYXRlIGRlY2lz'
+        'aW9uIHVuZGVyIGFscmVhZHkgdmVyaWZpZWQgaG9zdCBhdXRob3JpdHkuCgogICAgVW5rbm93biwgcGFydGlhbCBv'
+        'ciBzdGFsZSBldmlkZW5jZSBjYW5ub3QgZ3JhbnQgcmVhZGluZXNzLiBBY3R1YWwgbGlmZWN5Y2xlCiAgICBjb2Rl'
+        'IG11c3QgYWNxdWlyZSBleGlzdGluZyBvcGVyYXRpb24gbG9ja3MsIGluZGVwZW5kZW50bHkgYmluZCBzaWduYXR1'
+        'cmUsCiAgICBqb3VybmFsLCBlZGdlIHByb2Nlc3Mvc3RhcnQgbm9uY2UsIHNtb2tlIHByb29mIGFuZCBhdG9taWMg'
+        'Z2F0ZSBtdXRhdGlvbi4gVGhpcwogICAgcHJlZGljYXRlIGlzIG5vdCBpdHNlbGYgYXV0aGVudGljYXRpb24gb3Ig'
+        'YXV0aG9yaXR5IHRvIHdyaXRlIFJFQURZLgogICAgIiIiCiAgICBpZiAoaG9zdF9jbG9zZWQgaXMgbm90IEZhbHNl'
+        'IG9yIG1hbnVhbF9jbG9zZWQgaXMgbm90IEZhbHNlCiAgICAgICAgICAgIG9yIGFjdGl2YXRpb25fY29tcGxldGUg'
+        'aXMgbm90IFRydWUgb3IgdHlwZShwcm9vZikgaXMgbm90IFJlYWRpbmVzc1Byb29mKToKICAgICAgICByZXR1cm4g'
+        'RmFsc2UKICAgIGlmIG5vdCBhbGwodHlwZSh2YWx1ZSkgaXMgc3RyIGFuZCBwYXR0ZXJuLmZ1bGxtYXRjaCh2YWx1'
+        'ZSkgZm9yIHZhbHVlLCBwYXR0ZXJuIGluICgKICAgICAgICAobWFuaWZlc3QsIEhFWDY0KSwgKGVkZ2VfaW5zdGFu'
+        'Y2UsIEhFWDY0KSwgKGN1cnJlbnRfc3RhcnQsIEhFWDMyKSwKICAgICkpOgogICAgICAgIHJldHVybiBGYWxzZQog'
+        'ICAgcmV0dXJuIChwcm9vZi5wcml2YXRlX3Ntb2tlX29rIGlzIFRydWUgYW5kIHR5cGUocHJvb2YubWFuaWZlc3Qp'
+        'IGlzIHN0cgogICAgICAgICAgICBhbmQgdHlwZShwcm9vZi5lZGdlX2luc3RhbmNlKSBpcyBzdHIgYW5kIHR5cGUo'
+        'cHJvb2Yuc3RhcnQpIGlzIHN0cgogICAgICAgICAgICBhbmQgcHJvb2YubWFuaWZlc3QgPT0gbWFuaWZlc3QgYW5k'
+        'IHByb29mLmVkZ2VfaW5zdGFuY2UgPT0gZWRnZV9pbnN0YW5jZQogICAgICAgICAgICBhbmQgcHJvb2Yuc3RhcnQg'
+        'PT0gY3VycmVudF9zdGFydCkK'
+    ),
+    'deploy/site-edge/maintenance.html': (
+        'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9InJ1Ij4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0idXRmLTgiPgog'
+        'IDxtZXRhIG5hbWU9InZpZXdwb3J0IiBjb250ZW50PSJ3aWR0aD1kZXZpY2Utd2lkdGgsIGluaXRpYWwtc2NhbGU9'
+        'MSI+CiAgPG1ldGEgbmFtZT0icm9ib3RzIiBjb250ZW50PSJub2luZGV4LCBub2ZvbGxvdyI+CiAgPHRpdGxlPkhv'
+        'bWVDbG91ZCDigJQg0L7QsdGB0LvRg9C20LjQstCw0L3QuNC1PC90aXRsZT4KICA8c3R5bGU+CiAgICA6cm9vdCB7'
+        'IGNvbG9yLXNjaGVtZTogZGFyazsgZm9udC1mYW1pbHk6IE1hbnJvcGUsIHVpLXNhbnMtc2VyaWYsIHN5c3RlbS11'
+        'aSwgc2Fucy1zZXJpZjsgY29sb3I6ICNmMWYwZTk7IGJhY2tncm91bmQ6ICMxNjE3MTU7IH0KICAgICosICo6OmJl'
+        'Zm9yZSwgKjo6YWZ0ZXIgeyBib3gtc2l6aW5nOiBib3JkZXItYm94OyB9CiAgICBib2R5IHsgbWluLWhlaWdodDog'
+        'MTAwdmg7IGRpc3BsYXk6IGdyaWQ7IHBsYWNlLWl0ZW1zOiBjZW50ZXI7IG1hcmdpbjogMDsgcGFkZGluZzogMjRw'
+        'eDsgfQogICAgbWFpbiB7IHdpZHRoOiBtaW4oMTAwJSwgNDQwcHgpOyBiYWNrZ3JvdW5kOiAjMjAyMTFlOyBib3Jk'
+        'ZXI6IDFweCBzb2xpZCAjMzYzODJmOyBib3JkZXItcmFkaXVzOiAyNHB4OyBwYWRkaW5nOiBjbGFtcCgyNHB4LCA3'
+        'dncsIDQwcHgpOyB9CiAgICAuYnJhbmQgeyBkaXNwbGF5OiBmbGV4OyBhbGlnbi1pdGVtczogY2VudGVyOyBnYXA6'
+        'IDEycHg7IGNvbG9yOiAjOWZiZTYzOyBmb250LXdlaWdodDogNjUwOyBsZXR0ZXItc3BhY2luZzogLS4wMjVlbTsg'
+        'fQogICAgLm1hcmsgeyB3aWR0aDogMzZweDsgaGVpZ2h0OiAzNnB4OyBkaXNwbGF5OiBncmlkOyBwbGFjZS1pdGVt'
+        'czogY2VudGVyOyB9CiAgICAuc3RhdHVzIHsgZGlzcGxheTogaW5saW5lLWZsZXg7IGdhcDogOHB4OyBhbGlnbi1p'
+        'dGVtczogY2VudGVyOyBjb2xvcjogI2U4YzM4OTsgZm9udC1zaXplOiAxM3B4OyBtYXJnaW4tdG9wOiA0MHB4OyB9'
+        'CiAgICAuZG90IHsgd2lkdGg6IDhweDsgaGVpZ2h0OiA4cHg7IGJvcmRlci1yYWRpdXM6IDEwMCU7IGJhY2tncm91'
+        'bmQ6IGN1cnJlbnRDb2xvcjsgfQogICAgaDEgeyBmb250LXNpemU6IGNsYW1wKDI1cHgsIDZ2dywgMzJweCk7IGxp'
+        'bmUtaGVpZ2h0OiAxLjE1OyBsZXR0ZXItc3BhY2luZzogLS4wMzVlbTsgbWFyZ2luOiAxMnB4IDA7IGZvbnQtd2Vp'
+        'Z2h0OiA2NTA7IH0KICAgIHAgeyBjb2xvcjogI2MxYzFiNTsgbWFyZ2luOiAwIDAgMjRweDsgbGluZS1oZWlnaHQ6'
+        'IDEuNjsgZm9udC1zaXplOiAxNHB4OyB9CiAgICAuYWRtaW4tbGluayB7IGRpc3BsYXk6IGlubGluZS1mbGV4OyBh'
+        'bGlnbi1pdGVtczogY2VudGVyOyBtaW4taGVpZ2h0OiA0NHB4OyBtYXJnaW4tdG9wOiA0cHg7IGNvbG9yOiAjOWZi'
+        'ZTYzOyB0ZXh0LXVuZGVybGluZS1vZmZzZXQ6IDNweDsgZm9udC1zaXplOiAxM3B4OyB9CiAgICAuYWRtaW4tbGlu'
+        'azpmb2N1cy12aXNpYmxlIHsgb3V0bGluZTogMnB4IHNvbGlkICM5ZmJlNjM7IG91dGxpbmUtb2Zmc2V0OiAzcHg7'
+        'IH0KICAgIC5oZWxwIHsgcGFkZGluZy10b3A6IDIwcHg7IGJvcmRlci10b3A6IDFweCBzb2xpZCAjMzYzODJmOyBt'
+        'YXJnaW4tYm90dG9tOiAwOyBjb2xvcjogI2EzYTU5ODsgZm9udC1zaXplOiAxM3B4OyB9CiAgPC9zdHlsZT4KPC9o'
+        'ZWFkPgo8Ym9keT4KICA8bWFpbj4KICAgIDxkaXYgY2xhc3M9ImJyYW5kIj48ZGl2IGNsYXNzPSJtYXJrIiBhcmlh'
+        'LWhpZGRlbj0idHJ1ZSI+PHN2ZyB3aWR0aD0iMzYiIGhlaWdodD0iMzYiIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJl'
+        'Y3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzlmYmU2MyIvPjxwYXRoIGZpbGw9IiMxNzIw'
+        'MGQiIGQ9Ik0xNi4yNSAxMGE0LjUgNC41IDAgMCAxIDAgOUg5YTcgNyAwIDEgMSA2LjcxLTl6Ii8+PC9zdmc+PC9k'
+        'aXY+SG9tZUNsb3VkPC9kaXY+CiAgICA8ZGl2IGNsYXNzPSJzdGF0dXMiPjxzcGFuIGNsYXNzPSJkb3QiIGFyaWEt'
+        'aGlkZGVuPSJ0cnVlIj48L3NwYW4+0JLRgNC10LzQtdC90L3QviDQvdC10LTQvtGB0YLRg9C/0LXQvTwvZGl2Pgog'
+        'ICAgPGgxPtCh0LXRgNCy0LjRgSDQvdCwINC+0LHRgdC70YPQttC40LLQsNC90LjQuDwvaDE+CiAgICA8cD7QnNGL'
+        'INCy0YDQtdC80LXQvdC90L4g0L/RgNC40L7RgdGC0LDQvdC+0LLQuNC70Lgg0LTQvtGB0YLRg9C/INC6IEhvbWVD'
+        'bG91ZC4g0JrQsNC6INGC0L7Qu9GM0LrQviDQvtCx0YHQu9GD0LbQuNCy0LDQvdC40LUg0LfQsNCy0LXRgNGI0LjR'
+        'gtGB0Y8sINGB0LXRgNCy0LjRgSDRgdC90L7QstCwINCx0YPQtNC10YIg0LTQvtGB0YLRg9C/0LXQvS48L3A+CiAg'
+        'ICA8cCBjbGFzcz0iaGVscCI+0J/QvtC/0YDQvtCx0YPQudGC0LUg0L7QsdC90L7QstC40YLRjCDRjdGC0YMg0YHR'
+        'gtGA0LDQvdC40YbRgyDRh9C10YDQtdC3INC80LjQvdGD0YLRgy48L3A+CiAgICA8YSBjbGFzcz0iYWRtaW4tbGlu'
+        'ayIgaHJlZj0iL21haW50ZW5hbmNlLWFkbWluIj7QkNC00LzQuNC90LjRgdGC0YDQsNGC0L7RgDog0YPQv9GA0LDQ'
+        'stC70LXQvdC40LUg0YDRg9GH0L3Ri9C8INGA0LXQttC40LzQvtC8PC9hPgogIDwvbWFpbj4KPC9ib2R5Pgo8L2h0'
+        'bWw+Cg=='
+    ),
+    'deploy/site-edge/maintenance.json': (
+        'eyJjb2RlIjoiU0lURV9NQUlOVEVOQU5DRSIsIm1lc3NhZ2UiOiJTZXJ2aWNlIHRlbXBvcmFyaWx5IHVuYXZhaWxh'
+        'YmxlIn0K'
+    ),
+    'deploy/site-edge/maintenance-admin.html': (
+        'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9InJ1Ij4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0idXRmLTgiPgog'
+        'IDxtZXRhIG5hbWU9InZpZXdwb3J0IiBjb250ZW50PSJ3aWR0aD1kZXZpY2Utd2lkdGgsIGluaXRpYWwtc2NhbGU9'
+        'MSI+CiAgPG1ldGEgbmFtZT0icm9ib3RzIiBjb250ZW50PSJub2luZGV4LCBub2ZvbGxvdyI+CiAgPG1ldGEgbmFt'
+        'ZT0icmVmZXJyZXIiIGNvbnRlbnQ9Im5vLXJlZmVycmVyIj4KICA8dGl0bGU+SG9tZUNsb3VkIOKAlCDQt9Cw0LLQ'
+        'tdGA0YjQtdC90LjQtSDQvtCx0YHQu9GD0LbQuNCy0LDQvdC40Y88L3RpdGxlPgogIDxzdHlsZT4KICAgIDpyb290'
+        'IHsKICAgICAgY29sb3Itc2NoZW1lOiBkYXJrOwogICAgICBmb250LWZhbWlseTogTWFucm9wZSwgdWktc2Fucy1z'
+        'ZXJpZiwgc3lzdGVtLXVpLCBzYW5zLXNlcmlmOwogICAgICBjb2xvcjogI2YxZjBlOTsKICAgICAgYmFja2dyb3Vu'
+        'ZDogIzE2MTcxNTsKICAgIH0KICAgICosICo6OmJlZm9yZSwgKjo6YWZ0ZXIgeyBib3gtc2l6aW5nOiBib3JkZXIt'
+        'Ym94OyB9CiAgICBib2R5IHsgbWluLWhlaWdodDogMTAwdmg7IGRpc3BsYXk6IGdyaWQ7IHBsYWNlLWl0ZW1zOiBj'
+        'ZW50ZXI7IG1hcmdpbjogMDsgcGFkZGluZzogMjRweDsgfQogICAgbWFpbiB7CiAgICAgIHdpZHRoOiBtaW4oMTAw'
+        'JSwgNDQwcHgpOwogICAgICBiYWNrZ3JvdW5kOiAjMjAyMTFlOwogICAgICBib3JkZXI6IDFweCBzb2xpZCAjMzYz'
+        'ODJmOwogICAgICBib3JkZXItcmFkaXVzOiAyNHB4OwogICAgICBwYWRkaW5nOiBjbGFtcCgyNHB4LCA3dncsIDQw'
+        'cHgpOwogICAgfQogICAgLmJyYW5kIHsgZGlzcGxheTogZmxleDsgYWxpZ24taXRlbXM6IGNlbnRlcjsgZ2FwOiAx'
+        'MnB4OyBjb2xvcjogIzlmYmU2MzsgZm9udC13ZWlnaHQ6IDY1MDsgbGV0dGVyLXNwYWNpbmc6IC0uMDI1ZW07IH0K'
+        'ICAgIC5tYXJrIHsgd2lkdGg6IDM2cHg7IGhlaWdodDogMzZweDsgZGlzcGxheTogZ3JpZDsgcGxhY2UtaXRlbXM6'
+        'IGNlbnRlcjsgZmxleDogbm9uZTsgfQogICAgLnN0YXR1cyB7IGRpc3BsYXk6IGZsZXg7IGdhcDogOHB4OyBhbGln'
+        'bi1pdGVtczogY2VudGVyOyBjb2xvcjogI2U4YzM4OTsgZm9udC1zaXplOiAxM3B4OyBtYXJnaW4tdG9wOiAzMnB4'
+        'OyB9CiAgICAuZG90IHsgd2lkdGg6IDhweDsgaGVpZ2h0OiA4cHg7IGJvcmRlci1yYWRpdXM6IDEwMCU7IGJhY2tn'
+        'cm91bmQ6IGN1cnJlbnRDb2xvcjsgZmxleDogbm9uZTsgfQogICAgaDEgeyBmb250LXNpemU6IGNsYW1wKDI1cHgs'
+        'IDZ2dywgMzJweCk7IGxpbmUtaGVpZ2h0OiAxLjE1OyBsZXR0ZXItc3BhY2luZzogLS4wMzVlbTsgbWFyZ2luOiAx'
+        'MnB4IDA7IGZvbnQtd2VpZ2h0OiA2NTA7IH0KICAgIHAgeyBjb2xvcjogI2MxYzFiNTsgbWFyZ2luOiAwIDAgMjRw'
+        'eDsgbGluZS1oZWlnaHQ6IDEuNjsgZm9udC1zaXplOiAxNHB4OyB9CiAgICBmaWVsZHNldCB7IGRpc3BsYXk6IGdy'
+        'aWQ7IGdhcDogMTZweDsgYm9yZGVyOiAwOyBwYWRkaW5nOiAwOyBtYXJnaW46IDA7IG1pbi13aWR0aDogMDsgfQog'
+        'ICAgbGFiZWwgeyBkaXNwbGF5OiBibG9jazsgbWFyZ2luLWJvdHRvbTogNnB4OyBmb250LXNpemU6IDEzcHg7IGZv'
+        'bnQtd2VpZ2h0OiA2MDA7IH0KICAgIGlucHV0LCBidXR0b24geyBmb250OiBpbmhlcml0OyB3aWR0aDogMTAwJTsg'
+        'bWluLWhlaWdodDogNDRweDsgYm9yZGVyLXJhZGl1czogOHB4OyB9CiAgICBpbnB1dCB7IGJhY2tncm91bmQ6ICMx'
+        'NjE3MTU7IGNvbG9yOiAjZjFmMGU5OyBib3JkZXI6IDFweCBzb2xpZCAjNzg3YzY3OyBwYWRkaW5nOiAxMHB4IDEy'
+        'cHg7IH0KICAgIGJ1dHRvbiB7IGJvcmRlcjogMXB4IHNvbGlkICM5ZmJlNjM7IGJhY2tncm91bmQ6ICM5ZmJlNjM7'
+        'IGNvbG9yOiAjMTcyMDBkOyBmb250LXdlaWdodDogNzAwOyBwYWRkaW5nOiAxMHB4IDEycHg7IGN1cnNvcjogcG9p'
+        'bnRlcjsgfQogICAgYnV0dG9uOmhvdmVyOm5vdCg6ZGlzYWJsZWQpIHsgYmFja2dyb3VuZDogI2IwY2M3ZDsgYm9y'
+        'ZGVyLWNvbG9yOiAjYjBjYzdkOyB9CiAgICBmaWVsZHNldDpkaXNhYmxlZCBpbnB1dCB7IG9wYWNpdHk6IC43OyB9'
+        'CiAgICBidXR0b246ZGlzYWJsZWQgeyBvcGFjaXR5OiAuNzsgY3Vyc29yOiB3YWl0OyB9CiAgICA6Zm9jdXMtdmlz'
+        'aWJsZSB7IG91dGxpbmU6IDJweCBzb2xpZCAjOWZiZTYzOyBvdXRsaW5lLW9mZnNldDogM3B4OyB9CiAgICAuZmVl'
+        'ZGJhY2sgeyBtaW4taGVpZ2h0OiA0NHB4OyBtYXJnaW46IDE2cHggMDsgZm9udC1zaXplOiAxM3B4OyBjb2xvcjog'
+        'I2EzYTU5ODsgfQogICAgLmZlZWRiYWNrW2RhdGEtc3RhdGU9ImVycm9yIl0geyBjb2xvcjogI2U4YzM4OTsgfQog'
+        'ICAgLmZlZWRiYWNrW2RhdGEtc3RhdGU9ImRvbmUiXSB7IGNvbG9yOiAjOWZiZTYzOyB9CiAgICAuaGVscCB7IHBh'
+        'ZGRpbmctdG9wOiAxNnB4OyBib3JkZXItdG9wOiAxcHggc29saWQgIzM2MzgyZjsgbWFyZ2luLWJvdHRvbTogMDsg'
+        'Y29sb3I6ICNhM2E1OTg7IGZvbnQtc2l6ZTogMTNweDsgfQogICAgYSB7IGNvbG9yOiAjOWZiZTYzOyB0ZXh0LXVu'
+        'ZGVybGluZS1vZmZzZXQ6IDNweDsgfQogICAgQG1lZGlhIChtYXgtd2lkdGg6IDM2MHB4KSB7CiAgICAgIGJvZHkg'
+        'eyBwYWRkaW5nOiAxNnB4OyB9CiAgICAgIG1haW4geyBwYWRkaW5nOiAyMHB4OyB9CiAgICB9CiAgPC9zdHlsZT4K'
+        'PC9oZWFkPgo8Ym9keT4KICA8bWFpbj4KICAgIDxkaXYgY2xhc3M9ImJyYW5kIj48ZGl2IGNsYXNzPSJtYXJrIiBh'
+        'cmlhLWhpZGRlbj0idHJ1ZSI+PHN2ZyB3aWR0aD0iMzYiIGhlaWdodD0iMzYiIHZpZXdCb3g9IjAgMCAyNCAyNCI+'
+        'PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzlmYmU2MyIvPjxwYXRoIGZpbGw9IiMx'
+        'NzIwMGQiIGQ9Ik0xNi4yNSAxMGE0LjUgNC41IDAgMCAxIDAgOUg5YTcgNyAwIDEgMSA2LjcxLTl6Ii8+PC9zdmc+'
+        'PC9kaXY+SG9tZUNsb3VkPC9kaXY+CiAgICA8ZGl2IGNsYXNzPSJzdGF0dXMiPjxzcGFuIGNsYXNzPSJkb3QiIGFy'
+        'aWEtaGlkZGVuPSJ0cnVlIj48L3NwYW4+0KDRg9GH0L3QvtC1INC+0LHRgdC70YPQttC40LLQsNC90LjQtSDCtyDQ'
+        'kNC00LzQuNC90LjRgdGC0YDQsNGC0L7RgDwvZGl2PgogICAgPGgxPtCS0LXRgNC90YPRgtGMINC00L7RgdGC0YPQ'
+        'vzwvaDE+CiAgICA8cCBpZD0iZGVzY3JpcHRpb24iPtCS0L7QudC00LjRgtC1INC/0L7QtCDRg9GH0ZHRgtC90L7Q'
+        'uSDQt9Cw0L/QuNGB0YzRjiDQsNC00LzQuNC90LjRgdGC0YDQsNGC0L7RgNCwLCDRh9GC0L7QsdGLINC30LDQstC1'
+        '0YDRiNC40YLRjCDRgNGD0YfQvdC+0LUg0L7QsdGB0LvRg9C20LjQstCw0L3QuNC1INC4INGB0L3QvtCy0LAg0L7R'
+        'gtC60YDRi9GC0Ywg0LTQvtGB0YLRg9C/INC6IEhvbWVDbG91ZC48L3A+CiAgICA8Zm9ybSBtZXRob2Q9InBvc3Qi'
+        'IGFjdGlvbj0iL21haW50ZW5hbmNlLWFkbWluIiBhcmlhLWRlc2NyaWJlZGJ5PSJkZXNjcmlwdGlvbiI+CiAgICAg'
+        'IDxmaWVsZHNldCBpZD0iZmllbGRzIiBkaXNhYmxlZD4KICAgICAgICA8ZGl2PgogICAgICAgICAgPGxhYmVsIGZv'
+        'cj0iZW1haWwiPtCt0LvQtdC60YLRgNC+0L3QvdCw0Y8g0L/QvtGH0YLQsDwvbGFiZWw+CiAgICAgICAgICA8aW5w'
+        'dXQgaWQ9ImVtYWlsIiBuYW1lPSJlbWFpbCIgdHlwZT0iZW1haWwiIGF1dG9jb21wbGV0ZT0idXNlcm5hbWUiIGF1'
+        'dG9jYXBpdGFsaXplPSJub25lIiBzcGVsbGNoZWNrPSJmYWxzZSIgbWF4bGVuZ3RoPSIyNTUiIHJlcXVpcmVkPgog'
+        'ICAgICAgIDwvZGl2PgogICAgICAgIDxkaXY+CiAgICAgICAgICA8bGFiZWwgZm9yPSJwYXNzd29yZCI+0J/QsNGA'
+        '0L7Qu9GMPC9sYWJlbD4KICAgICAgICAgIDxpbnB1dCBpZD0icGFzc3dvcmQiIG5hbWU9InBhc3N3b3JkIiB0eXBl'
+        'PSJwYXNzd29yZCIgYXV0b2NvbXBsZXRlPSJjdXJyZW50LXBhc3N3b3JkIiByZXF1aXJlZD4KICAgICAgICA8L2Rp'
+        'dj4KICAgICAgICA8YnV0dG9uIHR5cGU9InN1Ym1pdCI+0JfQsNCy0LXRgNGI0LjRgtGMINGA0YPRh9C90L7QtSDQ'
+        'vtCx0YHQu9GD0LbQuNCy0LDQvdC40LU8L2J1dHRvbj4KICAgICAgPC9maWVsZHNldD4KICAgIDwvZm9ybT4KICAg'
+        'IDxwIGlkPSJmZWVkYmFjayIgY2xhc3M9ImZlZWRiYWNrIiByb2xlPSJzdGF0dXMiIGFyaWEtbGl2ZT0icG9saXRl'
+        'IiBhcmlhLWF0b21pYz0idHJ1ZSI+0JTQu9GPINC30LDQstC10YDRiNC10L3QuNGPINC90YPQttC90Ysg0L/RgNCw'
+        '0LLQsCDQsNC00LzQuNC90LjRgdGC0YDQsNGC0L7RgNCwLjwvcD4KICAgIDxub3NjcmlwdD48cD7QlNC70Y8g0YPQ'
+        'v9GA0LDQstC70LXQvdC40Y8g0L7QsdGB0LvRg9C20LjQstCw0L3QuNC10Lwg0YLRgNC10LHRg9C10YLRgdGPIEph'
+        'dmFTY3JpcHQuPC9wPjwvbm9zY3JpcHQ+CiAgICA8cCBjbGFzcz0iaGVscCI+0JDQstGC0L7QvNCw0YLQuNGH0LXR'
+        'gdC60L7QtSDQvtCx0YHQu9GD0LbQuNCy0LDQvdC40LUg0LfQsNCy0LXRgNGI0LDQtdGCINGB0LDQvCDRgdC10YDQ'
+        'stC10YAuIDxhIGhyZWY9Ii8iPtCd0LDQt9Cw0LQg0LogSG9tZUNsb3VkPC9hPjwvcD4KICA8L21haW4+CiAgPHNj'
+        'cmlwdD4KICAgICgoKSA9PiB7CiAgICAgICd1c2Ugc3RyaWN0JzsKICAgICAgY29uc3QgZm9ybSA9IGRvY3VtZW50'
+        'LnF1ZXJ5U2VsZWN0b3IoJ2Zvcm0nKTsKICAgICAgY29uc3QgZmllbGRzID0gZG9jdW1lbnQuZ2V0RWxlbWVudEJ5'
+        'SWQoJ2ZpZWxkcycpOwogICAgICBjb25zdCBlbWFpbCA9IGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdlbWFpbCcp'
+        'OwogICAgICBjb25zdCBwYXNzd29yZCA9IGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdwYXNzd29yZCcpOwogICAg'
+        'ICBjb25zdCBmZWVkYmFjayA9IGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdmZWVkYmFjaycpOwogICAgICBsZXQg'
+        'YnVzeSA9IGZhbHNlOwoKICAgICAgZnVuY3Rpb24gc3RhdHVzKG1lc3NhZ2UsIHN0YXRlKSB7CiAgICAgICAgZmVl'
+        'ZGJhY2sudGV4dENvbnRlbnQgPSBtZXNzYWdlOwogICAgICAgIGZlZWRiYWNrLmRhdGFzZXQuc3RhdGUgPSBzdGF0'
+        'ZTsKICAgICAgfQoKICAgICAgZnVuY3Rpb24gZmFpbHVyZShzdGF0dXNDb2RlKSB7CiAgICAgICAgaWYgKHN0YXR1'
+        'c0NvZGUgPT09IDQwMSB8fCBzdGF0dXNDb2RlID09PSA0MDMpIHsKICAgICAgICAgIHJldHVybiAn0J3QtSDRg9C0'
+        '0LDQu9C+0YHRjCDQv9C+0LTRgtCy0LXRgNC00LjRgtGMINC/0YDQsNCy0LAg0LDQtNC80LjQvdC40YHRgtGA0LDR'
+        'gtC+0YDQsC4g0J/RgNC+0LLQtdGA0YzRgtC1INGD0YfRkdGC0L3Ri9C1INC00LDQvdC90YvQtS4nOwogICAgICAg'
+        'IH0KICAgICAgICBpZiAoc3RhdHVzQ29kZSA9PT0gNDA5KSB7CiAgICAgICAgICByZXR1cm4gJ9Ch0LXRgNCy0LXR'
+        'gCDQstGL0L/QvtC70L3Rj9C10YIg0LTRgNGD0LPRg9GOINC+0L/QtdGA0LDRhtC40Y4uINCf0L7Qv9GA0L7QsdGD'
+        '0LnRgtC1INC10YnRkSDRgNCw0Lcg0YfQtdGA0LXQtyDQvNC40L3Rg9GC0YMuJzsKICAgICAgICB9CiAgICAgICAg'
+        'aWYgKHN0YXR1c0NvZGUgPT09IDUwMyB8fCBzdGF0dXNDb2RlID09PSA1MDIgfHwgc3RhdHVzQ29kZSA9PT0gNTA0'
+        'KSB7CiAgICAgICAgICByZXR1cm4gJ9Cj0L/RgNCw0LLQu9C10L3QuNC1INCy0YDQtdC80LXQvdC90L4g0L3QtdC0'
+        '0L7RgdGC0YPQv9C90L4uINCU0L7QttC00LjRgtC10YHRjCDQt9Cw0LLQtdGA0YjQtdC90LjRjyDQsNCy0YLQvtC8'
+        '0LDRgtC40YfQtdGB0LrQvtCz0L4g0L7QsdGB0LvRg9C20LjQstCw0L3QuNGPLic7CiAgICAgICAgfQogICAgICAg'
+        'IGlmIChzdGF0dXNDb2RlID09PSAnbmV0d29yaycpIHsKICAgICAgICAgIHJldHVybiAn0J3QtdGCINGB0LLRj9C3'
+        '0Lgg0YEg0YHQtdGA0LLQtdGA0L7QvC4g0J/RgNC+0LLQtdGA0YzRgtC1INGB0L7QtdC00LjQvdC10L3QuNC1INC4'
+        'INC/0L7Qv9GA0L7QsdGD0LnRgtC1INC10YnRkSDRgNCw0LcuJzsKICAgICAgICB9CiAgICAgICAgcmV0dXJuICfQ'
+        'ndC1INGD0LTQsNC70L7RgdGMINC/0L7QtNGC0LLQtdGA0LTQuNGC0Ywg0LfQsNCy0LXRgNGI0LXQvdC40LUg0L7Q'
+        'sdGB0LvRg9C20LjQstCw0L3QuNGPLiDQn9C+0L/RgNC+0LHRg9C50YLQtSDQtdGJ0ZEg0YDQsNC3Lic7CiAgICAg'
+        'IH0KCiAgICAgIGFzeW5jIGZ1bmN0aW9uIHJlcXVlc3QodXJsLCBtZXRob2QsIGJvZHksIHRva2VuLCB0aW1lb3V0'
+        'KSB7CiAgICAgICAgY29uc3QgY29udHJvbGxlciA9IG5ldyBBYm9ydENvbnRyb2xsZXIoKTsKICAgICAgICBjb25z'
+        'dCB0aW1lciA9IHNldFRpbWVvdXQoKCkgPT4gY29udHJvbGxlci5hYm9ydCgpLCB0aW1lb3V0KTsKICAgICAgICB0'
+        'cnkgewogICAgICAgICAgY29uc3QgaGVhZGVycyA9IHsgJ0NvbnRlbnQtVHlwZSc6ICdhcHBsaWNhdGlvbi9qc29u'
+        'JywgJ0FjY2VwdCc6ICdhcHBsaWNhdGlvbi9qc29uJyB9OwogICAgICAgICAgaWYgKHRva2VuKSBoZWFkZXJzLkF1'
+        'dGhvcml6YXRpb24gPSAnQmVhcmVyICcgKyB0b2tlbjsKICAgICAgICAgIGxldCByZXNwb25zZTsKICAgICAgICAg'
+        'IHRyeSB7CiAgICAgICAgICAgIHJlc3BvbnNlID0gYXdhaXQgZmV0Y2godXJsLCB7CiAgICAgICAgICAgICAgbWV0'
+        'aG9kLCBoZWFkZXJzLCBib2R5OiBKU09OLnN0cmluZ2lmeShib2R5KSwgbW9kZTogJ3NhbWUtb3JpZ2luJywKICAg'
+        'ICAgICAgICAgICBjcmVkZW50aWFsczogJ29taXQnLCBjYWNoZTogJ25vLXN0b3JlJywgcmVkaXJlY3Q6ICdlcnJv'
+        'cicsCiAgICAgICAgICAgICAgcmVmZXJyZXJQb2xpY3k6ICduby1yZWZlcnJlcicsIHNpZ25hbDogY29udHJvbGxl'
+        'ci5zaWduYWwKICAgICAgICAgICAgfSk7CiAgICAgICAgICB9IGNhdGNoIHsKICAgICAgICAgICAgdGhyb3cgeyBz'
+        'dGF0dXM6ICduZXR3b3JrJyB9OwogICAgICAgICAgfQogICAgICAgICAgaWYgKCFyZXNwb25zZS5vaykgdGhyb3cg'
+        'eyBzdGF0dXM6IHJlc3BvbnNlLnN0YXR1cyB9OwogICAgICAgICAgbGV0IHZhbHVlOwogICAgICAgICAgdHJ5IHsK'
+        'ICAgICAgICAgICAgdmFsdWUgPSBhd2FpdCByZXNwb25zZS5qc29uKCk7CiAgICAgICAgICB9IGNhdGNoIHsKICAg'
+        'ICAgICAgICAgdGhyb3cgeyBzdGF0dXM6ICdyZXNwb25zZScgfTsKICAgICAgICAgIH0KICAgICAgICAgIGlmICgh'
+        'dmFsdWUgfHwgdmFsdWUuc3VjY2VzcyAhPT0gdHJ1ZSB8fCAhdmFsdWUuZGF0YSB8fAogICAgICAgICAgICAgIHR5'
+        'cGVvZiB2YWx1ZS5kYXRhICE9PSAnb2JqZWN0JyB8fCBBcnJheS5pc0FycmF5KHZhbHVlLmRhdGEpKSB7CiAgICAg'
+        'ICAgICAgIHRocm93IHsgc3RhdHVzOiAncmVzcG9uc2UnIH07CiAgICAgICAgICB9CiAgICAgICAgICByZXR1cm4g'
+        'dmFsdWUuZGF0YTsKICAgICAgICB9IGZpbmFsbHkgewogICAgICAgICAgY2xlYXJUaW1lb3V0KHRpbWVyKTsKICAg'
+        'ICAgICB9CiAgICAgIH0KCiAgICAgIGNvbnN0IHNhZmVUb2tlbiA9IHZhbHVlID0+IHR5cGVvZiB2YWx1ZSA9PT0g'
+        'J3N0cmluZycgJiYKICAgICAgICB2YWx1ZS5sZW5ndGggPiAwICYmIHZhbHVlLmxlbmd0aCA8PSAxMDI0ICYmIC9e'
+        'W0EtWmEtejAtOS5ffi1dKyQvLnRlc3QodmFsdWUpOwoKICAgICAgZm9ybS5hZGRFdmVudExpc3RlbmVyKCdzdWJt'
+        'aXQnLCBhc3luYyBldmVudCA9PiB7CiAgICAgICAgZXZlbnQucHJldmVudERlZmF1bHQoKTsKICAgICAgICBpZiAo'
+        'YnVzeSkgcmV0dXJuOwogICAgICAgIGJ1c3kgPSB0cnVlOwogICAgICAgIGZpZWxkcy5kaXNhYmxlZCA9IHRydWU7'
+        'CiAgICAgICAgZm9ybS5zZXRBdHRyaWJ1dGUoJ2FyaWEtYnVzeScsICd0cnVlJyk7CiAgICAgICAgbGV0IGxvZ2lu'
+        'ID0geyBlbWFpbDogZW1haWwudmFsdWUudHJpbSgpLCBwYXNzd29yZDogcGFzc3dvcmQudmFsdWUgfTsKICAgICAg'
+        'ICBwYXNzd29yZC52YWx1ZSA9ICcnOwogICAgICAgIGxldCBzZXNzaW9uID0gbnVsbCwgcmVzdG9yZWQgPSBmYWxz'
+        'ZSwgcHJvYmxlbSA9ICdyZXNwb25zZSc7CgogICAgICAgIHRyeSB7CiAgICAgICAgICBzdGF0dXMoJ9Cf0YDQvtCy'
+        '0LXRgNGP0LXQvCDRg9GH0ZHRgtC90YPRjiDQt9Cw0L/QuNGB0YzigKYnLCAncGVuZGluZycpOwogICAgICAgICAg'
+        'Y29uc3QgYXV0aCA9IGF3YWl0IHJlcXVlc3QoJy9hcGkvdjEvYXV0aC9sb2dpbicsICdQT1NUJywgbG9naW4sIG51'
+        'bGwsIDE1MDAwKTsKICAgICAgICAgIGxvZ2luID0gbnVsbDsKICAgICAgICAgIGlmICghc2FmZVRva2VuKGF1dGgu'
+        'YWNjZXNzVG9rZW4pIHx8ICFzYWZlVG9rZW4oYXV0aC5yZWZyZXNoVG9rZW4pKSB7CiAgICAgICAgICAgIHRocm93'
+        'IHsgc3RhdHVzOiAncmVzcG9uc2UnIH07CiAgICAgICAgICB9CiAgICAgICAgICBzZXNzaW9uID0geyBhY2Nlc3NU'
+        'b2tlbjogYXV0aC5hY2Nlc3NUb2tlbiwgcmVmcmVzaFRva2VuOiBhdXRoLnJlZnJlc2hUb2tlbiB9OwogICAgICAg'
+        'ICAgc3RhdHVzKCfQl9Cw0LLQtdGA0YjQsNC10Lwg0YDRg9GH0L3QvtC1INC+0LHRgdC70YPQttC40LLQsNC90LjQ'
+        'teKApicsICdwZW5kaW5nJyk7CiAgICAgICAgICBjb25zdCByZXN1bHQgPSBhd2FpdCByZXF1ZXN0KCcvYXBpL3Yx'
+        'L2FkbWluL3NpdGUtbWFpbnRlbmFuY2UnLCAnUFVUJywKICAgICAgICAgICAgeyBjbG9zZWQ6IGZhbHNlIH0sIHNl'
+        'c3Npb24uYWNjZXNzVG9rZW4sIDMwMDAwKTsKICAgICAgICAgIGlmIChyZXN1bHQuY2xvc2VkICE9PSBmYWxzZSkg'
+        'dGhyb3cgeyBzdGF0dXM6ICdyZXNwb25zZScgfTsKICAgICAgICAgIHJlc3RvcmVkID0gdHJ1ZTsKICAgICAgICB9'
+        'IGNhdGNoIChlcnJvcikgewogICAgICAgICAgcHJvYmxlbSA9IGVycm9yICYmIGVycm9yLnN0YXR1czsKICAgICAg'
+        'ICB9IGZpbmFsbHkgewogICAgICAgICAgbG9naW4gPSBudWxsOwogICAgICAgICAgcGFzc3dvcmQudmFsdWUgPSAn'
+        'JzsKICAgICAgICAgIGlmIChzZXNzaW9uKSB7CiAgICAgICAgICAgIHRyeSB7CiAgICAgICAgICAgICAgYXdhaXQg'
+        'cmVxdWVzdCgnL2FwaS92MS9hdXRoL2xvZ291dCcsICdQT1NUJywKICAgICAgICAgICAgICAgIHsgcmVmcmVzaFRv'
+        'a2VuOiBzZXNzaW9uLnJlZnJlc2hUb2tlbiB9LCBzZXNzaW9uLmFjY2Vzc1Rva2VuLCA1MDAwKTsKICAgICAgICAg'
+        'ICAgfSBjYXRjaCB7CiAgICAgICAgICAgICAgLy8gQmVzdCBlZmZvcnQ6IHRoZSB0ZW1wb3JhcnkgdG9rZW5zIGFy'
+        'ZSBuZXZlciBwZXJzaXN0ZWQgaGVyZS4KICAgICAgICAgICAgfQogICAgICAgICAgICBzZXNzaW9uID0gbnVsbDsK'
+        'ICAgICAgICAgIH0KICAgICAgICAgIGZvcm0ucmVtb3ZlQXR0cmlidXRlKCdhcmlhLWJ1c3knKTsKICAgICAgICB9'
+        'CgogICAgICAgIGlmIChyZXN0b3JlZCkgewogICAgICAgICAgc3RhdHVzKCfQoNGD0YfQvdC+0LUg0L7QsdGB0LvR'
+        'g9C20LjQstCw0L3QuNC1INC30LDQstC10YDRiNC10L3Qvi4g0J7RgtC60YDRi9Cy0LDQtdC8IEhvbWVDbG91ZOKA'
+        'picsICdkb25lJyk7CiAgICAgICAgICB3aW5kb3cubG9jYXRpb24ucmVwbGFjZSgnLycpOwogICAgICAgICAgcmV0'
+        'dXJuOwogICAgICAgIH0KCiAgICAgICAgYnVzeSA9IGZhbHNlOwogICAgICAgIGZpZWxkcy5kaXNhYmxlZCA9IGZh'
+        'bHNlOwogICAgICAgIHN0YXR1cyhmYWlsdXJlKHByb2JsZW0pLCAnZXJyb3InKTsKICAgICAgICBwYXNzd29yZC5m'
+        'b2N1cygpOwogICAgICB9KTsKCiAgICAgIC8vIFRoZSBmb3JtIHN0YXJ0cyBkaXNhYmxlZDogc2NyaXB0LWZyZWUg'
+        'bmF2aWdhdGlvbiBjYW5ub3Qgc3VibWl0CiAgICAgIC8vIGNyZWRlbnRpYWxzLCBhbmQgdGhlIGhhbmRsZXIgaXMg'
+        'aW5zdGFsbGVkIGJlZm9yZSBlbmFibGluZyBpbnB1dHMuCiAgICAgIGZpZWxkcy5kaXNhYmxlZCA9IGZhbHNlOwog'
+        'ICAgfSkoKTsKICA8L3NjcmlwdD4KPC9ib2R5Pgo8L2h0bWw+Cg=='
+    ),
+}
+# END GENERATED SITE EDGE CAPSULE
+
+
+def site_edge_signed_ingress_artifact(lock):
+    if lock.get('format') == 'homecloud-test-bundle-v1':
+        runtime = lock.get('runtime')
+    else:
+        require(lock.get('format') == 'homecloud-ci-candidate-v1',
+                'unsupported signed site edge channel')
+        qualified = lock.get('production_qualification')
+        require(type(qualified) is dict, 'site edge release qualification missing')
+        runtime = qualified.get('runtime')
+    require(type(runtime) is dict and type(runtime.get('ingress')) is dict,
+            'signed site edge ingress artifact missing')
+    return runtime['ingress']
+
+
+def site_edge_manifest_descriptor(value, platform_digest):
+    """Canonical proof of one OCI manifest selected by the local engine."""
+    require(type(value) is dict and value.get('digest')==platform_digest
+            and type(platform_digest) is str and DIGEST.fullmatch(platform_digest)
+            and value.get('mediaType') in OCI_MANIFEST_TYPES
+            and type(value.get('size')) is int and 0<value['size']<=MAX_BODY
+            and type(value.get('platform')) is dict
+            and value['platform'].get('os')=='linux'
+            and value['platform'].get('architecture')=='amd64',
+            'site edge container manifest differs from signed qualification')
+    return {'digest':platform_digest,'mediaType':value['mediaType'],'size':value['size'],
+            'platform':{'os':'linux','architecture':'amd64'}}
+
+
+def site_edge_signed_ingress(lock, reference, image_id, *, manifest_descriptor=None):
+    """Bind enrollment to specifically signed ingress artifact and assets.
+
+    Classic Docker exposes the signed configuration Id. A containerd store
+    can instead expose the signed platform manifest Id. That path requires
+    durable canonical descriptor evidence captured from both local image and
+    container, never a digest-only fallback. All callers still verify the
+    exact signed capsule independently.
+    """
+    sources = lock.get('source_files')
+    require(type(sources) is dict and all(
+        type(sources.get(path)) is str and HASH.fullmatch(sources[path])
+        for path in SITE_EDGE_ENROLLMENT_ASSETS), 'site edge assets not signed')
+    ingress=site_edge_signed_ingress_artifact(lock)
+    platform_digest = ingress.get('platform_digest')
+    config_digest = ingress.get('config_digest')
+    require(type(platform_digest) is str and DIGEST.fullmatch(platform_digest)
+            and type(config_digest) is str and DIGEST.fullmatch(config_digest)
+            and reference == SITE_EDGE_INGRESS_REPOSITORY + '@' + platform_digest,
+            'site edge ingress differs from signed qualification')
+    if lock['format'] == 'homecloud-test-bundle-v1':
+        require(ingress.get('reference') == reference, 'site edge TEST artifact differs')
+    if manifest_descriptor is not None:
+        require(site_edge_manifest_descriptor(manifest_descriptor,platform_digest)==manifest_descriptor,
+                'site edge retained manifest descriptor not canonical')
+    require(image_id==config_digest or (image_id==platform_digest and manifest_descriptor is not None),
+            'site edge ingress differs from signed qualification')
+    return {path: sources[path] for path in SITE_EDGE_ENROLLMENT_ASSETS}
+
+
+def verify_site_edge_ingress_image_identity(lock, reference, image_id, container, image):
+    """Use the existing installer image verifier plus actual container evidence.
+
+    Docker 29/containerd may report the manifest digest for Image and Id. The
+    exact signed reference is resolved locally, its RepoDigests/descriptor
+    matched to that reference, and the actual container descriptor must bind
+    the very same linux/amd64 OCI manifest. Classic config-id proof remains.
+    """
+    artifact=site_edge_signed_ingress_artifact(lock)
+    check_image_qualification(image,artifact)
+    require(type(container) is dict and type(container.get('Config')) is dict
+            and container['Config'].get('Image')==reference
+            and container.get('Image')==image_id==image.get('Id'),
+            'site edge image reference or runtime identity changed')
+    platform=artifact['platform_digest'];configuration=artifact['config_digest']
+    observed=container.get('ImageManifestDescriptor');local=image.get('Descriptor')
+    needed=image_id==platform and image_id!=configuration
+    observed_descriptor=site_edge_manifest_descriptor(observed,platform) if observed is not None else None
+    descriptor=None
+    if needed or (observed is not None and local is not None):
+        require(observed_descriptor is not None,'site edge actual container manifest descriptor missing')
+        descriptor=observed_descriptor
+        require(type(local) is dict and all(local.get(key)==descriptor[key] for key in ('digest','mediaType','size')),
+                'site edge local image manifest differs from container')
+        require(type(image.get('RepoDigests')) is list and reference in image['RepoDigests'],
+                'site edge local repository digest differs from signed reference')
+    site_edge_signed_ingress(lock,reference,image_id,manifest_descriptor=descriptor)
+    return descriptor
+
+
+def observe_site_edge_ingress_identity(config,deps,lock,reference,container_id,image_id):
+    artifact=site_edge_signed_ingress_artifact(lock)
+    require(type(artifact.get('platform_digest')) is str and DIGEST.fullmatch(artifact['platform_digest'])
+            and reference==SITE_EDGE_INGRESS_REPOSITORY+'@'+artifact['platform_digest'],
+            'unqualified site edge local image reference')
+    require(type(container_id) is str and HASH.fullmatch(container_id),'invalid site edge ingress container identity')
+    container=json.loads(check_output(config,deps,docker_prefix(config)+[
+        'container','inspect','--format','{{json .}}',container_id]),object_pairs_hook=unique_upload_json)
+    require(type(container) is dict and container.get('Id')==container_id,'site edge ingress container changed')
+    image=inspect_candidate_image(config,deps,reference)
+    return verify_site_edge_ingress_image_identity(lock,reference,image_id,container,image)
+
+
+def verify_site_edge_container_manifest_descriptor(container, expected):
+    if expected is not None:
+        require(site_edge_manifest_descriptor(container.get('ImageManifestDescriptor'),expected['digest'])==expected,
+                'site edge actual container manifest descriptor changed')
+
+
+def verify_site_edge_asset_bytes(signed_hashes, assets):
+    """The enrollment controller may materialize only exact signed bytes.
+
+    This is still not authority to write a profile or run a command. It avoids
+    trusting a mutable local file or an unexpected file extracted from an image.
+    """
+    required = set(SITE_EDGE_ENROLLMENT_ASSETS)
+    require(type(signed_hashes) is dict and type(assets) is dict
+            and set(signed_hashes) == set(assets) == required,
+            'site edge asset set differs from signed qualification')
+    for path in SITE_EDGE_ENROLLMENT_ASSETS:
+        expected = signed_hashes[path]
+        payload = assets[path]
+        require(type(expected) is str and HASH.fullmatch(expected)
+                and type(payload) is bytes and 0 < len(payload) <= 65536
+                and hashlib.sha256(payload).hexdigest() == expected,
+                'site edge asset differs from signed qualification')
+
+
+def site_edge_embedded_capsule(signed_hashes):
+    """Use only bytes already inside this verified signed worker generation."""
+    require(set(SITE_EDGE_EMBEDDED_B64) == set(SITE_EDGE_ENROLLMENT_ASSETS),
+            'incomplete embedded site edge capsule')
+    try:
+        assets = {path: base64.b64decode(encoded, validate=True)
+                  for path, encoded in SITE_EDGE_EMBEDDED_B64.items()}
+    except (ValueError, TypeError) as error:
+        raise Refusal('invalid embedded site edge capsule') from error
+    verify_site_edge_asset_bytes(signed_hashes, assets)
+    return assets
+
+
+def site_edge_asset_mode(path):
+    # Static documents can be mounted individually read-only into nginx; the
+    # root-owned capsule directory remains 0700 and the Python source 0600.
+    return 0o600 if path.endswith('.py') else 0o644
+
+
+def verify_site_edge_capsule_layout(directory, signed_hashes):
+    verify_deployment_directory(directory, evidence=True)
+    require(directory.lstat().st_gid == ROOT_GID, 'unsafe site edge capsule owner')
+    require({p.name for p in directory.iterdir()} == {
+        Path(path).name for path in SITE_EDGE_ENROLLMENT_ASSETS},
+        'unexpected site edge capsule layout')
+    assets = {}
+    for path in SITE_EDGE_ENROLLMENT_ASSETS:
+        local = directory / Path(path).name
+        require(local.lstat().st_gid == ROOT_GID, 'unsafe site edge capsule file owner')
+        assets[path] = read_deployment_file(local, site_edge_asset_mode(path))
+    verify_site_edge_asset_bytes(signed_hashes, assets)
+    return assets
+
+
+def ensure_site_edge_private_directory(path):
+    verify_deployment_parents(path)
+    path.mkdir(mode=0o700, exist_ok=True)
+    verify_deployment_directory(path, evidence=True)
+    require(path.lstat().st_gid == ROOT_GID, 'unsafe site edge materialization directory owner')
+    fsync_dir(path.parent)
+
+
+def materialize_site_edge_capsule(config, deps, lock_fds, proof):
+    """Publish immutable exact bytes outside the legacy signed-app layout.
+
+    This is not a port or Docker operation. A failed stage leaves old serving
+    topology untouched. Existing generation bytes must be exact or we refuse;
+    never repair a corrupt published capsule by overwriting its live files.
+    """
+    require(os.geteuid() == ROOT_UID, 'site edge materialization requires root')
+    verify_ssd_rollback_locks(lock_fds)
+    require_site_edge_enrollment_idle()
+    installed, signed_bytes = read_installed_lock()
+    require(verify_local_deployment(config, deps, load_public_key()) == (installed, signed_bytes),
+            'site edge materialization signed generation changed')
+    identity = installed.get('manifest_sha256')
+    require(type(identity) is str and HASH.fullmatch(identity)
+            and type(proof) is dict and proof.get('format') == 'homecloud-site-edge-enrollment-proof-v1'
+            and proof.get('manifest_sha256') == identity, 'site edge materialization proof is stale')
+    ingress = proof.get('legacy_ingress')
+    require(type(ingress) is dict, 'site edge materialization legacy proof missing')
+    signed_hashes = site_edge_signed_ingress(installed, ingress.get('image_ref'), ingress.get('image_id'),
+                                             manifest_descriptor=ingress.get('manifest_descriptor'))
+    require(proof.get('assets') == signed_hashes, 'site edge materialization asset authority changed')
+    assets = site_edge_embedded_capsule(signed_hashes)
+    root = CONFIG_PATH.parent / 'site-edge'
+    ensure_site_edge_private_directory(root)
+    capsules = root / 'capsules'
+    ensure_site_edge_private_directory(capsules)
+    destination = capsules / identity
+    if os.path.lexists(destination):
+        verify_site_edge_capsule_layout(destination, signed_hashes)
+        return destination
+    stage = Path(tempfile.mkdtemp(prefix='.capsule-', dir=capsules))
+    try:
+        verify_deployment_directory(stage, evidence=True)
+        require(stage.lstat().st_gid == ROOT_GID, 'unsafe site edge staging owner')
+        for path, payload in assets.items():
+            write_private_file(stage / Path(path).name, payload,
+                               site_edge_asset_mode(path), gid=ROOT_GID)
+        verify_site_edge_capsule_layout(stage, signed_hashes)
+        require(read_installed_lock() == (installed, signed_bytes), 'site edge materialization generation changed')
+        verify_ssd_rollback_locks(lock_fds)
+        require_site_edge_enrollment_idle()
+        require(not os.path.lexists(destination), 'site edge capsule publication conflict')
+        os.rename(stage, destination)
+        fsync_dir(capsules)
+        verify_site_edge_capsule_layout(destination, signed_hashes)
+        return destination
+    finally:
+        if os.path.lexists(stage):
+            shutil.rmtree(stage)
+            fsync_dir(capsules)
+
+
+SITE_EDGE_PROFILE_FILES = ('outer-main.conf','outer.conf','inner.conf.template','maps.conf','upgrade.conf',
+                           'startup.sh','control.sh','inner-overlay.yml')
+
+
+def site_edge_signed_legacy_file(config, installed, path):
+    require(path in ('deploy/ingress/default.conf.template','deploy/ingress/upgrade.conf'),
+            'unsupported site edge template source')
+    expected = installed.get('source_files', {}).get(path)
+    payload = read_deployment_file(Path(config['compose_project_dir']) / path, 0o644)
+    require(type(expected) is str and HASH.fullmatch(expected)
+            and 0 < len(payload) <= 65536 and hashlib.sha256(payload).hexdigest() == expected,
+            'site edge legacy template differs from signed qualification')
+    return payload
+
+
+def site_edge_socket_directory():
+    """Both qualified ingress containers may mount exactly this directory."""
+    path = CONFIG_PATH.parent / 'site-edge' / 'private-socket'
+    verify_deployment_parents(path)
+    if not os.path.lexists(path):
+        path.mkdir(mode=0o700)
+        os.chmod(path, 0o755)
+        fsync_dir(path.parent)
+    verify_deployment_directory(path)
+    info = path.lstat()
+    require(info.st_gid == ROOT_GID and stat.S_IMODE(info.st_mode) == 0o755,
+            'unsafe site edge socket directory')
+    return path, [info.st_dev, info.st_ino]
+
+
+SITE_EDGE_MANUAL_OPEN_BYTES=b'homecloud-site-manual-open-v1\n'
+SITE_EDGE_MANUAL_AVAILABLE_BYTES=b'homecloud-site-manual-available-v1\n'
+
+
+def site_edge_manual_directory(*,create=False):
+    """Use one sticky subdirectory of the existing backend update inbox.
+
+    No new backend service mount or restart: the backend already has this
+    inbox. nginx gets only this independent read-only subdirectory, not the
+    inbox/request or any update credentials. Root owns AVAILABLE; backend
+    can change its own OPEN, never host READY.
+    """
+    inbox=BASE_DIR/'inbox';verify_deployment_parents(inbox)
+    info=inbox.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid==ROOT_UID and info.st_gid==GID
+            and stat.S_IMODE(info.st_mode)==0o770 and inbox.resolve(strict=True)==inbox,
+            'unsafe site edge manual inbox')
+    path=inbox/'site-maintenance'
+    if create and not os.path.lexists(path):
+        stage=Path(tempfile.mkdtemp(prefix='.site-maintenance-',dir=inbox))
+        try:
+            fd=os.open(stage/'OPEN',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'wb') as stream:
+                os.fchown(stream.fileno(),BACKEND_UID,GID);os.fchmod(stream.fileno(),0o644)
+                stream.write(SITE_EDGE_MANUAL_OPEN_BYTES);stream.flush();os.fsync(stream.fileno())
+            os.chown(stage,ROOT_UID,GID);os.chmod(stage,0o1775);fsync_dir(stage)
+            require(not os.path.lexists(path),'site edge manual directory publication conflict')
+            os.rename(stage,path);fsync_dir(inbox)
+        finally:
+            if os.path.lexists(stage):shutil.rmtree(stage);fsync_dir(inbox)
+    entry=path.lstat()
+    require(stat.S_ISDIR(entry.st_mode) and entry.st_uid==ROOT_UID and entry.st_gid==GID
+            and stat.S_IMODE(entry.st_mode)==0o1775 and path.resolve(strict=True)==path
+            and os.path.samestat(info,inbox.lstat()),'unsafe site edge manual directory')
+    if hasattr(os,'listxattr'):
+        require(not any(name in ('system.posix_acl_access','system.posix_acl_default') for name in
+                        os.listxattr(path,follow_symlinks=False)),'unsafe site edge manual directory ACL')
+    return path,[entry.st_dev,entry.st_ino]
+
+
+def site_edge_manual_open(path):
+    marker=path/'OPEN'
+    if not os.path.lexists(marker):return False
+    fd=os.open(marker,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==BACKEND_UID and info.st_gid==GID
+                and stat.S_IMODE(info.st_mode)==0o644 and info.st_nlink==1
+                and info.st_size==len(SITE_EDGE_MANUAL_OPEN_BYTES)
+                and stream.read(len(SITE_EDGE_MANUAL_OPEN_BYTES)+1)==SITE_EDGE_MANUAL_OPEN_BYTES
+                and os.path.samestat(info,marker.lstat()),'unsafe site edge manual OPEN marker')
+    return True
+
+
+def publish_site_edge_manual_available(manual):
+    path=manual/'AVAILABLE'
+    if not os.path.lexists(path):
+        write_private_file(path,SITE_EDGE_MANUAL_AVAILABLE_BYTES,0o644,gid=ROOT_GID)
+    require(read_upload_config_bytes(path,0o644,128)==SITE_EDGE_MANUAL_AVAILABLE_BYTES,
+            'site edge manual availability authority differs')
+    # Never recreate OPEN here. Absence is an administrator's durable manual
+    # closure, independent of automatic maintenance and host reboot.
+    return path
+
+
+def site_edge_inner_overlay(profile, socket_directory):
+    """One fixed local transformation: no public ingress ports, private socket.
+
+    This is generated profile data, not a Compose argument until the verified
+    controller and all signed recovery callers know this profile protocol.
+    """
+    template = json.dumps(str(profile / 'inner.conf.template'))
+    private_socket = json.dumps(str(socket_directory))
+    return ('services:\n  ingress:\n    ports: !reset []\n    volumes:\n'
+            '      - type: bind\n        source: ' + template + '\n'
+            '        target: /etc/nginx/templates/default.conf.template\n'
+            '        read_only: true\n        bind: {create_host_path: false}\n'
+            '      - type: bind\n        source: ' + private_socket + '\n'
+            '        target: /run/homecloud-site-private\n'
+            '        read_only: false\n        bind: {create_host_path: false}\n').encode()
+
+
+def render_site_edge_profile_files(config, installed, proof, capsule, profile, socket_directory):
+    assets = verify_site_edge_capsule_layout(capsule, proof['assets'])
+    legacy = site_edge_signed_legacy_file(config, installed, 'deploy/ingress/default.conf.template')
+    upgrade = site_edge_signed_legacy_file(config, installed, 'deploy/ingress/upgrade.conf')
+    host = config.get('public_host')
+    require(type(host) is str and 0 < len(host) <= 253 and all(
+        re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?',label) and len(label) <= 63
+        for label in host.split('.')), 'invalid site edge public host')
+    # Execute only the exact byte string already bound to the verified signed
+    # source manifest and embedded in this known worker. No arbitrary path/code.
+    from types import ModuleType
+    name = 'homecloud_site_edge_capsule_' + proof['manifest_sha256']
+    require(name not in sys.modules, 'site edge capsule module already loaded')
+    module = ModuleType(name)
+    sys.modules[name] = module
+    try:
+        exec(compile(assets['deploy/site-edge/maintenance_contract.py'],
+                     'signed-site-edge-capsule', 'exec'), module.__dict__)
+        maps, outer, inner = module.render_private_transport(legacy.decode('utf-8'),assets['deploy/site-edge/maintenance-admin.html'])
+        startup, control = module.render_edge_boot_scripts()
+        main_config = module.render_edge_main_config()
+    finally:
+        del sys.modules[name]
+    result = {'outer-main.conf':main_config.encode(), 'outer.conf':outer.replace('${PUBLIC_HOST}',host).encode(),
+              'inner.conf.template':inner.encode(), 'maps.conf':maps.encode(),
+              'upgrade.conf':upgrade, 'startup.sh':startup.encode(),
+              'control.sh':control.encode(),
+              'inner-overlay.yml':site_edge_inner_overlay(profile,socket_directory)}
+    require(set(result) == set(SITE_EDGE_PROFILE_FILES) and all(
+        type(payload) is bytes and 0 < len(payload) <= 65536 for payload in result.values()),
+        'invalid signed site edge rendered profile')
+    return result
+
+
+def verify_site_edge_profile_layout(directory, receipt):
+    verify_deployment_directory(directory,evidence=True)
+    require(directory.lstat().st_gid == ROOT_GID and set(receipt['files']) == set(SITE_EDGE_PROFILE_FILES)
+            and {path.name for path in directory.iterdir()} == set(SITE_EDGE_PROFILE_FILES) | {'profile.json'},
+            'unsafe site edge profile layout')
+    for name in (*SITE_EDGE_PROFILE_FILES,'profile.json'):
+        path=directory/name
+        require(path.lstat().st_gid == ROOT_GID, 'unsafe site edge profile file owner')
+        raw=read_deployment_file(path,0o600)
+        if name == 'profile.json':
+            require(raw == (canonical(receipt)+'\n').encode(), 'site edge profile receipt differs')
+        else:
+            require(hashlib.sha256(raw).hexdigest() == receipt['files'][name], 'site edge rendered profile differs')
+    return receipt
+
+
+def site_edge_profile_path(proof):
+    identity=proof['manifest_sha256'];legacy=proof['legacy_ingress']['container_id']
+    require(all(type(value) is str and HASH.fullmatch(value) for value in (identity,legacy)),
+            'invalid site edge immutable profile identity')
+    # A rollback that recreates the legacy ingress gives it a new ID. Keep the
+    # old attempt profile; a later retry can prepare new exact evidence without
+    # overwriting it, while the signed content capsule stays manifest-scoped.
+    return CONFIG_PATH.parent/'site-edge'/'profiles'/(identity+'-'+legacy)
+
+
+def materialize_site_edge_profile(config, deps, lock_fds, proof):
+    """Atomically prepare the exact private/outer config; never switch ports."""
+    capsule=materialize_site_edge_capsule(config,deps,lock_fds,proof)
+    installed,signed_bytes=read_installed_lock()
+    require(installed.get('manifest_sha256') == proof['manifest_sha256']
+            and verify_local_deployment(config,deps,load_public_key()) == (installed,signed_bytes),
+            'site edge profile generation changed')
+    root=CONFIG_PATH.parent/'site-edge'
+    profiles=root/'profiles'
+    ensure_site_edge_private_directory(profiles)
+    destination=site_edge_profile_path(proof)
+    # Validate signed input before creating the socket directory.
+    site_edge_signed_legacy_file(config,installed,'deploy/ingress/default.conf.template')
+    socket_directory,socket_identity=site_edge_socket_directory()
+    require(not list(socket_directory.iterdir()), 'site edge private socket directory occupied before enrollment')
+    manual,manual_identity=site_edge_manual_directory(create=True)
+    require(not os.path.lexists(manual/'AVAILABLE'),'site edge manual state already active before enrollment')
+    require(site_edge_manual_open(manual),'site edge initial manual gate not open')
+    files=render_site_edge_profile_files(config,installed,proof,capsule,destination,socket_directory)
+    receipt={'format':'homecloud-site-edge-profile-v1','manifest_sha256':proof['manifest_sha256'],
+             'enrollment':proof,'socket_identity':socket_identity,'manual_identity':manual_identity,
+             'files':{name:hashlib.sha256(payload).hexdigest() for name,payload in files.items()}}
+    if os.path.lexists(destination):
+        verify_site_edge_profile_layout(destination,receipt)
+        return destination,receipt
+    stage=Path(tempfile.mkdtemp(prefix='.profile-',dir=profiles))
+    try:
+        verify_deployment_directory(stage,evidence=True)
+        require(stage.lstat().st_gid == ROOT_GID, 'unsafe site edge profile staging owner')
+        for name,payload in files.items():
+            write_private_file(stage/name,payload,0o600,gid=ROOT_GID)
+        write_private_file(stage/'profile.json',(canonical(receipt)+'\n').encode(),0o600,gid=ROOT_GID)
+        verify_site_edge_profile_layout(stage,receipt)
+        verify_ssd_rollback_locks(lock_fds)
+        require_site_edge_enrollment_idle()
+        require(read_installed_lock() == (installed,signed_bytes), 'site edge profile generation changed during preparation')
+        require(not os.path.lexists(destination), 'site edge profile publication conflict')
+        os.rename(stage,destination)
+        fsync_dir(profiles)
+        verify_site_edge_profile_layout(destination,receipt)
+        return destination,receipt
+    finally:
+        if os.path.lexists(stage):
+            shutil.rmtree(stage)
+            fsync_dir(profiles)
+
+def site_edge_legacy_bindings(config, runtime, ports):
+    """Only the canonical existing signed IPv4 TCP endpoint pair is eligible."""
+    bind = runtime.get('PUBLIC_BIND_IP')
+    try:
+        require(type(bind) is str and str(ipaddress.IPv4Address(bind)) == bind,
+                'noncanonical site edge legacy bind')
+    except (ValueError, TypeError) as error:
+        raise Refusal('noncanonical site edge legacy bind') from error
+    http = runtime.get('PUBLIC_HTTP_PORT')
+    https = runtime.get('PUBLIC_HTTPS_PORT')
+    require(all(type(port) is str and re.fullmatch(r'[1-9][0-9]{0,4}', port)
+                and 1 <= int(port) <= 65535 for port in (http, https))
+            and http != https and https == str(config.get('https_port'))
+            and runtime.get('PUBLIC_HOST') == config.get('public_host'),
+            'site edge legacy endpoint differs from installed runtime')
+    wanted = {80: http, 443: https}
+    require(type(ports) is list and len(ports) == 2, 'unexpected site edge legacy ports')
+    bindings = {}
+    for item in ports:
+        require(type(item) is dict and set(item) - {'mode'} == {
+            'target', 'published', 'protocol', 'host_ip'}, 'unsupported site edge legacy port profile')
+        target = item['target']
+        published = item['published']
+        require(type(target) is int and target in wanted and
+                type(published) in (str, int) and str(published) == wanted[target]
+                and item['protocol'] == 'tcp' and item['host_ip'] == bind
+                and item.get('mode', 'ingress') == 'ingress', 'unqualified site edge legacy endpoint')
+        key = str(target) + '/tcp'
+        require(key not in bindings, 'duplicate site edge legacy port')
+        bindings[key] = [{'HostIp': bind, 'HostPort': wanted[target]}]
+    require(set(bindings) == {'80/tcp', '443/tcp'}, 'missing site edge legacy endpoint')
+    return bindings
+
+
+def verify_site_edge_legacy_bindings(expected, configured, live):
+    """Refuse extra/public/wildcard bindings and actual runtime divergence."""
+    require(type(expected) is dict and type(configured) is dict and type(live) is dict
+            and configured == expected and live == expected,
+            'site edge legacy container port ownership differs')
+
+
+SITE_EDGE_PENDING_NAME = 'site-edge.pending.json'
+
+
+def site_edge_pending_path():
+    return CONFIG_PATH.parent / 'maintenance' / SITE_EDGE_PENDING_NAME
+
+
+def require_site_edge_enrollment_idle():
+    assert_no_foreign_operation()
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(), BASE_DIR / 'status' / 'current.json',
+        BASE_DIR / 'status' / 'archiving.json', BASE_DIR / 'inbox' / 'request.json',
+        site_edge_pending_path(), site_edge_active_path(),
+    )), 'site edge enrollment requires archived idle generation')
+
+
+def site_edge_generation_supported(lock):
+    sources=lock.get('source_files')
+    return type(sources) is dict and all(type(sources.get(name)) is str and HASH.fullmatch(sources[name])
+                                        for name in SITE_EDGE_ENROLLMENT_ASSETS)
+
+
+def site_edge_bootstrap_receipt_path():
+    return CONFIG_PATH.parent/'site-edge'/'bootstrap.json'
+
+
+def site_edge_bootstrap_bytes(lock,payload):
+    return (canonical({'format':'homecloud-site-edge-bootstrap-v1','manifest_sha256':lock['manifest_sha256'],
+                       'lock_sha256':hashlib.sha256(payload).hexdigest()})+'\n').encode()
+
+
+def prepare_site_edge_bootstrap_receipt(lock,payload):
+    # Called ONLY by the existing signed fresh-install bootstrap after its
+    # ordinary runtime image/migration/public health proof, before installed
+    # lock publication. The timer still requires exact matching installed bytes.
+    if not site_edge_generation_supported(lock): return
+    path=site_edge_bootstrap_receipt_path();ensure_site_edge_private_directory(path.parent)
+    expected=site_edge_bootstrap_bytes(lock,payload)
+    if os.path.lexists(path):
+        require(read_upload_config_bytes(path,0o600,16384)==expected,'site edge fresh bootstrap receipt conflicts')
+    else: write_private_file(path,expected,0o600,gid=ROOT_GID)
+
+
+def verify_site_edge_initial_success(lock,payload):
+    # A signed update has the unique archived terminal ordinary receipt. Only
+    # a real fresh bootstrap has the independent sealed fresh-install proof.
+    try: verify_ssd_archived_success(lock['manifest_sha256'])
+    except (Refusal,FileNotFoundError):
+        path=site_edge_bootstrap_receipt_path()
+        require(os.path.lexists(path) and read_upload_config_bytes(path,0o600,16384)==site_edge_bootstrap_bytes(lock,payload),
+                'site edge requires archived success or exact signed fresh bootstrap')
+
+
+def qualify_site_edge_enrollment_after_update(config, deps, lock_fds):
+    """Read-only evidence for a later transactional edge enrollment.
+
+    Old public topology and smoke_https remain unchanged. No writes, port stop,
+    Docker create, archive invocation, manual mode or READY mutation occurs.
+    The eventual controller must hold these locks and requalify immediately
+    before handoff; clean installation requires its own separate authority.
+    """
+    verify_ssd_rollback_locks(lock_fds)
+    require_site_edge_enrollment_idle()
+    key = load_public_key()
+    installed, signed_bytes = read_installed_lock()
+    require(verify_local_deployment(config, deps, key) == (installed, signed_bytes),
+            'site edge enrollment generation differs from signed installation')
+    identity = installed.get('manifest_sha256')
+    require(type(identity) is str and HASH.fullmatch(identity), 'invalid site edge generation')
+    # Existing archived INSTALLED/COMPLETE receipt verification is identical for
+    # SSD ON/OFF. Do not equate rollback STOP or lack of a receipt with success.
+    verify_site_edge_initial_success(installed,signed_bytes)
+    project, runtime_hash = verify_recovery_runtime(config, key, signed_updates=True)
+    runtime = read_runtime_values(config)
+    proof = qualify_upload_runtime(config, deps, installed, project)
+    require(proof.get('manifest_sha256') == identity and proof.get('runtime_sha256') == runtime_hash
+            and proof.get('project') == project, 'site edge runtime proof differs')
+    rendered = render_release(config, deps, upload_receipt=proof['upload'])
+    ingress = rendered['services']['ingress']
+    container = proof['containers']['ingress']
+    reference = ingress.get('image')
+    expected = site_edge_legacy_bindings(config, runtime, ingress.get('ports'))
+    base = compose_command(config, upload_receipt=proof['upload'])
+    docker = base[:base.index('compose')]
+    container_id = container.get('container_id')
+    require(type(container_id) is str and HASH.fullmatch(container_id), 'invalid site edge legacy ingress identity')
+    manifest_descriptor=observe_site_edge_ingress_identity(config,deps,installed,reference,container_id,container['image_id'])
+    assets=site_edge_signed_ingress(installed,reference,container['image_id'],manifest_descriptor=manifest_descriptor)
+
+    def prove_legacy_bindings():
+        actual = []
+        for selector in ('{{json .HostConfig.PortBindings}}', '{{json .NetworkSettings.Ports}}'):
+            raw = check_output(config, deps, docker + ['container', 'inspect', '--format', selector, container_id])
+            actual.append(json.loads(raw, object_pairs_hook=unique_upload_json))
+        verify_site_edge_legacy_bindings(expected, *actual)
+
+    prove_legacy_bindings()
+    verify_database_migrations(config, deps, installed)
+    # Intentionally test the *still working* original public ingress. No 503
+    # acceptance or private smoke shortcut at this pre-enrollment boundary.
+    smoke_https(config, deps)
+    require(qualify_upload_runtime(config, deps, installed, project) == proof,
+            'site edge legacy runtime changed during qualification')
+    prove_legacy_bindings()
+    require(observe_site_edge_ingress_identity(config,deps,installed,reference,container_id,container['image_id'])==manifest_descriptor,
+            'site edge ingress manifest identity changed during qualification')
+    require(read_installed_lock() == (installed, signed_bytes), 'site edge installed generation changed')
+    verify_ssd_rollback_locks(lock_fds)
+    require_site_edge_enrollment_idle()
+    return {'format': 'homecloud-site-edge-enrollment-proof-v1',
+            'manifest_sha256': identity, 'runtime_sha256': runtime_hash,
+            'project': project, 'assets': assets,
+            'legacy_ingress': {'container_id': container_id, 'image_ref': reference,
+                               'image_id': container['image_id'], 'config_hash': container['config_hash'],
+                               'bindings': expected,
+                               **({'manifest_descriptor':manifest_descriptor} if manifest_descriptor is not None else {})}}
+
+
+SITE_EDGE_FORWARD_TRANSITIONS = {
+    # Create and verify the stopped outer while legacy still owns its ports.
+    'ADMISSION_CLOSED':'EDGE_CREATE_INTENT',
+    'EDGE_CREATE_INTENT':'EDGE_CREATED',
+    'EDGE_CREATED':'LEGACY_STOP_INTENT',
+    'LEGACY_STOP_INTENT':'LEGACY_STOPPED',
+    'LEGACY_STOPPED':'EDGE_START_INTENT',
+    'EDGE_START_INTENT':'EDGE_CLOSED',
+    'EDGE_CLOSED':'PRIVATE_START_INTENT',
+    'PRIVATE_START_INTENT':'PRIVATE_READY',
+}
+SITE_EDGE_ROLLBACK_TRANSITIONS = {
+    'ROLLBACK_INTENT':'EDGE_RELEASED',
+    'EDGE_RELEASED':'LEGACY_RESTORE_INTENT',
+    'LEGACY_RESTORE_INTENT':'LEGACY_RESTORED',
+}
+SITE_EDGE_FORWARD_PHASES = frozenset(SITE_EDGE_FORWARD_TRANSITIONS) | {'PRIVATE_READY'}
+SITE_EDGE_ROLLBACK_PHASES = frozenset(SITE_EDGE_ROLLBACK_TRANSITIONS) | {'LEGACY_RESTORED'}
+SITE_EDGE_EVIDENCE_IDS = ('edge_container','private_ingress','restored_ingress')
+SITE_EDGE_OPERATION_LABEL = 'io.homecloud.site-edge.operation'
+
+
+def site_edge_outer_name(project):
+    require(type(project) is str and re.fullmatch(r'[a-z][a-z0-9-]{1,30}',project),'invalid site edge project')
+    return 'homecloud-site-edge-' + project
+
+
+def validate_site_edge_intent(receipt):
+    require(type(receipt) is dict and set(receipt) == {'format','operation','phase','enrollment','profile_sha256',*SITE_EDGE_EVIDENCE_IDS}
+            and receipt['format'] == 'homecloud-site-edge-intent-v1'
+            and type(receipt['operation']) is str
+            and re.fullmatch(r'[0-9a-f]{32}', receipt['operation'])
+            and type(receipt['phase']) is str and receipt['phase'] in SITE_EDGE_FORWARD_PHASES | SITE_EDGE_ROLLBACK_PHASES
+            and type(receipt['profile_sha256']) is str and HASH.fullmatch(receipt['profile_sha256']),
+            'invalid site edge enrollment intent')
+    proof = receipt['enrollment']
+    require(type(proof) is dict and set(proof) == {
+        'format','manifest_sha256','runtime_sha256','project','assets','legacy_ingress'}
+        and proof['format'] == 'homecloud-site-edge-enrollment-proof-v1'
+        and all(type(proof[k]) is str and HASH.fullmatch(proof[k])
+                for k in ('manifest_sha256','runtime_sha256'))
+        and type(proof['project']) is str and re.fullmatch(r'[a-z][a-z0-9-]{1,30}', proof['project']),
+        'invalid site edge enrollment proof')
+    require(type(proof['assets']) is dict and set(proof['assets']) == set(SITE_EDGE_ENROLLMENT_ASSETS)
+            and all(type(value) is str and HASH.fullmatch(value) for value in proof['assets'].values()),
+            'invalid site edge enrollment asset binding')
+    legacy = proof['legacy_ingress']
+    require(type(legacy) is dict and set(legacy)-{'manifest_descriptor'} == {
+        'container_id','image_ref','image_id','config_hash','bindings'}
+        and all(type(legacy[k]) is str and HASH.fullmatch(legacy[k])
+                for k in ('container_id','config_hash'))
+        and type(legacy['image_id']) is str and DIGEST.fullmatch(legacy['image_id'])
+        and type(legacy['image_ref']) is str
+        and legacy['image_ref'].startswith(SITE_EDGE_INGRESS_REPOSITORY + '@')
+        and DIGEST.fullmatch(legacy['image_ref'].rsplit('@',1)[1]),
+        'invalid site edge enrollment ingress binding')
+    if 'manifest_descriptor' in legacy:
+        require(site_edge_manifest_descriptor(legacy['manifest_descriptor'],legacy['image_ref'].rsplit('@',1)[1])
+                    ==legacy['manifest_descriptor'],'invalid site edge enrollment manifest descriptor')
+    bindings = legacy['bindings']
+    require(type(bindings) is dict and set(bindings) == {'80/tcp','443/tcp'}, 'invalid site edge port binding')
+    hosts, ports = set(), set()
+    for items in bindings.values():
+        require(type(items) is list and len(items) == 1 and type(items[0]) is dict
+                and set(items[0]) == {'HostIp','HostPort'}, 'invalid site edge port binding')
+        host, port = items[0]['HostIp'], items[0]['HostPort']
+        try:
+            require(type(host) is str and str(ipaddress.IPv4Address(host)) == host,
+                    'invalid site edge port bind address')
+        except (ValueError,TypeError) as error:
+            raise Refusal('invalid site edge port bind address') from error
+        require(type(port) is str and re.fullmatch(r'[1-9][0-9]{0,4}',port)
+                and 1 <= int(port) <= 65535,'invalid site edge bound port')
+        hosts.add(host); ports.add(port)
+    require(len(hosts) == 1 and len(ports) == 2, 'invalid site edge endpoint pair')
+    edge,private,restored=(receipt[key] for key in SITE_EDGE_EVIDENCE_IDS)
+    observed=[item for item in (edge,private,restored) if item is not None]
+    require(all(type(item) is str and HASH.fullmatch(item) for item in observed)
+            and len(set(observed)) == len(observed)
+            and legacy['container_id'] not in (edge,private)
+            and (private is None or edge is not None), 'invalid site edge observed container IDs')
+    phase=receipt['phase']
+    if phase in ('ADMISSION_CLOSED','EDGE_CREATE_INTENT'):
+        require(not observed,'premature site edge ownership evidence')
+    elif phase in ('EDGE_CREATED','LEGACY_STOP_INTENT','LEGACY_STOPPED','EDGE_START_INTENT','EDGE_CLOSED','PRIVATE_START_INTENT'):
+        require(edge is not None and private is None and restored is None,'invalid created edge evidence')
+    elif phase == 'PRIVATE_READY':
+        require(edge is not None and private is not None and restored is None,'invalid private ingress evidence')
+    elif phase == 'LEGACY_RESTORED':
+        require(restored is not None,'legacy rollback ownership not established')
+    else:
+        require(restored is None,'premature restored legacy evidence')
+    return receipt
+
+
+def read_site_edge_enrollment_intent():
+    path = site_edge_pending_path()
+    verify_deployment_parents(path)
+    raw = read_upload_config_bytes(path, 0o600, 16384)
+    try:
+        receipt = json.loads(raw, object_pairs_hook=unique_upload_json)
+    except (ValueError,TypeError) as error:
+        raise Refusal('invalid site edge enrollment intent') from error
+    require(raw == (canonical(receipt) + '\n').encode(), 'noncanonical site edge enrollment intent')
+    return validate_site_edge_intent(receipt)
+
+
+def begin_site_edge_enrollment_intent(config, deps, lock_fds, proof):
+    """Publish the durable upload-admission fence BEFORE any port operation.
+
+    No Docker create/stop/action is performed here. The exact existing shared
+    PostgreSQL admission lease spans the idle proof, publication and recheck.
+    Only the future enrollment/rollback controller may consume this intent.
+    If authority is lost after publication the fence stays closed, including
+    after process death. It is not the ordinary backend startup inhibitor.
+    """
+    require(qualify_site_edge_enrollment_after_update(config, deps, lock_fds) == proof,
+            'site edge legacy proof changed before enrollment')
+    _, profile_receipt = materialize_site_edge_profile(config, deps, lock_fds, proof)
+    profile_digest = hashlib.sha256((canonical(profile_receipt)+'\n').encode()).hexdigest()
+    installed, signed_bytes = read_installed_lock()
+    require(installed.get('manifest_sha256') == proof['manifest_sha256'],
+            'site edge enrollment installed generation changed')
+    upload = read_upload_lifecycle_contract(config, installed)
+    factory, confirm_runtime = bind_ssd_drain_session(config, deps, installed,
+        proof['project'], upload, site_edge=True)
+    with ssd_update_drain(factory, confirm_runtime) as confirm_handoff:
+        confirm_handoff()
+        verify_ssd_rollback_locks(lock_fds)
+        require_site_edge_enrollment_idle()
+        require(read_installed_lock() == (installed, signed_bytes), 'site edge enrollment generation changed')
+        path = site_edge_pending_path()
+        receipt = validate_site_edge_intent({'format':'homecloud-site-edge-intent-v1',
+            'operation':os.urandom(16).hex(), 'phase':'ADMISSION_CLOSED', 'enrollment':proof,
+            'profile_sha256':profile_digest,'edge_container':None,
+            'private_ingress':None,'restored_ingress':None})
+        # Same root operation locks as every supported backup/restore/update.
+        # Atomic replace of a previously absent known marker, fsynced by this
+        # existing writer. If anything after publication fails, never unlink it.
+        require(not os.path.lexists(path), 'site edge enrollment intent already exists')
+        write_private_file(path, (canonical(receipt) + '\n').encode(), 0o600, gid=ROOT_GID)
+        require(read_site_edge_enrollment_intent() == receipt, 'site edge enrollment intent changed')
+        confirm_handoff()
+        return receipt
+
+
+def require_site_edge_recovery_exclusive(lock_fds, receipt):
+    verify_ssd_rollback_locks(lock_fds)
+    require(read_site_edge_enrollment_intent() == receipt,'site edge recovery receipt changed')
+    assert_no_foreign_operation(site_edge_receipt=receipt)
+    # A user can queue a new update while recovery is interrupted. Preserve
+    # that request; the pending site-edge fence prevents its installer from
+    # starting. Any actual updater transaction/current receipt is ambiguous.
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(), BASE_DIR/'status'/'current.json', BASE_DIR/'status'/'archiving.json',
+    )), 'another updater lifecycle prevents site edge recovery')
+
+
+def advance_site_edge_enrollment_intent(lock_fds, expected, phase, **identities):
+    """Atomic journal advance under both root operation locks.
+
+    Callers must *observe* each side effect/identity before recording the
+    following phase. Before every side effect the preceding INTENT is durable.
+    No command, port action or ACTIVE promotion is performed by this writer.
+    """
+    validate_site_edge_intent(expected)
+    require_site_edge_recovery_exclusive(lock_fds,expected)
+    prior=expected['phase']
+    forward=SITE_EDGE_FORWARD_TRANSITIONS.get(prior)
+    recovery=SITE_EDGE_ROLLBACK_TRANSITIONS.get(prior)
+    require(phase in (forward,recovery) and phase is not None
+            or (phase == 'ROLLBACK_INTENT' and prior in SITE_EDGE_FORWARD_PHASES),
+            'invalid site edge journal transition')
+    allowed={
+        'EDGE_CREATED':{'edge_container'},
+        'PRIVATE_READY':{'private_ingress'},
+        'LEGACY_RESTORED':{'restored_ingress'},
+    }.get(phase,set())
+    if phase == 'ROLLBACK_INTENT':
+        # A timed-out create/recreate may have completed before its observation
+        # was recorded. The recovery controller may bind that exact observed
+        # owned instance, not replace existing identity or claim arbitrary IDs.
+        allowed=({'edge_container'} if prior == 'EDGE_CREATE_INTENT' else
+                 {'private_ingress'} if prior == 'PRIVATE_START_INTENT' else set())
+    require(set(identities) <= allowed and all(expected[key] is None for key in identities),
+            'site edge journal identity change not allowed')
+    candidate=validate_site_edge_intent({**expected,**identities,'phase':phase})
+    path=site_edge_pending_path()
+    write_private_file(path,(canonical(candidate)+'\n').encode(),0o600,gid=ROOT_GID)
+    require(read_site_edge_enrollment_intent() == candidate,'site edge journal publication changed')
+    return candidate
+
+
+def verify_site_edge_rollback_restored(config,deps,lock_fds,receipt):
+    """Prove the old signed app topology is healthy after actual rollback."""
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    require(receipt['phase'] == 'LEGACY_RESTORED','site edge rollback not restored')
+    proof=receipt['enrollment']; legacy=proof['legacy_ingress']
+    installed,signed_bytes=read_installed_lock()
+    key=load_public_key()
+    require(installed.get('manifest_sha256') == proof['manifest_sha256']
+            and verify_local_deployment(config,deps,key) == (installed,signed_bytes),
+            'site edge rollback signed generation changed')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    require(project == proof['project'] and runtime_hash == proof['runtime_sha256'],
+            'site edge rollback installed runtime changed')
+    runtime=read_runtime_values(config)
+    observed=qualify_upload_runtime(config,deps,installed,project)
+    ingress_proof=observed['containers']['ingress']
+    require(observed.get('manifest_sha256') == proof['manifest_sha256']
+            and observed.get('runtime_sha256') == runtime_hash and observed.get('project') == project
+            and ingress_proof.get('container_id') == receipt['restored_ingress']
+            and ingress_proof.get('image_id') == legacy['image_id']
+            and ingress_proof.get('config_hash') == legacy['config_hash'],
+            'site edge rollback legacy ingress differs')
+    rendered=render_release(config,deps,upload_receipt=observed['upload'])
+    ingress=rendered['services']['ingress']
+    require(ingress.get('image') == legacy['image_ref']
+            and site_edge_signed_ingress(installed,ingress['image'],ingress_proof['image_id'],
+                                         manifest_descriptor=legacy.get('manifest_descriptor')) == proof['assets']
+            and site_edge_legacy_bindings(config,runtime,ingress.get('ports')) == legacy['bindings'],
+            'site edge rollback legacy Compose contract changed')
+    command=compose_command(config,upload_receipt=observed['upload'])
+    docker=command[:command.index('compose')]
+
+    def prove_legacy_owners():
+        descriptor=observe_site_edge_ingress_identity(config,deps,installed,legacy['image_ref'],
+                                                     receipt['restored_ingress'],legacy['image_id'])
+        require(legacy.get('manifest_descriptor') is None or descriptor==legacy['manifest_descriptor'],
+                'site edge rollback manifest identity changed')
+        bindings=[]
+        for selector in ('{{json .HostConfig.PortBindings}}','{{json .NetworkSettings.Ports}}'):
+            raw=check_output(config,deps,docker+['container','inspect','--format',selector,receipt['restored_ingress']])
+            bindings.append(json.loads(raw,object_pairs_hook=unique_upload_json))
+        verify_site_edge_legacy_bindings(legacy['bindings'],*bindings)
+        # No remaining outer edge can seize the original port on Docker reboot.
+        # Both the exact operation label and deterministic reserved name must
+        # be absent, including stopped containers. No arbitrary container stop.
+        for selector in ('label='+SITE_EDGE_OPERATION_LABEL+'='+receipt['operation'],
+                         'name=^/'+site_edge_outer_name(project)+'$'):
+            require(not check_output(config,deps,docker+['ps','--all','--no-trunc','--filter',selector,'--format','{{.ID}}']),
+                    'site edge rollback still has outer container')
+    prove_legacy_owners()
+    verify_database_migrations(config,deps,installed)
+    smoke_https(config,deps)
+    require(qualify_upload_runtime(config,deps,installed,project) == observed,
+            'site edge rollback application runtime changed')
+    prove_legacy_owners()
+    require(read_installed_lock() == (installed,signed_bytes),'site edge rollback installed generation changed')
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    return {'container_id':receipt['restored_ingress'],'image_id':legacy['image_id'],
+            'config_hash':legacy['config_hash'],'bindings':legacy['bindings']}
+
+
+def retire_site_edge_rollback(config,deps,lock_fds,receipt):
+    """Clear only exact recovered marker, after durable terminal proof."""
+    observed=verify_site_edge_rollback_restored(config,deps,lock_fds,receipt)
+    attempts=CONFIG_PATH.parent/'site-edge'/'attempts'
+    ensure_site_edge_private_directory(attempts)
+    terminal=attempts/(receipt['operation']+'.json')
+    outcome={'format':'homecloud-site-edge-terminal-v1','outcome':'ROLLED_BACK',
+             'intent':receipt,'restored_legacy':observed}
+    raw=(canonical(outcome)+'\n').encode()
+    if os.path.lexists(terminal):
+        require(read_upload_config_bytes(terminal,0o600,16384) == raw,'site edge terminal rollback proof conflict')
+    else:
+        write_private_file(terminal,raw,0o600,gid=ROOT_GID)
+    require(read_upload_config_bytes(terminal,0o600,16384) == raw,'site edge terminal rollback proof differs')
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    path=site_edge_pending_path()
+    path.unlink()
+    fsync_dir(path.parent)
+    return outcome
+
+
+
+
+def load_site_edge_handoff_profile(config,deps,lock_fds,receipt):
+    """Re-derive exact immutable profile under the owned pending transaction."""
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    proof=receipt['enrollment'];identity=proof['manifest_sha256']
+    installed,signed_bytes=read_installed_lock()
+    key=load_public_key()
+    require(installed.get('manifest_sha256') == identity
+            and verify_local_deployment(config,deps,key) == (installed,signed_bytes),
+            'site edge handoff signed generation changed')
+    project,runtime_hash=verify_recovery_runtime(config,key,signed_updates=True)
+    require(project == proof['project'] and runtime_hash == proof['runtime_sha256'],
+            'site edge handoff runtime authority changed')
+    require(site_edge_signed_ingress(installed,proof['legacy_ingress']['image_ref'],
+                                    proof['legacy_ingress']['image_id'],
+                                    manifest_descriptor=proof['legacy_ingress'].get('manifest_descriptor')) == proof['assets'],
+            'site edge handoff signed artifact changed')
+    return site_edge_profile_context(config,installed,signed_bytes,receipt)
+
+
+def site_edge_profile_context(config,installed,signed_bytes,receipt):
+    """Re-derive exact profile bytes from previously verified signed authority."""
+    proof=receipt['enrollment'];identity=proof['manifest_sha256']
+    root=CONFIG_PATH.parent/'site-edge'
+    capsule=root/'capsules'/identity;profile=site_edge_profile_path(proof)
+    verify_deployment_parents(profile)
+    verify_deployment_directory(profile,evidence=True)
+    raw=read_upload_config_bytes(profile/'profile.json',0o600,16384)
+    require(hashlib.sha256(raw).hexdigest() == receipt['profile_sha256'], 'site edge handoff profile receipt changed')
+    profile_receipt=json.loads(raw,object_pairs_hook=unique_upload_json)
+    require(type(profile_receipt) is dict and set(profile_receipt) == {
+        'format','manifest_sha256','enrollment','socket_identity','manual_identity','files'}
+        and profile_receipt['format'] == 'homecloud-site-edge-profile-v1'
+        and profile_receipt['manifest_sha256'] == identity and profile_receipt['enrollment'] == proof,
+        'site edge profile identity differs from enrollment')
+    private=root/'private-socket'
+    verify_deployment_parents(private);verify_deployment_directory(private)
+    info=private.lstat()
+    require(info.st_gid == ROOT_GID and stat.S_IMODE(info.st_mode) == 0o755
+            and profile_receipt['socket_identity'] == [info.st_dev,info.st_ino],
+            'site edge private socket identity changed')
+    manual,manual_identity=site_edge_manual_directory()
+    require(manual_identity==profile_receipt['manual_identity'],'site edge manual directory identity changed')
+    files=render_site_edge_profile_files(config,installed,proof,capsule,profile,private)
+    require(profile_receipt['files'] == {name:hashlib.sha256(payload).hexdigest() for name,payload in files.items()},
+            'site edge profile not derivable from signed generation')
+    verify_site_edge_profile_layout(profile,profile_receipt)
+    return {'profile':profile,'capsule':capsule,'private':private,'manual':manual,'profile_receipt':profile_receipt,
+            'installed':installed,'runtime':read_runtime_values(config),'signed_bytes':signed_bytes}
+
+
+def site_edge_active_path():
+    return CONFIG_PATH.parent/'site-edge'/'active.json'
+
+
+def read_site_edge_active_receipt():
+    path=site_edge_active_path();verify_deployment_parents(path)
+    raw=read_upload_config_bytes(path,0o600,32768)
+    receipt=json.loads(raw,object_pairs_hook=unique_upload_json)
+    require(raw==(canonical(receipt)+'\n').encode() and type(receipt) is dict
+            and set(receipt)=={'format','intent','lock_sha256','signature_sha256','endpoint'}
+            and receipt['format']=='homecloud-site-edge-active-v1'
+            and all(type(receipt[name]) is str and HASH.fullmatch(receipt[name])
+                    for name in ('lock_sha256','signature_sha256')),
+            'invalid site edge active receipt')
+    require(validate_site_edge_intent(receipt['intent'])['phase']=='PRIVATE_READY',
+            'site edge activation lacks closed ready evidence')
+    require(type(receipt['endpoint']) is dict and set(receipt['endpoint'])=={
+        'COMPOSE_PROJECT_NAME','PUBLIC_HOST','PUBLIC_BIND_IP','PUBLIC_HTTP_PORT','PUBLIC_HTTPS_PORT',
+        'TLS_CERT_DIR','ACME_WEBROOT_DIR'} and all(type(value) is str and value
+                                                for value in receipt['endpoint'].values()),
+        'invalid site edge active endpoint')
+    return receipt
+
+
+def site_edge_active_endpoint(config,runtime,intent):
+    fields=('COMPOSE_PROJECT_NAME','PUBLIC_HOST','PUBLIC_BIND_IP','PUBLIC_HTTP_PORT','PUBLIC_HTTPS_PORT',
+            'TLS_CERT_DIR','ACME_WEBROOT_DIR')
+    endpoint={field:runtime.get(field) for field in fields}
+    require(all(type(value) is str and value for value in endpoint.values())
+            and endpoint['COMPOSE_PROJECT_NAME']==intent['enrollment']['project'],
+            'site edge runtime endpoint incomplete')
+    bindings=intent['enrollment']['legacy_ingress']['bindings']
+    ports=[{'target':int(key.split('/')[0]),'published':value[0]['HostPort'],
+            'host_ip':value[0]['HostIp'],'protocol':'tcp'} for key,value in bindings.items()]
+    require(site_edge_legacy_bindings(config,runtime,ports)==bindings,'site edge active endpoint changed')
+    return endpoint
+
+
+def site_edge_active_evidence(intent):
+    return CONFIG_PATH.parent/'site-edge'/'authority'/intent['operation']
+
+
+def verify_retained_site_edge_lock(config,deps,active):
+    """Keep the original outer's signature authority independent of app updates."""
+    evidence=site_edge_active_evidence(active['intent']);verify_deployment_parents(evidence)
+    verify_deployment_directory(evidence,evidence=True)
+    require(evidence.lstat().st_gid==ROOT_GID and {path.name for path in evidence.iterdir()}=={
+        'release-lock.json','release-lock.json.sig'},'unexpected site edge retained authority layout')
+    payload=read_upload_config_bytes(evidence/'release-lock.json',0o600,MAX_BODY)
+    signature=read_upload_config_bytes(evidence/'release-lock.json.sig',0o600,MAX_BODY)
+    require(hashlib.sha256(payload).hexdigest()==active['lock_sha256']
+            and hashlib.sha256(signature).hexdigest()==active['signature_sha256'],
+            'site edge retained signature authority changed')
+    verify_signature(payload,signature.decode('ascii'),load_public_key(),deps)
+    lock=json.loads(payload,object_pairs_hook=unique_upload_json)
+    validate_lock(lock,channel=configured_channel(config))
+    identity=dict(lock);claimed=identity.pop('manifest_sha256',None)
+    proof=active['intent']['enrollment']
+    require(claimed==proof['manifest_sha256']==hashlib.sha256(canonical(identity).encode()).hexdigest()
+            and site_edge_signed_ingress(lock,proof['legacy_ingress']['image_ref'],
+                                         proof['legacy_ingress']['image_id'],
+                                         manifest_descriptor=proof['legacy_ingress'].get('manifest_descriptor'))==proof['assets'],
+            'site edge retained signed artifact differs')
+    return lock
+
+
+def qualified_active_site_edge(config,*,deps=None,verified_lock=None):
+    """Read-only qualification: an old install has no overlay; active is exact.
+
+    Future signed app generations may change the inner image but must still
+    authorize the same edge protocol and template. Outer image rotation is a
+    separate transaction, not a side effect of changing the app image ref.
+    """
+    if not os.path.lexists(site_edge_active_path()): return None
+    if deps is None: deps=Deps()
+    active=read_site_edge_active_receipt();intent=active['intent']
+    original=verify_retained_site_edge_lock(config,deps,active)
+    if verified_lock is None:
+        verified_lock,_=verify_local_deployment(config,deps,load_public_key())
+    compatible=(*SITE_EDGE_ENROLLMENT_ASSETS,'deploy/ingress/default.conf.template','deploy/ingress/upgrade.conf')
+    require(all(type(original.get('source_files',{}).get(name)) is str
+                and HASH.fullmatch(original['source_files'][name])
+                and verified_lock.get('source_files',{}).get(name)==original['source_files'][name]
+                for name in compatible),'site edge protocol change requires qualified rotation')
+    runtime=read_runtime_values(config)
+    require(site_edge_active_endpoint(config,runtime,intent)==active['endpoint'],
+            'site edge active endpoint changed')
+    context=site_edge_profile_context(config,original,None,intent)
+    if not os.path.lexists(site_edge_pending_path()):
+        require(read_upload_config_bytes(context['manual']/'AVAILABLE',0o644,128)==SITE_EDGE_MANUAL_AVAILABLE_BYTES,
+                'site edge manual availability marker not durable')
+    require(context['runtime']==runtime and read_site_edge_active_receipt()==active,
+            'site edge active authority changed during qualification')
+    return {**context,'intent':intent,'active':active,'installed':verified_lock,'original':original,
+            'path':str(context['profile']/'inner-overlay.yml')}
+
+
+def publish_site_edge_active(config,deps,lock_fds,intent,operations):
+    """Durable promotion while both locks and the admission fence are held.
+
+    This publishes topology only: READY remains absent until separately
+    verified gate reconciliation. A crash after publication retains its fence
+    and may retry only the same active receipt, never delete proven ownership.
+    """
+    require_site_edge_recovery_exclusive(lock_fds,intent)
+    require(intent['phase']=='PRIVATE_READY','site edge is not closed/private ready')
+    context=load_site_edge_handoff_profile(config,deps,lock_fds,intent)
+    require(operations.verify_private_ready(intent) is True,'site edge actual private readiness not verified')
+    signature=read_deployment_file(Path(config['compose_project_dir'])/RELEASE_EVIDENCE_DIR/'release-lock.json.sig',0o600)
+    payload=context['signed_bytes']
+    outcome={'format':'homecloud-site-edge-active-v1','intent':intent,
+             'lock_sha256':hashlib.sha256(payload).hexdigest(),
+             'signature_sha256':hashlib.sha256(signature).hexdigest(),
+             'endpoint':site_edge_active_endpoint(config,context['runtime'],intent)}
+    evidence=site_edge_active_evidence(intent);ensure_site_edge_private_directory(evidence.parent)
+    if not os.path.lexists(evidence):
+        stage=Path(tempfile.mkdtemp(prefix='.authority-',dir=evidence.parent))
+        try:
+            for name,data in (('release-lock.json',payload),('release-lock.json.sig',signature)):
+                write_private_file(stage/name,data,0o600,gid=ROOT_GID)
+            fsync_dir(stage);require(not os.path.lexists(evidence),'site edge retained authority conflict')
+            os.rename(stage,evidence);fsync_dir(evidence.parent)
+        finally:
+            if os.path.lexists(stage):shutil.rmtree(stage);fsync_dir(evidence.parent)
+    require(verify_retained_site_edge_lock(config,deps,outcome)==context['installed'],
+            'site edge retained deployment differs from verified installation')
+    path=site_edge_active_path();raw=(canonical(outcome)+'\n').encode()
+    if os.path.lexists(path):
+        require(read_site_edge_active_receipt()==outcome,'conflicting active site edge publication')
+    else:
+        write_private_file(path,raw,0o600,gid=ROOT_GID)
+    require(read_site_edge_active_receipt()==outcome,'site edge active receipt publication differs')
+    # Re-fsync in the retry path: prior process could have died immediately
+    # after replace, before its directory fsync completed.
+    fsync_dir(path.parent)
+    require_site_edge_recovery_exclusive(lock_fds,intent)
+    require(operations.verify_private_ready(intent) is True,'site edge private readiness changed')
+    publish_site_edge_manual_available(context['manual'])
+    path=site_edge_pending_path();path.unlink();fsync_dir(path.parent)
+    return outcome
+
+
+SITE_EDGE_TMPFS = {
+    '/run/homecloud-site-edge':'rw,nosuid,nodev,noexec,size=1048576,mode=0755',
+    '/var/cache/nginx':'rw,nosuid,nodev,noexec,size=67108864,mode=0755',
+}
+SITE_EDGE_CAPABILITIES = ('CHOWN','DAC_OVERRIDE','SETUID','SETGID','NET_BIND_SERVICE')
+SITE_EDGE_MEMORY = 128 * MIB
+SITE_EDGE_PIDS = 128
+
+
+def site_edge_outer_plan(receipt,context):
+    """Fixed outer container contract; no Docker socket or app-network peer.
+
+    Call only after load_site_edge_handoff_profile, which rebinds the signed
+    generation and immutable profile. The outer private socket is read-only.
+    """
+    validate_site_edge_intent(receipt)
+    proof=receipt['enrollment'];legacy=proof['legacy_ingress']
+    profile=context['profile'];capsule=context['capsule'];runtime=context['runtime']
+    mount_pairs=(
+        (profile/'outer-main.conf','/etc/nginx/nginx.conf'),
+        (profile/'outer.conf','/etc/nginx/conf.d/default.conf'),
+        (profile/'maps.conf','/etc/nginx/conf.d/00-site-edge-maps.conf'),
+        (profile/'upgrade.conf','/etc/nginx/conf.d/upgrade.conf'),
+        (profile/'startup.sh','/edge-startup.sh'),
+        (profile/'control.sh','/edge-control.sh'),
+        (capsule/'maintenance.html','/usr/share/homecloud-site-edge/maintenance.html'),
+        (capsule/'maintenance.json','/usr/share/homecloud-site-edge/maintenance.json'),
+        (capsule/'maintenance-admin.html','/usr/share/homecloud-site-edge/maintenance-admin.html'),
+        (context['manual'],'/run/homecloud-site-manual'),
+        (context['private'],'/run/homecloud-site-private'),
+        (runtime.get('TLS_CERT_DIR'),'/etc/nginx/tls'),
+        (runtime.get('ACME_WEBROOT_DIR'),'/var/www/acme'),
+    )
+    mounts=[]
+    for source,destination in mount_pairs:
+        require(isinstance(source,(str,Path)) and os.path.isabs(str(source))
+                and os.path.normpath(str(source)) == str(source)
+                and not any(ch in str(source) for ch in (',','\n','\r','\x00')),
+                'unsupported site edge bind path')
+        mounts.append({'source':str(source),'destination':destination,'readonly':True})
+    return {'name':site_edge_outer_name(proof['project']),'network':'bridge',
+            'labels':{SITE_EDGE_OPERATION_LABEL:receipt['operation'],
+                      'io.homecloud.site-edge.manifest':proof['manifest_sha256'],
+                      'io.homecloud.site-edge.profile':receipt['profile_sha256']},
+            'mounts':mounts,'bindings':legacy['bindings'],'reference':legacy['image_ref'],
+            'image_id':legacy['image_id'],'manifest_descriptor':legacy.get('manifest_descriptor'),
+            'tmpfs':dict(SITE_EDGE_TMPFS)}
+
+
+def site_edge_outer_create_args(plan):
+    """Exactly the reviewed container profile, not a user-provided command."""
+    args=['create','--name',plan['name'],'--platform','linux/amd64','--network',plan['network'],
+          '--restart','unless-stopped','--read-only','--user','0:0','--cap-drop','ALL',
+          '--security-opt','no-new-privileges:true','--memory',str(SITE_EDGE_MEMORY),
+          '--pids-limit',str(SITE_EDGE_PIDS),'--log-driver','json-file','--log-opt','max-size=10m',
+          '--log-opt','max-file=3']
+    for capability in SITE_EDGE_CAPABILITIES:
+        args+=['--cap-add',capability]
+    for key,value in plan['labels'].items():
+        args+=['--label',key+'='+value]
+    for port,items in plan['bindings'].items():
+        require(len(items)==1,'invalid site edge publish profile')
+        item=items[0]
+        args+=['--publish',item['HostIp']+':'+item['HostPort']+':'+port]
+    for mount in plan['mounts']:
+        args+=['--mount','type=bind,src='+mount['source']+',dst='+mount['destination']+',readonly']
+    for target,options in plan['tmpfs'].items():
+        args+=['--tmpfs',target+':'+options]
+    return args+['--entrypoint','/bin/sh',plan['reference'],'/edge-startup.sh']
+
+
+def verify_site_edge_outer_inspection(plan, inspected, *, running):
+    """Prove ownership, read-only mounts, exact digest/ports and boot profile."""
+    require((running is None or type(running) is bool) and type(inspected) is dict,'invalid site edge container evidence')
+    config=inspected.get('Config');host=inspected.get('HostConfig');state=inspected.get('State')
+    require(all(type(item) is dict for item in (config,host,state)), 'incomplete site edge container evidence')
+    labels=config.get('Labels')
+    require(type(labels) is dict and all(labels.get(key)==value for key,value in plan['labels'].items())
+            and not any(key.startswith('com.docker.compose.') for key in labels)
+            and inspected.get('Name') == '/'+plan['name']
+            and type(inspected.get('Id')) is str and HASH.fullmatch(inspected['Id'])
+            and inspected.get('Image') == plan['image_id'] and config.get('Image') == plan['reference']
+            and config.get('Entrypoint') == ['/bin/sh'] and config.get('Cmd') == ['/edge-startup.sh']
+            and config.get('User') == '0:0', 'site edge container identity/profile differs')
+    verify_site_edge_container_manifest_descriptor(inspected,plan.get('manifest_descriptor'))
+    def caps(values):
+        require(type(values) is list and all(type(value) is str for value in values),'invalid site edge capabilities')
+        return {value.removeprefix('CAP_') for value in values}
+    require(host.get('NetworkMode') == plan['network'] and host.get('ReadonlyRootfs') is True
+            and host.get('Privileged') is False and host.get('Memory') == SITE_EDGE_MEMORY
+            and host.get('PidsLimit') == SITE_EDGE_PIDS
+            and caps(host.get('CapDrop')) == {'ALL'} and caps(host.get('CapAdd')) == set(SITE_EDGE_CAPABILITIES)
+            and host.get('SecurityOpt') == ['no-new-privileges:true']
+            and host.get('RestartPolicy',{}).get('Name') == 'unless-stopped'
+            and (host.get('PortBindings') or {}) == plan['bindings'] and host.get('Tmpfs') == plan['tmpfs']
+            and host.get('LogConfig') == {'Type':'json-file','Config':{'max-size':'10m','max-file':'3'}},
+            'site edge Docker security/runtime profile differs')
+    expected={mount['destination']:{'source':mount['source'],'readonly':True} for mount in plan['mounts']}
+    actual={}
+    mounts=inspected.get('Mounts')
+    require(type(mounts) is list,'site edge bind mount inspection missing')
+    for mount in mounts:
+        require(type(mount) is dict and type(mount.get('Destination')) is str,'invalid site edge mount')
+        if mount.get('Type') == 'tmpfs' and mount['Destination'] in plan['tmpfs']:
+            continue
+        require(mount.get('Type') == 'bind' and mount['Destination'] not in actual,
+                'unexpected site edge mount')
+        actual[mount['Destination']]={'source':mount.get('Source'),'readonly':mount.get('RW') is False}
+    require(actual == expected,'site edge bind mount contract differs')
+    if running is None:
+        # Ownership alone is enough to stop this exact failed/restarting edge
+        # during rollback, never enough to grant readiness or bind proof.
+        return inspected['Id']
+    require(state.get('Paused') is False and state.get('Restarting') is False and state.get('Dead') is False,
+            'unqualified site edge container state')
+    if running:
+        require(state.get('Running') is True and state.get('Status') == 'running', 'site edge is not running')
+        network=inspected.get('NetworkSettings',{})
+        require(network.get('Ports') == plan['bindings'] and set(network.get('Networks',{})) == {plan['network']},
+                'site edge actual public port or network ownership differs')
+    else:
+        require(state.get('Running') is False and state.get('Status') in ('created','exited'),
+                'site edge is not stopped')
+    return inspected['Id']
+
+
+
+def site_edge_verify_private_compose(before, after, profile, private):
+    """Only the exact prepared ingress port/template/socket delta may apply."""
+    require(type(before) is dict and type(after) is dict
+            and {k:v for k,v in before.items() if k != 'services'} == {k:v for k,v in after.items() if k != 'services'}
+            and {k:v for k,v in before['services'].items() if k != 'ingress'} ==
+                {k:v for k,v in after['services'].items() if k != 'ingress'}, 'site edge private Compose resources changed')
+    original=before['services']['ingress']; candidate=after['services']['ingress']
+    require(not candidate.get('ports') and {k:v for k,v in original.items() if k not in ('ports','volumes')} ==
+            {k:v for k,v in candidate.items() if k not in ('ports','volumes')}, 'site edge private ingress settings changed')
+    old={item['target']:item for item in original['volumes']}
+    new={item['target']:item for item in candidate['volumes']}
+    target='/etc/nginx/templates/default.conf.template'; socket_target='/run/homecloud-site-private'
+    require(len(old)==len(original['volumes']) and len(new)==len(candidate['volumes'])
+            and target in old and socket_target not in old and set(new)==set(old)|{socket_target}
+            and all(new[key]==value for key,value in old.items() if key != target), 'site edge private mount set changed')
+    for key,source,readonly in ((target,profile/'inner.conf.template',True),(socket_target,private,False)):
+        mount=new[key]
+        require(set(mount) <= {'type','target','source','read_only','bind'}
+                and mount.get('type')=='bind' and mount.get('source')==str(source)
+                and mount.get('read_only',False) is readonly
+                and mount.get('bind')=={'create_host_path':False}, 'site edge private mount authority changed')
+    return candidate
+
+
+def site_edge_https_closed_probe(bindings, host, expected_sha):
+    """Local same-endpoint TLS probe; never trust a bare unrelated 503."""
+    import http.client
+    endpoint=bindings['443/tcp'][0]
+    address='127.0.0.1' if endpoint['HostIp']=='0.0.0.0' else endpoint['HostIp']
+    connection=http.client.HTTPSConnection(address,int(endpoint['HostPort']),timeout=3,
+                                           context=ssl._create_unverified_context())
+    try:
+        connection.request('GET','/',headers={'Host':host,'Accept':'text/html'})
+        response=connection.getresponse();body=response.read(65537)
+        require(response.status==503 and response.getheader('Retry-After')=='60'
+                and response.getheader('Cache-Control')=='no-store'
+                and (response.getheader('Content-Type') or '').startswith('text/html')
+                and hashlib.sha256(body).hexdigest()==expected_sha, 'site edge closed public smoke differs')
+    finally:
+        connection.close()
+
+
+def site_edge_private_probe(socket_directory,host):
+    """Direct host-only Unix probe; never install a public health bypass."""
+    import http.client
+    import socket
+    path=socket_directory/'ingress.sock'
+    info=path.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid==ROOT_UID,'unqualified site edge private socket')
+    class PrivateHTTP(http.client.HTTPConnection):
+        def connect(self):
+            self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout);self.sock.connect(str(path))
+    connection=PrivateHTTP(host,timeout=3)
+    try:
+        connection.request('GET','/',headers={'Host':host,'Accept':'text/html'})
+        response=connection.getresponse()
+        require(response.status==200,'site edge private application smoke differs')
+    finally:
+        connection.close()
+    require(os.path.samestat(info,path.lstat()),'site edge private probe socket changed')
+
+
+class SignedSiteEdgeHandoff:
+    """Operation adapter for the durable edge enrollment driver.
+
+    Intentionally not wired to archive or CLI. The forward boundary is CLOSED
+    PRIVATE_READY. This adapter does not publish an active app profile or open
+    READY. All mutating Docker commands are scoped to exact ingress/edge only.
+    """
+    def __init__(self,config,deps,lock_fds):
+        self.config=config;self.deps=deps;self.locks=lock_fds
+
+    def context(self,receipt):
+        return load_site_edge_handoff_profile(self.config,self.deps,self.locks,receipt)
+
+    def output(self,args,timeout=60):
+        return check_output(self.config,self.deps,args,timeout=timeout)
+
+    def docker(self,*args,timeout=60):
+        return self.output(docker_prefix(self.config)+list(args),timeout)
+
+    def inspect(self,identity):
+        require(type(identity) is str and HASH.fullmatch(identity),'unqualified site edge container ID')
+        value=json.loads(self.docker('container','inspect','--format','{{json .}}',identity),object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and value.get('Id')==identity,'site edge container identity changed')
+        return value
+
+    def legacy_command(self,context):
+        upload=read_upload_lifecycle_contract(self.config,context['installed'])
+        return compose_command(self.config,upload_receipt=upload,include_site_edge=False)
+
+    def private_command(self,context):
+        legacy=self.legacy_command(context)
+        cmd=legacy+['-f',str(context['profile']/'inner-overlay.yml')]
+        before=json.loads(self.output(legacy+['config','--format','json']),object_pairs_hook=unique_upload_json)
+        after=json.loads(self.output(cmd+['config','--format','json']),object_pairs_hook=unique_upload_json)
+        candidate=site_edge_verify_private_compose(before,after,context['profile'],context['private'])
+        return cmd,candidate
+
+    def ingress_id(self,command):
+        value=self.output(command+['ps','--all','-q','ingress'])
+        require(not value or HASH.fullmatch(value),'ambiguous site edge ingress identity')
+        return value or None
+
+    def config_hash(self,command):
+        fields=self.output(command+['config','--hash','ingress']).split()
+        require(len(fields)==2 and fields[0]=='ingress' and HASH.fullmatch(fields[1]),'invalid site edge Compose hash')
+        return fields[1]
+
+    def check_ingress_owner(self,receipt,actual,config_hash):
+        proof=receipt['enrollment']; legacy=proof['legacy_ingress']
+        labels=actual.get('Config',{}).get('Labels',{})
+        require(type(labels) is dict and labels.get('com.docker.compose.project')==proof['project']
+                and labels.get('com.docker.compose.service')=='ingress'
+                and labels.get('com.docker.compose.config-hash')==config_hash
+                and labels.get('com.docker.compose.project.working_dir')==self.config['compose_project_dir']
+                and actual.get('Image')==legacy['image_id'] and actual.get('Config',{}).get('Image')==legacy['image_ref'],
+                'unowned site edge ingress container')
+        verify_site_edge_container_manifest_descriptor(actual,legacy.get('manifest_descriptor'))
+
+    def legacy_observation(self,receipt,context,identity,*,running,healthy=True):
+        expected=receipt['enrollment']['legacy_ingress']
+        actual=self.inspect(identity);self.check_ingress_owner(receipt,actual,expected['config_hash'])
+        configured=actual['HostConfig'].get('PortBindings'); live=actual['NetworkSettings'].get('Ports')
+        require(configured==expected['bindings'],'legacy site edge ingress configured ports differ')
+        if running:
+            require(actual['State'].get('Running') is True and actual['State'].get('Status')=='running'
+                    and (not healthy or actual['State'].get('Health',{}).get('Status')=='healthy'),
+                    'legacy site edge ingress not healthy')
+            verify_site_edge_legacy_bindings(expected['bindings'],configured,live)
+        else:
+            require(actual['State'].get('Running') is False and actual['State'].get('Status') in ('created','exited')
+                    and not any(live.values() if type(live) is dict else ()), 'legacy site edge ingress not stopped')
+        return actual
+
+    def outer_if_present(self,receipt,context,*,ownership_only=False):
+        plan=site_edge_outer_plan(receipt,context)
+        results=[]
+        for selector in ('label='+SITE_EDGE_OPERATION_LABEL+'='+receipt['operation'],'name=^/'+plan['name']+'$'):
+            value=self.docker('ps','--all','--no-trunc','--filter',selector,'--format','{{.ID}}')
+            require(not value or HASH.fullmatch(value),'ambiguous reserved site edge owner')
+            results.append(value)
+        require(results[0]==results[1],'reserved site edge container not owned by operation')
+        if not results[0]: return None
+        actual=self.inspect(results[0]);running=actual['State'].get('Running')
+        identity=verify_site_edge_outer_inspection(plan,actual,running=None if ownership_only else running)
+        require(receipt['edge_container'] is None or receipt['edge_container']==identity,'site edge recorded owner changed')
+        return actual
+
+    def owned_edge_if_present(self,receipt):
+        # Discovery for rollback only: exact static ownership may be established
+        # even when the process failed or is restarting. Not a readiness proof.
+        actual=self.outer_if_present(receipt,self.context(receipt),ownership_only=True)
+        return actual['Id'] if actual else None
+
+    def prove_prepared(self,receipt):
+        context=self.context(receipt);old=receipt['enrollment']['legacy_ingress']['container_id']
+        require(self.ingress_id(self.legacy_command(context))==old,'legacy site edge owner changed')
+        self.legacy_observation(receipt,context,old,running=True)
+        require(self.outer_if_present(receipt,context) is None,'unexpected outer before create intent')
+        self.private_command(context)  # real Compose render before any stop
+        require(not list(context['private'].iterdir()),'private socket directory not vacant')
+        return True
+
+    def create_edge(self,receipt):
+        context=self.context(receipt);actual=self.outer_if_present(receipt,context)
+        if actual is None:
+            plan=site_edge_outer_plan(receipt,context)
+            identity=self.docker(*site_edge_outer_create_args(plan),timeout=120)
+            require(type(identity) is str and HASH.fullmatch(identity),'invalid created site edge identity')
+            actual=self.outer_if_present(receipt,context)
+            require(actual is not None and actual['Id']==identity,'created site edge owner differs')
+        require(actual['State']['Status']=='created' and actual['State']['Running'] is False,
+                'outer must be verified created and stopped before legacy stop')
+        return actual['Id']
+
+    def stop_legacy(self,receipt):
+        context=self.context(receipt);outer=self.outer_if_present(receipt,context)
+        require(outer is not None and outer['Id']==receipt['edge_container']
+                and outer['State']['Status']=='created' and outer['State']['Running'] is False,
+                'verified stopped outer missing before legacy stop')
+        old=receipt['enrollment']['legacy_ingress']['container_id']
+        require(self.ingress_id(self.legacy_command(context))==old,'legacy site edge owner changed')
+        state=self.inspect(old)['State']['Running']
+        require(type(state) is bool,'invalid legacy site edge state')
+        self.legacy_observation(receipt,context,old,running=state)
+        if state: self.docker('container','stop','--time','60',old,timeout=90)
+        self.legacy_observation(receipt,context,old,running=False)
+        return True
+
+    def close_outer_and_probe(self,receipt,context,actual):
+        require(actual['State']['Running'] is True,'outer not running for maintenance smoke')
+        identity=actual['Id']
+        deadline=time.monotonic()+15
+        while True:
+            try:
+                start=self.docker('exec',identity,'cat','/run/homecloud-site-edge/START')
+                require(re.fullmatch(r'[0-9a-f]{32}',start),'invalid outer start nonce')
+                break
+            except (Refusal,OSError,subprocess.SubprocessError):
+                require(time.monotonic()<deadline,'site edge start nonce unavailable')
+                require(self.outer_if_present(receipt,context)['Id']==identity,'outer changed before startup')
+                time.sleep(.2)
+        self.docker('exec',identity,'/bin/sh','/edge-control.sh','close',start)
+        require(self.outer_if_present(receipt,context)['Id']==identity,'outer changed during gate closure')
+        while True:
+            try:
+                site_edge_https_closed_probe(receipt['enrollment']['legacy_ingress']['bindings'],
+                    self.config['public_host'],receipt['enrollment']['assets']['deploy/site-edge/maintenance.html'])
+                break
+            except OSError:
+                require(time.monotonic()<deadline,'site edge closed listener unavailable')
+                time.sleep(.2)
+        require(self.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
+                'outer restarted during closed smoke')
+
+    def start_closed_edge(self,receipt):
+        context=self.context(receipt);old=receipt['enrollment']['legacy_ingress']['container_id']
+        self.legacy_observation(receipt,context,old,running=False)
+        actual=self.outer_if_present(receipt,context)
+        require(actual is not None and actual['Id']==receipt['edge_container'],'recorded site edge owner unavailable')
+        if not actual['State']['Running']:
+            self.docker('container','start',actual['Id'])
+            actual=self.outer_if_present(receipt,context)
+        self.close_outer_and_probe(receipt,context,actual)
+        return True
+
+    def private_observation(self,receipt,context,command,candidate,identity,*,healthy=False):
+        actual=self.inspect(identity);self.check_ingress_owner(receipt,actual,self.config_hash(command))
+        require(identity!=receipt['enrollment']['legacy_ingress']['container_id']
+                and not actual['HostConfig'].get('PortBindings')
+                and not any((actual['NetworkSettings'].get('Ports') or {}).values()),'private ingress has a public port')
+        expected={item['target']:(item['source'],not item.get('read_only',False)) for item in candidate['volumes']}
+        mounts=actual.get('Mounts')
+        require(type(mounts) is list and all(item.get('Type')=='bind' for item in mounts)
+                and len(mounts)==len(expected) and {item['Destination']:(item['Source'],item['RW']) for item in mounts}==expected,
+                'private ingress mount authority changed')
+        if healthy:
+            require(actual['State'].get('Running') is True and actual['State'].get('Health',{}).get('Status')=='healthy',
+                    'private ingress is not healthy')
+        return actual
+
+    def private_if_present(self,receipt):
+        context=self.context(receipt);cmd,candidate=self.private_command(context);identity=self.ingress_id(cmd)
+        if identity is None or identity==receipt['enrollment']['legacy_ingress']['container_id']: return None
+        self.private_observation(receipt,context,cmd,candidate,identity)
+        require(receipt['private_ingress'] is None or receipt['private_ingress']==identity,'private ingress owner changed')
+        return identity
+
+    def wait_healthy(self,identity):
+        deadline=time.monotonic()+60
+        while time.monotonic()<deadline:
+            state=self.inspect(identity)['State']
+            require(state.get('Running') is True and state.get('Status')=='running','site edge ingress failed to start')
+            if state.get('Health',{}).get('Status')=='healthy': return
+            time.sleep(1)
+        raise Refusal('site edge ingress health expired')
+
+    def start_private_ingress(self,receipt):
+        context=self.context(receipt);outer=self.outer_if_present(receipt,context)
+        require(outer is not None,'site edge outer missing')
+        self.close_outer_and_probe(receipt,context,outer)
+        cmd,candidate=self.private_command(context);identity=self.ingress_id(cmd)
+        old=receipt['enrollment']['legacy_ingress']['container_id']
+        if identity==old:
+            self.legacy_observation(receipt,context,old,running=False)
+            self.output(cmd+['up','--detach','--no-build','--no-deps','--force-recreate','ingress'],timeout=120)
+            identity=self.ingress_id(cmd)
+        require(identity is not None and identity!=old,'site edge private ingress not created')
+        self.private_observation(receipt,context,cmd,candidate,identity)
+        self.wait_healthy(identity)
+        self.private_observation(receipt,context,cmd,candidate,identity,healthy=True)
+        site_edge_private_probe(context['private'],self.config['public_host'])
+        self.close_outer_and_probe(receipt,context,self.outer_if_present(receipt,context))
+        return identity
+
+    def verify_private_ready(self,receipt):
+        context=self.context(receipt);outer=self.outer_if_present(receipt,context)
+        require(outer is not None and receipt['phase']=='PRIVATE_READY','site edge closed outer unavailable')
+        self.close_outer_and_probe(receipt,context,outer)
+        cmd,candidate=self.private_command(context);identity=self.ingress_id(cmd)
+        require(identity==receipt['private_ingress'],'private ingress owner changed before activation')
+        self.private_observation(receipt,context,cmd,candidate,identity,healthy=True)
+        site_edge_private_probe(context['private'],self.config['public_host'])
+        verify_database_migrations(self.config,self.deps,context['installed'])
+        self.close_outer_and_probe(receipt,context,self.outer_if_present(receipt,context))
+        return True
+
+    def remove_owned_edge(self,receipt):
+        context=self.context(receipt);actual=self.outer_if_present(receipt,context,ownership_only=True)
+        if actual is None: return True
+        identity=actual['Id']
+        if actual['State']['Running'] or actual['State'].get('Restarting'):
+            # Closing the exact owned edge is preferred, but an unhealthy or
+            # restarting owned edge must not prevent restoring legacy. The
+            # durable admission fence stays in force. Reverify static ownership
+            # before stopping the exact ID even if healthy close/probe fails.
+            if actual['State']['Running'] and not actual['State'].get('Restarting'):
+                try:
+                    self.close_outer_and_probe(receipt,context,actual)
+                except (Refusal,OSError,subprocess.SubprocessError):
+                    pass
+            observed=self.outer_if_present(receipt,context,ownership_only=True)
+            require(observed is not None and observed['Id']==identity,'edge rollback ownership changed before stop')
+            self.docker('container','stop','--time','10',identity,timeout=30)
+        actual=self.outer_if_present(receipt,context,ownership_only=True)
+        require(actual is not None and actual['Id']==identity and actual['State']['Running'] is False
+                and actual['State'].get('Restarting') is False,
+                'site edge stop not verified before removal')
+        self.docker('container','rm',identity)
+        require(self.outer_if_present(receipt,context,ownership_only=True) is None,'site edge outer removal not verified')
+        return True
+
+    def restore_legacy(self,receipt):
+        context=self.context(receipt)
+        require(self.outer_if_present(receipt,context) is None,'outer still owns site edge endpoint')
+        cmd=self.legacy_command(context);identity=self.ingress_id(cmd)
+        old=receipt['enrollment']['legacy_ingress']['container_id']
+        # If the legacy recreate succeeded but the reply/journal advance was
+        # lost, the legitimate restored owner has a NEW ID. Classify using the
+        # recorded signed legacy config hash, then independently verify exact
+        # image/project/working directory/ports before start or trust. Never
+        # recreate an already recovered legacy container a second time.
+        actual=self.inspect(identity) if identity is not None else None
+        labels=actual.get('Config',{}).get('Labels',{}) if actual is not None else {}
+        legacy_hash=receipt['enrollment']['legacy_ingress']['config_hash']
+        if identity==old or (identity is not None and type(labels) is dict
+                             and labels.get('com.docker.compose.config-hash')==legacy_hash):
+            state=actual['State']['Running']
+            require(type(state) is bool,'invalid legacy restore state')
+            self.legacy_observation(receipt,context,identity,running=state,healthy=False)
+            if not state:
+                self.docker('container','start',identity)
+            self.wait_healthy(identity)
+        else:
+            if identity is not None:
+                private,candidate=self.private_command(context)
+                self.private_observation(receipt,context,private,candidate,identity)
+                require(receipt['private_ingress'] is None or receipt['private_ingress']==identity,
+                        'rollback private ingress owner changed')
+            self.output(cmd+['up','--detach','--no-build','--no-deps','--force-recreate','ingress'],timeout=120)
+            identity=self.ingress_id(cmd)
+            require(identity is not None,'legacy ingress not recreated')
+            self.wait_healthy(identity)
+        self.legacy_observation(receipt,context,identity,running=True)
+        smoke_https(self.config,self.deps)
+        require(self.outer_if_present(receipt,context) is None,'outer unexpectedly reappeared during rollback')
+        return identity
+
+def start_active_site_edge(config,deps,edge,handler):
+    intent=edge['intent'];actual=handler.outer_if_present(intent,edge)
+    require(actual is not None,'active site edge exact owner missing')
+    if not actual['State']['Running']:
+        # This precise signed standalone edge is expected to survive restarts.
+        # Starting it cannot publish READY: its startup always clears the nonce.
+        handler.docker('container','start',actual['Id'])
+        actual=handler.outer_if_present(intent,edge)
+    require(actual is not None and actual['Id']==intent['edge_container'] and actual['State']['Running'] is True,
+            'active site edge exact public owner unavailable')
+    return actual
+
+
+def close_active_site_edge(config,deps,*,lock_fds=None):
+    """Signed host-only fail-closed barrier before an application stop.
+
+    Never stop/remove the edge. Closing is safe/idempotent even during rollback;
+    it cannot authorize a storage mutation or reopen admission. A failed gate
+    prevents the ordinary stop path from proceeding.
+    """
+    edge=qualified_active_site_edge(config,deps=deps)
+    if edge is None: return False
+    if lock_fds is not None: verify_ssd_rollback_locks(lock_fds)
+    handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
+    actual=start_active_site_edge(config,deps,edge,handler)
+    handler.close_outer_and_probe(edge['intent'],edge,actual)
+    return True
+
+
+def require_site_edge_host_idle(lock_fds, *, nas_state=None):
+    verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation(**({"nas_state":nas_state} if nas_state is not None else {}))
+    require(not journal_exists() and not any(os.path.lexists(path) for path in (
+        checkpoint_intent(),BASE_DIR/'status'/'archiving.json',site_edge_pending_path(),
+    )), 'site edge host maintenance remains active')
+    path=BASE_DIR/'status'/'current.json'
+    if os.path.lexists(path):
+        status=read_json_root(path,0o640,GID,4096,(1,2))
+        require(status.get('format')==STATUS_FORMAT and (status.get('status')=='STOP'
+                or (status.get('status'),status.get('phase'))==('INSTALLED','COMPLETE')),
+                'site edge current update is not terminal')
+
+
+def site_edge_verify_public_after_open(config,deps,edge):
+    binding=edge['intent']['enrollment']['legacy_ingress']['bindings']['443/tcp'][0]
+    bind=ipaddress.IPv4Address(binding['HostIp']);address='127.0.0.1' if bind.is_unspecified else str(bind)
+    for _ in range(3):
+        manual_open=site_edge_manual_open(edge['manual'])
+        try:
+            if manual_open:
+                status=deps.smoke_get('https://'+address+':'+binding['HostPort']+'/',config['public_host'])
+                require(status==200,'site edge public endpoint did not resume')
+            else:
+                site_edge_https_closed_probe(edge['intent']['enrollment']['legacy_ingress']['bindings'],
+                     config['public_host'],edge['intent']['enrollment']['assets']['deploy/site-edge/maintenance.html'])
+        except (Refusal,OSError,subprocess.SubprocessError):
+            if site_edge_manual_open(edge['manual'])!=manual_open:continue
+            raise
+        if site_edge_manual_open(edge['manual'])==manual_open:return
+    raise Refusal('site edge manual state changed during public readiness smoke')
+
+
+
+def open_active_site_edge(config,deps,lock_fds,*,nas_state=None):
+    """Open the host READY gate only for exact signed, healthy current boot.
+
+    Manual closure is independent at the outer request gate; the host never
+    resets it when opening READY. The generation/nonce record is ephemeral.
+    """
+    edge=qualified_active_site_edge(config,deps=deps)
+    if edge is None: return False
+    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
+    installed,payload=read_installed_lock()
+    require(edge['installed']==installed and verify_local_deployment(config,deps,load_public_key())==(installed,payload),
+            'site edge installed authority differs from active application')
+    manifest=installed['manifest_sha256'];intent=edge['intent'];handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
+    actual=start_active_site_edge(config,deps,edge,handler);identity=actual['Id']
+    start=handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')
+    require(re.fullmatch(r'[0-9a-f]{32}',start),'invalid active site edge boot nonce')
+    project,runtime_hash=verify_recovery_runtime(config,load_public_key(),signed_updates=True)
+    require(project==intent['enrollment']['project'],'site edge active app project changed')
+    proof=qualify_upload_runtime(config,deps,installed,project)
+    require(proof['manifest_sha256']==manifest and proof['runtime_sha256']==runtime_hash,
+            'site edge application health differs from generation')
+    verify_database_migrations(config,deps,installed)
+    site_edge_private_probe(edge['private'],config['public_host'])
+    require(qualify_upload_runtime(config,deps,installed,project)==proof
+            and read_installed_lock()==(installed,payload)
+            and qualified_active_site_edge(config,deps=deps)==edge,
+            'site edge signed application authority changed during health check')
+    require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
+    require(handler.outer_if_present(intent,edge)['Id']==identity
+            and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
+            'site edge active boot changed during private smoke')
+    marker=start+' '+manifest
+    try:
+        # Reading the existing positive record avoids rewriting at every timer
+        # tick; a missing/invalid record is not an open permission.
+        observed=handler.docker('exec',identity,'cat','/run/homecloud-site-edge/READY')
+    except (Refusal,OSError,subprocess.SubprocessError): observed=''
+    try:
+        if observed != marker:
+            handler.docker('exec',identity,'/bin/sh','/edge-control.sh','open',start,manifest)
+        require(handler.docker('exec',identity,'cat','/run/homecloud-site-edge/READY')==marker
+                and handler.outer_if_present(intent,edge)['Id']==identity
+                and handler.docker('exec',identity,'cat','/run/homecloud-site-edge/START')==start,
+                'site edge READY generation or boot differs')
+        site_edge_verify_public_after_open(config,deps,edge)
+        require_site_edge_host_idle(lock_fds,**({"nas_state":nas_state} if nas_state is not None else {}))
+    except (Refusal,OSError,subprocess.SubprocessError):
+        # If the boot already changed, its independent startup closes READY.
+        # Never pass a fresh unverified nonce in a failed readiness operation.
+        try: handler.docker('exec',identity,'/bin/sh','/edge-control.sh','close',start)
+        except (Refusal,OSError,subprocess.SubprocessError): pass
+        raise
+    return True
+
+
+def request_site_edge_rollback(lock_fds, receipt, operations):
+    """Record rollback including exactly re-observed, previously uncertain IDs."""
+    if receipt['phase'] in SITE_EDGE_ROLLBACK_PHASES:
+        return receipt
+    discovered={}
+    if receipt['phase'] == 'EDGE_CREATE_INTENT':
+        value=operations.owned_edge_if_present(receipt)
+        if value is not None:
+            require(type(value) is str and HASH.fullmatch(value),'unverified edge ownership during rollback')
+            discovered['edge_container']=value
+    if receipt['phase'] == 'PRIVATE_START_INTENT':
+        value=operations.private_if_present(receipt)
+        if value is not None:
+            require(type(value) is str and HASH.fullmatch(value),'unverified private ingress during rollback')
+            discovered['private_ingress']=value
+    return advance_site_edge_enrollment_intent(lock_fds,receipt,'ROLLBACK_INTENT',**discovered)
+
+
+def drive_site_edge_enrollment(config,deps,lock_fds,operations,*,rollback=False):
+    """Durable cutover/rollback sequence; explicit operation adapters only.
+
+    This is not a CLI or archive entrypoint. A future adapter must bind the exact
+    signed profile and observe container/port/health authority on each callback,
+    including replay after a lost command reply. Journal errors never authorize
+    next actions. PRIVATE_READY is still CLOSED and not an active installation.
+    """
+    require(type(rollback) is bool,'invalid site edge recovery direction')
+    receipt=read_site_edge_enrollment_intent()
+    require_site_edge_recovery_exclusive(lock_fds,receipt)
+    if rollback:
+        receipt=request_site_edge_rollback(lock_fds,receipt,operations)
+    for _ in range(16):
+        require_site_edge_recovery_exclusive(lock_fds,receipt)
+        phase=receipt['phase']
+        if phase == 'PRIVATE_READY':
+            return receipt
+        if phase == 'LEGACY_RESTORED':
+            return retire_site_edge_rollback(config,deps,lock_fds,receipt)
+        if phase in SITE_EDGE_ROLLBACK_PHASES:
+            if phase == 'ROLLBACK_INTENT':
+                require(operations.remove_owned_edge(receipt) is True,'owned edge removal not verified')
+                receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,'EDGE_RELEASED')
+            elif phase == 'EDGE_RELEASED':
+                receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,'LEGACY_RESTORE_INTENT')
+            elif phase == 'LEGACY_RESTORE_INTENT':
+                restored=operations.restore_legacy(receipt)
+                require(type(restored) is str and HASH.fullmatch(restored),'restored legacy ingress not verified')
+                receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,'LEGACY_RESTORED',restored_ingress=restored)
+            else:
+                raise Refusal('unknown site edge rollback phase')
+            continue
+        # Any operational refusal after a durable intent is recoverable via a
+        # separately durable rollback intent. Errors writing/reading the journal
+        # itself are not caught here and cannot authorize further side effects.
+        observed={}
+        try:
+            if phase == 'ADMISSION_CLOSED':
+                require(operations.prove_prepared(receipt) is True,'site edge preparation not verified')
+            elif phase == 'LEGACY_STOP_INTENT':
+                require(operations.stop_legacy(receipt) is True,'legacy ingress stop not verified')
+            elif phase == 'EDGE_CREATE_INTENT':
+                identity=operations.create_edge(receipt)
+                require(type(identity) is str and HASH.fullmatch(identity),'created edge not verified')
+                observed['edge_container']=identity
+            elif phase == 'EDGE_START_INTENT':
+                require(operations.start_closed_edge(receipt) is True,'edge closed/port ownership not verified')
+            elif phase == 'PRIVATE_START_INTENT':
+                identity=operations.start_private_ingress(receipt)
+                require(type(identity) is str and HASH.fullmatch(identity),'private ingress not verified')
+                observed['private_ingress']=identity
+            else:
+                require(phase in ('LEGACY_STOPPED','EDGE_CREATED','EDGE_CLOSED'),'unknown site edge forward phase')
+        except (Refusal,OSError,subprocess.SubprocessError):
+            receipt=request_site_edge_rollback(lock_fds,receipt,operations)
+            continue
+        receipt=advance_site_edge_enrollment_intent(lock_fds,receipt,
+            SITE_EDGE_FORWARD_TRANSITIONS[phase],**observed)
+    raise Refusal('site edge recovery phase bound exhausted')
+
+def site_edge_generation_rolled_back(identity):
+    attempts=CONFIG_PATH.parent/'site-edge'/'attempts'
+    if not os.path.lexists(attempts): return False
+    verify_deployment_parents(attempts);verify_deployment_directory(attempts,evidence=True)
+    for path in attempts.iterdir():
+        if not re.fullmatch(r'[0-9a-f]{32}\.json',path.name): continue
+        value=json.loads(read_upload_config_bytes(path,0o600,16384),object_pairs_hook=unique_upload_json)
+        require(type(value) is dict and value.get('format')=='homecloud-site-edge-terminal-v1'
+                and value.get('outcome')=='ROLLED_BACK','invalid site edge terminal attempt')
+        intent=validate_site_edge_intent(value.get('intent'))
+        require(path.name==intent['operation']+'.json' and intent['phase']=='LEGACY_RESTORED',
+                'invalid site edge rollback attempt identity')
+        if intent['enrollment']['manifest_sha256']==identity: return True
+    return False
+
+
+def reconcile_site_edge_after_archive(config,deps,lock_fds):
+    """Independent edge activation after the stock signed transition retires.
+
+    This is the existing signed archive timer, not another Compose service.
+    Pending intent takes priority over ordinary archival admission. A proven
+    rolled-back cutover preserves the original public app; do not loop through
+    a failed port cutover on every timer tick of that same generation.
+    """
+    verify_ssd_rollback_locks(lock_fds)
+    pending=os.path.lexists(site_edge_pending_path())
+    active=os.path.lexists(site_edge_active_path())
+    if active and not pending:
+        return open_active_site_edge(config,deps,lock_fds)
+    if not pending:
+        if not os.path.lexists(installed_lock_path()):return False
+        installed,payload=read_installed_lock()
+        if not site_edge_generation_supported(installed):return False
+        if site_edge_generation_rolled_back(installed['manifest_sha256']):return False
+        # All qualification and drain occur while the original public ingress
+        # is still healthy. Existing active uploads may postpone enrollment;
+        # the ordinary archive timer retries without disrupting those uploads.
+        try:
+            proof=qualify_site_edge_enrollment_after_update(config,deps,lock_fds)
+        except (Refusal,OSError,subprocess.SubprocessError):
+            # This qualification is read-only and precedes durable ownership.
+            # Keep the working legacy ingress and allow the ordinary archive
+            # timer to refresh the independently verified signed candidate.
+            # Once either authority exists, even as a broken symlink, exact
+            # reconciliation must succeed instead of deferring the failure.
+            if any(os.path.lexists(path) for path in (site_edge_pending_path(),site_edge_active_path())):raise
+            print('SITE_EDGE_ENROLLMENT_DEFERRED',file=sys.stderr)
+            return False
+        begin_site_edge_enrollment_intent(config,deps,lock_fds,proof)
+    operations=SignedSiteEdgeHandoff(config,deps,lock_fds)
+    result=drive_site_edge_enrollment(config,deps,lock_fds,operations)
+    if result.get('outcome')=='ROLLED_BACK':
+        print('SITE_EDGE_ENROLLMENT_ROLLED_BACK',file=sys.stderr)
+        return False
+    require(result.get('phase')=='PRIVATE_READY','site edge did not reach closed private readiness')
+    try:
+        publish_site_edge_active(config,deps,lock_fds,result,operations)
+    except (Refusal,OSError,subprocess.SubprocessError):
+        # A fresh operational refusal after PRIVATE_READY but before durable
+        # ACTIVE must restore the exact original public topology, not strand a
+        # recoverable maintenance page. If publication may have happened (even
+        # a broken/uncertain path), never roll it back to legacy implicitly.
+        if os.path.lexists(site_edge_active_path()):raise
+        require_site_edge_recovery_exclusive(lock_fds,result)
+        outcome=drive_site_edge_enrollment(config,deps,lock_fds,operations,rollback=True)
+        require(outcome.get('outcome')=='ROLLED_BACK','site edge pre-active rollback did not finish')
+        print('SITE_EDGE_ENROLLMENT_ROLLED_BACK',file=sys.stderr)
+        return False
+    return open_active_site_edge(config,deps,lock_fds)
+
+
+def maybe_reconcile_site_edge_after_archive(deps,lock_fds):
+    if any(os.path.lexists(path) for path in (site_edge_pending_path(),site_edge_active_path(),installed_lock_path())):
+        return reconcile_site_edge_after_archive(load_config(),deps,lock_fds)
+    return False
 
 
 def receipt_archive_name(receipt):
@@ -9718,9 +14239,29 @@ def archive(deps, *, ssd_channel=None):
     archive_dir = status_dir / 'archive'
     lock_fds = acquire_operation_locks()
     try:
+        if os.path.lexists(site_edge_pending_path()):
+            reconcile_site_edge_after_archive(load_config(),deps,lock_fds)
+            return
         if os.path.lexists(checkpoint_intent()):
             if dispatch_bound_ssd_recovery(load_config(), deps, lock_fds):
                 return
+        if ssd_channel is not None and _nfs_profile_present(nas_pending_state()):
+            nas_reconcile_pending(load_config(),deps,lock_fds);return
+        if (NFS_APPEND_RUNTIME_ENABLED and _nfs_profile_present(CONFIG_PATH.parent/EXTERNAL_NFS_APPEND_PROFILE_NAME)
+                and not journal_exists() and not os.path.lexists(checkpoint_intent())):
+            # Register only a writer that actually restarted via Docker's
+            # existing policy after boot. Never launch an absent one: the
+            # operator may deliberately have retired it before a safe remount.
+            # Failure denies v3 writes only; ordinary receipt rotation proceeds.
+            try:
+                cfg=load_config();key=load_public_key();installed,payload=read_installed_lock()
+                verify_ssd_rollback_locks(lock_fds);assert_no_foreign_operation()
+                require(verify_local_deployment(cfg,deps,key)==(installed,payload),'writer cold-boot signed source changed')
+                project,_=verify_recovery_runtime(cfg,key,signed_updates=True)
+                binding=qualified_external_compose(cfg,installed)
+                register_qualified_append_generation(cfg,deps,installed,project,binding)
+            except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                print('NFS_APPEND_WRITER_OFFLINE_OR_REQUIRES_RETIREMENT',file=sys.stderr)
         if ssd_channel is not None:
             config = load_config()
             check_ssd_setup(config, ssd_channel)
@@ -9785,6 +14326,7 @@ def archive(deps, *, ssd_channel=None):
 
         if not status_path.exists():
             if not marker_path.exists():
+                maybe_reconcile_site_edge_after_archive(deps,lock_fds)
                 rotate_ssd()
                 return
             marker = read_json_root(marker_path, 0o640, GID, 4096)
@@ -9799,6 +14341,7 @@ def archive(deps, *, ssd_channel=None):
             require(archived.get('manifestSha256') == identity, 'archived receipt differs from marker')
             os.unlink(marker_path)
             fsync_dir(status_dir)
+            maybe_reconcile_site_edge_after_archive(deps,lock_fds)
             rotate_ssd()
             return
         receipt = read_json_root(status_path, 0o640, GID, 4096, (1, 2))
@@ -9836,6 +14379,7 @@ def archive(deps, *, ssd_channel=None):
         fsync_dir(status_dir)
         os.unlink(marker_path)
         fsync_dir(status_dir)
+        maybe_reconcile_site_edge_after_archive(deps,lock_fds)
         rotate_ssd()
     finally:
         release_operation_locks(lock_fds)
@@ -10353,6 +14897,17 @@ def verify_ssd_forward_service_state(config, deps, docker, container, role, *,
     return health['Status']
 
 
+def site_edge_expected_compose_labels(files,edge,role):
+    wanted=','.join(files)
+    if edge is None: return (wanted,)
+    require(files.count(edge['path'])==1 and files[-1]==edge['path'],'active site edge overlay file ordering differs')
+    if role=='ingress': return (wanted,)
+    # The first enrollment deliberately recreates only ingress. Other roles
+    # may keep their old ordered labels until their next ordinary recreate;
+    # they must still pass EXACT new config hash, image and mount verification.
+    return wanted,','.join(files[:-1])
+
+
 def _inspect_recovery_services(config, deps, installed, project, roles,
                                *, upload_receipt=None, prepared_backend=False,
                                forward_database=None, forward_service=None):
@@ -10381,6 +14936,7 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     compose_index = base.index('compose')
     files = [base[i + 1] for i in range(compose_index + 1, len(base) - 1) if base[i] == '-f']
     external = qualified_external_compose(config, installed)
+    active_edge=qualified_active_site_edge(config,deps=deps,verified_lock=installed)
 
     def readonly(*args):
         return check_output(config, deps, base + list(args))
@@ -10396,9 +14952,11 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
     services = rendered.get('services')
     if upload_receipt is not None:
         required_roles = ('db', 'backend', 'frontend', 'ingress')
-        require(type(services) is dict and set(services) in (
-            set(required_roles), set(required_roles) | {'preview-worker'}),
-            'unsupported upload runtime service topology')
+        require(type(services) is dict,'unsupported upload runtime service topology')
+        actual=set(services)
+        if _APPEND_ROLE in actual:
+            require(external_binding_has_append(external),'unqualified auxiliary writer');actual.remove(_APPEND_ROLE)
+        require(actual in (set(required_roles),set(required_roles)|{'preview-worker'}),'unsupported upload runtime service topology')
         available_roles = required_roles + (
             ('preview-worker',) if 'preview-worker' in services else ())
         if roles is None:
@@ -10440,7 +14998,6 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
         compatibility = load_signed_module(config, installed, 'update-compatibility.py')
         compatibility['without_preview'](rendered)
 
-    expected_files = ','.join(files)
     identities = set()
     evidence = {}
 
@@ -10521,9 +15078,10 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             'com.docker.compose.oneoff': 'False',
             'com.docker.compose.project.working_dir':
                 config['compose_project_dir'],
-            'com.docker.compose.project.config_files':
-                expected_files,
         }
+        require(labels.get('com.docker.compose.project.config_files') in
+                site_edge_expected_compose_labels(files,active_edge,role),
+                'recovery Compose label mismatch: '+role+': com.docker.compose.project.config_files')
 
         for key, expected in expected_labels.items():
             require(
@@ -10585,6 +15143,14 @@ def _inspect_recovery_services(config, deps, installed, project, roles,
             'recovery local image identity mismatch: ' + role,
         )
 
+        if active_edge is not None and role=='ingress':
+            require(not service.get('ports'),'active private ingress renders public ports')
+            for field in ('HostConfig.PortBindings','NetworkSettings.Ports'):
+                observed=json.loads(check_output(config,deps,docker+[
+                    'container','inspect','--format','{{json .'+field+'}}',container]))
+                require(not observed or (field=='NetworkSettings.Ports' and type(observed) is dict
+                                         and not any(observed.values())),
+                        'active private ingress publishes public ports')
         verify_recovery_mounts(
             config, deps, docker, role,
             container, service, runtime,
@@ -10998,6 +15564,49 @@ class ManualSSDRecoveryWindow(NamedTuple):
     environment: dict
     descriptors: tuple
     verify_readiness: Callable[[], None]
+    reference_only_nfs_sources: int = 0
+    local_external_sources: Optional[int] = None
+    reference_only_nfs_append_sources: int = 0
+
+
+def nfs_recovery_counts(binding):
+    if not external_binding_has_nfs(binding) and not external_binding_has_append(binding):
+        return 0, None
+    env = binding['backend']['environment']
+    try:
+        nfs = json.loads(env.get(EXTERNAL_NFS_ENV,'[]'), object_pairs_hook=unique_upload_json)
+        local = json.loads(env['HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'],
+                           object_pairs_hook=unique_upload_json)
+        require(type(nfs) is list and type(local) is list and (0 if external_binding_has_append(binding) else 1) <= len(nfs)
+                and len(nfs)+len(local)+(1 if external_binding_has_append(binding) else 0) <= 16, 'invalid NFS recovery source counts')
+        keys = [source['key'] for source in nfs + local]
+        require(all(type(key) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', key)
+                    for key in keys) and len(set(keys)) == len(keys),
+                'invalid NFS recovery source identities')
+        return len(nfs),len(local)
+    except (ValueError,TypeError,KeyError,RecursionError) as error:
+        raise Refusal('invalid qualified NFS recovery sources') from error
+
+
+def ordinary_source_receipt_fields(window):
+    return {'verified_sources'} | (
+        {'reference_only_nfs_sources','nfs_contents_included'}
+        if window.reference_only_nfs_sources or window.reference_only_nfs_append_sources else set()) | (
+        {'reference_only_nfs_append_sources','nfs_append_contents_included'} if window.reference_only_nfs_append_sources else set())
+
+
+def ordinary_source_receipt_matches(result, window):
+    local = result.get('verified_sources')
+    if type(local) is not int or not 0 <= local <= 16:
+        return False
+    if not window.reference_only_nfs_sources and not window.reference_only_nfs_append_sources:
+        return bool(local) == window.external_profile
+    return (type(result.get('reference_only_nfs_sources')) is int
+            and result['reference_only_nfs_sources'] == window.reference_only_nfs_sources
+            and local == window.local_external_sources
+            and result.get('nfs_contents_included') is False
+            and (not window.reference_only_nfs_append_sources or (type(result.get('reference_only_nfs_append_sources')) is int
+                 and result['reference_only_nfs_append_sources']==window.reference_only_nfs_append_sources and result.get('nfs_append_contents_included') is False)))
 
 
 @contextmanager
@@ -11035,6 +15644,11 @@ def manual_ssd_recovery_window(deps, *, action, generation=None):
         external = qualified_external_compose(config, deployment)
         require(external is None or external['ssd'] == upload,
                 'external and SSD recovery authorities differ')
+        nfs_count, local_count = nfs_recovery_counts(external)
+        append_count=1 if external_binding_has_append(external) else 0
+        if nfs_count or append_count:
+            require_external_checkpoint_helper(
+                load_signed_module(config, deployment, 'update-backup.py'), nfs=bool(nfs_count), **({'append':True} if append_count else {}))
         before = qualify_upload_runtime(config, deps, installed, project, expected_receipt=upload)
         compatibility = load_signed_module(config, deployment, 'update-compatibility.py')
         check_applied_history(config, deps, compatibility, installed, upload_receipt=upload)
@@ -11071,9 +15685,14 @@ def manual_ssd_recovery_window(deps, *, action, generation=None):
             environment = recovery_child_environment(
                 config, identity, runtime_hash, inherited, manual_intent=intent,
             )
+            if append_count and action in ('backup','restore'):
+                active=append_ledger_read(append_ledger_directory(),'active.json')
+                require(active is not None and active==inspect_qualified_append_writer(config,deps,installed,project,external)['receipt'],'NFS append generation unavailable before recovery')
+                environment[_APPEND_HANDOFF]=canonical(active)
             try:
                 yield ManualSSDRecoveryWindow(
                     identity, external is not None, environment, inherited, verify_readiness,
+                    nfs_count, local_count, append_count,
                 )
             finally:
                 opened = False
@@ -11130,13 +15749,11 @@ def qualify_ordinary_archive(deps, generation, *, validate_sql):
             'generation':generation,
             'application_members':4,'sql_validated':validate_sql,
         }
-        require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
+        require(type(result) is dict and set(result) == set(expected) | ordinary_source_receipt_fields(window)
                 and type(result.get('application_members')) is int
                 and all(result.get(key) == value for key,value in expected.items())
                 and result.get('sql_validated') is validate_sql
-                and type(result['verified_sources']) is int
-                and 0 <= result['verified_sources'] <= 16
-                and bool(result['verified_sources']) == window.external_profile,
+                and ordinary_source_receipt_matches(result, window),
                 'ordinary archive inspection identity mismatch')
         window.verify_readiness()
         return result
@@ -11208,8 +15825,9 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
             require(captured_marker is None,'ordinary writer cannot claim another operation marker')
             captured_marker = owned
             return
-        require(phase == 'owned-stopped' and captured_marker == owned,
+        require(phase in ('owned-stopped','owned-before-restart') and captured_marker == owned,
                 'ordinary writer lost its maintenance marker')
+        if phase=='owned-before-restart':return
         for role, container in service_ids.items():
             current = check_output(config,deps,compose_command(
                 config,'ps','--all','-q',role,upload_receipt=upload))
@@ -11227,7 +15845,25 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
     root = Path(window.environment['HOMECLOUD_RECOVERY_ROOT'])
     arguments = (['backup-ordinary-application'] if action == 'backup'
                  else ['restore-ordinary-application',generation])
-    with ordinary_ssd_writer_drain(factory,confirm_runtime,prove_owned,action=action,generation=generation) as handoff:
+    append=external_binding_has_append(external)
+    options={}
+    if append:
+        active=validate_append_generation_receipt(json.loads(window.environment[_APPEND_HANDOFF],object_pairs_hook=unique_upload_json))
+        def retire_writer(confirm_idle):
+            require(append_ledger_read(append_ledger_directory(),'active.json')==active,'ordinary writer generation changed before stop')
+            retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
+        def restart_writer():
+            require(append_ledger_read(append_ledger_directory(),'retired-'+active['generationId']+'.json')==dict(active,phase='retired'),'ordinary writer retirement missing')
+            # Exact current signed DB, not pre-restore identity. Child has proved
+            # PDO restore and holds marker; query zero unresolved again here.
+            database=qualify_upload_runtime(config,deps,installed,project,roles=('db',),expected_receipt=upload)['containers']['db']['container_id']
+            result=check_output(config,deps,docker_prefix(config)+['exec',database,'/bin/sh','-ec',
+                'test -n "$POSTGRES_USER"; exec env -i PATH=/usr/local/bin:/usr/bin:/bin PGCONNECT_TIMEOUT=3 psql -X -Atqw -v ON_ERROR_STOP=1 -h /var/run/postgresql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"',
+                'nfs-append-check',"SELECT NOT EXISTS(SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))"],timeout=10)
+            require(result=='t','NFS append pending operations after restore or backup')
+            start_registered_append_writer(config,deps,installed,project,external)
+        options={'retire_append':retire_writer,'restart_append':restart_writer}
+    with ordinary_ssd_writer_drain(factory,confirm_runtime,prove_owned,action=action,generation=generation,**options) as handoff:
         with transport['open_ssd_drain_channel'](handoff) as channel:
             parent, child, notify = channel
             environment = {**window.environment,'HOMECLOUD_ORDINARY_DRAIN_FD':str(child.fileno())}
@@ -11237,6 +15873,7 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
                 cwd=str(root),env=environment,pass_fds=(*window.descriptors,child.fileno()),
                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                 timeout=24*3600,drain_channel=(parent,child,notify),drain_prepare_timeout=24*3600,
+                **({'append_recovery':True} if append else {}),
             )
     require(outcome.returncode == 0 and 1 <= len(outcome.stdout) <= 4096,
             'ordinary writer operation did not complete; inspect retained maintenance')
@@ -11253,16 +15890,14 @@ def ordinary_application_backup(deps, generation=None):
         result = run_ordinary_backup_producer(window,deps)
         expected = {'format':'homecloud-ordinary-archive-backup-v1','channel':window.identity['channel'],
                     'manifest_sha256':window.identity['manifest_sha256'],'offsite_verified':True}
-        require(type(result) is dict and set(result) == set(expected) | {
-                    'generation','verified_sources','source_cut_verified',
+        require(type(result) is dict and set(result) == set(expected) | ordinary_source_receipt_fields(window) | {
+                    'generation','source_cut_verified',
                 }
                 and all(result.get(key) == value for key,value in expected.items())
                 and result.get('offsite_verified') is True and result['source_cut_verified'] is True
                 and type(result['generation']) is str
                 and re.fullmatch(r'hc_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{16}',result['generation'])
-                and type(result['verified_sources']) is int
-                and 0 <= result['verified_sources'] <= 16
-                and bool(result['verified_sources']) == window.external_profile,
+                and ordinary_source_receipt_matches(result, window),
                 'ordinary application backup receipt identity differs')
         window.verify_readiness()
         return result
@@ -11278,13 +15913,11 @@ def ordinary_application_restore(deps,generation):
                     'manifest_sha256':window.identity['manifest_sha256'],'generation':generation,
                     'restored':True,'guest_registry_rewritten':False,
                     'external_reindex_required':window.external_profile}
-        require(type(result) is dict and set(result) == set(expected) | {'verified_sources'}
+        require(type(result) is dict and set(result) == set(expected) | ordinary_source_receipt_fields(window)
                 and all(result.get(key) == value for key,value in expected.items())
                 and result['restored'] is True and result['guest_registry_rewritten'] is False
                 and result['external_reindex_required'] is window.external_profile
-                and type(result['verified_sources']) is int
-                and 0 <= result['verified_sources'] <= 16
-                and bool(result['verified_sources']) == window.external_profile,
+                and ordinary_source_receipt_matches(result, window),
                 'ordinary application restore receipt identity differs')
         window.verify_readiness()
         return result
@@ -11827,8 +16460,12 @@ def replacement_runtime_inventory(config, deps, lock, project, upload, old, hist
     docker = replacement_docker_prefix(config)
     base = base_compose_command(config, upload_receipt=upload)
     files = [base[i+1] for i, flag in enumerate(base[:-1]) if flag == '-f']
-    active_files = ','.join((*files, old['path']))
+    active_edge=qualified_active_site_edge(config,deps=deps,verified_lock=lock)
+    active_files=[*files,old['path']]
     historic = [*base, '-f', str(historical_overlay)]
+    if active_edge is not None:
+        active_files.append(active_edge['path']);historic+=['-f',active_edge['path']]
+        base+=['-f',active_edge['path']]
     baseline = json.loads(check_output(config, deps, base + ['config', '--format', 'json']))
 
     def render(argv, authority):
@@ -11879,7 +16516,8 @@ def replacement_runtime_inventory(config, deps, lock, project, upload, old, hist
                 and labels.get('com.docker.compose.service') == role
                 and labels.get('com.docker.compose.oneoff') == 'False'
                 and labels.get('com.docker.compose.project.working_dir') == config['compose_project_dir']
-                and labels.get('com.docker.compose.project.config_files') == active_files
+                and labels.get('com.docker.compose.project.config_files') in
+                    site_edge_expected_compose_labels(active_files,active_edge,role)
                 and privileged is False,
                 'replacement role authority differs')
         actual_hash = labels.get('com.docker.compose.config-hash')
@@ -12022,7 +16660,7 @@ def acquire_replacement_marker(marker, claimant, operation):
 
 def check_replacement_foreign_state(directory):
     replacement_private_dir(directory, 0o711)
-    require(not any(name in ('restore.pending.json', 'postgres-transition.pending.json')
+    require(not any(name in ('restore.pending.json', 'postgres-transition.pending.json', 'site-edge.pending.json')
                     or name.startswith('restore-migration.') for name in os.listdir(directory))
             and not journal_exists() and not os.path.lexists(checkpoint_intent())
             and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json')
@@ -12502,6 +17140,7 @@ class SignedExternalReplacement:
         with ssd_update_drain(factory, prove_drain, timeout=120) as confirm_drain:
             marker = acquire_replacement_marker(self.marker, self.claimant, self.operation)
             self.marker_proof(marker)
+            close_active_site_edge(self.config,self.deps,lock_fds=self.locks)
             # Fixed exact IDs; no Compose actions read from historical approval.
             for role in ('ingress', 'frontend', 'preview-worker', 'backend'):
                 if role in known:
@@ -12844,6 +17483,9 @@ def ordinary_external_replacement(deps, generation, source_key):
     try:
         locks = acquire_operation_locks()
         verify_ssd_rollback_locks(locks)
+        require(not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_PROFILE_NAME)
+                and not _nfs_profile_present(CONFIG_PATH.parent / EXTERNAL_NFS_ACTIVATION_NAME),
+                'physical local source replacement does not support active NFS profiles')
         config = load_config()
         key = load_public_key()
         project, runtime_hash = verify_recovery_runtime(config, key, signed_updates=True)
@@ -12869,6 +17511,9 @@ def main(argv=None, deps=None):
     parser.add_argument('mode', choices=('install', 'install-ssd-test', 'archive', 'bootstrap', 'bootstrap-ssd-test', 'discover-ssd-test', 'migrate', 'resume', 'resume-ssd-test',
                                         'approve-share-policy', 'repair-launcher',
                                         'activate-external-libraries', 'activate-external-libraries-test',
+                                        'activate-external-nfs-libraries', 'activate-external-nfs-libraries-test',
+                                        'activate-external-nfs-append-libraries', 'activate-external-nfs-append-libraries-test',
+                                        'retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer','refresh-nas-policy','recover-nas-enrollment',
                                         'recovery-admission', 'recovery-inspect', 'recovery-export-source', 'recovery-backup', 'recovery-validate', 'recovery-restore',
                                         'recovery-replace'))
     parser.add_argument('generation', nargs='?')
@@ -12929,10 +17574,24 @@ def main(argv=None, deps=None):
 
     require(args.generation is None, 'unexpected worker argument')
 
+    if args.mode in ('retire-stopped-nfs-append-writer','recover-stopped-nfs-append-writer'):
+        require(args.generation is None,'unexpected writer retirement selector')
+        return recover_stopped_nfs_append_writer(deps,restart=args.mode.startswith('recover-'))
+    if args.mode in ('activate-external-nfs-append-libraries','activate-external-nfs-append-libraries-test'):
+        require(args.generation is None,'unexpected NFS append enrollment selector')
+        return activate_external_nfs_append_libraries(deps,**({'channel':'test'} if args.mode.endswith('-test') else {}))
+    if args.mode == 'activate-external-nfs-libraries':
+        return activate_external_nfs_libraries(deps)
+    if args.mode == 'activate-external-nfs-libraries-test':
+        return activate_external_nfs_libraries(deps, channel='test')
     if args.mode == 'activate-external-libraries':
         return activate_external_libraries(deps)
     if args.mode == 'activate-external-libraries-test':
         return activate_external_libraries(deps, channel='test')
+    if args.mode == 'recover-nas-enrollment':
+        return recover_nas_enrollment(deps)
+    if args.mode == 'refresh-nas-policy':
+        return refresh_nas_policy_status(deps)
     if args.mode == 'install':
         channel = signed_ssd_lifecycle_channel()
         if channel is not None and not os.path.lexists(checkpoint_intent()):
@@ -12954,7 +17613,9 @@ def main(argv=None, deps=None):
         resume_ssd(deps, channel='test')
     elif args.mode == 'resume':
         channel = signed_ssd_lifecycle_channel()
-        if channel is not None and os.path.lexists(checkpoint_intent()):
+        if channel is not None:
+            # SSD resume also recognizes its own exact archived pre-capture
+            # terminal after an interrupted public-edge reopen.
             return resume_ssd(deps, channel=channel)
         require(os.geteuid() == 0, 'requires root')
         if not os.path.lexists(checkpoint_intent()):

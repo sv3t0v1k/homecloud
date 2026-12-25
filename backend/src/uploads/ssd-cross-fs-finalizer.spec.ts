@@ -186,6 +186,51 @@ describe("isolated cross-FS finalizer portable orchestration contract", () => {
     expect(filesystem.close).toHaveBeenCalledTimes(1);
     expect(fs.statSync(binding.storagePath).mode & 0o777).toBe(0o600);
   });
+  function hintFixture(result: boolean | Error) {
+    fixture(3, 8 * 1024 * 1024);
+    const hint = jest.fn(async (_binding: FinalizationBinding, fd: number, offset: number) => {
+      expect(fs.fstatSync(fd).size).toBe(offset + 8 * 1024 * 1024);
+      events.push(`hint:${offset}`);
+      if (result instanceof Error) throw result;
+      return result;
+    });
+    Object.assign(filesystem, { hintWriteback: hint });
+    return hint;
+  }
+  it("hints only completed 8MiB prefixes and retains whole SHA and final fsync", async () => {
+    const hint = hintFixture(true);
+    const realSync = fs.fsync.bind(fs);
+    jest.spyOn(fs, "fsync").mockImplementation((fd, callback) => {
+      events.push("fsync"); realSync(fd, callback);
+    });
+    const file = await run();
+    expect(file.checksum).toBe(whole);
+    expect(hash(fs.readFileSync(binding.storagePath))).toBe(whole);
+    expect(hint.mock.calls.map(call => call[2])).toEqual([0, 8 * 1024 * 1024]);
+    expect(events).toEqual(["begin", "create", "hint:0", "hint:8388608", "fsync", "verified", "publishing", "publish", "published", "commit"]);
+  });
+  it("disables unavailable hints for the remainder of this operation", async () => {
+    const hint = hintFixture(false);
+    await run();
+    expect(hint).toHaveBeenCalledTimes(1);
+    expect(hash(fs.readFileSync(binding.storagePath))).toBe(whole);
+  });
+  it("still fails closed on the full final fsync after successful hints", async () => {
+    const hint = hintFixture(true);
+    jest.spyOn(fs, "fsync").mockImplementation((_fd, callback) => callback(new Error("final sync failure")));
+    await expect(run()).rejects.toThrow("final sync failure");
+    expect(hint).toHaveBeenCalledTimes(2);
+    expect(store.commit).not.toHaveBeenCalled();
+    expect(events).not.toContain("publish");
+  });
+  it("does not publish after a writeback I/O failure", async () => {
+    const hint = hintFixture(new Error("writeback EIO"));
+    await expect(run()).rejects.toThrow("writeback EIO");
+    expect(hint).toHaveBeenCalledTimes(1);
+    expect(events).not.toContain("publish");
+    expect(store.commit).not.toHaveBeenCalled();
+    expect(fs.readdirSync(source)).toHaveLength(3);
+  });
   it.each([
     "begin",
     "binding",

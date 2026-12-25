@@ -400,8 +400,10 @@ export class SsdUploadsService {
   }
   private async digest(fd: number, expectedSize: number): Promise<string> {
     const hash = createHash("sha256");
-    // Ordinary parallel ingress retains its existing 64 KiB memory bound.
-    await this.hashChunk(fd, expectedSize, hash, 64 * 1024);
+    // The 16 durable multipart slots bound ordinary ingress hashing to 4 MiB
+    // of scratch space; larger reads reduce syscall overhead without changing
+    // the SHA-256, identity checks, durability, or per-session commit lane.
+    await this.hashChunk(fd, expectedSize, hash, 256 * 1024);
     return hash.digest("hex");
   }
   async uploadChunk(userId: number, uploadId: string, chunkIndex: number, data: Buffer | IngressChunkFile, capability?: SsdIngressCapability, access?: PublicUploadAccess): Promise<UploadSessionEntity> {

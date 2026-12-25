@@ -379,6 +379,65 @@ def without_qualified_upload(project, expected):
     return clean
 
 
+def without_qualified_append_external(project, external_backend, append_writer):
+    """Strip the exact signed v3 paired projection and auxiliary worker only."""
+    import copy
+    import json
+    code='NFS_APPEND_COMPOSE_CONTRACT_CHANGED'
+    role='nfs-append-writer'
+    reader_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES'
+    writer_key='HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
+    enable_key='HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED'
+    require(type(project) is dict and type(external_backend) is dict
+            and set(external_backend)=={'environment','volumes'} and type(append_writer) is dict,code)
+    env=external_backend['environment'];require(type(env) is dict,code)
+    raw=env.get(reader_key)
+    require(type(raw) is str and 0<len(raw)<=16384 and env.get(enable_key)=='1',code)
+    try:
+        sources=json.loads(raw)
+    except (ValueError,RecursionError):raise Incompatible(code) from None
+    require(type(sources) is list and len(sources)==1 and type(sources[0]) is dict
+            and json.dumps(sources,sort_keys=True,separators=(',',':'),ensure_ascii=True)==raw,code)
+    source=sources[0];key=source.get('key')
+    require(type(key) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',key)
+            and source.get('version')==3 and source.get('kind')=='nfs4-appendonly',code)
+    def bind(src,target,ro):return {'type':'bind','source':src,'target':target,'read_only':ro,'bind':{'create_host_path':False}}
+    ipc='/run/homecloud-nfs-append';host_ipc=ipc+'/transport'
+    read_mounts=[bind('/mnt/homecloud-external-append-read/'+key,'/external-libraries-append/'+key,True),bind(host_ipc,ipc,True)]
+    write_mounts=[bind('/mnt/homecloud-external-rw/'+key,'/external-libraries-rw/'+key,False),bind(host_ipc,ipc,False)]
+    expected={'image':'${RELEASE_BACKEND_IMAGE}','entrypoint':['/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js'],
+              'command':[],'user':'1001:65533','network_mode':'none','read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],
+              'restart':'unless-stopped','platform':'linux/amd64','init':True,'cpus':1.0,'mem_limit':'256m','memswap_limit':'256m','pids_limit':32,
+              'healthcheck':{'test':['CMD','/usr/local/bin/node','/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js'],'interval':'5s','timeout':'3s','retries':5},
+              'environment':{writer_key:raw},'volumes':write_mounts}
+    require(append_writer==expected and type(external_backend['volumes']) is list
+            and all(external_backend['volumes'].count(m)==1 for m in read_mounts),code)
+    clean=copy.deepcopy(project);services=clean.get('services')
+    require(type(services) is dict and type(services.get('backend')) is dict and type(services.get(role)) is dict,code)
+    actual=services.pop(role);backend=services['backend']
+    expected['image']=backend.get('image');require(type(expected['image']) is str and IMAGE.fullmatch(expected['image']),code)
+    for field in ('mem_limit','memswap_limit'):
+        require(actual.get(field) in ('268435456',268435456),code)
+        actual[field]=268435456;expected[field]=268435456
+    require(type(actual.get('volumes')) is list and all(type(m) is dict for m in actual['volumes']),code)
+    for m in actual['volumes']:m.setdefault('read_only',False)
+    require(actual==expected,code)
+    actual_env=backend.get('environment');actual_mounts=backend.get('volumes')
+    require(type(actual_env) is dict and actual_env.get(reader_key)==raw and actual_env.get(enable_key)=='1'
+            and type(actual_mounts) is list and all(actual_mounts.count(m)==1 for m in read_mounts),code)
+    del actual_env[reader_key];del actual_env[enable_key];backend['volumes']=[m for m in actual_mounts if m not in read_mounts]
+    legacy_env={k:v for k,v in env.items() if k not in (reader_key,enable_key)}
+    legacy_volumes=[m for m in external_backend['volumes'] if m not in read_mounts]
+    if legacy_env=={'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES':'[]','HOMECLOUD_EXTERNAL_LIBRARY_WRITERS':''} and not legacy_volumes:
+        require(all(actual_env.get(k)==v for k,v in legacy_env.items()),code)
+        for k in legacy_env:del actual_env[k]
+        legacy=None
+    else:legacy={'environment':legacy_env,'volumes':legacy_volumes}
+    # Old verifier still validates every local/v2 bind. New protected roots in
+    # it deny any extra v3 bind/env in any role, including unconfigured hosts.
+    return without_qualified_external(clean,legacy)
+
+
 def without_qualified_external(project, external_backend):
     """Strip exactly the external backend projection qualified by the host planner."""
     import copy
@@ -390,10 +449,11 @@ def without_qualified_external(project, external_backend):
     source_key = 'HOMECLOUD_EXTERNAL_LIBRARY_SOURCES'
     writer_key = 'HOMECLOUD_EXTERNAL_LIBRARY_WRITERS'
     registry_key = 'HOMECLOUD_EXTERNAL_LINK_REGISTRY'
+    nfs_key = 'HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES'
     key_pattern = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 
     def external_env(key):
-        return key.startswith(('HOMECLOUD_EXTERNAL_LIBRARY_', 'HOMECLOUD_EXTERNAL_LINK_'))
+        return key.startswith(('HOMECLOUD_EXTERNAL_LIBRARY_', 'HOMECLOUD_EXTERNAL_LINK_')) or key == 'HOMECLOUD_NFS_APPEND_WRITER_SOURCES'
 
     def mount(origin, target, readonly):
         return {'type': 'bind', 'source': origin, 'target': target,
@@ -422,13 +482,14 @@ def without_qualified_external(project, external_backend):
                 and set(external_backend) == {'environment', 'volumes'}, code)
         env = external_backend['environment']
         require(type(env) is dict and set(env) in (
-            {source_key, writer_key}, {source_key, writer_key, registry_key})
+            {source_key, writer_key}, {source_key, writer_key, registry_key},
+            {source_key, writer_key, nfs_key}, {source_key, writer_key, registry_key, nfs_key})
             and all(type(value) is str and len(value) <= 16 * 1024 for value in env.values()), code)
         try:
             sources = json.loads(env[source_key])
         except (ValueError, RecursionError):
             raise Incompatible(code) from None
-        require(type(sources) is list and 1 <= len(sources) <= 16, code)
+        require(type(sources) is list and (0 if nfs_key in env else 1) <= len(sources) <= 16, code)
         keys = set()
         for source in sources:
             require(type(source) is dict, code)
@@ -438,13 +499,64 @@ def without_qualified_external(project, external_backend):
             keys.add(key)
             target = read_root + '/' + key
             targets[target] = mount(host_root + '/' + key, target, True)
+        local_keys = set(keys)
+        if nfs_key in env:
+            import ipaddress
+            nfs_fields = {'version','kind','key','server','exportPath','filesystemRoot',
+                          'minor','security','rootHandleSha256','markerSha256'}
+            def unique_object(pairs):
+                result = {}
+                for name, value in pairs:
+                    require(name not in result, code)
+                    result[name] = value
+                return result
+            def nfs_path(value):
+                return (type(value) is str and len(value) <= 255
+                        and re.fullmatch(r'/(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?',value)
+                        and not any(part in ('.','..') for part in value.split('/')))
+            try:
+                network_sources = json.loads(env[nfs_key],object_pairs_hook=unique_object)
+            except (ValueError, RecursionError):
+                raise Incompatible(code) from None
+            require(type(network_sources) is list and 1 <= len(network_sources)
+                    and len(network_sources)+len(local_keys) <= 16, code)
+            nfs_keys = []
+            prior = []
+            for source in network_sources:
+                require(type(source) is dict and set(source) == nfs_fields
+                        and type(source['version']) is int and source['version'] == 2
+                        and source['kind'] == 'nfs4-readonly' and type(source['minor']) is int and source['minor'] == 2
+                        and source['security'] == 'sys' and type(source['key']) is str
+                        and key_pattern.fullmatch(source['key']) and source['key'] not in keys
+                        and type(source['server']) is str and nfs_path(source['exportPath'])
+                        and nfs_path(source['filesystemRoot'])
+                        and all(type(source[field]) is str and re.fullmatch(r'[a-f0-9]{64}',source[field])
+                                for field in ('rootHandleSha256','markerSha256')), code)
+                try:
+                    address = ipaddress.IPv4Address(source['server'])
+                except ipaddress.AddressValueError:
+                    raise Incompatible(code) from None
+                require(str(address) == source['server'] and address.packed[0] not in (0,127) and address.packed[0] < 224, code)
+                for previous in prior:
+                    require(source['markerSha256'] != previous['markerSha256'] and
+                            (source['server'] != previous['server'] or
+                             (not overlaps(source['exportPath'],previous['exportPath'])
+                              and source['rootHandleSha256'] != previous['rootHandleSha256'])),code)
+                prior.append(source)
+                key = source['key']
+                keys.add(key);nfs_keys.append(key)
+                # Bind exactly the local root-owned wrapper, not arbitrary
+                # network source/export or the writable delivery namespace.
+                target = read_root + '/' + key
+                targets[target] = mount(host_root + '/' + key,target,True)
+            require(nfs_keys == sorted(nfs_keys),code)
         writers = env[writer_key].split(',') if env[writer_key] else []
-        require(len(writers) == len(set(writers)) and set(writers) <= keys, code)
+        require(len(writers) == len(set(writers)) and set(writers) <= local_keys, code)
         for key in writers:
             target = write_root + '/' + key
             targets[target] = mount(host_root + '/' + key, target, False)
         if registry_key in env:
-            require(bool(env[registry_key]), code)
+            require(bool(env[registry_key]) and bool(local_keys), code)
             targets[registry] = mount(host_registry, registry, False)
         planned = index_mounts(external_backend['volumes'])
         require(planned == targets and all(
@@ -454,7 +566,7 @@ def without_qualified_external(project, external_backend):
     require(type(project) is dict, code)
     clean = copy.deepcopy(project) if external_backend is not None else project
     services = clean.get('services')
-    require(type(services) is dict and 'backend' in services, code)
+    require(type(services) is dict and 'backend' in services and 'nfs-append-writer' not in services, code)
     for role, service in services.items():
         require(type(service) is dict and not service.get('volumes_from'), code)
         actual_env = service.get('environment', {})
@@ -470,14 +582,14 @@ def without_qualified_external(project, external_backend):
                         and actual['bind']['create_host_path'] is False, code)
                 found.add(target)
                 continue
-            require(not any(overlaps(target, root) for root in (read_root, write_root, registry)), code)
+            require(not any(overlaps(target, root) for root in (read_root, write_root, registry,'/external-libraries-rw','/external-libraries-append','/run/homecloud-nfs-append')), code)
             if entry.get('type') == 'bind':
                 origin = entry.get('source')
                 require(type(origin) is str and origin.startswith('/') and '\0' not in origin, code)
                 # Existing signed marker binds can contain '..' in the rendered source.
                 normalized = posixpath.normpath('/' + origin.lstrip('/'))
                 require(not any(overlaps(normalized, root)
-                                for root in (host_root, host_registry)), code)
+                                for root in (host_root, host_registry,'/mnt/homecloud-external-rw','/mnt/homecloud-external-append-read','/run/homecloud-nfs-append')), code)
             remaining.append(entry)
         if role == 'backend':
             require(found == set(targets), code)

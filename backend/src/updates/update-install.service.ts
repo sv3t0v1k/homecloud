@@ -8,6 +8,7 @@ import { link, lstat, open, unlink } from "fs/promises";
 import { randomUUID } from "crypto";
 import { dirname, isAbsolute, join } from "path";
 import { UpdatesService } from "./updates.service";
+import { nasEnrollmentBlocksUpdate } from "../external-libraries/nas-enrollment/nas-enrollment.bridge";
 
 const HASH = /^[a-f0-9]{64}$/;
 const STATUS_FORMAT = "homecloud-update-status-v1";
@@ -91,6 +92,9 @@ export class UpdateInstallService {
             return { status: "UNKNOWN_REQUIRES_REVIEW", manifestSha256: null, phase: null, updatedAt: null };
           }
         }
+        if (await nasEnrollmentBlocksUpdate(this.config)) {
+          return { status: "UNKNOWN_REQUIRES_REVIEW", manifestSha256: null, phase: "NAS_ENROLLMENT", updatedAt: null };
+        }
         return { status: "NO_JOB", manifestSha256: null, phase: null, updatedAt: null };
       }
       // Missing/corrupt permissions or malformed receipt are never treated as idle.
@@ -134,6 +138,9 @@ export class UpdateInstallService {
       await handle.sync();
       await handle.close();
       handle = undefined;
+      // Recheck the independent NAS receipt immediately before publication;
+      // the host still safely serializes a request which wins the final race.
+      if (await nasEnrollmentBlocksUpdate(this.config)) throw new ConflictException("NAS enrollment is still in progress");
       // Hard-link publishes only a fully written file and never replaces a pending job.
       await link(tmp, target);
       const dir = await open(
@@ -147,6 +154,7 @@ export class UpdateInstallService {
       }
       return { status: "QUEUED", manifestSha256, phase: null, updatedAt: null };
     } catch (error) {
+      if (error instanceof ConflictException) throw error;
       if ((error as { code?: string }).code === "EEXIST") {
         throw new ConflictException("An update request is already queued");
       }

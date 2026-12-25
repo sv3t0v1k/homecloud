@@ -51,6 +51,31 @@ describe("Linux descriptor filesystem", () => {
     boundary.close();
     await expect(boundary.syncDirectory(root)).rejects.toThrow("closed");
   });
+  it("schedules only a completed bounded range on the exact owned writable inode", async () => {
+    const name = root + "/target";
+    const size = 8 * 1024 * 1024;
+    const data = Buffer.alloc(size, 37);
+    const writer = boundary.open(name, "wx");
+    const other = boundary.open(root + "/other", "wx");
+    let readOnly: number | undefined;
+    try {
+      fs.writeFileSync(writer, data);
+      fs.ftruncateSync(other, size);
+      readOnly = boundary.open(name);
+      await expect(boundary.hintWriteback(name, other, 0)).rejects.toThrow();
+      await expect(boundary.hintWriteback(name, readOnly, 0)).rejects.toThrow();
+      await expect(boundary.hintWriteback(name, writer, 1)).rejects.toThrow();
+      await expect(boundary.hintWriteback(name, writer, size)).rejects.toThrow();
+      expect(typeof await boundary.hintWriteback(name, writer, 0)).toBe("boolean");
+      // A hint does not replace the required durability barrier.
+      fs.fsyncSync(writer);
+      expect(fs.readFileSync(name)).toEqual(data);
+    } finally {
+      if (readOnly !== undefined) fs.closeSync(readOnly);
+      fs.closeSync(other);
+      fs.closeSync(writer);
+    }
+  });
   it("creates, syncs, reads, publishes without overwriting, enumerates and removes", () => {
     const directory = path.join(root, "session");
     boundary.mkdir(directory);

@@ -116,21 +116,25 @@ function checkAbort(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException('Hashing cancelled', 'AbortError')
 }
 
-async function readSlice(blob: Blob, signal?: AbortSignal): Promise<ArrayBuffer> {
+async function waitForAbort<T>(start: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   checkAbort(signal)
-  if (!signal) return blob.arrayBuffer()
-  // Blob.arrayBuffer has no abort API. Reject promptly while the single bounded
-  // read settles in the background; never start another read after cancellation.
+  if (!signal) return start()
+  // Blob.arrayBuffer and WebCrypto digest have no abort API. Reject promptly
+  // while one bounded operation settles; never start another after cancellation.
   let onAbort: () => void = () => {}
   const cancelled = new Promise<never>((_, reject) => {
     onAbort = () => reject(new DOMException('Hashing cancelled', 'AbortError'))
     signal.addEventListener('abort', onAbort, { once: true })
   })
   try {
-    return await Promise.race([blob.arrayBuffer(), cancelled])
+    return await Promise.race([start(), cancelled])
   } finally {
     signal.removeEventListener('abort', onAbort)
   }
+}
+
+function readSlice(blob: Blob, signal?: AbortSignal): Promise<ArrayBuffer> {
+  return waitForAbort(() => blob.arrayBuffer(), signal)
 }
 
 export interface HashFileOptions {
@@ -142,13 +146,41 @@ export interface HashFileOptions {
 export async function hashFileSha256(file: Blob, { signal, onProgress }: HashFileOptions = {}): Promise<string> {
   checkAbort(signal)
   if (!Number.isSafeInteger(file.size) || file.size < 0) throw new RangeError('Invalid file size')
-  const hash = new IncrementalSha256()
   onProgress?.(0)
+  // WebCrypto is fast, but digest() is not incremental. Use it ONLY when the
+  // entire file fits the existing single-slice memory bound (never multi-MiB
+  // whole-file buffering beyond this bound, even on a fast browser).
+  const subtle = globalThis.crypto?.subtle
+  let buffered: Uint8Array | undefined
+  if (subtle && file.size > 0 && file.size <= SHA256_READ_BYTES) {
+    const bytes = await readSlice(file.slice(0, file.size), signal)
+    checkAbort(signal)
+    if (bytes.byteLength !== file.size) throw new Error('Incomplete file read during SHA-256')
+    let digest: ArrayBuffer | undefined
+    try {
+      digest = await waitForAbort(() => subtle.digest('SHA-256', bytes), signal)
+    } catch (error) {
+      checkAbort(signal)
+      // Some browser environments cannot use native crypto. The existing
+      // incremental path can hash the already bounded slice without re-reading.
+      if (error instanceof DOMException && error.name === 'AbortError') throw error
+    }
+    if (digest !== undefined) {
+      checkAbort(signal)
+      if (digest.byteLength !== 32) throw new Error('Invalid native SHA-256 length')
+      onProgress?.(file.size)
+      checkAbort(signal)
+      return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    }
+    buffered = new Uint8Array(bytes)
+  }
+  const hash = new IncrementalSha256()
   let lastYield = performance.now()
   for (let start = 0; start < file.size; start += SHA256_READ_BYTES) {
     checkAbort(signal)
     const end = Math.min(file.size, start + SHA256_READ_BYTES)
-    const bytes = new Uint8Array(await readSlice(file.slice(start, end), signal))
+    const bytes = buffered ?? new Uint8Array(await readSlice(file.slice(start, end), signal))
+    buffered = undefined
     checkAbort(signal)
     if (bytes.length !== end - start) throw new Error('Incomplete file read during SHA-256')
     for (let offset = 0; offset < bytes.length; offset += WORK_BYTES) {

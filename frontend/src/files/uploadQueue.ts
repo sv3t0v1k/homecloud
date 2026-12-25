@@ -1,9 +1,10 @@
 import { notifyStorageChanged } from '../account/storageChanges'
-import type { AxiosRequestConfig } from 'axios'
+import type { AxiosProgressEvent, AxiosRequestConfig } from 'axios'
+import { tokenStorage } from '../auth/tokenStorage'
 import { apiRequest } from '../api/client'
 import { ApiError, isUploadCapacityError, isUploadBusyError, isUploadMaintenanceError, isSsdFinalizationBusy } from '../api/errors'
 import type { FileItem } from '../types/files'
-import { getUploadLimits, selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, abortableDelay, retryAfterDelay, type RetryBudget, type UploadLimits } from './upload'
+import { selectChunkSize, chunkTimeoutMs, chunkConcurrency, runChunkPipeline, runAdaptiveSsdChunkPipeline, withChunkRetry, withAdmissionRetry, completeUploadSession, abortableDelay, retryAfterDelay, type RetryBudget, type UploadLimits } from './upload'
 
 import { hashFileSha256 } from './wholeSha256'
 
@@ -33,6 +34,11 @@ export interface UploadQueueItem {
   destinationPath?: string
   state: UploadQueueState
   committedBytes: number
+  /** Sent-but-not-yet-acknowledged bytes are deliberately volatile. */
+  liveBytes?: number
+  /** New payload progress for speed sampling; never incremented by discovery/reconcile. */
+  measuredBytes?: number
+  maintenanceWaiting?: boolean
   hashedBytes?: number
   hashPercent?: number
   percent: number
@@ -93,6 +99,8 @@ interface Job {
   session?: Session
   concurrency?: number
   storageMode?: UploadLimits['storageMode']
+  // Admission may require a whole digest independently of the storage mode.
+  wholeSha256Required?: boolean
   expectedSha256?: string
   fingerprint?: string
   lastModified?: number
@@ -114,18 +122,28 @@ interface Job {
   finalizationOnly?: boolean
   hddRetryAt?: number
   hddWaitDeadline?: number
+  sending?: Map<number, { bytes: number }>
+  sentFrontier?: Map<number, number>
+  measuredBytes?: number
+  maintenanceDeadline?: number
+  maintenanceRetryAt?: number
+  maintenanceNotBefore?: number
 }
 
 const CONCURRENT_FILES = 2
 const WAIT_BUDGET_MS = 300_000
 const MAX_HDD_WAIT_MS = 2 * 60 * 60_000
 class HddWaitElapsed extends Error {}
+class MaintenanceWaitElapsed extends Error {}
 class SessionUnavailable extends Error {
   constructor() { super('Сессия больше недоступна или срок истёк. Проверьте папку назначения перед новой загрузкой.') }
 }
 const MAX_DEFERRED_RETRIES = 4
 const MAX_DEFERRED_WAIT_MS = 60_000
 const STORAGE_VERSION = 1
+const LIVE_PROGRESS_INTERVAL_MS = 125
+const MAINTENANCE_POLL_MS = 3000
+const MAX_MAINTENANCE_WAIT_MS = 2 * 60 * 60_000
 const REQUEST_TIMEOUT_MS = 120_000
 const SAMPLE_SIZE = 64 * 1024
 const OWNER_DISCOVERY_LIMIT = 200
@@ -185,6 +203,12 @@ export class UploadQueue {
   private storage: Storage | null
   private storageKey: string
   private sequence = 0
+  private progressTimer?: number
+  private progressPublishedAt = -Infinity
+  private maintenanceTimer?: number
+  private maintenanceProbe?: Job
+  private maintenanceNextProbeAt = 0
+  private readonly ownerGeneration = tokenStorage.getOwnerGeneration()
   private dismissedDuringDiscovery = new Set<string>()
   private discovery?: Promise<void>
   private discoveryFailed = false
@@ -329,7 +353,9 @@ export class UploadQueue {
 
   async ownerTreeLedger() {
     if (this.transport || typeof crypto.randomUUID !== 'function' || !crypto.subtle) return null
-    if (!(await getUploadLimits()).ownerAdmissionReplay) return null
+    const limits = await this.getLimits()
+    if (!this.currentOwner()) throw new ApiError('Сеанс пользователя изменился. Передача остановлена.', 'authentication')
+    if (!limits.ownerAdmissionReplay) return null
     const prefix = `${this.storageKey}.tree.`
     this.compactTreeLedgers(prefix)
     const key = (digest: string) => `${prefix}${digest}`
@@ -398,15 +424,21 @@ export class UploadQueue {
     const job = this.jobs.get(id)
     if (!job || terminal(job) || job.cancellationPending || job.view.state === 'completing') return
     this.clearDeferredRetry(job)
+    this.clearMaintenance(job)
     job.pauseRequested = true
     job.control?.abort() // Interrupts waits only: in-flight HTTP requests settle normally.
     job.view.state = job.busy ? 'pausing' : 'paused'
     this.publish()
+    this.scheduleMaintenance()
   }
 
-  resume(id: string) {
+  resume(id: string) { this.resumeJob(id, false) }
+
+  private resumeJob(id: string, automatic: boolean) {
     const job = this.jobs.get(id)
     if (!job || this.disposed || terminal(job) || job.busy || job.view.state === 'unavailable') return
+    if (automatic && (!job.view.maintenanceWaiting || job.pauseRequested || job.cancellationPending || !this.currentOwner())) return
+    if (!automatic) this.clearMaintenance(job)
     if (job.cancellationPending) { this.cancel(id); return }
     if (job.creationUncertain && !this.transport && !job.ownerKey) {
       job.view.error = 'Ответ создания сессии потерян. Найденные серверные загрузки показаны отдельно: выберите исходный файл в нужной строке. Отмените эту локальную строку.'
@@ -445,6 +477,7 @@ export class UploadQueue {
     const job = this.jobs.get(id)
     if (!job || this.disposed || terminal(job) || job.cancelling || job.view.state === 'unavailable') return
     this.clearDeferredRetry(job)
+    this.clearMaintenance(job)
     job.cancellationPending = true
     job.pauseRequested = false
     job.view.error = undefined
@@ -452,6 +485,7 @@ export class UploadQueue {
     job.control?.abort()
     this.publish()
     if (!job.busy) void this.finishCancellation(job)
+    this.scheduleMaintenance()
   }
 
   reselect(id: string, file: File): Promise<void> {
@@ -492,13 +526,13 @@ export class UploadQueue {
 
   /** Discover owner-authorized server sessions, including a creation response lost to interruption. */
   discover(): Promise<void> {
-    if (this.transport) return Promise.resolve()
+    if (this.transport || !this.currentOwner()) return Promise.resolve()
     // Explicit authenticated remount reactivates the instance after StrictMode effect replay.
     this.disposed = false
     if (this.discovery) return this.discovery
-    this.discovery = this.requests.run(() => apiRequest<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' }))
+    this.discovery = this.requests.run(() => this.request<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' }))
       .then((result) => {
-        if (this.disposed) return
+        if (this.disposed || !this.currentOwner()) return
         const sessions = Array.isArray(result) ? result : result.sessions
         this.discoveryFailed = false
         this.discoveryMayBeTruncated = sessions.length >= OWNER_DISCOVERY_LIMIT
@@ -538,10 +572,13 @@ export class UploadQueue {
   /** Logout/unmount retains safe metadata and sessions; it never means Cancel. */
   dispose() {
     this.disposed = true
+    if (this.maintenanceTimer !== undefined) window.clearTimeout(this.maintenanceTimer)
+    this.maintenanceTimer = undefined
     this.treeRecovery = null
     this.treeDurability = null
     for (const job of this.jobs.values()) {
       this.clearDeferredRetry(job)
+      this.clearMaintenance(job)
       if (terminal(job) || job.cancellationPending || job.view.state === 'unavailable') continue
       job.pauseRequested = true
       job.control?.abort()
@@ -552,10 +589,18 @@ export class UploadQueue {
   }
 
   private request<T>(config: AxiosRequestConfig): Promise<T> {
-    return this.transport ? this.transport.request<T>(config) : apiRequest<T>(config)
+    if (!this.currentOwner()) return Promise.reject(new ApiError('Сеанс пользователя изменился. Передача остановлена.', 'authentication'))
+    return this.transport ? this.transport.request<T>(config) : apiRequest<T>({ ...config, ownerGenerationUsed: this.ownerGeneration })
+  }
+
+  private getLimits(signal?: AbortSignal): Promise<UploadLimits> {
+    return this.transport ? this.transport.limits() : this.request<UploadLimits>({
+      method: 'GET', url: '/uploads/limits', signal, timeout: REQUEST_TIMEOUT_MS,
+    })
   }
 
   private complete(uploadId: string, signal?: AbortSignal, onReceipt?: (file: FileItem) => void, timeout?: number) {
+    if (!this.currentOwner()) throw new ApiError('Сеанс пользователя изменился. Передача остановлена.', 'authentication')
     return this.transport ? this.transport.complete(uploadId, signal, onReceipt, timeout) : completeUploadSession(uploadId, signal, onReceipt, timeout)
   }
 
@@ -564,11 +609,16 @@ export class UploadQueue {
       job.view.state !== 'unavailable' && job.view.size > 0 && job.view.committedBytes === job.view.size
   }
 
+  private currentOwner() {
+    return Boolean(this.transport) || this.ownerGeneration === tokenStorage.getOwnerGeneration()
+  }
+
   private pump() {
-    if (this.disposed) return
+    if (this.disposed || !this.currentOwner()) return
     for (const job of this.jobs.values()) {
       if (this.transfers.size >= CONCURRENT_FILES) break
       if (job.view.state !== 'queued' || job.busy || (!job.file && !this.canFinishWithoutSource(job))) continue
+      if (this.expireMaintenance(job)) { this.scheduleMaintenance(); continue }
       job.busy = true
       this.transfers.add(job)
       job.control = new AbortController()
@@ -576,8 +626,10 @@ export class UploadQueue {
         job.busy = false
         job.control = undefined
         this.transfers.delete(job)
+        if (this.maintenanceProbe === job) this.maintenanceProbe = undefined
         if (job.cancellationPending && job.view.state !== 'completed') await this.finishCancellation(job)
         this.publish()
+        this.scheduleMaintenance()
         this.pump()
       })
     }
@@ -605,7 +657,7 @@ export class UploadQueue {
         job.lastModified = file.lastModified
         if (this.stopped(job)) return
         const limits = await withChunkRetry(() => this.requests.run(
-          () => this.transport ? this.transport.limits() : getUploadLimits(), job.control?.signal,
+          () => this.getLimits(job.control?.signal), job.control?.signal,
         ), job.control?.signal, 250, job.budget)
         if (this.stopped(job)) return
         if (!job.ownerKey && (!Number.isSafeInteger(limits.effectiveMaxFileBytes) || file.size > limits.effectiveMaxFileBytes)) {
@@ -613,16 +665,17 @@ export class UploadQueue {
         }
         chunkSize = selectChunkSize(file.size, limits)
         job.storageMode = limits.storageMode ?? 'legacy'
+        job.wholeSha256Required = Boolean(limits.wholeSha256Required || job.storageMode === 'ssd')
         if (job.ownerKey && !limits.ownerAdmissionReplay) throw new Error('Сервер больше не поддерживает безопасное продолжение этой папки.')
         if (!this.transport && !job.ownerKey && limits.ownerAdmissionReplay && typeof crypto.randomUUID === 'function')
           job.ownerKey = newOwnerAdmissionKey()
-        if (job.ownerKey || job.storageMode === 'ssd') job.preparedChunkSize = chunkSize
+        if (job.ownerKey || job.storageMode === 'ssd' || this.transport) job.preparedChunkSize = chunkSize
         job.concurrency = this.transport ? 1 : chunkConcurrency(file.size, limits)
-        if (limits.wholeSha256Required || limits.storageMode === 'ssd') {
-          await this.hashWholeFile(job)
-          if (this.stopped(job)) return
-        }
-      } else if (!job.view.uploadId && job.storageMode === 'ssd' && job.hashVerifiedFile !== file) {
+      }
+      // Cached offsets survive a pre-admission pause, but do not prove that the
+      // whole-file hash completed. This includes guest/legacy transports which
+      // require SHA-256 without advertising SSD storage.
+      if (!job.view.uploadId && job.wholeSha256Required && job.hashVerifiedFile !== file) {
         await this.hashWholeFile(job)
         if (this.stopped(job)) return
       }
@@ -663,16 +716,44 @@ export class UploadQueue {
         job.view.canRetry = false
         job.view.error = error.message
         job.file = undefined
+      } else if (error instanceof MaintenanceWaitElapsed) {
+        this.clearMaintenance(job)
+        job.view.state = job.file ? 'paused' : 'needs-file'
+        job.view.error = 'Время автоматического ожидания обслуживания истекло. Нажмите «Продолжить».'
       } else if (error instanceof HddWaitElapsed) {
         job.view.state = 'paused'
         job.view.error = `Автоматическое ожидание записи на HDD закончилось. Части уже приняты сервером. Чтобы проверить сессию и завершить запись, нажмите «${this.transport ? 'Повторить неудачные операции' : 'Продолжить'}».`
       } else if (isUploadMaintenanceError(error)) {
-        // A declared maintenance pause is expected, not a transfer failure.
+        // Only a definitive manual-admission refusal opts in to auto-resume.
+        // The separate host-updater inhibit still requires explicit continuation.
         job.view.state = job.file ? 'paused' : 'needs-file'
-        job.view.error = 'На сервере обслуживание. Нажмите «Продолжить», когда приём новых загрузок будет открыт.'
+        if (!this.waitForManualMaintenance(job, error)) {
+          this.clearMaintenance(job)
+          job.view.error = 'На сервере обслуживание. Нажмите «Продолжить», когда приём новых загрузок будет открыт.'
+        }
+      } else if (job.view.maintenanceWaiting && error instanceof ApiError &&
+        (error.kind === 'authentication' || (this.transport && [403,404,410].includes(error.status ?? 0)))) {
+        // A failed authorization during a probe must not automatically try every
+        // remaining guest file. Reopening requires an explicit user action.
+        for (const waiting of this.jobs.values()) {
+          if (!waiting.view.maintenanceWaiting) continue
+          this.clearMaintenance(waiting)
+          waiting.view.state = waiting.file ? 'paused' : 'needs-file'
+          waiting.view.error = 'Доступ к загрузке больше не подтверждён. Проверьте авторизацию и продолжите вручную.'
+        }
+        job.view.state = 'error'
+        job.view.error = 'Не удалось подтвердить доступ к загрузке.'
+      } else if (job.view.maintenanceWaiting) {
+        // Bounded retry of the probe itself already finished. Do not fork an
+        // ordinary background retry window outside the authorized maintenance one.
+        this.clearMaintenance(job)
+        job.view.state = job.file ? 'paused' : 'needs-file'
+        job.view.error = 'Не удалось подтвердить, что сервер открыл приём загрузок. Нажмите «Продолжить» после проверки связи.'
       } else if (this.scheduleDeferredRetry(job, error)) {
+        this.clearMaintenance(job)
         return
       } else {
+        this.clearMaintenance(job)
         job.view.state = job.file ? 'error' : 'needs-file'
         job.view.needsFile = !job.file
         job.networkInterrupted = error instanceof ApiError && error.kind === 'network'
@@ -681,6 +762,82 @@ export class UploadQueue {
       }
       this.publish()
     }
+  }
+
+  private clearMaintenance(job: Job) {
+    if (this.maintenanceProbe === job && !job.busy) this.maintenanceProbe = undefined
+    job.maintenanceDeadline = undefined
+    job.maintenanceRetryAt = undefined
+    job.maintenanceNotBefore = undefined
+    job.view.maintenanceWaiting = false
+  }
+
+  private expireMaintenance(job: Job) {
+    if (!job.view.maintenanceWaiting || Date.now() < (job.maintenanceDeadline ?? 0)) return false
+    this.clearMaintenance(job)
+    job.view.state = 'paused'
+    job.view.error = 'Время автоматического ожидания обслуживания истекло. Нажмите «Продолжить».'
+    this.publish()
+    return true
+  }
+
+  private waitForManualMaintenance(job: Job, error: unknown) {
+    if (!(error instanceof ApiError) || error.code !== 'UPLOAD_MAINTENANCE_PAUSED' || !job.file || job.view.uploadId ||
+      job.creationUncertain || job.pauseRequested || job.cancellationPending || this.disposed || !this.currentOwner()) return false
+    const now = Date.now()
+    // Guest admission keys and owner replay keys are only valid within their original windows.
+    const keyDeadline = job.ownerKey ? Number(job.ownerKey.split('.')[0]) + OWNER_TREE_REPLAY_MS : Infinity
+    const deadline = job.maintenanceDeadline ?? Math.min(now + MAX_MAINTENANCE_WAIT_MS, job.createDeadline ?? Infinity, keyDeadline)
+    const notBefore = Math.max(now + (retryAfterDelay(error.retryAfter) ?? 0), job.budget.notBefore ?? 0)
+    const retryAt = Math.max(now + MAINTENANCE_POLL_MS, notBefore)
+    if (Number.isFinite(notBefore)) job.budget.notBefore = notBefore
+    if (retryAt >= deadline) return false
+    this.maintenanceNextProbeAt = Math.max(this.maintenanceNextProbeAt, now + MAINTENANCE_POLL_MS)
+    job.maintenanceDeadline = deadline
+    job.maintenanceRetryAt = retryAt
+    job.maintenanceNotBefore = notBefore
+    job.view.maintenanceWaiting = true
+    job.view.error = undefined
+    return true
+  }
+
+  private scheduleMaintenance() {
+    if (this.maintenanceTimer !== undefined) window.clearTimeout(this.maintenanceTimer)
+    this.maintenanceTimer = undefined
+    if (this.disposed || !this.currentOwner() || this.maintenanceProbe) return
+    const waiting = [...this.jobs.values()].filter(job => job.view.maintenanceWaiting && !job.busy && !job.pauseRequested && !job.cancellationPending)
+    if (!waiting.length) return
+    const now = Date.now()
+    for (const job of waiting) this.expireMaintenance(job)
+    const next = waiting.filter(job => job.view.maintenanceWaiting).sort((a,b) => a.maintenanceRetryAt! - b.maintenanceRetryAt!)[0]
+    if (!next) return
+    // One admission probe per queue, no polling of private metadata or repeated requests for every waiting file.
+    this.maintenanceTimer = window.setTimeout(() => {
+      this.maintenanceTimer = undefined
+      if (this.disposed || !this.currentOwner() || !next.view.maintenanceWaiting || next.pauseRequested || next.cancellationPending || next.busy) {
+        this.scheduleMaintenance()
+        return
+      }
+      if (Date.now() >= (next.maintenanceDeadline ?? 0)) { this.scheduleMaintenance(); return }
+      this.maintenanceProbe = next
+      this.resumeJob(next.view.id, true)
+      if (next.view.state !== 'queued' && !next.busy) { this.maintenanceProbe = undefined; this.scheduleMaintenance() }
+    }, Math.max(0, Math.min(Math.max(next.maintenanceRetryAt!, this.maintenanceNextProbeAt), next.maintenanceDeadline!) - now))
+  }
+
+  private admissionReopened(job: Job) {
+    this.clearMaintenance(job)
+    if (this.maintenanceProbe === job) this.maintenanceProbe = undefined
+    this.maintenanceNextProbeAt = 0
+    // An actual successful admission proves the window is open now. Each sibling
+    // still goes through normal authorization, quota and replay checks.
+    for (const candidate of this.jobs.values()) {
+      if (!candidate.view.maintenanceWaiting || candidate.busy || candidate.pauseRequested || candidate.cancellationPending) continue
+      if (Date.now() >= (candidate.maintenanceDeadline ?? 0)) continue
+      if ((candidate.maintenanceNotBefore ?? 0) > Date.now()) continue // honour an explicit Retry-After
+      this.resumeJob(candidate.view.id, true)
+    }
+    this.scheduleMaintenance()
   }
 
   private noteSsdBackoff(job: Job, error: unknown) {
@@ -745,9 +902,13 @@ export class UploadQueue {
 
   private async transfer(job: Job, file: File, chunkSize?: number) {
     if (!job.view.uploadId) {
+      if (this.expireMaintenance(job)) return
       if (!chunkSize) throw new Error('Не удалось определить размер части.')
       const retryAdmission = job.ownerKey ? withChunkRetry : withAdmissionRetry
       const session = await retryAdmission(() => this.requests.run(async () => {
+        // A request slot or Retry-After can consume the rest of the window.
+        // Recheck immediately before each actual admission attempt.
+        if (job.view.maintenanceWaiting && Date.now() >= (job.maintenanceDeadline ?? 0)) throw new MaintenanceWaitElapsed()
         if (this.transport) {
           job.createDeadline ??= Date.now() + 23 * 60 * 60_000
           if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
@@ -769,6 +930,7 @@ export class UploadQueue {
         }
       }, job.control?.signal), job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
       job.creationUncertain = false
+      this.admissionReopened(job)
       if (!this.transport) notifyStorageChanged()
       job.view.uploadId = session.uploadId
       if (job.ownerKey && (session.uploadedSize > 0 || session.status !== 'pending')) {
@@ -819,15 +981,28 @@ export class UploadQueue {
         const form = new FormData()
         form.append('chunkIndex', String(index))
         form.append('chunk', chunk, file.name)
-        await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: chunkTimeoutMs(chunk.size) })
+        const sending = job.sending ??= new Map()
+        const attempt = { bytes: 0 }
+        sending.set(index, attempt)
+        try {
+          await this.request({ method: 'POST', url: sessionUrl(session.uploadId, '/chunk'), data: form, timeout: chunkTimeoutMs(chunk.size),
+            onUploadProgress: (event) => this.recordPartProgress(job, sending, index, attempt, chunk.size, event) })
+          // Out-of-order acknowledgements count only the bytes actually confirmed.
+          this.measurePart(job, index, chunk.size)
+          sending.delete(index)
+          job.view.committedBytes += chunk.size
+          this.publish()
+        } catch (error) {
+          // An unconfirmed attempt is not durable; a later retry starts at zero.
+          sending.delete(index)
+          this.publishProgress()
+          throw error
+        }
       }, scheduling, 250, job.budget, () => {
         if (scheduling.aborted) return
         job.view.state = 'retrying'
         this.publish()
       }), scheduling)
-      // Out-of-order acknowledgements count only the bytes actually confirmed.
-      job.view.committedBytes += chunk.size
-      this.publish()
     }
     if (!this.transport && job.storageMode === 'ssd') {
       await runAdaptiveSsdChunkPipeline(session.totalChunks, job.concurrency ?? 1, sendPart, job.control?.signal, accepted)
@@ -1002,7 +1177,8 @@ export class UploadQueue {
   }
 
   private stopped(job: Job): boolean {
-    if (!job.pauseRequested && !job.cancellationPending && !this.disposed) return false
+    if (!job.pauseRequested && !job.cancellationPending && !this.disposed && this.currentOwner()) return false
+    this.clearMaintenance(job)
     job.view.state = job.cancellationPending ? 'cancelling' : (job.file ? 'paused' : 'needs-file')
     this.publish()
     return true
@@ -1068,20 +1244,56 @@ export class UploadQueue {
     }
   }
 
-  private publish() {
+  private measurePart(job: Job, index: number, bytes: number) {
+    const frontier = job.sentFrontier ??= new Map<number, number>()
+    const previous = frontier.get(index) ?? 0
+    if (bytes <= previous) return
+    frontier.set(index, bytes)
+    job.measuredBytes = (job.measuredBytes ?? 0) + bytes - previous
+  }
+
+  private recordPartProgress(job: Job, sending: Map<number, { bytes: number }>, index: number,
+    attempt: { bytes: number }, size: number, event: AxiosProgressEvent) {
+    if (this.disposed || !this.currentOwner() || sending.get(index) !== attempt || !Number.isSafeInteger(event.loaded) ||
+      !Number.isSafeInteger(event.total) || event.total! < size || event.loaded < 0 || event.loaded > event.total!) return
+    // Multipart headers/boundaries may be sent before payload. Subtract their
+    // entire length to display a conservative lower bound of actual payload.
+    const bytes = Math.min(size, Math.max(0, event.loaded - (event.total! - size)))
+    if (bytes <= attempt.bytes) return
+    attempt.bytes = bytes
+    this.measurePart(job, index, bytes)
+    this.publishProgress()
+  }
+
+  private publishProgress() {
+    if (this.disposed) return
+    if (this.progressTimer !== undefined) return
+    const delay = Math.max(0, LIVE_PROGRESS_INTERVAL_MS - (Date.now() - this.progressPublishedAt))
+    if (!delay) this.publish(false)
+    else this.progressTimer = window.setTimeout(() => { this.progressTimer = undefined; if (!this.disposed) this.publish(false) }, delay)
+  }
+
+  private publish(persist = true) {
+    if (this.progressTimer !== undefined) window.clearTimeout(this.progressTimer)
+    this.progressTimer = undefined
+    this.progressPublishedAt = Date.now()
     this.snapshot = [...this.jobs.values()].map((job) => {
       job.view.hashPercent = Math.min(100, Math.floor((job.view.hashedBytes ?? 0) / job.view.size * 100) || 0)
-      job.view.percent = job.view.state === 'completed' ? 100 : Math.min(99, Math.floor(job.view.committedBytes / job.view.size * 100) || 0)
-      return { ...job.view, canFinishWithoutSource: this.canFinishWithoutSource(job), cancellationPending: job.cancellationPending }
+      if (terminal(job)) { job.sending = undefined; job.sentFrontier = undefined }
+      const liveBytes = Math.max(0, Math.min(job.view.size, job.view.committedBytes + [...(job.sending?.values() ?? [])].reduce((sum, attempt) => sum + attempt.bytes, 0)))
+      job.view.percent = job.view.state === 'completed' ? 100 : Math.min(99, Math.floor(liveBytes / job.view.size * 100) || 0)
+      return { ...job.view, liveBytes, measuredBytes: job.measuredBytes ?? 0, canFinishWithoutSource: this.canFinishWithoutSource(job), cancellationPending: job.cancellationPending }
     })
-    const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => job.view.uploadId && !terminal(job) && job.view.state !== 'unavailable')
-      .map((job) => ({ id: job.view.id, name: job.view.name, size: job.view.size, parentId: job.view.parentId,
-        uploadId: job.view.uploadId!, committedBytes: job.view.committedBytes, fingerprint: job.fingerprint, expectedSha256: job.expectedSha256,
-        lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey }))
-    try {
-      if (saved.length) this.storage?.setItem(this.storageKey, JSON.stringify(saved))
-      else this.storage?.removeItem(this.storageKey)
-    } catch { /* Storage-disabled/private browsers keep same-page uploads fully functional. */ }
+    if (persist) {
+      const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => job.view.uploadId && !terminal(job) && job.view.state !== 'unavailable')
+        .map((job) => ({ id: job.view.id, name: job.view.name, size: job.view.size, parentId: job.view.parentId,
+          uploadId: job.view.uploadId!, committedBytes: job.view.committedBytes, fingerprint: job.fingerprint, expectedSha256: job.expectedSha256,
+          lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey }))
+      try {
+        if (saved.length) this.storage?.setItem(this.storageKey, JSON.stringify(saved))
+        else this.storage?.removeItem(this.storageKey)
+      } catch { /* Storage-disabled/private browsers keep same-page uploads fully functional. */ }
+    }
     for (const listener of this.listeners) listener()
   }
 

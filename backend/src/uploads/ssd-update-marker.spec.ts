@@ -3,6 +3,7 @@ import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 
 const root = "/run/homecloud/maintenance";
 const marker = root + "/maintenance.inhibit";
+const edge = `${root}/site-edge.pending.json`;
 const qualified = { isDirectory: () => true, uid: 0, gid: 0, mode: 0o40711 };
 const missing = Object.assign(new Error("not found"), { code: "ENOENT" });
 const denied = Object.assign(new Error("cannot check"), { code: "EACCES" });
@@ -51,4 +52,17 @@ it("does not interpret absent mount or inspection failure as an absent inhibit",
     });
     jest.restoreAllMocks();
   }
+});
+
+it("denies new admissions for durable site-edge intent even without the old inhibitor", async () => {
+  const query = jest.fn(async (_sql: string) => [{ acquired: true }]);
+  jest.spyOn(fs, "lstat").mockImplementation(async path => {
+    if (path === root) return qualified as never;
+    if (path === marker) throw missing;
+    if (path === edge) return {} as never; // any object, including broken symlink, closes admission
+    throw Error("unexpected path");
+  });
+  await expect(requireSsdUpdateAdmission({ query: query as Parameters<typeof requireSsdUpdateAdmission>[0]["query"] })).rejects.toMatchObject({
+    response: { code: "SSD_UPLOAD_ADMISSION_PAUSED" },
+  });
 });

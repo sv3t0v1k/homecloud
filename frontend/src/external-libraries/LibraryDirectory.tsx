@@ -7,29 +7,33 @@ import { libraryFavoriteKey } from '../favorites/favoriteTypes'
 import { ActionMenu } from '../ui/ActionMenu'
 import { ContextMenu, type ContextMenuItem } from '../ui/ContextMenu'
 import { Icon } from '../ui/Icon'
+import { FileFormatIcon } from '../files/FileFormatIcon'
 import { formatBytes } from '../ui/formatBytes'
 import { downloadLibraryFile } from './libraryContent'
 import { LibraryFolderDialog } from './LibraryFolderDialog'
 import { LibraryPreviewDialog } from './LibraryPreviewDialog'
 
-export type Library = { id: string; name: string; available: boolean }
+export type Library = { id: string; name: string; available: boolean; readOnly?: boolean; appendOnly?: boolean }
 type Entry = {
   id: string
   name: string
   kind: 'folder' | 'file'
   bytes: string | null
   canUpload?: boolean
+  canAppend?: boolean
   canPublish?: boolean
 }
 type Directory = {
   entries: Entry[]
   nextOffset: number | null
   canUpload: boolean
+  canAppend?: boolean
   canPublish: boolean
+  readOnly?: boolean
   openRoot?: string
 }
 type Crumb = Pick<Entry, 'id' | 'name'>
-type FolderAction = 'share' | 'upload'
+type FolderAction = 'share' | 'upload' | 'append'
 type Dialog = { kind: 'preview'; file: Entry } | { kind: FolderAction; folder: Crumb }
 type MenuPosition = { x: number; y: number; item: Crumb }
 const folderId = /^[a-f0-9]{64}$/
@@ -74,7 +78,7 @@ export function LibraryMount({ library }: { library: Library }) {
     onKeyDown={library.available ? event => keyboardContext(event, library) : undefined}>
     <span className="file-icon file-icon-folder"><Icon name="folder" /></span>
     {library.available ? <>
-      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}</span></Link>
+      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}{library.readOnly ? <small className="library-mount__mode">{library.appendOnly===true ? 'NFS · Добавление файлов по правам' : 'NFS · Только чтение'}</small> : null}</span></Link>
       <ActionMenu objectName={library.name} label={label} items={items} />
       {context ? <ContextMenu x={context.x} y={context.y} objectName={library.name} label={label} items={items} onClose={closeContext} /> : null}
     </> : <><span className="library-mount__name" title={library.name}>{library.name}</span><small>Диск недоступен</small></>}
@@ -174,7 +178,9 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     finally { if (downloadRequest.current === controller) downloadRequest.current = null }
   }
 
-  function folderActions(folder: Crumb, canUpload: boolean | undefined, canPublish: boolean | undefined): ContextMenuItem[] {
+  const readOnly = library.readOnly === true || page?.directory.readOnly === true
+  function folderActions(folder: Crumb, canUpload: boolean | undefined, canPublish: boolean | undefined, canAppend?: boolean): ContextMenuItem[] {
+    if (readOnly) return canAppend === true ? [{ label: 'Добавить файл', icon: 'upload', onSelect: () => openAction('append', folder) }] : []
     const actions: ContextMenuItem[] = []
     if (canPublish === true) actions.push({ label: 'Поделиться', icon: 'link', onSelect: () => openAction('share', folder) })
     if (canUpload === true) actions.push({ label: 'Загрузить', icon: 'upload', onSelect: () => openAction('upload', folder) })
@@ -186,14 +192,14 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     return item.kind === 'folder' ? [
       { label: 'Открыть', icon: 'folder', onSelect: () => open(item) },
       ...favoriteItems(item.id),
-      ...folderActions(item, item.canUpload, item.canPublish),
+      ...folderActions(item, item.canUpload, item.canPublish, item.canAppend),
     ] : [
       { label: 'Просмотр', icon: 'preview', onSelect: () => open(item) },
       ...favoriteItems(item.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void download(item) },
     ]
   }
-  const toolbar = currentFolder ? [...favoriteItems(currentFolder.id), ...folderActions(currentFolder, page?.directory.canUpload, page?.directory.canPublish)] : []
+  const toolbar = currentFolder ? [...favoriteItems(currentFolder.id), ...folderActions(currentFolder, page?.directory.canUpload, page?.directory.canPublish, page?.directory.canAppend)] : []
   const contextEntry = context && page?.directory.entries.find(entry => entry.id === context.item.id)
   const previous = offset > 0 ? Math.max(0, offset - pageSize) : null
   const next = page?.directory.nextOffset
@@ -212,7 +218,7 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
       </ol>
     </nav>
     <header className="files-page-header">
-      <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">Внешняя библиотека</p></div>
+      <div className="page-heading"><h2 id="library-directory-heading" ref={heading} tabIndex={-1}>{name}</h2><p className="library-directory__hint">{readOnly ? (page?.directory.canAppend===true ? 'NFS · Добавление новых файлов' : 'NFS · Только чтение') : 'Внешняя библиотека'}</p></div>
       {toolbar.length ? <div className="files-toolbar"><ActionMenu objectName={name} label={`Действия папки: ${name}`} items={toolbar} /></div> : null}
     </header>
     {downloadMessage === 'success' ? <p role="status">Скачивание передано браузеру.</p> : null}
@@ -230,7 +236,7 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
           onClick={event => { if (!(event.target as HTMLElement).closest('.file-actions')) setSelected(entry.id) }}
           onContextMenu={event => { setSelected(entry.id); openContext(event, entry) }}
           onKeyDown={event => keyboardContext(event, entry)}>
-          <td className="file-name-cell"><span className={`file-icon file-icon-${entry.kind}`}><Icon name={entry.kind} /></span>
+          <td className="file-name-cell"><FileFormatIcon name={entry.name} isFolder={isFolder} />
             <ObjectName name={entry.name} onOpen={() => open(entry)} />
           </td>
           <td className={`file-meta${isFolder ? ' file-meta-empty' : ''}`}>{isFolder ? '—' : formatBytes(entry.bytes)}</td>

@@ -77,10 +77,10 @@ export function isUploadBusyError(error: unknown): boolean {
   return error instanceof ApiError && error.status === 503 && /busy/i.test(error.message)
 }
 
-/** Both codes are definitive admission refusals, not a lost create response. */
+/** These codes are definitive pre-proxy/admission refusals, not a lost create response. */
 export function isUploadMaintenanceError(error: unknown): boolean {
   return error instanceof ApiError && error.status === 503 &&
-    (error.code === 'UPLOAD_MAINTENANCE_PAUSED' || error.code === 'SSD_UPLOAD_ADMISSION_PAUSED')
+    (error.code === 'UPLOAD_MAINTENANCE_PAUSED' || error.code === 'SSD_UPLOAD_ADMISSION_PAUSED' || error.code === 'SITE_MAINTENANCE')
 }
 
 /** Only an authoritative refusal to acquire the existing upload's finalization slot. */

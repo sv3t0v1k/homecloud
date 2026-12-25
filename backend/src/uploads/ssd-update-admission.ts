@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { ServiceUnavailableException } from "@nestjs/common";
 import type { EntityManager } from "typeorm";
+import { readInstalledSiteMaintenance } from "./site-maintenance-marker";
 
 // Independent from the quota/capacity reservation lock. The updater will hold
 // the exclusive session-scoped counterpart only during its bounded drain.
@@ -17,15 +18,18 @@ export async function liveMaintenanceInhibit(): Promise<boolean> {
   const state = await fs.lstat(MAINTENANCE_ROOT);
   if (!state.isDirectory() || state.uid !== 0 || state.gid !== 0 ||
       (state.mode & 0o7777) !== 0o711) throw new Error("invalid maintenance directory");
-  try {
-    await fs.lstat(MAINTENANCE_ROOT + "/maintenance.inhibit");
-    // All entries, including unexpected file types or dangling symlinks,
-    // refuse new uploads. This never obstructs an existing session.
-    return true;
-  } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return false;
-    throw error;
+  for (const name of ["maintenance.inhibit", "site-edge.pending.json"]) {
+    try {
+      await fs.lstat(MAINTENANCE_ROOT + "/" + name);
+      // All entries, including unexpected file types or dangling symlinks,
+      // refuse new uploads. A site-edge enrollment intent inhibits admission
+      // but does not prevent the existing backend from starting for recovery.
+      return true;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
   }
+  return false;
 }
 
 /** Always read in a fresh statement after taking the shared admission lock.
@@ -61,9 +65,11 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
   // maintenance inode, a lost SQL connection cannot reopen admission.
   let inhibited: boolean;
   let manual: boolean;
+  let siteClosed: boolean;
   try {
     inhibited = await liveMaintenanceInhibit();
-    manual = !inhibited && await manualUploadPause(manager);
+    siteClosed = !inhibited && (await readInstalledSiteMaintenance()).closed;
+    manual = !inhibited && !siteClosed && await manualUploadPause(manager);
   } catch {
     throw new ServiceUnavailableException({
       code: "SSD_UPLOAD_ADMISSION_UNAVAILABLE",
@@ -73,6 +79,10 @@ export async function requireSsdUpdateAdmission(manager: Pick<EntityManager, "qu
   if (inhibited) throw new ServiceUnavailableException({
     code: "SSD_UPLOAD_ADMISSION_PAUSED",
     message: "New uploads are paused for maintenance",
+  });
+  if (siteClosed) throw new ServiceUnavailableException({
+    code: "SITE_MAINTENANCE",
+    message: "Service temporarily unavailable",
   });
   if (manual) throw new ServiceUnavailableException({
     code: "UPLOAD_MAINTENANCE_PAUSED",

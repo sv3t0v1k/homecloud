@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>HomeCloud — завершение обслуживания</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Manrope, ui-sans-serif, system-ui, sans-serif;
+      color: #f1f0e9;
+      background: #161715;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { min-height: 100vh; display: grid; place-items: center; margin: 0; padding: 24px; }
+    main {
+      width: min(100%, 440px);
+      background: #20211e;
+      border: 1px solid #36382f;
+      border-radius: 24px;
+      padding: clamp(24px, 7vw, 40px);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; color: #9fbe63; font-weight: 650; letter-spacing: -.025em; }
+    .mark { width: 36px; height: 36px; display: grid; place-items: center; flex: none; }
+    .status { display: flex; gap: 8px; align-items: center; color: #e8c389; font-size: 13px; margin-top: 32px; }
+    .dot { width: 8px; height: 8px; border-radius: 100%; background: currentColor; flex: none; }
+    h1 { font-size: clamp(25px, 6vw, 32px); line-height: 1.15; letter-spacing: -.035em; margin: 12px 0; font-weight: 650; }
+    p { color: #c1c1b5; margin: 0 0 24px; line-height: 1.6; font-size: 14px; }
+    fieldset { display: grid; gap: 16px; border: 0; padding: 0; margin: 0; min-width: 0; }
+    label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 600; }
+    input, button { font: inherit; width: 100%; min-height: 44px; border-radius: 8px; }
+    input { background: #161715; color: #f1f0e9; border: 1px solid #787c67; padding: 10px 12px; }
+    button { border: 1px solid #9fbe63; background: #9fbe63; color: #17200d; font-weight: 700; padding: 10px 12px; cursor: pointer; }
+    button:hover:not(:disabled) { background: #b0cc7d; border-color: #b0cc7d; }
+    fieldset:disabled input { opacity: .7; }
+    button:disabled { opacity: .7; cursor: wait; }
+    :focus-visible { outline: 2px solid #9fbe63; outline-offset: 3px; }
+    .feedback { min-height: 44px; margin: 16px 0; font-size: 13px; color: #a3a598; }
+    .feedback[data-state="error"] { color: #e8c389; }
+    .feedback[data-state="done"] { color: #9fbe63; }
+    .help { padding-top: 16px; border-top: 1px solid #36382f; margin-bottom: 0; color: #a3a598; font-size: 13px; }
+    a { color: #9fbe63; text-underline-offset: 3px; }
+    @media (max-width: 360px) {
+      body { padding: 16px; }
+      main { padding: 20px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand"><div class="mark" aria-hidden="true"><svg width="36" height="36" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#9fbe63"/><path fill="#17200d" d="M16.25 10a4.5 4.5 0 0 1 0 9H9a7 7 0 1 1 6.71-9z"/></svg></div>HomeCloud</div>
+    <div class="status"><span class="dot" aria-hidden="true"></span>Ручное обслуживание · Администратор</div>
+    <h1>Вернуть доступ</h1>
+    <p id="description">Войдите под учётной записью администратора, чтобы завершить ручное обслуживание и снова открыть доступ к HomeCloud.</p>
+    <form method="post" action="/maintenance-admin" aria-describedby="description">
+      <fieldset id="fields" disabled>
+        <div>
+          <label for="email">Электронная почта</label>
+          <input id="email" name="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="255" required>
+        </div>
+        <div>
+          <label for="password">Пароль</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <button type="submit">Завершить ручное обслуживание</button>
+      </fieldset>
+    </form>
+    <p id="feedback" class="feedback" role="status" aria-live="polite" aria-atomic="true">Для завершения нужны права администратора.</p>
+    <noscript><p>Для управления обслуживанием требуется JavaScript.</p></noscript>
+    <p class="help">Автоматическое обслуживание завершает сам сервер. <a href="/">Назад к HomeCloud</a></p>
+  </main>
+  <script>
+    (() => {
+      'use strict';
+      const form = document.querySelector('form');
+      const fields = document.getElementById('fields');
+      const email = document.getElementById('email');
+      const password = document.getElementById('password');
+      const feedback = document.getElementById('feedback');
+      let busy = false;
+
+      function status(message, state) {
+        feedback.textContent = message;
+        feedback.dataset.state = state;
+      }
+
+      function failure(statusCode) {
+        if (statusCode === 401 || statusCode === 403) {
+          return 'Не удалось подтвердить права администратора. Проверьте учётные данные.';
+        }
+        if (statusCode === 409) {
+          return 'Сервер выполняет другую операцию. Попробуйте ещё раз через минуту.';
+        }
+        if (statusCode === 503 || statusCode === 502 || statusCode === 504) {
+          return 'Управление временно недоступно. Дождитесь завершения автоматического обслуживания.';
+        }
+        if (statusCode === 'network') {
+          return 'Нет связи с сервером. Проверьте соединение и попробуйте ещё раз.';
+        }
+        return 'Не удалось подтвердить завершение обслуживания. Попробуйте ещё раз.';
+      }
+
+      async function request(url, method, body, token, timeout) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+          const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+          if (token) headers.Authorization = 'Bearer ' + token;
+          let response;
+          try {
+            response = await fetch(url, {
+              method, headers, body: JSON.stringify(body), mode: 'same-origin',
+              credentials: 'omit', cache: 'no-store', redirect: 'error',
+              referrerPolicy: 'no-referrer', signal: controller.signal
+            });
+          } catch {
+            throw { status: 'network' };
+          }
+          if (!response.ok) throw { status: response.status };
+          let value;
+          try {
+            value = await response.json();
+          } catch {
+            throw { status: 'response' };
+          }
+          if (!value || value.success !== true || !value.data ||
+              typeof value.data !== 'object' || Array.isArray(value.data)) {
+            throw { status: 'response' };
+          }
+          return value.data;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      const safeToken = value => typeof value === 'string' &&
+        value.length > 0 && value.length <= 1024 && /^[A-Za-z0-9._~-]+$/.test(value);
+
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (busy) return;
+        busy = true;
+        fields.disabled = true;
+        form.setAttribute('aria-busy', 'true');
+        let login = { email: email.value.trim(), password: password.value };
+        password.value = '';
+        let session = null, restored = false, problem = 'response';
+
+        try {
+          status('Проверяем учётную запись…', 'pending');
+          const auth = await request('/api/v1/auth/login', 'POST', login, null, 15000);
+          login = null;
+          if (!safeToken(auth.accessToken) || !safeToken(auth.refreshToken)) {
+            throw { status: 'response' };
+          }
+          session = { accessToken: auth.accessToken, refreshToken: auth.refreshToken };
+          status('Завершаем ручное обслуживание…', 'pending');
+          const result = await request('/api/v1/admin/site-maintenance', 'PUT',
+            { closed: false }, session.accessToken, 30000);
+          if (result.closed !== false) throw { status: 'response' };
+          restored = true;
+        } catch (error) {
+          problem = error && error.status;
+        } finally {
+          login = null;
+          password.value = '';
+          if (session) {
+            try {
+              await request('/api/v1/auth/logout', 'POST',
+                { refreshToken: session.refreshToken }, session.accessToken, 5000);
+            } catch {
+              // Best effort: the temporary tokens are never persisted here.
+            }
+            session = null;
+          }
+          form.removeAttribute('aria-busy');
+        }
+
+        if (restored) {
+          status('Ручное обслуживание завершено. Открываем HomeCloud…', 'done');
+          window.location.replace('/');
+          return;
+        }
+
+        busy = false;
+        fields.disabled = false;
+        status(failure(problem), 'error');
+        password.focus();
+      });
+
+      // The form starts disabled: script-free navigation cannot submit
+      // credentials, and the handler is installed before enabling inputs.
+      fields.disabled = false;
+    })();
+  </script>
+</body>
+</html>

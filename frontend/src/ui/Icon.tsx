@@ -15,6 +15,14 @@ import {
   File,
   Image,
   FileText,
+  FileType,
+  FileSpreadsheet,
+  Presentation,
+  FileArchive,
+  FileMusic,
+  FileVideoCamera,
+  FileCode,
+  FileBox,
   MoreHorizontal,
   Upload,
   Download,
@@ -58,6 +66,14 @@ type IconName =
   | 'file'
   | 'image'
   | 'text'
+  | 'file-pdf'
+  | 'file-spreadsheet'
+  | 'file-presentation'
+  | 'file-archive'
+  | 'file-audio'
+  | 'file-video'
+  | 'file-code'
+  | 'file-cad'
   | 'more'
   | 'upload'
   | 'download'
@@ -101,6 +117,14 @@ const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = 
   file: File,
   image: Image,
   text: FileText,
+  'file-pdf': FileType,
+  'file-spreadsheet': FileSpreadsheet,
+  'file-presentation': Presentation,
+  'file-archive': FileArchive,
+  'file-audio': FileMusic,
+  'file-video': FileVideoCamera,
+  'file-code': FileCode,
+  'file-cad': FileBox,
   more: MoreHorizontal,
   upload: Upload,
   download: Download,

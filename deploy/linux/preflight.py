@@ -1120,6 +1120,1266 @@ def _ext_qualify_external_profile(profile, raw, protected_paths, *, staged_targe
 
 
 
+# Additive NFS RO host profile v2. Keep the v1 file, renderer and its exact
+# authority bytes unchanged when no NFS profile is present.
+EXTERNAL_NFS_PROFILE_PROTOCOL = "external-nfs-readonly-v2"
+_EXT_NFS_FIELDS = {"version", "kind", "key", "server", "exportPath", "filesystemRoot",
+                   "minor", "security", "rootHandleSha256", "markerSha256"}
+_EXT_NFS_ENV = "HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES"
+_EXT_NFS_PROBE_LOCK = "external-nfs-probe.lock"
+
+
+def _ext_nfs_path(value):
+    return (type(value) is str and len(value) <= 255
+            and re.fullmatch(r"/(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)?", value)
+            and not any(part in (".", "..") for part in value.split("/")))
+
+
+def _ext_nfs_source(raw):
+    import ipaddress
+    if (type(raw) is not dict or set(raw) != _EXT_NFS_FIELDS
+            or type(raw["version"]) is not int or raw["version"] != 2
+            or raw["kind"] != "nfs4-readonly" or type(raw["minor"]) is not int or raw["minor"] != 2
+            or raw["security"] != "sys" or type(raw["key"]) is not str or not _EXT_KEY.fullmatch(raw["key"])
+            or type(raw["server"]) is not str or not _ext_nfs_path(raw["exportPath"])
+            or not _ext_nfs_path(raw["filesystemRoot"])
+            or any(type(raw[field]) is not str or not re.fullmatch(r"[a-f0-9]{64}", raw[field])
+                   for field in ("rootHandleSha256", "markerSha256"))):
+        raise ValueError("Invalid NFS read-only profile source")
+    try:
+        address = ipaddress.IPv4Address(raw["server"])
+    except ipaddress.AddressValueError:
+        raise ValueError("Expected a canonical NFS IPv4 endpoint") from None
+    if str(address) != raw["server"] or address.packed[0] in (0, 127) or address.packed[0] >= 224:
+        raise ValueError("Expected an operator-enrolled NFS unicast endpoint")
+    return dict(raw)
+
+
+def _ext_parse_nfs_profile(raw):
+    if type(raw) is not bytes or not 1 <= len(raw) <= _EXT_PROFILE_MAX:
+        raise ValueError("Invalid NFS profile size")
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_ext_json_object)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError("Invalid NFS read-only profile JSON") from None
+    if (type(parsed) is not dict or set(parsed) != {"version", "sources"}
+            or type(parsed["version"]) is not int or parsed["version"] != 2
+            or type(parsed["sources"]) is not list or not 1 <= len(parsed["sources"]) <= 16):
+        raise ValueError("Invalid NFS read-only profile shape")
+    sources = {}
+    for value in parsed["sources"]:
+        item = _ext_nfs_source(value)
+        if item["key"] in sources:
+            raise ValueError("Duplicate NFS library key")
+        for prior in sources.values():
+            if item["markerSha256"] == prior["markerSha256"]:
+                raise ValueError("Duplicate NFS source marker")
+            if item["server"] == prior["server"]:
+                a, b = item["exportPath"], prior["exportPath"]
+                if (a == b or a.startswith(b.rstrip("/")+"/") or b.startswith(a.rstrip("/")+"/")
+                        or item["rootHandleSha256"] == prior["rootHandleSha256"]):
+                    raise ValueError("Overlapping NFS server exports")
+        sources[item["key"]] = item
+    return sources
+
+
+def _ext_nfs_options(text):
+    result = {}
+    for token in text.split(","):
+        key, sep, value = token.partition("=")
+        if not key or key in result or (sep and not value):
+            raise ValueError("Ambiguous NFS mount options")
+        result[key] = value if sep else True
+    return result
+
+
+def _ext_nfs_mount_contract(wrapper, source, mountinfo, *, base, vfs_mode, super_mode):
+    """Only the LOCAL kernel mount table; no remote stat/open here."""
+    wrapper = _ext_canonical_path(str(wrapper))
+    if wrapper != base / source["key"] or type(mountinfo) is not str or len(mountinfo.encode("utf-8","surrogateescape")) > 256*1024:
+        raise ValueError("Invalid NFS wrapper mount context")
+    export = wrapper / "export"
+    ancestors = set()
+    observed = None
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        if len(fields) < 6 or len(fs) != 3:
+            raise ValueError("Invalid mount table")
+        point = Path(_ext_decode(fields[4]))
+        if point == wrapper or point in wrapper.parents:
+            # Never open even a wrapper whose ancestry became network backed.
+            if (point in ancestors or fs[0] not in ("ext4", "xfs")
+                    or not _ext_decode(fs[1]).startswith("/dev/")):
+                raise ValueError("NFS wrapper must have local, unstacked ancestry")
+            ancestors.add(point)
+        elif wrapper in point.parents:
+            if point != export or observed is not None:
+                raise ValueError("NFS wrapper includes an unexpected or stacked child mount")
+            mount, superblock = _ext_nfs_options(fields[5]), _ext_nfs_options(fs[2])
+            if (fs[0] != "nfs4" or _ext_decode(fs[1]) != source["server"] + ":" + source["exportPath"]
+                    or _ext_decode(fields[3]) != source["filesystemRoot"]
+                    or any(mount.get(flag) is not True for flag in (vfs_mode,"nosuid","nodev","noexec"))
+                    or ("rw" if vfs_mode == "ro" else "ro") in mount
+                    or superblock.get(super_mode) is not True
+                    or ("rw" if super_mode == "ro" else "ro") in superblock or superblock.get("hard") is not True
+                    or superblock.get("vers") != "4.2" or superblock.get("proto") != "tcp"
+                    or superblock.get("sec") != "sys" or superblock.get("addr") != source["server"]
+                    or superblock.get("lookupcache") != "none"
+                    or any(flag in mount or flag in superblock for flag in ("soft","softerr","softreval","nocto"))):
+                raise ValueError("NFS mount does not match the read-only approval")
+            dev = re.fullmatch(r"(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})", fields[2])
+            if (not dev or not re.fullmatch(r"[1-9][0-9]{0,19}", fields[0]) or int(fields[0]) >= 2**64
+                    or any(int(part) >= 2**32 for part in dev.groups())):
+                raise ValueError("Invalid NFS runtime mount identity")
+            observed = {"mountId": fields[0], "devMajor": dev[1], "devMinor": dev[2]}
+    if Path("/") not in ancestors:
+        raise ValueError("NFS wrapper root mount unavailable")
+    # Absence is an offline source, not permission to read the underlay.
+    return observed
+
+
+def _ext_nfs_mount(wrapper, source, mountinfo):
+    return _ext_nfs_mount_contract(wrapper, source, mountinfo, base=_EXT_BASE,
+                                   vfs_mode="ro", super_mode="ro")
+
+
+# The Python program is embedded in the signed preflight bytes (not executed
+# from a mutable path). The only inherited descriptor is a root-owned local
+# lock. It cannot be released by a parent timeout while a hard NFS wait lives.
+_EXT_NFS_PROBE_COMMON = r'''
+import ctypes as C
+import hashlib
+import json
+import os
+import stat
+import struct
+import sys
+
+libc=C.CDLL(None,use_errno=True)
+libc.syscall.restype=C.c_long
+AT_EMPTY_PATH=0x1000
+AT_STATX_FORCE_SYNC=0x2000
+MASK=0x12c7
+SAFE=0x08|0x04|0x02 # BENEATH, NO_SYMLINKS, NO_MAGICLINKS
+NO_XDEV=0x01
+
+class Times(C.Structure):
+    _fields_=[('sec',C.c_int64),('nsec',C.c_uint32),('_reserved',C.c_int32)]
+class Statx(C.Structure):
+    _fields_=[('mask',C.c_uint32),('blksize',C.c_uint32),('attributes',C.c_uint64),
+              ('nlink',C.c_uint32),('uid',C.c_uint32),('gid',C.c_uint32),('mode',C.c_uint16),('_pad',C.c_uint16),
+              ('ino',C.c_uint64),('size',C.c_uint64),('blocks',C.c_uint64),('attributes_mask',C.c_uint64),
+              ('atime',Times),('btime',Times),('ctime',Times),('mtime',Times),
+              ('rdev_major',C.c_uint32),('rdev_minor',C.c_uint32),('dev_major',C.c_uint32),('dev_minor',C.c_uint32),
+              ('mnt_id',C.c_uint64),('_align',C.c_uint32*2),('_spare',C.c_uint64*12)]
+class Handle(C.Structure):
+    _fields_=[('length',C.c_uint32),('type',C.c_int32),('bytes',C.c_ubyte*128)]
+class OpenHow(C.Structure):
+    _fields_=[('flags',C.c_uint64),('mode',C.c_uint64),('resolve',C.c_uint64)]
+
+
+def require(ok):
+    if not ok: raise ValueError('NFS proof refused')
+
+def check_privilege():
+    require(os.getuid()==os.geteuid()==1001 and os.getgid()==os.getegid()==65533 and not os.getgroups())
+    require(libc.prctl(38,1,0,0,0)==0) # PR_SET_NO_NEW_PRIVS
+    with open('/proc/self/status',encoding='ascii') as f:
+        fields=dict(line.split(':',1) for line in f if ':' in line)
+    require(all(int(fields[name].strip(),16)==0 for name in ('CapEff','CapPrm','CapAmb'))
+            and fields['NoNewPrivs'].strip()=='1')
+
+def fs_type(fd):
+    buffer=C.create_string_buffer(256)
+    require(libc.fstatfs(fd,C.byref(buffer))==0)
+    return C.c_long.from_buffer(buffer).value
+
+def wrapper_fd(path):
+    # This entire walk is in the bounded subprocess, even if a concurrent
+    # privileged mount change makes a formerly local path network-backed.
+    flags=os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    fd=os.open('/',flags)
+    try:
+        for part in path.split('/')[1:]:
+            before=os.fstat(fd)
+            require(before.st_uid==0 and not before.st_mode&0o022 and stat.S_ISDIR(before.st_mode))
+            child=os.open(part,flags,dir_fd=fd)
+            os.close(fd);fd=child
+        info=os.fstat(fd)
+        require(info.st_uid==0 and not info.st_mode&0o022 and stat.S_ISDIR(info.st_mode)
+                and fs_type(fd) in (0xef53,0x58465342)) # ext4/XFS local wrapper
+        listed=os.open('.',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd)
+        try:
+            again=os.fstat(listed)
+            require((again.st_dev,again.st_ino)==(info.st_dev,info.st_ino) and os.listdir(listed)==['export'])
+        finally:os.close(listed)
+        return fd
+    except BaseException:
+        os.close(fd);raise
+
+def safe_open(fd,key,flags,resolve):
+    require(os.uname().machine in ('x86_64','aarch64'))
+    how=OpenHow(flags,0,resolve)
+    result=libc.syscall(437,fd,key.encode('utf-8'),C.byref(how),C.c_size_t(C.sizeof(how)))
+    require(result>=0);return int(result)
+
+def snapshot(fd,kind,expected):
+    require(C.sizeof(Statx)==256 and Statx.mnt_id.offset==144 and C.sizeof(Handle)==136)
+    require(fs_type(fd)==0x6969 and os.fstatvfs(fd).f_flag&os.ST_RDONLY)
+    value=Statx()
+    require(libc.statx(fd,C.c_char_p(b''),AT_EMPTY_PATH|AT_STATX_FORCE_SYNC,MASK,C.byref(value))==0 and value.mask&MASK==MASK)
+    require((stat.S_ISDIR(value.mode) if kind=='directory' else stat.S_ISREG(value.mode) and value.nlink==1))
+    require({'mountId':str(value.mnt_id),'devMajor':str(value.dev_major),'devMinor':str(value.dev_minor)}==expected)
+    h=Handle(length=128);mount=C.c_int()
+    require(libc.name_to_handle_at(fd,C.c_char_p(b''),C.byref(h),C.byref(mount),AT_EMPTY_PATH)==0
+            and 1<=h.length<=128 and mount.value>0 and mount.value==value.mnt_id)
+    handle=hashlib.sha256(b'nfs-fh-v1\0'+struct.pack('>i',h.type)+bytes(h.bytes[:h.length])).hexdigest()
+    return (handle,value.size,value.mode,value.nlink,value.mtime.sec,value.mtime.nsec,value.ctime.sec,value.ctime.nsec)
+
+def marker_proof(root,source,expected):
+    anchor=safe_open(root,'.homecloud-nfs-source',os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV)
+    try:
+        marker_before=snapshot(anchor,'file',expected)
+        require(1<=marker_before[1]<=128)
+        proc=os.open('/proc/self/fd',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+        try:
+            require(fs_type(proc)==0x9fa0) # PROC_SUPER_MAGIC
+            marker=os.open(str(anchor),os.O_RDONLY|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=proc)
+            try:
+                require(snapshot(marker,'file',expected)==marker_before)
+                data=os.pread(marker,marker_before[1],0)
+                require(len(data)==marker_before[1] and hashlib.sha256(data).hexdigest()==source['markerSha256']
+                        and snapshot(marker,'file',expected)==marker_before)
+                return marker_before
+            finally:os.close(marker)
+        finally:os.close(proc)
+    finally:os.close(anchor)
+
+def physical_probe(wrapper,source,expected,*,observe=False):
+    root=safe_open(wrapper,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE)
+    try:
+        before=snapshot(root,'directory',expected)
+        require(observe or before[0]==source['rootHandleSha256'])
+        marker_before=marker_proof(root,source,expected)
+        # Do not accept unchanged bytes of a now-hidden marker descriptor.
+        require(marker_proof(root,source,expected)==marker_before)
+        visible=safe_open(root,'.homecloud-nfs-source',os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV)
+        try:require(snapshot(visible,'file',expected)==marker_before)
+        finally:os.close(visible)
+        require(snapshot(root,'directory',expected)[0]==before[0])
+        return before[0],marker_before
+    finally:os.close(root)
+
+def wrapper_signature(fd):
+    info=os.fstat(fd)
+    with open('/proc/self/fdinfo/'+str(fd),encoding='ascii') as f:
+        ids=[line.split(':',1)[1].strip() for line in f if line.startswith('mnt_id:')]
+    require(len(ids)==1 and ids[0].isdigit() and int(ids[0])>0)
+    return info.st_dev,info.st_ino,info.st_mode,ids[0]
+
+def main():
+    check_privilege()
+    request=json.loads(sys.argv[1])
+    path=request['wrapper']
+    wrapper=wrapper_fd(path)
+    try:
+        authority=wrapper_signature(wrapper)
+        expected=request['physicalMount']
+        observe=request.get('observe',False)
+        require(type(observe) is bool and (not observe or expected is not None
+                and request['source']['rootHandleSha256']=='0'*64))
+        def prove(fd):
+            if observe:return physical_probe(fd,request['source'],expected,observe=True)
+            return physical_probe(fd,request['source'],expected)
+        proof=prove(wrapper) if expected is not None else None
+        # A mount table may retain a hidden lower row after ancestor shadowing.
+        # Re-open the absolute wrapper, not just the previously held descriptor.
+        fresh=wrapper_fd(path)
+        try:
+            require(wrapper_signature(fresh)==authority)
+            if expected is not None:
+                require(prove(fresh)==proof)
+        finally:os.close(fresh)
+        visible=wrapper_fd(path)
+        try:
+            require(wrapper_signature(visible)==authority)
+            if expected is not None:
+                root=safe_open(visible,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE)
+                try:require(snapshot(root,'directory',expected)[0]==proof[0])
+                finally:os.close(root)
+        finally:os.close(visible)
+    finally:os.close(wrapper)
+    sys.stdout.write(('NFS_OBSERVATION '+proof[0] if observe else 'NFS_PROBE_OK')+'\n')
+
+'''
+_EXT_NFS_PROBE_PROGRAM=_EXT_NFS_PROBE_COMMON+r'''try:main()
+except Exception:sys.exit(2)
+'''
+# Same signed bounded child, FD/wrapper helpers and interprocess host lock;
+# v3 adds paired VFS modes and enrollment-only private capability proof.
+_EXT_APPEND_PROBE_COMMON=_EXT_NFS_PROBE_COMMON+r'''
+import contextlib
+import errno
+
+APPEND_MASK=0x12df # type,mode,nlink,UID,GID,size,mtime,ctime,mount_id
+
+def append_snapshot(fd,kind,expected,reader):
+    require(C.sizeof(Statx)==256 and Statx.mnt_id.offset==144 and C.sizeof(Handle)==136)
+    require(fs_type(fd)==0x6969 and bool(os.fstatvfs(fd).f_flag&os.ST_RDONLY)==reader)
+    value=Statx()
+    require(libc.statx(fd,C.c_char_p(b''),AT_EMPTY_PATH|AT_STATX_FORCE_SYNC,APPEND_MASK,C.byref(value))==0
+            and value.mask&APPEND_MASK==APPEND_MASK)
+    require(stat.S_ISDIR(value.mode) if kind=='directory' else stat.S_ISREG(value.mode) and value.nlink>=1)
+    require({'mountId':str(value.mnt_id),'devMajor':str(value.dev_major),'devMinor':str(value.dev_minor)}==expected)
+    h=Handle(length=128);mount=C.c_int()
+    require(libc.name_to_handle_at(fd,C.c_char_p(b''),C.byref(h),C.byref(mount),AT_EMPTY_PATH)==0
+            and 1<=h.length<=128 and mount.value>0 and mount.value==value.mnt_id)
+    handle=hashlib.sha256(b'nfs-fh-v1\0'+struct.pack('>i',h.type)+bytes(h.bytes[:h.length])).hexdigest()
+    return (handle,value.size,value.mode,value.nlink,value.uid,value.gid,value.mtime.sec,value.mtime.nsec,value.ctime.sec,value.ctime.nsec)
+
+def append_marker(root,source,expected,reader):
+    anchor=safe_open(root,'.homecloud-nfs-source',os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV)
+    with contextlib.ExitStack() as stack:
+        stack.callback(os.close,anchor)
+        m=append_snapshot(anchor,'file',expected,reader)
+        require(m[0]==source['markerHandleSha256'] and m[3]==1 and 1<=m[1]<=128)
+        proc=os.open('/proc/self/fd',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC);stack.callback(os.close,proc)
+        require(fs_type(proc)==0x9fa0)
+        fd=os.open(str(anchor),os.O_RDONLY|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=proc);stack.callback(os.close,fd)
+        require(append_snapshot(fd,'file',expected,reader)==m)
+        data=os.pread(fd,m[1],0)
+        require(len(data)==m[1] and hashlib.sha256(data).hexdigest()==source['markerSha256']
+                and append_snapshot(fd,'file',expected,reader)==m)
+        return m
+
+def append_directory(root,name,fh,expected,reader,private):
+    fd=safe_open(root,name,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE|NO_XDEV)
+    try:
+        s=append_snapshot(fd,'directory',expected,reader)
+        require(s[0]==fh and s[4:6]==(1001,65533))
+        require(stat.S_IMODE(s[2])==0o700 if private else not (s[2]&0o022))
+        return fd
+    except BaseException:os.close(fd);raise
+
+def append_capability_probe(stage,target,expected):
+    # Explicit enrollment only. Scratch objects exclusively in PRIVATE service
+    # staging, never a user final path. Lost/ambiguous ownership leaves scratch
+    # quarantined and enrollment refuses; absolutely no rename fallback.
+    token=os.urandom(16).hex()
+    a,b,c=['hc-probe-'+token+suffix for suffix in ('-a','-b','-c')]
+    original=b'homecloud append qualification '+token.encode('ascii')
+    sentinel=b'non-clobber sentinel '+token.encode('ascii')
+    def create(name,data):
+        how=OpenHow(os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600,SAFE|NO_XDEV)
+        fd=libc.syscall(437,stage,name.encode('ascii'),C.byref(how),C.c_size_t(C.sizeof(how)))
+        require(fd>=0);fd=int(fd)
+        try:
+            require(os.write(fd,data)==len(data));os.fsync(fd)
+            s=append_snapshot(fd,'file',expected,False)
+            require(s[1]==len(data) and s[3]==1 and s[4:6]==(1001,65533) and stat.S_IMODE(s[2])==0o600
+                    and os.pread(fd,len(data),0)==data)
+            return fd,s[0]
+        except BaseException:os.close(fd);raise
+    with contextlib.ExitStack() as stack:
+        first,fh=create(a,original);stack.callback(os.close,first)
+        other,other_fh=create(c,sentinel);stack.callback(os.close,other)
+        require(fh!=other_fh)
+        os.fsync(stage);os.fsync(target)
+        proc=os.open('/proc/self/fd',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC);stack.callback(os.close,proc)
+        require(fs_type(proc)==0x9fa0)
+        require(libc.linkat(proc,str(first).encode('ascii'),stage,b.encode('ascii'),0x400)==0)
+        require(libc.linkat(proc,str(first).encode('ascii'),stage,c.encode('ascii'),0x400)<0 and C.get_errno()==errno.EEXIST)
+        os.fsync(first);os.fsync(stage)
+        for name,expected_fh,data,nlink in ((a,fh,original,2),(b,fh,original,2),(c,other_fh,sentinel,1)):
+            fd=safe_open(stage,name,os.O_RDONLY|os.O_CLOEXEC,SAFE|NO_XDEV)
+            try:
+                s=append_snapshot(fd,'file',expected,False)
+                require(s[0]==expected_fh and s[1]==len(data) and s[3]==nlink
+                        and s[4:6]==(1001,65533) and stat.S_IMODE(s[2])==0o600
+                        and os.pread(fd,len(data),0)==data and append_snapshot(fd,'file',expected,False)==s)
+            finally:os.close(fd)
+    # All DATA descriptors closed before unlink (NFS silly-rename).
+    for name,expected_fh,nlink,size in ((b,fh,2,len(original)),(a,fh,1,len(original)),(c,other_fh,1,len(sentinel))):
+        fd=safe_open(stage,name,os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV)
+        try:
+            s=append_snapshot(fd,'file',expected,False)
+            require(s[0]==expected_fh and s[1]==size and s[3]==nlink and s[4:6]==(1001,65533)
+                    and stat.S_IMODE(s[2])==0o600)
+            os.unlink(name,dir_fd=stage)
+        finally:os.close(fd)
+        os.fsync(stage)
+    # Only verified ENOENT after cleanup; no directory traversal or broad scan.
+    for name in (a,b,c):
+        how=OpenHow(os.O_PATH|os.O_CLOEXEC,0,SAFE|NO_XDEV)
+        fd=libc.syscall(437,stage,name.encode('ascii'),C.byref(how),C.c_size_t(C.sizeof(how)))
+        if fd>=0:os.close(int(fd));require(False)
+        require(C.get_errno()==errno.ENOENT)
+
+def append_physical_probe(wrapper,source,expected,reader,capability=False):
+    require(not capability or not reader)
+    with contextlib.ExitStack() as stack:
+        def own(fd):stack.callback(os.close,fd);return fd
+        root=own(safe_open(wrapper,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE))
+        require(append_snapshot(root,'directory',expected,reader)[0]==source['rootHandleSha256'])
+        marker=append_marker(root,source,expected,reader)
+        stage=own(append_directory(root,'.homecloud-nfs-staging',source['stagingHandleSha256'],expected,reader,True))
+        target=own(append_directory(root,source['uploadDirectory'],source['uploadHandleSha256'],expected,reader,False))
+        if capability:append_capability_probe(stage,target,expected)
+        require(append_marker(root,source,expected,reader)==marker)
+        visible=own(safe_open(root,'.homecloud-nfs-source',os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV))
+        require(append_snapshot(visible,'file',expected,reader)==marker)
+        own(append_directory(root,'.homecloud-nfs-staging',source['stagingHandleSha256'],expected,reader,True))
+        own(append_directory(root,source['uploadDirectory'],source['uploadHandleSha256'],expected,reader,False))
+        require(append_snapshot(root,'directory',expected,reader)[0]==source['rootHandleSha256'])
+        return (source['rootHandleSha256'],marker[0],source['stagingHandleSha256'],source['uploadHandleSha256'])
+
+def append_ipc_fd(path):
+    # IPC is a fixed local service transport, never an export and never
+    # an authority to remove a stale socket from a still-live generation.
+    require(path=='/run/homecloud-nfs-append/transport')
+    flags=os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    fd=os.open('/',flags)
+    try:
+        for part in path.split('/')[1:]:
+            before=os.fstat(fd)
+            require(before.st_uid==0 and not before.st_mode&0o022 and stat.S_ISDIR(before.st_mode))
+            child=os.open(part,flags,dir_fd=fd);os.close(fd);fd=child
+        info=os.fstat(fd)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid==1001 and info.st_gid==65533
+                and stat.S_IMODE(info.st_mode)==0o700 and fs_type(fd) in (0x01021994,0xef53,0x58465342))
+        return fd
+    except BaseException:os.close(fd);raise
+
+def append_main():
+    check_privilege()
+    request=json.loads(sys.argv[1])
+    paths=(request['writerWrapper'],request['readerWrapper'],request['ipc'])
+    expected=request['physicalMounts'];source=request['source']
+    def opened(stack):
+        fds=[]
+        for path,opener in zip(paths,(wrapper_fd,wrapper_fd,append_ipc_fd)):
+            fd=opener(path);stack.callback(os.close,fd);fds.append(fd)
+        return tuple(fds)
+    def prove(fds,capability=False):
+        if expected is None:return None
+        a=append_physical_probe(fds[0],source,expected['writer'],False,capability=capability)
+        b=append_physical_probe(fds[1],source,expected['reader'],True)
+        require(a==b)
+        return a
+    with contextlib.ExitStack() as stack:
+        fds=opened(stack);authority=tuple(wrapper_signature(fd) for fd in fds)
+        proof=prove(fds,capability=expected is not None)
+        with contextlib.ExitStack() as fresh:
+            current=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in current)==authority and prove(current)==proof)
+        with contextlib.ExitStack() as fresh:
+            visible=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in visible)==authority)
+            if expected is not None:
+                for fd,role in ((visible[0],'writer'),(visible[1],'reader')):
+                    root=safe_open(fd,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE)
+                    try:require(append_snapshot(root,'directory',expected[role],role=='reader')[0]==proof[0])
+                    finally:os.close(root)
+    sys.stdout.write('NFS_APPEND_PROBE_OK\n')
+
+'''
+_EXT_APPEND_PROBE_PROGRAM=_EXT_APPEND_PROBE_COMMON+r'''try:append_main()
+except Exception:sys.exit(2)
+'''
+
+# An explicit pending-profile observation is read-only. Derive candidate
+# opaque handles, compare both independent mounted projections and repeat
+# the exact fresh authority checks. No capability scratch or profile write.
+_EXT_APPEND_OBSERVE_PROGRAM=_EXT_APPEND_PROBE_COMMON+r'''
+def append_observe_main():
+    check_privilege()
+    request=json.loads(sys.argv[1]);source=dict(request['source']);expected=request['physicalMounts']
+    names=(('rootHandleSha256','export','directory'),('markerHandleSha256','.homecloud-nfs-source','file'),
+           ('stagingHandleSha256','.homecloud-nfs-staging','directory'),('uploadHandleSha256',source['uploadDirectory'],'directory'))
+    require(all(source[field]==str(i)*64 for i,(field,_,_) in enumerate(names))
+            and expected['writer'] is not None and expected['reader'] is not None)
+    paths=(request['writerWrapper'],request['readerWrapper'],request['ipc'])
+    def opened(stack):
+        fds=[]
+        for path,opener in zip(paths,(wrapper_fd,wrapper_fd,append_ipc_fd)):
+            fd=opener(path);stack.callback(os.close,fd);fds.append(fd)
+        return tuple(fds)
+    def prove(fds):
+        a=append_physical_probe(fds[0],source,expected['writer'],False)
+        b=append_physical_probe(fds[1],source,expected['reader'],True)
+        require(a==b);return a
+    with contextlib.ExitStack() as stack:
+        fds=opened(stack);authority=tuple(wrapper_signature(fd) for fd in fds)
+        root=safe_open(fds[0],'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE);stack.callback(os.close,root)
+        hashes={names[0][0]:append_snapshot(root,'directory',expected['writer'],False)[0]}
+        for field,name,kind in names[1:]:
+            fd=safe_open(root,name,os.O_PATH|os.O_CLOEXEC,SAFE|NO_XDEV);stack.callback(os.close,fd)
+            hashes[field]=append_snapshot(fd,kind,expected['writer'],False)[0]
+        require(len(set(hashes.values()))==4 and not any(value in {str(i)*64 for i in range(4)} for value in hashes.values()))
+        source.update(hashes)
+        # Verifies known marker SHA-256, exact directory permissions and FH,
+        # without calling append_capability_probe (default capability=False).
+        proof=prove(fds)
+        with contextlib.ExitStack() as fresh:
+            current=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in current)==authority and prove(current)==proof)
+        with contextlib.ExitStack() as fresh:
+            visible=opened(fresh)
+            require(tuple(wrapper_signature(fd) for fd in visible)==authority)
+            for fd,role in ((visible[0],'writer'),(visible[1],'reader')):
+                current_root=safe_open(fd,'export',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,SAFE)
+                try:require(append_snapshot(current_root,'directory',expected[role],role=='reader')[0]==proof[0])
+                finally:os.close(current_root)
+    sys.stdout.write('NFS_APPEND_OBSERVATION '+json.dumps(hashes,sort_keys=True,separators=(',',':'))+'\n')
+
+try:append_observe_main()
+except Exception:sys.exit(2)
+'''
+
+
+def _ext_locked_nfs_child(lock_path, program, request):
+    import fcntl
+    lock_marker = b"homecloud-nfs-probe-v1\n"
+    lock_path = _ext_canonical_path(str(lock_path))
+    if lock_path.name != _EXT_NFS_PROBE_LOCK:
+        raise ValueError("Invalid NFS probe lock path")
+    fd = _ext_open(lock_path, profile=True)
+    try:
+        def signature(item):
+            if (not stat.S_ISREG(item.st_mode) or stat.S_IMODE(item.st_mode) != 0o600
+                    or item.st_uid != 0 or item.st_gid != 0 or item.st_nlink != 1
+                    or item.st_size != len(lock_marker)):
+                raise ValueError("Invalid root-owned NFS probe lock")
+            return item.st_dev,item.st_ino
+        before = signature(os.fstat(fd))
+        if os.read(fd,len(lock_marker)+1) != lock_marker:
+            raise ValueError("Invalid NFS probe lock marker")
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("NFS host probe busy") from None
+        current = _ext_open(lock_path, profile=True)
+        try:
+            if signature(os.fstat(current)) != before:
+                raise ValueError("NFS probe lock replaced")
+        finally:
+            os.close(current)
+        request = json.dumps(request, separators=(",",":"),ensure_ascii=True)
+        child = subprocess.Popen(['/usr/bin/python3','-I','-S','-B','-c',program,request],
+                                 env={'PATH':'/usr/bin:/bin','LANG':'C','LC_ALL':'C'},
+                                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                 user=1001,group=65533,extra_groups=(),pass_fds=(fd,))
+        try:
+            output,_ = child.communicate(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            # Never communicate/wait again after kill: hard NFS may retain a
+            # D-state child. Its inherited flock pins admission across calls.
+            try:child.kill()
+            except ProcessLookupError:pass
+            if child.stdout is not None:child.stdout.close()
+            raise ValueError("NFS host probe deadline") from None
+        return output,child.returncode
+    finally:
+        os.close(fd)
+
+
+def _ext_nfs_probe(wrapper, source, lock_path, *, physical_mount=None, observe=False):
+    wrapper = _ext_canonical_path(str(wrapper))
+    source = _ext_nfs_source(source)
+    if type(observe) is not bool or observe and (physical_mount is None or source['rootHandleSha256'] != '0'*64):
+        raise ValueError("Invalid NFS observation context")
+    if wrapper != _EXT_BASE/source["key"]:
+        raise ValueError("Invalid NFS probe authority")
+    output,code=_ext_locked_nfs_child(lock_path,_EXT_NFS_PROBE_PROGRAM,{"wrapper":str(wrapper),"source":source,
+                                         "physicalMount":physical_mount,"observe":observe})
+    if observe and code == 0:
+        matched=re.fullmatch(rb"NFS_OBSERVATION ([a-f0-9]{64})\n",output)
+        if matched and matched[1] != b"0"*64:
+            return matched[1].decode("ascii")
+    if code != 0 or observe or output != b"NFS_PROBE_OK\n":
+        raise ValueError("NFS host probe refused")
+
+
+def observe_nfs_source(pending_profile, key):
+    """Read-only operator observation; never create or modify any approval."""
+    if os.geteuid() != 0 or platform.system() != 'Linux':
+        raise ValueError("NFS observation requires local root Linux")
+    profile=_ext_canonical_path(str(pending_profile))
+    if profile.name != 'external-libraries-nfs.pending.json':
+        raise ValueError("NFS observation requires the pending profile")
+    raw=_ext_read_profile(profile)
+    sources=_ext_parse_nfs_profile(raw)
+    if type(key) is not str or key not in sources or sources[key]['rootHandleSha256'] != '0'*64:
+        raise ValueError("NFS observation requires one explicit unapproved source")
+    source=sources[key]
+    wrapper=_EXT_BASE/key
+    mount=_ext_nfs_mount(wrapper, source, _ext_mountinfo())
+    digest=_ext_nfs_probe(wrapper, source, profile.parent/_EXT_NFS_PROBE_LOCK,
+                          physical_mount=mount, observe=True)
+    if (_ext_nfs_mount(wrapper,source,_ext_mountinfo()) != mount or _ext_read_profile(profile) != raw):
+        raise ValueError("NFS observation authority changed")
+    return digest
+
+
+def qualify_external_sources(local_profile, nfs_profile, *, protected_paths=(), enrollment=False):
+    """Signed combined projection; NFS-offline is deterministic and never read."""
+    local_profile = _ext_canonical_path(str(local_profile))
+    nfs_profile = _ext_canonical_path(str(nfs_profile))
+    if local_profile.parent != nfs_profile.parent:
+        raise ValueError("External profile authorities are not co-located")
+    nfs_raw = _ext_read_profile(nfs_profile)
+    if nfs_raw is None:
+        return qualify_external_profile(local_profile, protected_paths=protected_paths)
+    profiles = _ext_parse_nfs_profile(nfs_raw)
+    local_raw = _ext_read_profile(local_profile)
+    if local_raw is None:
+        local_sources = {}
+        backend = {"environment":{"HOMECLOUD_EXTERNAL_LIBRARY_SOURCES":"[]",
+                                  "HOMECLOUD_EXTERNAL_LIBRARY_WRITERS":""},"volumes":[]}
+    else:
+        local_sources, _, _ = _ext_parse_profile(local_raw)
+        plan = qualify_external_profile(local_profile, protected_paths=protected_paths)
+        if plan is None:
+            raise ValueError("Local external approval disappeared")
+        backend = {"environment":dict(plan["services"]["backend"]["environment"]),
+                   "volumes":list(plan["services"]["backend"]["volumes"])}
+    if set(local_sources) & set(profiles) or len(local_sources)+len(profiles)>16:
+        raise ValueError("Local/NFS profile keys or capacity overlap")
+    protected = tuple(_ext_canonical_path(str(path), root=True) for path in protected_paths) + (local_profile,nfs_profile)
+    mountinfo = _ext_mountinfo()
+    observations = []
+    for key in sorted(profiles):
+        source = profiles[key]
+        wrapper = _EXT_BASE / key
+        if any(other != Path("/") and (wrapper == other or wrapper in other.parents or other in wrapper.parents)
+               for other in protected):
+            raise ValueError("NFS wrapper overlaps an internal deployment path")
+        observed = _ext_nfs_mount(wrapper, source, mountinfo)
+        if enrollment and observed is None:
+            raise ValueError("NFS enrollment requires the approved export mounted")
+        # Ordinary runtime qualification asks the bounded child to inspect only
+        # the local wrapper. A physical NFS proof is required at enrollment,
+        # then freshly for each read in the backend child, never under SQL locks.
+        _ext_nfs_probe(wrapper, source, nfs_profile.parent/_EXT_NFS_PROBE_LOCK,
+                       physical_mount=observed if enrollment else None)
+        observations.append((wrapper, source, observed))
+        backend["volumes"].append(_ext_bind(wrapper, "/external-libraries/"+key, True))
+    current = _ext_mountinfo()
+    if (any(_ext_nfs_mount(wrapper, source, current) != observed for wrapper,source,observed in observations)
+            or _ext_read_profile(local_profile) != local_raw or _ext_read_profile(nfs_profile) != nfs_raw):
+        raise ValueError("NFS mount or profile changed during qualification")
+    serialized = json.dumps([profiles[key] for key in sorted(profiles)], sort_keys=True,separators=(",",":"),ensure_ascii=True)
+    if len(serialized)>16*1024:
+        raise ValueError("NFS profile exceeds backend budget")
+    backend["environment"][_EXT_NFS_ENV] = serialized
+    return {"services":{"backend":backend}}
+
+
+
+# Additive append-only v3 planner. Not registered with the previous updater
+# or Compose activation. Local v1 and NFS RO v2 retain their existing plans.
+EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = "external-nfs-appendonly-v3"
+_EXT_APPEND_BASE = Path("/mnt/homecloud-external-rw")
+_EXT_APPEND_READ_BASE = Path("/mnt/homecloud-external-append-read")
+_EXT_APPEND_IPC = Path("/run/homecloud-nfs-append/transport")
+_EXT_APPEND_READER_ENV = "HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES"
+_EXT_APPEND_WRITER_ENV = "HOMECLOUD_NFS_APPEND_WRITER_SOURCES"
+_EXT_APPEND_FIELDS = ("version","kind","key","server","exportPath","filesystemRoot",
+    "minor","security","rootHandleSha256","markerHandleSha256","markerSha256",
+    "stagingHandleSha256","uploadDirectory","uploadHandleSha256")
+_EXT_APPEND_HANDLES = ("rootHandleSha256","markerHandleSha256","stagingHandleSha256","uploadHandleSha256")
+
+
+def _ext_append_name(value):
+    if (type(value) is not str or not value or value in (".","..",".homecloud-nfs-source",".homecloud-nfs-staging")
+            or "/" in value or chr(92) in value
+            or any(ord(char)<32 or ord(char)==127 for char in value)):
+        raise ValueError("Invalid NFS append upload directory")
+    try:
+        if len(value.encode("utf-8"))>255:
+            raise ValueError("Invalid NFS append upload directory length")
+    except UnicodeError:
+        raise ValueError("Invalid NFS append directory encoding") from None
+    return value
+
+
+def _ext_append_source(raw):
+    # Reuse the exact NFSv4.2 endpoint/key/export validator without allowing
+    # a v3 source to be projected into the existing v2 reader registry.
+    if (type(raw) is not dict or set(raw)!=set(_EXT_APPEND_FIELDS)
+            or type(raw["version"]) is not int or raw["version"]!=3
+            or raw["kind"]!="nfs4-appendonly"
+            or any(type(raw[field]) is not str or not re.fullmatch(r"[a-f0-9]{64}",raw[field])
+                   for field in _EXT_APPEND_HANDLES+("markerSha256",))
+            or len({raw[field] for field in _EXT_APPEND_HANDLES})!=4):
+        raise ValueError("Invalid NFS append-only profile source")
+    common={key:raw[key] for key in _EXT_NFS_FIELDS}
+    common["version"],common["kind"]=2,"nfs4-readonly"
+    _ext_nfs_source(common)
+    _ext_append_name(raw["uploadDirectory"])
+    return dict(raw)
+
+
+def _ext_parse_append_profile(raw):
+    if type(raw) is not bytes or not 1<=len(raw)<=_EXT_PROFILE_MAX:
+        raise ValueError("Invalid NFS append profile size")
+    try:parsed=json.loads(raw.decode("utf-8"),object_pairs_hook=_ext_json_object)
+    except (UnicodeError,RecursionError,ValueError):
+        raise ValueError("Invalid NFS append profile JSON") from None
+    # First writable contract intentionally supports one explicitly selected
+    # isolated export; server-side sync/durability requires operator attestation,
+    # never inferred just from the client's successful mount or fsync.
+    if (type(parsed) is not dict or set(parsed)!={"version","sources","serverDurability","exportIsolation"}
+            or type(parsed["version"]) is not int or parsed["version"]!=3
+            or parsed["serverDurability"]!="operator-confirmed-sync"
+            or parsed["exportIsolation"]!="operator-confirmed-no-alias"
+            or type(parsed["sources"]) is not list or len(parsed["sources"])!=1):
+        raise ValueError("Invalid NFS append-only profile shape or durability approval")
+    source=_ext_append_source(parsed["sources"][0])
+    return {source["key"]:source}
+
+
+
+# Administrative NAS enrollment contract. A web request is untrusted;
+# the root-owned operator policy is checked independently by the host.
+# This layer only parses data; it never creates, mounts or probes a path.
+NAS_ENROLLMENT_FORMAT = "homecloud-nas-enrollment-v1"
+_NAS_ENROLLMENT_MAX = 4096
+_NAS_ENROLLMENT_BOOKEND = re.compile(
+    r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+)
+_NAS_ENROLLMENT_PROBE_FIELDS = {
+    "format", "action", "requestId", "mode", "sourceKey",
+    "server", "exportPath", "markerSha256",
+}
+_NAS_ENROLLMENT_APPEND_FIELDS = {
+    "uploadDirectory", "serverDurability", "exportIsolation",
+}
+_NAS_ENROLLMENT_RECEIPT_FIELDS = {
+    "format", "action", "requestId", "receiptSha256",
+}
+
+
+def _nas_enrollment_object(raw):
+    if type(raw) is not bytes or not 1 <= len(raw) <= _NAS_ENROLLMENT_MAX:
+        raise ValueError("Invalid NAS enrollment payload size")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_ext_json_object)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError("Invalid NAS enrollment JSON") from None
+    if type(value) is not dict:
+        raise ValueError("Invalid NAS enrollment object")
+    return value
+
+
+def _nas_enrollment_digest(value):
+    return (type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value)
+            and value != "0" * 64)
+
+
+def _nas_enrollment_private_server(value):
+    import ipaddress
+    if type(value) is not str:
+        raise ValueError("Expected a canonical private NAS IPv4 address")
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        raise ValueError("Expected a canonical private NAS IPv4 address") from None
+    a, b = addr.packed[:2]
+    # Explicit RFC1918; ipaddress.is_private includes additional IANA ranges.
+    if str(addr) != value or not (a == 10 or (a == 172 and 16 <= b <= 31)
+                                 or (a == 192 and b == 168)):
+        raise ValueError("Expected a canonical private NAS IPv4 address")
+    return value
+
+
+def parse_nas_enrollment_policy(raw):
+    """Parse independent operator configuration (file ownership checked by caller)."""
+    value = _nas_enrollment_object(raw)
+    if (set(value) != {"version", "allowedServers"}
+            or type(value["version"]) is not int or value["version"] != 1
+            or type(value["allowedServers"]) is not list
+            or not 1 <= len(value["allowedServers"]) <= 16):
+        raise ValueError("Invalid NAS enrollment operator policy")
+    servers = [_nas_enrollment_private_server(addr) for addr in value["allowedServers"]]
+    if len(set(servers)) != len(servers):
+        raise ValueError("Duplicate NAS enrollment operator endpoint")
+    return frozenset(servers)
+
+
+def parse_nas_enrollment_request(raw):
+    """Parse one exact probe or receipt action without deriving mount arguments."""
+    value = _nas_enrollment_object(raw)
+    if (value.get("format") != NAS_ENROLLMENT_FORMAT
+            or type(value.get("requestId")) is not str
+            or not _NAS_ENROLLMENT_BOOKEND.fullmatch(value["requestId"])):
+        raise ValueError("Invalid NAS enrollment request identity")
+    action = value.get("action")
+    if action in ("activate", "cancel"):
+        if (set(value) != _NAS_ENROLLMENT_RECEIPT_FIELDS
+                or not _nas_enrollment_digest(value["receiptSha256"])):
+            raise ValueError("Expected exact NAS enrollment receipt")
+        return value
+    if action != "probe":
+        raise ValueError("Unknown NAS enrollment action")
+    mode = value.get("mode")
+    if mode not in ("read-only", "append-only"):
+        raise ValueError("Unknown NAS enrollment access mode")
+    fields = _NAS_ENROLLMENT_PROBE_FIELDS | (
+        _NAS_ENROLLMENT_APPEND_FIELDS if mode == "append-only" else set()
+    )
+    if (set(value) != fields
+            or type(value["sourceKey"]) is not str
+            or not _EXT_KEY.fullmatch(value["sourceKey"])
+            or not _ext_nfs_path(value["exportPath"])
+            or not _nas_enrollment_digest(value["markerSha256"])):
+        raise ValueError("Invalid NAS enrollment probe")
+    _nas_enrollment_private_server(value["server"])
+    if mode == "append-only":
+        if (value["serverDurability"] != "operator-confirmed-sync"
+                or value["exportIsolation"] != "operator-confirmed-no-alias"):
+            raise ValueError("Missing NFS append operator attestation")
+        _ext_append_name(value["uploadDirectory"])
+    return value
+
+
+def authorize_nas_enrollment_probe(request, allowed_servers):
+    """The host must reparse request bytes and the policy on every admission."""
+    if (type(request) is not dict or request.get("action") != "probe"
+            or type(allowed_servers) is not frozenset
+            or request.get("server") not in allowed_servers):
+        raise ValueError("NAS address is not approved by the host operator")
+    # Keep this callable safe for independent callers, not just the inbox reader.
+    parsed = parse_nas_enrollment_request(
+        json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if parsed["server"] not in allowed_servers:
+        raise ValueError("NAS address is not approved by the host operator")
+    return parsed
+
+
+def _nas_probe_request(request):
+    if type(request) is not dict:
+        raise ValueError("Invalid NAS enrollment probe")
+    parsed = parse_nas_enrollment_request(
+        json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if parsed["action"] != "probe":
+        raise ValueError("NAS enrollment requires a probe request")
+    return parsed
+
+
+def nas_enrollment_mount_plan(request):
+    """Fixed host paths and options; this function never mounts anything."""
+    source = _nas_probe_request(request)
+    key = source["sourceKey"]
+    common = "hard,vers=4.2,proto=tcp,sec=sys,lookupcache=none,nosuid,nodev,noexec,_netdev,nofail"
+    what = source["server"] + ":" + source["exportPath"]
+    if source["mode"] == "read-only":
+        return [{"where": str(_EXT_BASE / key / "export"), "what": what,
+                 "type": "nfs", "options": "ro," + common}]
+    writer = str(_EXT_APPEND_BASE / key / "export")
+    reader = str(_EXT_APPEND_READ_BASE / key / "export")
+    return [{"where": writer, "what": what, "type": "nfs", "options": "rw," + common},
+            {"where": reader, "what": writer, "type": "none",
+             "options": "bind,ro,nosuid,nodev,noexec,_netdev,nofail"}]
+
+
+def nas_enrollment_units(request):
+    """Render exact mount units for the already validated, fixed path plan.
+
+    PID1, not the updater's private mount namespace, performs the mounts.
+    No command, user-defined option, shell or arbitrary systemd property.
+    """
+    units = []
+    for plan in nas_enrollment_mount_plan(request):
+        path = plan["where"]
+        if not re.fullmatch(r"/[a-zA-Z0-9_/-]+", path):
+            raise ValueError("Invalid NAS mount unit path")
+        # systemd-escape --path: hyphens within a component are escaped,
+        # slashes delimit components. Other characters are restricted above.
+        name = path[1:].replace("-", r"\x2d").replace("/", "-") + ".mount"
+        dependency = ""
+        if units:
+            dependency = "Requires=" + units[0]["name"] + "\nAfter=" + units[0]["name"] + "\n"
+        content = ("[Unit]\nDescription=HomeCloud verified external NAS mount\n"
+                   "After=network-online.target\nWants=network-online.target\nBefore=docker.service\n" + dependency
+                   + "\n[Mount]\nWhat=" + plan["what"] + "\nWhere=" + path
+                   + "\nType=" + plan["type"] + "\nOptions=" + plan["options"]
+                   + "\nTimeoutSec=15s\n\n[Install]\nWantedBy=remote-fs.target\n")
+        units.append({"name": name, "content": content, "where": path})
+    return units
+
+
+def _nas_enrollment_observation_source(request, filesystem_root):
+    request = _nas_probe_request(request)
+    source = {"version": 2, "kind": "nfs4-readonly", "key": request["sourceKey"],
+              "server": request["server"], "exportPath": request["exportPath"],
+              "filesystemRoot": filesystem_root, "minor": 2, "security": "sys",
+              "markerSha256": request["markerSha256"], "rootHandleSha256": "0" * 64}
+    if request["mode"] == "append-only":
+        source.update(version=3, kind="nfs4-appendonly", uploadDirectory=request["uploadDirectory"])
+        source.update({field: str(i)*64 for i, field in enumerate(_EXT_APPEND_HANDLES)})
+        return _ext_append_source(source)
+    return _ext_nfs_source(source)
+
+
+def nas_enrollment_empty_mounts(request, mountinfo):
+    """Before any mkdir or mount, prove the intended wrappers have local ancestry."""
+    request = _nas_probe_request(request)
+    source = _nas_enrollment_observation_source(request, "/")
+    if request["mode"] == "append-only":
+        pair = _ext_append_mount_pair(source, mountinfo)
+        if pair != {"writer": None, "reader": None}:
+            raise ValueError("NAS mount point is already occupied")
+    elif _ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo) is not None:
+        raise ValueError("NAS mount point is already occupied")
+
+
+def nas_enrollment_partial_mount_identity(request, mountinfo):
+    """Derive FSROOT and verify existing strict physical mount contracts."""
+    request = _nas_probe_request(request)
+    paths = [plan["where"] for plan in nas_enrollment_mount_plan(request)]
+    if type(mountinfo) is not str or len(mountinfo.encode("utf-8", "surrogateescape")) > 256*1024:
+        raise ValueError("Invalid NAS mount table")
+    roots = {}
+    for line in mountinfo.splitlines():
+        left, right = line.split(" - ", 1)
+        fields, fs = left.split(), right.split()
+        if len(fields) < 6 or len(fs) != 3:
+            raise ValueError("Invalid NAS mount table")
+        point = _ext_decode(fields[4])
+        if point in paths:
+            root = _ext_decode(fields[3])
+            if point in roots or not _ext_nfs_path(root):
+                raise ValueError("Invalid NAS physical mount root")
+            roots[point] = root
+    if len(set(roots.values())) > 1:
+        raise ValueError("NAS physical mount roots differ")
+    root = next(iter(roots.values()), "/")
+    source = _nas_enrollment_observation_source(request, root)
+    if request["mode"] == "append-only":
+        pair = _ext_append_mount_pair(source, mountinfo)
+        mounts = [pair["writer"], pair["reader"]]
+    else:
+        mounts = [_ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo)]
+    return root, mounts
+
+
+
+def nas_enrollment_mount_identity(request, mountinfo):
+    root, mounts = nas_enrollment_partial_mount_identity(request, mountinfo)
+    if any(mount is None for mount in mounts):
+        raise ValueError("NAS physical mount unavailable")
+    return root, mounts
+
+def observe_nas_enrollment(request, *, local_raw, nfs_raw, append_raw):
+    """Use the existing bounded identity probe, without publishing any profile."""
+    if os.geteuid() != 0 or platform.system() != "Linux":
+        raise ValueError("NAS observation requires local root Linux")
+    request = _nas_probe_request(request)
+    nas_enrollment_precheck(request, local_raw=local_raw, nfs_raw=nfs_raw, append_raw=append_raw)
+    table = _ext_mountinfo()
+    config_mounts = _ext_append_observation_config_mounts(table)
+    root, mounts = nas_enrollment_mount_identity(request, table)
+    source = _nas_enrollment_observation_source(request, root)
+    key = request["sourceKey"]
+    if request["mode"] == "append-only":
+        pair = dict(zip(("writer", "reader"), mounts))
+        handles = _observe_append_handles(source, pair)
+    else:
+        handles = {"rootHandleSha256": _ext_nfs_probe(_EXT_BASE/key, source,
+                   _EXT_APPEND_OBSERVATION_LOCK, physical_mount=mounts[0], observe=True)}
+    current = _ext_mountinfo()
+    if (_ext_append_observation_config_mounts(current) != config_mounts
+            or nas_enrollment_mount_identity(request, current) != (root, mounts)):
+        raise ValueError("NAS mount authority changed during observation")
+    profile = nas_enrollment_profile(request, root, handles, local_raw=local_raw,
+                                     nfs_raw=nfs_raw, append_raw=append_raw)
+    return profile, mounts
+
+
+def nas_enrollment_precheck(request, *, local_raw, nfs_raw, append_raw):
+    """Refuse collisions before any physical mount; preserve current enrollment limits."""
+    source = _nas_probe_request(request)
+    local = _ext_parse_profile(local_raw)[0] if local_raw is not None else {}
+    nfs = _ext_parse_nfs_profile(nfs_raw) if nfs_raw is not None else {}
+    if append_raw is not None:
+        _ext_parse_append_profile(append_raw)
+        # Existing signed v2 and v3 enrollment entrypoints deliberately refuse
+        # changing an active append approval. Do not silently relax them.
+        raise ValueError("Active NFS append authority requires its own enrollment procedure")
+    if (source["sourceKey"] in local or source["sourceKey"] in nfs
+            or len(local) + len(nfs) >= 16):
+        raise ValueError("NAS enrollment key or capacity conflicts with existing libraries")
+    for previous in nfs.values():
+        if source["markerSha256"] == previous["markerSha256"]:
+            raise ValueError("NAS marker already approved")
+        if source["server"] == previous["server"]:
+            a, b = source["exportPath"], previous["exportPath"]
+            if (source["mode"] == "append-only" or a == b
+                    or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")):
+                raise ValueError("NAS export overlaps an existing approval")
+    return nfs
+
+
+def nas_enrollment_profile(request, filesystem_root, handles, *, local_raw, nfs_raw, append_raw):
+    """Build the exact pending profile from independently observed, non-placeholder handles."""
+    source = _nas_probe_request(request)
+    old = nas_enrollment_precheck(source, local_raw=local_raw, nfs_raw=nfs_raw,
+                                  append_raw=append_raw)
+    if not _ext_nfs_path(filesystem_root) or type(handles) is not dict:
+        raise ValueError("Invalid observed NAS filesystem root or handles")
+    common = {
+        "version": 2, "kind": "nfs4-readonly", "key": source["sourceKey"],
+        "server": source["server"], "exportPath": source["exportPath"],
+        "filesystemRoot": filesystem_root, "minor": 2, "security": "sys",
+        "markerSha256": source["markerSha256"],
+    }
+    append = source["mode"] == "append-only"
+    fields = set(_EXT_APPEND_HANDLES) if append else {"rootHandleSha256"}
+    if (set(handles) != fields
+            or any(not _nas_enrollment_digest(value) for value in handles.values())
+            or (append and (len(set(handles.values())) != 4
+                            or any(value in {str(i)*64 for i in range(4)}
+                                   for value in handles.values())))):
+        raise ValueError("NAS enrollment requires observed non-placeholder handles")
+    common.update(handles)
+    if append:
+        common.update(version=3, kind="nfs4-appendonly",
+                      uploadDirectory=source["uploadDirectory"])
+        value = {"version": 3, "sources": [common],
+                 "serverDurability": source["serverDurability"],
+                 "exportIsolation": source["exportIsolation"]}
+    else:
+        value = {"version": 2, "sources": [*old.values(), common]}
+    payload = (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    if append:
+        _ext_parse_append_profile(payload)
+        for previous in old.values():
+            if common["rootHandleSha256"] == previous["rootHandleSha256"]:
+                raise ValueError("Observed NAS handle aliases existing approval")
+    else:
+        parsed = _ext_parse_nfs_profile(payload)
+        if any(parsed[key] != previous for key, previous in old.items()):
+            raise ValueError("Existing NAS approval would change")
+    return payload
+
+
+def nas_enrollment_receipt(request, *, manifest_sha256, policy_sha256, authorities,
+                           profile_sha256, mount_ids):
+    """Domain-separated confirmation, not trust in client-supplied receipts."""
+    request = _nas_probe_request(request)
+    if (not all(_nas_enrollment_digest(d) for d in (manifest_sha256, policy_sha256, profile_sha256))
+            or type(authorities) is not dict or set(authorities) != {"local", "nfs", "append", "overlay"}
+            or any(d is not None and not _nas_enrollment_digest(d) for d in authorities.values())
+            or type(mount_ids) is not list
+            or len(mount_ids) != (2 if request["mode"] == "append-only" else 1)):
+        raise ValueError("Invalid NAS enrollment receipt authority")
+    for mount in mount_ids:
+        if (type(mount) is not dict or set(mount) != {"mountId", "devMajor", "devMinor"}
+                or type(mount["mountId"]) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", mount["mountId"])
+                or int(mount["mountId"]) >= 2**64
+                or any(type(mount[k]) is not str or not re.fullmatch(r"(0|[1-9][0-9]{0,9})", mount[k])
+                       or int(mount[k]) >= 2**32 for k in ("devMajor", "devMinor"))):
+            raise ValueError("Invalid NAS enrollment receipt mount")
+    if len(mount_ids) == 2:
+        a, b = mount_ids
+        if a["mountId"] == b["mountId"] or any(a[k] != b[k] for k in ("devMajor", "devMinor")):
+            raise ValueError("NAS append receipt requires separate VFS mounts on one device")
+    canonical = json.dumps(["homecloud-nas-enrollment-receipt-v1", request, manifest_sha256,
+                            policy_sha256, authorities, profile_sha256, mount_ids],
+                           sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _ext_append_identity(raw):
+    source=_ext_append_source(raw)
+    payload=["nfs-append-v1"]+[source[field] for field in _EXT_APPEND_FIELDS]+[".homecloud-nfs-staging",1001,65533]
+    return "nfs-append-v1:"+hashlib.sha256(json.dumps(payload,separators=(",",":"),ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _ext_append_mount_pair(raw,mountinfo):
+    source=_ext_append_source(raw)
+    writer=_ext_nfs_mount_contract(_EXT_APPEND_BASE/source["key"],source,mountinfo,
+                                   base=_EXT_APPEND_BASE,vfs_mode="rw",super_mode="rw")
+    reader=_ext_nfs_mount_contract(_EXT_APPEND_READ_BASE/source["key"],source,mountinfo,
+                                   base=_EXT_APPEND_READ_BASE,vfs_mode="ro",super_mode="rw")
+    if writer is not None and reader is not None and (writer["mountId"]==reader["mountId"]
+            or writer["devMajor"]!=reader["devMajor"] or writer["devMinor"]!=reader["devMinor"]):
+        raise ValueError("NFS append writer and read projection must share one export device with separate VFS mounts")
+    return {"writer":writer,"reader":reader}
+
+
+def _ext_append_probe(source,lock_path,*,physical_mounts=None):
+    source=_ext_append_source(source)
+    if physical_mounts is not None:
+        if type(physical_mounts) is not dict or set(physical_mounts)!={"writer","reader"}:
+            raise ValueError("Invalid NFS append mount pair")
+        for mount in physical_mounts.values():
+            if (type(mount) is not dict or set(mount)!={"mountId","devMajor","devMinor"}
+                    or type(mount["mountId"]) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}",mount["mountId"])
+                    or int(mount["mountId"])>=2**64
+                    or any(type(mount[field]) is not str or not re.fullmatch(r"(0|[1-9][0-9]{0,9})",mount[field])
+                           or int(mount[field])>=2**32 for field in ("devMajor","devMinor"))):
+                raise ValueError("Invalid NFS append runtime mount")
+        w,r=physical_mounts["writer"],physical_mounts["reader"]
+        if w["mountId"]==r["mountId"] or w["devMajor"]!=r["devMajor"] or w["devMinor"]!=r["devMinor"]:
+            raise ValueError("Invalid NFS append runtime pair")
+    output,code=_ext_locked_nfs_child(lock_path,_EXT_APPEND_PROBE_PROGRAM,{
+        "writerWrapper":str(_EXT_APPEND_BASE/source["key"]),"readerWrapper":str(_EXT_APPEND_READ_BASE/source["key"]),
+        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":physical_mounts})
+    if code!=0 or output!=b"NFS_APPEND_PROBE_OK\n":
+        raise ValueError("NFS append host probe refused")
+
+
+
+_EXT_APPEND_OBSERVATION_PROFILE=Path('/etc/homecloud/external-libraries-nfs-append.pending.json')
+_EXT_APPEND_OBSERVATION_LOCK=Path('/etc/homecloud/external-nfs-probe.lock')
+
+
+def _ext_append_observation_config_mounts(mountinfo):
+    # Before reading either path, prove their fixed operator authority is on
+    # unstacked local storage. No alternate profile/lock or file bind: the
+    # same bounded child lease must survive a hard NFS deadline for all calls.
+    if type(mountinfo) is not str or len(mountinfo.encode('utf-8','surrogateescape'))>256*1024:
+        raise ValueError("Invalid NFS append observation mount table")
+    parent=_EXT_APPEND_OBSERVATION_PROFILE.parent;seen={}
+    for line in mountinfo.splitlines():
+        left,right=line.split(' - ',1);fields,fs=left.split(),right.split()
+        if len(fields)<6 or len(fs)!=3:raise ValueError("Invalid NFS append observation mount table")
+        point=Path(_ext_decode(fields[4]))
+        if point in (_EXT_APPEND_OBSERVATION_PROFILE,_EXT_APPEND_OBSERVATION_LOCK):
+            raise ValueError("NFS append observation profile and lock must not be separate mounts")
+        if point==parent or point in parent.parents:
+            if point in seen or fs[0] not in ('ext4','xfs') or not _ext_decode(fs[1]).startswith('/dev/'):
+                raise ValueError("NFS append observation requires unstacked local root config")
+            seen[point]=line
+    if Path('/') not in seen:raise ValueError("NFS append observation root mount unavailable")
+    return seen
+
+
+def _observe_append_handles(source, pair):
+    key = source["key"]
+    placeholders = {field: str(i)*64 for i, field in enumerate(_EXT_APPEND_HANDLES)}
+    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
+        "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
+        "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
+    prefix=b'NFS_APPEND_OBSERVATION '
+    try:
+        if code!=0 or not output.startswith(prefix) or not output.endswith(b'\n') or len(output)>1024:raise ValueError()
+        result=json.loads(output[len(prefix):-1].decode('ascii'),object_pairs_hook=_ext_json_object)
+        if (type(result) is not dict or set(result)!=set(placeholders) or len(set(result.values()))!=4
+                or any(type(v) is not str or not re.fullmatch(r'[a-f0-9]{64}',v) or v in placeholders.values() for v in result.values())
+                or output!=prefix+json.dumps(result,sort_keys=True,separators=(',',':')).encode('ascii')+b'\n'):
+            raise ValueError()
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        raise ValueError("NFS append observation refused") from None
+    return result
+
+
+def observe_nfs_append_source(pending_profile,key):
+    """Explicit read-only candidate handles; never approve or write a profile."""
+    if os.geteuid()!=0 or platform.system()!='Linux':
+        raise ValueError("NFS append observation requires local root Linux")
+    profile=_ext_canonical_path(str(pending_profile))
+    if profile!=_EXT_APPEND_OBSERVATION_PROFILE:
+        raise ValueError("NFS append observation requires fixed root pending approval")
+    config_mounts=_ext_append_observation_config_mounts(_ext_mountinfo())
+    raw=_ext_read_profile(profile);sources=_ext_parse_append_profile(raw)
+    placeholders={field:str(i)*64 for i,field in enumerate(_EXT_APPEND_HANDLES)}
+    if type(key) is not str or key not in sources or any(sources[key][field]!=value for field,value in placeholders.items()):
+        raise ValueError("NFS append observation requires explicit placeholder handles")
+    source=sources[key];current=_ext_mountinfo()
+    if _ext_append_observation_config_mounts(current)!=config_mounts:raise ValueError("NFS append observation config mounts changed")
+    pair=_ext_append_mount_pair(source,current)
+    if pair['writer'] is None or pair['reader'] is None:
+        raise ValueError("NFS append observation requires both live mounts")
+    result = _observe_append_handles(source, pair)
+    current=_ext_mountinfo()
+    if (_ext_append_observation_config_mounts(current)!=config_mounts or _ext_append_mount_pair(source,current)!=pair
+            or _ext_read_profile(profile)!=raw):
+        raise ValueError("NFS append observation authority changed")
+    return result
+
+
+def qualify_external_append_sources(local_profile,nfs_profile,append_profile,*,protected_paths=(),enrollment=False):
+    """Draft combined signed projection; no mount, activation or service start."""
+    local_profile=_ext_canonical_path(str(local_profile))
+    nfs_profile=_ext_canonical_path(str(nfs_profile))
+    append_profile=_ext_canonical_path(str(append_profile))
+    expected="external-libraries-nfs-append.pending.json" if enrollment else "external-libraries-nfs-append.json"
+    if (local_profile.parent!=append_profile.parent or nfs_profile.parent!=append_profile.parent
+            or append_profile.name!=expected or type(enrollment) is not bool):
+        raise ValueError("Invalid NFS append profile authority")
+    append_raw=_ext_read_profile(append_profile)
+    if append_raw is None:
+        if enrollment:raise ValueError("NFS append pending approval missing")
+        return qualify_external_sources(local_profile,nfs_profile,protected_paths=protected_paths)
+    profiles=_ext_parse_append_profile(append_raw)
+    source=next(iter(profiles.values()))
+    local_raw,nfs_raw=_ext_read_profile(local_profile),_ext_read_profile(nfs_profile)
+    local_sources=_ext_parse_profile(local_raw)[0] if local_raw is not None else {}
+    nfs_sources=_ext_parse_nfs_profile(nfs_raw) if nfs_raw is not None else {}
+    key=source["key"]
+    if key in local_sources or key in nfs_sources or len(local_sources)+len(nfs_sources)+1>16:
+        raise ValueError("NFS append source key/capacity overlaps existing libraries")
+    for previous in nfs_sources.values():
+        # NFSv4 pseudo-export names are not authoritative directory topology.
+        # Distinct lexical paths on one endpoint can alias ancestor/child;
+        # the older RO reader knows nothing about the v3 private stage.
+        # Initial v3 forbids same-server coexistence entirely. Different
+        # endpoints are also operator-attested independent (IP aliases are
+        # not reliably inferable by a client).
+        if (source["markerSha256"]==previous["markerSha256"]
+                or source["rootHandleSha256"]==previous["rootHandleSha256"]
+                or source["server"]==previous["server"]):
+            raise ValueError("Writable NFS requires an independent server from existing RO NFS")
+    legacy=qualify_external_sources(local_profile,nfs_profile,protected_paths=protected_paths)
+    backend={"environment":{"HOMECLOUD_EXTERNAL_LIBRARY_SOURCES":"[]","HOMECLOUD_EXTERNAL_LIBRARY_WRITERS":""},
+             "volumes":[]} if legacy is None else {
+                 "environment":dict(legacy["services"]["backend"]["environment"]),
+                 "volumes":list(legacy["services"]["backend"]["volumes"])}
+    protected=tuple(_ext_canonical_path(str(path),root=True) for path in protected_paths)+(local_profile,nfs_profile,append_profile)
+    for wrapper in (_EXT_APPEND_BASE/key,_EXT_APPEND_READ_BASE/key,_EXT_APPEND_IPC):
+        if any(other!=Path("/") and (wrapper==other or wrapper in other.parents or other in wrapper.parents)
+               for other in protected):
+            raise ValueError("NFS append wrapper overlaps an internal deployment path")
+    mountinfo=_ext_mountinfo()
+    pair=_ext_append_mount_pair(source,mountinfo)
+    ro_mounts={name:_ext_nfs_mount(_EXT_BASE/name,previous,mountinfo)
+               for name,previous in nfs_sources.items()}
+    if enrollment and (pair["writer"] is None or pair["reader"] is None or any(value is None for value in ro_mounts.values())):
+        raise ValueError("NFS append enrollment requires live paired export and independent existing RO mounts")
+    for previous in ro_mounts.values():
+        if previous is not None and any(mount is not None and (mount["devMajor"],mount["devMinor"])==
+                (previous["devMajor"],previous["devMinor"]) for mount in pair.values()):
+            raise ValueError("Writable NFS and existing RO mount runtime device overlap")
+    _ext_append_probe(source,append_profile.parent/_EXT_NFS_PROBE_LOCK,physical_mounts=pair if enrollment else None)
+    current=_ext_mountinfo()
+    if (_ext_append_mount_pair(source,current)!=pair
+            or any(_ext_nfs_mount(_EXT_BASE/name,previous,current)!=ro_mounts[name]
+                   for name,previous in nfs_sources.items())
+            or _ext_read_profile(append_profile)!=append_raw
+            or _ext_read_profile(local_profile)!=local_raw or _ext_read_profile(nfs_profile)!=nfs_raw):
+        raise ValueError("NFS append profile or mounts changed during qualification")
+    serialized=json.dumps([source],sort_keys=True,separators=(",",":"),ensure_ascii=True)
+    backend["environment"][_EXT_APPEND_READER_ENV]=serialized
+    backend["environment"]["HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED"]="1"
+    backend["volumes"] += [_ext_bind(_EXT_APPEND_READ_BASE/key,"/external-libraries-append/"+key,True),
+                           _ext_bind(_EXT_APPEND_IPC,"/run/homecloud-nfs-append",True)]
+    writer={"image":"${RELEASE_BACKEND_IMAGE}",
+            "entrypoint":["/usr/local/bin/node","/app/dist/external-libraries/nfs-append/nfs-append-writer-entry.js"],
+            "command":[],"user":"1001:65533","network_mode":"none","read_only":True,
+            "cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"restart":"unless-stopped",
+            "platform":"linux/amd64","init":True,"cpus":1.0,"mem_limit":"256m","memswap_limit":"256m","pids_limit":32,
+            "healthcheck":{"test":["CMD","/usr/local/bin/node","/app/dist/external-libraries/nfs-append/nfs-append-writer-health.js"],"interval":"5s","timeout":"3s","retries":5},
+            "environment":{_EXT_APPEND_WRITER_ENV:serialized},
+            "volumes":[_ext_bind(_EXT_APPEND_BASE/key,"/external-libraries-rw/"+key,False),
+                       _ext_bind(_EXT_APPEND_IPC,"/run/homecloud-nfs-append",False)]}
+    return {"services":{"backend":backend,"nfs-append-writer":writer}}
+
 def qualify_external_replacement_prospective(desired_path, *, old_profile, desired_profile, old_binding,
         plan, expected_original_source_sha256, approval, target_fd, revalidate_target, protected_paths):
     """Read-only prospective override. Never a published or active runtime binding.

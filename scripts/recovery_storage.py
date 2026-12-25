@@ -570,7 +570,130 @@ def verify_backup_inhibitor(
         os.close(directory)
 
 
-def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
+# Only recognized local/kernel filesystems may be traversed during an NFS
+# reference-only recovery. In particular nfs4 bind aliases and automounters
+# can block on remote metadata even before a directory is opened.
+REFERENCE_LOCAL_FILESYSTEMS = frozenset((
+    'ext2','ext3','ext4','xfs','btrfs','zfs','f2fs','overlay','tmpfs','devtmpfs',
+    'ramfs','squashfs','proc','sysfs','devpts','cgroup','cgroup2','securityfs',
+    'debugfs','tracefs','pstore','mqueue','hugetlbfs','nsfs','efivarfs','configfs',
+))
+
+
+def reference_mountinfo():
+    try:
+        with open('/proc/self/mountinfo','rb') as stream:
+            return stream.read(256 * 1024 + 1).decode('utf-8','surrogateescape')
+    except OSError:
+        raise StorageError('NFS reference mount inventory unavailable') from None
+
+
+def reference_blocked_mounts(inventory):
+    """Parse only the local kernel table. Never inspect a mounted object."""
+    from restore_storage import mount_path
+
+    try:
+        if type(inventory) is not str or not 1 <= len(inventory.encode('utf-8','surrogateescape')) <= 256 * 1024:
+            raise ValueError()
+        ids = set()
+        roots = set()
+        blocked = set()
+        for line in inventory.splitlines():
+            left, right = line.split(' - ',1)
+            fields, fs = left.split(' '),right.split(' ')
+            if (len(fields) < 6 or len(fs) != 3 or not all(fields) or not all(fs)
+                    or not re.fullmatch(r'[1-9][0-9]*',fields[0]) or fields[0] in ids
+                    or not re.fullmatch(r'(?:0|[1-9][0-9]*)',fields[1])
+                    or not re.fullmatch(r'[0-9]+:[0-9]+',fields[2])
+                    or not re.fullmatch(r'[A-Za-z0-9_.+-]+',fs[0])):
+                raise ValueError()
+            ids.add(fields[0])
+            for index, encoded in enumerate(fields[3:5]):
+                if re.search(r'\\(?!040|011|012|134)',encoded):
+                    raise ValueError()
+                # Docker bind-mounts Linux network namespace descriptors. An
+                # nsfs root is the kernel pseudo-name net:[inode], not a path.
+                # This exception applies only to the root field, never to the
+                # mount point or another filesystem (especially NFS/autofs).
+                if (index == 0 and fs[0] == 'nsfs'
+                        and re.fullmatch(r'net:\[[1-9][0-9]{0,19}\]', encoded)):
+                    continue
+                value = mount_path(encoded)
+                if (not value.startswith('/') or str(PurePosixPath(value)) != value
+                        or '..' in PurePosixPath(value).parts or '\x00' in value):
+                    raise ValueError()
+            point = Path(mount_path(fields[4]))
+            if point == Path('/'):
+                roots.add(point)
+            if fs[0] not in REFERENCE_LOCAL_FILESYSTEMS:
+                blocked.add(point)
+        if not roots:
+            raise ValueError()
+        return frozenset(blocked)
+    except (ValueError,TypeError,UnicodeError):
+        raise StorageError('NFS reference mount inventory refused') from None
+
+
+def reference_require_local(path, blocked):
+    backup_require(not any(path == mount or mount in path.parents for mount in blocked),
+                   'Nonlocal filesystem refused during NFS reference recovery')
+
+
+def reference_safe_writer_path(source, wrappers):
+    """Resolve local aliases without descending into a protected NFS wrapper.
+
+    A read-only reference needs no remote writer fence or device identity.
+    Check a symlink target lexically before touching the next component.
+    """
+    def overlaps(path):
+        return any(path == wrapper or path in wrapper.parents or wrapper in path.parents
+                   for wrapper in wrappers)
+
+    path = Path(clean_path(source))
+    blocked = reference_blocked_mounts(reference_mountinfo())
+    for _ in range(41):
+        backup_require(path.is_absolute() and not overlaps(path),
+                       'Writable container overlaps NFS reference wrapper')
+        current = Path('/')
+        parts = path.parts[1:]
+        for index, part in enumerate(parts):
+            if part == '..':
+                current = current.parent
+                continue
+            current = current / part
+            backup_require(not any(current == wrapper or wrapper in current.parents for wrapper in wrappers),
+                           'Writable container overlaps NFS reference wrapper')
+            reference_require_local(current,blocked)
+            if stat.S_ISLNK(current.lstat().st_mode):
+                link = Path(os.readlink(current))
+                destination = link if link.is_absolute() else current.parent / link
+                path = destination.joinpath(*parts[index+1:])
+                break
+        else:
+            backup_require(not overlaps(current),'Writable container overlaps NFS reference wrapper')
+            reference_require_local(current,reference_blocked_mounts(reference_mountinfo()))
+            return current
+    raise StorageError('Writable container source alias depth exceeded')
+
+
+def verify_backup_writers(snapshot, *, upload_root=None, external_roots=(), reference_external_roots=()):
+    from recovery_config import checked_ordinary_reference_scope,ORDINARY_APPEND_GENERATION
+    inherited_wrappers = checked_ordinary_reference_scope()
+    if not inherited_wrappers and ORDINARY_APPEND_GENERATION in os.environ and 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT' in os.environ:
+        from recovery_config import qualify_user_upload_recovery_config,verify_checkpoint_append_retired
+        plan=qualify_user_upload_recovery_config(os.environ)
+        verify_checkpoint_append_retired(os.environ,plan)
+        inherited_wrappers=tuple(Path(clean_path(item)) for item in plan['checkpoint_nfs_wrapper_paths'])
+        external_roots=tuple(Path(clean_path(item)) for item in plan['checkpoint_external_paths'])
+    wrappers = tuple(Path(allowed) for allowed in reference_external_roots) or inherited_wrappers
+    if inherited_wrappers:
+        backup_require(wrappers == inherited_wrappers,'NFS reference writer scope changed')
+
+    def check_local(path):
+        if wrappers:
+            backup_require(reference_safe_writer_path(str(path),()) == path,
+                           'NFS reference recovery path is not canonical')
+
     backend = only(
         query([
             *docker_command(), "inspect",
@@ -600,6 +723,7 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
     # Inspect all running containers, not merely containers
     # with this project's backend label.
     root = Path(snapshot["source"])
+    check_local(root)
     root_id = inode_identity(root.stat())
     root_ancestors = {
         inode_identity(path.stat())
@@ -609,6 +733,7 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
     upload_identity = None
     if upload_root is not None:
         upload_root = Path(upload_root)
+        check_local(upload_root)
         upload_identity = inode_identity(upload_root.stat())
         upload_ancestors = {
             inode_identity(path.stat())
@@ -635,8 +760,9 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
             )
 
     protected_external = {}
-    for allowed in external_roots:
+    for allowed in (*external_roots,*wrappers):
         path = Path(allowed)
+        check_local(path)
         backup_require(path.is_absolute() and path.resolve(strict=True) == path and path.is_dir(),
                        'External writer fence root changed')
         info = path.stat()
@@ -707,11 +833,14 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
                 "Unqualified writable mount source",
             )
 
-            path = Path(source).resolve(strict=True)
+            path = (reference_safe_writer_path(source,wrappers) if wrappers
+                    else Path(source).resolve(strict=True))
 
             # Compare filesystem identities as well as paths.
             # A bind alias of the root or its parent must not
             # hide a writable storage mount.
+            if wrappers:
+                reference_require_local(path,reference_blocked_mounts(reference_mountinfo()))
             source_id = inode_identity(path.stat())
             source_ancestors = {
                 inode_identity(parent.stat())
@@ -740,7 +869,7 @@ def verify_backup_writers(snapshot, *, upload_root=None, external_roots=()):
                 overlap = overlap or (
                     path == protected or protected in path.parents or path in protected.parents
                     or source_id in ancestors or identity in source_ancestors
-                    or source_id[0] == identity[0]
+                    or (protected not in wrappers and source_id[0] == identity[0])
                 )
             backup_require(
                 not overlap,
@@ -1492,7 +1621,8 @@ def read_test_backup_checkpoint(backup_id, *, capturing=False):
     return marker_identity
 
 
-def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None, external_roots=()):
+def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_root=None, external_roots=(),
+                          reference_external_roots=()):
     """Capture belongs to this maintenance owner, never an existing restore."""
     backup_require(
         isinstance(marker_identity, list) and len(marker_identity) == 2
@@ -1514,13 +1644,15 @@ def verify_backup_capture(snapshot, operation_fd, marker_identity, *, upload_roo
     options = {} if upload_root is None else {'upload_root':upload_root}
     if external_roots:
         options['external_roots'] = external_roots
+    if reference_external_roots:
+        options['reference_external_roots'] = reference_external_roots
     backend = verify_backup_writers(snapshot,**options)
     verify_backup_inhibitor(snapshot, backend, expected_identity=marker_identity)
 
 
 def assert_no_restore_in_progress(state):
     backup_require(
-        not any(name in ("restore.pending.json", "replacement.pending.json") or name.startswith("restore-migration.")
+        not any(name in ("restore.pending.json", "replacement.pending.json", "site-edge.pending.json") or name.startswith("restore-migration.")
                 for name in os.listdir(state)),
         "Unfinished restore prevents backup capture",
     )
@@ -1700,7 +1832,7 @@ def _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity):
     No service is stopped, started or reconfigured here. The caller owns
     maintenance and must retain it on every failure, including exit failure.
     """
-    from recovery_config import qualify_user_upload_recovery_config, signed_recovery_source
+    from recovery_config import qualify_user_upload_recovery_config, signed_recovery_source,verify_checkpoint_append_retired
     try:
         environment = os.environ
         plan = qualify_user_upload_recovery_config(environment, verify_physical=True)
@@ -1724,6 +1856,16 @@ def _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity):
         relative = 'scripts/recovery-pending.sql'
         guard = signed_recovery_source(sys.modules[__name__], user_recovery_runtime_root(environment),
                                        manifest, relative)
+        append='checkpoint_nfs_reference' in plan
+        if append:
+            verify_checkpoint_append_retired(environment,plan)
+            relative='deploy/user/update-db-checkpoint.py'
+            signed=signed_recovery_source(sys.modules[__name__],user_recovery_runtime_root(environment),manifest,relative)
+            module={'__name__':'homecloud_signed_append_checkpoint_guard','__file__':str(user_recovery_runtime_root(environment)/relative)}
+            exec(compile(signed,module['__file__'],'exec'),module)
+            append_guard=module.get('_ORDINARY_APPEND_GUARD');external_guard=module.get('_ORDINARY_EXTERNAL_GUARD')
+            backup_require(all(type(v) is bytes and 0<len(v)<=8192 for v in (append_guard,external_guard)),
+                           'signed NFS append checkpoint pending guard unavailable')
         root = Path(clean_path(plan['upload_mount'])) / 'homecloud-upload'
         with ExitStack() as stack:
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1732,13 +1874,15 @@ def _upload_backup_quiescence_window(snapshot, operation_fd, marker_identity):
             verify_backup_capture(snapshot, operation_fd, marker_identity, upload_root=root)
             empty = upload_empty_inventory(fd, root, physical)
             def pending_check():
+                if append:verify_checkpoint_append_retired(environment,plan)
                 result = subprocess.run(
                     [*plan['compose_argv'], '--project-name', snapshot['project'], 'exec', '-T', 'db',
                      'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'homecloud', '-d', 'homecloud'],
-                    input=b'BEGIN READ ONLY;\n' + UPLOAD_PENDING_SCHEMA + guard + b'\nCOMMIT;\n',
+                    input=b'BEGIN READ ONLY;\n' + UPLOAD_PENDING_SCHEMA + guard + (external_guard+append_guard if append else b'') + b'\nCOMMIT;\n',
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False,
                 )
                 backup_require(result.returncode == 0, 'Pending SSD/copy state or schema refused')
+                if append:verify_checkpoint_append_retired(environment,plan)
 
             def recheck():
                 backup_require(qualify_user_upload_recovery_config(environment, verify_physical=True) == plan,
@@ -1873,7 +2017,7 @@ def finish_test_backup(snapshot, marker_identity):
     finish_backup_maintenance(snapshot, marker_identity)
 
 
-def finish_backup_maintenance(snapshot, marker_identity):
+def finish_backup_maintenance(snapshot, marker_identity, *, before_restart=None):
     """Internal completion under the actual storage-root fence."""
     fd = os.open(
         snapshot["source"],
@@ -1892,6 +2036,9 @@ def finish_backup_maintenance(snapshot, marker_identity):
 
         backend = verify_backup_writers(snapshot)
 
+        if before_restart is not None:
+            backup_require(callable(before_restart),'invalid append restart handoff')
+            before_restart()
         verify_backup_inhibitor(
             snapshot,
             backend,
@@ -1921,6 +2068,14 @@ def assert_no_release_foreign_transaction():
     including malformed filesystem objects, blocks admission.
     """
     qualified_state_path(RELEASE_MAINTENANCE_ROOT)
+
+    edge = RELEASE_MAINTENANCE_ROOT / "site-edge.pending.json"
+    try:
+        edge.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise StorageError("Unfinished site edge enrollment requires operator review")
 
     transition = (
         RELEASE_MAINTENANCE_ROOT
@@ -2137,8 +2292,12 @@ def release_service_inventory(snapshot, require_ready=True):
 
 
 def release_compose(*args):
+    command=[*compose_command(),*args]
+    if args and args[0] in ('stop','down'):
+        from recovery_config import close_signed_active_site_edge_for_recovery
+        close_signed_active_site_edge_for_recovery(os.environ)
     result = subprocess.run(
-        [*compose_command(), *args],
+        command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=900,
@@ -2544,11 +2703,13 @@ def release_backup_operation_lock(environment=None):
 
 def check_ordinary_backup_pending(snapshot, approved, environment):
     """Repeat the signed SQL guard on the exact quiesced ordinary app DB."""
-    from recovery_config import signed_recovery_source
+    from recovery_config import signed_recovery_source,verify_ordinary_append_retired
 
     _runtime, manifest = verify_user_recovery_identity(environment, include_manifest=True)
     root = user_recovery_runtime_root(environment)
     signed = signed_recovery_source(sys.modules[__name__],root,manifest,'scripts/recovery-pending.sql')
+    append='nfs_append_sources' in approved['plan'].get('manual_nfs_reference',{})
+    if append:verify_ordinary_append_retired(environment,approved)
     external_guard = b''
     if approved['intent']['external'] is not None:
         relative = 'deploy/user/update-db-checkpoint.py'
@@ -2558,6 +2719,11 @@ def check_ordinary_backup_pending(snapshot, approved, environment):
         external_guard = module.get('_ORDINARY_EXTERNAL_GUARD')
         backup_require(type(external_guard) is bytes and 0 < len(external_guard) <= 8192,
                        'ordinary capture cannot prove external deliveries settled')
+        if append:
+            append_guard=module.get('_ORDINARY_APPEND_GUARD')
+            backup_require(type(append_guard) is bytes and 0<len(append_guard)<=8192,
+                           'signed ordinary NFS append pending guard unavailable')
+            external_guard+=append_guard
     result = subprocess.run(
         [*compose_command(),'--project-name',snapshot['project'],'exec','-T','db',
          'psql','-X','-v','ON_ERROR_STOP=1','-U','homecloud','-d','homecloud'],
@@ -2565,6 +2731,12 @@ def check_ordinary_backup_pending(snapshot, approved, environment):
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120,check=False,
     )
     backup_require(result.returncode == 0,'ordinary capture pending upload or copy state refused')
+    if append:verify_ordinary_append_retired(environment,approved)
+
+
+def ordinary_reference_writer_scope(plan):
+    wrappers = tuple(Path(clean_path(path)) for path in plan.get('manual_nfs_wrapper_paths',()))
+    return {'reference_external_roots':wrappers} if wrappers else {}
 
 
 def ordinary_backup_stream_proof(confirm, verify_pins, *, clock=time.monotonic):
@@ -2630,7 +2802,8 @@ def ordinary_backup_window(environment, approved, *, drain_handoff):
 
             def inhibited():
                 checked_storage(snapshot)
-                verify_backup_capture(snapshot,operation_fd,marker_id,upload_root=upload,external_roots=external)
+                verify_backup_capture(snapshot,operation_fd,marker_id,upload_root=upload,external_roots=external,
+                                      **ordinary_reference_writer_scope(plan))
                 check_ordinary_backup_pending(snapshot,approved,environment)
 
             # Catch an absent/substituted owned writer fence before lending the
@@ -2673,7 +2846,12 @@ def ordinary_backup_window(environment, approved, *, drain_handoff):
             # Errors leave the exact owned maintenance inhibitor in place. No
             # cleanup of a foreign restore receipt or restart on partial capture.
             inhibited()
-            finish_backup_maintenance(snapshot,marker_id)
+            if 'nfs_append_sources' in plan.get('manual_nfs_reference',{}):
+                def restart_append():
+                    check_ordinary_backup_pending(snapshot,approved,environment)
+                    drain_handoff('before-restart')
+                finish_backup_maintenance(snapshot,marker_id,before_restart=restart_append)
+            else:finish_backup_maintenance(snapshot,marker_id)
             restart_existing_services(snapshot,before)
 
 

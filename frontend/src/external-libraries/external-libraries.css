@@ -7,7 +7,8 @@
 .external-libraries__row{display:flex;gap:.7rem;align-items:center;text-align:left;width:100%;border:0;border-radius:.65rem;background:color-mix(in srgb,currentColor 6%,transparent);color:inherit;padding:.75rem;cursor:pointer}
 .external-libraries__row:not(:disabled):hover{background:color-mix(in srgb,currentColor 12%,transparent)}
 .external-libraries__row:disabled{opacity:.55;cursor:not-allowed}
-.external-libraries__row span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.external-libraries__row > span:not(.external-libraries__row-icon){flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.external-libraries__row-icon{display:inline-flex;flex:none}
 .external-libraries__row svg{flex:none}
 .external-libraries__form label,.external-libraries__policy label{display:grid;gap:.35rem}
 .external-libraries__policy{display:grid;gap:.65rem;max-width:38rem}
@@ -31,6 +32,7 @@
 .library-mount .file-name { display: flex; align-items: center; max-width: none; text-decoration: none; }
 .library-mount__name, .library-mount small { color: var(--text-secondary); overflow-wrap: anywhere; }
 .library-mount small { text-align: right; }
+.library-mount .library-mount__mode { display: block; text-align: left; color: var(--text-muted); }
 .library-directory__hint { color: var(--text-muted); margin: var(--space-1) 0 0; font-size: 13px; }
 .library-directory .files-page-header .page-heading { min-width: 0; overflow-wrap: anywhere; }
 .library-directory .breadcrumbs li { max-width: 100%; min-width: 0; }
@@ -50,4 +52,52 @@
 @media (max-width: 700px) {
   .library-directory .library-directory__list .file-meta:nth-child(2) { margin-inline-start: 30px; }
   .library-directory .library-directory__list .file-actions { flex: 0 0 auto; }
+}
+
+/* Same dialog controls and typography; keep proof state and progress distinct. */
+.nfs-append-upload,.nfs-append-upload label,.nfs-append-upload__progress { display:grid; gap:var(--space-2); min-width:0; }
+.nfs-append-upload { gap:var(--space-3); }
+.nfs-append-upload p { margin:0; overflow-wrap:anywhere; }
+.nfs-append-upload__receipt { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-2); border:1px solid var(--divider); border-radius:.65rem; padding:var(--space-3); min-width:0; }
+.nfs-append-upload__receipt strong { overflow-wrap:anywhere; min-width:0; }
+.nfs-append-upload__receipt small { color:var(--text-secondary); }
+.nfs-append-upload__receipt p { grid-column:1/-1; }
+.nfs-append-upload progress { width:100%; min-width:0; }
+
+.nfs-append-upload__outstanding { min-width:0; display:grid; gap:var(--space-2); }
+.nfs-append-upload__outstanding ul { list-style:none; padding:0; margin:0; display:grid; gap:var(--space-1); max-height:12rem; overflow-y:auto; }
+.nfs-append-upload__outstanding li { min-width:0; }
+.nfs-append-upload__outstanding button { width:100%; min-width:0; justify-content:space-between; text-align:start; gap:var(--space-2); flex-wrap:wrap; }
+.nfs-append-upload__outstanding button[aria-pressed=true] { border-color:currentColor; }
+.nfs-append-upload__outstanding small { color:var(--text-secondary); }
+.nfs-append-recovery-shelf { display:flex; flex-wrap:wrap; gap:var(--space-2); margin-block:0 var(--space-2); }
+
+/* NAS is a section of the existing matte admin panel, not another modal. */
+.nas-enrollment, .nas-enrollment__stack, .nas-enrollment__append, .nas-enrollment__fields > label {
+  display: grid; min-width: 0; gap: var(--space-2);
+}
+.nas-enrollment { padding-block: var(--space-3); border-block: 1px solid var(--divider); }
+.nas-enrollment__header, .nas-enrollment__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.nas-enrollment__header { justify-content: space-between; }
+.nas-enrollment :is(p,h3,dd) { margin: 0; overflow-wrap: anywhere; }
+.nas-enrollment__title { font-weight: 650; }
+.nas-enrollment__fields {
+  display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,13rem),1fr));
+  min-inline-size: 0; border: 0; margin: 0; padding: 0; gap: var(--space-3);
+}
+.nas-enrollment__wide { grid-column: 1/-1; }
+.nas-enrollment__fields legend { padding: 0; margin-bottom: var(--space-2); color: var(--text-secondary); font-size: .875rem; }
+.nas-enrollment__append { min-inline-size: 0; border: 1px solid var(--divider); padding: var(--space-3); border-radius: var(--radius-md); margin: 0; }
+.nas-enrollment__append legend { font-weight: 650; }
+.nas-enrollment :is(input:not([type=checkbox]), select) { display: block; min-width: 0; width: 100%; max-width: 100%; }
+.nas-enrollment__check { display: flex; align-items: flex-start; gap: var(--space-2); overflow-wrap: anywhere; }
+.nas-enrollment__check input { flex: none; margin-block-start: .25em; }
+.nas-enrollment__mono, .nas-enrollment code { font-family: var(--font-mono,monospace); }
+.nas-enrollment__receipt { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.4fr); gap: var(--space-1) var(--space-3); margin: 0; }
+.nas-enrollment__receipt dt { color: var(--text-secondary); overflow-wrap: anywhere; }
+.nas-enrollment__next { border-inline-start: 2px solid var(--accent); padding-inline-start: var(--space-3); }
+@media (max-width: 600px) {
+  .nas-enrollment__receipt { grid-template-columns: minmax(0,1fr); }
+  .nas-enrollment__receipt dt:not(:first-child) { margin-top: var(--space-2); }
+  .nas-enrollment__actions .button { white-space: normal; }
 }

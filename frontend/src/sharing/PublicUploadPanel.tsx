@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ActionMenu } from '../ui/ActionMenu'
 import { ApiError } from '../api/errors'
-import { UploadQueue, uploadStateLabels } from '../files/uploadQueue'
+import { UploadQueue, uploadStateLabels, type UploadQueueItem } from '../files/uploadQueue'
+import { liveUploadBytes, formatEta, formatUploadSpeed, uploadTotals } from '../files/uploadSpeed'
+import { useFileUploadSpeed, useQueueUploadSpeed } from '../files/useUploadMetrics'
+import { formatBytes } from '../ui/formatBytes'
 import { withChunkRetry, type RetryBudget } from '../files/upload'
 import { PublicUploadTransport, publicUploadError } from './publicUploadTransport'
 import { droppedEntries, inputEntries, manifest, pickDirectory, type TreeEntry } from './publicTree'
@@ -135,8 +138,16 @@ function Workspace({ runtime, capability, error, batch, running, parentId, targe
 }) {
   const [createOpen, setCreateOpen] = useState(false)
   const items = useSyncExternalStore(runtime.queue.subscribe, runtime.queue.getSnapshot)
-  const relevant = items.filter((item) => batch?.nodes.some((node) => node.fileJob === item.id))
-  const active = running || relevant.some((item) => !['error', 'paused', 'completed', 'cancelled', 'needs-file'].includes(item.state))
+  const relevant = useMemo(() => items.filter((item) => batch?.nodes.some((node) => node.fileJob === item.id)), [items,batch])
+  const speed = useQueueUploadSpeed(relevant)
+  // Files not yet queued because a parent directory could not be created still
+  // belong to the selected batch. Never imply that the entire selection is sent.
+  const notQueued = (batch?.nodes ?? []).flatMap(node =>
+    node.kind === 'file' && node.file && !relevant.some(item=>item.id===node.fileJob)
+      ? [{state:'queued' as const,size:node.file.size,committedBytes:0}] : [])
+  const totals = uploadTotals([...relevant,...notQueued])
+  const waitingMaintenance = relevant.some(item => item.maintenanceWaiting)
+  const active = running || relevant.some((item) => item.maintenanceWaiting || !['error', 'paused', 'completed', 'cancelled', 'needs-file'].includes(item.state))
   const disabled = active || !!batch || !parentId
   const completed = batch?.nodes.filter((node) => node.kind === 'folder' ? node.actualId && !node.error : !node.error && items.find((item) => item.id === node.fileJob)?.state === 'completed').length ?? 0
   const completedFiles = items.filter((item) => item.state === 'completed').length
@@ -179,12 +190,15 @@ function Workspace({ runtime, capability, error, batch, running, parentId, targe
     </form> : null}
     {error ? <p className="alert alert--danger" role="alert">{error}</p> : null}
     {batch ? <details open className="public-upload-progress"><summary>Загрузки в общую папку · {completed}/{batch.nodes.length}</summary>
-      <p role="status">Назначение: {batch.targetName}. Подтверждено: {completed} из {batch.nodes.length}.{active ? ' Загрузка продолжается…' : completed < batch.nodes.length ? ' Частичный результат: загрузка не завершена.' : ' Всё обнаруженное дерево загружено.'}</p>
+      <p role="status">Назначение: {batch.targetName}. Подтверждено: {completed} из {batch.nodes.length}.{waitingMaintenance ? ' Ждём окончания обслуживания, продолжим автоматически.' : active ? ' Загрузка продолжается…' : completed < batch.nodes.length ? ' Частичный результат: загрузка не завершена.' : ' Всё обнаруженное дерево загружено.'}</p>
+      {totals.percent !== null ? <p className="muted">Передано {formatBytes(totals.sent)} из {formatBytes(totals.size)} · {totals.percent}%
+        {totals.sent > totals.received ? ` · Подтверждено сервером: ${formatBytes(totals.received)}` : ''}
+        {speed ? ` · ${formatUploadSpeed(speed.bytesPerSecond)}${speed.etaSeconds == null ? '' : ` · осталось ${formatEta(speed.etaSeconds)}`}` : ''}</p> : null}
       <p className="muted">Повтор доступен в этой вкладке. Закрытие или обновление страницы теряет очередь; файлы и папки у владельца сохранятся. Неполные сессии очистит сервер по сроку хранения.</p>
       <ul className="public-share-items">{batch.nodes.map((node) => {
         const item = items.find((entry) => entry.id === node.fileJob)
-        return <li key={node.key} className="public-upload-result"><span>{node.path}</span><span>{node.kind === 'folder' ? node.actualName ? `Создана: ${node.actualName}` : 'Папка' : item?.state === 'completed' && item.completedFile ? `Сохранён: ${item.completedFile.name}` : item ? uploadStateLabels[item.state] : 'Ожидает запуска'}</span>
-          {item ? <progress aria-label={`Прогресс ${node.path}`} value={item.state === 'hashing' ? item.hashPercent : item.percent} max={100} /> : null}
+        return <li key={node.key} className="public-upload-result"><span>{node.path}</span><span>{node.kind === 'folder' ? node.actualName ? `Создана: ${node.actualName}` : 'Папка' : item?.state === 'completed' && item.completedFile ? `Сохранён: ${item.completedFile.name}` : item ? item.maintenanceWaiting ? 'Ждём окончания обслуживания' : uploadStateLabels[item.state] : 'Ожидает запуска'}</span>
+          {item ? <PublicFileProgress item={item} path={node.path} queue={runtime.queue} /> : null}
           {node.error || item?.error ? <p role="alert">{node.error ?? item?.error} {item?.error && item.state !== 'paused' ? 'Доступ, квота или ограничения могли измениться. Повтор использует прежнюю сессию.' : ''}</p> : null}
         </li>
       })}</ul>
@@ -194,4 +208,17 @@ function Workspace({ runtime, capability, error, batch, running, parentId, targe
       {completed === batch.nodes.length ? <button type="button" className="button button--ghost" disabled={active} onClick={clear}>Новая загрузка</button> : null}
     </details> : null}
   </section>
+}
+
+function PublicFileProgress({item,path,queue}: {item:UploadQueueItem;path:string;queue:UploadQueue}) {
+  const speed=useFileUploadSpeed(item)
+  const checking=item.state==='hashing' && !item.maintenanceWaiting
+  const sent=liveUploadBytes(item)
+  return <>
+    <progress aria-label={`Прогресс ${path}`} value={checking ? item.hashPercent : item.percent} max={100} />
+    {!checking && item.state !== 'completed' ? <p className="muted">Передано {formatBytes(sent)} из {formatBytes(item.size)}
+      {sent > item.committedBytes ? ` · Подтверждено сервером: ${formatBytes(item.committedBytes)}` : ''}
+      {speed ? ` · ${formatUploadSpeed(speed.bytesPerSecond)}${speed.etaSeconds == null ? '' : ` · осталось ${formatEta(speed.etaSeconds)}`}` : ''}</p> : null}
+    {item.maintenanceWaiting ? <button className="button button--ghost" type="button" onClick={()=>queue.pause(item.id)}>Остановить ожидание</button> : null}
+  </>
 }

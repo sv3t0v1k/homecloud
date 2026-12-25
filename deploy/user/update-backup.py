@@ -25,6 +25,8 @@ CAPTURE_FORMAT = 'homecloud-update-capture-v2'
 SSD_CHECKPOINT_HANDOFF = 'HOMECLOUD_RECOVERY_UPLOAD_CONTRACT'
 EXTERNAL_AUTHORITY_HANDOFF = 'HOMECLOUD_RECOVERY_EXTERNAL_AUTHORITY_SHA256'
 EXTERNAL_AUTHORITY_KEY = 'external_authority_sha256'
+EXTERNAL_NFS_PROFILE_PROTOCOL = 'external-nfs-readonly-v2'
+EXTERNAL_NFS_APPEND_PROFILE_PROTOCOL = 'external-nfs-appendonly-v3'
 SSD_SIGNED_POLICY_HANDOFF = '__homecloud_signed_recovery_config__'
 SSD_CHECKPOINT_TRANSACTION = 'fenced-sql-and-journal-v1'
 SSD_DRAIN_HANDOFF_PROTOCOL = 'ssd-drain-private-fd-v1'
@@ -296,14 +298,16 @@ def open_ssd_drain_channel(notify):
         yield left, right, notify
 
 
-def check_ssd_drain_peer(endpoint, notify, deadline, *, prepare_timeout=120):
+def check_ssd_drain_peer(endpoint, notify, deadline, *, prepare_timeout=120, append_recovery=False):
     require(type(prepare_timeout) is int and 0 < prepare_timeout <= MAX_WORK_SECONDS,
             'invalid SSD drain helper preparation budget')
-    for index,(expected,phase) in enumerate(SSD_DRAIN_PHASES):
+    require(type(append_recovery) is bool,'invalid NFS append drain mode')
+    phases=SSD_DRAIN_PHASES+(((b'R','before-restart'),) if append_recovery else ())
+    for index,(expected,phase) in enumerate(phases):
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError('SSD drain helper deadline expired')
-        endpoint.settimeout(min(prepare_timeout if index == 0 else 120,left))
+        endpoint.settimeout(min(prepare_timeout if index == 0 else left if phase=='before-restart' else 120,left))
         require(endpoint.recv(1) == expected, 'invalid SSD drain checkpoint phase')
         notify(phase)
         left = deadline - time.monotonic()
@@ -314,7 +318,7 @@ def check_ssd_drain_peer(endpoint, notify, deadline, *, prepare_timeout=120):
 
 
 @contextmanager
-def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15):
+def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15, append_recovery=False, append_checkpoint=False):
     require(isinstance(raw, str) and re.fullmatch(r'[0-9]{1,9}', raw),
             'invalid SSD drain descriptor')
     require(type(ack_timeout) is int and 1 <= ack_timeout <= 120,'invalid SSD drain acknowledgement budget')
@@ -326,21 +330,30 @@ def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15):
         require(peer.family == socket.AF_UNIX and peer.type == socket.SOCK_STREAM,
                 'invalid SSD drain socket')
         peer.set_inheritable(False)
-        phases = iter(SSD_DRAIN_PHASES)
+        require(type(append_recovery) is bool and type(append_checkpoint) is bool
+                and not (append_recovery and append_checkpoint),'invalid NFS append drain mode')
+        phases = iter(SSD_DRAIN_PHASES+(((b'R','before-restart'),) if append_recovery else ()))
 
         def request(phase):
             token, expected = next(phases, (None, None))
             require(token is not None and phase == expected, 'unexpected SSD drain phase')
-            peer.settimeout(ack_timeout)
+            # Before stopping the application, the v3 checkpoint host must
+            # retire the exact writer, prove container/cgroup absence and
+            # durably publish retirement. Its admission drain is bounded at
+            # 60s, so do not abort the child at the legacy 15s ACK boundary.
+            # Other phases and ordinary backup/restore budgets are unchanged.
+            budget = max(ack_timeout, 60) if append_checkpoint and phase == 'before-stop' else ack_timeout
+            peer.settimeout(budget)
             peer.sendall(token)
             require(peer.recv(1) == token, 'SSD drain permission withheld')
 
         yield request
 
 
-def run_helper_process(args, *, timeout, drain_channel=None, drain_prepare_timeout=120, **kwargs):
+def run_helper_process(args, *, timeout, drain_channel=None, drain_prepare_timeout=120, append_recovery=False, **kwargs):
     """Bound the helper and its host-side subprocess group."""
-
+    require(type(append_recovery) is bool and (not append_recovery or drain_channel is not None),
+            'invalid NFS append recovery transport mode')
     process = subprocess.Popen(
         args, start_new_session=True, **kwargs,
     )
@@ -356,7 +369,8 @@ def run_helper_process(args, *, timeout, drain_channel=None, drain_prepare_timeo
             parent, child, notify = drain_channel
             child.close()
             deadline = time.monotonic() + timeout
-            check_ssd_drain_peer(parent,notify,deadline,prepare_timeout=drain_prepare_timeout)
+            check_ssd_drain_peer(parent,notify,deadline,prepare_timeout=drain_prepare_timeout,
+                                 **({'append_recovery':True} if append_recovery else {}))
             parent.close()
             timeout = max(0, deadline - time.monotonic())
         output, errors = process.communicate(timeout=timeout)
@@ -909,7 +923,8 @@ def main():
     if drain_fd is not None:
         require(sys.argv[1] == 'capture' and SSD_CHECKPOINT_HANDOFF in environment,
                 'drain descriptor outside SSD capture')
-        with receive_ssd_drain_channel(drain_fd, inherited_fds) as notify:
+        with receive_ssd_drain_channel(drain_fd, inherited_fds,
+                append_checkpoint=recovery_config.ORDINARY_APPEND_GENERATION in environment) as notify:
             receipt = capture_active(recovery_storage, root, inherited_fds, environment, directory,
                                      drain_handoff=notify)
     elif sys.argv[1] == 'recover':

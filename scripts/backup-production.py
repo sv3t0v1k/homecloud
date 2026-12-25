@@ -155,14 +155,23 @@ EXTERNAL_PAYLOAD_HASH = re.compile(r'[a-f0-9]{64}')
 
 APP_EXTERNAL_REFERENCE_MEMBER = 'external-sources.json'
 APP_EXTERNAL_REFERENCE_FORMAT = 'homecloud-app-external-references-v1'
+APP_NFS_REFERENCE_FORMAT = 'homecloud-app-external-references-v2'
+APP_NFS_APPEND_REFERENCE_FORMAT = 'homecloud-app-external-references-v3'
+NFS_REFERENCE_FIELDS = frozenset(('nfs_authority_sha256','nfs_sources'))
+NFS_APPEND_REFERENCE_FIELDS = NFS_REFERENCE_FIELDS | {'nfs_append_sources'}
 APP_EXTERNAL_REFERENCE_MAX = 128 * 1024
 APP_EXTERNAL_CIPHER_MAX = (1 << 63) - 1
 
 
 def application_reference_bytes(reference):
     """Canonical evidence only; never derive paths or target authority from it."""
-    if (type(reference) is not dict or set(reference) != {'format', 'generation', 'project', 'sources'}
-            or reference['format'] != APP_EXTERNAL_REFERENCE_FORMAT
+    fields = {'format', 'generation', 'project', 'sources'}
+    fmt=reference.get('format') if type(reference) is dict else None
+    append=fmt==APP_NFS_APPEND_REFERENCE_FORMAT
+    nfs=append or fmt==APP_NFS_REFERENCE_FORMAT
+    expected_fields=fields|NFS_APPEND_REFERENCE_FIELDS if append else fields|NFS_REFERENCE_FIELDS if nfs else fields
+    if (type(reference) is not dict or set(reference)!=expected_fields
+            or fmt not in (APP_EXTERNAL_REFERENCE_FORMAT,APP_NFS_REFERENCE_FORMAT,APP_NFS_APPEND_REFERENCE_FORMAT)
             or type(reference['generation']) is not str or not NAME.fullmatch(reference['generation'])
             or type(reference['project']) is not str
             or not re.fullmatch(r'[a-z][a-z0-9-]{1,30}', reference['project'])
@@ -180,10 +189,61 @@ def application_reference_bytes(reference):
                            for key in ('source_authority', 'index_sha256', 'sha256'))):
             raise ValueError('invalid application external source evidence')
         previous = row['source_key']
+    if nfs:
+        rows = reference['nfs_sources']
+        authority = reference['nfs_authority_sha256']
+        if (type(authority) is not str or not EXTERNAL_PAYLOAD_HASH.fullmatch(authority)
+                or type(rows) is not list or not (0 if append else 1) <= len(rows) <= 16
+                or len(rows)+len(reference['sources']) > 16):
+            raise ValueError('invalid application NFS references')
+        previous = ''
+        local_keys = {row['source_key'] for row in reference['sources']}
+        for row in rows:
+            if (type(row) is not dict or set(row) != {'source_key','source_identity','contents'}
+                    or type(row['source_key']) is not str or not EXTERNAL_PAYLOAD_KEY.fullmatch(row['source_key'])
+                    or row['source_key'] <= previous or row['source_key'] in local_keys
+                    or type(row['source_identity']) is not str
+                    or not re.fullmatch(r'nfs-v1:[a-f0-9]{64}',row['source_identity'])
+                    or row['contents'] != 'reference-only'):
+                raise ValueError('invalid application NFS reference evidence')
+            previous = row['source_key']
+    if append:
+        rows=reference['nfs_append_sources']
+        reserved={row['source_key'] for row in reference['sources']+reference['nfs_sources']}
+        if (type(rows) is not list or len(rows)!=1 or len(reserved)+1>16):
+            raise ValueError('invalid application NFS append references')
+        row=rows[0]
+        if (type(row) is not dict or set(row)!={'source_key','source_identity','contents'}
+                or type(row['source_key']) is not str or not EXTERNAL_PAYLOAD_KEY.fullmatch(row['source_key'])
+                or row['source_key'] in reserved or type(row['source_identity']) is not str
+                or not re.fullmatch(r'nfs-append-v1:[a-f0-9]{64}',row['source_identity'])
+                or row['contents']!='reference-only'):
+            raise ValueError('invalid application NFS append reference evidence')
     raw = json.dumps(reference, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
     if len(raw) > APP_EXTERNAL_REFERENCE_MAX:
         raise ValueError('application external references too large')
     return raw
+
+
+def ordinary_reference_nfs(reference):
+    if reference.get('format')==APP_NFS_APPEND_REFERENCE_FORMAT:
+        return {field:reference[field] for field in NFS_APPEND_REFERENCE_FIELDS}
+    return ({field:reference[field] for field in NFS_REFERENCE_FIELDS}
+            if reference.get('format') == APP_NFS_REFERENCE_FORMAT else None)
+
+
+def ordinary_nfs_expectations(approved):
+    evidence = approved['plan'].get('manual_nfs_reference')
+    return {'expected_nfs':evidence} if evidence is not None else {}
+
+
+def ordinary_nfs_result(reference):
+    evidence = ordinary_reference_nfs(reference)
+    if evidence is None:return {}
+    result={'reference_only_nfs_sources':len(evidence['nfs_sources']),'nfs_contents_included':False}
+    if 'nfs_append_sources' in evidence:
+        result.update(reference_only_nfs_append_sources=len(evidence['nfs_append_sources']),nfs_append_contents_included=False)
+    return result
 
 
 def app_legacy_names(names, *, exact_generation):
@@ -737,7 +797,8 @@ def ordinary_external_source_authority(entry, *, qualify_identity):
     return hashlib.sha256(data).hexdigest()
 
 
-def parse_ordinary_verification_receipt(raw, *, channel, project, generation, expected_source_authorities):
+def parse_ordinary_verification_receipt(raw, *, channel, project, generation, expected_source_authorities,
+                                        expected_nfs=None):
     """Parse separately trusted operator-held evidence, never offsite claims.
 
     age authenticates ciphertext integrity but encrypting to a known recipient
@@ -790,12 +851,15 @@ def parse_ordinary_verification_receipt(raw, *, channel, project, generation, ex
         observed[item['source_key']] = item['source_authority']
     if observed != expected_source_authorities:
         raise ValueError('ordinary external sources differ from approved original scope')
+    if ordinary_reference_nfs(ref) != expected_nfs:
+        raise ValueError('ordinary NFS references differ from signed original scope')
     if raw != json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n':
         raise ValueError('noncanonical ordinary verification receipt')
     return record
 
 
-def load_ordinary_verification_receipt(environment, *, action, generation, expected_source_authorities):
+def load_ordinary_verification_receipt(environment, *, action, generation, expected_source_authorities,
+                                       expected_nfs=None):
     """Accept an exact private receipt selected under both signed recovery locks."""
     from recovery_config import read_manual_ssd_recovery_intent
     import recovery_storage as storage
@@ -819,7 +883,7 @@ def load_ordinary_verification_receipt(environment, *, action, generation, expec
         raw = read()
         record = parse_ordinary_verification_receipt(
             raw,channel=intent['channel'],project=intent['project'],generation=generation,
-            expected_source_authorities=expected_source_authorities,
+            expected_source_authorities=expected_source_authorities,expected_nfs=expected_nfs,
         )
         if read() != raw:
             raise ValueError('ordinary verification receipt changed')
@@ -1407,7 +1471,8 @@ def inspect_ordinary_ciphertexts(offsite_fd, workspace_fd, *, approved_receipt, 
         if validated_stage is None:
             check_sources = verify_sources()
         check_sources()
-        return {'application_members':application_members,'verified_sources':len(refs)}
+        return {'application_members':application_members,'verified_sources':len(refs),
+                **ordinary_nfs_result(expected)}
 
 
 def open_ordinary_inspection_root(stack, path, expected):
@@ -1475,6 +1540,7 @@ def native_ordinary_sql_stage(environment, generation, *, action='validate', rec
         result = load_ordinary_verification_receipt(
             environment,action=action,generation=generation,
             expected_source_authorities=ordinary_inspection_authorities(staged,root,manifest),
+            **ordinary_nfs_expectations(staged),
         )
         if action == 'restore' and hashlib.sha256(
                 json.dumps(result,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')+b'\n'
@@ -1551,6 +1617,7 @@ def native_ordinary_sql_stage(environment, generation, *, action='validate', rec
             lambda rows:check_history(manifest,rows),database_bytes=bytes_unpacked,
             guard=guard,guard_sha256=manifest['source_files'][guard_relative],
             external_profile=staged['intent']['external'] is not None,
+            **({'append_profile':True} if 'nfs_append_sources' in staged['plan'].get('manual_nfs_reference',{}) else {}),
         )
         dump_check()
         if read_ordinary_validation_stage(environment,**authority) != staged:
@@ -1591,7 +1658,8 @@ def ordinary_inspection_authorities(approved, root, manifest):
     entries = approved['plan']['manual_external_entries']
     authorities = {entry['key']:ordinary_external_source_authority(
         entry,qualify_identity=preflight.get('_ext_identity')) for entry in entries}
-    if len(authorities) != len(entries) or bool(authorities) != (approved['intent']['external'] is not None):
+    if (len(authorities) != len(entries)
+            or bool(authorities or ordinary_nfs_expectations(approved)) != (approved['intent']['external'] is not None)):
         raise ValueError('ordinary inspection differs from enrolled sources')
     return authorities
 
@@ -1643,7 +1711,7 @@ def inspect_ordinary_archive(environment, generation, *, validate_sql=False):
     root = storage.user_recovery_runtime_root(environment)
     authorities = ordinary_inspection_authorities(approved,root,manifest)
     receipt = load_ordinary_verification_receipt(environment,action='validate',generation=generation,
-                                                 expected_source_authorities=authorities)
+                                                 expected_source_authorities=authorities,**ordinary_nfs_expectations(approved))
     paths = approved['configuration']
     offsite = approved['offsite']
     with ExitStack() as stack:
@@ -1675,7 +1743,7 @@ def inspect_ordinary_archive(environment, generation, *, validate_sql=False):
         stage_pin(stage_fd)
     if (load_ordinary_ssd_recovery_config(environment,action='validate',generation=generation) != approved
             or load_ordinary_verification_receipt(environment,action='validate',generation=generation,
-                                                   expected_source_authorities=authorities) != receipt):
+                                                   expected_source_authorities=authorities,**ordinary_nfs_expectations(approved)) != receipt):
         raise ValueError('ordinary archive inspection authority changed')
     return {'format':('homecloud-ordinary-archive-validation-v1' if validate_sql
                       else 'homecloud-ordinary-archive-inspection-v1'),
@@ -1710,7 +1778,7 @@ def prepare_ordinary_application_restore(environment,generation):
         raise ValueError('ordinary restore preparation differs from signed authority')
     authorities = ordinary_inspection_authorities(approved,root,manifest)
     receipt = load_ordinary_verification_receipt(
-        environment,action='restore',generation=generation,expected_source_authorities=authorities,
+        environment,action='restore',generation=generation,expected_source_authorities=authorities,**ordinary_nfs_expectations(approved),
     )
 
     def receipt_bytes(record):
@@ -1720,7 +1788,7 @@ def prepare_ordinary_application_restore(environment,generation):
     receipt_sha256 = hashlib.sha256(raw_receipt).hexdigest()
     receipt = parse_ordinary_verification_receipt(
         raw_receipt,channel=intent['channel'],project=intent['project'],
-        generation=generation,expected_source_authorities=authorities,
+        generation=generation,expected_source_authorities=authorities,**ordinary_nfs_expectations(approved),
     )
     paths,offsite = approved['configuration'],approved['offsite']
     with ExitStack() as stack:
@@ -1805,7 +1873,7 @@ def prepare_ordinary_application_restore(environment,generation):
                         or ordinary_inspection_authorities(current,root,manifest) != authorities):
                     raise ValueError('ordinary restore preparation authority changed')
                 again = load_ordinary_verification_receipt(
-                    environment,action='restore',generation=generation,expected_source_authorities=authorities,
+                    environment,action='restore',generation=generation,expected_source_authorities=authorities,**ordinary_nfs_expectations(approved),
                 )
                 if receipt_bytes(again) != raw_receipt:
                     raise ValueError('ordinary restore preparation receipt changed')
@@ -1995,7 +2063,7 @@ def lease_ordinary_application_generation(lease_stack,application_fd,offsite_fd,
                   'reference':reference}
         approved = parse_ordinary_verification_receipt(
             json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()+b'\n',
-            channel=channel,project=reference['project'],generation=generation,expected_source_authorities=refs,
+            channel=channel,project=reference['project'],generation=generation,expected_source_authorities=refs,expected_nfs=ordinary_reference_nfs(reference),
         )
         with ExitStack() as readback:
             temp = Path(readback.enter_context(tempfile.TemporaryDirectory(
@@ -2442,8 +2510,10 @@ def run_ordinary_application_backup(environment):
     receipt_directory = storage.RELEASE_MAINTENANCE_ROOT.parent/'recovery-verified'
     storage.qualified_state_path(receipt_directory)
     generation = 'hc_' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:16]
-    ref = {'format':APP_EXTERNAL_REFERENCE_FORMAT,'generation':generation,
-           'project':runtime['COMPOSE_PROJECT_NAME'],'sources':links}
+    nfs = approved['plan'].get('manual_nfs_reference')
+    ref = {'format':APP_NFS_APPEND_REFERENCE_FORMAT if nfs is not None and 'nfs_append_sources' in nfs else APP_NFS_REFERENCE_FORMAT if nfs is not None else APP_EXTERNAL_REFERENCE_FORMAT,
+           'generation':generation,'project':runtime['COMPOSE_PROJECT_NAME'],'sources':links,
+           **(nfs or {})}
     application_reference_bytes(ref)
     with ExitStack() as stack:
         remote_fd,remote_pin = open_ordinary_inspection_root(
@@ -2471,7 +2541,8 @@ def run_ordinary_application_backup(environment):
         # transient values can enable legacy shell or checkpoint intake.
         os.environ.update(paths)
         check_sources()
-        with receive(environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120) as handoff:
+        with receive(environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120,
+                     **({'append_recovery':True} if 'nfs_append_sources' in approved['plan'].get('manual_nfs_reference',{}) else {})) as handoff:
             with storage.ordinary_backup_window(environment,approved,drain_handoff=handoff) as capture:
                 check_sources()
                 capture_ordinary_application_products(
@@ -2509,7 +2580,8 @@ def run_ordinary_application_backup(environment):
         )
     return {'format':'homecloud-ordinary-archive-backup-v1','channel':runtime['UPDATE_CHANNEL'],
             'manifest_sha256':manifest['manifest_sha256'],'generation':generation,
-            'verified_sources':len(links),'source_cut_verified':True,'offsite_verified':True}
+            'verified_sources':len(links),'source_cut_verified':True,'offsite_verified':True,
+            **ordinary_nfs_result(ref)}
 
 
 def verify_ordinary_replayed_database(window,environment,approved,container_id):
@@ -2555,6 +2627,7 @@ def run_ordinary_application_restore(environment,generation):
         os.environ.update(approved['configuration'])
         with transport['receive_ssd_drain_channel'](
             environment['HOMECLOUD_ORDINARY_DRAIN_FD'],descriptors,ack_timeout=120,
+            **({'append_recovery':True} if 'nfs_append_sources' in approved['plan'].get('manual_nfs_reference',{}) else {}),
         ) as drain:
             with maintenance.ordinary_restore_writer_window(
                 environment,approved,generation=generation,
@@ -2589,8 +2662,10 @@ def run_ordinary_application_restore(environment,generation):
         return {'format':'homecloud-ordinary-archive-restore-v1','channel':runtime['UPDATE_CHANNEL'],
                 'manifest_sha256':manifest['manifest_sha256'],'generation':generation,
                 'restored':True,'guest_registry_rewritten':False,
-                'external_reindex_required':bool(prepared['receipt']['reference']['sources']),
-                'verified_sources':len(prepared['receipt']['reference']['sources'])}
+                'external_reindex_required':bool(prepared['receipt']['reference']['sources']
+                                                or ordinary_reference_nfs(prepared['receipt']['reference'])),
+                'verified_sources':len(prepared['receipt']['reference']['sources']),
+                **ordinary_nfs_result(prepared['receipt']['reference'])}
 
 
 def recovery_descriptors():

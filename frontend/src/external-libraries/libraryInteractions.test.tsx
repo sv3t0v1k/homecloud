@@ -69,6 +69,7 @@ it('keyboard opens the preview, but single pointer click only selects; download 
   defaults()
   renderLibrary()
   const file = await screen.findByRole('button', { name: pdf.name })
+  expect(file.closest('tr')?.querySelector('[data-file-kind]')).toHaveAttribute('data-file-kind', 'pdf')
   fireEvent.click(file, { detail: 1 })
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(downloadLibraryFile).not.toHaveBeenCalled()

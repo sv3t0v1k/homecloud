@@ -557,3 +557,13 @@
 .active-sessions-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .active-sessions-confirm { display: grid; gap: 8px; border: 1px solid var(--border-subtle); padding: 12px; border-radius: var(--radius-sm); }
 .homecloud-settings .active-sessions button { white-space: normal; min-width: 0; min-height: 44px; }
+
+/* Whole-site maintenance shares the account settings surface and controls. */
+.homecloud-settings .settings-pane > .site-maintenance-section + .account-section { margin-block-start: var(--space-3); }
+.site-maintenance-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-block: var(--space-3); }
+.site-maintenance-confirm { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+.homecloud-settings .settings-pane .site-maintenance-section .account-hint { margin: var(--space-2) 0 var(--space-3); }
+.homecloud-settings .settings-pane .site-maintenance-confirm .account-hint { margin: 0; }
+.site-maintenance-confirm .site-maintenance-actions { margin-block: 0; }
+.site-maintenance-recovery { margin-block: var(--space-3); }
+.homecloud-settings .site-maintenance-section .button { min-width: 0; min-height: 44px; max-width: 100%; white-space: normal; }
