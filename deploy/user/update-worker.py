@@ -416,6 +416,67 @@ def read_request(channel='release'):
     return item['manifestSha256']
 
 
+NAS_ENROLLMENT_FORMAT = 'homecloud-nas-enrollment-v1'
+NAS_ENROLLMENT_STATUS_FORMAT = 'homecloud-nas-enrollment-status-v1'
+NAS_ENROLLMENT_STATES = frozenset({'disabled','idle','queued','probing','verified','activating',
+                                  'connected','failed','manual-recovery-required'})
+NAS_ENROLLMENT_REASONS = frozenset({'POLICY_DISABLED','ADDRESS_NOT_ALLOWED','INVALID_SOURCE',
+    'SOURCE_CONFLICT','MOUNT_FAILED','IDENTITY_MISMATCH','UPLOADS_BUSY','HOST_BUSY','PROBE_TIMEOUT',
+    'ACTIVATION_FAILED','RECOVERY_REQUIRED','STALE_RECEIPT','PROBE_FAILED','CANCELLED',
+    'NETWORK_UNREACHABLE','NAS_PREPARATION_REQUIRED','UNAVAILABLE'})
+
+
+def nas_inbox_identity(info):
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+            info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def read_nas_inbox():
+    """Recognize only the typed NAS request; never relax ordinary update validation."""
+    path = BASE_DIR/'inbox'/'request.json'
+    try:
+        descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        info=os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==BACKEND_UID and info.st_gid==GID
+                and stat.S_IMODE(info.st_mode)==0o600 and 1<=info.st_nlink<=2
+                and 0<info.st_size<=4096,'unsafe shared NAS inbox request')
+        identity=nas_inbox_identity(info);raw=os.read(descriptor,4097)
+        require(len(raw)==info.st_size and nas_inbox_identity(os.fstat(descriptor))==identity
+                and nas_inbox_identity(path.lstat())==identity,'shared NAS inbox request changed')
+        try: item=json.loads(raw,object_pairs_hook=unique_upload_json)
+        except (ValueError,TypeError,UnicodeError,RecursionError): return None
+        if type(item) is not dict or item.get('format')!=NAS_ENROLLMENT_FORMAT:return None
+        return raw,identity
+    finally:os.close(descriptor)
+
+
+def consume_nas_inbox(raw, identity):
+    # The caller has persisted its root-owned operation state first. No
+    # authorization comes from the writable inbox after this recheck.
+    require(read_nas_inbox()==(raw,identity),'NAS inbox request changed before consumption')
+    path=BASE_DIR/'inbox'/'request.json';path.unlink();fsync_dir(path.parent)
+
+
+def publish_nas_status(state, allowed_servers, request=None, *, receipt=None, reason=None):
+    require(state in NAS_ENROLLMENT_STATES and (reason is None or reason in NAS_ENROLLMENT_REASONS)
+            and type(allowed_servers) is frozenset and (receipt is None or type(receipt) is str and HASH.fullmatch(receipt)),
+            'invalid NAS status')
+    request=request or {}
+    require(state!='verified' or receipt is not None,'verified NAS status requires receipt')
+    result={'format':NAS_ENROLLMENT_STATUS_FORMAT,'enabled':bool(allowed_servers),
+            'state':state,'allowedServers':sorted(allowed_servers),'receiptSha256':receipt,
+            'reasonCode':reason,'updatedAt':datetime.now(timezone.utc).isoformat().replace('+00:00','Z')}
+    for key in ('requestId','sourceKey','server','exportPath','mode','markerSha256','uploadDirectory'):
+        result[key]=request.get(key)
+    raw=(canonical(result)+'\n').encode('ascii')
+    require(0<len(raw)<=4096,'NAS status exceeds bounded record')
+    write_private_file(BASE_DIR/'status'/'nas-enrollment.json',raw,0o640,gid=GID)
+    return result
+
+
 def acquire_private_lock(path):
     """Acquire a persistent root-owned lock without following symlinks."""
     require(path.is_absolute(), 'lock path must be absolute')
