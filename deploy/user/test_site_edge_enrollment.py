@@ -1,8 +1,9 @@
 """Read-only qualification for first standalone edge enrollment after upgrade."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import hashlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -58,6 +59,50 @@ class SiteEdgeEnrollmentTest(unittest.TestCase):
             worker.site_edge_signed_ingress(old, REF, CONFIG_IMAGE)
         with self.assertRaises(worker.Refusal):
             worker.site_edge_signed_ingress(lock, 'ghcr.io/other/ingress@'+IMAGE, CONFIG_IMAGE)
+
+    def test_containerd_platform_id_requires_exact_signed_manifest_and_container_descriptor(self):
+        lock=release_lock()
+        descriptor={'digest':IMAGE,'mediaType':'application/vnd.oci.image.manifest.v1+json','size':1807,
+                    'platform':{'os':'linux','architecture':'amd64'}}
+        image={'Id':IMAGE,'RepoDigests':[REF],'Descriptor':{k:v for k,v in descriptor.items() if k!='platform'},
+               'Os':'linux','Architecture':'amd64'}
+        container={'Id':CONTAINER,'Image':IMAGE,'Config':{'Image':REF},'ImageManifestDescriptor':descriptor}
+        self.assertEqual(worker.verify_site_edge_ingress_image_identity(lock,REF,IMAGE,container,image),descriptor)
+        self.assertEqual(worker.site_edge_signed_ingress(lock,REF,IMAGE,manifest_descriptor=descriptor),
+                         {p:'f'*64 for p in ASSETS})
+        with self.assertRaises(worker.Refusal):worker.site_edge_signed_ingress(lock,REF,IMAGE)
+        for changed in ({**descriptor,'digest':'sha256:'+'1'*64},
+                        {**descriptor,'mediaType':'application/vnd.oci.image.index.v1+json'},
+                        {**descriptor,'platform':{'os':'linux','architecture':'arm64'}},
+                        {**descriptor,'size':0}):
+            with self.assertRaises(worker.Refusal):worker.site_edge_signed_ingress(lock,REF,IMAGE,manifest_descriptor=changed)
+        for changed in ({**image,'Descriptor':None},{**image,'RepoDigests':['ghcr.io/other/ingress@'+IMAGE]},
+                        {**image,'Descriptor':{**image['Descriptor'],'size':999}},
+                        {**image,'Id':'sha256:'+'1'*64},{**image,'Architecture':'arm64'}):
+            with self.assertRaises(worker.Refusal):worker.verify_site_edge_ingress_image_identity(lock,REF,IMAGE,container,changed)
+        for changed in ({**container,'Config':{'Image':'ghcr.io/other/ingress@'+IMAGE}},
+                        {**container,'ImageManifestDescriptor':None},
+                        {**container,'ImageManifestDescriptor':{**descriptor,'size':999}},
+                        {**container,'Image':'sha256:'+'1'*64}):
+            with self.assertRaises(worker.Refusal):worker.verify_site_edge_ingress_image_identity(lock,REF,IMAGE,changed,image)
+        with self.assertRaises(worker.Refusal):worker.site_edge_signed_ingress(lock,'ghcr.io/other/ingress@'+IMAGE,IMAGE,manifest_descriptor=descriptor)
+
+    def test_exact_native_test_manifest_id_and_signed_config_differ_but_are_both_anchored(self):
+        platform='sha256:a293144287ad2034ed93a5e0b81f68ff2c6aae913a72dffd5516164db63909c2'
+        configuration='sha256:f3d1edf532955afec350ee54607b73577ca08e4e4a7b531fd34c1cd13429b56e'
+        reference=worker.SITE_EDGE_INGRESS_REPOSITORY+'@'+platform
+        desc={'digest':platform,'mediaType':'application/vnd.oci.image.manifest.v1+json','size':1807,
+              'platform':{'os':'linux','architecture':'amd64'}}
+        lock={'format':'homecloud-test-bundle-v1','source_files':{p:'f'*64 for p in ASSETS},
+              'runtime':{'ingress':{'reference':reference,'platform_digest':platform,'config_digest':configuration}}}
+        local={'Id':platform,'RepoDigests':[reference],'Descriptor':{k:v for k,v in desc.items() if k!='platform'},
+               'Os':'linux','Architecture':'amd64'}
+        actual={'Image':platform,'Config':{'Image':reference},'ImageManifestDescriptor':desc}
+        self.assertEqual(worker.verify_site_edge_ingress_image_identity(lock,reference,platform,actual,local),desc)
+        classic={**local,'Id':configuration,'Descriptor':None}
+        classic_container={**actual,'Image':configuration,'ImageManifestDescriptor':None}
+        self.assertIsNone(worker.verify_site_edge_ingress_image_identity(lock,reference,configuration,classic_container,classic))
+        with self.assertRaises(worker.Refusal):worker.verify_site_edge_ingress_image_identity(lock,reference,configuration,{**classic_container,'ImageManifestDescriptor':{**desc,'digest':'sha256:'+'1'*64}},classic)
 
     def test_assets_are_in_signed_test_and_release_source_but_not_legacy_extraction(self):
         root = Path(__file__).resolve().parents[2]
@@ -630,6 +675,75 @@ networks:
             reconcile.assert_called_once_with(self.config,deps,(3,4))
             self.mocks['assert_no_foreign_operation'].assert_not_called()
 
+    def test_archive_discovery_survives_read_only_first_enrollment_refusal(self):
+        root,_,_=self.setup_materialization();deps=worker.Deps()
+        worker.installed_lock_path().write_bytes(b'fixture installed lock')
+        self.lock['source_files'].update({p:'a'*64 for p in worker.UPGRADE_PATHS})
+        self.mocks['observe_site_edge_ingress_identity'].side_effect=worker.Refusal('fixture signed ingress unavailable')
+        upload=self.runtime_proof['upload'];candidate={
+            'tag':'test-'+'4'*40,'commit':'4'*40,'manifest_sha256':'5'*64,
+            'images':{'backend':{'digest':'sha256:'+'6'*64},'frontend':{'digest':'sha256:'+'7'*64}}}
+        entry={'tag':candidate['tag'],'manifestSha256':candidate['manifest_sha256']}
+        # Real archive + reconciliation + discovery receipt write, with only
+        # external Docker, signed-catalogue and metadata-stage I/O represented
+        # by the existing isolated source fixture. No application deployment.
+        with mock.patch.multiple(worker,
+                load_config=mock.Mock(return_value=self.config),
+                signed_ssd_lifecycle_channel=mock.Mock(return_value='test'),
+                active_channel=mock.Mock(return_value='test'),
+                check_ssd_setup=mock.Mock(return_value=True),
+                acquire_operation_locks=mock.Mock(return_value=(3,4)),release_operation_locks=mock.Mock(),
+                require_qualified_ssd_update_source=mock.Mock(return_value=upload),
+                retry_ssd_retention_cleanup=mock.Mock(),check_deployment_compatibility=mock.Mock(),
+                load_signed_module=mock.Mock(return_value={}),check_applied_history=mock.Mock(),
+                load_release_catalog=mock.Mock(return_value={'expiresAt':int(deps.now().timestamp())+300}),
+                highest_release=mock.Mock(return_value=entry),
+                stage_release=mock.Mock(return_value=(candidate,b'fixture',root,self.config,{},[])),
+                begin_site_edge_enrollment_intent=mock.Mock(),qualify_staged_images=mock.Mock(),compose=mock.Mock()), \
+                mock.patch.object(worker.os,'geteuid',return_value=0),redirect_stderr(io.StringIO()) as warnings:
+            worker.main(['archive'],deps=deps)
+            self.assertIn('SITE_EDGE_ENROLLMENT_DEFERRED',warnings.getvalue())
+            worker.begin_site_edge_enrollment_intent.assert_not_called()
+            worker.stage_release.assert_called_once()
+            self.assertEqual(worker.stage_release.call_args.kwargs,{'discovery':True,'qualified_ssd_source':upload})
+            worker.qualify_staged_images.assert_not_called();worker.compose.assert_not_called()
+        receipt=json.loads((worker.BASE_DIR/'status'/'release-candidate.json').read_bytes())
+        self.assertEqual(receipt['status'],'available')
+        self.assertEqual(receipt['installedManifestSha256'],MANIFEST)
+        self.assertEqual(receipt['available']['manifestSha256'],'5'*64)
+        self.assertFalse(os.path.lexists(worker.site_edge_pending_path()))
+        self.assertFalse(os.path.lexists(worker.site_edge_active_path()))
+
+    def test_read_only_enrollment_deferral_never_masks_new_pending_or_active_authority(self):
+        root,_,_=self.setup_materialization();worker.installed_lock_path().write_bytes(b'fixture')
+        for path in (worker.site_edge_pending_path(),worker.site_edge_active_path()):
+            path.parent.mkdir(exist_ok=True)
+            def failed(*args):
+                path.symlink_to(root/'absent')  # Broken marker is still authority.
+                raise worker.Refusal('fixture ambiguous ownership')
+            try:
+                with mock.patch.object(worker,'qualify_site_edge_enrollment_after_update',side_effect=failed), \
+                        mock.patch.object(worker,'begin_site_edge_enrollment_intent') as begin,redirect_stderr(io.StringIO()) as warnings:
+                    with self.assertRaisesRegex(worker.Refusal,'ambiguous ownership'):
+                        worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+                    begin.assert_not_called();self.assertNotIn('SITE_EDGE_ENROLLMENT_DEFERRED',warnings.getvalue())
+                self.assertTrue(os.path.lexists(path))
+            finally:
+                path.unlink()
+
+    def test_enrollment_intent_publication_refusal_remains_fail_closed(self):
+        root,_,_=self.setup_materialization();worker.installed_lock_path().write_bytes(b'fixture')
+        pending=worker.site_edge_pending_path();pending.parent.mkdir()
+        def interrupted(*args):
+            pending.symlink_to(root/'absent')
+            raise OSError('fixture intent may be durable')
+        with mock.patch.object(worker,'begin_site_edge_enrollment_intent',side_effect=interrupted), \
+                redirect_stderr(io.StringIO()) as warnings:
+            with self.assertRaisesRegex(OSError,'intent may be durable'):
+                worker.reconcile_site_edge_after_archive(self.config,object(),(3,4))
+            self.assertNotIn('SITE_EDGE_ENROLLMENT_DEFERRED',warnings.getvalue())
+        self.assertTrue(os.path.lexists(pending))
+
     def test_archive_reconciliation_promotes_only_private_ready_and_opens_after_retirement(self):
         _,intent,ops=self.active_fixture()
         with mock.patch.object(worker,'SignedSiteEdgeHandoff',return_value=ops),mock.patch.object(worker,'drive_site_edge_enrollment',return_value=intent) as drive,mock.patch.object(worker,'open_active_site_edge') as open_gate:
@@ -764,7 +878,17 @@ networks:
         cid=create(fixture_args)
         fixture_plan={**plan,'bindings':{},'network':'none'}
         inspected=json.loads(subprocess.check_output(['docker','container','inspect',cid],timeout=10))[0]
+        local=json.loads(subprocess.check_output(['docker','image','inspect',ref],timeout=10))[0]
+        signed=release_lock();signed['production_qualification']['runtime']['ingress']={
+            'platform_digest':ref.rsplit('@',1)[1],
+            'config_digest':'sha256:f3d1edf532955afec350ee54607b73577ca08e4e4a7b531fd34c1cd13429b56e'}
+        descriptor=worker.verify_site_edge_ingress_image_identity(signed,ref,image_id,inspected,local)
+        fixture_plan['manifest_descriptor']=descriptor
         worker.verify_site_edge_outer_inspection(fixture_plan,inspected,running=False)
+        if descriptor is not None:
+            altered_manifest=copy.deepcopy(inspected);altered_manifest['ImageManifestDescriptor']['digest']='sha256:'+'0'*64
+            with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(fixture_plan,altered_manifest,running=False)
+        print('SITE_EDGE_ACTUAL_SIGNED_IMAGE_IDENTITY_PASS')
         altered=copy.deepcopy(inspected);altered['HostConfig']['Privileged']=True
         with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(fixture_plan,altered,running=False)
         with self.assertRaises(worker.Refusal):worker.verify_site_edge_outer_inspection(fixture_plan,altered,running=None)
@@ -883,6 +1007,7 @@ networks:
             render_release={'name':'hc-prod', 'services': {'ingress':{'image': REF,'ports': PORTS}}},
             compose_command=['docker','compose'],
             check_output=json.dumps(BINDINGS), verify_database_migrations=None,
+            observe_site_edge_ingress_identity=None,
             smoke_https=None,
         ).items():
             self.mocks[name] = self.stack.enter_context(mock.patch.object(worker,name,return_value=result))
@@ -907,6 +1032,17 @@ networks:
         self.assertEqual(self.mocks['check_output'].call_count, 4)
         for call in self.mocks['check_output'].call_args_list:
             self.assertEqual(call.args[2][:3], ['docker','container','inspect'])
+
+    def test_preflight_persists_platform_descriptor_and_rechecks_after_private_health(self):
+        self.setup_qualification();self.runtime_proof['containers']['ingress']['image_id']=IMAGE
+        descriptor={'digest':IMAGE,'mediaType':'application/vnd.oci.image.manifest.v1+json','size':1807,
+                    'platform':{'os':'linux','architecture':'amd64'}}
+        self.mocks['observe_site_edge_ingress_identity'].return_value=descriptor
+        proof=self.call()
+        self.assertEqual(proof['legacy_ingress']['manifest_descriptor'],descriptor)
+        self.assertEqual(self.mocks['observe_site_edge_ingress_identity'].call_count,2)
+        self.mocks['observe_site_edge_ingress_identity'].side_effect=[descriptor,{**descriptor,'size':999}]
+        with self.assertRaises(worker.Refusal):self.call()
 
     def test_pending_or_unarchived_or_stale_preflight_never_certifies(self):
         base = self.setup_qualification()
