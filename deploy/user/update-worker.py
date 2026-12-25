@@ -10901,13 +10901,35 @@ def nas_context(config, deps, installed, payload, project):
     return preflight,ssd
 
 
+def nas_host_mount_identity(preflight,request):
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    return preflight['nas_enrollment_mount_identity'](request,table)
+
+
+def nas_observe_physical(preflight,request,authorities):
+    """The systemd worker has a new private mount namespace per invocation.
+    Local IDs authorize the bounded child only; PID1 IDs bind the durable
+    receipt across probe, activate and cancel. Both views must agree on the
+    exact export root, device and separate mount pair in each namespace.
+    """
+    host_root,host_mounts=nas_host_mount_identity(preflight,request)
+    profile,local_mounts=preflight['observe_nas_enrollment'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
+    require(len(local_mounts)==len(host_mounts) and all(all(local[field]==host[field] for field in ('devMajor','devMinor')) for local,host in zip(local_mounts,host_mounts)),
+            'NAS service mount namespace differs from host devices')
+    parse=preflight['_ext_parse_append_profile' if request['mode']=='append-only' else '_ext_parse_nfs_profile']
+    require(parse(profile)[request['sourceKey']]['filesystemRoot']==host_root
+            and nas_host_mount_identity(preflight,request)==(host_root,host_mounts),
+            'NAS host mount changed during bounded observation')
+    return profile,host_mounts
+
+
 def nas_observe(preflight, request, authorities):
     root=CONFIG_PATH.parent;probe=root/EXTERNAL_NFS_PROBE_LOCK;marker=b'homecloud-nfs-probe-v1\n'
     if not _nfs_profile_present(probe):
         require(authorities['nfs'] is None and authorities['append'] is None,'original NAS probe lock missing')
         write_private_file(probe,marker,gid=ROOT_GID)
     require(read_upload_config_bytes(probe,0o600,128)==marker,'invalid NAS probe lock')
-    return preflight['observe_nas_enrollment'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
+    return nas_observe_physical(preflight,request,authorities)
 
 
 def nas_receipt(preflight,request,installed,policy,authorities,profile,mounts):

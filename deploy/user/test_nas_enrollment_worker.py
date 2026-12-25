@@ -46,6 +46,18 @@ class NasInboxTests(unittest.TestCase):
         self.path.unlink(); (self.base/'outside').write_text('{}'); self.path.symlink_to(self.base/'outside')
         with self.assertRaises((OSError,w.Refusal)):w.read_nas_inbox()
 
+    def test_receipt_uses_stable_pid1_mount_id_not_private_service_namespace(self):
+        request={'mode':'read-only','sourceKey':'nas'};auth={'local':None,'nfs':None,'append':None}
+        local=[{'mountId':'71','devMajor':'0','devMinor':'9'}];host=[{'mountId':'41','devMajor':'0','devMinor':'9'}]
+        preflight={'observe_nas_enrollment':mock.Mock(return_value=(b'profile',local)),
+                   '_ext_parse_nfs_profile':mock.Mock(return_value={'nas':{'filesystemRoot':'/'}})}
+        with mock.patch.object(w,'nas_host_mount_identity',return_value=('/',host)):
+            self.assertEqual(w.nas_observe_physical(preflight,request,auth),(b'profile',host))
+        with mock.patch.object(w,'nas_host_mount_identity',side_effect=[('/',host),('/',[dict(host[0],mountId='44')])]):
+            with self.assertRaises(w.Refusal):w.nas_observe_physical(preflight,request,auth)
+        with mock.patch.object(w,'nas_host_mount_identity',return_value=('/',[dict(host[0],devMinor='10')])):
+            with self.assertRaises(w.Refusal):w.nas_observe_physical(preflight,request,auth)
+
     def test_local_wrapper_preserves_exact_traversal_under_worker_umask(self):
         path=self.base/'new-wrapper';previous=os.umask(0o077)
         try:w.nas_local_wrapper(path)
