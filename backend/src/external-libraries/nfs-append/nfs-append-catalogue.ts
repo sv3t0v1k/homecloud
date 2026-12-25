@@ -153,6 +153,14 @@ export class NfsAppendCatalogue {
       );
       if (rows.length !== 1) return false;
       const e = rows[0];
+      // A child folder has its own inherited/explicit read ACL. Parent
+      // write permission does not entitle the actor to learn its name.
+      // Keep this test inside the same current locked catalogue snapshot.
+      if (e.kind === "folder") {
+        const access = await readLibraryAccess(manager, id);
+        if (!access?.canRead(libraryPathKey(path), String(actor.userId)))
+          return false;
+      }
       return (
         samePath(e.node_path, path) &&
         e.parent_key === key &&

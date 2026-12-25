@@ -198,6 +198,33 @@ pg(
         cat.knownExisting(actor, library, folder, p, "report.txt"),
       ).rejects.toThrow();
     });
+    it("known-name precheck cannot distinguish an unreadable child folder from an absent name", async () => {
+      const path = ["inbox", "private"],
+        key = libraryPathKey(path);
+      const childIdentity = nfsAppendDirectoryIdentity(p, sha("private"));
+      await db.query(
+        "INSERT INTO external_library_nodes VALUES($1,$2,decode($3,'hex'),decode($4,'hex'),$5,'folder',$6,NULL)",
+        [library, generation, key, folder, path, childIdentity],
+      );
+      await db.query(
+        "INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode) VALUES($1,decode($2,'hex'),$3,'closed')",
+        [library, key, childIdentity],
+      );
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "private"),
+      ).toBe(false);
+      await db.query(
+        "UPDATE external_library_acl SET read_mode='all' WHERE path_key=decode($1,'hex')",
+        [key],
+      );
+      await db.query(
+        "UPDATE external_libraries SET revision=revision+1 WHERE id=$1",
+        [library],
+      );
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "private"),
+      ).toBe(true);
+    });
     it("copies existing generation unchanged and adds exactly the freshly proven durable done FH; repeated attempt idempotent", async () => {
       const operation = await done(),
         before = await rows();
