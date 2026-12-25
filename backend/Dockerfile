@@ -80,6 +80,7 @@ COPY --from=builder /app/native/nfs-identity.node ./native/nfs-identity.node
 COPY --from=builder /app/native/nfs-append.node ./native/nfs-append.node
 COPY --from=builder /app/native/preview-decoder ./native/preview-decoder
 COPY --from=builder /app/native/office-decoder ./native/office-decoder
+COPY --from=builder /app/native/office-kit ./native/office-kit
 COPY --from=builder /app/package.json ./
 
 # Новый named volume получает UID/mode через Docker copy-up. Existing volumes не chown.

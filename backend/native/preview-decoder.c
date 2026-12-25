@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
 #ifdef OFFICE_DECODER
     require(check || (argc >= 3 &&
         (strcmp(argv[2], "/usr/bin/python3") == 0 ||
-         strcmp(argv[2], "/usr/lib/libreoffice/program/soffice.bin") == 0 ||
+         strcmp(argv[2], "/app/native/office-kit") == 0 ||
          strcmp(argv[2], "/usr/bin/pdfinfo") == 0 ||
          strcmp(argv[2], "/usr/bin/pdftoppm") == 0)));
     /* The cgroup and parent deadline are independent of these per-process
@@ -258,7 +258,7 @@ int main(int argc, char **argv) {
         };
 #ifdef OFFICE_DECODER
         /* The archive validator and raster consumers may not change inputs. */
-        if (strcmp(argv[2], "/usr/lib/libreoffice/program/soffice.bin") != 0)
+        if (strcmp(argv[2], "/app/native/office-kit") != 0)
             job.allowed_access = read;
 #endif
         require(syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &job, 0) == 0);
