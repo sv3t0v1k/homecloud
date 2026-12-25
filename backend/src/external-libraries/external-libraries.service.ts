@@ -409,6 +409,7 @@ export class ExternalLibrariesService {
       name: string;
       available: boolean;
       readOnly?: true;
+      appendOnly?: true;
     }[] = [];
     const verified = new Map<string, NfsLibraryGeneration>();
     const nfsSignal = AbortSignal.timeout(15_000);
@@ -454,7 +455,16 @@ export class ExternalLibrariesService {
           continue;
         }
         verified.set(row.id, baseline);
-        result.push({ id: row.id, name: row.name, available, readOnly: true });
+        result.push({
+          id: row.id,
+          name: row.name,
+          available,
+          readOnly: true,
+          ...(this.appendCatalogue &&
+          this.nfsRegistry.registered(row.source_identity)?.source.version === 3
+            ? { appendOnly: true }
+            : {}),
+        });
         continue;
       }
       const view = await readNavigation(
@@ -686,6 +696,10 @@ export class ExternalLibrariesService {
         available,
         registered: rows.some((row) => row.source_identity === identity),
         ...(readOnly ? { readOnly: true } : {}),
+        ...(this.appendCatalogue &&
+        this.nfsRegistry.registered(identity)?.source.version === 3
+          ? { appendOnly: true }
+          : {}),
       });
     }
     if (this.nfsRegistry.sources.size)
@@ -700,6 +714,10 @@ export class ExternalLibrariesService {
         indexed: generation !== null,
         scanning: this.scanning.has(id),
         ...(isNfsSourceIdentity(source_identity) ? { readOnly: true } : {}),
+        ...(this.appendCatalogue &&
+        this.nfsRegistry.registered(source_identity)?.source.version === 3
+          ? { appendOnly: true }
+          : {}),
       })),
     };
   }

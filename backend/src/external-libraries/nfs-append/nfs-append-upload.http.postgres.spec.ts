@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Test } from "@nestjs/testing";
+import { ConfigService } from "@nestjs/config";
 import {
   NotFoundException,
   ServiceUnavailableException,
@@ -37,7 +38,7 @@ import * as generationRegistry from "./nfs-append-generation-registry";
 import type { UserInfo } from "../../auth/jwt.strategy";
 const socket = process.env.HOMECLOUD_NFS_APPEND_TEST_PG_SOCKET,
   pg = socket ? describe : describe.skip;
-const p = parseNfsAppendProfile({
+const appendProfile = {
   version: 3,
   kind: "nfs4-appendonly",
   key: "nas",
@@ -52,7 +53,8 @@ const p = parseNfsAppendProfile({
   stagingHandleSha256: "4".repeat(64),
   uploadDirectory: "inbox",
   uploadHandleSha256: "5".repeat(64),
-});
+};
+const p = parseNfsAppendProfile(appendProfile);
 const library = randomUUID(),
   generation = randomUUID(),
   folder = libraryPathKey([p.uploadDirectory]),
@@ -464,6 +466,64 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
       .set("Authorization", "Bearer fixture-one")
       .expect(404);
   });
+  it("admin source labels distinguish enabled v3 capability from v2 and dormant v3 while retaining read-only", async () => {
+    await db.query("UPDATE users SET role='ADMIN' WHERE id=1");
+    const actor = {
+      userId: 1,
+      sessionVersion: "1",
+      email: "fixture@example.test",
+    } as UserInfo;
+    const readonlyProfile = {
+      version: 2,
+      kind: "nfs4-readonly",
+      key: "reader",
+      server: "10.77.0.2",
+      exportPath: "/",
+      filesystemRoot: "/",
+      minor: 2,
+      security: "sys",
+      rootHandleSha256: "6".repeat(64),
+      markerSha256: "7".repeat(64),
+    };
+    const profiles = {
+      HOMECLOUD_EXTERNAL_LIBRARY_NFS_SOURCES: JSON.stringify([readonlyProfile]),
+      HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_SOURCES: JSON.stringify([
+        appendProfile,
+      ]),
+    };
+    const enabled = await new ExternalLibrariesService(
+      db,
+      new ConfigService({
+        ...profiles,
+        HOMECLOUD_EXTERNAL_LIBRARY_NFS_APPEND_UPLOAD_ENABLED: "1",
+      }),
+    ).adminView(actor);
+    expect(enabled.sources.find((x) => x.key === "nas")).toMatchObject({
+      readOnly: true,
+      appendOnly: true,
+    });
+    expect(enabled.sources.find((x) => x.key === "reader")).toMatchObject({
+      readOnly: true,
+    });
+    expect(enabled.sources.find((x) => x.key === "reader")).not.toHaveProperty(
+      "appendOnly",
+    );
+    expect(enabled.libraries).toEqual([
+      expect.objectContaining({
+        id: library,
+        readOnly: true,
+        appendOnly: true,
+      }),
+    ]);
+    const disabled = await new ExternalLibrariesService(
+      db,
+      new ConfigService(profiles),
+    ).adminView(actor);
+    expect(disabled.sources.find((x) => x.key === "nas")).not.toHaveProperty(
+      "appendOnly",
+    );
+    expect(disabled.libraries[0]).not.toHaveProperty("appendOnly");
+  });
   it("known positive name conflict refuses before writer readiness and reservation; exact prior ID remains idempotent", async () => {
     nameExists = true;
     const x = make();
@@ -477,6 +537,20 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
     expect(
       await db.query("SELECT operation_id FROM nfs_append_operations"),
     ).toEqual([]);
+    const absent = await http()
+      .get(route + "/" + x.operationId)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(404);
+    expect(absent.body.code).toBe("NFS_APPEND_OPERATION_ABSENT");
+    expect(
+      (
+        await http()
+          .get(route)
+          .set("Authorization", "Bearer fixture-one")
+          .expect(200)
+      ).body,
+    ).toEqual([]);
+
     nameExists = false;
     await reserve(x);
     nameExists = true;

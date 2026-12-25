@@ -9,8 +9,8 @@ import './external-libraries.css'
 
 const endpoint = '/external-libraries'
 type AdminPanel = {
-  sources: { key: string; available: boolean; registered: boolean; readOnly?: boolean }[]
-  libraries: { id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean }[]
+  sources: { key: string; available: boolean; registered: boolean; readOnly?: boolean; appendOnly?: boolean }[]
+  libraries: { id: string; name: string; indexed: boolean; scanning: boolean; readOnly?: boolean; appendOnly?: boolean }[]
 }
 type Folder = {
   id: string; path: string[]; identity: string; replaced: boolean;
@@ -134,13 +134,13 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
     {panel && panel.sources.length > 0 ? <form className="external-libraries__form" onSubmit={enroll}>
       <label>Источник<select value={key} onChange={(event) => setKey(event.currentTarget.value)}>
         <option value="">Выбрать источник</option>
-        {panel.sources.map((source) => <option key={source.key} value={source.key} disabled={!source.available || source.registered}>{source.key}{source.readOnly ? ' · NFS, только чтение' : ''}</option>)}
+        {panel.sources.map((source) => <option key={source.key} value={source.key} disabled={!source.available || source.registered}>{source.key}{source.readOnly ? (source.appendOnly===true ? ' · NFS, добавление новых файлов по правам' : ' · NFS, только чтение') : ''}</option>)}
       </select></label>
       <label>Название<input value={name} onChange={(event) => setName(event.currentTarget.value)} maxLength={120} required /></label>
       <button className="button button--primary" disabled={busy || !key || !name.trim()} type="submit">Подключить</button>
     </form> : null}
     {panel?.libraries.map((library) => <div key={library.id} className="external-libraries__admin-row">
-      <strong>{library.name}{library.readOnly ? ' · NFS, только чтение' : ''}</strong>
+      <strong>{library.name}{library.readOnly ? (library.appendOnly===true ? ' · NFS, добавление новых файлов по правам' : ' · NFS, только чтение') : ''}</strong>
       <button className="button button--ghost" disabled={busy || library.scanning} type="button" onClick={() => void perform(
         () => apiRequest({ method: 'POST', url: `${endpoint}/admin/${library.id}/scan` }), 'Индекс обновлён.',
       )}>{library.indexed ? 'Обновить индекс' : 'Индексировать'}</button>

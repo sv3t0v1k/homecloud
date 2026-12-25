@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import { apiRequest } from '../api/client'
-import { ExternalLibrariesPage, LibraryShelf } from './ExternalLibrariesPage'
+import { ExternalLibrariesPage, LibraryShelf, AdminLibraries } from './ExternalLibrariesPage'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
 vi.mock('../auth/SessionContext', () => ({ useSession: () => ({ user: { id: 8, role: 'USER' } }) }))
@@ -55,4 +55,26 @@ it('recovers the library shelf independently of personal files', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Повторить загрузку библиотек' }))
   expect(apiRequest).toHaveBeenCalledTimes(2)
   expect(screen.queryByRole('region', { name: 'Внешние библиотеки' })).toBeNull()
+})
+
+it('labels explicitly append-capable sources and libraries without changing read-only permissions', async () => {
+  vi.mocked(apiRequest).mockResolvedValue({sources:[
+    {key:'append',available:true,registered:false,readOnly:true,appendOnly:true},
+    {key:'reader',available:true,registered:false,readOnly:true}
+  ],libraries:[{id:'one',name:'Append',indexed:true,scanning:false,readOnly:true,appendOnly:true},
+    {id:'two',name:'Reader',indexed:true,scanning:false,readOnly:true}]})
+  render(<MemoryRouter><AdminLibraries onMutationBusyChange={()=>{}} /></MemoryRouter>)
+  expect(await screen.findByRole('option',{name:'append · NFS, добавление новых файлов по правам'})).toBeVisible()
+  expect(screen.getByRole('option',{name:'reader · NFS, только чтение'})).toBeVisible()
+  expect(screen.getByText('Append · NFS, добавление новых файлов по правам')).toBeVisible()
+  expect(screen.getByText('Reader · NFS, только чтение')).toBeVisible()
+})
+it('labels append-capable library shelf without implying the current user has write permission', async () => {
+  vi.mocked(apiRequest).mockResolvedValue([
+    {id:'one',name:'Append',available:true,readOnly:true,appendOnly:true},
+    {id:'two',name:'Reader',available:true,readOnly:true}
+  ])
+  render(<MemoryRouter><LibraryShelf /></MemoryRouter>)
+  expect(await screen.findByText('NFS · Добавление файлов по правам')).toBeVisible()
+  expect(screen.getByText('NFS · Только чтение')).toBeVisible()
 })

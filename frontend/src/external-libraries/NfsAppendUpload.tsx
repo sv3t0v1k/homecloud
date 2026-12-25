@@ -65,6 +65,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
   const [operation,setOperation]=useState(getPointer)
   const [list,setList]=useState<Operation[]|null>(null)
   const [explicitNew,setExplicitNew]=useState(false)
+  const [unreserved,setUnreserved]=useState<string|null>(null)
   const [receipt,setReceipt]=useState<Receipt|null>(null)
   const [file,setFile]=useState<File|null>(null)
   const [busy,setBusy]=useState(false),[label,setLabel]=useState(''),[progress,setProgress]=useState<number|null>(null)
@@ -85,7 +86,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
     if(flight.current)return
     const c=new AbortController();flight.current=c
     const generation=tokenStorage.getOwnerGeneration()
-    setBusy(true);busyNotice.current?.(true);setError('');setProgress(null)
+    setBusy(true);busyNotice.current?.(true);setError('');setProgress(null);setUnreserved(null)
     try { await task(c.signal,generation) }
     catch(e){
       if(!c.signal.aborted&&mounted.current){
@@ -138,13 +139,18 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
     // safely recovered with storage disabled. New reserve requires a pointer.
     setOperation(id)
   }
-  async function loadOne(id:string,signal:AbortSignal,generation:number){
+  async function loadOne(id:string,signal:AbortSignal,generation:number,absentFromOutstanding=false){
     setReceipt(null)
     try{
       const v=verified(await apiRequest<unknown>({url:url(id),signal,ownerGenerationUsed:generation,timeout:30_000}),id)
       return apply(v,signal,generation)
-    }catch{
+    }catch(e){
       check(signal,generation)
+      if(!recoveryOnly&&absentFromOutstanding&&e instanceof ApiError&&e.status===404&&e.code==='NFS_APPEND_OPERATION_ABSENT'){
+        setUnreserved(id)
+        setError('Операция не найдена в журнале. Можно начать загрузку другого файла.')
+        return null
+      }
       setError('Подробности загрузки недоступны. Можно проверить состояние или безопасно отменить только подтверждённую пустую операцию/свою временную копию.')
       return null
     }
@@ -154,7 +160,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
       setLabel('Проверяем свои операции…')
       const rows=outstanding(await apiRequest<unknown>({url:path,signal,ownerGenerationUsed:generation,timeout:30_000}))
       check(signal,generation);setList(rows);setExplicitNew(false)
-      if(id)await loadOne(id,signal,generation)
+      if(id)await loadOne(id,signal,generation,!rows.some(x=>x.operationId===id))
     })
   }
   useEffect(()=>{refresh(getPointer())
@@ -169,7 +175,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
     })
   }
   function reset(){
-    try{sessionStorage.removeItem(key);setOperation(null);setReceipt(null);setFile(null);setError('');if(inputRef.current)inputRef.current.value=''}
+    try{sessionStorage.removeItem(key);setOperation(null);setReceipt(null);setFile(null);setError('');setUnreserved(null);if(inputRef.current)inputRef.current.value=''}
     catch{setError('Не удалось сохранить состояние загрузки.')}
   }
   async function step(id:string,v:Receipt,signal:AbortSignal,generation:number){
@@ -178,7 +184,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
   }
   const selected=operation?(receipt??list?.find(x=>x.operationId===operation)):undefined
   const canPick=list!==null&&(operation
-    ?receipt?.state==='ready'||(!selected&&!recoveryOnly&&!list.some(x=>x.operationId===operation))
+    ?receipt?.state==='ready'
     :!recoveryOnly&&(list.length===0||explicitNew))
   function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();if(!file||busy||file.size>maxBytes||!canPick)return
@@ -243,6 +249,7 @@ export function NfsAppendUploadForm({path,ownerId,onUploaded,onBusyChange,recove
       {selected?.state==='discard-conflict'?<button className="button button--ghost" disabled={busy} type="button" onClick={()=>cancel('discard-conflict')}>Удалить только свою временную копию</button>:null}
       {selected?.state==='discard-waiting'?<button className="button button--ghost" disabled={busy} type="button" onClick={()=>cancel('discard-conflict')}>Проверить удаление временной копии</button>:null}
       {receipt?.state==='done'&&receipt.indexed!==true?<button className="button button--ghost" disabled={busy} type="button" onClick={recover}>Обновить список</button>:null}
+      {!recoveryOnly&&operation&&unreserved===operation&&list!==null&&!list.some(x=>x.operationId===operation)&&!selected?<button className="button button--primary" disabled={busy} type="button" onClick={()=>{reset();setExplicitNew(true)}}>Загрузить другой файл</button>:null}
       {selected&&terminal(selected.state)?<button className="button button--primary" disabled={busy} type="button" onClick={()=>{reset();setExplicitNew(false)}}>{recoveryOnly?'К списку операций':'Загрузить другой файл'}</button>:null}
     </div>
   </form>
