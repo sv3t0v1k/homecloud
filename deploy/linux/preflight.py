@@ -1881,21 +1881,49 @@ def _ext_append_probe(source,lock_path,*,physical_mounts=None):
 
 
 
+_EXT_APPEND_OBSERVATION_PROFILE=Path('/etc/homecloud/external-libraries-nfs-append.pending.json')
+_EXT_APPEND_OBSERVATION_LOCK=Path('/etc/homecloud/external-nfs-probe.lock')
+
+
+def _ext_append_observation_config_mounts(mountinfo):
+    # Before reading either path, prove their fixed operator authority is on
+    # unstacked local storage. No alternate profile/lock or file bind: the
+    # same bounded child lease must survive a hard NFS deadline for all calls.
+    if type(mountinfo) is not str or len(mountinfo.encode('utf-8','surrogateescape'))>256*1024:
+        raise ValueError("Invalid NFS append observation mount table")
+    parent=_EXT_APPEND_OBSERVATION_PROFILE.parent;seen={}
+    for line in mountinfo.splitlines():
+        left,right=line.split(' - ',1);fields,fs=left.split(),right.split()
+        if len(fields)<6 or len(fs)!=3:raise ValueError("Invalid NFS append observation mount table")
+        point=Path(_ext_decode(fields[4]))
+        if point in (_EXT_APPEND_OBSERVATION_PROFILE,_EXT_APPEND_OBSERVATION_LOCK):
+            raise ValueError("NFS append observation profile and lock must not be separate mounts")
+        if point==parent or point in parent.parents:
+            if point in seen or fs[0] not in ('ext4','xfs') or not _ext_decode(fs[1]).startswith('/dev/'):
+                raise ValueError("NFS append observation requires unstacked local root config")
+            seen[point]=line
+    if Path('/') not in seen:raise ValueError("NFS append observation root mount unavailable")
+    return seen
+
+
 def observe_nfs_append_source(pending_profile,key):
     """Explicit read-only candidate handles; never approve or write a profile."""
     if os.geteuid()!=0 or platform.system()!='Linux':
         raise ValueError("NFS append observation requires local root Linux")
     profile=_ext_canonical_path(str(pending_profile))
-    if profile.name!='external-libraries-nfs-append.pending.json':
-        raise ValueError("NFS append observation requires pending approval")
+    if profile!=_EXT_APPEND_OBSERVATION_PROFILE:
+        raise ValueError("NFS append observation requires fixed root pending approval")
+    config_mounts=_ext_append_observation_config_mounts(_ext_mountinfo())
     raw=_ext_read_profile(profile);sources=_ext_parse_append_profile(raw)
     placeholders={field:str(i)*64 for i,field in enumerate(_EXT_APPEND_HANDLES)}
     if type(key) is not str or key not in sources or any(sources[key][field]!=value for field,value in placeholders.items()):
         raise ValueError("NFS append observation requires explicit placeholder handles")
-    source=sources[key];pair=_ext_append_mount_pair(source,_ext_mountinfo())
+    source=sources[key];current=_ext_mountinfo()
+    if _ext_append_observation_config_mounts(current)!=config_mounts:raise ValueError("NFS append observation config mounts changed")
+    pair=_ext_append_mount_pair(source,current)
     if pair['writer'] is None or pair['reader'] is None:
         raise ValueError("NFS append observation requires both live mounts")
-    output,code=_ext_locked_nfs_child(profile.parent/_EXT_NFS_PROBE_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
+    output,code=_ext_locked_nfs_child(_EXT_APPEND_OBSERVATION_LOCK,_EXT_APPEND_OBSERVE_PROGRAM,{
         "writerWrapper":str(_EXT_APPEND_BASE/key),"readerWrapper":str(_EXT_APPEND_READ_BASE/key),
         "ipc":str(_EXT_APPEND_IPC),"source":source,"physicalMounts":pair})
     prefix=b'NFS_APPEND_OBSERVATION '
@@ -1908,7 +1936,9 @@ def observe_nfs_append_source(pending_profile,key):
             raise ValueError()
     except (ValueError,TypeError,UnicodeError,RecursionError):
         raise ValueError("NFS append observation refused") from None
-    if _ext_append_mount_pair(source,_ext_mountinfo())!=pair or _ext_read_profile(profile)!=raw:
+    current=_ext_mountinfo()
+    if (_ext_append_observation_config_mounts(current)!=config_mounts or _ext_append_mount_pair(source,current)!=pair
+            or _ext_read_profile(profile)!=raw):
         raise ValueError("NFS append observation authority changed")
     return result
 

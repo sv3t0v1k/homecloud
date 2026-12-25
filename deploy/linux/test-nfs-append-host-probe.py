@@ -85,7 +85,7 @@ class AppendObservationTests(unittest.TestCase):
         if malformed:output+=b'unexpected'
         with (patch.object(p.os,'geteuid',return_value=0),patch.object(p.platform,'system',return_value='Linux'),
               patch.object(p,'_ext_read_profile',side_effect=[raw,b'changed' if changed else raw]),
-              patch.object(p,'_ext_mountinfo',return_value='fixture'),patch.object(p,'_ext_append_mount_pair',return_value=pair),
+              patch.object(p,'_ext_mountinfo',return_value='19 1 8:1 / / rw,relatime - ext4 /dev/fixture rw\n'),patch.object(p,'_ext_append_mount_pair',return_value=pair),
               patch.object(p,'_ext_locked_nfs_child',return_value=(output,0)) as run):
             if approved or incomplete or changed or malformed:
                 with self.assertRaises(ValueError):p.observe_nfs_append_source(profile,'nas')
@@ -97,6 +97,14 @@ class AppendObservationTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[2]['physicalMounts'],PAIR)
                 self.assertEqual(run.call_args.args[2]['source'],source)
     def test_explicit_placeholder_read_only_observation(self):self.exercise()
+    def test_alternate_parent_and_remote_config_refused_before_any_profile_or_child(self):
+        root='19 1 8:1 / / rw,relatime - ext4 /dev/fixture rw\n'
+        for path,table in ((Path('/etc/alternate/external-libraries-nfs-append.pending.json'),root),
+                           (Path('/etc/homecloud/external-libraries-nfs-append.pending.json'),root+'20 19 0:54 / /etc/homecloud rw - nfs4 10.77.0.1:/ rw\n'),
+                           (Path('/etc/homecloud/external-libraries-nfs-append.pending.json'),root+'20 19 8:1 /other /etc/homecloud/external-nfs-probe.lock rw - ext4 /dev/fixture rw\n')):
+            with self.subTest(path=path,table=table),patch.object(p.os,'geteuid',return_value=0),patch.object(p.platform,'system',return_value='Linux'),patch.object(p,'_ext_mountinfo',return_value=table),patch.object(p,'_ext_read_profile') as read,patch.object(p,'_ext_locked_nfs_child') as run:
+                with self.assertRaises(ValueError):p.observe_nfs_append_source(path,'nas')
+                read.assert_not_called();run.assert_not_called()
     def test_observation_rejects_approved_incomplete_changed_and_malformed(self):
         for options in ({'approved':True},{'incomplete':True},{'changed':True},{'malformed':True}):
             with self.subTest(options=options):self.exercise(**options)
