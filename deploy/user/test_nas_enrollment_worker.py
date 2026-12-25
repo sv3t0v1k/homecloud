@@ -67,4 +67,60 @@ class NasInboxTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o640)
         with self.assertRaises(w.Refusal):w.publish_nas_status('verified',frozenset({'192.168.20.25'}), request)
 
+
+class NasJobTests(unittest.TestCase):
+    def setUp(self):
+        self.request={'format':w.NAS_ENROLLMENT_FORMAT,'action':'probe','requestId':'9ced6fe1-852e-4e51-95a0-db4a87c9b337',
+                      'sourceKey':'nas','server':'192.168.20.25','exportPath':'/exports/media','mode':'read-only','markerSha256':'a'*64}
+        self.allowed=frozenset({'192.168.20.25'});self.policy=b'policy';self.installed={'manifest_sha256':'1'*64};self.payload=b'signed'
+        self.authorities={'local':None,'nfs':None,'append':None,'overlay':None};self.mounts=[{'mountId':'42','devMajor':'0','devMinor':'3'}]
+        self.profile=b'profile';self.state=None
+        self.preflight={'authorize_nas_enrollment_probe':mock.Mock(),'nas_enrollment_precheck':mock.Mock(),
+                        'parse_nas_enrollment_request':mock.Mock(return_value=self.request),'nas_enrollment_receipt':mock.Mock(return_value='f'*64)}
+        self.status=mock.Mock();self.consumed=mock.Mock();self.cleanup=mock.Mock()
+        original={
+            'nas_read_state':lambda:self.state,'nas_write_state':lambda state:setattr(self,'state',state.copy()),
+            'nas_remove_state':lambda state:setattr(self,'state',None),
+            'nas_authorities':lambda:self.authorities,'nas_ensure_pending_available':mock.Mock(),
+            'publish_nas_status':self.status,'consume_nas_inbox':self.consumed,'verify_ssd_rollback_locks':mock.Mock(),
+            'read_nas_policy':lambda preflight:(self.policy,self.allowed),'read_installed_lock':lambda:(self.installed,self.payload),
+            'load_public_key':lambda:b'key','verify_local_deployment':lambda *args:(self.installed,self.payload),
+            'nas_observe':mock.Mock(return_value=(self.profile,self.mounts)),
+            'nas_cleanup_unverified_mounts':self.cleanup,'nas_release_staged_mounts':mock.Mock(),
+            'nas_stage_mounts':mock.Mock(side_effect=lambda p,r,confirm,claim:(claim(),confirm())),
+        }
+        for name,value in original.items():
+            patcher=mock.patch.object(w,name,value);patcher.start();self.addCleanup(patcher.stop)
+
+    def probe(self):
+        w.nas_probe_job({},mock.Mock(),(1,2),self.installed,self.payload,'fixture',self.preflight,self.policy,self.allowed,self.request,b'raw',('id',))
+
+    def test_probe_then_explicit_cancel_never_activates(self):
+        self.probe(); self.assertEqual(self.state['phase'],'verified'); self.assertEqual(self.state['receiptSha256'],'f'*64)
+        self.assertEqual(self.status.call_args.args[0],'verified'); self.assertEqual(self.consumed.call_count,1)
+        self.assertEqual(self.state['profileHex'],self.profile.hex())
+        self.assertEqual(self.state['mountIds'],self.mounts)
+        cancel={'action':'cancel','requestId':self.request['requestId'],'receiptSha256':'f'*64}
+        w.nas_cancel_job(self.preflight,self.allowed,cancel,self.state,b'cancel',('id',))
+        self.assertIsNone(self.state);w.nas_release_staged_mounts.assert_called_once_with(self.preflight,self.request,self.mounts)
+        self.assertEqual(self.status.call_args.kwargs['reason'],'CANCELLED')
+
+    def test_probe_marker_mismatch_cleans_own_mounts_and_returns_retriable_failure(self):
+        w.nas_observe.side_effect=ValueError('bad marker')
+        with self.assertRaises(ValueError):self.probe()
+        self.cleanup.assert_called_once_with(self.preflight,self.request)
+        self.assertIsNone(self.state);self.assertEqual(self.status.call_args.kwargs['reason'],'IDENTITY_MISMATCH')
+
+    def test_unqualified_cleanup_preserves_root_journal(self):
+        w.nas_observe.side_effect=ValueError('bad marker');self.cleanup.side_effect=w.Refusal('lost stop reply')
+        with self.assertRaises(ValueError):self.probe()
+        self.assertEqual(self.state['phase'],'probing');self.assertEqual(self.status.call_args.args[0],'manual-recovery-required')
+
+    def test_unmatched_confirmation_cannot_touch_host(self):
+        self.probe(); previous=self.state.copy()
+        cancel={'action':'cancel','requestId':self.request['requestId'],'receiptSha256':'e'*64}
+        with self.assertRaises(w.Refusal):w.nas_cancel_job(self.preflight,self.allowed,cancel,self.state,b'cancel',('id',))
+        self.assertEqual(self.state,previous);w.nas_release_staged_mounts.assert_not_called()
+
+
 if __name__=='__main__':unittest.main()
