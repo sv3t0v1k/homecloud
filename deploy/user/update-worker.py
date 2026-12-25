@@ -11049,6 +11049,10 @@ def nas_enable_before_start(config,installed,state):
     nas_verify_activation_fence(state)
     preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
     original=state['request']
+    active_path=CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME)
+    require(read_upload_config_bytes(active_path,0o600,16384).hex()==state['profileHex'],'NAS committed active profile differs')
+    binding=qualified_external_compose(config,installed);require(binding is not None,'NAS committed overlay missing')
+    state.update(committedAuthoritySha256=binding['authority_sha256'],committedOverlaySha256=binding['sha256']);nas_write_state(state)
     require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS mount changed before enabling')
     nas_enable_mounts(preflight,original)
     require(nas_host_mount_identity(preflight,original)[1]==state['mountIds'],'NAS mount changed while enabling')
@@ -11062,11 +11066,18 @@ def nas_release_inhibitor_for_start(state):
     require(state.get('phase')=='activating' and nas_read_state()==state,'NAS startup handoff journal changed')
     nas_verify_activation_fence(state)
     starting=dict(state,phase='starting');nas_write_state(starting)
-    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
-    nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',starting['inhibitorIdentity'])
-    marker.unlink();fsync_dir(marker.parent)
-    state.clear();state.update(starting);nas_verify_activation_fence(state)
+    state.clear();state.update(starting);nas_complete_inhibitor_handoff(state)
 
+
+
+def nas_complete_inhibitor_handoff(state):
+    require(state.get('phase')=='starting' and nas_read_state()==state,'NAS startup handoff receipt changed')
+    nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    if _nfs_profile_present(marker):
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
+        marker.unlink();fsync_dir(marker.parent)
+    nas_verify_activation_fence(state)
 
 def nas_begin_activation(state):
     root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
@@ -11192,7 +11203,11 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     original=state['request'];root=CONFIG_PATH.parent
     require(nas_read_state()==state and state['manifestSha256']==installed['manifest_sha256']
             and read_installed_lock()==(installed,payload),'NAS recovery generation changed')
-    nas_verify_activation_fence(state)
+    inhibitor=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    if state['phase']=='starting' and _nfs_profile_present(inhibitor):
+        nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
+        nas_verify_fence_file(inhibitor,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
+    else:nas_verify_activation_fence(state)
     desired=bytes.fromhex(state['profileHex']);append=original['mode']=='append-only'
     active_path=root/(EXTERNAL_NFS_APPEND_PROFILE_NAME if append else EXTERNAL_NFS_PROFILE_NAME)
     pending_path=root/(EXTERNAL_NFS_APPEND_PENDING_NAME if append else EXTERNAL_NFS_PENDING_NAME)
@@ -11211,8 +11226,11 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
         old_binding=qualified_external_compose(config,installed)
         command=qualified_compose_command(config,old_binding,upload_receipt=ssd)
         if state['phase']=='activating':
-            state.update(rollback=True);nas_write_state(state)
+            state.update(rollback=True,rollbackAuthoritySha256=external_authority_sha256(old_binding));nas_write_state(state)
             nas_release_inhibitor_for_start(state)
+        else:
+            require(external_authority_sha256(old_binding)==state.get('rollbackAuthoritySha256'),'NAS rollback binding changed')
+            if state['phase']=='starting':nas_complete_inhibitor_handoff(state)
         check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--wait','--wait-timeout','180'],timeout=240)
         qualify_upload_runtime(config,deps,installed,project,expected_receipt=ssd)
         _,mounts=nas_partial_host_mounts(preflight,original)
@@ -11243,6 +11261,9 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     require(state['phase'] in ('starting','committing') and read_upload_config_bytes(active_path,0o600,16384)==desired,
             'NAS recovery lacks the exact committed profile')
     binding=qualified_external_compose(config,installed)
+    require(binding is not None and binding['authority_sha256']==state.get('committedAuthoritySha256')
+            and binding['sha256']==state.get('committedOverlaySha256'),'NAS committed overlay receipt changed')
+    if state['phase']=='starting':nas_complete_inhibitor_handoff(state)
     command=qualified_compose_command(config,binding,upload_receipt=ssd)
     if append:start_registered_append_writer(config,deps,installed,project,binding)
     rendered=json.loads(check_output(config,deps,command+['config','--format','json']))
