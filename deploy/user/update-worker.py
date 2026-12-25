@@ -842,10 +842,10 @@ def assert_no_foreign_operation(*, allow_nfs_activation=False, allow_append_acti
                                      operation_id=checkpoint_capture['operation_id'],running=False)
         blocked.remove('maintenance.inhibit')
 
-    if nas_state is not None and nas_state.get('phase') in ('activating','committing'):
+    if nas_state is not None and nas_state.get('phase') in ('activating','starting','committing'):
         nas_verify_activation_fence(nas_state)
         blocked.remove('nas-enrollment.pending.json')
-        blocked.remove('maintenance.inhibit')
+        if nas_state['phase']=='activating':blocked.remove('maintenance.inhibit')
 
     for name in os.listdir(root):
         require(
@@ -10638,6 +10638,7 @@ def activate_external_nfs_append_libraries(deps,*,channel=None, nas_state=None, 
         require(state=='complete' and final==receipt and read_upload_config_bytes(journal,0o600,8192)==(canonical(receipt)+'\n').encode('ascii'),'NFS append activation not durable')
         journal.unlink();fsync_dir(root)
         require(qualified_external_compose(config,installed)==binding,'NFS append final configuration differs')
+        if nas_state is not None:nas_release_inhibitor_for_start(nas_state)
         start_registered_append_writer(config,deps,installed,project,binding)
         roles=[r for r in rendered['services'] if r!=_APPEND_ROLE]
         check_output(config,deps,command+['up','--detach','--no-build','--pull','never','--force-recreate','--wait','--wait-timeout','180',*roles],timeout=240)
@@ -10856,6 +10857,7 @@ def activate_external_nfs_libraries(deps, *, channel=None, nas_state=None, held_
         fsync_dir(root)
         require(qualified_external_compose(config, deployment) == binding,
                 'NFS enrollment differs from published configuration')
+        if nas_state is not None:nas_release_inhibitor_for_start(nas_state)
         check_output(config, deps, qualified_compose_command(config, binding, 'up', '--detach',
                      '--no-build', '--pull', 'never', '--force-recreate', '--wait',
                      '--wait-timeout', '180', upload_receipt=ssd), timeout=240)
@@ -10958,14 +10960,35 @@ def nas_activation_marker(state):
     return (canonical({'format':'homecloud-nas-activation-v1','receiptSha256':state['receiptSha256']})+'\n').encode('ascii')
 
 
+def nas_verify_fence_file(path,payload,identity):
+    require(type(identity) is list and len(identity)==2 and all(type(value) is int for value in identity),
+            'NAS fence identity missing')
+    require(read_upload_config_bytes(path,0o600,1024)==payload,'NAS fence content changed')
+    info=path.lstat();require([info.st_dev,info.st_ino]==identity,'NAS fence inode changed')
+
+
 def nas_verify_activation_fence(state):
     root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
-    for path,payload,identity in ((marker,b'homecloud-maintenance-v1\n',state.get('inhibitorIdentity')),
-                        (nas_pending_activation(),nas_activation_marker(state),state.get('activationIdentity'))):
-        require(type(identity) is list and len(identity)==2 and all(type(value) is int for value in identity),
-                'NAS fence identity missing')
-        require(read_upload_config_bytes(path,0o600,1024)==payload,'NAS fence content changed')
-        info=path.lstat();require([info.st_dev,info.st_ino]==identity,'NAS fence inode changed')
+    nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state.get('activationIdentity'))
+    if state['phase']=='activating':
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state.get('inhibitorIdentity'))
+    else:
+        require(state['phase'] in ('starting','committing') and not _nfs_profile_present(marker),
+                'NAS startup inhibitor remains or belongs to another operation')
+
+
+def nas_release_inhibitor_for_start(state):
+    """After exact profile commit, permit the existing unmodified startup gate.
+    The separate NAS intent, both operation locks and closed public edge still
+    fence all other host work until the new signed app is healthy.
+    """
+    require(state.get('phase')=='activating' and nas_read_state()==state,'NAS startup handoff journal changed')
+    nas_verify_activation_fence(state)
+    starting=dict(state,phase='starting');nas_write_state(starting)
+    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
+    nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',starting['inhibitorIdentity'])
+    marker.unlink();fsync_dir(marker.parent)
+    state.clear();state.update(starting);nas_verify_activation_fence(state)
 
 
 def nas_begin_activation(state):
@@ -10981,9 +11004,8 @@ def nas_begin_activation(state):
 def nas_retire_activation(state):
     require(nas_read_state()==state,'NAS activation journal changed')
     nas_verify_activation_fence(state)
-    marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
-    marker.unlink();fsync_dir(marker.parent)
-    nas_pending_activation().unlink();fsync_dir(marker.parent)
+    require(state.get('phase')=='committing','NAS activation cannot retire before readiness')
+    marker=nas_pending_activation();marker.unlink();fsync_dir(marker.parent)
     nas_remove_state(state)
 
 
@@ -11035,6 +11057,7 @@ def nas_activate_job(config,deps,descriptors,installed,payload,project,preflight
         require(read_upload_config_bytes(CONFIG_PATH.parent/(EXTERNAL_NFS_APPEND_PROFILE_NAME if original['mode']=='append-only' else EXTERNAL_NFS_PROFILE_NAME),0o600,16384)==profile,
                 'NAS activation did not publish the exact verified profile')
         nas_enable_mounts(preflight,original)
+        require(activating.get('phase')=='starting' and nas_read_state()==activating,'NAS startup handoff was not performed')
         committing=dict(activating,phase='committing');nas_write_state(committing)
         require(open_active_site_edge(config,deps,descriptors,nas_state=committing),'NAS application readiness not confirmed')
         nas_retire_activation(committing)
