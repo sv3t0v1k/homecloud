@@ -142,4 +142,148 @@ class ActivationTests(unittest.TestCase):
    with self.assertRaises(w.Refusal):w.append_activation_state(x,binding,'f'*64,b'inventory',prior=receipt)
   with self.assertRaises(w.Refusal):w.append_activation_state(partial,binding,'f'*64,b'changed',prior=receipt)
 
+class PrecaptureAbortTransitionTests(unittest.TestCase):
+ def setUp(self):
+  self.base={'format':'homecloud-nfs-append-precapture-abort-v1','candidate':'5'*64,'previous':'6'*64,'captureSha256':'7'*64,'intentSha256':'8'*64,'generation':RECEIPT}
+  self.fresh={**RECEIPT,'generationId':'ae81c4a0-898f-481f-8b78-65a455db9b75','containerId':'4'*64,'cgroup':'/system.slice/docker-'+'4'*64+'.scope'}
+  self.state={'marker':True,'active':None,'receipt':None,'archived':False,'starts':0,'clears':0}
+ def drive(self, crash=None):
+  def confirm():return self.state['marker'],self.state['active']
+  def persist(value):
+   self.state['receipt']=copy.deepcopy(value)
+   if crash==value['phase']:raise RuntimeError('crash')
+  def start():
+   if self.state['active'] is None:
+    self.state['active']=self.fresh;self.state['starts']+=1
+   if crash=='writer-started':raise RuntimeError('crash')
+   return self.state['active']
+  def clear():
+   self.state['marker']=False;self.state['clears']+=1
+   if crash=='cleared':raise RuntimeError('crash')
+  def archive():
+   self.state['archived']=True
+   if crash=='archived':raise RuntimeError('crash')
+  return w.drive_nfs_append_precapture_abort(self.base,self.state['receipt'],confirm=confirm,persist=persist,start_writer=start,clear_marker=clear,archive=archive)
+ def test_recovers_exact_old_writer_and_replays_each_durable_boundary(self):
+  for crash in ('prepared','writer-started','writer-ready','cleared','archived'):
+   with self.subTest(crash=crash):
+    self.setUp()
+    with self.assertRaises(RuntimeError):self.drive(crash)
+    self.drive()
+    self.assertEqual(self.state['starts'],1)
+    self.assertEqual(self.state['clears'],1)
+    self.assertTrue(self.state['archived'])
+    self.assertEqual(self.state['receipt']['replacement'],self.fresh)
+ def test_absence_or_unrelated_generation_never_admitted(self):
+  for marker,active in ((False,None),(True,self.fresh),(True,RECEIPT)):
+   with self.subTest(marker=marker,active=active):
+    self.setUp();self.state.update(marker=marker,active=active)
+    with self.assertRaises(w.Refusal):self.drive()
+    self.assertEqual(self.state['starts'],0)
+    self.assertEqual(self.state['clears'],0)
+ def test_foreign_checkpoint_or_writer_ready_mismatch_refused(self):
+  for change in ({'candidate':'9'*64},{'captureSha256':'9'*64},{'replacement':RECEIPT},{'phase':'unexpected'}):
+   with self.subTest(change=change):
+    self.setUp();self.state['receipt']={**self.base,'phase':'writer-ready','replacement':self.fresh,**change}
+    self.state['active']=self.fresh
+    with self.assertRaises(w.Refusal):self.drive()
+    self.assertEqual(self.state['clears'],0)
+
+class PrecaptureAbortAdmissionTests(unittest.TestCase):
+ def test_partial_capture_or_swapped_deployment_refuses_before_mutation(self):
+  for mismatch in ('partial-capture','swapped-deployment','foreign-archive'):
+   with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+    root=Path(td);base=root/'status-root';status=base/'status';status.mkdir(parents=True)
+    identity='5'*64;directory=base/'checkpoints'/identity;directory.mkdir(parents=True)
+    (directory/'capture.json').write_text('{}')
+    app=root/'app';app.mkdir();stage=root/'.homecloud-updater'/identity;stage.mkdir(parents=True)
+    (stage/'repo').mkdir();(stage/'runtime.env').write_text('fixture')
+    if mismatch=='partial-capture':(directory/'ssd-checkpoint.intent.json').write_text('{}')
+    if mismatch=='swapped-deployment':(stage/'previous').mkdir()
+    if mismatch=='foreign-archive':(status/('nfs-append-aborted-intent-'+identity+'.json')).write_text('{}')
+    for name,value in [('BASE_DIR',base),('verify_ssd_rollback_locks',mock.Mock()),('verify_deployment_parents',mock.Mock()),('verify_deployment_directory',mock.Mock()),('journal_exists',mock.Mock(return_value=False))]:
+     stack.enter_context(mock.patch.object(w,name,value))
+    start=stack.enter_context(mock.patch.object(w,'start_registered_append_writer'))
+    publish=stack.enter_context(mock.patch.object(w,'write_private_file'))
+    with self.assertRaises(w.Refusal):w.nfs_append_precapture_abort({'compose_project_dir':str(app)},None,(),{'candidate':identity})
+    start.assert_not_called();publish.assert_not_called()
+    self.assertTrue((directory/'capture.json').exists())
+class PrecaptureTerminalReplayTests(unittest.TestCase):
+ def test_recover_wrapper_does_not_overwrite_archived_terminal_after_edge_failure(self):
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   base=Path(td);identity='5'*64;entry={'candidate':identity,'previous':'6'*64,'upload_contract':{'mode':'on'}}
+   status=base/'status';status.mkdir();intent=status/'checkpoint-intent.json';intent.write_text('{}')
+   (status/('nfs-append-checkpoint-'+identity+'.json')).write_text('{}')
+   capture=base/'checkpoints'/identity;capture.mkdir(parents=True);(capture/'capture.json').write_text('{}')
+   for name,value in [('BASE_DIR',base),('read_checkpoint_intent',mock.Mock(return_value=(entry,b'fixture'))),('verify_ssd_rollback_locks',mock.Mock()),('journal_exists',mock.Mock(return_value=False)),('verify_deployment_parents',mock.Mock()),('verify_deployment_directory',mock.Mock())]:
+    stack.enter_context(mock.patch.object(w,name,value))
+   def crash(*args):
+    intent.unlink()
+    raise OSError('crash after archive, before edge')
+   stack.enter_context(mock.patch.object(w,'nfs_append_precapture_abort',side_effect=crash))
+   replay=stack.enter_context(mock.patch.object(w,'replay_nfs_append_precapture_terminal',return_value=True))
+   publish=stack.enter_context(mock.patch.object(w,'publish_status'))
+   self.assertTrue(w.recover_checkpoint({},None,(),resume=True))
+   replay.assert_called_once_with({},None,(),identity)
+   publish.assert_not_called()
+ def test_archived_terminal_gate_failure_preserves_stop_and_exact_replay(self):
+  import json,hashlib
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   base=Path(td);identity='5'*64;previous='6'*64
+   status=base/'status';status.mkdir();capture=base/'checkpoints'/identity;capture.mkdir(parents=True)
+   fresh={**RECEIPT,'generationId':'ae81c4a0-898f-481f-8b78-65a455db9b75','containerId':'4'*64,'cgroup':'/system.slice/docker-'+'4'*64+'.scope'}
+   upload={'mode':'on'};intent={'candidate':identity,'previous':previous,'upload_contract':upload}
+   intent_raw=w.canonical(intent).encode();cap=b'fixture capture'
+   archived=status/('nfs-append-aborted-intent-'+identity+'.json');archived.write_bytes(intent_raw)
+   (capture/'capture.json').write_bytes(cap)
+   gen={'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':RECEIPT}
+   (status/('nfs-append-checkpoint-'+identity+'.json')).write_text(w.canonical(gen)+'\n')
+   receipt={'format':'homecloud-nfs-append-precapture-abort-v1','candidate':identity,'previous':previous,
+     'captureSha256':hashlib.sha256(cap).hexdigest(),'intentSha256':hashlib.sha256(intent_raw).hexdigest(),
+     'generation':RECEIPT,'phase':'writer-ready','replacement':fresh}
+   (status/('nfs-append-precapture-abort-'+identity+'.json')).write_text(w.canonical(receipt)+'\n')
+   installed={'manifest_sha256':previous};payload=b'previous signed fixture'
+   services={'db':['1'*64,'sha256:'+'1'*64]}
+   binding={'append_writer':{},'ssd':upload,'authority_sha256':AUTH}
+   terminal={'format':w.STATUS_FORMAT,'manifestSha256':identity,'status':'STOP','phase':'ROLLBACK','reasonCode':'BACKUP_FAILED'}
+   stubs={'BASE_DIR':base,'verify_ssd_rollback_locks':mock.Mock(),'assert_no_foreign_operation':mock.Mock(),
+    'journal_exists':mock.Mock(return_value=False),'read_json_root':mock.Mock(return_value=terminal),
+    'read_upload_config_bytes':mock.Mock(side_effect=lambda path,*a,**kw:path.read_bytes()),
+    'verify_deployment_parents':mock.Mock(),'verify_deployment_directory':mock.Mock(),
+    'load_public_key':mock.Mock(return_value=b'fixture'),'verify_local_deployment':mock.Mock(return_value=(installed,payload)),
+    'read_installed_lock':mock.Mock(return_value=(installed,payload)),'read_upload_lifecycle_contract':mock.Mock(return_value=upload),
+    'verify_recovery_runtime':mock.Mock(return_value=('project','8'*64)),
+    'qualified_external_compose':mock.Mock(return_value=binding),
+    'load_signed_module':mock.Mock(return_value={'parse_capture':lambda *a:{'service_identities':services}}),
+    'append_ledger_directory':mock.Mock(return_value=status),
+    'append_ledger_read':mock.Mock(side_effect=lambda d,name:fresh if name=='active.json' else dict(RECEIPT,phase='retired')),
+    'inspect_qualified_append_writer':mock.Mock(return_value={'receipt':fresh}),
+    'qualify_upload_runtime':mock.Mock(return_value={'containers':{'db':{'container_id':services['db'][0],'image_id':services['db'][1]}}}),
+    'fsync_dir':mock.Mock(),'qualified_active_site_edge':mock.Mock(return_value={'edge':True})}
+   for name,value in stubs.items():stack.enter_context(mock.patch.object(w,name,value))
+   edge=stack.enter_context(mock.patch.object(w,'open_active_site_edge',side_effect=[w.Refusal('edge not ready'),True]))
+   publish=stack.enter_context(mock.patch.object(w,'publish_status'))
+   self.assertTrue(w.replay_nfs_append_precapture_terminal({},None,(),identity))
+   self.assertTrue(w.replay_nfs_append_precapture_terminal({},None,(),identity))
+   self.assertEqual(edge.call_count,2);publish.assert_not_called()
+   archived.write_bytes(b'{}')
+   with self.assertRaises(w.Refusal):w.replay_nfs_append_precapture_terminal({},None,(),identity)
+   self.assertEqual(edge.call_count,2);publish.assert_not_called()
+
+ def test_resume_missing_intent_requires_absent_path_and_no_bundle_before_archived_replay(self):
+  identity='5'*64
+  for present,journal in ((False,False),(True,False),(False,True)):
+   with self.subTest(present=present,journal=journal),contextlib.ExitStack() as stack:
+    for name,value in [('load_config',mock.Mock(return_value={})),('check_ssd_setup',mock.Mock()),('acquire_operation_locks',mock.Mock(return_value=(3,4))),('release_operation_locks',mock.Mock()),('verify_ssd_rollback_locks',mock.Mock()),('read_checkpoint_intent',mock.Mock(side_effect=FileNotFoundError())),('_nfs_profile_present',mock.Mock(return_value=present)),('journal_exists',mock.Mock(return_value=journal)),('read_json_root',mock.Mock(return_value={'manifestSha256':identity})),('replay_nfs_append_precapture_terminal',mock.Mock(return_value=True))]:
+     stack.enter_context(mock.patch.object(w,name,value))
+    stack.enter_context(mock.patch.object(w.os,'geteuid',return_value=0))
+    stack.enter_context(mock.patch.object(w.sys,'platform','linux'))
+    stack.enter_context(mock.patch.object(w,'__homecloud_ssd_launcher_protocol__',w.SSD_LAUNCHER_PROTOCOL,create=True))
+    if present or journal:
+     with self.assertRaises(w.Refusal):w.resume_ssd(None,channel='test')
+     w.read_json_root.assert_not_called();w.replay_nfs_append_precapture_terminal.assert_not_called()
+    else:
+     self.assertTrue(w.resume_ssd(None,channel='test'))
+     w.replay_nfs_append_precapture_terminal.assert_called_once_with({},None,(3,4),identity)
+    w.release_operation_locks.assert_called_once_with((3,4))
 if __name__=='__main__':unittest.main()

@@ -1291,6 +1291,50 @@ class SSDDrainCheckpointTransportTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"child completed\n")
         self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
 
+    def test_append_checkpoint_waits_for_bounded_retirement_before_stop(self):
+        # Exercise the actual child protocol. Use a short legacy ACK budget
+        # and a host retirement that exceeds it without delaying the suite.
+        phases = []
+        script = (
+            'import importlib.util, os\n'
+            'spec=importlib.util.spec_from_file_location("checkpoint",os.environ["HELPER"])\n'
+            'module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n'
+            'with module.receive_ssd_drain_channel(os.environ["DRAIN_FD"], (), ack_timeout=1, append_checkpoint=True) as ask:\n'
+            ' for phase in ("before-intent","before-stop","writers-fenced"): ask(phase)\n'
+            'print("child completed")\n'
+        )
+        def notify(phase):
+            phases.append(phase)
+            if phase == 'before-stop':
+                backup.time.sleep(1.2)
+        with backup.open_ssd_drain_channel(notify) as channel:
+            fd = channel[1].fileno()
+            result = backup.run_helper_process(
+                [sys.executable, "-B", "-c", script],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                env={"DRAIN_FD": str(fd), "HELPER": backup.__file__},
+                pass_fds=(fd,), drain_channel=channel)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"child completed\n")
+        self.assertEqual(phases, ["before-intent", "before-stop", "writers-fenced"])
+
+    def test_append_checkpoint_ack_budget_is_only_extended_for_retirement(self):
+        for append, expected in ((False, [15, 15, 15]), (True, [15, 60, 15])):
+            with self.subTest(append=append):
+                left, right = backup.socket.socketpair()
+                with left, right:
+                    peer = mock.MagicMock()
+                    peer.__enter__.return_value = peer
+                    peer.family = backup.socket.AF_UNIX
+                    peer.type = backup.socket.SOCK_STREAM
+                    peer.recv.side_effect = [b'I', b'S', b'F']
+                    with mock.patch.object(backup.socket, 'socket', return_value=peer):
+                        with backup.receive_ssd_drain_channel(
+                                str(right.fileno()), (), append_checkpoint=append) as ask:
+                            for phase in ('before-intent', 'before-stop', 'writers-fenced'):
+                                ask(phase)
+                    self.assertEqual(peer.settimeout.call_args_list, [mock.call(x) for x in expected])
+
     def test_out_of_order_or_eof_do_not_reach_callback(self):
         for body in ('ask(b"S")\n', 's.close()\n'):
             with self.subTest(body=body):

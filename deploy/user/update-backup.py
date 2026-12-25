@@ -318,7 +318,7 @@ def check_ssd_drain_peer(endpoint, notify, deadline, *, prepare_timeout=120, app
 
 
 @contextmanager
-def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15, append_recovery=False):
+def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15, append_recovery=False, append_checkpoint=False):
     require(isinstance(raw, str) and re.fullmatch(r'[0-9]{1,9}', raw),
             'invalid SSD drain descriptor')
     require(type(ack_timeout) is int and 1 <= ack_timeout <= 120,'invalid SSD drain acknowledgement budget')
@@ -330,13 +330,20 @@ def receive_ssd_drain_channel(raw, inherited_fds, *, ack_timeout=15, append_reco
         require(peer.family == socket.AF_UNIX and peer.type == socket.SOCK_STREAM,
                 'invalid SSD drain socket')
         peer.set_inheritable(False)
-        require(type(append_recovery) is bool,'invalid NFS append drain mode')
+        require(type(append_recovery) is bool and type(append_checkpoint) is bool
+                and not (append_recovery and append_checkpoint),'invalid NFS append drain mode')
         phases = iter(SSD_DRAIN_PHASES+(((b'R','before-restart'),) if append_recovery else ()))
 
         def request(phase):
             token, expected = next(phases, (None, None))
             require(token is not None and phase == expected, 'unexpected SSD drain phase')
-            peer.settimeout(ack_timeout)
+            # Before stopping the application, the v3 checkpoint host must
+            # retire the exact writer, prove container/cgroup absence and
+            # durably publish retirement. Its admission drain is bounded at
+            # 60s, so do not abort the child at the legacy 15s ACK boundary.
+            # Other phases and ordinary backup/restore budgets are unchanged.
+            budget = max(ack_timeout, 60) if append_checkpoint and phase == 'before-stop' else ack_timeout
+            peer.settimeout(budget)
             peer.sendall(token)
             require(peer.recv(1) == token, 'SSD drain permission withheld')
 
@@ -916,7 +923,8 @@ def main():
     if drain_fd is not None:
         require(sys.argv[1] == 'capture' and SSD_CHECKPOINT_HANDOFF in environment,
                 'drain descriptor outside SSD capture')
-        with receive_ssd_drain_channel(drain_fd, inherited_fds) as notify:
+        with receive_ssd_drain_channel(drain_fd, inherited_fds,
+                append_checkpoint=recovery_config.ORDINARY_APPEND_GENERATION in environment) as notify:
             receipt = capture_active(recovery_storage, root, inherited_fds, environment, directory,
                                      drain_handoff=notify)
     elif sys.argv[1] == 'recover':
