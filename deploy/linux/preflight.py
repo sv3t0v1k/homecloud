@@ -2053,6 +2053,33 @@ def nas_enrollment_profile(request, filesystem_root, handles, *, local_raw, nfs_
     return payload
 
 
+def nas_enrollment_receipt(request, *, manifest_sha256, policy_sha256, authorities,
+                           profile_sha256, mount_ids):
+    """Domain-separated confirmation, not trust in client-supplied receipts."""
+    request = _nas_probe_request(request)
+    if (not all(_nas_enrollment_digest(d) for d in (manifest_sha256, policy_sha256, profile_sha256))
+            or type(authorities) is not dict or set(authorities) != {"local", "nfs", "append", "overlay"}
+            or any(d is not None and not _nas_enrollment_digest(d) for d in authorities.values())
+            or type(mount_ids) is not list
+            or len(mount_ids) != (2 if request["mode"] == "append-only" else 1)):
+        raise ValueError("Invalid NAS enrollment receipt authority")
+    for mount in mount_ids:
+        if (type(mount) is not dict or set(mount) != {"mountId", "devMajor", "devMinor"}
+                or type(mount["mountId"]) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", mount["mountId"])
+                or int(mount["mountId"]) >= 2**64
+                or any(type(mount[k]) is not str or not re.fullmatch(r"(0|[1-9][0-9]{0,9})", mount[k])
+                       or int(mount[k]) >= 2**32 for k in ("devMajor", "devMinor"))):
+            raise ValueError("Invalid NAS enrollment receipt mount")
+    if len(mount_ids) == 2:
+        a, b = mount_ids
+        if a["mountId"] == b["mountId"] or any(a[k] != b[k] for k in ("devMajor", "devMinor")):
+            raise ValueError("NAS append receipt requires separate VFS mounts on one device")
+    canonical = json.dumps(["homecloud-nas-enrollment-receipt-v1", request, manifest_sha256,
+                            policy_sha256, authorities, profile_sha256, mount_ids],
+                           sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def _ext_append_identity(raw):
     source=_ext_append_source(raw)
     payload=["nfs-append-v1"]+[source[field] for field in _EXT_APPEND_FIELDS]+[".homecloud-nfs-staging",1001,65533]

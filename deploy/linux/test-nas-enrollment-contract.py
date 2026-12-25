@@ -120,6 +120,25 @@ class EnrollmentProfileTests(unittest.TestCase):
                      serverDurability="operator-confirmed-sync",
                      exportIsolation="operator-confirmed-no-alias")
 
+    def test_receipt_binds_signed_policy_profiles_and_physical_mounts(self):
+        context = dict(manifest_sha256="1"*64, policy_sha256="2"*64,
+                       authorities={"local": None, "nfs": "3"*64, "append": None,
+                                    "overlay": "4"*64},
+                       profile_sha256="5"*64,
+                       mount_ids=[{"mountId":"17","devMajor":"0","devMinor":"44"}])
+        receipt = P["nas_enrollment_receipt"](probe(), **context)
+        self.assertRegex(receipt, r"^[a-f0-9]{64}$")
+        for changed in ({"manifest_sha256":"6"*64}, {"policy_sha256":"7"*64},
+                        {"profile_sha256":"8"*64},
+                        {"authorities":{**context["authorities"], "nfs":"9"*64}},
+                        {"mount_ids":[{"mountId":"18","devMajor":"0","devMinor":"44"}]}):
+            self.assertNotEqual(receipt, P["nas_enrollment_receipt"](probe(), **{**context, **changed}))
+        self.assertNotEqual(receipt, P["nas_enrollment_receipt"](probe(server="10.77.0.1"), **context))
+        for changed in ({"mount_ids":[]}, {"mount_ids":[{"mountId":"17","devMajor":"0","devMinor":"44"}]*2},
+                        {"policy_sha256":"0"*64}, {"authorities":{}}):
+            with self.assertRaises(ValueError):
+                P["nas_enrollment_receipt"](probe(), **{**context, **changed})
+
     def test_existing_read_approval_is_byte_semantically_unchanged(self):
         old = self.existing_ro()
         previous = raw({"version": 2, "sources": [old]})
