@@ -10819,6 +10819,99 @@ def activate_external_nfs_libraries(deps, *, channel=None):
         release_operation_locks(descriptors)
 
 
+def nas_context(config, deps, installed, payload, project):
+    require(verify_local_deployment(config,deps,load_public_key())==(installed,payload)
+            and read_installed_lock()==(installed,payload),'NAS installed authority changed')
+    ssd= require_qualified_ssd_update_source(config,deps,installed,installed,project)
+    preflight=load_signed_module(config,installed,'preflight.py',directory='deploy/linux')
+    require(all(callable(preflight.get(name)) for name in ('parse_nas_enrollment_request',
+       'parse_nas_enrollment_policy','authorize_nas_enrollment_probe','nas_enrollment_precheck',
+       'nas_enrollment_units','observe_nas_enrollment','nas_enrollment_receipt',
+       'nas_enrollment_mount_identity','nas_enrollment_empty_mounts')),'signed NAS enrollment capability unavailable')
+    return preflight,ssd
+
+
+def nas_observe(preflight, request, authorities):
+    root=CONFIG_PATH.parent;probe=root/EXTERNAL_NFS_PROBE_LOCK;marker=b'homecloud-nfs-probe-v1\n'
+    if not _nfs_profile_present(probe):
+        require(authorities['nfs'] is None and authorities['append'] is None,'original NAS probe lock missing')
+        write_private_file(probe,marker,gid=ROOT_GID)
+    require(read_upload_config_bytes(probe,0o600,128)==marker,'invalid NAS probe lock')
+    return preflight['observe_nas_enrollment'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
+
+
+def nas_receipt(preflight,request,installed,policy,authorities,profile,mounts):
+    return preflight['nas_enrollment_receipt'](request,manifest_sha256=installed['manifest_sha256'],
+        policy_sha256=_nfs_sha(policy),authorities={name:_nfs_sha(value) for name,value in authorities.items()},
+        profile_sha256=_nfs_sha(profile),mount_ids=mounts)
+
+
+def nas_remove_state(state):
+    require(nas_read_state()==state,'NAS journal changed before retirement')
+    path=nas_pending_state();path.unlink();fsync_dir(path.parent)
+
+
+def nas_ensure_pending_available(authorities):
+    root=CONFIG_PATH.parent
+    for name,kind in ((EXTERNAL_PENDING_NAME,'local'),(EXTERNAL_NFS_PENDING_NAME,'nfs'),(EXTERNAL_NFS_APPEND_PENDING_NAME,'append')):
+        raw=_nfs_read_optional(root/name,16384)
+        require(raw is None or raw==authorities[kind],'existing independent operator proposal prevents NAS enrollment')
+
+
+def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,policy,allowed,request,raw,identity):
+    require(nas_read_state() is None,'previous NAS proposal requires confirmation or cancellation')
+    preflight['authorize_nas_enrollment_probe'](request,allowed)
+    authorities=nas_authorities();nas_ensure_pending_available(authorities)
+    preflight['nas_enrollment_precheck'](request,local_raw=authorities['local'],nfs_raw=authorities['nfs'],append_raw=authorities['append'])
+    state={'format':'homecloud-nas-private-v1','phase':'probing','request':request,
+           'manifestSha256':installed['manifest_sha256'],'policySha256':_nfs_sha(policy),
+           'authorities':{name:_nfs_sha(value) for name,value in authorities.items()},
+           'profileHex':None,'mountIds':None,'receiptSha256':None}
+    nas_write_state(state);publish_nas_status('probing',allowed,request);consume_nas_inbox(raw,identity)
+    def confirm_state():
+        verify_ssd_rollback_locks(descriptors)
+        require(nas_read_state()==state and read_nas_policy(preflight)==(policy,allowed)
+                and read_installed_lock()==(installed,payload) and nas_authorities()==authorities,
+                'NAS probe authority changed')
+    try:
+        nas_stage_mounts(preflight,request,confirm_state)
+        profile,mounts=nas_observe(preflight,request,authorities)
+        confirm_state()
+        require(verify_local_deployment(config,deps,load_public_key())==(installed,payload),'NAS source generation changed')
+        receipt=nas_receipt(preflight,request,installed,policy,authorities,profile,mounts)
+        verified=dict(state,phase='verified',profileHex=profile.hex(),mountIds=mounts,receiptSha256=receipt)
+        nas_write_state(verified);publish_nas_status('verified',allowed,request,receipt=receipt)
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        # Never roll back unknown partial mounts or mutate an active authority.
+        # The durable root state retains the exact plan for bounded recovery.
+        publish_nas_status('manual-recovery-required',allowed,request,reason='RECOVERY_REQUIRED')
+        raise
+
+
+def nas_match_confirmation(preflight,request,state):
+    require(type(state) is dict and state.get('format')=='homecloud-nas-private-v1' and state.get('phase')=='verified'
+            and state.get('receiptSha256')==request['receiptSha256'] and state['request']['requestId']==request['requestId'],
+            'NAS receipt is stale or no verified operation exists')
+    original=preflight['parse_nas_enrollment_request'](canonical(state['request']).encode('ascii'))
+    require(original['action']=='probe','invalid NAS recorded probe')
+    return original
+
+
+def nas_cancel_job(preflight,allowed,request,state,raw,identity):
+    original=nas_match_confirmation(preflight,request,state)
+    require({name:_nfs_sha(value) for name,value in nas_authorities().items()}==state['authorities'],
+            'NAS active authorities changed before cancellation')
+    cancelling=dict(state,phase='cancelling');nas_write_state(cancelling)
+    publish_nas_status('activating',allowed,original,receipt=state['receiptSha256']);consume_nas_inbox(raw,identity)
+    try:
+        nas_release_staged_mounts(preflight,original,state['mountIds'])
+        nas_remove_state(cancelling)
+        publish_nas_status('failed',allowed,original,reason='CANCELLED')
+    except (Refusal,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        publish_nas_status('manual-recovery-required',allowed,original,reason='RECOVERY_REQUIRED')
+        raise
+
+
 def install_ssd(deps, *, channel):
     """Use only the existing authenticated admin inbox on a qualified SSD host."""
     require(os.geteuid() == 0 and sys.platform == 'linux', 'SSD install requires root Linux host')
