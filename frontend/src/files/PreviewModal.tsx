@@ -18,6 +18,7 @@ import { Icon } from '../ui/Icon'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { PdfViewer } from './PdfViewer'
+import { fetchOfficePdf, isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT, OFFICE_SOURCE_MAX } from './officePreview'
 
 export type PreviewFile = Pick<FileItem, 'id' | 'name'> &
   Partial<Pick<FileItem, 'mimeType' | 'size' | 'updatedAt' | 'previewVersion'>>
@@ -517,6 +518,28 @@ export function PreviewModal({
       })
     }
 
+    function failOffice(error: unknown) {
+      if (stale()) return
+      controller.abort()
+      if (error instanceof ApiError && [401, 403, 404, 410].includes(error.status ?? 0)) {
+        setState(previewFailure(error))
+        return
+      }
+      setState({ status: 'error', action: 'download', message: `Не удалось подготовить документ. ${OFFICE_PREVIEW_LIMIT_TEXT}` })
+    }
+
+    async function loadOfficePdf() {
+      if (Number(current.size) > OFFICE_SOURCE_MAX) throw new Error('Office size limit')
+      const runtime = await import('./pdfRuntime')
+      if (stale()) return
+      const data = await fetchOfficePdf(`/previews/${current.id}/office`, controller.signal)
+      if (stale()) return
+      const handle = runtime.createBufferedPdfDocument(data, controller.signal, failOffice)
+      const pdf = await handle.ready
+      if (stale()) { handle.close(); return }
+      setState({ status: 'ready', preview: { type: 'original-pdf', mimeType: 'application/pdf' }, pdf, onPdfError: failOffice })
+    }
+
     function failMedia(error: unknown) {
       if (stale()) return
 
@@ -582,7 +605,9 @@ export function PreviewModal({
       })
     }
 
-    if (isPdfCandidate(current)) {
+    if (isOfficeCandidate(current.name)) {
+      void loadOfficePdf().catch(failOffice)
+    } else if (isPdfCandidate(current)) {
       void loadOriginalPdf().catch(failPdf)
     } else if (isImageCandidate(current)) {
       void loadOriginalImage().catch(fail)
@@ -657,6 +682,7 @@ export function PreviewModal({
         <div className="dialog-header">
           <div className="preview-heading">
             <h3 className="preview-title" id="preview-title">Просмотр: {current.name}</h3>
+            {originalPdf && isOfficeCandidate(current.name) ? <span className="preview-counter">Office · только чтение</span> : null}
             {siblings && siblings.length > 1 && index >= 0 ? (
               <span className="preview-counter">{index + 1} из {siblings.length}</span>
             ) : null}

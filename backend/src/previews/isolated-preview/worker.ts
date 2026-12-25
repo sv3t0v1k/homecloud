@@ -2,6 +2,8 @@ import { createServer, Socket } from "node:net";
 import { chmod, lstat, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { assertPreviewSandbox } from "./sandbox";
+import { renderOffice } from "./office-render";
+import { OFFICE_DEADLINE_MS, OFFICE_INPUT_LIMIT, officeHeader, officeKindFromMagic } from "./office-contract";
 import {
   removePreviewExif, DEADLINE_MS, HEALTH_DEADLINE_MS, INPUT_LIMIT, OUTPUT_LIMIT,
   PREVIEW_SOCKET, previewDemuxer, previewHeader, exactBytes,
@@ -114,21 +116,26 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
     if ((error as { code?: string }).code !== "ENOENT") throw error;
   }
   let active = 0;
+  let officeActive = false;
   let closing = false;
   const pending: Job[] = [];
   const jobs = new Set<Job>();
   const connections = new Set<Socket>();
   const running = new Set<Promise<void>>();
   const schedule = () => {
-    while (!closing && active < 2 && pending.length) {
+    while (!closing && !officeActive && active < 2 && pending.length) {
+      const office = officeKindFromMagic(pending[0].prefix);
+      if (office && active !== 0) break;
       const job = pending.shift()!;
       if (job.controller.signal.aborted) continue;
       job.running = true;
+      if (office) officeActive = true;
       active++;
       const work = serve(job).finally(() => {
         clearTimeout(job.timer);
         jobs.delete(job);
         active--;
+        if (office) officeActive = false;
         running.delete(work);
         schedule();
       });
@@ -139,12 +146,13 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
     const { socket, controller } = job;
     try {
       const data = await receive(socket, controller.signal, job.prefix);
-      const output = await render(data, controller.signal);
+      const office = officeKindFromMagic(job.prefix);
+      const output = office ? await renderOffice(data, office, controller.signal) : await render(data, controller.signal);
       if (!controller.signal.aborted && !socket.destroyed) {
         // Медленный получатель удерживает слот и полный deadline до закрытия IPC.
         await new Promise<void>(resolve => {
           socket.once("close", resolve);
-          socket.end(Buffer.concat([previewHeader("HCR1", output.length), output]));
+          socket.end(Buffer.concat([office ? officeHeader("HOR1", output.length) : previewHeader("HCR1", output.length), output]));
         });
       }
     } catch { socket.destroy(); }
@@ -163,10 +171,8 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
 
     connections.add(socket);
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort();
-      socket.destroy();
-    }, DEADLINE_MS);
+    const expire = () => { controller.abort(); socket.destroy(); };
+    let timer = setTimeout(expire, DEADLINE_MS);
 
     socket.once("close", () => {
       connections.delete(socket);
@@ -210,11 +216,14 @@ export async function startPreviewWorker(): Promise<{ close(): Promise<void> }> 
         return;
       }
 
-      if (!exactBytes(prefix, 0, "HCP1") || jobs.size >= 10) {
+      const office = officeKindFromMagic(prefix);
+      if ((!exactBytes(prefix, 0, "HCP1") && !office) || jobs.size >= 10 ||
+          (office && [...jobs].some(job => officeKindFromMagic(job.prefix)))) {
         socket.destroy();
         return;
       }
 
+      if (office) { clearTimeout(timer); timer = setTimeout(expire, OFFICE_DEADLINE_MS); }
       const job: Job = {
         socket, prefix, controller, timer, running: false,
       };
@@ -273,7 +282,8 @@ function receive(socket: Socket, signal: AbortSignal, prefix: Buffer): Promise<B
         if (health) {
           if (!exactBytes(header, 0, "HCH1") || length !== 0) return fail();
         } else {
-          if (!exactBytes(header, 0, "HCP1") || length < 1 || length > INPUT_LIMIT) return fail();
+          const office = officeKindFromMagic(prefix);
+          if ((!exactBytes(header, 0, "HCP1") && !office) || length < 1 || length > (office ? OFFICE_INPUT_LIMIT : INPUT_LIMIT)) return fail();
         }
         data = Buffer.alloc(length);
       }

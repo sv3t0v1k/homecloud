@@ -15,6 +15,9 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#ifdef OFFICE_DECODER
+#include <sys/resource.h>
+#endif
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -220,8 +223,24 @@ static int job_fd(const char *path) {
 
 int main(int argc, char **argv) {
     int check = argc == 2 && strcmp(argv[1], "--check") == 0;
+#ifdef OFFICE_DECODER
+    require(check || (argc >= 3 &&
+        (strcmp(argv[2], "/usr/bin/python3") == 0 ||
+         strcmp(argv[2], "/usr/lib/libreoffice/program/soffice.bin") == 0 ||
+         strcmp(argv[2], "/usr/bin/pdfinfo") == 0 ||
+         strcmp(argv[2], "/usr/bin/pdftoppm") == 0)));
+    /* The cgroup and parent deadline are independent of these per-process
+     * hard limits. No oversized intermediate or crash dump can fill scratch. */
+    const struct rlimit filesize = { 8 * 1024 * 1024, 8 * 1024 * 1024 };
+    const struct rlimit cpu = { 22, 22 };
+    const struct rlimit core = { 0, 0 };
+    require(setrlimit(RLIMIT_FSIZE, &filesize) == 0);
+    require(setrlimit(RLIMIT_CPU, &cpu) == 0);
+    require(setrlimit(RLIMIT_CORE, &core) == 0);
+#else
     require(check || (argc >= 3 &&
         (strcmp(argv[2], "/usr/bin/ffmpeg") == 0 || strcmp(argv[2], "/usr/bin/ffprobe") == 0)));
+#endif
     assert_unprivileged();
     int abi = (int)syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     require(abi >= 3);
@@ -237,6 +256,11 @@ int main(int argc, char **argv) {
                 LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE,
             .parent_fd = directory,
         };
+#ifdef OFFICE_DECODER
+        /* The archive validator and raster consumers may not change inputs. */
+        if (strcmp(argv[2], "/usr/lib/libreoffice/program/soffice.bin") != 0)
+            job.allowed_access = read;
+#endif
         require(syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &job, 0) == 0);
         require(fchdir(directory) == 0 && close(directory) == 0);
         allow_path(ruleset, argv[2], LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE, 0);
@@ -251,6 +275,17 @@ int main(int argc, char **argv) {
         allow_path(ruleset, "/dev/urandom", LANDLOCK_ACCESS_FS_READ_FILE, 0);
         /* glibc cache is public; musl needs no /etc access. */
         allow_path(ruleset, "/etc/ld.so.cache", LANDLOCK_ACCESS_FS_READ_FILE, 1);
+#ifdef OFFICE_DECODER
+        /* No office executable or additional readable resource enters the
+         * pre-existing FFmpeg Landlock profile. All file writes remain in the
+         * unique job directory and /dev/null, not the shared IPC directory. */
+        const char *resources[] = { "/usr/share/fonts", "/usr/share/fontconfig",
+            "/etc/fonts", "/var/cache/fontconfig", "/usr/share/libreoffice",
+            "/usr/share/icu", "/usr/share/locale", "/usr/share/zoneinfo" };
+        for (size_t i = 0; i < sizeof(resources) / sizeof(resources[0]); i++)
+            allow_path(ruleset, resources[i], read, 1);
+        allow_path(ruleset, "/app/docker/office-package.py", LANDLOCK_ACCESS_FS_READ_FILE, 0);
+#endif
     }
     require(syscall(SYS_landlock_restrict_self, ruleset, 0) == 0);
     require(close(ruleset) == 0);
@@ -263,7 +298,16 @@ int main(int argc, char **argv) {
     char home[PATH_MAX + 6], temporary[PATH_MAX + 8];
     require(snprintf(home, sizeof(home), "HOME=%s", argv[1]) > 0);
     require(snprintf(temporary, sizeof(temporary), "TMPDIR=%s", argv[1]) > 0);
+#ifdef OFFICE_DECODER
+    char config[PATH_MAX + 20], cache[PATH_MAX + 20];
+    require(snprintf(config, sizeof(config), "XDG_CONFIG_HOME=%s", argv[1]) > 0);
+    require(snprintf(cache, sizeof(cache), "XDG_CACHE_HOME=%s", argv[1]) > 0);
+    char *environment[] = { "PATH=/usr/bin:/bin", "LANG=C.UTF-8", home, temporary,
+        config, cache, "SAL_USE_VCLPLUGIN=svp", "OMP_NUM_THREADS=1", "MAX_CONCURRENCY=1",
+        "SAL_DISABLE_OPENCL=1", "SC_NO_THREADED_CALCULATION=1", NULL };
+#else
     char *environment[] = { "PATH=/usr/bin:/bin", "LANG=C", home, temporary, NULL };
+#endif
     execve(argv[2], &argv[2], environment);
     refuse();
 }

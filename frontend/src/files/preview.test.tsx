@@ -15,10 +15,12 @@ import { getFilePreview, previewImageBlob, previewVideoBlob } from './preview'
 
 const pdfRuntimeMock = vi.hoisted(() => ({
   create: vi.fn(),
+  buffered: vi.fn(),
 }))
 
 vi.mock('./pdfRuntime', () => ({
   createPdfDocument: pdfRuntimeMock.create,
+  createBufferedPdfDocument: pdfRuntimeMock.buffered,
 }))
 
 describe('file preview API', () => {
@@ -113,6 +115,10 @@ describe('PreviewModal', () => {
           }),
         }
       },
+    )
+
+    pdfRuntimeMock.buffered.mockReset().mockImplementation(
+      (data: Uint8Array, signal: AbortSignal) => pdfRuntimeMock.create(data, signal),
     )
 
     // Конструктор URL должен остаться рабочим: nativeDownloadUrl создаёт new URL().
@@ -930,6 +936,21 @@ describe('PreviewModal', () => {
     expect(await screen.findByText('solo')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Следующий файл' })).not.toBeInTheDocument()
     expect(screen.queryByText(/из \d+/)).not.toBeInTheDocument()
+  })
+
+  it('opens the read-only Office derivative in the PDF viewer and never retrieves the original', async () => {
+    const urls: string[] = []
+    const bytes = new TextEncoder().encode('%PDF-1.4\n%%EOF\n').buffer
+    apiClient.defaults.adapter = async config => {
+      urls.push(config.url ?? '')
+      return { config, data: bytes, headers: { 'content-type': 'application/pdf', 'content-length': String(bytes.byteLength) }, status: 200, statusText: 'OK' }
+    }
+    render(<PreviewModal file={file(94, 'office.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')} onClose={() => undefined} />)
+    expect(await screen.findByText('Office · только чтение')).toBeInTheDocument()
+    expect(await screen.findByRole('img', { name: 'Страница PDF 1' })).toBeInTheDocument()
+    expect(pdfRuntimeMock.buffered).toHaveBeenCalledOnce()
+    expect(urls).toEqual(['/previews/94/office'])
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeEnabled()
   })
 
   it('renders an original PDF larger than the old Blob limit', async () => {

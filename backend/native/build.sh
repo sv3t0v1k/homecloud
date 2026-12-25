@@ -8,3 +8,4 @@ cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -I"${NODE_INCLUDE_DIR:-/usr/
 cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -I"${NODE_INCLUDE_DIR:-/usr/local/include/node}" native/nfs-append.c -o native/nfs-append.node
 # Each untrusted decoder installs its own irreversible filesystem/process policy.
 cc -std=c11 -O2 -Wall -Wextra -Werror native/preview-decoder.c -o native/preview-decoder
+cc -std=c11 -O2 -Wall -Wextra -Werror -DOFFICE_DECODER native/preview-decoder.c -o native/office-decoder

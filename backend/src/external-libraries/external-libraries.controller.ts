@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  UnauthorizedException,
   NotFoundException,
   Optional,
   HttpCode,
@@ -29,6 +30,7 @@ import { once } from "node:events";
 import { NFS_READ_LIMIT } from "./nfs/nfs-worker-core";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
+import { captureLibraryOffice, officePreviews, recheckLibraryOffice } from "../previews/office-preview";
 import {
   ExternalLibraryGuestService,
   externalGuestToken,
@@ -198,6 +200,32 @@ export class ExternalLibraryDownloadsController {
     private readonly tickets: LibraryDownloadTickets,
     private readonly config: ConfigService,
   ) {}
+
+  @Get(":id/:file/office")
+  @UseGuards(JwtGuard)
+  @Header("Cache-Control", "private, no-store")
+  @Header("Vary", "Authorization")
+  @Header("X-Content-Type-Options", "nosniff")
+  async office(@Req() req: AccountRequest, @Res() res: Response, @Param("id") id: string,
+    @Param("file") file: string, @Query("favoriteVersion") version?: unknown) {
+    if (!req.user.authFamilyId) throw new UnauthorizedException("Office preview requires an active login");
+    if (version !== undefined && (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version)))
+      throw new BadRequestException("Invalid favorite version");
+    const favoriteVersion = typeof version === "string" ? version : undefined;
+    const controller = new AbortController();
+    const close = () => controller.abort();
+    res.once("close", close);
+    if (res.destroyed) close();
+    const open = () => this.libraries.openDownload(req.user, id, file, favoriteVersion);
+    const scope = ["library", req.user.userId, id, file, favoriteVersion ?? null];
+    try {
+      const pdf = await officePreviews.get(signal => captureLibraryOffice(open, scope, signal),
+        (source, signal) => recheckLibraryOffice(source, open, scope, signal), controller.signal);
+      if (!controller.signal.aborted && !res.destroyed) res.set({ "Content-Type": "application/pdf", "Content-Length": String(pdf.length),
+        "Content-Security-Policy": "sandbox; default-src 'none'", "Content-Disposition": "inline" }).send(pdf);
+    } catch (error) { if (!controller.signal.aborted) throw error; }
+    finally { res.off("close", close); }
+  }
 
   @Post(":id/:file/prepare")
   @UseGuards(JwtGuard)
