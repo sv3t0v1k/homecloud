@@ -8,6 +8,8 @@ import type { Request } from "express";
 import { DataSource } from "typeorm";
 import type { UserInfo } from "../../auth/jwt.strategy";
 import { externalLibraryId } from "../library-navigation";
+import { assertNfsActor } from "../nfs/nfs-library-adapter";
+import { NFS_APPEND_OPERATIONS_TABLE as TABLE } from "./nfs-append-schema";
 import { libraryPathKey } from "../library-store";
 import { createNfsAppendAdmission } from "./nfs-append-admission";
 import { isAppendOwnerId } from "./nfs-append-owner";
@@ -23,6 +25,7 @@ import {
   reservationInput,
   uploadBody,
   uploadView,
+  outstandingView,
 } from "./nfs-append-upload-api";
 
 // Must be supplied by the integrated v3 reader; no default registry,
@@ -39,6 +42,13 @@ export interface NfsAppendUploadTarget {
     id: string,
     key: string,
   ): Promise<NfsAppendSource>;
+  knownAppendName(
+    actor: UserInfo,
+    id: string,
+    key: string,
+    p: NfsAppendSource,
+    name: string,
+  ): Promise<boolean>;
   // C2: live approved writer generation, checked before a new reservation.
   assertAppendWriterReady(
     actor: UserInfo,
@@ -103,6 +113,42 @@ export class NfsAppendUploadService {
       ref: { operationId: operation ?? "", ownerId: owner },
     };
   }
+  async outstanding(actor: UserInfo, id: string, folder: string) {
+    try {
+      // Metadata-only authority deliberately does not require the reader
+      // mount or current ACL. Caller can see only their own exact source's
+      // operation IDs/revisions/states, never names, hash, claim or paths.
+      const { p, owner } = await this.context(
+        actor,
+        id,
+        folder,
+        undefined,
+        true,
+      );
+      return await this.db.transaction("REPEATABLE READ", async (manager) => {
+        await assertNfsActor(manager, actor);
+        const library = await manager.query(
+          "SELECT source_identity FROM external_libraries WHERE id=$1::uuid FOR SHARE",
+          [id],
+        );
+        if (library.length !== 1 || library[0].source_identity !== p.identity)
+          throw new NotFoundException();
+        const rows = await manager.query<Record<string, unknown>[]>(
+          `SELECT operation_id::text AS "operationId",revision::text,phase,claim IS NOT NULL AS active,
+           stage_allowed AS "stageAllowed",hold_reason AS "holdReason",recovery,
+           conflict_final_handle_sha256 IS NOT NULL AS "foreignProof",conflict_discard_approved AS "conflictDiscardApproved"
+           FROM ${TABLE} WHERE owner_id=$1::integer AND source_identity=$2 AND phase NOT IN ('done','cancelled')
+           ORDER BY created_at,operation_id LIMIT 101`,
+          [owner, p.identity],
+        );
+        if (rows.length > 100)
+          throw Error("Outstanding operation bound exceeded");
+        return rows.map(outstandingView);
+      });
+    } catch (e) {
+      appendError(e);
+    }
+  }
   async reserve(actor: UserInfo, id: string, folder: string, input: unknown) {
     try {
       const { p, repo, owner } = await this.context(actor, id, folder);
@@ -112,8 +158,22 @@ export class NfsAppendUploadService {
           operationId: value.operationId,
           ownerId: owner,
         }))
-      )
+      ) {
+        if (
+          await this.target.knownAppendName(
+            actor,
+            id,
+            folder,
+            p,
+            value.finalName,
+          )
+        )
+          throw new ConflictException({
+            code: "NFS_APPEND_NAME_EXISTS",
+            message: "A visible indexed entry already uses this name",
+          });
         await this.target.assertAppendWriterReady(actor, p, value.operationId);
+      }
       const result = await repo.reserve(p, owner, value);
       const verified = await this.context(actor, id, folder, value.operationId);
       if (verified.p.identity !== p.identity) throw new NotFoundException();
@@ -173,22 +233,43 @@ export class NfsAppendUploadService {
     folder: string,
     operation: string,
     revisionInput: unknown,
+    kind: "empty" | "discard-conflict" = "empty",
   ) {
     try {
       const revision = appendRevision(revisionInput),
-        { p, repo, ref, authorizeCancel } = await this.context(
+        { p, repo, ref, service, authorizeCancel } = await this.context(
           actor,
           id,
           folder,
           operation,
           true,
         );
-      const row = expectCurrent(await repo.load(p, ref));
-      // Idempotent receipt on an already-confirmed immutable tombstone;
-      // never DELETE the reservation or dispatch a worker.
-      if (row.phase === "cancelled") return uploadView(row);
+      const row = expectCurrent(await repo.load(p, ref)),
+        state = uploadView(row).state;
+      if (row.phase === "cancelled") {
+        if ((kind === "discard-conflict") !== row.conflictDiscardApproved)
+          throw new ConflictException("Different terminal cancellation");
+        return uploadView(row);
+      }
       expectCurrent(row, revision);
-      if (uploadView(row).state !== "ready")
+      if (kind === "discard-conflict") {
+        if (state !== "discard-conflict" && state !== "discard-waiting")
+          throw new ConflictException("No verified conflict discard");
+        const result =
+          state === "discard-waiting"
+            ? await this.collectExact(service, repo, p, ref, revision)
+            : await service.discardConflict(p, ref, revision, authorizeCancel);
+        const confirmed = await this.context(
+          actor,
+          id,
+          folder,
+          operation,
+          true,
+        );
+        if (confirmed.p.identity !== p.identity) throw new NotFoundException();
+        return uploadView(result);
+      }
+      if (state !== "ready")
         throw new ConflictException(
           "Only a verified empty reservation can be cancelled",
         );

@@ -33,6 +33,15 @@ export class NfsAppendUploadController {
   ) {
     return this.uploads.reserve(req.user, id, folder, input);
   }
+  @Get()
+  @Header("Cache-Control", "private, no-store")
+  outstanding(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("folder") folder: string,
+  ) {
+    return this.uploads.outstanding(req.user, id, folder);
+  }
   @Get(":operation")
   @Header("Cache-Control", "private, no-store")
   status(
@@ -65,18 +74,24 @@ export class NfsAppendUploadController {
     @Param("operation") operation: string,
     @Body() input: unknown,
   ) {
-    const body = input as { revision?: unknown } | null;
+    const body = input as { revision?: unknown; kind?: unknown } | null;
+    const valid =
+      body &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      Object.hasOwn(body, "revision");
+    const discard =
+      valid &&
+      Object.keys(body).length === 2 &&
+      body.kind === "discard-conflict";
+    const empty = valid && Object.keys(body).length === 1;
     return this.uploads.cancel(
       req.user,
       id,
       folder,
       operation,
-      body &&
-        typeof body === "object" &&
-        !Array.isArray(body) &&
-        Object.keys(body).length === 1
-        ? body.revision
-        : undefined,
+      discard || empty ? body.revision : undefined,
+      discard ? "discard-conflict" : "empty",
     );
   }
   @Post(":operation/advance")

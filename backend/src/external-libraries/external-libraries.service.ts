@@ -304,6 +304,16 @@ export class ExternalLibrariesService {
     if (!this.appendCatalogue) throw new NotFoundException();
     return this.appendCatalogue.cancellationTarget(actor, id, key);
   }
+  async knownAppendName(
+    actor: UserInfo,
+    id: string,
+    key: string,
+    p: NfsAppendSource,
+    name: string,
+  ) {
+    if (!this.appendCatalogue) throw new NotFoundException();
+    return this.appendCatalogue.knownExisting(actor, id, key, p, name);
+  }
   async assertAppendWriterReady(
     actor: UserInfo,
     p: NfsAppendSource,

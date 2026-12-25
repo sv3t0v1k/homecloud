@@ -46,6 +46,8 @@ function row(patch: Partial<AppendOperation> = {}): AppendOperation {
     linkAllowed: false,
     holdReason: null,
     recovery: null,
+    conflictFinalHandleSha256: null,
+    conflictDiscardApproved: false,
     ...patch,
   };
 }
@@ -133,6 +135,38 @@ describe("owner-only NFS append API boundary", () => {
         }),
       ).state,
     ).toBe("verify-publish");
+  });
+  it("conflict disposition requires positive proof and explicit approval; after approved loss never returns generic retry/LINK", () => {
+    const positive = {
+      phase: "publishing" as const,
+      stageAllowed: false,
+      holdReason: "conflict" as const,
+      recovery: "conflict-keep-stage" as const,
+      conflictFinalHandleSha256: "7".repeat(64),
+    };
+    expect(uploadView(row(positive)).state).toBe("discard-conflict");
+    const approved = {
+      ...positive,
+      conflictDiscardApproved: true,
+      holdReason: "uncertain" as const,
+      recovery: null,
+    };
+    expect(uploadView(row(approved)).state).toBe("discard-conflict");
+    const claim = {
+      ...r,
+      claimId: randomUUID(),
+      generationId: randomUUID(),
+      action: "discard-conflict" as const,
+      revision: "1",
+      intentDigest: "8".repeat(64),
+    };
+    expect(uploadView(row({ ...approved, claim })).state).toBe(
+      "discard-waiting",
+    );
+    expect(
+      uploadView(row({ ...approved, phase: "cancelled", holdReason: null }))
+        .state,
+    ).toBe("cancelled-conflict");
   });
   it("rejects forged fields, noncanonical UUID or over-limit size before reserve", () => {
     const x = {

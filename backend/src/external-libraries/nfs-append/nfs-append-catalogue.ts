@@ -126,6 +126,55 @@ export class NfsAppendCatalogue {
   // Cancellation is metadata-only, requires fresh owner auth but deliberately
   // not remote mount or write ACL. Never reveal any catalogue data or let
   // this weaker target resolution authorize CREATE/LINK/read status.
+  // Positive-only cache conflict check. A missing/stale/hidden entry is
+  // never treated as proof of absence on the NAS; native LINK EEXIST wins.
+  async knownExisting(
+    actor: UserInfo,
+    id: string,
+    key: string,
+    p: NfsAppendSource,
+    name: string,
+  ): Promise<boolean> {
+    const { binding, profile } = await this.target(actor, id, key);
+    if (profile.identity !== p.identity) denied();
+    return this.db.transaction(async (manager) => {
+      const cut = await this.recheck(manager, actor, binding),
+        path = [...binding.path, name];
+      const rows = await manager.query<
+        {
+          node_path: string[];
+          parent_key: string;
+          kind: "file" | "folder";
+          identity: string;
+        }[]
+      >(
+        "SELECT node_path,encode(parent_key,'hex') AS parent_key,kind,identity FROM external_library_nodes WHERE library_id=$1::uuid AND generation=$2::uuid AND path_key=decode($3,'hex')",
+        [id, binding.library.generation, libraryPathKey(path)],
+      );
+      if (rows.length !== 1) return false;
+      const e = rows[0];
+      // A child folder has its own inherited/explicit read ACL. Parent
+      // write permission does not entitle the actor to learn its name.
+      // Keep this test inside the same current locked catalogue snapshot.
+      if (e.kind === "folder") {
+        const access = await readLibraryAccess(manager, id);
+        if (!access?.canRead(libraryPathKey(path), String(actor.userId)))
+          return false;
+      }
+      return (
+        samePath(e.node_path, path) &&
+        e.parent_key === key &&
+        this.registry.visibleNode(
+          p.identity,
+          path,
+          e.identity,
+          [...binding.ancestors, binding.identity],
+          e.kind,
+          cut,
+        )
+      );
+    });
+  }
   async cancellationTarget(
     actor: UserInfo,
     id: string,

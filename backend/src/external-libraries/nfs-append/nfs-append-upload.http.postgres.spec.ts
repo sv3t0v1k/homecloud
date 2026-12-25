@@ -23,6 +23,11 @@ import {
 } from "./nfs-append-upload.service";
 import { NfsAppendWriteService } from "./nfs-append-write-service";
 import { AppendOperationRepository } from "./nfs-append-operations";
+import {
+  reserveAppend,
+  prepareAppend,
+  createAppendPublishIntent,
+} from "./nfs-append-intent";
 import { createNfsAppendAdmission } from "./nfs-append-admission";
 import * as generationRegistry from "./nfs-append-generation-registry";
 import type { UserInfo } from "../../auth/jwt.strategy";
@@ -62,7 +67,8 @@ pg("unregistered append HTTP controller on isolated PG", () => {
   let resolution = 0,
     refreshes = 0,
     readiness = 0,
-    readyAllowed = true;
+    readyAllowed = true,
+    nameExists = false;
   beforeAll(async () => {
     if (
       !/^\/tmp\/hc110-nfs-append-ops-pg\.[A-Za-z0-9]+\/socket$/.test(
@@ -116,6 +122,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
               await db.transaction((manager) => assertNfsActor(manager, actor));
               return p;
             },
+            knownAppendName: async () => nameExists,
             assertAppendWriterReady: async () => {
               readiness++;
               if (!readyAllowed) throw new ServiceUnavailableException();
@@ -152,6 +159,7 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     refreshes = 0;
     readiness = 0;
     readyAllowed = true;
+    nameExists = false;
     await db.query(
       `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
     );
@@ -356,5 +364,168 @@ pg("unregistered append HTTP controller on isolated PG", () => {
     expect(h.body.state).toBe("inspect");
     expect((await repo.load(p, ref))?.claim).toBeNull();
     expect((await repo.load(p, ref))?.stageAllowed).toBe(false);
+  });
+  it("owner+exact signed target outstanding list works after ACL withdrawal, exposes only bounded metadata, never another owner's row", async () => {
+    const first = await reserve(),
+      second = await reserve(),
+      foreign = make();
+    await http()
+      .post(route)
+      .set("Authorization", "Bearer fixture-two")
+      .send(foreign)
+      .expect(200);
+    await http().get(route).expect(401);
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
+    const found = await http()
+      .get(route)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(200);
+    expect(found.headers["cache-control"]).toContain("no-store");
+    expect(found.body).toEqual(
+      expect.arrayContaining([
+        { operationId: first.o.operationId, revision: "0", state: "ready" },
+        { operationId: second.o.operationId, revision: "0", state: "ready" },
+      ]),
+    );
+    expect(found.body).toHaveLength(2);
+    expect(JSON.stringify(found.body)).not.toContain(first.o.sha256);
+    expect(JSON.stringify(found.body)).not.toContain(first.o.finalName);
+    await http()
+      .get(route.replace(folder, "a".repeat(64)))
+      .set("Authorization", "Bearer fixture-one")
+      .expect(404);
+    await http()
+      .get(first.url)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(404);
+    await http()
+      .post(first.url + "/cancel")
+      .set("Authorization", "Bearer fixture-one")
+      .send({ revision: "0" })
+      .expect(200);
+    const remaining = await http()
+      .get(route)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(200);
+    expect(remaining.body).toEqual([
+      { operationId: second.o.operationId, revision: "0", state: "ready" },
+    ]);
+    await db.query('UPDATE users SET "sessionVersion"=2 WHERE id=1');
+    await http()
+      .get(route)
+      .set("Authorization", "Bearer fixture-one")
+      .expect(404);
+  });
+  it("known positive name conflict refuses before writer readiness and reservation; exact prior ID remains idempotent", async () => {
+    nameExists = true;
+    const x = make();
+    const response = await http()
+      .post(route)
+      .set("Authorization", "Bearer fixture-one")
+      .send(x)
+      .expect(409);
+    expect(response.body.code).toBe("NFS_APPEND_NAME_EXISTS");
+    expect(readiness).toBe(0);
+    expect(
+      await db.query("SELECT operation_id FROM nfs_append_operations"),
+    ).toEqual([]);
+    nameExists = false;
+    await reserve(x);
+    nameExists = true;
+    const retry = await http()
+      .post(route)
+      .set("Authorization", "Bearer fixture-one")
+      .send(x)
+      .expect(200);
+    expect(retry.body.state).toBe("ready");
+    expect(readiness).toBe(1);
+  });
+  it("positive conflict requires explicit discard kind and exact owner/revision; generic advance never discards", async () => {
+    const x = make(),
+      r = reserveAppend(p, { ...x, ownerId: "1" }),
+      prepared = prepareAppend(p, r, {
+        kind: "file",
+        nlink: 1,
+        handleSha256: "6".repeat(64),
+        size: r.size,
+        sha256: r.sha256,
+      });
+    const admission = { authorizationId: randomUUID(), accessRevision: "0" },
+      intent = createAppendPublishIntent(p, prepared, admission);
+    await db.query(
+      `INSERT INTO nfs_append_operations(operation_id,owner_id,source_identity,stage_name,reservation,prepared,intent,admission,phase,stage_allowed,hold_reason,recovery,conflict_final_handle_sha256) VALUES($1,1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,'publishing',false,'conflict','conflict-keep-stage',$8)`,
+      [
+        x.operationId,
+        p.identity,
+        r.stageName,
+        JSON.stringify(r),
+        JSON.stringify(prepared),
+        JSON.stringify(intent),
+        JSON.stringify({ ...admission, generationId: randomUUID() }),
+        "7".repeat(64),
+      ],
+    );
+    const repo = new AppendOperationRepository(db);
+    const discard = jest
+      .spyOn(NfsAppendWriteService.prototype, "discardConflict")
+      .mockImplementation(async (profile, ref, revision) => {
+        expect(ref).toEqual({ operationId: x.operationId, ownerId: "1" });
+        expect(revision).toBe("0");
+        return {
+          ...(await repo.load(profile, ref))!,
+          phase: "cancelled",
+          revision: "2",
+          holdReason: null,
+          recovery: null,
+          conflictDiscardApproved: true,
+        };
+      });
+    const url = route + "/" + x.operationId;
+    expect(
+      (
+        await http()
+          .get(route)
+          .set("Authorization", "Bearer fixture-one")
+          .expect(200)
+      ).body,
+    ).toEqual([
+      { operationId: x.operationId, revision: "0", state: "discard-conflict" },
+    ]);
+    expect(
+      (
+        await http()
+          .post(url + "/advance")
+          .set("Authorization", "Bearer fixture-one")
+          .send({ revision: "0" })
+          .expect(200)
+      ).body.state,
+    ).toBe("discard-conflict");
+    const cancel = (owner: string, body: object) =>
+      http()
+        .post(url + "/cancel")
+        .set("Authorization", "Bearer fixture-" + owner)
+        .send(body);
+    await cancel("one", { revision: "0" }).expect(409);
+    await cancel("one", {
+      revision: "0",
+      kind: "discard-conflict",
+      foreignHandleSha256: "8".repeat(64),
+    }).expect(400);
+    await cancel("two", { revision: "0", kind: "discard-conflict" }).expect(
+      404,
+    );
+    await cancel("one", { revision: "2", kind: "discard-conflict" }).expect(
+      409,
+    );
+    expect(discard).not.toHaveBeenCalled();
+    await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
+    expect(
+      (
+        await cancel("one", { revision: "0", kind: "discard-conflict" }).expect(
+          200,
+        )
+      ).body.state,
+    ).toBe("cancelled-conflict");
+    expect(discard).toHaveBeenCalledTimes(1);
   });
 });

@@ -174,6 +174,57 @@ pg(
       );
       await expect(cat.resolve(actor, library, folder)).rejects.toThrow();
     });
+    it("positive visible indexed same name only: no absence assumption or disclosure of hidden pending", async () => {
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "report.txt"),
+      ).toBe(true);
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "unknown.txt"),
+      ).toBe(false);
+      const pending = await reader
+          .client()
+          .inspect(["inbox", "pending.txt"], "file"),
+        path = ["inbox", "pending.txt"];
+      await db.query(
+        "INSERT INTO external_library_nodes VALUES($1,$2,decode($3,'hex'),decode($4,'hex'),$5,'file',$6,5)",
+        [library, generation, target, folder, path, pending.identity],
+      );
+      await done(sha("pending"), "1", "prepared");
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "pending.txt"),
+      ).toBe(false);
+      await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
+      await expect(
+        cat.knownExisting(actor, library, folder, p, "report.txt"),
+      ).rejects.toThrow();
+    });
+    it("known-name precheck cannot distinguish an unreadable child folder from an absent name", async () => {
+      const path = ["inbox", "private"],
+        key = libraryPathKey(path);
+      const childIdentity = nfsAppendDirectoryIdentity(p, sha("private"));
+      await db.query(
+        "INSERT INTO external_library_nodes VALUES($1,$2,decode($3,'hex'),decode($4,'hex'),$5,'folder',$6,NULL)",
+        [library, generation, key, folder, path, childIdentity],
+      );
+      await db.query(
+        "INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode) VALUES($1,decode($2,'hex'),$3,'closed')",
+        [library, key, childIdentity],
+      );
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "private"),
+      ).toBe(false);
+      await db.query(
+        "UPDATE external_library_acl SET read_mode='all' WHERE path_key=decode($1,'hex')",
+        [key],
+      );
+      await db.query(
+        "UPDATE external_libraries SET revision=revision+1 WHERE id=$1",
+        [library],
+      );
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "private"),
+      ).toBe(true);
+    });
     it("copies existing generation unchanged and adds exactly the freshly proven durable done FH; repeated attempt idempotent", async () => {
       const operation = await done(),
         before = await rows();

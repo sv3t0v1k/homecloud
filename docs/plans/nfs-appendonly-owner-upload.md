@@ -106,3 +106,82 @@ retry forbidden) и /advance (малый metadata body, 375s). Клиентск�
 предел 370s на запрос. Stage может занимать до 300s + короткие
 проверки целевой папки и SQL. Интеграционный synthetic Linux proof должен
 проверить лимит/отказы через фактический HTTP ingress, а также recovery.
+
+## D4 — восстановление по журналу владельца, явный конфликт (B4)
+
+База полного local integration: `54de794fd1d4893c982b13127e717eb99bcfc24e`,
+tree `c5576ba1bb4adbc9c4d4894cddd498d774518346`.
+GET точного base route возвращает до 100 незавершённых операций **только**
+текущего аутентифицированного владельца exact зарегистрированного v3
+source/target: `[{operationId,revision,state}]`. Никаких имён, хешей,
+FH, claims, токенов, иных пользователей/источников. Короткая транзакция
+fresh session + точная source association; не читает NAS. Доступен для
+собственных операций даже при отозванном upload ACL/недоступном mount.
+Вся raw запись/обычный status по-прежнему проверяют свежие права и reader.
+При отсутствующем source registry нужен оператор. Переполнение списка
+закрывается, не считается пустым. Терминальные строки не входят в список.
+
+UI перед новой записью требует успешное чтение owner-журнала. После
+перезапуска вкладки/браузера список восстанавливается с сервера, даже если
+sessionStorage потерян. Операция выбирается явно; повторная отправка только
+того же operationId с точным исходным файлом; отдельную новую загрузку
+пользователь выбирает осознанно после просмотра списка (не глобальная
+очередь). Переживающий браузер указатель хранит **только** owner и opaque
+library/folder key; «Проверить загрузки NFS» в «Мои файлы» доступно даже
+если библиотека исчезла из нормального списка. Не хранить имя/размер/хеш/
+байты файла или credentials. Другой owner не получает список/указатели.
+При положительном empty state можно явно отменить exact revision даже
+при недоступности подробностей. При неизвестном статусе никакого raw retry.
+
+Новая резервация дополнительно предварительно проверяет только положительный
+видимый индексный конфликт exact path/source/target/ACL
+(`NFS_APPEND_NAME_EXISTS`, 409), до writer readiness и durable reserve.
+Не доказательство отсутствия: stale index и гонка остаются; native LINK
+без замены/EEXIST окончательны. Скрытый pending FH не раскрывается этой
+проверкой. Existing exact operation повторно не запрещается предчеком.
+
+Подтверждённое B4 состояние `discard-conflict` даёт отдельную явную кнопку
+«Удалить только свою временную копию». POST /:operation/cancel со строго
+`{revision,kind:"discard-conflict"}`, без FH или имени от клиента.
+При `discard-waiting` тот же запрос только собирает exact reap evidence;
+следующая явная попытка использует сохранённый B4 intent. Generic advance
+никогда не удаляет временный файл. Конфликтная терминальная отмена
+`cancelled-conflict` отличается от пустой `cancelled`; существующий
+пользовательский final не удаляется/не перезаписывается.
+
+D4 совместная local qualification: **231/231 backend**, 19 suites,
+**45/45 frontend**, 6 suites; production builds, targeted ESLint PASS.
+Реальные isolated PostgreSQL/Unix sockets + synthetic reader/child, HTTP
+fixture. Проверены browser storage reset, независимое добавление в другой
+вкладке, lookup после ACL withdrawal, owner/folder separation, явное
+разрешение конфликта и отказ положительного имени до резервации. Никаких
+реальных NAS/VM/TEST/PROD/GitHub действий. AppModule не активирован.
+
+## D4 actual Chromium + narrow review correction
+
+Exact D4 `a82632764e69cd38189688d99ff1aaebedd826fa` frontend dist:
+Chromium 153.0.8010.12, dedicated browser context and temporary mock HTTP
+on 127.0.0.1 only. A real tab closed; sessionStorage operation pointer
+absent in new tab; owner journal returned original UUID, explicit select
+did not issue mutation. Another tab saw that same outstanding operation,
+only explicit independent upload created distinct UUID. With library
+hidden and ordinary status 404, recovery shelf (opaque target only)
+listed own pending row, recovery dialogue offered no new/raw upload;
+explicit empty cancel marked original cancelled, second remained done.
+Exactly 2 reserve, 2 raw body, 2 advance, 1 cancel. No live service.
+
+Local evidence SHA256:
+- script a31d3f4743684a2913865bccee4b6eba265f7d2ea70bd214c7360c89fb9cb639
+- log a17e5d0dab7aa4f310692af0cb73edd7f019cc7cdbe6d0325189ce672259d3be
+- dist/index.html ea18580cbe5151f5772ea272acbe45eb3d61804c51e4a83f38f540057a81549c
+- reopened screenshot 610689f3c4bf6f8517449e7670cdde9ce13bc2ad76ea15e6f325c49b16ee847c
+- offline screenshot e72c31a72fa44a4acdcb0b09dbe437945d6f16ec1688f2f05d2f9cfdd48bdd33
+
+Review found and reproduced a visibility flaw in positive-only indexed
+name precheck: a writable parent with an unreadable child folder returned
+true before reserve (RED actual isolated PG). Corrected by checking the
+child's effective read ACL in the same locked current catalogue snapshot,
+in addition to existing pending/FH visibility; unreadable child and absent
+name now produce the same result. Readable child remains positive; native
+EEXIST authoritative. 6/6 catalogue tests GREEN, backend build/ESLint PASS.
+No frontend change from the Chromium-qualified exact D4.
