@@ -1840,6 +1840,124 @@ def _ext_parse_append_profile(raw):
     return {source["key"]:source}
 
 
+
+# Administrative NAS enrollment contract. A web request is untrusted;
+# the root-owned operator policy is checked independently by the host.
+# This layer only parses data; it never creates, mounts or probes a path.
+NAS_ENROLLMENT_FORMAT = "homecloud-nas-enrollment-v1"
+_NAS_ENROLLMENT_MAX = 4096
+_NAS_ENROLLMENT_BOOKEND = re.compile(
+    r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+)
+_NAS_ENROLLMENT_PROBE_FIELDS = {
+    "format", "action", "requestId", "mode", "sourceKey",
+    "server", "exportPath", "markerSha256",
+}
+_NAS_ENROLLMENT_APPEND_FIELDS = {
+    "uploadDirectory", "serverDurability", "exportIsolation",
+}
+_NAS_ENROLLMENT_RECEIPT_FIELDS = {
+    "format", "action", "requestId", "receiptSha256",
+}
+
+
+def _nas_enrollment_object(raw):
+    if type(raw) is not bytes or not 1 <= len(raw) <= _NAS_ENROLLMENT_MAX:
+        raise ValueError("Invalid NAS enrollment payload size")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_ext_json_object)
+    except (UnicodeError, RecursionError, ValueError):
+        raise ValueError("Invalid NAS enrollment JSON") from None
+    if type(value) is not dict:
+        raise ValueError("Invalid NAS enrollment object")
+    return value
+
+
+def _nas_enrollment_digest(value):
+    return (type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value)
+            and value != "0" * 64)
+
+
+def _nas_enrollment_private_server(value):
+    import ipaddress
+    if type(value) is not str:
+        raise ValueError("Expected a canonical private NAS IPv4 address")
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        raise ValueError("Expected a canonical private NAS IPv4 address") from None
+    a, b = addr.packed[:2]
+    # Explicit RFC1918; ipaddress.is_private includes additional IANA ranges.
+    if str(addr) != value or not (a == 10 or (a == 172 and 16 <= b <= 31)
+                                 or (a == 192 and b == 168)):
+        raise ValueError("Expected a canonical private NAS IPv4 address")
+    return value
+
+
+def parse_nas_enrollment_policy(raw):
+    """Parse independent operator configuration (file ownership checked by caller)."""
+    value = _nas_enrollment_object(raw)
+    if (set(value) != {"version", "allowedServers"}
+            or type(value["version"]) is not int or value["version"] != 1
+            or type(value["allowedServers"]) is not list
+            or not 1 <= len(value["allowedServers"]) <= 16):
+        raise ValueError("Invalid NAS enrollment operator policy")
+    servers = [_nas_enrollment_private_server(addr) for addr in value["allowedServers"]]
+    if len(set(servers)) != len(servers):
+        raise ValueError("Duplicate NAS enrollment operator endpoint")
+    return frozenset(servers)
+
+
+def parse_nas_enrollment_request(raw):
+    """Parse one exact probe or receipt action without deriving mount arguments."""
+    value = _nas_enrollment_object(raw)
+    if (value.get("format") != NAS_ENROLLMENT_FORMAT
+            or type(value.get("requestId")) is not str
+            or not _NAS_ENROLLMENT_BOOKEND.fullmatch(value["requestId"])):
+        raise ValueError("Invalid NAS enrollment request identity")
+    action = value.get("action")
+    if action in ("activate", "cancel"):
+        if (set(value) != _NAS_ENROLLMENT_RECEIPT_FIELDS
+                or not _nas_enrollment_digest(value["receiptSha256"])):
+            raise ValueError("Expected exact NAS enrollment receipt")
+        return value
+    if action != "probe":
+        raise ValueError("Unknown NAS enrollment action")
+    mode = value.get("mode")
+    if mode not in ("read-only", "append-only"):
+        raise ValueError("Unknown NAS enrollment access mode")
+    fields = _NAS_ENROLLMENT_PROBE_FIELDS | (
+        _NAS_ENROLLMENT_APPEND_FIELDS if mode == "append-only" else set()
+    )
+    if (set(value) != fields
+            or type(value["sourceKey"]) is not str
+            or not _EXT_KEY.fullmatch(value["sourceKey"])
+            or not _ext_nfs_path(value["exportPath"])
+            or not _nas_enrollment_digest(value["markerSha256"])):
+        raise ValueError("Invalid NAS enrollment probe")
+    _nas_enrollment_private_server(value["server"])
+    if mode == "append-only":
+        if (value["serverDurability"] != "operator-confirmed-sync"
+                or value["exportIsolation"] != "operator-confirmed-no-alias"):
+            raise ValueError("Missing NFS append operator attestation")
+        _ext_append_name(value["uploadDirectory"])
+    return value
+
+
+def authorize_nas_enrollment_probe(request, allowed_servers):
+    """The host must reparse request bytes and the policy on every admission."""
+    if (type(request) is not dict or request.get("action") != "probe"
+            or type(allowed_servers) is not frozenset
+            or request.get("server") not in allowed_servers):
+        raise ValueError("NAS address is not approved by the host operator")
+    # Keep this callable safe for independent callers, not just the inbox reader.
+    parsed = parse_nas_enrollment_request(
+        json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if parsed["server"] not in allowed_servers:
+        raise ValueError("NAS address is not approved by the host operator")
+    return parsed
+
 def _ext_append_identity(raw):
     source=_ext_append_source(raw)
     payload=["nfs-append-v1"]+[source[field] for field in _EXT_APPEND_FIELDS]+[".homecloud-nfs-staging",1001,65533]
