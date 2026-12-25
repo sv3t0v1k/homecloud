@@ -121,6 +121,14 @@ class EnrollmentProfileTests(unittest.TestCase):
                      serverDurability="operator-confirmed-sync",
                      exportIsolation="operator-confirmed-no-alias")
 
+    def test_empty_mount_precheck_never_touches_network_underlay(self):
+        root = "19 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        P["nas_enrollment_empty_mounts"](probe(), root)
+        P["nas_enrollment_empty_mounts"](self.append(), root)
+        for path in ("/mnt/homecloud-external", "/mnt/homecloud-external/nas-lab/export"):
+            with self.assertRaises(ValueError):
+                P["nas_enrollment_empty_mounts"](probe(), root + f"42 19 0:54 / {path} ro - nfs4 192.168.20.25:/exports/media ro\n")
+
     def test_observed_mount_root_is_taken_from_exact_kernel_mount(self):
         root = "19 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
         where = "/mnt/homecloud-external/nas-lab/export"

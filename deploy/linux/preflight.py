@@ -2025,6 +2025,18 @@ def _nas_enrollment_observation_source(request, filesystem_root):
     return _ext_nfs_source(source)
 
 
+def nas_enrollment_empty_mounts(request, mountinfo):
+    """Before any mkdir or mount, prove the intended wrappers have local ancestry."""
+    request = _nas_probe_request(request)
+    source = _nas_enrollment_observation_source(request, "/")
+    if request["mode"] == "append-only":
+        pair = _ext_append_mount_pair(source, mountinfo)
+        if pair != {"writer": None, "reader": None}:
+            raise ValueError("NAS mount point is already occupied")
+    elif _ext_nfs_mount(_EXT_BASE/source["key"], source, mountinfo) is not None:
+        raise ValueError("NAS mount point is already occupied")
+
+
 def nas_enrollment_mount_identity(request, mountinfo):
     """Derive FSROOT and verify existing strict physical mount contracts."""
     request = _nas_probe_request(request)
