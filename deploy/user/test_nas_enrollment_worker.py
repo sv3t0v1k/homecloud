@@ -46,6 +46,30 @@ class NasInboxTests(unittest.TestCase):
         self.path.unlink(); (self.base/'outside').write_text('{}'); self.path.symlink_to(self.base/'outside')
         with self.assertRaises((OSError,w.Refusal)):w.read_nas_inbox()
 
+    def test_resume_exact_marker_publication_and_starting_unlink_prefix(self):
+        config=self.base/'config';config.mkdir(mode=0o700);(config/'maintenance').mkdir(mode=0o711)
+        verified={'format':'homecloud-nas-private-v1','phase':'verified','request':{'requestId':'9ced6fe1-852e-4e51-95a0-db4a87c9b337'},'receiptSha256':'f'*64}
+        with mock.patch.object(w,'CONFIG_PATH',config/'update-worker.json'),mock.patch.object(w,'verify_deployment_parents'),mock.patch.object(w,'verify_deployment_directory'):
+            w.nas_write_state(verified)
+            with mock.patch.object(w,'nas_finish_marker_publication',side_effect=RuntimeError('lost before publication')):
+                with self.assertRaises(RuntimeError):w.nas_begin_activation(dict(verified,pendingBeforeHex=None))
+            state=w.nas_read_state();self.assertEqual(state['phase'],'activating')
+            self.assertIn('activationIdentity',state);self.assertIn('inhibitorIdentity',state)
+            self.assertFalse(w.nas_pending_activation().exists())
+            os.link(w.nas_marker_stage(state,'activation'),w.nas_pending_activation())
+            w.nas_finish_marker_publication(state)
+            self.assertTrue(w.nas_pending_activation().exists());self.assertEqual(w.nas_pending_activation().stat().st_nlink,1)
+            inhibitor=config/'maintenance'/'maintenance.inhibit';self.assertTrue(inhibitor.exists())
+            with mock.patch.object(w,'nas_complete_inhibitor_handoff',side_effect=RuntimeError('lost before unlink')):
+                with self.assertRaises(RuntimeError):w.nas_release_inhibitor_for_start(state)
+            self.assertEqual(w.nas_read_state()['phase'],'starting');self.assertTrue(inhibitor.exists())
+            w.nas_complete_inhibitor_handoff(w.nas_read_state());self.assertFalse(inhibitor.exists())
+            self.assertTrue(w.nas_pending_activation().exists())
+            # A foreign marker at the same path must not be retired.
+            inhibitor.write_bytes(b'homecloud-maintenance-v1\n');inhibitor.chmod(0o600)
+            with self.assertRaises(w.Refusal):w.nas_complete_inhibitor_handoff(w.nas_read_state())
+            self.assertTrue(inhibitor.exists())
+
     def test_receipt_uses_stable_pid1_mount_id_not_private_service_namespace(self):
         request={'mode':'read-only','sourceKey':'nas'};auth={'local':None,'nfs':None,'append':None}
         local=[{'mountId':'71','devMajor':'0','devMinor':'9'}];host=[{'mountId':'41','devMajor':'0','devMinor':'9'}]
