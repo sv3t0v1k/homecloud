@@ -199,6 +199,25 @@ class NfsRecoveryReferenceTests(unittest.TestCase):
             with self.subTest(invalid=invalid),self.assertRaises(storage.StorageError):
                 storage.reference_blocked_mounts(invalid)
 
+    def test_kernel_nsfs_network_namespace_root_preserves_remote_fence(self):
+        local='1 0 8:1 / / rw - ext4 /dev/fixture rw\n'
+        netns1='71 1 0:4 net:[4026532994] /run/docker/netns/e50c52ceee86 rw - nsfs nsfs rw\n'
+        netns2='72 1 0:4 net:[4026532708] /run/docker/netns/89afe56aabfb rw - nsfs nsfs rw\n'
+        remote='73 1 0:54 / /mnt/nas-alias rw - nfs4 10.77.0.1:/ rw,hard\n'
+        self.assertEqual(storage.reference_blocked_mounts(local+netns1+netns2+remote),
+                         {Path('/mnt/nas-alias')})
+        for invalid in (
+                netns1.replace(' - nsfs nsfs ', ' - nfs4 10.77.0.1:/ '),
+                netns1.replace('net:[4026532994]', 'arbitrary-relative'),
+                netns1.replace('net:[4026532994]', 'net:[0]'),
+                netns1.replace('net:[4026532994]', 'net:[4026532994]/..'),
+                netns1.replace('net:[4026532994]', 'net:[abc]'),
+                netns1.replace('/run/docker/netns/e50c52ceee86', 'net:[4026532994]'),
+                netns1.replace('net:[4026532994]', 'net:[4026532994]\\777'),
+        ):
+            with self.subTest(invalid=invalid),self.assertRaises(storage.StorageError):
+                storage.reference_blocked_mounts(local+invalid)
+
     def test_nested_writer_check_inherits_reference_scope_and_does_not_stat_alias(self):
         import os
         with tempfile.TemporaryDirectory() as work:
