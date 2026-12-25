@@ -174,6 +174,30 @@ pg(
       );
       await expect(cat.resolve(actor, library, folder)).rejects.toThrow();
     });
+    it("positive visible indexed same name only: no absence assumption or disclosure of hidden pending", async () => {
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "report.txt"),
+      ).toBe(true);
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "unknown.txt"),
+      ).toBe(false);
+      const pending = await reader
+          .client()
+          .inspect(["inbox", "pending.txt"], "file"),
+        path = ["inbox", "pending.txt"];
+      await db.query(
+        "INSERT INTO external_library_nodes VALUES($1,$2,decode($3,'hex'),decode($4,'hex'),$5,'file',$6,5)",
+        [library, generation, target, folder, path, pending.identity],
+      );
+      await done(sha("pending"), "1", "prepared");
+      expect(
+        await cat.knownExisting(actor, library, folder, p, "pending.txt"),
+      ).toBe(false);
+      await db.query("UPDATE external_library_acl SET upload_users=ARRAY[2]");
+      await expect(
+        cat.knownExisting(actor, library, folder, p, "report.txt"),
+      ).rejects.toThrow();
+    });
     it("copies existing generation unchanged and adds exactly the freshly proven durable done FH; repeated attempt idempotent", async () => {
       const operation = await done(),
         before = await rows();

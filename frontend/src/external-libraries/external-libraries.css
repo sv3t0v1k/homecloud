@@ -63,3 +63,11 @@
 .nfs-append-upload__receipt small { color:var(--text-secondary); }
 .nfs-append-upload__receipt p { grid-column:1/-1; }
 .nfs-append-upload progress { width:100%; min-width:0; }
+
+.nfs-append-upload__outstanding { min-width:0; display:grid; gap:var(--space-2); }
+.nfs-append-upload__outstanding ul { list-style:none; padding:0; margin:0; display:grid; gap:var(--space-1); max-height:12rem; overflow-y:auto; }
+.nfs-append-upload__outstanding li { min-width:0; }
+.nfs-append-upload__outstanding button { width:100%; min-width:0; justify-content:space-between; text-align:start; gap:var(--space-2); flex-wrap:wrap; }
+.nfs-append-upload__outstanding button[aria-pressed=true] { border-color:currentColor; }
+.nfs-append-upload__outstanding small { color:var(--text-secondary); }
+.nfs-append-recovery-shelf { display:flex; flex-wrap:wrap; gap:var(--space-2); margin-block:0 var(--space-2); }

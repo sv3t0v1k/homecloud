@@ -4,6 +4,7 @@ import { apiRequest } from '../api/client'
 import { getAdminUsers, type AdminUser } from '../account/api'
 import { useSession } from '../auth/SessionContext'
 import { LibraryDirectory, LibraryMount, type Library } from './LibraryDirectory'
+import { NfsAppendRecoveryShelf } from './NfsAppendRecoveryShelf'
 import './external-libraries.css'
 
 const endpoint = '/external-libraries'
@@ -43,21 +44,23 @@ function useLibraryList() {
 
 export function LibraryShelf() {
   const { user } = useSession()
-  return user ? <LibraryShelfContent key={user.id} /> : null
+  return user ? <LibraryShelfContent key={user.id} ownerId={String(user.id)} /> : null
 }
 
-function LibraryShelfContent() {
+function LibraryShelfContent({ownerId}:{ownerId:string}) {
   const { libraries, failed, retry } = useLibraryList()
-  if (failed) return <p className="inline-alert external-library-shelf-error">
-    {listError} <button type="button" className="text-link" onClick={retry}>Повторить загрузку библиотек</button>
-  </p>
-  if (!libraries?.length) return null
-  return <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
-    <h3 id="external-library-shelf-title">Внешние библиотеки</h3>
-    <ul className="external-library-shelf__rows">
-      {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
-    </ul>
-  </section>
+  return <>
+    <NfsAppendRecoveryShelf ownerId={ownerId}/>
+    {failed ? <p className="inline-alert external-library-shelf-error">
+      {listError} <button type="button" className="text-link" onClick={retry}>Повторить загрузку библиотек</button>
+    </p> : null}
+    {libraries?.length ? <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
+      <h3 id="external-library-shelf-title">Внешние библиотеки</h3>
+      <ul className="external-library-shelf__rows">
+        {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
+      </ul>
+    </section>:null}
+  </>
 }
 
 export function ExternalLibrariesPage({ libraryId }: { libraryId: string }) {

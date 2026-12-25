@@ -23,8 +23,11 @@ export type UploadState =
   | "verify-publish"
   | "reconcile"
   | "conflict"
+  | "discard-conflict"
+  | "discard-waiting"
   | "done"
-  | "cancelled";
+  | "cancelled"
+  | "cancelled-conflict";
 export interface UploadView {
   operationId: string;
   name: string;
@@ -33,23 +36,101 @@ export interface UploadView {
   state: UploadState;
   indexed?: boolean;
 }
+type StateEvidence = Pick<
+  AppendOperation,
+  | "phase"
+  | "stageAllowed"
+  | "holdReason"
+  | "recovery"
+  | "conflictDiscardApproved"
+> & { active: boolean; foreignProof: boolean };
+export function appendUploadState(o: StateEvidence): UploadState {
+  if (o.phase === "done") return "done";
+  if (o.phase === "cancelled")
+    return o.conflictDiscardApproved ? "cancelled-conflict" : "cancelled";
+  if (o.active)
+    return o.conflictDiscardApproved ? "discard-waiting" : "waiting";
+  if (
+    o.phase === "publishing" &&
+    o.foreignProof &&
+    ((o.holdReason === "conflict" &&
+      o.recovery === "conflict-keep-stage" &&
+      !o.conflictDiscardApproved) ||
+      (o.conflictDiscardApproved && o.holdReason === "uncertain"))
+  )
+    return "discard-conflict";
+  if (o.conflictDiscardApproved) return "conflict"; // never re-enter LINK/reconcile
+  if (o.holdReason === "conflict") return "conflict";
+  if (o.holdReason === "partial-stage") return "partial";
+  if (o.phase === "prepared") return "prepared";
+  if (o.phase === "reserved")
+    return o.stageAllowed && !o.holdReason ? "ready" : "inspect";
+  return o.holdReason === "uncertain"
+    ? "verify-publish"
+    : o.recovery === "retry-exact-intent"
+      ? "retry-publish"
+      : "reconcile";
+}
+export interface OutstandingUpload {
+  operationId: string;
+  revision: string;
+  state: UploadState;
+}
+export function outstandingView(
+  row: Record<string, unknown>,
+): OutstandingUpload {
+  const {
+    operationId,
+    revision,
+    phase,
+    active,
+    stageAllowed,
+    holdReason,
+    recovery,
+    foreignProof,
+    conflictDiscardApproved,
+  } = row;
+  if (
+    !uuid(operationId) ||
+    typeof revision !== "string" ||
+    !/^(0|[1-9][0-9]{0,18})$/.test(revision) ||
+    BigInt(revision) > 9223372036854775807n ||
+    (phase !== "reserved" && phase !== "prepared" && phase !== "publishing") ||
+    typeof active !== "boolean" ||
+    typeof stageAllowed !== "boolean" ||
+    (holdReason !== null &&
+      holdReason !== "partial-stage" &&
+      holdReason !== "conflict" &&
+      holdReason !== "uncertain") ||
+    (recovery !== null &&
+      recovery !== "retry-exact-intent" &&
+      recovery !== "conflict-keep-stage" &&
+      recovery !== "uncertain") ||
+    typeof foreignProof !== "boolean" ||
+    typeof conflictDiscardApproved !== "boolean" ||
+    (conflictDiscardApproved && (phase !== "publishing" || !foreignProof))
+  )
+    throw Error("Invalid outstanding state");
+  return {
+    operationId,
+    revision,
+    state: appendUploadState({
+      phase,
+      active,
+      stageAllowed,
+      holdReason,
+      recovery,
+      foreignProof,
+      conflictDiscardApproved,
+    }),
+  };
+}
 export function uploadView(o: AppendOperation, indexed?: boolean): UploadView {
-  let state: UploadState;
-  if (o.phase === "done") state = "done";
-  else if (o.phase === "cancelled") state = "cancelled";
-  else if (o.claim) state = "waiting";
-  else if (o.holdReason === "conflict") state = "conflict";
-  else if (o.holdReason === "partial-stage") state = "partial";
-  else if (o.phase === "prepared") state = "prepared";
-  else if (o.phase === "reserved")
-    state = o.stageAllowed && !o.holdReason ? "ready" : "inspect";
-  else
-    state =
-      o.holdReason === "uncertain"
-        ? "verify-publish"
-        : o.recovery === "retry-exact-intent"
-          ? "retry-publish"
-          : "reconcile";
+  const state = appendUploadState({
+    ...o,
+    active: o.claim !== null,
+    foreignProof: o.conflictFinalHandleSha256 !== null,
+  });
   return {
     operationId: o.reservation.operationId,
     name: o.reservation.finalName,
