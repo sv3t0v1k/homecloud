@@ -120,8 +120,12 @@
     color: #d4ef91;
   }
 
-  .ux-v2 .directory-filter {
+  .ux-v2 .directory-filter,
+  .ux-v2 .directory-sort select {
     border-radius: 14px;
+  }
+
+  .ux-v2 .directory-filter {
     color: var(--text-secondary);
     background: var(--lg-sheen), var(--lg-field);
     box-shadow: var(--lg-shadow);
