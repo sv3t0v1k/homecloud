@@ -510,6 +510,108 @@ def nas_read_state():
     return json.loads(read_upload_config_bytes(path,0o600,65536),object_pairs_hook=unique_upload_json)
 
 
+def nas_systemctl(*args, timeout=30):
+    """Fixed systemd operations in the host manager (not mount in this namespace)."""
+    result=subprocess.run(['/usr/bin/systemctl',*args],stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,
+                          env={'PATH':'/usr/bin:/usr/sbin:/bin:/sbin','LANG':'C'},check=False)
+    require(result.returncode==0 and len(result.stdout)<=8192,'NAS host unit operation refused')
+    return result.stdout.decode('utf-8','strict').strip()
+
+
+def nas_unit_fragment(name):
+    raw=nas_systemctl('show','--property=FragmentPath','--property=LoadState',name)
+    properties={}
+    for line in raw.splitlines():
+        key,sep,value=line.partition('=')
+        require(sep and key in ('FragmentPath','LoadState') and key not in properties,'invalid NAS unit properties')
+        properties[key]=value
+    require(set(properties)=={'FragmentPath','LoadState'},'incomplete NAS unit properties')
+    return properties
+
+
+def nas_unit_directory():
+    directory=nas_private_directory()/'units';directory.mkdir(mode=0o700,exist_ok=True)
+    verify_deployment_directory(directory,evidence=True)
+    require(directory.lstat().st_gid==ROOT_GID,'unsafe NAS unit directory group')
+    fsync_dir(directory.parent)
+    return directory
+
+
+def nas_validate_owned_unit(directory, unit):
+    path=directory/unit['name']
+    require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),
+            'NAS unit differs from root-owned mount plan')
+    properties=nas_unit_fragment(unit['name'])
+    require(properties['LoadState']=='loaded' and properties['FragmentPath'] in
+            (str(path),'/etc/systemd/system/'+unit['name']), 'NAS unit fragment not owned')
+    # The manager may report the linked name, or the backing file. Do not
+    # trust a same-name unit if it resolves to another fragment.
+    require(Path(properties['FragmentPath']).resolve(strict=True)==path,
+            'NAS linked unit points to another authority')
+    require(nas_systemctl('show','--property=DropInPaths','--value',unit['name'])=='',
+            'NAS unit has unqualified drop-ins')
+    return path
+
+
+def nas_stage_mounts(preflight, request, confirm_state):
+    units=preflight['nas_enrollment_units'](request)
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    preflight['nas_enrollment_empty_mounts'](request,table)
+    directory=nas_unit_directory()
+    # Refuse ANY prior key, manager fragment or wrapper; do not adopt an
+    # operator's existing mount. Journal ownership is established by caller.
+    for unit in units:
+        path=directory/unit['name'];where=Path(unit['where']);base=where.parent.parent
+        require(not _nfs_profile_present(path) and not _nfs_profile_present(where.parent), 'NAS mount path is reserved')
+        require(nas_unit_fragment(unit['name'])=={'LoadState':'not-found','FragmentPath':''},'NAS mount unit already exists')
+        verify_deployment_parents(base)
+        if _nfs_profile_present(base): verify_deployment_directory(base)
+    for unit in units:
+        confirm_state();where=Path(unit['where']);base=where.parent.parent
+        base.mkdir(mode=0o755,exist_ok=True);verify_deployment_directory(base)
+        where.parent.mkdir(mode=0o755);verify_deployment_directory(where.parent)
+        where.mkdir(mode=0o755);verify_deployment_directory(where)
+        fsync_dir(base);fsync_dir(where.parent)
+        path=directory/unit['name'];write_private_file(path,unit['content'].encode('ascii'),gid=ROOT_GID)
+        nas_systemctl('link',str(path));nas_systemctl('daemon-reload')
+        nas_validate_owned_unit(directory,unit)
+        nas_systemctl('start',unit['name'])
+        nas_validate_owned_unit(directory,unit)
+    confirm_state()
+    return units
+
+
+def nas_enable_mounts(preflight, request):
+    units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
+    for unit in units:
+        path=nas_validate_owned_unit(directory,unit)
+        nas_systemctl('enable',str(path));nas_validate_owned_unit(directory,unit)
+        require(nas_systemctl('is-enabled',unit['name'])=='enabled','NAS mount persistence not confirmed')
+
+
+def nas_release_staged_mounts(preflight, request, mount_ids):
+    """Cancel only a fully verified, staged job. Never guess after a lost reply."""
+    units=preflight['nas_enrollment_units'](request);directory=nas_unit_directory()
+    for unit in units:nas_validate_owned_unit(directory,unit)
+    # Prove both exact mount identities using the host kernel before changing
+    # anything. A remount, outage or partial stage is an operator recovery.
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    require(preflight['nas_enrollment_mount_identity'](request,table)[1]==mount_ids,
+            'NAS cancellation mount identity changed')
+    for unit in reversed(units):
+        nas_validate_owned_unit(directory,unit)
+        nas_systemctl('stop',unit['name']);nas_systemctl('disable',unit['name'])
+    nas_systemctl('daemon-reload')
+    table=Path('/proc/1/mountinfo').read_text(encoding='utf-8',errors='surrogateescape')
+    preflight['nas_enrollment_empty_mounts'](request,table)
+    for unit in units:
+        path=directory/unit['name'];where=Path(unit['where'])
+        require(read_upload_config_bytes(path,0o600,8192)==unit['content'].encode('ascii'),'NAS unit changed during cancellation')
+        path.unlink();fsync_dir(directory)
+        for item in (where,where.parent):verify_deployment_directory(item);item.rmdir();fsync_dir(item.parent)
+
+
 def publish_nas_status(state, allowed_servers, request=None, *, receipt=None, reason=None):
     require(state in NAS_ENROLLMENT_STATES and (reason is None or reason in NAS_ENROLLMENT_REASONS)
             and type(allowed_servers) is frozenset and (receipt is None or type(receipt) is str and HASH.fullmatch(receipt)),
