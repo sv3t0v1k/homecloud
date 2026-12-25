@@ -142,4 +142,70 @@ class ActivationTests(unittest.TestCase):
    with self.assertRaises(w.Refusal):w.append_activation_state(x,binding,'f'*64,b'inventory',prior=receipt)
   with self.assertRaises(w.Refusal):w.append_activation_state(partial,binding,'f'*64,b'changed',prior=receipt)
 
+class PrecaptureAbortTransitionTests(unittest.TestCase):
+ def setUp(self):
+  self.base={'format':'homecloud-nfs-append-precapture-abort-v1','candidate':'5'*64,'previous':'6'*64,'captureSha256':'7'*64,'intentSha256':'8'*64,'generation':RECEIPT}
+  self.fresh={**RECEIPT,'generationId':'ae81c4a0-898f-481f-8b78-65a455db9b75','containerId':'4'*64,'cgroup':'/system.slice/docker-'+'4'*64+'.scope'}
+  self.state={'marker':True,'active':None,'receipt':None,'archived':False,'starts':0,'clears':0}
+ def drive(self, crash=None):
+  def confirm():return self.state['marker'],self.state['active']
+  def persist(value):
+   self.state['receipt']=copy.deepcopy(value)
+   if crash==value['phase']:raise RuntimeError('crash')
+  def start():
+   if self.state['active'] is None:
+    self.state['active']=self.fresh;self.state['starts']+=1
+   if crash=='writer-started':raise RuntimeError('crash')
+   return self.state['active']
+  def clear():
+   self.state['marker']=False;self.state['clears']+=1
+   if crash=='cleared':raise RuntimeError('crash')
+  def archive():
+   self.state['archived']=True
+   if crash=='archived':raise RuntimeError('crash')
+  return w.drive_nfs_append_precapture_abort(self.base,self.state['receipt'],confirm=confirm,persist=persist,start_writer=start,clear_marker=clear,archive=archive)
+ def test_recovers_exact_old_writer_and_replays_each_durable_boundary(self):
+  for crash in ('prepared','writer-started','writer-ready','cleared','archived'):
+   with self.subTest(crash=crash):
+    self.setUp()
+    with self.assertRaises(RuntimeError):self.drive(crash)
+    self.drive()
+    self.assertEqual(self.state['starts'],1)
+    self.assertEqual(self.state['clears'],1)
+    self.assertTrue(self.state['archived'])
+    self.assertEqual(self.state['receipt']['replacement'],self.fresh)
+ def test_absence_or_unrelated_generation_never_admitted(self):
+  for marker,active in ((False,None),(True,self.fresh),(True,RECEIPT)):
+   with self.subTest(marker=marker,active=active):
+    self.setUp();self.state.update(marker=marker,active=active)
+    with self.assertRaises(w.Refusal):self.drive()
+    self.assertEqual(self.state['starts'],0)
+    self.assertEqual(self.state['clears'],0)
+ def test_foreign_checkpoint_or_writer_ready_mismatch_refused(self):
+  for change in ({'candidate':'9'*64},{'captureSha256':'9'*64},{'replacement':RECEIPT},{'phase':'unexpected'}):
+   with self.subTest(change=change):
+    self.setUp();self.state['receipt']={**self.base,'phase':'writer-ready','replacement':self.fresh,**change}
+    self.state['active']=self.fresh
+    with self.assertRaises(w.Refusal):self.drive()
+    self.assertEqual(self.state['clears'],0)
+
+class PrecaptureAbortAdmissionTests(unittest.TestCase):
+ def test_partial_capture_or_swapped_deployment_refuses_before_mutation(self):
+  for mismatch in ('partial-capture','swapped-deployment','foreign-archive'):
+   with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+    root=Path(td);base=root/'status-root';status=base/'status';status.mkdir(parents=True)
+    identity='5'*64;directory=base/'checkpoints'/identity;directory.mkdir(parents=True)
+    (directory/'capture.json').write_text('{}')
+    app=root/'app';app.mkdir();stage=root/'.homecloud-updater'/identity;stage.mkdir(parents=True)
+    (stage/'repo').mkdir();(stage/'runtime.env').write_text('fixture')
+    if mismatch=='partial-capture':(directory/'ssd-checkpoint.intent.json').write_text('{}')
+    if mismatch=='swapped-deployment':(stage/'previous').mkdir()
+    if mismatch=='foreign-archive':(status/('nfs-append-aborted-intent-'+identity+'.json')).write_text('{}')
+    for name,value in [('BASE_DIR',base),('verify_ssd_rollback_locks',mock.Mock()),('verify_deployment_parents',mock.Mock()),('verify_deployment_directory',mock.Mock()),('journal_exists',mock.Mock(return_value=False))]:
+     stack.enter_context(mock.patch.object(w,name,value))
+    start=stack.enter_context(mock.patch.object(w,'start_registered_append_writer'))
+    publish=stack.enter_context(mock.patch.object(w,'write_private_file'))
+    with self.assertRaises(w.Refusal):w.nfs_append_precapture_abort({'compose_project_dir':str(app)},None,(),{'candidate':identity})
+    start.assert_not_called();publish.assert_not_called()
+    self.assertTrue((directory/'capture.json').exists())
 if __name__=='__main__':unittest.main()
