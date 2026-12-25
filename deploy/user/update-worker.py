@@ -10604,7 +10604,7 @@ def activate_external_nfs_append_libraries(deps,*,channel=None, nas_state=None, 
     descriptors=held_descriptors if held_descriptors is not None else acquire_operation_locks()
     try:
         verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation(allow_append_activation=True,**({"nas_state":nas_state} if nas_state is not None else {}))
-        require(not journal_exists() and not os.path.lexists(checkpoint_intent()) and not os.path.lexists(BASE_DIR/'inbox'/'request.json')
+        require(not journal_exists() and not os.path.lexists(checkpoint_intent()) and (nas_state is not None or not os.path.lexists(BASE_DIR/'inbox'/'request.json'))
                 and not os.path.lexists(BASE_DIR/'status'/'archiving.json'),'NFS append requires idle signed updater')
         root=CONFIG_PATH.parent;key=load_public_key();installed,payload=read_installed_lock()
         require(verify_local_deployment(config,deps,key)==(installed,payload),'NFS append signed deployment changed')
@@ -10771,7 +10771,7 @@ def activate_external_nfs_libraries(deps, *, channel=None, nas_state=None, held_
         verify_ssd_rollback_locks(descriptors)
         assert_no_foreign_operation(allow_nfs_activation=True,**({"nas_state":nas_state} if nas_state is not None else {}))
         require(not journal_exists() and not os.path.lexists(checkpoint_intent())
-                and not os.path.lexists(BASE_DIR / 'inbox' / 'request.json')
+                and (nas_state is not None or not os.path.lexists(BASE_DIR / 'inbox' / 'request.json'))
                 and not os.path.lexists(BASE_DIR / 'status' / 'archiving.json'),
                 'NFS enrollment requires an idle signed updater')
         status = BASE_DIR / 'status' / 'current.json'
@@ -11246,6 +11246,10 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     if state['phase']=='activating':
         if _nfs_profile_present(operation_journal):
             require(_nfs_read_optional(pending_path,16384)==desired,'NAS partial publication changed exact pending profile')
+            if _nfs_read_optional(active_path,16384)!=desired:
+                policy,live_allowed=read_nas_policy(preflight)
+                require(original['server'] in live_allowed and _nfs_sha(policy)==state['policySha256'],
+                        'NAS approval policy was revoked before publication; recovery cannot grant source')
             # The existing signed coordinator independently qualifies mixed old/new
             # authority, demands stopped containers and rolls forward only this
             # exact stored pending profile. No external process is stopped here.

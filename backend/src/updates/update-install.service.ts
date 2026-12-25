@@ -138,6 +138,9 @@ export class UpdateInstallService {
       await handle.sync();
       await handle.close();
       handle = undefined;
+      // Recheck the independent NAS receipt immediately before publication;
+      // the host still safely serializes a request which wins the final race.
+      if (await nasEnrollmentBlocksUpdate(this.config)) throw new ConflictException("NAS enrollment is still in progress");
       // Hard-link publishes only a fully written file and never replaces a pending job.
       await link(tmp, target);
       const dir = await open(
@@ -151,6 +154,7 @@ export class UpdateInstallService {
       }
       return { status: "QUEUED", manifestSha256, phase: null, updatedAt: null };
     } catch (error) {
+      if (error instanceof ConflictException) throw error;
       if ((error as { code?: string }).code === "EEXIST") {
         throw new ConflictException("An update request is already queued");
       }
