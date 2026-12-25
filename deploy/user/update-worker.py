@@ -11018,10 +11018,13 @@ def nas_probe_job(config,deps,descriptors,installed,payload,project,preflight,po
         raise
 
 
-def nas_exclusive_private_file(path, payload):
+def nas_exclusive_private_file(path, payload, *, operation=None):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
     with os.fdopen(fd,'wb') as stream:
         os.fchown(stream.fileno(),ROOT_UID,ROOT_GID);os.fchmod(stream.fileno(),0o600)
+        if operation is not None:
+            require(type(operation) is str and HASH.fullmatch(operation),'invalid NAS marker operation identity')
+            os.setxattr(stream.fileno(),'user.homecloud.update-operation',operation.encode('ascii'))
         stream.write(payload);stream.flush();os.fsync(stream.fileno());info=os.fstat(stream.fileno())
     fsync_dir(path.parent)
     return [info.st_dev,info.st_ino]
@@ -11031,10 +11034,12 @@ def nas_activation_marker(state):
     return (canonical({'format':'homecloud-nas-activation-v1','receiptSha256':state['receiptSha256']})+'\n').encode('ascii')
 
 
-def nas_verify_fence_file(path,payload,identity):
+def nas_verify_fence_file(path,payload,identity,*,operation=None):
     require(type(identity) is list and len(identity)==2 and all(type(value) is int for value in identity),
             'NAS fence identity missing')
-    require(read_upload_config_bytes(path,0o600,1024)==payload,'NAS fence content changed')
+    content=(read_upload_config_bytes(path,0o600,128,checkpoint_operation=operation) if operation is not None
+             else read_upload_config_bytes(path,0o600,1024))
+    require(content==payload,'NAS fence content changed')
     info=path.lstat();require([info.st_dev,info.st_ino]==identity,'NAS fence inode changed')
 
 
@@ -11042,7 +11047,7 @@ def nas_verify_activation_fence(state):
     root=CONFIG_PATH.parent/'maintenance';marker=root/'maintenance.inhibit'
     nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state.get('activationIdentity'))
     if state['phase']=='activating':
-        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state.get('inhibitorIdentity'))
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state.get('inhibitorIdentity'),operation=state['receiptSha256'])
     else:
         require(state['phase'] in ('starting','committing') and not _nfs_profile_present(marker),
                 'NAS startup inhibitor remains or belongs to another operation')
@@ -11079,7 +11084,7 @@ def nas_complete_inhibitor_handoff(state):
     nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
     marker=CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
     if _nfs_profile_present(marker):
-        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
+        nas_verify_fence_file(marker,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'],operation=state['receiptSha256'])
         marker.unlink();fsync_dir(marker.parent)
     nas_verify_activation_fence(state)
 
@@ -11090,7 +11095,7 @@ def nas_marker_stage(state,kind):
     return nas_private_directory()/(request_id+'.'+kind+'.stage')
 
 
-def nas_stage_file_identity(path,payload):
+def nas_stage_file_identity(path,payload,*,operation=None):
     fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
     with os.fdopen(fd,'rb') as stream:
         info=os.fstat(stream.fileno());visible=path.lstat()
@@ -11098,30 +11103,33 @@ def nas_stage_file_identity(path,payload):
                 and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink in (1,2)
                 and os.path.samestat(info,visible) and stream.read(1025)==payload,
                 'NAS marker staging authority changed')
+        attrs=os.listxattr(stream.fileno())
+        if operation is None:require(not attrs,'unexpected NAS staged marker attributes')
+        else:require(attrs==['user.homecloud.update-operation'] and os.getxattr(stream.fileno(),attrs[0])==operation.encode('ascii'),'NAS staged marker operation differs')
         require(os.path.samestat(os.fstat(stream.fileno()),path.lstat()),'NAS marker staging path changed')
         return [info.st_dev,info.st_ino],info.st_nlink
 
 
 def nas_prepare_marker_stage(state,kind,payload):
-    path=nas_marker_stage(state,kind)
-    if not _nfs_profile_present(path):nas_exclusive_private_file(path,payload)
-    identity,links=nas_stage_file_identity(path,payload)
+    path=nas_marker_stage(state,kind);operation=state['receiptSha256'] if kind=='inhibitor' else None
+    if not _nfs_profile_present(path):nas_exclusive_private_file(path,payload,operation=operation)
+    identity,links=nas_stage_file_identity(path,payload,operation=operation)
     require(links==1,'NAS marker stage already published')
     return identity
 
 
 def nas_publish_marker_stage(state,kind,path,payload,identity):
     require(nas_read_state()==state,'NAS marker publication journal changed')
-    stage=nas_marker_stage(state,kind)
+    stage=nas_marker_stage(state,kind);operation=state['receiptSha256'] if kind=='inhibitor' else None
     if not _nfs_profile_present(path):
-        require(nas_stage_file_identity(stage,payload)==(identity,1),'NAS marker before publication differs')
+        require(nas_stage_file_identity(stage,payload,operation=operation)==(identity,1),'NAS marker before publication differs')
         os.link(stage,path,follow_symlinks=False);fsync_dir(path.parent)
-    observed,links=nas_stage_file_identity(path,payload)
+    observed,links=nas_stage_file_identity(path,payload,operation=operation)
     require(observed==identity,'NAS activation marker belongs to another operation')
     if _nfs_profile_present(stage):
-        require(links==2 and nas_stage_file_identity(stage,payload)==(identity,2),'NAS staged marker publication ambiguous')
+        require(links==2 and nas_stage_file_identity(stage,payload,operation=operation)==(identity,2),'NAS staged marker publication ambiguous')
         stage.unlink();fsync_dir(stage.parent)
-    nas_verify_fence_file(path,payload,identity)
+    nas_verify_fence_file(path,payload,identity,operation=operation)
 
 
 def nas_finish_marker_publication(state):
@@ -11263,7 +11271,7 @@ def nas_resume_stopped_activation(config,deps,descriptors,installed,payload,pref
     if state['phase']=='activating':nas_finish_marker_publication(state)
     if state['phase']=='starting' and _nfs_profile_present(inhibitor):
         nas_verify_fence_file(nas_pending_activation(),nas_activation_marker(state),state['activationIdentity'])
-        nas_verify_fence_file(inhibitor,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'])
+        nas_verify_fence_file(inhibitor,b'homecloud-maintenance-v1\n',state['inhibitorIdentity'],operation=state['receiptSha256'])
     else:nas_verify_activation_fence(state)
     desired=bytes.fromhex(state['profileHex']);append=original['mode']=='append-only'
     active_path=root/(EXTERNAL_NFS_APPEND_PROFILE_NAME if append else EXTERNAL_NFS_PROFILE_NAME)

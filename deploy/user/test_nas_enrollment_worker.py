@@ -46,6 +46,7 @@ class NasInboxTests(unittest.TestCase):
         self.path.unlink(); (self.base/'outside').write_text('{}'); self.path.symlink_to(self.base/'outside')
         with self.assertRaises((OSError,w.Refusal)):w.read_nas_inbox()
 
+    @unittest.skipUnless(hasattr(os,"setxattr") and hasattr(os,"listxattr"),"Linux ownership xattr required")
     def test_resume_exact_marker_publication_and_starting_unlink_prefix(self):
         config=self.base/'config';config.mkdir(mode=0o700);(config/'maintenance').mkdir(mode=0o711)
         verified={'format':'homecloud-nas-private-v1','phase':'verified','request':{'requestId':'9ced6fe1-852e-4e51-95a0-db4a87c9b337'},'receiptSha256':'f'*64}
