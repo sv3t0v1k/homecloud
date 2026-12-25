@@ -10951,8 +10951,12 @@ def nas_deliver_terminal(state,allowed):
     original=state['request'];visible=original if original.get('server') in allowed else None
     if not allowed:
         publish_nas_status('disabled',allowed,reason='POLICY_DISABLED')
+    elif state['outcome']=='connected' and visible is None:
+        # Revoked enrollment policy does not undo an already committed active
+        # storage profile; don't emit an unusable connected receipt with no key.
+        publish_nas_status('idle',allowed)
     else:
-        publish_nas_status(state['outcome'],allowed,visible,receipt=state['receiptSha256'] if state['outcome']=='connected' and visible else None,reason=state.get('reason'))
+        publish_nas_status(state['outcome'],allowed,visible,receipt=state['receiptSha256'] if state['outcome']=='connected' else None,reason=state.get('reason'))
     nas_remove_state(state)
 
 
