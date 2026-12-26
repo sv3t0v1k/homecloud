@@ -230,24 +230,95 @@
   accent-color: var(--accent);
   flex: none;
 }
+.trash-select-all-compact { display: none; }
 .trash-selection-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
-.trash-selection-actions .button { border-radius: 999px; }
+.trash-selection-actions > span { flex: 0 0 auto; font-size: 13px; }
 @media (max-width: 600px) {
-  .trash-selection-actions { flex: 1 1 100%; }
-  .trash-selection-actions > span { flex-basis: 100%; }
-  .trash-selection-actions > .button { flex: 1 1 auto; white-space: normal; }
+  .trash-selection { justify-content: space-between; gap: 4px; }
+  .trash-select-all { font-size: 12px; }
+  .trash-selection-actions > span { font-size: 11px; }
+}
+@media (max-width: 350px) {
+  .trash-selection:has(.trash-selection-actions) .trash-select-all-label { display: none; }
+  .trash-selection:has(.trash-selection-actions) .trash-select-all-compact { display: inline; }
 }
 
-/* Restore and delete actions retain their semantic colors. */
-.ux-v2 .trash-page .trash-actions > .button,
-.ux-v2 .trash-page .page-header > .button {
+/* Compact Liquid actions use the same material and reveal as the top bar. */
+.ux-v2 .trash-page .page-header > .button { border-radius: 999px; }
+.ux-v2 .trash-page .trash-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  margin: 0;
+  width: auto;
+}
+.ux-v2 .trash-page .trash-action {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  inline-size: 44px;
+  min-inline-size: 44px;
+  block-size: 44px;
+  min-block-size: 44px;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
   border-radius: 999px;
+  background: var(--surface-primary);
+  background-image: linear-gradient(150deg, rgba(255,255,255,.13), rgba(255,255,255,.02));
+  box-shadow: inset 0 1px 1px rgba(255,255,255,.12), 0 2px 8px rgba(0,0,0,.08);
+  white-space: nowrap;
+  overflow: hidden;
+  transition: inline-size 450ms cubic-bezier(.4,0,.3,1), padding 450ms cubic-bezier(.4,0,.3,1), gap 450ms cubic-bezier(.4,0,.3,1), background-color 250ms ease;
+}
+.ux-v2 .trash-page .trash-action--delete { color: var(--danger); }
+.ux-v2 .trash-page .trash-action > svg { width: 20px; height: 20px; flex-shrink: 0; }
+.ux-v2 .trash-page .trash-action-label {
+  min-inline-size: 0;
+  max-inline-size: 0;
+  overflow: hidden;
+  opacity: 0;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: max-inline-size 450ms cubic-bezier(.4,0,.3,1), opacity 350ms ease;
+}
+.ux-v2 .trash-page .trash-action:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 3px; }
+@media (hover: hover) and (pointer: fine) and (min-width: 741px) {
+  @container trash-list (min-width: 651px) {
+    .ux-v2 .trash-page .trash-action:not(:disabled):is(:hover,:focus-visible) {
+      inline-size: 156px;
+      padding-inline: 12px;
+      gap: 8px;
+      background-color: var(--surface-elevated);
+    }
+    .ux-v2 .trash-page .trash-action--delete:not(:disabled):is(:hover,:focus-visible) {
+      inline-size: 174px;
+      background-color: color-mix(in srgb, var(--danger) 8%, var(--surface-primary));
+    }
+    .ux-v2 .trash-page .trash-action:not(:disabled):is(:hover,:focus-visible) > .trash-action-label {
+      max-inline-size: 122px;
+      opacity: 1;
+    }
+  }
+}
+@media (hover: hover) and (pointer: fine) and (min-width: 741px) {
+  .ux-v2 .trash-page .trash-selection-actions .trash-action:not(:disabled):is(:hover,:focus-visible) {
+    inline-size: 220px;
+    padding-inline: 12px;
+    gap: 8px;
+    background-color: var(--surface-elevated);
+  }
+  .ux-v2 .trash-page .trash-selection-actions .trash-action:not(:disabled):is(:hover,:focus-visible) > .trash-action-label { max-inline-size: 168px; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ux-v2 .trash-page :is(.trash-action,.trash-action-label) { transition: none; }
 }
 
 .ux-v2 .trash-page .trash-card {
@@ -263,6 +334,8 @@
   background-color: var(--surface-primary);
 }
 
+.ux-v2 .trash-page .trash-card[data-selected="true"] { background: color-mix(in srgb, var(--accent) 10%, var(--surface-primary)); }
+
 .ux-v2 .trash-page .trash-card > .item-icon {
   border-radius: 12px;
 }
@@ -276,32 +349,22 @@
 @container trash-list (max-width: 650px) {
   .ux-v2 .trash-page .trash-card {
     display: grid;
-    grid-template-columns: 22px 40px minmax(0, 1fr);
-    gap: 8px 12px;
+    grid-template-columns: 22px 32px minmax(0, 1fr) 96px;
+    gap: 6px;
     align-items: center;
-    padding-block: 14px;
+    padding: 12px 4px;
   }
-
-  .ux-v2 .trash-page .trash-details {
-    min-width: 0;
+  .ux-v2 .trash-page .trash-card:not(:has(.trash-actions)) {
+    grid-template-columns: 22px 32px minmax(0, 1fr);
   }
-
+  .ux-v2 .trash-page .trash-card > .item-icon { width: 32px; height: 40px; }
+  .ux-v2 .trash-page .trash-details { min-width: 0; }
+  .ux-v2 .trash-page .trash-details .item-name { font-size: 13px; line-height: 1.28; overflow-wrap: anywhere; }
+  .ux-v2 .trash-page .trash-details :is(p,.mono) { font-size: 10px; line-height: 1.35; overflow-wrap: anywhere; }
   .ux-v2 .trash-page .trash-actions {
-    grid-column: 1 / -1;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    margin: 0;
-    width: 100%;
-  }
-
-  .ux-v2 .trash-page .trash-actions > .button {
-    min-width: 0;
-    min-height: 44px;
-    white-space: normal;
-    justify-content: center;
-    text-align: center;
-    overflow-wrap: anywhere;
+    grid-column: 4;
+    grid-row: 1;
+    justify-self: end;
   }
 }
 
