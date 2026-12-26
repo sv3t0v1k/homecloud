@@ -228,6 +228,69 @@ def publish_status(identity, status, phase, deps, reason_code=None):
             os.unlink(tmp)
 
 
+# Status remains the existing v1 schema. This closed allowlist is for
+# observational phase updates only, not for granting or recovering admission.
+UPDATE_PROGRESS_PHASES = frozenset({
+    'VERIFY_IMAGES', 'CHECK_COMPATIBILITY', 'PREPARE_RESOURCES', 'DRAIN_UPLOADS',
+    'BACKUP', 'VERIFY_BACKUP', 'APPLY_DEPLOYMENT', 'START_DATABASE', 'START_SERVICES',
+    'START_PREVIEW_WORKER', 'START_BACKEND', 'START_FRONTEND', 'VERIFY_APPLICATION',
+    'START_INGRESS', 'VERIFY_HEALTH', 'COMMIT_STATE',
+})
+UPDATE_TIMING_STAGES = UPDATE_PROGRESS_PHASES | {
+    'FETCH_MANIFEST', 'STAGE_DEPLOYMENT', 'PULL_IMAGE', 'CHECKPOINT_HASH',
+    'PUBLIC_CLOSE', 'PUBLIC_READY', 'FINALIZE', 'RESTORE_PROBE', 'SSD_FORWARD_DATABASE',
+    'SSD_FORWARD_APPLICATION', 'SSD_FORWARD_INGRESS',
+}
+
+
+@contextmanager
+def timed_update_stage(stage, *, bytes_count=None):
+    """Fixed-label monotonic measurements, never recovery or content authority."""
+    require(stage in UPDATE_TIMING_STAGES, 'unknown update timing stage')
+    require(bytes_count is None or (type(bytes_count) is int and bytes_count >= 0),
+            'invalid update timing bytes')
+    started = time.monotonic_ns()
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        elapsed = max(0, (time.monotonic_ns() - started) // 1_000_000)
+        suffix = ' bytes=' + str(bytes_count) if succeeded and bytes_count is not None else ''
+        try:
+            print('UPDATE_TIMING stage={} result={} elapsed_ms={}{}'.format(
+                stage, 'ok' if succeeded else 'failed', elapsed, suffix), file=sys.stderr)
+        except (OSError, ValueError):
+            # Telemetry cannot hide the original error or interrupt recovery.
+            pass
+
+
+def report_update_phase(identity, deps, phase):
+    """Advance only a matching running receipt, not a recovery/terminal state."""
+    require(phase in UPDATE_PROGRESS_PHASES, 'unknown update progress phase')
+    try:
+        current = read_json_root(BASE_DIR / 'status' / 'current.json', 0o640, GID, 4096)
+        if (set(current) != {'format', 'status', 'manifestSha256', 'phase', 'updatedAt'}
+                or current['format'] != STATUS_FORMAT or current['status'] != 'RUNNING'
+                or type(identity) is not str or not HASH.fullmatch(identity)
+                or current['manifestSha256'] != identity
+                or type(current['phase']) is not str or not 0 < len(current['phase']) <= 64
+                or type(current['updatedAt']) is not str or not 0 < len(current['updatedAt']) <= 64
+                or datetime.fromisoformat(current['updatedAt']).utcoffset() is None):
+            return False
+        if current['phase'] != phase:
+            publish_status(identity, 'RUNNING', phase, deps)
+        return True
+    except (OSError, Refusal, ValueError):
+        # Observability must not manufacture a running receipt or turn a
+        # successful service operation into a new mutation/recovery boundary.
+        try:
+            print('UPDATE_PROGRESS_UNAVAILABLE ' + phase, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+        return False
+
+
 def read_json_root(path, mode, gid, limit=65536, links=(1,)):
     descriptor = os.open(
         path,
@@ -4000,69 +4063,58 @@ def qualify_staged_images(config, deps, lock, staged, refs):
     """Installation only: qualify all downloads before first pull."""
 
     runtime = runtime_qualification(lock)
-    pending = []
-
+    # A single digest-qualified image may supply several roles (notably
+    # backend and preview-worker). Group only exact references inside this
+    # synchronous qualification, never cache across operations or manifests.
+    grouped = {}
     for role, reference in refs.items():
         artifact = runtime[
             'postgres' if role == 'db' else 'backend' if role == 'preview-worker' else role
         ]
-
         if lock.get('format') == 'homecloud-test-bundle-v1':
-            require(
-                artifact['reference'] == reference,
-                'TEST runtime reference differs from signed bundle',
-            )
+            require(artifact['reference'] == reference,
+                    'TEST runtime reference differs from signed bundle')
+        aliases = grouped.setdefault(reference, [])
+        require(not aliases or aliases[0][1] == artifact,
+                'conflicting signed image qualification for shared reference')
+        aliases.append((role, artifact))
 
+    pending = []
+    for reference, aliases in grouped.items():
+        role, artifact = aliases[0]
         try:
-            observed = inspect_candidate_image(
-                config, deps, reference,
-            )
+            observed = inspect_candidate_image(config, deps, reference)
         except Refusal:
             try:
-                size = registry_image_bytes(
-                    deps, reference, artifact,
-                )
+                size = registry_image_bytes(deps, reference, artifact)
             except Exception:
                 raise ResourceRefusal(
                     'RESOURCE_CHECK_FAILED',
                     'signed OCI capacity evidence unavailable',
                 ) from None
-
-            pending.append((
-                role, reference, artifact, size,
-            ))
+            pending.append((reference, aliases, size))
         else:
-            check_image_qualification(observed, artifact)
+            for _, expected in aliases:
+                check_image_qualification(observed, expected)
 
-    # Refusal here must precede any pull.
-    check_pull_capacity(
-        config, deps, [item[3] for item in pending],
-    )
-
-    for index, item in enumerate(pending):
-        role, reference, artifact, _ = item
-
+    # Refusal here must precede any pull; a shared image consumes capacity
+    # only once. All roles retain independent signed qualification checks.
+    check_pull_capacity(config, deps, [item[2] for item in pending])
+    for index, (reference, aliases, _) in enumerate(pending):
+        role, _ = aliases[0]
         if index:
             # Account for actual storage consumption by prior pulls.
-            check_pull_capacity(
-                config, deps,
-                [item[3] for item in pending[index:]],
-            )
-
-        if staged.get('external_binding') is None:
-            compose(staged, deps, 'pull', role)
-        else:
-            argv = staged_external_compose_command(config, staged, lock, 'pull', role)
-            result = deps.run(argv, env=compose_env(staged), timeout=900)
-            require(result.returncode == 0, 'compose failed: pull')
-
-        observed = inspect_candidate_image(
-            config, deps, reference,
-        )
-
-        # Preserve the signed digest/configuration verification.
-        check_image_qualification(observed, artifact)
-
+            check_pull_capacity(config, deps, [item[2] for item in pending[index:]])
+        with timed_update_stage('PULL_IMAGE'):
+            if staged.get('external_binding') is None:
+                compose(staged, deps, 'pull', role)
+            else:
+                argv = staged_external_compose_command(config, staged, lock, 'pull', role)
+                result = deps.run(argv, env=compose_env(staged), timeout=900)
+                require(result.returncode == 0, 'compose failed: pull')
+            observed = inspect_candidate_image(config, deps, reference)
+            for _, expected in aliases:
+                check_image_qualification(observed, expected)
 
 
 def check_staged_postgres(config, deps, compatibility, refs, *, upload_receipt=None):
@@ -5676,20 +5728,26 @@ def install_signed_bundle(config, deps, descriptors, identity, installed, *, ssd
 
         reason = 'CATALOG_INVALID'
         publish_status(identity, 'RUNNING', 'FETCH_MANIFEST', deps)
-        entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
+        with timed_update_stage('FETCH_MANIFEST'):
+            entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
         reason = 'CANDIDATE_CHANGED'
         require(entry is not None and entry['manifestSha256'] == identity, 'requested release is no longer offered')
 
         reason = 'INCOMPATIBLE_DEPLOYMENT'
         publish_status(identity, 'RUNNING', 'STAGE_DEPLOYMENT', deps)
-        candidate, _, _, staged, refs, _ = stage_release(
-            config, deps, key, deployment, installed, entry,
-            **({} if upload is None else {'qualified_ssd_source': upload}))
-        if upload is None:
-            cleanup_failed_retention()
-        qualify_staged_images(config, deps, candidate, staged, refs)
-        check_staged_postgres(config, deps, compatibility, refs,
-                             **({} if upload is None else {'upload_receipt': upload}))
+        with timed_update_stage('STAGE_DEPLOYMENT'):
+            candidate, _, _, staged, refs, _ = stage_release(
+                config, deps, key, deployment, installed, entry,
+                **({} if upload is None else {'qualified_ssd_source': upload}))
+            if upload is None:
+                cleanup_failed_retention()
+        report_update_phase(identity, deps, 'VERIFY_IMAGES')
+        with timed_update_stage('VERIFY_IMAGES'):
+            qualify_staged_images(config, deps, candidate, staged, refs)
+        report_update_phase(identity, deps, 'CHECK_COMPATIBILITY')
+        with timed_update_stage('CHECK_COMPATIBILITY'):
+            check_staged_postgres(config, deps, compatibility, refs,
+                                 **({} if upload is None else {'upload_receipt': upload}))
     except Exception as error:
         if getattr(error, 'code', '') in ('INVALID_MIGRATION_HISTORY', 'MIGRATION_HISTORY_CHANGED'):
             reason = 'INCOMPATIBLE_MIGRATIONS'
@@ -6046,6 +6104,11 @@ def rollback_names(backup_id):
 
 
 def verify_rollback_artifact(path, expected_size, expected_digest):
+    with timed_update_stage('CHECKPOINT_HASH', bytes_count=expected_size):
+        return _verify_rollback_artifact_bytes(path, expected_size, expected_digest)
+
+
+def _verify_rollback_artifact_bytes(path, expected_size, expected_digest):
     deadline = time.monotonic() + resource_duration(
         expected_size, MIB,
     )
@@ -7619,15 +7682,20 @@ def drive_ssd_forward_startup(config, deps, public_der, entry, descriptors, reco
     current = dict(entry)
     for phase in SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(current['step']):]:
         require(current['step'] == phase, 'SSD forward phase changed')
-        proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
         if phase == 'COMPLETE':
+            verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
             return current
-        require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
-                'SSD forward phase not confirmed: ' + phase)
-        require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
-                'SSD forward authority changed during phase: ' + phase)
-        current = advance_ssd_forward_journal(
-            current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
+        report_update_phase(current['candidate'], deps, {
+            'DATABASE': 'START_DATABASE', 'APPLICATION': 'START_SERVICES', 'INGRESS': 'START_INGRESS',
+        }[phase])
+        with timed_update_stage('SSD_FORWARD_' + phase):
+            proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
+            require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
+                    'SSD forward phase not confirmed: ' + phase)
+            require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
+                    'SSD forward authority changed during phase: ' + phase)
+            current = advance_ssd_forward_journal(
+                current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
     raise Refusal('SSD forward transaction ended without COMPLETE')
 
 
@@ -7843,8 +7911,14 @@ def reconcile_ssd_forward_application(config, deps, public_der, entry, descripto
     authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
     roles = ssd_candidate_app_roles(config, deps, authority)
     for role in roles:
-        reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
-    return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
+        phase = {'preview-worker': 'START_PREVIEW_WORKER', 'backend': 'START_BACKEND',
+                 'frontend': 'START_FRONTEND'}[role]
+        report_update_phase(entry['candidate'], deps, phase)
+        with timed_update_stage(phase):
+            reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
+    report_update_phase(entry['candidate'], deps, 'VERIFY_APPLICATION')
+    with timed_update_stage('VERIFY_APPLICATION'):
+        return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
 
 
 def reconcile_ssd_forward_ingress(config, deps, public_der, entry, descriptors):
@@ -8035,8 +8109,11 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
                 'SSD historical terminal receipt does not match installed generation')
         return True
 
-    binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
-        config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    report_update_phase(entry['candidate'], deps, 'VERIFY_HEALTH')
+    with timed_update_stage('VERIFY_HEALTH'):
+        binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
+            config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    report_update_phase(entry['candidate'], deps, 'COMMIT_STATE')
     marker = CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit'
     body = (canonical(binding) + '\n').encode()
     original_result = (previous, old_payload)
@@ -8119,7 +8196,9 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
     clear_checkpoint_intent()
     require(not os.path.lexists(checkpoint_intent()), 'SSD terminal checkpoint retirement failed')
     if os.path.lexists(site_edge_active_path()):
-        try: open_active_site_edge(config,deps,descriptors)
+        try:
+            with timed_update_stage('PUBLIC_READY'):
+                open_active_site_edge(config,deps,descriptors)
         except (Refusal,OSError,subprocess.SubprocessError):
             print('SITE_EDGE_READY_RETRY',file=sys.stderr)
     return True
@@ -8148,11 +8227,14 @@ def execute_bound_ssd_forward_transaction(config, deps, public_der, identity, de
             'SSD forward driver refuses foreign or rolling-back transaction')
     if not os.path.lexists(ssd_terminal_receipt_path(entry)):
         if entry['step'] == 'DEPLOY':
-            entry = transition_ssd_pre_database_deployment(
-                config, deps, public_der, entry, descriptors)
-            entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
+            report_update_phase(identity, deps, 'APPLY_DEPLOYMENT')
+            with timed_update_stage('APPLY_DEPLOYMENT'):
+                entry = transition_ssd_pre_database_deployment(
+                    config, deps, public_der, entry, descriptors)
+                entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
         entry = drive_ssd_candidate_to_completion(config, deps, public_der, entry, descriptors)
-    return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
+    with timed_update_stage('FINALIZE'):
+        return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
 
 
 def qualify_ssd_rollback_restart(config, deps, public_der, entry, descriptors, *, running=False):
@@ -9510,9 +9592,10 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
                                        candidate_lock=candidate)
             database_bytes = database_size(config, deps, upload_receipt=upload)
             dump = directory / ('homecloud_db_' + backup['backup_id'] + '.sql.gz')
-            validate_db(docker_prefix(config), refs['db'], dump,
-                        lambda rows: check_history(installed, rows),
-                        database_bytes=database_bytes, restore_timeout=plan['restore_seconds'])
+            with timed_update_stage('RESTORE_PROBE'):
+                validate_db(docker_prefix(config), refs['db'], dump,
+                            lambda rows: check_history(installed, rows),
+                            database_bytes=database_bytes, restore_timeout=plan['restore_seconds'])
             root_fence()
             validated = dict(admission)
 
@@ -9907,9 +9990,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             cleanup_failed_retention()
 
         options = {'upload_receipt': upload} if ssd else {}
-        plan = plan_update_resources(
-            config, deps, identity, staged, **options,
-        )
+        report_update_phase(identity, deps, 'PREPARE_RESOURCES')
+        with timed_update_stage('PREPARE_RESOURCES'):
+            plan = plan_update_resources(config, deps, identity, staged, **options)
 
     except Exception as error:
         reason = (
@@ -9936,10 +10019,13 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
         started = time.monotonic()
 
         if ssd:
-            project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-            factory, confirm_runtime = bind_ssd_drain_session(
-                config, deps, installed, project, upload)
-            with ssd_update_drain(factory, confirm_runtime) as confirm_idle:
+            report_update_phase(identity, deps, 'DRAIN_UPLOADS')
+            with ExitStack() as drain:
+                with timed_update_stage('DRAIN_UPLOADS'):
+                    project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+                    factory, confirm_runtime = bind_ssd_drain_session(
+                        config, deps, installed, project, upload)
+                    confirm_idle = drain.enter_context(ssd_update_drain(factory, confirm_runtime))
                 phases = iter(('before-intent', 'before-stop', 'writers-fenced'))
                 seen = []
 
@@ -9954,22 +10040,26 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                         retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
                     seen.append(phase)
 
-                backup = checkpoint_call(
-                    config, key, deployment, installed,
-                    descriptors, identity, 'capture', plan=plan,
-                    allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
+                with timed_update_stage('BACKUP'):
+                    backup = checkpoint_call(
+                        config, key, deployment, installed,
+                        descriptors, identity, 'capture', plan=plan,
+                        allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
                 require(seen == ['before-intent', 'before-stop', 'writers-fenced']
                         and os.path.lexists(checkpoint_intent()),
                         'SSD drain checkpoint handoff did not complete')
 
         else:
-            backup = checkpoint_call(config, key, deployment, installed,
-                                     descriptors, identity, 'capture', plan=plan)
+            with timed_update_stage('BACKUP'):
+                backup = checkpoint_call(config, key, deployment, installed,
+                                         descriptors, identity, 'capture', plan=plan)
 
+        report_update_phase(identity, deps, 'VERIFY_BACKUP')
         if ssd:
-            complete_ssd_checkpoint_transaction(
-                config, deps, descriptors, installed, deployment, key,
-                candidate, staged, refs, upload, backup, plan, validate_db, check_history)
+            with timed_update_stage('VERIFY_BACKUP'):
+                complete_ssd_checkpoint_transaction(
+                    config, deps, descriptors, installed, deployment, key,
+                    candidate, staged, refs, upload, backup, plan, validate_db, check_history)
             pending = read_bundle_journal(ssd_recovery=True)
             require(pending is not None and pending['candidate'] == identity,
                     'SSD cutover journal missing')
@@ -10013,12 +10103,13 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
         started = time.monotonic()
 
-        validate_db(
-            docker_prefix(config), refs['db'], dump,
-            lambda rows: check_history(installed, rows),
-            database_bytes=db_bytes,
-            restore_timeout=plan['restore_seconds'],
-        )
+        with timed_update_stage('RESTORE_PROBE'):
+            validate_db(
+                docker_prefix(config), refs['db'], dump,
+                lambda rows: check_history(installed, rows),
+                database_bytes=db_bytes,
+                restore_timeout=plan['restore_seconds'],
+            )
 
         restore_ms = max(
             1, int((time.monotonic() - started) * 1000),
@@ -13943,7 +14034,8 @@ def close_active_site_edge(config,deps,*,lock_fds=None):
     if lock_fds is not None: verify_ssd_rollback_locks(lock_fds)
     handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
     actual=start_active_site_edge(config,deps,edge,handler)
-    handler.close_outer_and_probe(edge['intent'],edge,actual)
+    with timed_update_stage('PUBLIC_CLOSE'):
+        handler.close_outer_and_probe(edge['intent'],edge,actual)
     return True
 
 

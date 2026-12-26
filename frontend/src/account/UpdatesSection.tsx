@@ -24,6 +24,15 @@ const phases = new Map(Object.entries({
   VERIFY_IMAGES: 'Проверка образов', PREBACKUP: 'Проверка резервной копии',
   CHECK_COMPATIBILITY: 'Проверка совместимости',
   STAGE_DEPLOYMENT: 'Подготовка файлов поставки',
+  PREPARE_RESOURCES: 'Проверка ресурсов сервера',
+  DRAIN_UPLOADS: 'Завершение активных загрузок',
+  VERIFY_BACKUP: 'Проверка резервной копии и пробное восстановление',
+  START_DATABASE: 'Запуск базы данных',
+  START_PREVIEW_WORKER: 'Запуск службы предпросмотра',
+  START_BACKEND: 'Запуск серверной части и миграций',
+  START_FRONTEND: 'Запуск интерфейса',
+  VERIFY_APPLICATION: 'Проверка компонентов и миграций',
+  START_INGRESS: 'Запуск шлюза и проверка HTTPS',
   STOP_SERVICES: 'Остановка сервисов', BACKUP: 'Резервное копирование',
   APPLY_DEPLOYMENT: 'Применение новой поставки',
   APPLY_MIGRATIONS: 'Обновление схемы базы данных',
@@ -111,7 +120,7 @@ function InstallConfirmation({
     <div role="group" aria-label="Подтверждение установки">
       <p>
         {channel === 'test' ? `Установить TEST-сборку ${version}?` : `Установить обновление ${version}?`}
-        {' '}Во время установки сервис временно недоступен.
+        {' '}Сначала сервер проверит и скачает необходимые образы. Сервис временно недоступен на этапе обслуживания.
       </p>
       <button
         className="button button--primary"
