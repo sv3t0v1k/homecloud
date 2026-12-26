@@ -7,6 +7,7 @@ import { FolderEntity } from '../entities/folder.entity';
 import { FileEntity } from '../entities/file.entity';
 import { ShareLinkEntity } from '../entities/share-link.entity';
 import { RefreshTokenEntity } from '../entities/refresh-token.entity';
+import { SearchMetadataIndexes1792833500000 } from '../migrations/1792833500000-SearchMetadataIndexes';
 import { StorageAnalyzerIndexes1792833800000 } from '../migrations/1792833800000-StorageAnalyzerIndexes';
 import { FileVersionHistoryReader } from './file-version-history.reader';
 
@@ -37,7 +38,7 @@ pg('storage analyzer on PostgreSQL',()=>{
       await db.query('INSERT INTO files (id,name,"userId",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize","parentId","isDeleted","storageLocationId","relativeObjectKey","storagePath") VALUES ($1,$2,$3,$4,\'image/png\',$5,$6,$7,$8,$9,$10,$11,$12,$13)',[id,name,owner,size,sha,hash?gen:null,hash,contentSize,parent,deleted,LEGACY_STORAGE_LOCATION.id,'k'+id,'/private/'+id]);
     }
     const runner=db.createQueryRunner();
-    await runner.connect();try{await new StorageAnalyzerIndexes1792833800000().up(runner);}finally{await runner.release();}
+    await runner.connect();try{await new SearchMetadataIndexes1792833500000().up(runner);await new StorageAnalyzerIndexes1792833800000().up(runner);}finally{await runner.release();}
     service=new StorageAnalyzerService(db);
   });
   afterAll(async()=>{
