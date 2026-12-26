@@ -50,6 +50,7 @@ import {
   toggleSort,
   type DirectorySort,
   type SortKey,
+  type SortDirection,
 } from './directorySort'
 
 interface Crumb { id: number; name: string }
@@ -865,6 +866,23 @@ function DirectoryTable({
   }, [selection.size])
   const [sort, setSort] = useState<DirectorySort>(() => readSavedSort(typeof sessionStorage === 'undefined' ? undefined : sessionStorage))
   const [filter, setFilter] = useState('')
+  const [compactTools, setCompactTools] = useState(() => Boolean(window.matchMedia?.('(max-width: 700px)').matches))
+  useEffect(() => {
+    const media = window.matchMedia?.('(max-width: 700px)')
+    if (!media) return
+    const update = () => setCompactTools(media.matches)
+    update()
+    media.addEventListener?.('change', update)
+    return () => media.removeEventListener?.('change', update)
+  }, [])
+  function changeDirection(direction: SortDirection) {
+    setSort(current => {
+      if (current.direction === direction) return current
+      const next = { ...current, direction }
+      saveSort(next, typeof sessionStorage === 'undefined' ? undefined : sessionStorage)
+      return next
+    })
+  }
   function changeSort(key: SortKey) {
     setSort((current) => {
       const next = toggleSort(current, key)
@@ -1143,13 +1161,13 @@ function DirectoryTable({
       <div className="directory-controls">
         <div className="directory-toolbar">
           <p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p>
-          <div className="directory-tools">
-            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
+          <div className="directory-tools" data-compact={compactTools}>
+            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder={compactTools ? "Фильтр" : "Фильтр по имени"} type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
             <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
-              <DirectorySortMenu sortKey={sort.key} onChange={changeSort} />
-              <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
+              <DirectorySortMenu sortKey={sort.key} direction={sort.direction} compact={compactTools} onChange={changeSort} onDirectionChange={changeDirection} />
+              {!compactTools && <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
                 <Icon name={sort.direction === 'asc' ? 'sort-asc' : 'sort-desc'} />
-              </button>
+              </button>}
             </div>
             <button type="button" className="view-switch" ref={viewToggleRef} aria-label="Вид плиткой" aria-pressed={view === 'grid'}
               title={view === 'grid' ? 'Текущий вид: Плитка. Переключить на список' : 'Текущий вид: Список. Переключить на плитку'}
