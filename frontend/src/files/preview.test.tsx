@@ -846,6 +846,8 @@ describe('PreviewModal', () => {
 
     expect(await screen.findByText('file 21 body')).toBeInTheDocument()
     expect(screen.getByText('2 из 3')).toBeInTheDocument()
+    expect(screen.getByText('2 из 3')).toHaveClass('preview-counter-numeric')
+    expect(screen.getByText('2 из 3').style.minInlineSize).toBe('calc(2ch + 1.5em)')
     expect(screen.getByRole('button', { name: 'Предыдущий файл' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Следующий файл' })).toBeEnabled()
 

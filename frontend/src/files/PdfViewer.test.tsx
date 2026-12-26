@@ -123,6 +123,8 @@ describe('PDF page viewer', () => {
     )
 
     expect(screen.getByText('из 12')).toBeInTheDocument()
+    expect(screen.getByRole('spinbutton', {name:'Номер страницы'})).toHaveAttribute('inputmode', 'numeric')
+    expect(screen.getByText('из 12')).toHaveClass('pdf-page-total')
 
     fireEvent.click(screen.getByRole('button', {
       name: 'Следующая страница',

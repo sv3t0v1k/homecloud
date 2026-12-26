@@ -655,3 +655,56 @@
 @media (max-width: 360px) {
   .ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input { width: 44px; }
 }
+
+/* Quiet, readable numeric metadata; keep four-digit PDF pages (limit 2000)
+   in the same footprint and remove native spinner alignment differences. */
+.ux-v2 .preview-dialog :is(.preview-counter, .pdf-page-total, .preview-filmstrip-number),
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums lining-nums;
+  line-height: 1.25;
+  letter-spacing: 0;
+}
+.ux-v2 .preview-dialog :is(.preview-counter, .pdf-page-total, .preview-filmstrip-number) {
+  color: var(--text-secondary);
+}
+.ux-v2 .preview-dialog .preview-counter-numeric {
+  text-align: end;
+  flex: none;
+  white-space: nowrap;
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form {
+  gap: 4px;
+  align-items: center;
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input {
+  box-sizing: border-box;
+  width: 48px;
+  min-width: 48px;
+  min-height: 44px;
+  padding-inline: 3px;
+  padding-block: 0;
+  text-align: center;
+  font-weight: 600;
+  color: var(--text-primary);
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input::-webkit-inner-spin-button,
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.ux-v2 .preview-dialog .pdf-page-total {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ux-v2 .preview-dialog .preview-filmstrip-number {
+  min-inline-size: 2ch;
+  text-align: start;
+}
+.ux-v2 .preview-filmstrip-frame[aria-current='true'] .preview-filmstrip-number {
+  color: var(--accent-hover);
+}

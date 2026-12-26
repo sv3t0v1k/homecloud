@@ -684,7 +684,10 @@ export function PreviewModal({
             <h3 className="preview-title" id="preview-title" title={current.name}>Просмотр: {current.name}</h3>
             {originalPdf && isOfficeCandidate(current.name) ? <span className="preview-counter">Office · только чтение</span> : null}
             {siblings && siblings.length > 1 && index >= 0 ? (
-              <span className="preview-counter">{index + 1} из {siblings.length}</span>
+              <span
+                className="preview-counter preview-counter-numeric"
+                style={{ minInlineSize: `calc(${String(siblings.length).length * 2}ch + 1.5em)` }}
+              >{index + 1} из {siblings.length}</span>
             ) : null}
           </div>
           {siblings && siblings.length > 1 ? (
@@ -952,7 +955,7 @@ export function PreviewModal({
                 >
                   <span className="preview-filmstrip-mark" aria-hidden="true">
                     <Icon name={isImageCandidate(frame) ? 'image' : 'file'} width={15} height={15} />
-                    {String(frameIndex + 1).padStart(2, '0')}
+                    <span className="preview-filmstrip-number">{String(frameIndex + 1).padStart(2, '0')}</span>
                   </span>
                   <span className="preview-filmstrip-name">{title}</span>
                 </button>

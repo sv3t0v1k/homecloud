@@ -416,6 +416,7 @@ export function PdfViewer({
             <input
               aria-label="Номер страницы"
               type="number"
+              inputMode="numeric"
               min={1}
               max={pdf.numPages}
               step={1}
@@ -423,7 +424,7 @@ export function PdfViewer({
               onChange={event => setPageInput(event.target.value)}
             />
 
-            <span>из {pdf.numPages}</span>
+            <span className="pdf-page-total">из {pdf.numPages}</span>
 
             <button
               className="preview-zoom-reset"
