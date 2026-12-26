@@ -112,11 +112,11 @@ def get_file_size(snapshot, backend_image, rel_path):
         raise StorageError('invalid reconciliation stat result') from None
 
 
-def file_records_query(snapshot):
+def file_records_query(snapshot, versions=False):
     # The selected root is validated by recovery_storage, then SQL-quoted.
     # PostgreSQL concatenation checks the same root sealed by migration 515.
     root = snapshot['target'].replace("'", "''")
-    return f"""
+    current = f"""
         SELECT CASE WHEN location."machineKey" = 'legacy-storage'
                          AND location."mountKey" = 'legacy-storage'
                          AND file."storagePath" = '{root}/' || file."relativeObjectKey"
@@ -124,8 +124,63 @@ def file_records_query(snapshot):
                file.size, file."userId"
         FROM files file
         LEFT JOIN storage_locations location ON location.id = file."storageLocationId"
-        WHERE "isFolder" = false
-          AND "isDeleted" = false
+        WHERE file."isFolder" = false
+        """
+    if not versions:
+        return current + ' AND file."isDeleted" = false'
+    # With versioned storage the archive must account for *all* retained
+    # objects, including both a trashed current file and its history.
+    return current + f"""
+        UNION ALL
+        SELECT CASE WHEN location."machineKey" = 'legacy-storage'
+                         AND location."mountKey" = 'legacy-storage'
+                         AND version."storagePath" = '{root}/' || version."relativeObjectKey"
+                    THEN version."relativeObjectKey" ELSE '' END,
+               version.size, file."userId"
+        FROM file_versions version
+        JOIN files file ON file.id = version."fileId"
+        LEFT JOIN storage_locations location ON location.id = version."storageLocationId"
+        """
+
+
+def versioned_schema(query, db_user, db_name):
+    status = query("""
+      SELECT CASE count(*) WHEN 0 THEN 'legacy' WHEN 3 THEN 'versions' ELSE 'invalid' END
+      FROM (VALUES (to_regclass('public.file_versions')),
+                   (to_regclass('public.file_version_operations')),
+                   (to_regclass('public.file_version_cleanup'))) AS objects(relation)
+      WHERE relation IS NOT NULL
+      """, db_user, db_name)
+    if status == 'legacy':
+        return False
+    if status != 'versions' or query("""
+      SELECT count(*) FROM public.migrations
+      WHERE timestamp=1792833700000 AND name='CreateFileVersions1792833700000'
+      """, db_user, db_name) != '1':
+        raise StorageError('file version reconciliation schema invalid')
+    return True
+
+
+def usage_query(versions=False):
+    if versions:
+        return """
+        SELECT u.id AS user_id, COALESCE(SUM(obligation.size),0) AS actual_usage,
+               u."storageUsed" AS reported_usage
+        FROM users u LEFT JOIN (
+          SELECT f."userId", f.size FROM files f WHERE f."isFolder" = false
+          UNION ALL SELECT f."userId", v.size FROM file_versions v JOIN files f ON f.id=v."fileId"
+          UNION ALL SELECT c."userId", c.size FROM file_version_cleanup c WHERE c."quotaHeld"
+        ) obligation ON obligation."userId"=u.id
+        GROUP BY u.id, u."storageUsed"
+        """
+    return """
+        SELECT u.id AS user_id, COALESCE(SUM(f.size), 0) AS actual_usage,
+               u."storageUsed" AS reported_usage
+        FROM users u
+        LEFT JOIN files f ON f."userId" = u.id
+            AND f."isFolder" = false
+            AND f."isDeleted" = false
+        GROUP BY u.id, u."storageUsed"
         """
 
 
@@ -174,7 +229,8 @@ def reconcile_snapshot(snapshot, db_user, db_name, backend_image, *, query=psql,
     warnings = []  # non-critical
 
     # --- 1. Get DB file records ---
-    db_rows = query(file_records_query(snapshot), db_user, db_name)
+    versions = versioned_schema(query, db_user, db_name)
+    db_rows = query(file_records_query(snapshot, versions), db_user, db_name)
     db_files = {}
     if db_rows:
         for line in db_rows.split("\n"):
@@ -198,6 +254,9 @@ def reconcile_snapshot(snapshot, db_user, db_name, backend_image, *, query=psql,
                     uid = int(uid_str) if uid_str else 0
                 except ValueError:
                     uid = 0
+                if path in db_files:
+                    errors.append("  INVALID_PLACEMENT: duplicate logical object placement")
+                    continue
                 db_files[path] = (size, uid)
 
     # --- 2. Get physical files with sizes ---
@@ -239,19 +298,7 @@ def reconcile_snapshot(snapshot, db_user, db_name, backend_image, *, query=psql,
         errors.extend(size_mismatch[:10])
 
     # --- 7. storageUsed drift per user (WARNING) ---
-    usage_rows = query(
-        """
-        SELECT u.id AS user_id,
-               COALESCE(SUM(f.size), 0) AS actual_usage,
-               u."storageUsed" AS reported_usage
-        FROM users u
-        LEFT JOIN files f ON f."userId" = u.id
-            AND f."isFolder" = false
-            AND f."isDeleted" = false
-        GROUP BY u.id, u."storageUsed"
-        """,
-        db_user, db_name,
-    )
+    usage_rows = query(usage_query(versions), db_user, db_name)
     drift_count = 0
     if usage_rows:
         for line in usage_rows.split("\n"):

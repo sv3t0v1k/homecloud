@@ -1,0 +1,145 @@
+import { randomUUID } from "node:crypto";
+import { reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
+import { SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DataSource, MigrationInterface } from "typeorm";
+import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
+
+const url = process.env.HOMECLOUD_TEST_DATABASE_URL;
+const postgres = url ? describe : describe.skip;
+postgres("File version persistence boundaries", () => {
+  let admin: DataSource, db: DataSource, schema: string, root: string;
+  let oldRoot: string | undefined, oldSsd: string | undefined;
+  beforeEach(async () => {
+    root = mkdtempSync(path.join(os.tmpdir(), "hc-versions-"));
+    mkdirSync(path.join(root, ".tmp"));
+    oldRoot = process.env.STORAGE_PATH;
+    oldSsd = process.env.UPLOAD_SSD_PATH;
+    process.env.STORAGE_PATH = root;
+    process.env.UPLOAD_SSD_PATH = `${root}-ssd`;
+    schema = `hc_versions_${randomUUID().replace(/-/g, "")}`;
+    admin = await new DataSource({ type: "postgres", url }).initialize();
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    const migrations = await Promise.all(readdirSync(path.join(__dirname, "../migrations"))
+      .filter((name) => /^\d{13}-.*\.ts$/.test(name) && Number(name.slice(0,13)) <= 1792833700000)
+      .sort().map(async (name) => Object.values(await import(path.join(__dirname, "../migrations", name)))
+        .find((value: unknown) => typeof value === "function" && typeof value.prototype?.up === "function") as new () => MigrationInterface));
+    db = await new DataSource({ type: "postgres", url, schema, migrations, extra: { options: `-c search_path=${schema}` } }).initialize();
+    await db.runMigrations();
+    await db.query(`INSERT INTO users (id,email,password,"storageQuota","storageUsed") VALUES (1,'versions@example.test','hash',1000,12)`);
+    await db.query(`INSERT INTO files(id,name,"userId","storagePath","storageLocationId","relativeObjectKey",size,"contentGeneration") VALUES (1,'current.bin',1,$1,$2,'1/current',12,$3)`, [path.join(root,"1/current"),LEGACY_STORAGE_ID,randomUUID()]);
+  },30000);
+  afterEach(async () => {
+    if (db?.isInitialized) await db.destroy();
+    if (admin?.isInitialized) { await admin.query(`DROP SCHEMA "${schema}" CASCADE`); await admin.destroy(); }
+    if (root) rmSync(root,{recursive:true,force:true});
+    if (oldRoot === undefined) delete process.env.STORAGE_PATH; else process.env.STORAGE_PATH = oldRoot;
+    if (oldSsd === undefined) delete process.env.UPLOAD_SSD_PATH; else process.env.UPLOAD_SSD_PATH = oldSsd;
+  });
+  const history = async (placement = "1/old", size = 5, sha: string | null = null, contentSize: number | null = null) => {
+    const id = randomUUID();
+    await db.query(`INSERT INTO file_versions(id,"fileId","storageLocationId","relativeObjectKey","storagePath",size,"contentGeneration","contentSha256","contentSize") VALUES($1,1,$2,$3,$4,$5,$6,$7,$8)`,[id,LEGACY_STORAGE_ID,placement,path.join(root,placement),size,randomUUID(),sha,contentSize]);
+    return id;
+  };
+  it("sets exactly three versions including current by default and bounds explicit limits", async () => {
+    expect(await db.query(`SELECT "fileVersionLimit" FROM users WHERE id=1`)).toEqual([{fileVersionLimit:3}]);
+    await expect(db.query(`UPDATE users SET "fileVersionLimit"=0 WHERE id=1`)).rejects.toMatchObject({code:"23514"});
+    await expect(db.query(`UPDATE users SET "fileVersionLimit"=101 WHERE id=1`)).rejects.toMatchObject({code:"23514"});
+    await db.query(`UPDATE users SET "fileVersionLimit"=2 WHERE id=1`);
+    expect(await db.query(`SELECT "fileVersionLimit" FROM users WHERE id=1`)).toEqual([{fileVersionLimit:2}]);
+  });
+  it("reverts only an empty version schema without touching existing current files", async () => {
+    await db.undoLastMigration();
+    expect(await db.query(`SELECT name,size FROM files WHERE id=1`)).toEqual([{name:"current.bin",size:"12"}]);
+    expect(await db.query(`SELECT to_regclass('file_versions') AS version_table`)).toEqual([{version_table:null}]);
+    await db.runMigrations();
+    expect(await db.query(`SELECT "fileVersionLimit" FROM users WHERE id=1`)).toEqual([{fileVersionLimit:3}]);
+  });
+  it("rejects duplicate immutable history and partial or mismatched content attestation", async () => {
+    const versionId = await history();
+    await expect(history()).rejects.toMatchObject({code:"23505"});
+    await expect(history("1/negative",-1)).rejects.toMatchObject({code:"23514"});
+    await expect(history("1/partial",5,"a".repeat(64),null)).rejects.toMatchObject({code:"23514"});
+    await expect(history("1/mismatch",5,"a".repeat(64),4)).rejects.toMatchObject({code:"23514"});
+    await expect(db.query(`UPDATE file_versions SET size=9 WHERE id=$1`,[versionId])).rejects.toThrow("immutable");
+    await expect(db.query(`DELETE FROM files WHERE id=1`)).rejects.toMatchObject({code:"23503"});
+    await expect(db.undoLastMigration()).rejects.toThrow("nonempty file version state");
+  });
+  it("reserves one active replacement per target and associates terminal receipts with a generation", async () => {
+    const [file] = await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const begin = async () => {
+      const id = randomUUID();
+      await db.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration") VALUES($1,1,1,'replace',$2,$3)`,[id,"a".repeat(64),file.contentGeneration]);
+      return id;
+    };
+    const id = await begin();
+    await expect(begin()).rejects.toMatchObject({code:"23505"});
+    await expect(db.query(`UPDATE file_version_operations SET state='committed' WHERE id=$1`,[id])).rejects.toMatchObject({code:"23514"});
+    await db.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2 WHERE id=$1`,[id,randomUUID()]);
+    await begin();
+  });
+  it("retains cleanup identity independently of file/account deletion", async () => {
+    const id = randomUUID();
+    await db.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld") VALUES($1,1,$2,'1/deleted',$3,5,true)`,[id,LEGACY_STORAGE_ID,path.join(root,"1/deleted")]);
+    await db.query(`DELETE FROM users WHERE id=1`);
+    expect(await db.query(`SELECT id,"userId",size,"quotaHeld" FROM file_version_cleanup`)).toEqual([{id,userId:1,size:"5",quotaHeld:true}]);
+  });
+  it("rejects one physical placement referenced as both current and history or queued for deletion", async () => {
+    await expect(history("1/current",12)).rejects.toThrow("File version placement alias");
+    const id=await history("1/retained");
+    await expect(db.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld") VALUES($1,1,$2,'1/retained',$3,5,true)`,[randomUUID(),LEGACY_STORAGE_ID,path.join(root,"1/retained")])).rejects.toThrow("File version placement alias");
+    await db.transaction(async manager => {
+      await manager.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld") VALUES($1,1,$2,'1/retained',$3,5,true)`,[randomUUID(),LEGACY_STORAGE_ID,path.join(root,"1/retained")]);
+      await manager.query(`DELETE FROM file_versions WHERE id=$1`,[id]);
+    });
+    expect(await db.query(`SELECT "relativeObjectKey" FROM file_version_cleanup`)).toEqual([{relativeObjectKey:"1/retained"}]);
+  });
+  it("rejects foreign operation owners and mutation of the committed receipt", async () => {
+    await db.query(`INSERT INTO users (id,email,password,"storageQuota","storageUsed") VALUES (2,'foreign@example.test','hash',1000,0)`);
+    const [file]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const id=randomUUID();
+    await expect(db.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration") VALUES($1,2,1,'replace',$2,$3)`,[id,"a".repeat(64),file.contentGeneration])).rejects.toMatchObject({code:"23503"});
+    await db.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration") VALUES($1,1,1,'replace',$2,$3)`,[id,"a".repeat(64),file.contentGeneration]);
+    await expect(db.query(`UPDATE file_version_operations SET "requestDigest"=$2 WHERE id=$1`,[id,"b".repeat(64)])).rejects.toThrow("Immutable file version operation");
+    await db.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2 WHERE id=$1`,[id,randomUUID()]);
+    await expect(db.query(`UPDATE file_version_operations SET state='reserved',"resultGeneration"=NULL WHERE id=$1`,[id])).rejects.toThrow("Immutable file version operation");
+  });
+  it("reserves entire new bytes and refuses a third historical version without deleting anything", async () => {
+    const [file] = await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const uploadId=randomUUID();
+    const [session] = await db.query(`INSERT INTO upload_sessions("uploadId",filename,"totalSize","chunkSize","totalChunks","tempPath","workspaceId",status,"userId","expectedSha256") VALUES($1,'current.bin',8,8,1,$2,$3,'pending',1,$4) RETURNING id`,[uploadId,path.join(`${root}-ssd`,uploadId),SSD_UPLOAD_WORKSPACE_ID,"b".repeat(64)]);
+    await history("1/old-1");
+    await history("1/old-2");
+    await db.query(`UPDATE users SET "storageUsed"=22 WHERE id=1`);
+    const input={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:file.contentGeneration,sessionId:session.id};
+    await expect(db.transaction(manager=>reserveFileReplacement(manager,input))).rejects.toMatchObject({response:{code:"FILE_VERSION_LIMIT"}});
+    expect(await db.query(`SELECT count(*)::int AS count FROM file_versions`)).toEqual([{count:2}]);
+    await db.query(`UPDATE users SET "fileVersionLimit"=4,"storageQuota"=25 WHERE id=1`);
+    await expect(db.transaction(manager=>reserveFileReplacement(manager,input))).rejects.toMatchObject({response:{code:"FILE_VERSION_QUOTA"}});
+    await db.query(`UPDATE users SET "storageQuota"=1000 WHERE id=1`);
+    expect(await db.transaction(manager=>reserveFileReplacement(manager,input))).toMatchObject({id:input.requestId,state:"reserved"});
+    expect(await db.transaction(manager=>reserveFileReplacement(manager,input))).toMatchObject({id:input.requestId,state:"reserved"});
+    await expect(db.transaction(manager=>reserveFileReplacement(manager,{...input,requestId:randomUUID()}))).rejects.toMatchObject({response:{code:"FILE_VERSION_BUSY"}});
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"22"}]);
+  });
+  it("rotates legacy metadata without adding quota or losing attestation, and invalidates the old generation", async () => {
+    const digest="a".repeat(64), oldDigest="b".repeat(64);
+    await db.query(`UPDATE files SET "contentSha256"=$1,"contentSize"=size,"previewBinding"='old-binding',"uploadId"='old-upload' WHERE id=1`,[oldDigest]);
+    const [before] = await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const source=await history("1/older",5,digest,5);
+    await db.query(`UPDATE users SET "storageUsed"=17,"fileVersionLimit"=2 WHERE id=1`);
+    const input={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:before.contentGeneration,versionId:source};
+    const proof={storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:"1/older",storagePath:path.join(root,"1/older"),size:5n,sha256:digest};
+    await expect(db.transaction(manager=>restoreHistoricalPlacement(manager,input,{...proof,sha256:oldDigest}))).rejects.toMatchObject({response:{code:"FILE_VERSION_INTEGRITY"}});
+    const result=await db.transaction(manager=>restoreHistoricalPlacement(manager,input,proof));
+    expect(result.generation).not.toBe(before.contentGeneration);
+    expect(await db.query(`SELECT id,name,size,"contentSha256","contentSize","contentGeneration","previewBinding","uploadId" FROM files WHERE id=1`)).toEqual([{id:1,name:"current.bin",size:"5",contentSha256:digest,contentSize:"5",contentGeneration:result.generation,previewBinding:null,uploadId:null}]);
+    expect(await db.query(`SELECT "relativeObjectKey",size,"contentSha256","contentSize" FROM file_versions`)).toEqual([{relativeObjectKey:"1/current",size:"12",contentSha256:oldDigest,contentSize:"12"}]);
+    expect(await db.query(`SELECT "storageUsed" FROM users`)).toEqual([{storageUsed:"17"}]);
+    expect(await db.transaction(manager=>restoreHistoricalPlacement(manager,input,proof))).toEqual(result);
+    expect(await db.query(`SELECT count(*)::int AS count FROM file_versions`)).toEqual([{count:1}]);
+  });
+
+});
