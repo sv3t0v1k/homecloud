@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { ActiveSessionManagement1792833200000 } from "../migrations/1792833200000-ActiveSessionManagement";
 import { StorageLocationEntity } from "../entities/storage-location.entity";
 import { randomUUID } from "node:crypto";
@@ -75,6 +76,7 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     await createUsersMigration.up(migrationRunner);
     await new CreateFoldersTable1746824910000().up(migrationRunner);
     await new CreateFilesTable1746824920000().up(migrationRunner);
+    await new CreateFileActivity1792833600000().up(migrationRunner);
     await new AddFileUploadId1746825080000().up(migrationRunner);
     await new AddFileFolderIdMirrorLink1746825110000().up(migrationRunner);
     await new CreateRefreshTokensTable1746825000000().up(migrationRunner);
@@ -137,6 +139,17 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     } catch {
       // Table doesn't exist yet (migration not applied in this schema). Skip cleanup.
     }
+  });
+
+  it("записывает только создание ссылки и первый успешный отзыв", async () => {
+    await dataSource.query("DELETE FROM file_activity");
+    const link = await service.createShareLink(testUserId, testFileId, {});
+    await service.revokeShare(testUserId, link.id);
+    await service.revokeShare(testUserId, link.id);
+    expect(await dataSource.query("SELECT kind,operation_key FROM file_activity ORDER BY id")).toEqual([
+      {kind:"share-create",operation_key:"share:"+link.id},
+      {kind:"share-revoke",operation_key:"share:"+link.id},
+    ]);
   });
 
   it("не отправляет обложку в worker, если файл недоступен владельцу ссылки", async () => {

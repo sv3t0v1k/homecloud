@@ -1,5 +1,8 @@
+import { ActivityService } from "../activity/activity.service";
+import { scheduleRecentAfterFinish } from "../activity/recent-response";
 import {
   Controller,
+  Optional,
   BadRequestException,
   UnauthorizedException,
   Get,
@@ -19,7 +22,7 @@ import { Response } from "express";
 @Controller("previews")
 @UseGuards(JwtGuard)
 export class PreviewsController {
-  constructor(private previewsService: PreviewsService) {}
+  constructor(private previewsService: PreviewsService, @Optional() private readonly activity?: ActivityService) {}
 
   @Get(":id/thumbnail")
   @Header("Cache-Control", "private, no-store")
@@ -78,8 +81,11 @@ export class PreviewsController {
     if (res.destroyed) close();
     try {
       const pdf = await this.previewsService.getOfficePreview(req.user, parsePreviewId(id), controller.signal);
-      if (!controller.signal.aborted && !res.destroyed) res.set({ "Content-Type": "application/pdf", "Content-Length": String(pdf.length),
-        "Content-Security-Policy": "sandbox; default-src 'none'", "Content-Disposition": "inline" }).send(pdf);
+      if (!controller.signal.aborted && !res.destroyed) {
+        this.markRecent(req,res,parsePreviewId(id));
+        res.set({ "Content-Type": "application/pdf", "Content-Length": String(pdf.length),
+          "Content-Security-Policy": "sandbox; default-src 'none'", "Content-Disposition": "inline" }).send(pdf);
+      }
     } catch (error) { if (!controller.signal.aborted) throw error; }
     finally { res.off("close", close); }
   }
@@ -89,7 +95,7 @@ export class PreviewsController {
   @Header("Vary", "Authorization")
   @Header("X-Content-Type-Options", "nosniff")
   async getPreview(
-    @NestRequest() req: ExpressRequest & { user: { userId: number; sessionVersion: string } },
+    @NestRequest() req: ExpressRequest & { user: UserInfo },
     @Param("id") id: string,
     @Res({ passthrough: true }) res: Response,
   ) {
@@ -116,6 +122,7 @@ export class PreviewsController {
       );
 
       if (controller.signal.aborted || res.destroyed) return;
+      if (result.type === "text" || result.type === "image" || result.type === "video") this.markRecent(req,res,fileId);
       return result;
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -123,6 +130,11 @@ export class PreviewsController {
     } finally {
       res.off("close", onClose);
     }
+  }
+
+  private markRecent(req:ExpressRequest & {user:UserInfo},res:Response,fileId:number) {
+    const activity=this.activity;
+    if(activity)scheduleRecentAfterFinish(res,req.method,req.user.userId,fileId,()=>activity.markRecent(req.user,fileId));
   }
 }
 

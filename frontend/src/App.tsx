@@ -1,3 +1,4 @@
+import { ActivityPage } from './activity/ActivityPage'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Routes, Route, Navigate, Link, Outlet, useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom'
 
@@ -37,6 +38,7 @@ function App() {
             <Route path="folders/:folderId" element={<DirectoryRoute />} />
             <Route path="trash" element={<DirectoryRoute />} />
             <Route path="favorites" element={<FavoritesPage />} />
+            <Route path="activity" element={<ActivityPage />} />
             <Route path="search" element={<GlobalSearchPage />} />
             <Route path="libraries" element={<Navigate to="/files" replace />} />
             <Route path="libraries/:libraryId" element={<LibraryDirectoryRoute />} />
@@ -77,7 +79,7 @@ function LibraryDirectoryRoute() {
 
 function DirectoryRoute({ root = false }: { root?: boolean }) {
   const { revision, libraryRevision } = useOutletContext<{ revision: number; libraryRevision: number }>()
-  return <FileBrowserPage revision={revision} rootContent={root ? <LibraryShelf key={libraryRevision} /> : undefined} />
+  return <FileBrowserPage revision={revision} rootContent={root ? <><Link className="button button--ghost activity-mobile-shortcut" to="/files/activity"><Icon name="clock"/>Недавние и история</Link><LibraryShelf key={libraryRevision} /></> : undefined} />
 }
 
 function useOffline(): boolean {
@@ -288,6 +290,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
       </div>
       <div className="account-area">
         <Link className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} to="/files/favorites"><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></Link>
+        <Link className="button button--ghost liquid-topbar-button liquid-topbar-activity" aria-label="Недавние и история" aria-current={location.pathname === "/files/activity" ? "page" : undefined} to="/files/activity"><Icon name="clock"/><span className="liquid-topbar-label" aria-hidden="true">Активность</span></Link>
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

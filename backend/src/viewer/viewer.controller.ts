@@ -1,3 +1,4 @@
+import { scheduleRecentAfterFinish } from "../activity/recent-response";
 import {
   BadRequestException,
   Controller,
@@ -156,6 +157,7 @@ export class ViewerController {
       if (userCount >= MAX_USER_READS) throw tooManyViewerReads();
       this.userReads.set(access.userId, userCount + 1);
       chargedUserId = access.userId;
+      scheduleRecentAfterFinish(res,req.method,access.userId,access.fileId,()=>this.viewer.markRecent(access));
       await streamOriginalDownload(
         this.files, this.storage,
         { method: req.method, headers: req.headers, user: { userId: access.userId } },

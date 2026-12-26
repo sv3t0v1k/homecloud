@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { UploadWorkspaceEntity, LEGACY_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { StorageLocationEntity, LEGACY_STORAGE_LOCATION } from "../entities/storage-location.entity";
 import { randomUUID } from "node:crypto";
@@ -70,6 +71,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       await migrationRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(migrationRunner);
       await new SearchMetadataIndexes1792833500000().up(migrationRunner);
+      await new CreateFileActivity1792833600000().up(migrationRunner);
       await migrationRunner.commitTransaction();
     } catch (error) {
       if (migrationRunner.isTransactionActive) {
@@ -726,6 +728,20 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
   }
 
 
+
+  it("записывает только реальные перемещения файла и папки, без повторов и переименования", async () => {
+    const {user,source}=await createCopyRegressionSource();
+    const destination=await copyService.createFolder(user.id,"destination");
+    const child=await copyService.createFolder(user.id,"child");
+    await copyService.updateFile(user.id,source.id,{name:"renamed.bin"});
+    await copyService.moveFile(user.id,source.id,destination.folderId!);
+    await copyService.moveFile(user.id,source.id,destination.folderId!);
+    await copyService.moveFile(user.id,child.id,destination.folderId!);
+    await copyService.moveFile(user.id,child.id,destination.folderId!);
+    expect(await dataSource.query("SELECT file_id,kind FROM file_activity WHERE user_id=$1 ORDER BY id",[user.id])).toEqual([
+      {file_id:source.id,kind:"move"},{file_id:child.id,kind:"move"},
+    ]);
+  });
 
   it("B01: quota exhausted before physical copy", async () => {
     const { user, source, sourcePath, files } =

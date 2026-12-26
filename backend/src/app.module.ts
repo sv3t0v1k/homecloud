@@ -1,3 +1,4 @@
+import { ActivityModule } from "./activity/activity.module";
 import { validateProductionConfig } from "./common/production-config";
 import { Module } from "@nestjs/common";
 import { ConfigModule, ConfigService } from "@nestjs/config";
@@ -58,6 +59,7 @@ import { HealthController } from "./common/health.controller";
     UpdatesModule,
     ExternalLibrariesModule,
     FavoritesModule,
+    ActivityModule,
     CommonModule,
   ],
   controllers: [HealthController, MetricsController, StorageDiagnosticsController],

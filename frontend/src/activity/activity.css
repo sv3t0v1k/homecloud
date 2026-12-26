@@ -1,0 +1,32 @@
+.activity-tabs { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface-primary); }
+.activity-tabs button { border: 1px solid transparent; border-radius: 11px; background: transparent; color: var(--text-secondary); font: inherit; padding: 6px 16px; min-height: 36px; cursor: pointer; }
+.activity-tabs button[aria-pressed="true"] { border-color: var(--border-subtle); background: var(--surface-elevated); color: var(--text-primary); }
+.activity-tabs button:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.activity-note { margin: 12px 0 16px; font-size: 13px; overflow-wrap: anywhere; }
+.activity-list { list-style: none; padding: 0; margin: 0; }
+.activity-row { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 8px 12px; min-height: 60px; border-bottom: 1px solid var(--divider); }
+.activity-label { min-width: 0; display: flex; flex-direction: column; align-items: start; gap: 3px; }
+.activity-label .file-name { max-width: 100%; }
+.activity-label small { max-width: 100%; white-space: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.activity-actions { display: flex; gap: 4px; }
+.activity-actions .icon-button { min-width: 40px; min-height: 40px; padding: 6px; }
+.activity-pagination { display:flex; align-items:center; justify-content:center; gap:12px; margin-block: 16px; }
+.activity-refresh { min-width:44px; padding:8px; }
+.activity-summary-header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.activity-summary-counts { margin: 8px 0; }
+.activity-summary-counts > div { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:38px; border-bottom:1px solid var(--divider); }
+.activity-summary-counts dd { margin:0; font-variant-numeric:tabular-nums; }
+.ux-v2 .topbar .liquid-topbar-activity { --topbar-expanded-width:130px; --topbar-label-width:76px; }
+.ux-v2 .topbar .liquid-topbar-activity[aria-current="page"] { color:var(--accent); }
+.ux-v2 .activity-mobile-shortcut { display:none; }
+@media (max-width: 600px) {
+  .ux-v2 .topbar .account-area > .liquid-topbar-activity { display:none; }
+  .ux-v2 .activity-mobile-shortcut { display:inline-flex; align-items:center; gap:8px; min-height:44px; margin-bottom:8px; padding-inline:12px; }
+  .activity-row { padding-inline: 5px; gap: 7px; }
+  .activity-tabs { max-width:100%; }
+  .activity-tabs button { padding-inline:12px; }
+}
+
+@media (hover: hover) and (pointer: fine) and (min-width: 701px) {
+  .files-page .activity-row:is(:hover,:focus-within) .open-object[data-open-kind="preview"] { display:inline-flex; }
+}

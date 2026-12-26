@@ -1,3 +1,4 @@
+import { recordRecentFile } from "../activity/activity-store";
 import {
   HttpException,
   HttpStatus,
@@ -183,6 +184,14 @@ export class ViewerService {
       } finally {
         closeSync(fd);
       }
+    });
+  }
+
+  async markRecent(access: ViewerAccess) {
+    await this.files.withVisibleContentFile(access.userId, access.fileId, async (_file, manager) => {
+      const capability = await this.check(access, manager);
+      if (!await hasActiveAuthFamily(manager, access.userId, capability.authFamilyId)) return;
+      await recordRecentFile(manager, access.userId, access.fileId);
     });
   }
 

@@ -1,3 +1,4 @@
+import { recordFileActivity } from "../activity/activity-store";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "../uploads/owner-admission-replay";
 import { parseDatabaseSize } from "../common/database-size";
 import {
@@ -447,6 +448,7 @@ export class FilesService {
           "Cannot update folder via files endpoint",
         );
 
+      const previousParent = file.parentId ?? null;
       let destination = parentId === undefined ? file.parentId : parentId;
       if (restore && destination != null) {
         const [active] = await runner.manager.query(
@@ -475,6 +477,9 @@ export class FilesService {
         file.deletedAt = null;
       }
       await runner.manager.save(file);
+      if (!restore && !file.isDeleted && previousParent !== (file.parentId ?? null)) {
+        await recordFileActivity(runner.manager,userId,file.id,"move");
+      }
       await runner.commitTransaction();
       return file;
     } catch (error) {
@@ -529,6 +534,7 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
+      const previousParent = folder.parentId ?? null;
       const destination =
         data.parentId !== undefined ? data.parentId : folder.parentId;
       if (data.parentId != null) await this.assertNoCycle(id, data.parentId);
@@ -549,6 +555,9 @@ export class FilesService {
 
       await queryRunner.manager.save(folder);
       await queryRunner.manager.save(mirror);
+      if (!folder.isDeleted && previousParent !== (folder.parentId ?? null)) {
+        await recordFileActivity(queryRunner.manager,userId,mirror.id,"move");
+      }
       await queryRunner.commitTransaction();
       return mirror;
     } catch (error) {

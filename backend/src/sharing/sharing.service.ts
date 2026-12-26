@@ -1,3 +1,4 @@
+import { recordFileActivity } from "../activity/activity-store";
 import { Writable } from "stream";
 import { finished } from "node:stream/promises";
 import * as fs from "node:fs";
@@ -145,6 +146,7 @@ export class SharingService {
         await repository.save(shareLink);
         if (cover) await saveShareCover(manager, shareLink.id, cover);
         await saveShowcase(manager, shareLink.id, options);
+        await recordFileActivity(manager,userId,fileId,"share-create",`share:${shareLink.id}`);
         return shareLink;
       });
     } catch (error) {
@@ -979,13 +981,20 @@ export class SharingService {
   }
 
   async revokeShare(userId: number, shareId: number) {
-    // Update only the revocation flag. Saving a previously read entity could
-    // overwrite a download counter committed by an intervening admission.
-    const result = await this.shareLinkRepository.update(
-      { id: shareId, userId }, { isActive: false },
-    );
-    if (result.affected !== 1) throw new NotFoundException("Share link not found");
-    return { message: "Share link revoked successfully" };
+    return this.shareLinkRepository.manager.transaction(async manager => {
+      // Preserve owner -> share lock order and idempotent already-revoked response.
+      await lockDownloadOwner(manager,userId);
+      const repository = manager.getRepository(ShareLinkEntity);
+      const share = await repository.findOne({where:{id:shareId,userId}, lock:{mode:"pessimistic_write"}});
+      if (!share) throw new NotFoundException("Share link not found");
+      if (share.isActive) {
+        // Update only revocation flag, never overwrite concurrent counters.
+        const result = await repository.update({id:shareId,userId},{isActive:false});
+        if (result.affected !== 1) throw new NotFoundException("Share link not found");
+        await recordFileActivity(manager,userId,share.fileId,"share-revoke",`share:${shareId}`);
+      }
+      return { message: "Share link revoked successfully" };
+    });
   }
 
   async listUserShares(userId: number) {
