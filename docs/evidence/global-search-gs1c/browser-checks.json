@@ -1,0 +1,65 @@
+{
+  "version": "153.0.8010.12",
+  "results": [
+    {
+      "label": "desktop",
+      "geometry": {
+        "viewport": 1360,
+        "bodyWidth": 1360,
+        "panelWidth": 684,
+        "panelScroll": 682,
+        "panelClient": 682,
+        "spotScroll": 720,
+        "spotClient": 720,
+        "spotHeight": 587,
+        "spotFullHeight": 587
+      },
+      "calls": 2
+    },
+    {
+      "label": "mac-narrow",
+      "geometry": {
+        "viewport": 620,
+        "bodyWidth": 620,
+        "panelWidth": 580,
+        "panelScroll": 578,
+        "panelClient": 578,
+        "spotScroll": 604,
+        "spotClient": 604,
+        "spotHeight": 647,
+        "spotFullHeight": 647
+      },
+      "calls": 2
+    },
+    {
+      "label": "mobile-390",
+      "geometry": {
+        "viewport": 390,
+        "bodyWidth": 390,
+        "panelWidth": 350,
+        "panelScroll": 348,
+        "panelClient": 348,
+        "spotScroll": 374,
+        "spotClient": 374,
+        "spotHeight": 641,
+        "spotFullHeight": 641
+      },
+      "calls": 2
+    },
+    {
+      "label": "mobile-320",
+      "geometry": {
+        "viewport": 320,
+        "bodyWidth": 320,
+        "panelWidth": 280,
+        "panelScroll": 278,
+        "panelClient": 278,
+        "spotScroll": 304,
+        "spotClient": 304,
+        "spotHeight": 684,
+        "spotFullHeight": 802
+      },
+      "calls": 2
+    }
+  ]
+}

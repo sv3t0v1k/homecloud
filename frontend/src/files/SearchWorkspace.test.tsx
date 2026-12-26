@@ -143,6 +143,33 @@ async function advanceSearchTime(ms: number) {
 
 describe('global search in the shared authenticated workspace', () => {
 
+  it('holds a filter-only Spotlight search across close/reopen and closes the filter draft on Escape', async () => {
+    searchResult = { ...searchResult, files: [file()] }
+    renderWorkspace('/files')
+    const user = userEvent.setup()
+    await screen.findByRole('heading', { name: 'Мои файлы' })
+    await user.click(screen.getByRole('button', { name: 'Поиск во всех файлах' }))
+    const filter = screen.getByRole('button', { name: 'Фильтры' })
+    await user.click(filter)
+    await user.click(screen.getByRole('button', { name: 'Документы' }))
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('region', { name: 'Параметры фильтров' })).toBeNull()
+    expect(filter).toHaveFocus()
+    expect(searchCalls()).toHaveLength(0)
+    await user.click(filter)
+    await user.click(screen.getByRole('button', { name: 'Документы' }))
+    await user.click(screen.getByRole('button', { name: 'Применить фильтры' }))
+    await screen.findByRole('heading', { name: 'Результаты по фильтрам' })
+    expect(searchCalls()[0].params).toEqual({ type: 'document', offset: 0, limit: 20 })
+    await user.click(screen.getByRole('button', { name: 'Закрыть поиск' }))
+    await user.click(screen.getByRole('button', { name: 'Поиск во всех файлах' }))
+    await screen.findByRole('heading', { name: 'Результаты по фильтрам' })
+    expect(searchCalls()).toHaveLength(1)
+    expect(screen.getByRole('searchbox', { name: 'Название файла или папки' })).toHaveValue('')
+    await user.click(screen.getByRole('button', { name: 'Сбросить фильтры' }))
+    expect(screen.queryByRole('heading', { name: 'Результаты по фильтрам' })).toBeNull()
+    expect(searchCalls()).toHaveLength(1)
+  })
   it('automatically searches only the latest draft after Retry-After and can revisit a cached 429', async () => {
     const input = await beginRateLimitedSearch()
 

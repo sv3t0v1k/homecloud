@@ -18,7 +18,7 @@ import { FolderEntity } from "../entities/folder.entity";
 import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { allocateNamespaceName } from "./namespace-name";
-import { searchQuery } from "./search-input";
+import { SEARCH_TYPE_EXTENSIONS, SearchFilters, searchFilters, searchQuery } from "./search-input";
 import { assertVisibleAncestors } from "./file-visibility";
 import { FileCopyAdmissionService } from "./file-copy-admission.service";
 import {
@@ -1360,16 +1360,19 @@ export class FilesService {
     );
   }
 
-  async search(userId: number, query: string, limit = 20, offset = 0) {
-    return this.searchPage(userId, searchQuery(query), limit, offset);
+  async search(userId: number, query: string | null, limit = 20, offset = 0, rawFilters?: SearchFilters) {
+    const filters = searchFilters({ ...rawFilters });
+    const normalized = query === null && Object.keys(filters).length ? null : searchQuery(query);
+    return this.searchPage(userId, normalized, limit, offset, undefined, filters);
   }
 
   private async searchPage(
     userId: number,
-    query: string,
+    query: string | null,
     limit: number,
     offset: number,
     scope?: { parentId: number | null },
+    filters: SearchFilters = {},
   ) {
     if (
       !Number.isSafeInteger(limit) ||
@@ -1381,7 +1384,27 @@ export class FilesService {
     ) {
       throw new BadRequestException("Invalid search pagination");
     }
-    const pattern = `%${query.replace(/[!%_]/g, (char) => `!${char}`)}%`;
+    const pattern = query === null ? null : `%${query.replace(/[!%_]/g, (char) => `!${char}`)}%`;
+    const params: unknown[] = [userId, pattern, limit + 1, offset, scope !== undefined, scope?.parentId ?? null];
+    const bind = (value: unknown) => `$${params.push(value)}`;
+    const filePredicates: string[] = [];
+    const folderPredicates: string[] = [];
+    if (Object.keys(filters).length && filters.type !== "folder") folderPredicates.push("FALSE");
+    if (filters.type === "folder") filePredicates.push("FALSE");
+    const extension = "lower(substring(file.name from '^.+[.]([^.]+)$') COLLATE \"C\")";
+    if (filters.type && filters.type !== "folder") {
+      filePredicates.push(`${extension} = ANY(${bind(SEARCH_TYPE_EXTENSIONS[filters.type].split(" "))}::text[])`);
+    }
+    if (filters.ext !== undefined) filePredicates.push(`${extension} = ${bind(filters.ext)}::text`);
+    if (filters.minBytes !== undefined) filePredicates.push(`file.size >= ${bind(filters.minBytes)}::bigint`);
+    if (filters.maxBytes !== undefined) filePredicates.push(`file.size <= ${bind(filters.maxBytes)}::bigint`);
+    for (const [value, op] of [[filters.modifiedFrom, ">="], [filters.modifiedBefore, "<"]] as const) {
+      if (value === undefined) continue;
+      const bound = `(${bind(value)}::timestamptz AT TIME ZONE 'UTC')`;
+      if (filters.type === "folder") folderPredicates.push(`folder."updatedAt" ${op} ${bound}`);
+      else filePredicates.push(`file."updatedAt" ${op} ${bound}`);
+    }
+    const clauses = (predicates: string[]) => predicates.length ? " AND " + predicates.join(" AND ") : "";
     type SearchRow = {
       kind: "file" | "folder";
       id: number;
@@ -1435,7 +1458,7 @@ export class FilesService {
              AND "isFolder" AND NOT "isDeleted"
            ORDER BY id LIMIT 1
          ) mirror ON true
-         WHERE folder.name ILIKE $2 ESCAPE '!'
+         WHERE ($2::text IS NULL OR folder.name ILIKE $2 ESCAPE '!')${clauses(folderPredicates)}
          UNION ALL
          SELECT 'file' AS kind, file.id, file.name,
                 file."parentId", file.size, file."mimeType",
@@ -1444,20 +1467,13 @@ export class FilesService {
          FROM files file
          WHERE file."userId" = $1 AND NOT file."isDeleted" AND NOT file."isFolder"
            AND (file."parentId" IS NULL OR file."parentId" IN (SELECT id FROM visible_folders))
-           AND file.name ILIKE $2 ESCAPE '!'
+           AND ($2::text IS NULL OR file.name ILIKE $2 ESCAPE '!')${clauses(filePredicates)}
        )
        SELECT * FROM matches
        WHERE ($5::boolean = false OR (kind = 'file' AND "parentId" IS NOT DISTINCT FROM $6::integer))
        ORDER BY CASE kind WHEN 'folder' THEN 0 ELSE 1 END, name, id
        LIMIT $3 OFFSET $4`,
-          [
-            userId,
-            pattern,
-            limit + 1,
-            offset,
-            scope !== undefined,
-            scope?.parentId ?? null,
-          ],
+          params,
         );
       });
     } catch (error) {

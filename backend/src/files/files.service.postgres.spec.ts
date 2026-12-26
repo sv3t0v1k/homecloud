@@ -17,6 +17,7 @@ import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { FilesService } from "./files.service";
 import { FileCopyAdmissionService } from "./file-copy-admission.service";
+import { SearchMetadataIndexes1792833500000 } from "../migrations/1792833500000-SearchMetadataIndexes";
 import { FileCopyAdmission1792831300000 } from "../migrations/1792831300000-FileCopyAdmission";
 
 const testDatabaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -68,6 +69,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       await migrationRunner.connect();
       await migrationRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(migrationRunner);
+      await new SearchMetadataIndexes1792833500000().up(migrationRunner);
       await migrationRunner.commitTransaction();
     } catch (error) {
       if (migrationRunner.isTransactionActive) {
@@ -143,6 +145,71 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
   }
 
   describe("GS-1A: реальный PostgreSQL", () => {
+    it("combines filter-only metadata with exact size/date bounds and ownership", async () => {
+      const owner = await createUser();
+      const foreign = await createUser();
+      const legacy = await dataSource.getRepository(FolderEntity).save({name: "legacy", userId: owner.id});
+      const normal = await dataSource.getRepository(FolderEntity).save({name: "visible.mp4", userId: owner.id});
+      await createMirror(owner.id, normal.id, normal.name);
+      async function add(name: string, size: string, modified: string, userId = owner.id, parentId: number|null = null, isDeleted = false) {
+        const key = randomUUID();
+        await dataSource.query(`INSERT INTO files(name, size, "updatedAt", "userId", "parentId", "isDeleted", "storagePath", "storageLocationId", "relativeObjectKey")
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [name,size,modified,userId,parentId,isDeleted,'/storage/'+key,LEGACY_STORAGE_LOCATION.id,key]);
+      }
+      const lower = "2026-11-01T00:00:00.000";
+      const upper = "2026-12-01T00:00:00.000";
+      await add("A.MP4", "9007199254740993", lower, owner.id, normal.id);
+      await add("B.mp4", "9007199254740994", "2026-11-30T23:59:59.999");
+      await add("C.mp4", "9007199254740992", lower);
+      await add("D.mp4", "9007199254740995", upper);
+      await add("E.mp4.zip", "9007199254740993", lower);
+      await add(".mp4", "9007199254740993", lower);
+      await add("foreign.mp4", "9007199254740993", lower, foreign.id);
+      await add("legacy.mp4", "9007199254740993", lower, owner.id, legacy.id);
+      await add("trash.mp4", "9007199254740993", lower, owner.id, null, true);
+      const criteria = { type: "video" as const, ext: "mp4", minBytes: "9007199254740993", maxBytes: "9007199254740994", modifiedFrom: lower+"Z", modifiedBefore: upper+"Z" };
+      const search = service.search.bind(service);
+      const first = await search(owner.id, null, 1, 0, criteria);
+      expect(first.folders).toEqual([]);
+      expect(first.files.map(f => f.name)).toEqual(["A.MP4"]);
+      expect(first.hasMore).toBe(true);
+      const second = await search(owner.id, null, 1, 1, criteria);
+      expect(second.files.map(f => f.name)).toEqual(["B.mp4"]);
+      expect(second.hasMore).toBe(false);
+      expect((await search(owner.id, "A.", 20, 0, criteria)).files.map(f=>f.name)).toEqual(["A.MP4"]);
+      const folderPage = await search(owner.id, null, 20, 0, {type:"folder"});
+      expect(folderPage.files).toEqual([]);
+      expect(folderPage.folders.map(f=>f.name)).toEqual(["visible.mp4"]);
+      const exact = await search(owner.id, null, 20, 0, {ext:"mp4", maxBytes:"9007199254740993"});
+      expect(exact.files.map(f=>f.name)).toEqual(["A.MP4","C.mp4"]);
+      expect(exact.folders).toEqual([]);
+
+    });
+
+    it("uses partial metadata indexes for selective searches in a populated catalog", async () => {
+      const owner = await createUser();
+      await dataSource.query(`INSERT INTO files(name, size, "updatedAt", "userId", "storagePath", "storageLocationId", "relativeObjectKey")
+        SELECT 'row-'||i||'.txt', i, '2026-01-01'::timestamp, $1, '/synthetic/'||i, $2, 'synthetic-'||i
+        FROM generate_series(1,12000) i`, [owner.id, LEGACY_STORAGE_LOCATION.id]);
+      await dataSource.query(`INSERT INTO files(name, size, "updatedAt", "userId", "storagePath", "storageLocationId", "relativeObjectKey")
+        VALUES ('rare.MP4',1099511627776,'2026-12-01', $1,'/synthetic/rare',$2,'synthetic-rare')`, [owner.id,LEGACY_STORAGE_LOCATION.id]);
+      await dataSource.query('ANALYZE files');
+      const predicates = [
+        ["idx_search_file_extension", "lower(substring(name from '^.+[.]([^.]+)$') COLLATE \"C\") = 'mp4'"],
+        ["idx_search_file_size", "size >= 1099511627776"],
+        ["idx_search_file_modified", `"updatedAt" >= '2026-11-01'::timestamp`],
+      ];
+      for (const [index,predicate] of predicates) {
+        const [plan] = await dataSource.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+          SELECT id FROM files WHERE "userId"=$1 AND NOT "isDeleted" AND NOT "isFolder" AND ${predicate}
+          ORDER BY name,id LIMIT 21`, [owner.id]);
+        const evidence = JSON.stringify(plan);
+        expect(evidence).toContain(index);
+        console.info("Search metadata EXPLAIN", index, plan["QUERY PLAN"][0]["Execution Time"]);
+      }
+      expect((await service.search(owner.id, null, 20, 0, {type:"video", minBytes:"1099511627776"})).files.map(f=>f.name)).toEqual(["rare.MP4"]);
+    });
+
     it("L-01: передаёт актуальное поколение содержимого в каталог и поиск", async () => {
       const owner = await createUser();
       const files = dataSource.getRepository(FileEntity);

@@ -153,9 +153,14 @@ describe("GS-1A: JWT и лимит поиска", () => {
       .get(endpoint)
       .set("Authorization", `Bearer ${other}`)
       .query({ q: "report", userId: 42 })
+      .expect(400);
+    expect(response.body.userId).toBeUndefined();
+    const scoped = await request(app.getHttpServer())
+      .get(endpoint)
+      .set("Authorization", `Bearer ${other}`)
+      .query({ q: "report" })
       .expect(200);
-
-    expect(response.body.userId).toBe(43);
+    expect(scoped.body.userId).toBe(43);
     expect(search).toHaveBeenLastCalledWith(43, "report", 20, 0);
   });
   it("разделяет один бюджет между старым и новым поиском, HEAD/регистр/слеш не обходят его", async () => {

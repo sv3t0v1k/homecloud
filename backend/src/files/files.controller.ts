@@ -24,7 +24,7 @@ import { IsInt, IsOptional, IsString, MaxLength, Min, Matches, ValidateIf } from
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { attachmentContentDisposition } from "../common/content-disposition";
 import { FilesService } from "./files.service";
-import { searchPageNumber, searchQuery } from "./search-input";
+import { globalSearchInput, searchPageNumber, searchQuery } from "./search-input";
 import { viewerFingerprint } from "../viewer/viewer-content";
 import { StorageService } from "../storage/storage.service";
 
@@ -259,15 +259,12 @@ export class FilesController {
   @Get("search")
   async search(
     @NestRequest() req: ExpressRequest & { user: { userId: number } },
-    @Query("q") q?: string,
-    @Query("limit") limitRaw?: string,
-    @Query("offset") offsetRaw?: string,
+    @Query() raw: Record<string, unknown>,
   ) {
-    const query = searchQuery(q);
-    const limit = searchPageNumber(limitRaw, 20, 50, 1);
-    const offset = searchPageNumber(offsetRaw, 0, 10000);
+    const { query, limit, offset, filters } = globalSearchInput(raw);
     const result = await this.filesService.search(
       req.user.userId, query, limit, offset,
+      ...(Object.keys(filters).length ? [filters] : []),
     );
     return {
       ...result,
