@@ -250,7 +250,8 @@
     flex-wrap: wrap;
     column-gap: 8px;
     align-items: center;
-    padding: 5px 0 6px;
+    padding: 5px 7px 6px;
+    margin-block: 3px;
   }
   .files-page .directory-list:not(.directory-grid) .file-name-cell {
     display: flex;
@@ -274,6 +275,54 @@
   .files-page .directory-list:not(.directory-grid) .mobile-label,
   .files-page .directory-list .file-meta-empty { display: none; }
   .files-page .directory-list:not(.directory-grid) .file-meta:nth-child(4) { margin-inline-start: auto; }
+}
+
+/* Matte selection surface, independent of the glass controls.
+   The same row spacing is reserved before selection. */
+@media (max-width: 900px) {
+  .ux-v2 .files-page .directory-list:not(.directory-grid) {
+    --selected-row-surface: color-mix(in srgb, var(--accent) 12%, var(--surface-primary));
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected {
+    outline: none;
+    border-radius: 14px;
+    background: var(--selected-row-surface);
+    border-bottom-color: transparent;
+  }
+  .ux-v2 .directory-row.is-selected input[type=checkbox] { accent-color: var(--accent); }
+}
+
+/* Table layout is retained on wider mobile viewports. Rounded cell ends
+   create a single selection surface without depending on collapsed borders. */
+@media (min-width: 701px) and (max-width: 900px) {
+  .ux-v2 .files-page .directory-list:not(.directory-grid) {
+    border-collapse: separate;
+    border-spacing: 0 3px;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row > td {
+    border-bottom: 1px solid var(--divider);
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected {
+    background: transparent;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected > td {
+    background: var(--selected-row-surface);
+    border-bottom-color: transparent;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected > td:first-child {
+    border-start-start-radius: 14px;
+    border-end-start-radius: 14px;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected > td:last-child {
+    border-start-end-radius: 14px;
+    border-end-end-radius: 14px;
+  }
+}
+
+@media (max-width: 900px) and (forced-colors: active) {
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected {
+    outline: 1px solid Highlight;
+  }
 }
 
 /* The same object actions as the desktop menu, presented within thumb reach. */
