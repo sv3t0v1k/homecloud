@@ -43,7 +43,8 @@ postgres("Durable SHA256 admission and production SSD journal contract", () => {
           // текущая финализация SSD читает file_copy_operations через
           // storage-accounting, поэтому таблица обязана существовать.
           (Number(name.slice(0, 13)) < 1746825200000 ||
-            name.startsWith("1792831300000-")),
+            name.startsWith("1792831300000-") ||
+            name.startsWith("1792831800000-")),
       )
       .sort();
     const migrations = await Promise.all(

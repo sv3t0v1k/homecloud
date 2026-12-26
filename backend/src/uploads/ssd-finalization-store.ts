@@ -820,8 +820,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       );
       const [file] = await manager.query(
         `INSERT INTO files
-        (id,name,"storagePath","storageLocationId","relativeObjectKey",size,"mimeType",checksum,"parentId","userId","uploadId")
-        VALUES ($1,$2,$3,$4,$5,$6,$11,$7,$8,$9,$10) RETURNING *`,
+        (id,name,"storagePath","storageLocationId","relativeObjectKey",size,"mimeType",checksum,"parentId","userId","uploadId"${this.mode === "ssd" ? ',"contentGeneration","contentSha256","contentSize"' : ""})
+        VALUES ($1,$2,$3,$4,$5,$6,$11,$7,$8,$9,$10${this.mode === "ssd" ? ",gen_random_uuid(),$7::text,$6" : ""}) RETURNING *`,
         [
           id,
           chosenName,
