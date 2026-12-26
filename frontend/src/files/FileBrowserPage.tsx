@@ -970,7 +970,7 @@ function DirectoryTable({
     toast.dismissKey('file-download')
     try {
       await downloadOriginalFile(file)
-      toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })
+      toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })
     } catch (cause) {
       toast.notify({ kind: 'error', key: 'file-download', message: downloadErrorMessage(cause) })
     }
@@ -1039,7 +1039,7 @@ function DirectoryTable({
     const items = visibleSelection.map(({ kind, id }) => ({ kind, id }))
     try {
       await downloadSelectionArchive(items)
-      if (mounted.current) toast.notify({ kind: 'success', key: 'archive-download', message: 'ZIP передан браузеру. Состояние смотрите в его загрузках.' })
+      if (mounted.current) toast.notify({ kind: 'success', successMark: 'none', key: 'archive-download', message: 'ZIP передан браузеру. Состояние смотрите в его загрузках.' })
     } catch (cause) {
       if (mounted.current) setArchiveError(archiveDownloadErrorMessage(cause))
     } finally {
@@ -1335,7 +1335,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1605,11 +1605,14 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     }} type="button">{activeTreeRecovery.label}</button> : null}
   </div> : null
   if (!items.length && !treeNotice) return null
+  const allCompleted = items.length > 0 && completed === items.length && !treeNotice
+  const transferPhase = allCompleted ? 'completed' : uploading.some(item => !item.maintenanceWaiting) ? 'uploading' : saving ? 'saving' : 'idle'
   return <section
     className="upload-manager liquid-upload-dock"
     aria-label="Загрузки"
     data-collapsed={collapsed ? 'true' : 'false'}
-    data-completed={items.length > 0 && completed === items.length ? 'true' : 'false'}
+    data-completed={allCompleted ? 'true' : 'false'}
+    data-transfer-phase={transferPhase}
   >
     <button
       className="button button--ghost upload-summary"
@@ -1617,10 +1620,13 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       aria-controls="upload-list"
       aria-label="Пульт загрузок"
       aria-describedby="upload-dock-phases upload-dock-metrics"
-      onClick={() => setCollapsed(value => !value)}
+      onClick={(event) => {
+        if (!collapsed) event.currentTarget.focus()
+        setCollapsed(value => !value)
+      }}
       type="button"
     >
-      <span className="upload-dock-mark" aria-hidden="true"><Icon name="upload" /></span>
+      <span className="upload-dock-mark" aria-hidden="true"><Icon name={allCompleted ? 'check' : 'upload'} /></span>
       <span className="upload-dock-heading">
         <strong>Пульт загрузок</strong>
         <span className="upload-dock-subtitle" id="upload-dock-phases">{phases || "Нужно продолжить папку"}</span>
@@ -1636,14 +1642,18 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       <span className="upload-dock-chevron" aria-hidden="true"><Icon name="chevron" /></span>
     </button>
     <span className="sr-only" role="status">{phases}</span>
-    <div id="upload-list" hidden={collapsed}>
-      {treeNotice}
-      {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="upload-resume-hint muted">Выберите исходный файл или папку для докачки. Принятые части не отправятся повторно.</p> : null}
-      <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
-      {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
-      {completed + cancelled > 0 ? (
-        <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
-      ) : null}
+    <div className="upload-dock-body" aria-hidden={collapsed || undefined} {...(collapsed ? { inert: '' } : {})}>
+      <div className="upload-dock-reveal">
+        <div id="upload-list">
+          {treeNotice}
+          {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="upload-resume-hint muted">Выберите исходный файл или папку для докачки. Принятые части не отправятся повторно.</p> : null}
+          <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
+          {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
+          {completed + cancelled > 0 ? (
+            <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
+          ) : null}
+        </div>
+      </div>
     </div>
   </section>
 }
@@ -1701,6 +1711,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
       aria-describedby={`upload-destination-${item.id}`}
       data-upload-state={item.state}
       data-needs-file={item.needsFile ? 'true' : undefined}
+      data-transferring={item.state === 'uploading' && !item.maintenanceWaiting ? 'true' : undefined}
       data-all-accepted={allAccepted ? 'true' : undefined}
     >
     <div className="upload-queue-title">
@@ -1708,7 +1719,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         aria-hidden="true"
         className="upload-file-mark"
       >
-        <Icon name={completed ? 'check' : item.state === 'error' || item.state === 'unavailable' ? 'warning' : 'file'} />
+        <Icon name={completed ? 'check' : item.state === 'error' || item.state === 'unavailable' ? 'warning' : item.state === 'uploading' && !item.maintenanceWaiting ? 'upload' : 'file'} />
       </span>
 
       <div className="upload-file-copy">

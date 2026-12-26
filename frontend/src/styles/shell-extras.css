@@ -155,7 +155,14 @@
 
   .ux-v2 .workspace-dock > .toast-stack { grid-column: 1 / -1; order: 1; }
   .workspace-dock > .toast-stack:empty { display: none; }
-  .ux-v2 .workspace-dock > .liquid-upload-dock { grid-column: 1 / -1; order: 2; max-height: none; }
+  .ux-v2 .workspace-dock > .liquid-upload-dock {
+    grid-column: 1 / -1;
+    order: 2;
+    max-height: none;
+    width: min(100%, 440px);
+    justify-self: end;
+  }
+  .ux-v2 .workspace-dock > .liquid-upload-dock[data-collapsed="true"] { width: min(100%, 320px); }
   .workspace-dock .liquid-upload-dock #upload-list { max-height: 18dvh; }
   .ux-v2 .workspace-dock > .liquid-selection-dock {
     grid-column: 1 / -1;

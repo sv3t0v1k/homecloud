@@ -78,6 +78,15 @@ describe('ToastProvider', () => {
     expect(screen.getByText('Уведомление 5')).toBeInTheDocument()
   })
 
+  it('показывает знак подтвержденной операции только у успешного уведомления', async () => {
+    const user = userEvent.setup()
+    renderWithProvider((api) => api.notify({ message: 'Готово', kind: 'success' }))
+    await user.click(screen.getByRole('button', { name: 'Показать' }))
+    const mark = screen.getByRole('status').querySelector('[data-success-mark]')
+    expect(mark).toHaveAttribute('data-success-mark', 'check')
+    expect(mark).toHaveAttribute('aria-hidden', 'true')
+  })
+
   it('помечает ошибки ролью alert', async () => {
     const user = userEvent.setup()
     renderWithProvider((api) => api.notify({ message: 'Сбой', kind: 'error' }))
