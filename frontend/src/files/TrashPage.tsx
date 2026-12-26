@@ -110,7 +110,7 @@ export function TrashPage({
   const targets = items.filter((item) => selected.has(fileTargetKey(item)))
   return (
     <section aria-labelledby={embedded ? "trash-dialog-heading" : "trash-heading"} className="trash-page">
-      {(!embedded || items.length > 0) ? <header className="page-header">
+      {(!embedded || (items.length > 0 && targets.length === 0)) ? <header className="page-header">
         <div>
           {!embedded ? <>
             <p className="eyebrow">Удалённые объекты</p>
@@ -118,22 +118,22 @@ export function TrashPage({
           </> : null}
           <p className="page-description">Восстановите нужное или удалите навсегда. Безвозвратное удаление нельзя отменить.</p>
         </div>
-        <button className="button button--danger" disabled={items.length === 0 || pending !== null} onClick={(event) => { event.currentTarget.focus(); setConfirmation({
+        {targets.length === 0 ? <button className="button button--danger" disabled={items.length === 0 || pending !== null} onClick={(event) => { event.currentTarget.focus(); setConfirmation({
           title: 'Очистить корзину?',
           confirmLabel: 'Удалить всё навсегда',
           run: () => void mutate('empty', async () => { await emptyTrash(); setSelected(new Set()) }),
-        }) }} type="button"><Icon name="trash" />{pending === 'empty' ? 'Очищаем…' : 'Очистить корзину'}</button>
+        }) }} type="button"><Icon name="trash" />{pending === 'empty' ? 'Очищаем…' : 'Очистить корзину'}</button> : null}
       </header> : null}
       {items.length > 0 ? (
         <div className="trash-selection">
           <label className="trash-select-all">
             <input aria-label="Выбрать всё в корзине" checked={targets.length === items.length} disabled={pending !== null} onChange={(event) => setSelected(event.target.checked ? new Set(items.map(fileTargetKey)) : new Set())} type="checkbox" />
-            {' '}Выбрать всё
+            <span className="trash-select-all-label">Выбрать всё</span><span className="trash-select-all-compact" aria-hidden="true">Все</span>
           </label>
           {targets.length ? <div className="trash-selection-actions" role="group" aria-label="Действия с выбранными объектами">
             <span>Выбрано: {targets.length}</span>
-            <button className="button button--ghost" disabled={pending !== null} onClick={() => void mutateSelected('restore', targets)} type="button">Восстановить выбранное</button>
-            <button className="button button--danger" disabled={pending !== null} onClick={(event) => {
+            <button aria-label="Восстановить выбранное" title="Восстановить выбранное" className="button button--ghost trash-action trash-action--restore" disabled={pending !== null} onClick={() => void mutateSelected('restore', targets)} type="button"><Icon name="undo" /><span className="trash-action-label" aria-hidden="true">Восстановить выбранное</span></button>
+            <button aria-label="Удалить выбранное" title="Удалить выбранное" className="button button--danger trash-action trash-action--delete" disabled={pending !== null} onClick={(event) => {
               event.currentTarget.focus()
               setConfirmation({
                 title: 'Удалить выбранное навсегда?',
@@ -141,7 +141,7 @@ export function TrashPage({
                 targets,
                 run: () => void mutateSelected('delete', targets),
               })
-            }} type="button">Удалить выбранное</button>
+            }} type="button"><Icon name="trash" /><span className="trash-action-label" aria-hidden="true">Удалить выбранное</span></button>
           </div> : null}
         </div>
       ) : null}
@@ -150,21 +150,21 @@ export function TrashPage({
       {items.length === 0 ? <div className="empty-state"><Icon name="trash" height={36} width={36} /><h3>Корзина пуста</h3><p className="muted">Здесь появятся удалённые файлы и папки.</p></div> : (
         <ul className="trash-list" aria-label="Удалённые файлы и папки">{items.map((item) => {
           const key = `${item.kind}:${item.id}`
-          return <li className="trash-card" key={key}>
+          return <li className="trash-card" data-selected={selected.has(key) || undefined} key={key}>
             <input aria-label={`Выбрать ${item.name}`} type="checkbox" disabled={pending !== null} checked={selected.has(key)} onChange={() => setSelected((previous) => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next })} />
             <FileFormatIcon name={item.name} mimeType={item.kind === 'file' ? item.mimeType : undefined} isFolder={item.kind === 'folder'} className="item-icon" />
             <div className="trash-details">
               <h3 className="item-name">{item.name}</h3>
               <p className="muted">{item.kind === 'folder' ? 'Папка' : 'Файл'} · Удалено: <span className="mono">{item.deletedAt ? new Date(item.deletedAt).toLocaleString('ru-RU') : 'Дата неизвестна'}</span></p>
             </div>
-            <div className="trash-actions">
-              <button aria-label={`Восстановить ${item.name}`} className="button button--ghost" disabled={pending !== null} onClick={() => void mutate(`restore:${key}`, () => restoreTrashItem(item.kind, item.id), { kind: item.kind, id: item.id })} type="button">{pending === `restore:${key}` ? 'Восстанавливаем…' : 'Восстановить'}</button>
-              <button aria-label={`Удалить ${item.name} навсегда`} className="button button--danger" disabled={pending !== null} onClick={(event) => { event.currentTarget.focus(); setConfirmation({
+            {targets.length === 0 ? <div className="trash-actions">
+              <button aria-label={`Восстановить ${item.name}`} title={`Восстановить ${item.name}`} className="button button--ghost trash-action trash-action--restore" disabled={pending !== null} onClick={() => void mutate(`restore:${key}`, () => restoreTrashItem(item.kind, item.id), { kind: item.kind, id: item.id })} type="button"><Icon name="undo" /><span className="trash-action-label" aria-hidden="true">{pending === `restore:${key}` ? 'Восстанавливаем…' : 'Восстановить'}</span></button>
+              <button aria-label={`Удалить ${item.name} навсегда`} title={`Удалить ${item.name} навсегда`} className="button button--danger trash-action trash-action--delete" disabled={pending !== null} onClick={(event) => { event.currentTarget.focus(); setConfirmation({
                 title: `Удалить «${item.name}» навсегда?`,
                 confirmLabel: 'Удалить навсегда',
                 run: () => void mutate(`delete:${key}`, () => permanentlyDelete(item.kind, item.id), { kind: item.kind, id: item.id }),
-              }) }} type="button">{pending === `delete:${key}` ? 'Удаляем…' : 'Удалить навсегда'}</button>
-            </div>
+              }) }} type="button"><Icon name="trash" /><span className="trash-action-label" aria-hidden="true">{pending === `delete:${key}` ? 'Удаляем…' : 'Удалить навсегда'}</span></button>
+            </div> : null}
           </li>
         })}</ul>
       )}
