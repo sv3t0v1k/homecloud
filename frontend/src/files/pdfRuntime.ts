@@ -1,10 +1,10 @@
 import { getDocument, PDFWorker } from 'pdfjs-dist'
 import type { ViewerSession } from './viewerSession'
 import { HomeCloudPdfRangeTransport } from './pdfRangeTransport'
+import { MAX_PDF_BYTES, MAX_BUFFERED_PDF_BYTES } from './pdfLimits'
+export { MAX_PDF_BYTES, MAX_BUFFERED_PDF_BYTES } from './pdfLimits'
 
 export const PDFJS_VERSION = '6.5.438'
-export const MAX_PDF_BYTES = 256 * 1024 ** 2
-export const MAX_BUFFERED_PDF_BYTES = 16 * 1024 ** 2
 export const MAX_PDF_PAGES = 2000
 
 const RANGE_CHUNK_BYTES = 1024 ** 2

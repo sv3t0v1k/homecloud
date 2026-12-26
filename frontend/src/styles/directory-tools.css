@@ -230,7 +230,7 @@
 .open-object { display: none; }
 
 @media (any-pointer: coarse), (max-width: 700px) {
-  .files-page .open-object { display: inline-flex; }
+  .files-page .open-object[data-open-kind="chevron"] { display: inline-flex; }
   .files-page .file-actions { display: flex; align-items: flex-start; }
   .files-page .directory-header th:last-child { width: 108px; }
 }

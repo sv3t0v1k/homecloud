@@ -985,6 +985,13 @@ describe('PreviewModal', () => {
       name: 'Страница PDF 1',
     }) as HTMLCanvasElement
 
+    const toolbar = screen.getByRole('group', {name:'Управление PDF'})
+    expect(toolbar).toContainElement(screen.getByRole('group', {name:'Страницы PDF'}))
+    expect(toolbar).toContainElement(screen.getByRole('group', {name:'Масштаб и вид PDF'}))
+    expect(toolbar).toContainElement(screen.getByRole('group', {name:'Действия с PDF'}))
+    expect(screen.getByRole('group', {name:'Действия с PDF'})).toContainElement(screen.getByRole('button', {name:'На весь экран'}))
+    expect(screen.getByRole('group', {name:'Действия с PDF'})).toContainElement(screen.getByRole('button', {name:'Скачать оригинал'}))
+
     expect(document.querySelector('iframe')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
     expect(createObjectURL).not.toHaveBeenCalled()

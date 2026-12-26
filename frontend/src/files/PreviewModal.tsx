@@ -681,7 +681,7 @@ export function PreviewModal({
       >
         <div className="dialog-header">
           <div className="preview-heading">
-            <h3 className="preview-title" id="preview-title">Просмотр: {current.name}</h3>
+            <h3 className="preview-title" id="preview-title" title={current.name}>Просмотр: {current.name}</h3>
             {originalPdf && isOfficeCandidate(current.name) ? <span className="preview-counter">Office · только чтение</span> : null}
             {siblings && siblings.length > 1 && index >= 0 ? (
               <span className="preview-counter">{index + 1} из {siblings.length}</span>
@@ -732,7 +732,7 @@ export function PreviewModal({
         {state.status === 'error' ? <p className="alert alert--danger" role="alert">{state.message}</p> : null}
         {state.status === 'error' && state.action === 'retry' ? <button className="button button--primary" type="button" onClick={() => { closeButtonRef.current?.focus(); setAttempt((value) => value + 1) }}>Повторить просмотр</button> : null}
         {showZoomToolbar ? (
-          <div className="preview-zoom-toolbar" role="group" aria-label="Масштаб изображения">
+          <div className="preview-zoom-toolbar preview-control-group" role="group" aria-label="Масштаб изображения">
             <button
               aria-label="Уменьшить"
               className="icon-button"
@@ -875,29 +875,30 @@ export function PreviewModal({
           state.preview.type === 'original-pdf' &&
           state.pdf && state.onPdfError ? (
           <>
-            <div className="pdf-viewer-actions">
-              <button
-                className="preview-zoom-reset"
-                aria-pressed={expanded}
-                onClick={() => setExpanded(value => !value)}
-                type="button"
-              >
-                {expanded ? 'Свернуть' : 'На весь экран'}
-              </button>
-
-              <button
-                className="preview-zoom-reset"
-                disabled={downloadBusy}
-                onClick={() => void download()}
-                type="button"
-              >
-                {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
-              </button>
-            </div>
-
             <PdfViewer
               pdf={state.pdf}
               onError={state.onPdfError}
+              toolbarActions={(
+                <div className="preview-control-group pdf-viewer-actions" role="group" aria-label="Действия с PDF">
+                  <button
+                    className="preview-zoom-reset"
+                    aria-pressed={expanded}
+                    onClick={() => setExpanded(value => !value)}
+                    type="button"
+                  >
+                    {expanded ? 'Свернуть' : 'На весь экран'}
+                  </button>
+
+                  <button
+                    className="preview-zoom-reset"
+                    disabled={downloadBusy}
+                    onClick={() => void download()}
+                    type="button"
+                  >
+                    {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+                  </button>
+                </div>
+              )}
             />
           </>
         ) : null}
@@ -905,7 +906,7 @@ export function PreviewModal({
           state.preview.type === 'original-media' &&
           state.media ? (
           <>
-            <div className="media-viewer-actions">
+            <div className="preview-control-group media-viewer-actions" role="group" aria-label="Действия с медиа">
               {mediaKind === 'video' ? (
                 <button
                   className="preview-zoom-reset"

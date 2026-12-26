@@ -1,4 +1,5 @@
 import { supportsThumbnail } from './previewPng'
+import { canPreviewOwnedFile } from './previewCapability'
 import { formatBytes } from '../ui/formatBytes'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
@@ -956,7 +957,7 @@ function DirectoryTable({
     const file = contents.files.find((item) => item.id === numericId)
     if (!file) return []
     return [
-      { label: 'Просмотр', icon: 'file', onSelect: () => setPreviewFile(file) },
+      ...(canPreviewOwnedFile(file) ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: () => setPreviewFile(file) }] : []),
       ...favoriteItems(file.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void downloadFromMenu(file) },
       { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: file.id, name: file.name, isFolder: false, mimeType: file.mimeType, updatedAt: file.updatedAt }) },
@@ -1350,7 +1351,7 @@ function DirectoryTable({
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
       {previewFile ? <PreviewModal
         file={previewFile}
-        siblings={files}
+        siblings={files.filter(canPreviewOwnedFile)}
         latestFiles={contents.files}
         onClose={() => setPreviewFile(null)}
       /> : null}
@@ -1384,13 +1385,14 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     finally { downloadPending.current = false }
   }
   const favorites = useFavorites()
+  const previewable = canPreviewOwnedFile(file)
   return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}${highlighted ? ' is-located' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
-    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} name={file.name} mimeType={file.mimeType} /> : <FileFormatIcon name={file.name} mimeType={file.mimeType} />}<ObjectName name={file.name} onOpen={onPreview} /></td>
+    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} name={file.name} mimeType={file.mimeType} /> : <FileFormatIcon name={file.name} mimeType={file.mimeType} />}<ObjectName name={file.name} onOpen={previewable ? onPreview : undefined} /></td>
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
-    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu objectName={file.name} label={`Действия: ${file.name}`} disabled={disabled} items={[
-      { label: 'Просмотр', icon: 'file', onSelect: onPreview },
+    <td className="file-actions">{previewable ? <OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /> : null}<ActionMenu objectName={file.name} label={`Действия: ${file.name}`} disabled={disabled} items={[
+      ...(previewable ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: onPreview }] : []),
       ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },

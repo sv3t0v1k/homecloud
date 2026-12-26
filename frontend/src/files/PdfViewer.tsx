@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react'
 
 import type {
@@ -31,6 +32,8 @@ const RENDER_DEADLINE_MS = 30_000
 interface PdfViewerProps {
   pdf: PDFDocumentProxy
   onError(error: unknown): void
+  /** Optional viewer-specific actions rendered with the existing controls. */
+  toolbarActions?: ReactNode
 }
 
 interface PageProps extends PdfViewerProps {
@@ -220,6 +223,7 @@ function PdfPageCanvas({
 export function PdfViewer({
   pdf,
   onError,
+  toolbarActions,
 }: PdfViewerProps) {
   const [pageNumber, setPageNumber] = useState(1)
   const [pageInput, setPageInput] = useState('1')
@@ -392,106 +396,111 @@ export function PdfViewer({
         role="group"
         aria-label="Управление PDF"
       >
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={pageNumber === 1}
-          onClick={() => goToPage(pageNumber - 1)}
-          aria-label="Предыдущая страница"
-        >
-          ←
-        </button>
+        <div className="preview-control-group pdf-page-controls" role="group" aria-label="Страницы PDF">
+          <button
+            className="preview-zoom-reset"
+            type="button"
+            disabled={pageNumber === 1}
+            onClick={() => goToPage(pageNumber - 1)}
+            aria-label="Предыдущая страница"
+          >
+            ←
+          </button>
 
-        <form
-          className="pdf-viewer-page-form"
-          onSubmit={event => {
-            event.preventDefault()
-            goToPage(Number(pageInput))
-          }}
-        >
-          <input
-            aria-label="Номер страницы"
-            type="number"
-            min={1}
-            max={pdf.numPages}
-            step={1}
-            value={pageInput}
-            onChange={event => setPageInput(event.target.value)}
-          />
+          <form
+            className="pdf-viewer-page-form"
+            onSubmit={event => {
+              event.preventDefault()
+              goToPage(Number(pageInput))
+            }}
+          >
+            <input
+              aria-label="Номер страницы"
+              type="number"
+              min={1}
+              max={pdf.numPages}
+              step={1}
+              value={pageInput}
+              onChange={event => setPageInput(event.target.value)}
+            />
 
-          <span>из {pdf.numPages}</span>
+            <span>из {pdf.numPages}</span>
+
+            <button
+              className="preview-zoom-reset"
+              type="submit"
+            >
+              Перейти
+            </button>
+          </form>
 
           <button
             className="preview-zoom-reset"
-            type="submit"
+            type="button"
+            disabled={pageNumber === pdf.numPages}
+            onClick={() => goToPage(pageNumber + 1)}
+            aria-label="Следующая страница"
           >
-            Перейти
+            →
           </button>
-        </form>
+        </div>
 
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={pageNumber === pdf.numPages}
-          onClick={() => goToPage(pageNumber + 1)}
-          aria-label="Следующая страница"
-        >
-          →
-        </button>
+        <div className="preview-control-group pdf-zoom-controls" role="group" aria-label="Масштаб и вид PDF">
+          <button
+            className="preview-zoom-reset"
+            type="button"
+            aria-label="Уменьшить PDF"
+            disabled={effectiveZoom <= minZoom}
+            onClick={() => setZoom(
+              Math.max(minZoom, effectiveZoom / 1.25),
+            )}
+          >
+            −
+          </button>
 
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          aria-label="Уменьшить PDF"
-          disabled={effectiveZoom <= minZoom}
-          onClick={() => setZoom(
-            Math.max(minZoom, effectiveZoom / 1.25),
-          )}
-        >
-          −
-        </button>
+          <button
+            className="preview-zoom-reset"
+            type="button"
+            disabled={zoom === null}
+            onClick={() => setZoom(null)}
+          >
+            По ширине
+          </button>
 
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={zoom === null}
-          onClick={() => setZoom(null)}
-        >
-          По ширине
-        </button>
+          <button
+            className="preview-zoom-reset"
+            type="button"
+            aria-label="Увеличить PDF"
+            disabled={effectiveZoom >= MAX_ZOOM}
+            onClick={() => setZoom(
+              Math.min(MAX_ZOOM, effectiveZoom * 1.25),
+            )}
+          >
+            +
+          </button>
 
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          aria-label="Увеличить PDF"
-          disabled={effectiveZoom >= MAX_ZOOM}
-          onClick={() => setZoom(
-            Math.min(MAX_ZOOM, effectiveZoom * 1.25),
-          )}
-        >
-          +
-        </button>
+          <button
+            className="preview-zoom-reset"
+            type="button"
+            disabled={zoom === 1}
+            onClick={() => setZoom(1)}
+          >
+            100%
+          </button>
 
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={zoom === 1}
-          onClick={() => setZoom(1)}
-        >
-          100%
-        </button>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          aria-pressed={continuous}
-          onClick={() => {
-            if (!continuous) pendingJump.current = pageNumber
-            setContinuous(value => !value)
-          }}
-        >
-          {continuous ? 'Постранично' : 'Непрерывно'}
-        </button>
+          <button
+            className="preview-zoom-reset"
+            type="button"
+            aria-pressed={continuous}
+            onClick={() => {
+              if (!continuous) pendingJump.current = pageNumber
+              setContinuous(value => !value)
+            }}
+          >
+            {continuous ? 'Постранично' : 'Непрерывно'}
+          </button>
+        </div>
+        {toolbarActions}
       </div>
 
       <div

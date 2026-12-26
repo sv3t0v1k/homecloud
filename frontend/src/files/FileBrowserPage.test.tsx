@@ -22,6 +22,47 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = undefined
   })
 
+  it('offers preview only for metadata-backed supported files, including content-sniffed .bin text', async () => {
+    const fixtures = [
+      { ...file(900, 'raw.bin', 4096), mimeType: 'application/octet-stream' },
+      { ...file(901, 'safe-text.bin', 4096), mimeType: 'text/plain' },
+      { ...file(902, 'paper.pdf', 4096), mimeType: 'application/pdf' },
+      { ...file(903, 'photo.png', 4096), mimeType: 'image/png' },
+      { ...file(904, 'clip.mp4', 4096), mimeType: 'video/mp4' },
+      { ...file(905, 'archive.zip', 4096), mimeType: 'application/zip' },
+      { ...file(906, 'book.docx', 4096), mimeType: 'application/zip' },
+      { ...file(907, 'big.docx', 6 * 1024 ** 2), mimeType: 'application/zip' },
+    ]
+    let previewRequests = 0
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/files') return ok(config, fixtures)
+      if (config.url === '/files/folders') return ok(config, [])
+      if ((config.url?.includes('/previews/') && !config.url.endsWith('/thumbnail')) || config.url?.includes('/viewer/')) { previewRequests++; throw Error('Unexpected preview request') }
+      throw Error(`Unexpected request: ${config.url}`)
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    const raw = await screen.findByRole('button', { name: 'raw.bin' })
+    for (const n of ['raw.bin', 'archive.zip', 'big.docx']) expect(screen.queryByRole('button', { name: `Просмотреть ${n}` })).toBeNull()
+    for (const n of ['safe-text.bin', 'paper.pdf', 'photo.png', 'clip.mp4', 'book.docx']) expect(screen.getByRole('button', { name: `Просмотреть ${n}` })).toBeInTheDocument()
+    await user.dblClick(raw)
+    raw.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Действия: raw.bin' }))
+    expect(screen.queryByRole('menuitem', { name: 'Просмотр' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Скачать' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    fireEvent.contextMenu(raw.closest('tr')!)
+    expect(screen.queryByRole('menuitem', { name: 'Просмотр' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Скачать' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
+    expect(screen.queryByRole('button', { name: 'Просмотреть raw.bin' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Просмотреть safe-text.bin' })).toHaveAttribute('data-open-kind', 'preview')
+    expect(previewRequests).toBe(0)
+  })
+
   it('uses lazy thumbnails for GIF and supported videos while leaving other formats as icons', async () => {
     const formats = ['image/gif', 'video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'image/svg+xml']
     const observe = vi.fn()
