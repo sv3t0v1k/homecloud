@@ -115,13 +115,24 @@
     box-shadow: var(--lg-shadow);
   }
 
-  .ux-v2 .files-page .directory-toolbar .view-switch > button[aria-pressed="true"],
+  .ux-v2 .files-page .directory-toolbar .view-switch > .view-switch-icon[data-active="true"],
   .ux-v2 .spotlight-launcher-slot .global-search-launcher > svg {
     color: #d4ef91;
   }
 
-  .ux-v2 .directory-filter {
+  .ux-v2 .directory-filter,
+  .ux-v2 .directory-sort-trigger {
     border-radius: 14px;
+  }
+
+  .ux-v2 .directory-sort-trigger {
+    background: var(--lg-sheen), var(--lg-field);
+    box-shadow: var(--lg-shadow);
+    -webkit-backdrop-filter: var(--lg-optics);
+    backdrop-filter: var(--lg-optics);
+  }
+
+  .ux-v2 .directory-filter {
     color: var(--text-secondary);
     background: var(--lg-sheen), var(--lg-field);
     box-shadow: var(--lg-shadow);
@@ -146,6 +157,7 @@
   .ux-v2 .spotlight-panel::before,
   .ux-v2 .files-page :is(.files-page-header, .directory-list) .action-menu > .action-menu-popover,
   .ux-v2 .spotlight-search .action-menu-popover,
+  .ux-v2 .directory-sort-popover,
   .object-action-popover, .context-menu-popover,
   .ux-v2 .selection-toolbar.liquid-selection-dock,
   .ux-v2 .liquid-upload-dock,
@@ -165,6 +177,7 @@
   .ux-v2 .files-page :is(.files-page-header, .directory-list)
   .action-menu .action-menu-item:is(:hover, :focus):not(:disabled),
   .ux-v2 .spotlight-search .action-menu-item:is(:hover, :focus):not(:disabled),
+  .ux-v2 .directory-sort-option:is(:hover, :focus):not(:disabled),
   :is(.object-action-popover, .context-menu-popover, .object-actions-sheet)
   .action-menu-item:is(:hover, :focus):not(:disabled) {
     background: rgb(246 255 218 / 10%);

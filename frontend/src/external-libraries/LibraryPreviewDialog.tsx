@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { PdfViewer } from '../files/PdfViewer'
+import { tokenStorage } from '../auth/tokenStorage'
+import { isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT } from '../files/officePreview'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import type { PdfDocumentHandle } from '../files/pdfRuntime'
 import { downloadLibraryFile, fetchLibraryPreview, type LibraryPreview, type LibraryPreviewNode } from './libraryContent'
@@ -29,16 +31,18 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
 
   useEffect(() => {
     const controller = new AbortController()
+    const stopOwner = tokenStorage.onOwnerChange(() => { controller.abort(); setLoad({ error: true }); downloadRequest.current?.abort() })
     const timer = setTimeout(() => {
       controller.abort()
       setLoad({ error: true })
-    }, PREVIEW_TIMEOUT_MS)
+    }, isOfficeCandidate(name) ? 58_000 : PREVIEW_TIMEOUT_MS)
     void fetchLibraryPreview(libraryId, { id, name, bytes }, controller.signal, ...(favoriteVersion !== undefined ? [favoriteVersion] : [])).then(
       (content) => { if (!controller.signal.aborted) setLoad({ content }) },
       () => { if (!controller.signal.aborted) setLoad({ error: true }) },
     ).finally(() => clearTimeout(timer))
     return () => {
       clearTimeout(timer)
+      stopOwner()
       controller.abort()
       downloadRequest.current?.abort()
     }
@@ -68,7 +72,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
       </header>
       <div className="library-preview__surface">
         {'loading' in load && <p role="status">Загружаем предпросмотр…</p>}
-        {'error' in load && <p role="alert">{failureText}</p>}
+        {'error' in load && <p role="alert">{failureText}{isOfficeCandidate(name) ? ' ' + OFFICE_PREVIEW_LIMIT_TEXT : ''}</p>}
         {'content' in load && <LibraryContent content={load.content} name={name} />}
       </div>
       <footer className="library-preview__footer">
@@ -83,7 +87,7 @@ function LibraryPreviewBody({ libraryId, node: { id, name, bytes }, favoriteVers
 
 function LibraryContent({ content, name }: { content: LibraryPreview; name: string }) {
   switch (content.kind) {
-    case 'unsupported': return <p>Нет предпросмотра для этого формата или размера файла. Можно скачать оригинал.</p>
+    case 'unsupported': return <p>Нет предпросмотра для этого формата или размера файла. Можно скачать оригинал. {content.reason === 'office-limit' ? OFFICE_PREVIEW_LIMIT_TEXT : ''}</p>
     case 'text': return content.value ? <pre tabIndex={0}>{content.value}</pre> : <p>Файл пуст.</p>
     case 'image': return <LibraryImage blob={content.value} name={name} />
     case 'pdf': return <LibraryPdf data={content.value} />

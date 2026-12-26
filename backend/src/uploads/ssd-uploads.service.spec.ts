@@ -1,3 +1,4 @@
+import { storageTelemetry } from "../diagnostics/storage-telemetry";
 import * as fs from "node:fs";
 import { strict as assert } from "node:assert";
 import * as os from "node:os";
@@ -532,6 +533,8 @@ describe("SSD upload service portable API orchestration", () => {
   });
   it("deduplicates identical chunks and rejects a changed duplicate", async () => {
     const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);
+    const observed = jest.spyOn(storageTelemetry, "bytes");
+    try {
     await service.uploadChunk(7, session.uploadId, 0, bytes);
     await service.uploadChunk(7, session.uploadId, 0, bytes);
     expect(chunks).toHaveLength(1);
@@ -539,6 +542,8 @@ describe("SSD upload service portable API orchestration", () => {
     const changed = Buffer.from(bytes); changed[0] ^= 1;
     await expect(service.uploadChunk(7, session.uploadId, 0, changed)).rejects.toThrow("different content");
     expect(fs.readFileSync(path.join(session.tempPath, "0"))).toEqual(bytes);
+    expect(observed.mock.calls).toEqual([["intake", bytes.length]]);
+    } finally { observed.mockRestore(); }
   });
   it("defers ingress release while hashing/commit continues after request teardown", async () => {
     const session = await service.createUploadSession(7, "file.txt", bytes.length, bytes.length, undefined, expectedSha256);

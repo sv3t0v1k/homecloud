@@ -10,6 +10,7 @@ import {
   Header,
 } from "@nestjs/common";
 import { PreviewsService } from "./previews.service";
+import { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { isSessionVersion } from "../auth/session-token";
 import { Request as ExpressRequest } from "express";
@@ -64,6 +65,23 @@ export class PreviewsController {
     } finally {
       res.off("close", onClose);
     }
+  }
+
+  @Get(":id/office")
+  @Header("Cache-Control", "private, no-store")
+  @Header("Vary", "Authorization")
+  @Header("X-Content-Type-Options", "nosniff")
+  async office(@NestRequest() req: ExpressRequest & { user: UserInfo }, @Param("id") id: string, @Res() res: Response) {
+    const controller = new AbortController();
+    const close = () => controller.abort();
+    res.once("close", close);
+    if (res.destroyed) close();
+    try {
+      const pdf = await this.previewsService.getOfficePreview(req.user, parsePreviewId(id), controller.signal);
+      if (!controller.signal.aborted && !res.destroyed) res.set({ "Content-Type": "application/pdf", "Content-Length": String(pdf.length),
+        "Content-Security-Policy": "sandbox; default-src 'none'", "Content-Disposition": "inline" }).send(pdf);
+    } catch (error) { if (!controller.signal.aborted) throw error; }
+    finally { res.off("close", close); }
   }
 
   @Get(":id")

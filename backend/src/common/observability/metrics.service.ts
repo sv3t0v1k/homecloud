@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { recordStorageHttp } from "../../diagnostics/storage-telemetry";
 
 const BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
 const METHODS = new Set([
@@ -30,6 +31,7 @@ export class MetricsService {
     durationMs: number,
   ): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
+    recordStorageHttp(method, route, status);
     const safeMethod = METHODS.has(method) ? method : "OTHER";
     // Only pass static Express route templates; unknown traffic shares one series.
     const safeRoute = /^\/[-a-zA-Z0-9_/:.*]{0,150}$/.test(route)

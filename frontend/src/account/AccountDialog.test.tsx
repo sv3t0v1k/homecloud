@@ -34,6 +34,14 @@ describe('AccountDialog', () => {
     cleanup()
     apiClient.defaults.adapter = undefined
   })
+  it('shows server storage only for an admin', async () => {
+    const plain = render(<AccountDialog onClose={vi.fn()} />)
+    expect(screen.queryByRole('button', { name: 'Хранилище сервера' })).not.toBeInTheDocument()
+    plain.unmount()
+    session.user.role = 'ADMIN'
+    render(<AccountDialog onClose={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Хранилище сервера' })).toBeInTheDocument()
+  })
   it('admits only admins and lets them drain and reopen uploads from Settings', async () => {
     const user = userEvent.setup()
     const plain = render(<AccountDialog onClose={vi.fn()} />)

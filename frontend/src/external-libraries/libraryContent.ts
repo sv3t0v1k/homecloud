@@ -1,8 +1,9 @@
 import { apiRequest } from '../api/client'
 import { nativeDownloadUrl } from '../files/download'
+import { fetchOfficePdf, isOfficeCandidate, OFFICE_SOURCE_MAX } from '../files/officePreview'
 
 type PreviewKind = 'text' | 'png' | 'jpeg' | 'pdf'
-export type LibraryPreview = { kind: 'unsupported' } | { kind: 'text'; value: string }
+export type LibraryPreview = { kind: 'unsupported'; reason?: 'office-limit' } | { kind: 'text'; value: string }
   | { kind: 'image'; value: Blob } | { kind: 'pdf'; value: Uint8Array }
 export type LibraryPreviewNode = { id: string; name: string; bytes: string | null }
 
@@ -147,6 +148,16 @@ function jpeg(bytes: Uint8Array) {
 }
 
 export async function fetchLibraryPreview(libraryId: string, file: LibraryPreviewNode, signal: AbortSignal, favoriteVersion?: string): Promise<LibraryPreview> {
+  if (isOfficeCandidate(file.name)) {
+    const size = Number(file.bytes)
+    if (file.bytes === null || String(size) !== file.bytes || !Number.isSafeInteger(size) || size < 1 || size > OFFICE_SOURCE_MAX)
+      return { kind: 'unsupported', reason: 'office-limit' }
+    for (const id of [libraryId, file.id]) {
+      if (!id || id.length > 128 || /[^a-zA-Z0-9_-]/.test(id)) throw new Error('Invalid library entry')
+    }
+    const value = await fetchOfficePdf(`${downloadBase}/${libraryId}/${file.id}/office`, signal, favoriteVersion)
+    return { kind: 'pdf', value }
+  }
   const kind = kindFor(file.name)
   const size = file.bytes === null ? NaN : Number(file.bytes)
   if (!kind || file.bytes === null || String(size) !== file.bytes ||

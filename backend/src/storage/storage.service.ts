@@ -250,6 +250,25 @@ export class StorageService implements OnModuleDestroy {
     }
   }
 
+  /** Diagnostics inherit existing authority only; never enroll or probe here. */
+  diagnosticsAuthority() {
+    const capture = (id: string) => {
+      try { return { binding: this.registry.mounts.approved(id), fingerprint: this.registry.mounts.pinnedFingerprint(id) }; }
+      catch { return null; }
+    };
+    const flag = this.configService.get("UPLOAD_SSD_ENABLED");
+    const hdd = capture(LEGACY_STORAGE_ID);
+    let ssd = capture(SSD_UPLOAD_WORKSPACE.id);
+    // The SSD pin can exist even if getPreparedSsdRoot subsequently rejected
+    // two mounts on one device. Never represent that as separate capacity.
+    if (ssd) {
+      try { if (!hdd || JSON.parse(hdd.fingerprint)[0] === JSON.parse(ssd.fingerprint)[0]) ssd = null; }
+      catch { ssd = null; }
+    }
+    return { hdd, ssd, ssdConfigured: this.ssdBinding !== undefined,
+      ssdEnabled: flag === "true" || flag === true };
+  }
+
   getStoragePath(): string {
     this.registry.assertLegacyAccess();
     return this.storagePath;

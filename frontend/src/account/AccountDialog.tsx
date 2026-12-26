@@ -14,11 +14,12 @@ import { observeStorageChanges } from './storageChanges'
 import { changePassword, getStorageInfo, updateProfile, type StorageInfo } from './api'
 import { UpdatesSection } from './UpdatesSection'
 import { UsersSection } from './UsersSection'
+import { StorageDiagnosticsSection } from './StorageDiagnosticsSection'
 import { ShareAppearanceSection } from './ShareAppearanceSection'
 
 import { AdminLibraries } from '../external-libraries/ExternalLibrariesPage'
 
-type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance'
+type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance' | 'storage-diagnostics'
 
 const personalSections = [
   { id: 'profile', label: 'Профиль', icon: 'user' },
@@ -32,7 +33,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
   const [canUpdate, setCanUpdate] = useState(false)
   const isAdmin = session.user?.role === 'ADMIN'
   const activeSection =
-    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries' || section === 'maintenance') && !isAdmin) ? 'profile' : section
+    (section === 'updates' && !canUpdate) || ((section === 'users' || section === 'share-appearance' || section === 'libraries' || section === 'maintenance' || section === 'storage-diagnostics') && !isAdmin) ? 'profile' : section
   const lock = useRef(false)
   const close = () => { if (!lock.current) onClose() }
   const dialogRef = useDialogFocus(close)
@@ -85,7 +86,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
   }
   function selectSection(next: SettingsSection) {
     if (lock.current || next === activeSection) return
-    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance' || next === 'libraries' || next === 'maintenance') && !isAdmin)) return
+    if ((next === 'updates' && !canUpdate) || ((next === 'users' || next === 'share-appearance' || next === 'libraries' || next === 'maintenance' || next === 'storage-diagnostics') && !isAdmin)) return
 
     setError(null)
     setNotice(null)
@@ -148,6 +149,8 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
                 aria-pressed={activeSection === 'maintenance'} className="settings-nav-button" disabled={busy}
                 onClick={event => { event.currentTarget.focus(); selectSection('maintenance') }} type="button"
               ><Icon name="upload" /><span>Обслуживание</span></button> : null}
+              {isAdmin ? <button aria-pressed={activeSection === 'storage-diagnostics'} className="settings-nav-button" disabled={busy}
+                onClick={event => { event.currentTarget.focus(); selectSection('storage-diagnostics') }} type="button"><Icon name="folder" /><span>Хранилище сервера</span></button> : null}
               {isAdmin ? <button
                 aria-pressed={activeSection === 'users'}
                 className="settings-nav-button"
@@ -207,6 +210,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
           onAccessChange={setCanUpdate}
           showAccessError={isAdmin}
         />
+        {activeSection === 'storage-diagnostics' && isAdmin ? <StorageDiagnosticsSection key={session.user?.id} /> : null}
         {activeSection === 'users' && isAdmin ? <UsersSection
           onMutationBusyChange={setMutationBusy}
           currentUserId={session.user?.id}
