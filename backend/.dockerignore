@@ -27,3 +27,5 @@ coverage
 *.log
 native/*.node
 native/preview-decoder
+native/office-decoder
+native/office-kit
