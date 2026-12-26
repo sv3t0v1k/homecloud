@@ -267,6 +267,44 @@
   border-radius: 12px;
 }
 
+/* Size the Trash cards by the actual dialog content, not pointer type or
+   viewport alone: a narrow desktop window can have the same room as a phone. */
+.ux-v2 .trash-page .trash-list {
+  container: trash-list / inline-size;
+}
+
+@container trash-list (max-width: 650px) {
+  .ux-v2 .trash-page .trash-card {
+    display: grid;
+    grid-template-columns: 22px 40px minmax(0, 1fr);
+    gap: 8px 12px;
+    align-items: center;
+    padding-block: 14px;
+  }
+
+  .ux-v2 .trash-page .trash-details {
+    min-width: 0;
+  }
+
+  .ux-v2 .trash-page .trash-actions {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin: 0;
+    width: 100%;
+  }
+
+  .ux-v2 .trash-page .trash-actions > .button {
+    min-width: 0;
+    min-height: 44px;
+    white-space: normal;
+    justify-content: center;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* Keep the destructive confirmation in the same family. */
 .ux-v2 .trash-page > .dialog-overlay > .dialog-surface {
   border-radius: 24px;

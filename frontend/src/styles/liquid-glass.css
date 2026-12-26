@@ -92,11 +92,6 @@
     box-shadow: var(--lg-shadow);
   }
 
-  .ux-v2 .topbar .favorites-nav {
-    border-radius: 999px;
-    padding-inline: 12px;
-  }
-
   .ux-v2 .topbar .favorites-nav[aria-current="page"] {
     background-color: #39462b;
     color: #d4ef91;
@@ -197,11 +192,6 @@
     background-size: max(100%, 920px) 76%;
     background-position: 70% 36%;
     background-repeat: no-repeat;
-  }
-
-  @media (max-width: 1050px) {
-    .ux-v2 .topbar .favorites-nav-label { display: none; }
-    .ux-v2 .topbar .account-area > .favorites-nav { width: 44px; padding: 0; }
   }
 
   @media (max-width: 900px) {

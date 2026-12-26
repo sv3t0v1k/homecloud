@@ -816,6 +816,11 @@
   flex-shrink: 0;
 }
 
+.ux-v2 .topbar .liquid-topbar-favorites {
+  --topbar-expanded-width: 136px;
+  --topbar-label-width: 82px;
+}
+
 .ux-v2 .topbar .liquid-topbar-account {
   --topbar-expanded-width: 168px;
   --topbar-label-width: 114px;
