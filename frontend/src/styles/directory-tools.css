@@ -199,8 +199,14 @@
 
 .directory-sort { display: none; }
 .directory-sort--grid { display: inline-flex; }
-.directory-sort select {
+.directory-sort-menu { min-width: 0; }
+.directory-sort-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
   min-height: 44px;
+  width: 97px;
   max-width: 110px;
   padding-inline: 6px;
   color: var(--text-primary);
@@ -209,6 +215,14 @@
   border-radius: var(--radius-sm);
   font-size: 13px;
 }
+.directory-sort-trigger > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.directory-sort-trigger > svg { width: 14px; height: 14px; transform: rotate(90deg); }
+.directory-sort-trigger[aria-expanded="true"] > svg { transform: rotate(-90deg); }
+.directory-sort-popover { width: 160px; transition-property: opacity; }
+.directory-sort-option { justify-content: space-between; gap: var(--space-2); }
+.directory-sort-option[aria-checked="true"] { color: var(--accent); background: var(--surface-secondary); }
+.directory-sort-check { width: 18px; height: 18px; display: grid; place-items: center; flex: none; }
+.directory-sort-check svg { width: 16px; height: 16px; }
 .open-object { display: none; }
 
 @media (any-pointer: coarse), (max-width: 700px) {
@@ -226,7 +240,7 @@
   .directory-filter-input { min-width: 0; }
   .directory-filter-clear { width: 44px; min-height: 44px; }
   .directory-sort { display: inline-flex; }
-  .directory-sort select { min-width: 0; }
+  .directory-sort-trigger { min-width: 0; }
   .files-page .directory-list:not(.directory-grid) .directory-row {
     display: flex;
     flex-wrap: wrap;

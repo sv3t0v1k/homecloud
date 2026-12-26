@@ -633,13 +633,13 @@
 }
 
 .files-page .directory-toolbar
-.view-switch:has(> button:nth-child(2)[aria-pressed="true"])::before {
+.view-switch[aria-pressed="true"]::before {
   transform: translateX(44px);
 }
 
-/* Keep both action targets stationary. */
+/* One stationary action target with two decorative mode indicators. */
 .files-page .directory-toolbar
-.view-switch > .icon-button {
+.view-switch > .view-switch-icon {
   position: relative;
   z-index: 1;
 
@@ -649,10 +649,13 @@
   min-inline-size: 44px;
   min-block-size: 44px;
 
+  display: grid;
+  place-items: center;
   padding: 0;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
+  pointer-events: none;
 
   color: var(--text-secondary);
 
@@ -660,19 +663,13 @@
 }
 
 .files-page .directory-toolbar
-.view-switch > .icon-button:hover {
-  color: var(--text-primary);
-  background: transparent;
-}
-
-.files-page .directory-toolbar
-.view-switch > .icon-button[aria-pressed="true"] {
+.view-switch > .view-switch-icon[data-active="true"] {
   color: var(--accent);
   background: transparent;
 }
 
 .files-page .directory-toolbar
-.view-switch > .icon-button:focus-visible {
+.view-switch:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -681,21 +678,8 @@
 @media (prefers-reduced-motion: reduce) {
   .files-page .directory-toolbar .view-switch::before,
   .files-page .directory-toolbar
-  .view-switch > .icon-button {
+  .view-switch > .view-switch-icon {
     transition: none;
-  }
-}
-
-/* Fallback for browsers without relational selectors. */
-@supports not selector(:has(*)) {
-  .files-page .directory-toolbar
-  .view-switch::before {
-    display: none;
-  }
-
-  .files-page .directory-toolbar
-  .view-switch > .icon-button[aria-pressed="true"] {
-    background: var(--accent-soft);
   }
 }
 
@@ -735,8 +719,9 @@
     view-transition-name: homecloud-directory-view;
   }
 
-  html:has(.directory-list[data-view-crossfade])
-  ::view-transition {
+  /* The snapshot overlay is visual only, including during a quick second
+     press. The pseudo-element belongs to html (not to a descendant). */
+  html:has(.directory-list[data-view-crossfade])::view-transition {
     pointer-events: none;
   }
 

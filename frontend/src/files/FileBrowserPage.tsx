@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom'
 import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
 import { ObjectName, OpenObjectButton } from './FileOpenControls'
+import { DirectorySortMenu } from './DirectorySortMenu'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { useFavorites } from '../favorites/FavoritesContext'
 import { ownFavoriteKey } from '../favorites/favoriteTypes'
@@ -600,6 +601,71 @@ function DirectoryTable({
   const viewTransitionRef =
     useRef<ViewRequest | null>(null)
 
+  const viewToggleRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    // Chromium may hit-test html for a primary press during the brief native
+    // capture phase, even when the visual overlay has pointer-events:none.
+    // Recover that exact press via native pointer capture on the real button,
+    // never synthesize clicks or retarget another control's input.
+    let captured: { pointerId: number; button: HTMLButtonElement; x: number; y: number } | null = null
+    function inside(button: HTMLButtonElement, event: PointerEvent) {
+      const rect = button.getBoundingClientRect()
+      return button === viewToggleRef.current && button.isConnected && rect.width > 0 && rect.height > 0 &&
+        event.clientX >= rect.left && event.clientX < rect.right &&
+        event.clientY >= rect.top && event.clientY < rect.bottom
+    }
+    function release() {
+      const current = captured
+      captured = null
+      if (current?.button.hasPointerCapture(current.pointerId)) {
+        try { current.button.releasePointerCapture(current.pointerId) } catch { /* pointer ended */ }
+      }
+    }
+    function pointerDown(event: PointerEvent) {
+      release()
+      const button = viewToggleRef.current
+      if (!viewTransitionRef.current || !button || !event.isTrusted || !event.isPrimary || event.button !== 0 ||
+        event.target !== document.documentElement || !inside(button, event) || document.querySelector('[aria-modal="true"], [role="menu"]')) return
+      try {
+        button.setPointerCapture(event.pointerId)
+        captured = { pointerId: event.pointerId, button, x: event.clientX, y: event.clientY }
+      } catch { /* browser already ended this pointer */ }
+    }
+    function pointerMove(event: PointerEvent) {
+      if (captured?.pointerId !== event.pointerId) return
+      if (!inside(captured.button, event) || Math.hypot(event.clientX - captured.x, event.clientY - captured.y) > 8) release()
+    }
+    function pointerUp(event: PointerEvent) {
+      if (captured?.pointerId !== event.pointerId) return
+      if (document.querySelector('[aria-modal="true"], [role="menu"]')) release()
+      else pointerMove(event)
+      // Let the browser implicitly release a completed in-bounds press, and
+      // deliver its trusted click to the captured native button.
+      captured = null
+    }
+    function pointerCancel(event: PointerEvent) {
+      if (captured?.pointerId === event.pointerId) release()
+    }
+    document.addEventListener('pointerdown', pointerDown, true)
+    document.addEventListener('pointermove', pointerMove, true)
+    document.addEventListener('pointerup', pointerUp, true)
+    document.addEventListener('pointercancel', pointerCancel, true)
+    document.addEventListener('dragstart', release, true)
+    window.addEventListener('scroll', release, true)
+    window.addEventListener('blur', release)
+    return () => {
+      release()
+      document.removeEventListener('pointerdown', pointerDown, true)
+      document.removeEventListener('pointermove', pointerMove, true)
+      document.removeEventListener('pointerup', pointerUp, true)
+      document.removeEventListener('pointercancel', pointerCancel, true)
+      document.removeEventListener('dragstart', release, true)
+      window.removeEventListener('scroll', release, true)
+      window.removeEventListener('blur', release)
+    }
+  }, [])
+
   useEffect(() => {
     if (!viewMotion) return
     const timer = window.setTimeout(
@@ -1079,14 +1145,17 @@ function DirectoryTable({
           <div className="directory-tools">
             <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
             <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
-              <select aria-label="Критерий сортировки" value={sort.key} onChange={event => changeSort(event.target.value as SortKey)}>
-                <option value="name">Название</option><option value="type">Тип</option><option value="size">Размер</option><option value="updatedAt">Изменено</option>
-              </select>
+              <DirectorySortMenu sortKey={sort.key} onChange={changeSort} />
               <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
                 <Icon name={sort.direction === 'asc' ? 'sort-asc' : 'sort-desc'} />
               </button>
             </div>
-            <div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div>
+            <button type="button" className="view-switch" ref={viewToggleRef} aria-label="Вид плиткой" aria-pressed={view === 'grid'}
+              title={view === 'grid' ? 'Текущий вид: Плитка. Переключить на список' : 'Текущий вид: Список. Переключить на плитку'}
+              onClick={() => changeView((viewTransitionRef.current?.next ?? view) === 'list' ? 'grid' : 'list')}>
+              <span className="view-switch-icon" data-active={view === 'list'} aria-hidden="true"><Icon name="list" /></span>
+              <span className="view-switch-icon" data-active={view === 'grid'} aria-hidden="true"><Icon name="grid" /></span>
+            </button>
             <button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button>
           </div>
         </div>
