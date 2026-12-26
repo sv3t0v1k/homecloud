@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type TouchEvent as ReactTouchEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type TouchEvent as ReactTouchEvent } from 'react'
 
 import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
@@ -15,7 +15,7 @@ import { MediaViewer, MediaViewerError } from './MediaViewer'
 import { downloadOriginalFile } from './download'
 import { safeOperationError } from './operationErrors'
 import { Icon } from '../ui/Icon'
-import { LiquidCloseButton } from '../ui/LiquidCloseButton'
+import { PreviewTitlebar } from './PreviewTitlebar'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { PdfViewer } from './PdfViewer'
 import { fetchOfficePdf, isOfficeCandidate, OFFICE_PREVIEW_LIMIT_TEXT, OFFICE_SOURCE_MAX } from './officePreview'
@@ -73,6 +73,44 @@ export function PreviewModal({
   const [currentId, setCurrentId] = useState(file.id)
   const [zoom, setZoom] = useState<number | null>(null)
   const [expanded, setExpanded] = useState(false)
+  const [shelfOpen, setShelfOpen] = useState(false)
+  const shelfId = useId()
+  const shelfTrigger = useRef<HTMLButtonElement>(null)
+  const windowRef = useRef<HTMLDivElement>(null)
+  const nativeFullscreen = useRef(false)
+  const [compact, setCompact] = useState(() => Boolean(window.matchMedia?.('(max-width: 600px)').matches))
+  useEffect(() => {
+    const query = window.matchMedia?.('(max-width: 600px)')
+    const syncWidth = () => setCompact(Boolean(query?.matches))
+    query?.addEventListener?.('change', syncWidth)
+    const syncNative = () => {
+      if (windowRef.current && document.fullscreenElement === windowRef.current) {
+        nativeFullscreen.current = true
+        setExpanded(true)
+      } else if (nativeFullscreen.current) {
+        nativeFullscreen.current = false
+        setExpanded(false)
+      }
+    }
+    document.addEventListener('fullscreenchange', syncNative)
+    return () => {
+      query?.removeEventListener?.('change', syncWidth)
+      document.removeEventListener('fullscreenchange', syncNative)
+    }
+  }, [])
+
+  // On handsets the sheet already fills the layout viewport. Only offer a
+  // second expansion when the browser can actually remove its own chrome.
+  function toggleDocumentExpanded() {
+    const surface = windowRef.current
+    if (surface && document.fullscreenElement === surface) {
+      void document.exitFullscreen().catch(() => undefined)
+    } else if (compact && !expanded && surface?.requestFullscreen && document.fullscreenEnabled) {
+      void surface.requestFullscreen().catch(() => undefined)
+    } else {
+      setExpanded(value => !value)
+    }
+  }
   const [viewport, setViewport] = useState({ width: 0, height: 0 })
   const panRef = useRef<{
     pointerId: number
@@ -118,7 +156,7 @@ export function PreviewModal({
     const inset = 4
     if (frame.left < bounds.left + inset) rail.scrollLeft += frame.left - bounds.left - inset
     else if (frame.right > bounds.right - inset) rail.scrollLeft += frame.right - bounds.right + inset
-  }, [index, siblings])
+  }, [index, siblings, shelfOpen])
 
   const waitingForImage =
     state.status === 'ready' &&
@@ -663,7 +701,8 @@ export function PreviewModal({
       tabIndex={-1}
     >
       <div
-        className="dialog-surface preview-dialog"
+        className="dialog-surface preview-dialog ql-window"
+        ref={windowRef}
         data-original-image={originalImage ? 'true' : undefined}
         data-original-pdf={originalPdf ? 'true' : undefined}
         data-original-media={originalMedia ? 'true' : undefined}
@@ -679,74 +718,50 @@ export function PreviewModal({
             : undefined
         }
       >
-        <div className={`dialog-header${originalPdf || originalMedia ? " preview-document-header" : ""}`}>
-          <div className="preview-heading">
-            <h3 className="preview-title" id="preview-title" title={current.name}>Просмотр: {current.name}</h3>
-            {originalPdf && isOfficeCandidate(current.name) ? <span className="preview-counter">Office · только чтение</span> : null}
-            {siblings && siblings.length > 1 && index >= 0 ? (
-              <span
-                className="preview-counter preview-counter-numeric"
-                style={{ minInlineSize: `calc(${String(siblings.length).length * 2}ch + 1.5em)` }}
-              >{index + 1} из {siblings.length}</span>
-            ) : null}
-          </div>
-          {siblings && siblings.length > 1 ? (
-            <div className="preview-nav" role="group" aria-label="Листание файлов">
-              <button
-                aria-label="Предыдущий файл"
-                className="icon-button"
-                disabled={!canNavigatePrev}
-                onClick={() => navigate(-1)}
-                title="Предыдущий файл (←)"
-                type="button"
-              >
-                <Icon name="chevron-left" />
-              </button>
-              <button
-                aria-label="Следующий файл"
-                className="icon-button"
-                disabled={!canNavigateNext}
-                onClick={() => navigate(1)}
-                title="Следующий файл (→)"
-                type="button"
-              >
-                <Icon name="chevron" />
-              </button>
-            </div>
-          ) : null}
-          {originalPdf || originalMedia ? (
-            <div className="preview-control-group preview-document-actions" role="group" aria-label={originalPdf ? 'Действия с PDF' : 'Действия с медиа'}>
-              {originalPdf || mediaKind === 'video' ? (
-                <button
-                  className="icon-button"
-                  aria-label={expanded ? 'Свернуть' : 'На весь экран'}
-                  title={expanded ? 'Свернуть' : 'На весь экран'}
-                  aria-pressed={expanded}
-                  onClick={() => setExpanded(value => !value)}
-                  type="button"
-                >
-                  <Icon name={expanded ? 'fullscreen-exit' : 'fullscreen'} />
+        <PreviewTitlebar
+          fileName={current.name}
+          typeLabel={originalPdf ? (isOfficeCandidate(current.name) ? 'Office · только чтение' : 'PDF') :
+            originalImage ? 'Изображение' : originalMedia ? (mediaKind === 'video' ? 'Видео' : 'Аудио') :
+            state.status === 'ready' && state.preview.type === 'text' ? 'Текст' : 'Предпросмотр'}
+          kind={originalPdf || originalImage || originalMedia ? (originalPdf ? 'text' : originalImage ? 'image' : mediaKind === 'video' ? 'file-video' : 'file-audio') : 'file'}
+          siblings={siblings && frames.length > 0 ? { index: index + 1, total: siblings.length, id: shelfId, open: shelfOpen, toggle: () => setShelfOpen(open => !open), trigger: shelfTrigger } : undefined}
+          documentLabel={originalPdf ? 'Действия с PDF' : originalMedia ? 'Действия с медиа' : 'Действия с файлом'}
+          canExpand={(originalPdf || mediaKind === 'video') && (!compact || expanded || (document.fullscreenEnabled && typeof document.documentElement.requestFullscreen === 'function'))}
+          expanded={expanded}
+          onExpand={toggleDocumentExpanded}
+          canDownload={originalPdf || originalMedia || (state.status === 'ready' && state.preview.type === 'text')}
+          downloadBusy={downloadBusy} onDownload={() => void download()}
+          closeRef={closeButtonRef} onClose={close}
+        />
+        {frames.length > 0 && shelfOpen ? (
+          <section className="ql-shelf" id={shelfId} aria-label="Листание файлов"
+            onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                setShelfOpen(false)
+                shelfTrigger.current?.focus()
+              }
+            }}>
+            <button type="button" className="ql-command" disabled={!canNavigatePrev} onClick={() => navigate(-1)}
+              aria-label="Предыдущий файл" title="Предыдущий файл (←)"><Icon name="chevron-left" /></button>
+            <div className="ql-shelf-list" aria-label="Лента кадров" ref={filmstripRef} role="group">
+              {frames.map((frame, offset) => {
+                const frameIndex = filmstripStart + offset
+                const isCurrent = frameIndex === index
+                const title = isCurrent ? current.name : frame.name
+                return <button type="button" key={frame.id} ref={isCurrent ? activeFrameRef : undefined}
+                  aria-current={isCurrent ? 'true' : undefined} aria-label={`${frameIndex + 1}. ${title}`}
+                  onClick={() => navigate(frameIndex - index)} title={title}>
+                  <Icon name={isImageCandidate(frame) ? 'image' : 'file'} />
+                  <span>{title}</span>
                 </button>
-              ) : null}
-              <button
-                className="icon-button"
-                aria-label={downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
-                title={downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
-                disabled={downloadBusy}
-                onClick={() => void download()}
-                type="button"
-              >
-                <Icon name="download" />
-              </button>
+              })}
             </div>
-          ) : null}
-          <LiquidCloseButton
-            aria-label="Закрыть просмотр"
-            onClick={close}
-            ref={closeButtonRef}
-            title="Закрыть просмотр"
-          />
-        </div>
+            <button type="button" className="ql-command" disabled={!canNavigateNext} onClick={() => navigate(1)}
+              aria-label="Следующий файл" title="Следующий файл (→)"><Icon name="chevron" /></button>
+          </section>
+        ) : null}
         <div className="dialog-body preview-content" data-recovery={state.status === 'error' || (state.status === 'ready' && state.preview.type === 'unsupported') ? 'true' : undefined}>
         {state.status === 'loading' || waitingForImage ? (
           <div className="preview-loader" role="status">
@@ -822,9 +837,7 @@ export function PreviewModal({
             {state.preview.content === '' && !state.preview.truncated
               ? <p className="empty-state" role="status">Файл не содержит текста.</p>
               : <pre className="preview-text mono">{state.preview.content}</pre>}
-            <button className="button button--primary" type="button" disabled={downloadBusy} onClick={() => void download()}>
-              {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
-            </button>
+
           </div>
         ) : null}
         {state.status === 'ready' && state.preview.type === 'original-image' && state.imageUrl ? (
@@ -936,33 +949,7 @@ export function PreviewModal({
         ) : null}
         {downloadError ? <p className="alert alert--danger" role="alert">{downloadError}</p> : null}
         </div>
-        {frames.length > 0 ? (
-          <div className="preview-filmstrip" aria-label="Лента кадров" ref={filmstripRef} role="group">
-            {frames.map((frame, offset) => {
-              const frameIndex = filmstripStart + offset
-              const isCurrent = frameIndex === index
-              const title = isCurrent ? current.name : frame.name
-              return (
-                <button
-                  aria-current={isCurrent ? 'true' : undefined}
-                  aria-label={`${frameIndex + 1}. ${title}`}
-                  className="preview-filmstrip-frame"
-                  key={frame.id}
-                  ref={isCurrent ? activeFrameRef : undefined}
-                  onClick={() => navigate(frameIndex - index)}
-                  title={title}
-                  type="button"
-                >
-                  <span className="preview-filmstrip-mark" aria-hidden="true">
-                    <Icon name={isImageCandidate(frame) ? 'image' : 'file'} width={15} height={15} />
-                    <span className="preview-filmstrip-number">{String(frameIndex + 1).padStart(2, '0')}</span>
-                  </span>
-                  <span className="preview-filmstrip-name">{title}</span>
-                </button>
-              )
-            })}
-          </div>
-        ) : null}
+
       </div>
     </div>
   )

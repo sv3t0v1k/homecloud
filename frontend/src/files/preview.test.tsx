@@ -805,6 +805,7 @@ describe('PreviewModal', () => {
       render(<PreviewModal file={siblings[0]} siblings={siblings} onClose={() => undefined} />)
       await userEvent.click(await screen.findByRole('button', { name: 'Скачать оригинал' }))
       expect(signal?.aborted).toBe(false)
+      await userEvent.click(screen.getByRole('button', {name:/Показать файлы/}))
       await userEvent.click(screen.getByRole('button', { name: 'Следующий файл' }))
       expect(signal?.aborted).toBe(true)
       release()
@@ -847,7 +848,16 @@ describe('PreviewModal', () => {
     expect(await screen.findByText('file 21 body')).toBeInTheDocument()
     expect(screen.getByText('2 из 3')).toBeInTheDocument()
     expect(screen.getByText('2 из 3')).toHaveClass('preview-counter-numeric')
-    expect(screen.getByText('2 из 3').style.minInlineSize).toBe('calc(2ch + 1.5em)')
+    const files = screen.getByRole('button', { name: /Показать файлы/ })
+    expect(files).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('group', {name:'Лента кадров'})).toBeNull()
+    await user.click(files)
+    expect(files).toHaveAttribute('aria-expanded', 'true')
+    files.focus()
+    await user.keyboard('{Escape}')
+    expect(files).toHaveAttribute('aria-expanded', 'false')
+    expect(files).toHaveFocus()
+    await user.click(files)
     expect(screen.getByRole('button', { name: 'Предыдущий файл' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Следующий файл' })).toBeEnabled()
 
@@ -877,6 +887,9 @@ describe('PreviewModal', () => {
     render(<PreviewModal file={siblings[5]} siblings={siblings} onClose={() => undefined} />)
 
     expect(await screen.findByText('Доступный файл')).toBeVisible()
+    expect(screen.queryByRole('group', {name:'Лента кадров'})).toBeNull()
+    const disclose = screen.getByRole('button', {name:/Показать файлы/})
+    await user.click(disclose)
     const rail = screen.getByRole('group', { name: 'Лента кадров' })
     expect(rail.querySelectorAll('button')).toHaveLength(7)
     expect(rail.querySelector('img, video, audio')).toBeNull()
@@ -926,6 +939,7 @@ describe('PreviewModal', () => {
     start()
     end(65, 87)
     expect(await screen.findByRole('img', { name: 'Предпросмотр: second.png' })).toBeVisible()
+    await user.click(screen.getByRole('button', {name:/Показать файлы/}))
     expect(screen.getByRole('button', { name: 'Следующий файл' })).toBeDisabled()
   })
 
@@ -989,10 +1003,13 @@ describe('PreviewModal', () => {
 
     const toolbar = screen.getByRole('group', {name:'Управление PDF'})
     expect(toolbar).toContainElement(screen.getByRole('group', {name:'Страницы PDF'}))
+    const settings = screen.getByRole('button', {name:/Настройки вида/})
+    expect(settings).toHaveAttribute('aria-expanded','false')
+    fireEvent.click(settings)
     expect(toolbar).toContainElement(screen.getByRole('group', {name:'Масштаб и вид PDF'}))
     expect(toolbar).not.toContainElement(screen.getByRole('group', {name:'Действия с PDF'}))
-    expect(screen.getByRole('group', {name:'Действия с PDF'}).closest('.dialog-header')).not.toBeNull()
-    for (const name of ['Предыдущая страница', 'Следующая страница', 'Перейти', 'Уменьшить PDF', 'Увеличить PDF', 'По ширине', '100%', 'Непрерывно', 'На весь экран', 'Скачать оригинал']) {
+    expect(screen.getByRole('group', {name:'Действия с PDF'}).closest('header')).not.toBeNull()
+    for (const name of ['Предыдущая страница', 'Следующая страница', 'Уменьшить PDF', 'Увеличить PDF', 'По ширине', '100%', 'Непрерывно', 'На весь экран', 'Скачать оригинал']) {
       const button = screen.getByRole('button', {name})
       expect(button).toHaveAttribute('title', name)
       expect(button.querySelector('svg')).not.toBeNull()
@@ -1259,6 +1276,7 @@ describe('PreviewModal', () => {
     expect(requests).toEqual(['/viewer/38/prepare'])
     expect(video).toHaveAttribute('src', originalImageUrl(38))
 
+    fireEvent.click(screen.getByRole('button', {name:/Показать файлы/}))
     fireEvent.click(screen.getByRole('button', { name: 'Следующий файл' }))
 
     expect(await screen.findByText('next file')).toBeInTheDocument()

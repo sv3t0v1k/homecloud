@@ -164,22 +164,6 @@
     backdrop-filter: var(--lg-blur);
   }
 
-  .ux-v2 .preview-dialog:not(.library-preview):not([data-cinema-expanded='true']) {
-    background: var(--lg-sheen), var(--lg-dialog);
-    border-color: rgb(228 236 193 / 36%);
-    box-shadow: var(--lg-panel);
-  }
-  .ux-v2 .preview-dialog :is(.preview-control-group, .preview-nav),
-  .ux-v2 .preview-dialog > .dialog-header,
-  .ux-v2 .preview-dialog .preview-filmstrip-frame {
-    background: var(--lg-sheen), var(--surface-secondary);
-    border-color: var(--border-subtle);
-  }
-  .ux-v2 .preview-dialog .preview-filmstrip-frame[aria-current='true'] {
-    background: var(--lg-sheen), var(--accent-soft);
-    border-color: var(--accent-muted);
-  }
-
   .ux-v2 .liquid-upload-dock[data-completed="false"] {
     border-color: rgb(232 195 137 / 52%);
     background-color: var(--lg-transfer);
@@ -244,16 +228,5 @@
     .liquid-auth-card .auth-form > .button--primary:enabled:hover {
       filter: brightness(1.12);
     }
-  }
-}
-
-@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .ux-v2 .preview-dialog .pdf-viewer-toolbar {
-    background: var(--lg-sheen), var(--surface-secondary);
-  }
-  .ux-v2 .preview-dialog .preview-document-header :is(.preview-nav, .preview-document-actions),
-  .ux-v2 .preview-dialog .pdf-viewer-toolbar .preview-control-group {
-    background: none;
-    box-shadow: none;
   }
 }
