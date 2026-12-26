@@ -97,6 +97,32 @@
   color: #fff;
 }
 
+/* Preview only on capable tiles. Fine pointer hover reveals the eye;
+   keyboard focus makes it visible even with the pointer elsewhere. */
+@media (hover: hover) and (pointer: fine) {
+  .files-page .directory-grid .file-actions { display: flex; align-items: flex-start; }
+  .files-page .directory-grid .open-object[data-open-kind="preview"] {
+    display: inline-flex;
+    position: relative;
+    z-index: 2;
+    opacity: 0;
+    pointer-events: none;
+    background: transparent;
+    border-color: transparent;
+    color: #fff;
+  }
+  .files-page .directory-grid .open-object[data-open-kind="preview"] svg { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 35%)); }
+  .files-page .directory-grid .directory-row:hover .open-object[data-open-kind="preview"],
+  .files-page .directory-grid .directory-row .open-object[data-open-kind="preview"]:focus-visible,
+  .files-page .directory-grid .directory-row:has(:focus-visible) .open-object[data-open-kind="preview"] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (forced-colors: active) {
+  .files-page .directory-grid .open-object[data-open-kind="preview"] { color: ButtonText; }
+}
+
 /* Soft contrast around the controls, not opaque buttons. */
 .files-page .directory-grid .file-thumbnail {
   position: relative;

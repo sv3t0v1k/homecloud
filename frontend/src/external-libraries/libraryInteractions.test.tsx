@@ -81,6 +81,25 @@ it('keyboard opens the preview, but single pointer click only selects; download 
   expect(downloadLibraryFile).toHaveBeenCalledTimes(1)
 })
 
+it('does not request unsupported library previews or oversized recognized files', async () => {
+  const bin = { id: 'd'.repeat(64), kind: 'file', name: 'raw.bin', bytes: '1024' }
+  const bigPdf = { ...pdf, id: 'e'.repeat(64), name: 'big.pdf', bytes: String(17 * 1024 ** 2) }
+  defaults(cfg => cfg.url === `${base}/entries` ? response([bin, pdf, bigPdf]) : undefined)
+  renderLibrary()
+  const raw = await screen.findByRole('button', { name: bin.name })
+  expect(screen.queryByRole('button', { name: `Просмотреть ${bin.name}` })).toBeNull()
+  expect(screen.queryByRole('button', { name: `Просмотреть ${bigPdf.name}` })).toBeNull()
+  expect(screen.getByRole('button', { name: `Просмотреть ${pdf.name}` })).toBeInTheDocument()
+  fireEvent.doubleClick(raw)
+  fireEvent.click(raw, { detail: 0 })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: `Действия: ${bin.name}` }))
+  const menu = screen.getByRole('menu')
+  expect(within(menu).queryByRole('menuitem', { name: 'Просмотр' })).toBeNull()
+  expect(within(menu).getByRole('menuitem', { name: 'Скачать' })).toBeInTheDocument()
+  expect(downloadLibraryFile).not.toHaveBeenCalled()
+})
+
 it('keyboard and pointer open the folder menu, which restores focus when dismissed', async () => {
   defaults()
   renderLibrary()

@@ -66,3 +66,21 @@ it('does not celebrate a pending or failed favorite request', async () => {
   expect(error.closest('[role="alert"]')).toBeInTheDocument()
   expect(document.querySelector('[data-success-mark]')).toBeNull()
 })
+
+it('only exposes preview for supported owner and external favorites', async () => {
+  req.mockResolvedValue([
+    { key:'f-900',source:'owner',kind:'file',name:'raw.bin',fileId:900,size:'1024',mimeType:'application/octet-stream' },
+    { key:'f-901',source:'owner',kind:'file',name:'text.bin',fileId:901,size:'1024',mimeType:'text/plain' },
+    { key:'e-902',source:'external',kind:'file',name:'big.pdf',libraryId:'library',nodeId:'a'.repeat(64),size:String(17*1024**2) },
+    { key:'e-903',source:'external',kind:'file',name:'paper.pdf',libraryId:'library',nodeId:'b'.repeat(64),size:'1024' },
+  ])
+  render(app())
+  await screen.findByRole('button', { name:'raw.bin' })
+  expect(screen.queryByRole('button', { name:'Просмотреть raw.bin' })).toBeNull()
+  expect(screen.queryByRole('button', { name:'Просмотреть big.pdf' })).toBeNull()
+  expect(screen.getByRole('button', { name:'Просмотреть text.bin' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name:'Просмотреть paper.pdf' })).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name:'Действия: raw.bin' }))
+  expect(screen.queryByRole('menuitem', { name:'Просмотр' })).toBeNull()
+  expect(screen.getByRole('menuitem', { name:'Показать в папке' })).toBeInTheDocument()
+})

@@ -6,6 +6,8 @@ import {
   useState,
 } from 'react'
 
+import { PdfReaderControls } from './PdfReaderControls'
+
 import type {
   PDFDocumentProxy,
   PDFPageProxy,
@@ -31,11 +33,13 @@ const RENDER_DEADLINE_MS = 30_000
 interface PdfViewerProps {
   pdf: PDFDocumentProxy
   onError(error: unknown): void
+  /** Optional viewer-specific actions rendered with the existing controls. */
 }
 
 interface PageProps extends PdfViewerProps {
   pageNumber: number
   zoom: number | null
+  automatic: boolean
   availableWidth: number
   maxPixels: number
   onMeasure(page: number, size: PdfPageSize): void
@@ -45,6 +49,7 @@ function PdfPageCanvas({
   pdf,
   pageNumber,
   zoom,
+  automatic,
   availableWidth,
   maxPixels,
   onMeasure,
@@ -119,7 +124,7 @@ function PdfPageCanvas({
         const geometry = pdfCanvasGeometry(
           base.width,
           base.height,
-          zoom ?? availableWidth / base.width,
+          zoom ?? Math.min(automatic ? 1 : Infinity, availableWidth / base.width),
           window.devicePixelRatio || 1,
           maxPixels,
         )
@@ -195,6 +200,7 @@ function PdfPageCanvas({
     pdf,
     pageNumber,
     zoom,
+    automatic,
     availableWidth,
     maxPixels,
     onMeasure,
@@ -224,6 +230,7 @@ export function PdfViewer({
   const [pageNumber, setPageNumber] = useState(1)
   const [pageInput, setPageInput] = useState('1')
   const [zoom, setZoom] = useState<number | null>(null)
+  const [automatic, setAutomatic] = useState(true)
   const [availableWidth, setAvailableWidth] = useState(720)
   const [continuous, setContinuous] = useState(false)
   const [sizes, setSizes] = useState(
@@ -253,9 +260,9 @@ export function PdfViewer({
   }, [])
 
   const layout = useMemo(() => continuous
-    ? pdfContinuousLayout(pdf.numPages, sizes, availableWidth, zoom)
+    ? pdfContinuousLayout(pdf.numPages, sizes, availableWidth, zoom, automatic)
     : null,
-  [continuous, pdf.numPages, sizes, availableWidth, zoom])
+  [continuous, pdf.numPages, sizes, availableWidth, zoom, automatic])
 
   const currentSize = sizes.get(pageNumber)
 
@@ -268,7 +275,7 @@ export function PdfViewer({
       ).scale
     : 1
 
-  const effectiveZoom = zoom ?? fitScale
+  const effectiveZoom = zoom ?? Math.min(automatic ? 1 : Infinity, fitScale)
   const minZoom = Math.min(MIN_ZOOM, fitScale)
 
   function goToPage(value: number) {
@@ -388,113 +395,6 @@ export function PdfViewer({
       }}
     >
       <div
-        className="pdf-viewer-toolbar"
-        role="group"
-        aria-label="Управление PDF"
-      >
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={pageNumber === 1}
-          onClick={() => goToPage(pageNumber - 1)}
-          aria-label="Предыдущая страница"
-        >
-          ←
-        </button>
-
-        <form
-          className="pdf-viewer-page-form"
-          onSubmit={event => {
-            event.preventDefault()
-            goToPage(Number(pageInput))
-          }}
-        >
-          <input
-            aria-label="Номер страницы"
-            type="number"
-            min={1}
-            max={pdf.numPages}
-            step={1}
-            value={pageInput}
-            onChange={event => setPageInput(event.target.value)}
-          />
-
-          <span>из {pdf.numPages}</span>
-
-          <button
-            className="preview-zoom-reset"
-            type="submit"
-          >
-            Перейти
-          </button>
-        </form>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={pageNumber === pdf.numPages}
-          onClick={() => goToPage(pageNumber + 1)}
-          aria-label="Следующая страница"
-        >
-          →
-        </button>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          aria-label="Уменьшить PDF"
-          disabled={effectiveZoom <= minZoom}
-          onClick={() => setZoom(
-            Math.max(minZoom, effectiveZoom / 1.25),
-          )}
-        >
-          −
-        </button>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={zoom === null}
-          onClick={() => setZoom(null)}
-        >
-          По ширине
-        </button>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          aria-label="Увеличить PDF"
-          disabled={effectiveZoom >= MAX_ZOOM}
-          onClick={() => setZoom(
-            Math.min(MAX_ZOOM, effectiveZoom * 1.25),
-          )}
-        >
-          +
-        </button>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          disabled={zoom === 1}
-          onClick={() => setZoom(1)}
-        >
-          100%
-        </button>
-
-        <button
-          className="preview-zoom-reset"
-          type="button"
-          aria-pressed={continuous}
-          onClick={() => {
-            if (!continuous) pendingJump.current = pageNumber
-            setContinuous(value => !value)
-          }}
-        >
-          {continuous ? 'Постранично' : 'Непрерывно'}
-        </button>
-      </div>
-
-      <div
         ref={surfaceRef}
         className="pdf-viewer-surface"
         role="region"
@@ -526,7 +426,7 @@ export function PdfViewer({
                   <PdfPageCanvas
                     pdf={pdf}
                     pageNumber={number}
-                    zoom={zoom}
+                    zoom={zoom} automatic={automatic}
                     availableWidth={availableWidth}
                     maxPixels={maxPixels}
                     onMeasure={onMeasure}
@@ -541,7 +441,7 @@ export function PdfViewer({
             key={pageNumber}
             pdf={pdf}
             pageNumber={pageNumber}
-            zoom={zoom}
+            zoom={zoom} automatic={automatic}
             availableWidth={availableWidth}
             maxPixels={maxPixels}
             onMeasure={onMeasure}
@@ -549,6 +449,19 @@ export function PdfViewer({
           />
         )}
       </div>
+      <PdfReaderControls page={pageNumber} count={pdf.numPages}
+        draft={pageInput} setDraft={setPageInput} go={goToPage}
+        zoom={zoom} effectiveZoom={effectiveZoom}
+        canZoomIn={effectiveZoom < MAX_ZOOM} canZoomOut={effectiveZoom > minZoom}
+        zoomIn={() => setZoom(Math.min(MAX_ZOOM, effectiveZoom * 1.25))}
+        zoomOut={() => setZoom(Math.max(minZoom, effectiveZoom / 1.25))}
+        automatic={automatic && zoom === null} setAutomatic={() => {setAutomatic(true); setZoom(null)}}
+        setZoom={value => {setAutomatic(false); setZoom(value)}} continuous={continuous}
+        toggleContinuous={() => {
+          if (!continuous) pendingJump.current = pageNumber
+          setContinuous(value => !value)
+        }}
+      />
     </section>
   )
 }

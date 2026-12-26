@@ -1,4 +1,5 @@
 import { supportsThumbnail } from './previewPng'
+import { canPreviewOwnedFile } from './previewCapability'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/errors'
@@ -385,7 +386,8 @@ function SearchPageContent({
   }
   function openResult(result: Result) {
     if (result.kind === 'folder') navigateFromResult(result, `/files/folders/${result.item.id}`)
-    else setPreview(result.item)
+    else if (canPreviewOwnedFile(result.item)) setPreview(result.item)
+    else showInFolder(result)
   }
   function showInFolder(result: Result, crumbs?: SearchCrumb[]) {
     navigateFromResult(result, result.item.parentId === null ? '/files' : `/files/folders/${result.item.parentId}`, {
@@ -439,7 +441,7 @@ function SearchPageContent({
       <div className="search-result-copy"><button className="search-result-name" aria-label={result.item.name} disabled={resultsDisabled} onClick={() => openResult(result)} type="button"><HighlightedName name={result.item.name} query={committed ?? ''} /></button><div className="search-result-meta">{result.kind === 'folder' ? 'Папка' : `${fileType(result.item.mimeType)} · ${formatBytes(result.item.size)}`}<span aria-hidden="true"> · </span><time dateTime={result.item.updatedAt}>{formatDate(result.item.updatedAt)}</time></div></div>
       <button className="button button--ghost search-result-path" disabled={resultsDisabled} onClick={() => setPath(current => current?.result.kind === result.kind && current.result.item.id === result.item.id ? null : { result, status: 'loading', crumbs: [] })} aria-expanded={path?.result.kind === result.kind && path.result.item.id === result.item.id} aria-controls="search-result-location" aria-label={`Путь: ${result.item.name}`} type="button"><Icon name="folder" /><span>{result.item.parentId === null ? 'Мои файлы' : 'Расположение'}</span></button>
       <ActionMenu objectName={inline ? undefined : result.item.name} label={`Действия: ${result.item.name}`} disabled={resultsDisabled} items={[
-        { label: result.kind === 'folder' ? 'Открыть папку' : 'Предпросмотр', icon: result.kind === 'folder' ? 'folder' : 'file', onSelect: () => openResult(result) },
+        ...(result.kind === 'folder' || canPreviewOwnedFile(result.item) ? [{ label: result.kind === 'folder' ? 'Открыть папку' : 'Предпросмотр', icon: result.kind === 'folder' ? 'folder' as const : 'file' as const, onSelect: () => openResult(result) }] : []),
         { label: 'Показать в папке', icon: 'move', onSelect: () => showInFolder(result) },
         ...(result.kind === 'file' ? [{ label: downloadId === result.item.id ? 'Подготавливаем…' : 'Скачать', icon: 'download' as const, disabled: downloadId !== null, onSelect: () => void download(result.item) }] : []),
         { label: 'Поделиться', icon: 'link', onSelect: () => setShare({

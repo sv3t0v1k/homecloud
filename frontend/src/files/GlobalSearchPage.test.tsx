@@ -49,6 +49,19 @@ function renderSearch(path = '/files/search') {
 function searches() { return calls.filter(call => call.url === '/files/search') }
 
 describe('GlobalSearchPage through authenticated App and API client', () => {
+  it('does not advertise preview for search results whose format is unsupported', async () => {
+    handle = config => ok(config, { ...emptyPage(), files: [{ ...file(99, 'raw.bin'), mimeType: 'application/octet-stream' }] })
+    renderSearch('/files/search?q=raw')
+    await screen.findByRole('button', { name: 'raw.bin' })
+    await userEvent.click(screen.getByRole('button', { name: 'Действия: raw.bin' }))
+    expect(screen.queryByRole('menuitem', { name: 'Предпросмотр' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Скачать' })).toBeInTheDocument()
+    await userEvent.keyboard('{Escape}')
+    await userEvent.click(screen.getByRole('button', { name: 'raw.bin' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(calls.some(c => c.url?.includes('/previews/') || c.url?.includes('/viewer/'))).toBe(false)
+  })
+
   it('submits explicitly, trims into URL and does not query on keystrokes', async () => {
     handle = config => ok(config, { ...emptyPage(), files: [file(11, 'report.txt')] })
     renderSearch()
