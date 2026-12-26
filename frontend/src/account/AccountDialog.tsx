@@ -216,7 +216,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
           showAccessError={isAdmin}
         />
         {activeSection === 'activity-summary' && isAdmin ? <ActivitySummarySection key={session.user?.id} /> : null}
-=======
+        {activeSection === 'storage-diagnostics' && isAdmin ? <><div className="storage-analyzer-tabs storage-analyzer-tabs--server" role="group" aria-label="Хранилище сервера"><button type="button" aria-pressed={serverStorageTab === 'diagnostics'} onClick={() => setServerStorageTab('diagnostics')}>Диагностика</button><button type="button" aria-pressed={serverStorageTab === 'distribution'} onClick={() => setServerStorageTab('distribution')}>Распределение</button></div>{serverStorageTab === 'diagnostics' ? <StorageDiagnosticsSection key={session.user?.id} /> : <AdminStorageDistribution key={session.user?.id} />}</> : null}
         {activeSection === 'users' && isAdmin ? <UsersSection
           onMutationBusyChange={setMutationBusy}
           currentUserId={session.user?.id}
