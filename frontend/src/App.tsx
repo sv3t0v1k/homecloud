@@ -287,7 +287,7 @@ function Navbar({ onOpenAccount }: { onOpenAccount(): void }) {
         </button>
       </div>
       <div className="account-area">
-        <Link className="button button--ghost favorites-nav" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} to="/files/favorites"><Icon name="star" /><span className="favorites-nav-label">Избранное</span></Link>
+        <Link className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} to="/files/favorites"><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></Link>
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button
