@@ -151,3 +151,46 @@ export async function restoreHistoricalPlacement(manager: EntityManager, request
   await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[request.requestId,updated.contentGeneration]);
   return {id:request.requestId,generation:updated.contentGeneration};
 }
+
+interface ReplacementTarget extends ManagedFile { operationId: string; expectedGeneration: string }
+interface ReplacementPublication {
+  storageLocationId: string;
+  relativeObjectKey: string;
+  storagePath: string;
+  size: string;
+  mimeType: string;
+  sha256: string;
+  uploadId: string;
+}
+/** Called only under the existing owning session/user transaction at the
+ * SSD reservation and publication boundaries. Nothing is visible before commit. */
+export async function lockedReplacementTarget(manager: EntityManager, session: {
+  id: number; userId: number; parentId: number | null; filename: string; origin: string;
+}): Promise<ReplacementTarget | undefined> {
+  if (!manager.queryRunner?.isTransactionActive) throw new Error("Version publication requires transaction");
+  const [intent]=await manager.query(`SELECT id,"userId","fileId",kind,state,"expectedGeneration" FROM file_version_operations WHERE "sessionId"=$1 FOR UPDATE`,[session.id]);
+  if (!intent) return undefined;
+  if (intent.userId!==session.userId || intent.kind!=="replace" || intent.state!=="reserved" || session.origin!=="owner")
+    conflict("FILE_VERSION_CONFLICT","Replacement upload is no longer available");
+  const {file}=await lockTarget(manager,{requestId:intent.id,userId:session.userId,fileId:intent.fileId,expectedGeneration:intent.expectedGeneration});
+  if (file.contentGeneration!==intent.expectedGeneration || file.name!==session.filename || file.parentId!==session.parentId)
+    conflict("FILE_VERSION_CHANGED","File content changed; reopen its history");
+  const [pending]=await manager.query(`SELECT EXISTS(SELECT 1 FROM ssd_finalization_operations WHERE "cleanupState"='pending' AND ("fileId"=$1 OR "uploadId"=$2)) AS busy`,[file.id,file.uploadId]);
+  if(pending.busy) conflict("FILE_VERSION_BUSY","Previous file publication cleanup is pending");
+  return {...file,operationId:intent.id,expectedGeneration:intent.expectedGeneration};
+}
+
+/** The verified new object is already durable and the original SSD journal
+ * is marked committed with this same logical file ID in the calling transaction.
+ * SQL guard checks this exact receipt; no weaker arbitrary placement update. */
+export async function publishSsdReplacement(manager: EntityManager,target: ReplacementTarget,publication: ReplacementPublication): Promise<Record<string,unknown>> {
+  if(!manager.queryRunner?.isTransactionActive) throw new Error("Version publication requires transaction");
+  await manager.query(`INSERT INTO file_versions(id,"fileId","storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize")
+    SELECT $1,id,"storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize" FROM files WHERE id=$2`,[randomUUID(),target.id]);
+  const [file]=await manager.query(`WITH changed AS (UPDATE files SET "storageLocationId"=$2,"relativeObjectKey"=$3,"storagePath"=$4,size=$5,"mimeType"=$6,checksum=$7,"uploadId"=$8,"updatedAt"=now()
+    WHERE id=$1 AND "contentGeneration"=$9 RETURNING *) SELECT * FROM changed`,[target.id,publication.storageLocationId,publication.relativeObjectKey,publication.storagePath,publication.size,publication.mimeType,publication.sha256,publication.uploadId,target.expectedGeneration]);
+  if (!file || file.contentGeneration===target.expectedGeneration || !file.contentGeneration || file.contentSha256!==publication.sha256 || file.contentSize!==publication.size)
+    throw new Error("Missing verified SSD version publication");
+  await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[target.operationId,file.contentGeneration]);
+  return file;
+}

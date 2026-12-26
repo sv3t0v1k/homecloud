@@ -1,3 +1,4 @@
+import { lockedReplacementTarget, publishSsdReplacement } from "../files/file-version-store";
 import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -50,12 +51,13 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     private readonly db: DataSource,
     private readonly mode: "isolated" | "ssd" = "isolated",
     private readonly access?: PublicUploadAccess,
+    private readonly versionPublication = false,
   ) {}
 
   withPublicAccess(access: PublicUploadAccess): PostgresSsdFinalizationStore {
     if (this.mode !== "ssd" || !access)
       throw new Error("Public finalization requires the SSD store");
-    return new PostgresSsdFinalizationStore(this.db, "ssd", access);
+    return new PostgresSsdFinalizationStore(this.db, "ssd", access, this.versionPublication);
   }
 
   private canFinalizeOwnerName(session: { origin?: string; workspaceId?: string }): boolean {
@@ -246,7 +248,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     );
     // Once cleaned, ordinary file lifecycle is released. The retained journal remains the commit receipt.
     if (row.cleanupState === "cleaned") {
-      const file = files.find((value: FileEntity) => value.id === row.fileId);
+      const file = files.find((value: FileEntity) => value.id === row.fileId && value.uploadId === row.uploadId);
       if (this.access) {
         const [session] = await manager.query(
           `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE id=$1 FOR SHARE`,
@@ -636,6 +638,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         input.userId,
         session,
       );
+      if (this.versionPublication && !this.access)
+        await lockedReplacementTarget(manager, session);
       if (this.access) {
         const name = await allocateNamespaceName(
           manager, input.userId, session.parentId, session.filename, "file",
@@ -806,19 +810,25 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         ).length
       )
         throw new Error("Upload already has a File");
-      const chosenName = await allocateNamespaceName(
+      const replacement = this.versionPublication && !this.access
+        ? await lockedReplacementTarget(manager, session) : undefined;
+      const chosenName = replacement?.name ?? await allocateNamespaceName(
         manager, row.userId, row.parentId, row.filename, "file",
       );
       if (chosenName !== session.filename && !this.canFinalizeOwnerName(session))
         throw new ConflictException("Upload destination already exists");
-      const [{ id }]: Array<{ id: number }> = await manager.query(
+      const id: number = replacement?.id ?? (await manager.query(
         `SELECT nextval(pg_get_serial_sequence('files','id'))::int AS id`,
-      );
+      ))[0].id;
       await manager.query(
         `UPDATE ssd_finalization_operations SET state='committed',"fileId"=$2,filename=$3,"updatedAt"=now() WHERE id=$1`,
         [operationId, id, chosenName],
       );
-      const [file] = await manager.query(
+      const file = replacement ? await publishSsdReplacement(manager, replacement, {
+        storageLocationId: row.binding.targetStorageId, relativeObjectKey: row.binding.relativeObjectKey,
+        storagePath: row.binding.storagePath, size: String(row.totalSize), mimeType: row.mimeType ?? "application/octet-stream",
+        sha256: row.expectedSha256, uploadId: row.uploadId,
+      }) : (await manager.query(
         `INSERT INTO files
         (id,name,"storagePath","storageLocationId","relativeObjectKey",size,"mimeType",checksum,"parentId","userId","uploadId"${this.mode === "ssd" ? ',"contentGeneration","contentSha256","contentSize"' : ""})
         VALUES ($1,$2,$3,$4,$5,$6,$11,$7,$8,$9,$10${this.mode === "ssd" ? ",gen_random_uuid(),$7::text,$6" : ""}) RETURNING *`,
@@ -835,7 +845,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
           row.uploadId,
           row.mimeType ?? "application/octet-stream",
         ],
-      );
+      ))[0];
       await manager.query(
         `UPDATE users SET "storageUsed"="storageUsed"+$2::bigint,"updatedAt"=now() WHERE id=$1`,
         [row.userId, row.totalSize],
