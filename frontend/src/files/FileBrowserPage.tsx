@@ -1,10 +1,12 @@
 import { supportsThumbnail } from './previewPng'
+import { canPreviewOwnedFile } from './previewCapability'
 import { formatBytes } from '../ui/formatBytes'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { WorkspaceDockItem } from '../ui/WorkspaceDock'
 import { Icon } from '../ui/Icon'
 import { ObjectName, OpenObjectButton } from './FileOpenControls'
+import { DirectorySortMenu } from './DirectorySortMenu'
 import { LiquidCloseButton } from '../ui/LiquidCloseButton'
 import { useFavorites } from '../favorites/FavoritesContext'
 import { ownFavoriteKey } from '../favorites/favoriteTypes'
@@ -48,6 +50,7 @@ import {
   toggleSort,
   type DirectorySort,
   type SortKey,
+  type SortDirection,
 } from './directorySort'
 
 interface Crumb { id: number; name: string }
@@ -600,6 +603,71 @@ function DirectoryTable({
   const viewTransitionRef =
     useRef<ViewRequest | null>(null)
 
+  const viewToggleRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    // Chromium may hit-test html for a primary press during the brief native
+    // capture phase, even when the visual overlay has pointer-events:none.
+    // Recover that exact press via native pointer capture on the real button,
+    // never synthesize clicks or retarget another control's input.
+    let captured: { pointerId: number; button: HTMLButtonElement; x: number; y: number } | null = null
+    function inside(button: HTMLButtonElement, event: PointerEvent) {
+      const rect = button.getBoundingClientRect()
+      return button === viewToggleRef.current && button.isConnected && rect.width > 0 && rect.height > 0 &&
+        event.clientX >= rect.left && event.clientX < rect.right &&
+        event.clientY >= rect.top && event.clientY < rect.bottom
+    }
+    function release() {
+      const current = captured
+      captured = null
+      if (current?.button.hasPointerCapture(current.pointerId)) {
+        try { current.button.releasePointerCapture(current.pointerId) } catch { /* pointer ended */ }
+      }
+    }
+    function pointerDown(event: PointerEvent) {
+      release()
+      const button = viewToggleRef.current
+      if (!viewTransitionRef.current || !button || !event.isTrusted || !event.isPrimary || event.button !== 0 ||
+        event.target !== document.documentElement || !inside(button, event) || document.querySelector('[aria-modal="true"], [role="menu"]')) return
+      try {
+        button.setPointerCapture(event.pointerId)
+        captured = { pointerId: event.pointerId, button, x: event.clientX, y: event.clientY }
+      } catch { /* browser already ended this pointer */ }
+    }
+    function pointerMove(event: PointerEvent) {
+      if (captured?.pointerId !== event.pointerId) return
+      if (!inside(captured.button, event) || Math.hypot(event.clientX - captured.x, event.clientY - captured.y) > 8) release()
+    }
+    function pointerUp(event: PointerEvent) {
+      if (captured?.pointerId !== event.pointerId) return
+      if (document.querySelector('[aria-modal="true"], [role="menu"]')) release()
+      else pointerMove(event)
+      // Let the browser implicitly release a completed in-bounds press, and
+      // deliver its trusted click to the captured native button.
+      captured = null
+    }
+    function pointerCancel(event: PointerEvent) {
+      if (captured?.pointerId === event.pointerId) release()
+    }
+    document.addEventListener('pointerdown', pointerDown, true)
+    document.addEventListener('pointermove', pointerMove, true)
+    document.addEventListener('pointerup', pointerUp, true)
+    document.addEventListener('pointercancel', pointerCancel, true)
+    document.addEventListener('dragstart', release, true)
+    window.addEventListener('scroll', release, true)
+    window.addEventListener('blur', release)
+    return () => {
+      release()
+      document.removeEventListener('pointerdown', pointerDown, true)
+      document.removeEventListener('pointermove', pointerMove, true)
+      document.removeEventListener('pointerup', pointerUp, true)
+      document.removeEventListener('pointercancel', pointerCancel, true)
+      document.removeEventListener('dragstart', release, true)
+      window.removeEventListener('scroll', release, true)
+      window.removeEventListener('blur', release)
+    }
+  }, [])
+
   useEffect(() => {
     if (!viewMotion) return
     const timer = window.setTimeout(
@@ -798,6 +866,23 @@ function DirectoryTable({
   }, [selection.size])
   const [sort, setSort] = useState<DirectorySort>(() => readSavedSort(typeof sessionStorage === 'undefined' ? undefined : sessionStorage))
   const [filter, setFilter] = useState('')
+  const [compactTools, setCompactTools] = useState(() => Boolean(window.matchMedia?.('(max-width: 700px)').matches))
+  useEffect(() => {
+    const media = window.matchMedia?.('(max-width: 700px)')
+    if (!media) return
+    const update = () => setCompactTools(media.matches)
+    update()
+    media.addEventListener?.('change', update)
+    return () => media.removeEventListener?.('change', update)
+  }, [])
+  function changeDirection(direction: SortDirection) {
+    setSort(current => {
+      if (current.direction === direction) return current
+      const next = { ...current, direction }
+      saveSort(next, typeof sessionStorage === 'undefined' ? undefined : sessionStorage)
+      return next
+    })
+  }
   function changeSort(key: SortKey) {
     setSort((current) => {
       const next = toggleSort(current, key)
@@ -890,7 +975,7 @@ function DirectoryTable({
     const file = contents.files.find((item) => item.id === numericId)
     if (!file) return []
     return [
-      { label: 'Просмотр', icon: 'file', onSelect: () => setPreviewFile(file) },
+      ...(canPreviewOwnedFile(file) ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: () => setPreviewFile(file) }] : []),
       ...favoriteItems(file.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void downloadFromMenu(file) },
       { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: file.id, name: file.name, isFolder: false, mimeType: file.mimeType, updatedAt: file.updatedAt }) },
@@ -904,7 +989,7 @@ function DirectoryTable({
     toast.dismissKey('file-download')
     try {
       await downloadOriginalFile(file)
-      toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })
+      toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })
     } catch (cause) {
       toast.notify({ kind: 'error', key: 'file-download', message: downloadErrorMessage(cause) })
     }
@@ -973,7 +1058,7 @@ function DirectoryTable({
     const items = visibleSelection.map(({ kind, id }) => ({ kind, id }))
     try {
       await downloadSelectionArchive(items)
-      if (mounted.current) toast.notify({ kind: 'success', key: 'archive-download', message: 'ZIP передан браузеру. Состояние смотрите в его загрузках.' })
+      if (mounted.current) toast.notify({ kind: 'success', successMark: 'none', key: 'archive-download', message: 'ZIP передан браузеру. Состояние смотрите в его загрузках.' })
     } catch (cause) {
       if (mounted.current) setArchiveError(archiveDownloadErrorMessage(cause))
     } finally {
@@ -1076,17 +1161,20 @@ function DirectoryTable({
       <div className="directory-controls">
         <div className="directory-toolbar">
           <p className="muted">Папок: {contents.folders.length} · Файлов: {contents.files.length}{filtering ? ` · По фильтру: ${folders.length + files.length}` : ''}</p>
-          <div className="directory-tools">
-            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder="Фильтр по имени" type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
+          <div className="directory-tools" data-compact={compactTools}>
+            <label className="directory-filter"><Icon name="search" /><input aria-label="Фильтр по имени в этой папке" className="directory-filter-input" onChange={(event) => setFilter(event.target.value)} placeholder={compactTools ? "Фильтр" : "Фильтр по имени"} type="search" value={filter} />{filtering ? <button aria-label="Очистить фильтр" className="icon-button directory-filter-clear" onClick={() => setFilter('')} type="button"><Icon name="close" /></button> : null}</label>
             <div className={`directory-sort${view === 'grid' ? ' directory-sort--grid' : ''}`}>
-              <select aria-label="Критерий сортировки" value={sort.key} onChange={event => changeSort(event.target.value as SortKey)}>
-                <option value="name">Название</option><option value="type">Тип</option><option value="size">Размер</option><option value="updatedAt">Изменено</option>
-              </select>
-              <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
+              <DirectorySortMenu sortKey={sort.key} direction={sort.direction} compact={compactTools} onChange={changeSort} onDirectionChange={changeDirection} />
+              {!compactTools && <button className="icon-button" type="button" aria-label={sort.direction === 'asc' ? 'По возрастанию. Сменить направление' : 'По убыванию. Сменить направление'} onClick={() => changeSort(sort.key)}>
                 <Icon name={sort.direction === 'asc' ? 'sort-asc' : 'sort-desc'} />
-              </button>
+              </button>}
             </div>
-            <div className="view-switch" aria-label="Вид файлов"><button aria-label="Список" aria-pressed={view === 'list'} className={view === 'list' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('list')} type="button"><Icon name="list" /></button><button aria-label="Плитка" aria-pressed={view === 'grid'} className={view === 'grid' ? 'icon-button is-active' : 'icon-button'} onClick={() => changeView('grid')} type="button"><Icon name="grid" /></button></div>
+            <button type="button" className="view-switch" ref={viewToggleRef} aria-label="Вид плиткой" aria-pressed={view === 'grid'}
+              title={view === 'grid' ? 'Текущий вид: Плитка. Переключить на список' : 'Текущий вид: Список. Переключить на плитку'}
+              onClick={() => changeView((viewTransitionRef.current?.next ?? view) === 'list' ? 'grid' : 'list')}>
+              <span className="view-switch-icon" data-active={view === 'list'} aria-hidden="true"><Icon name="list" /></span>
+              <span className="view-switch-icon" data-active={view === 'grid'} aria-hidden="true"><Icon name="grid" /></span>
+            </button>
             <button aria-label="Горячие клавиши" className="icon-button shortcuts-trigger" onClick={() => setShortcutsOpen(true)} title="Горячие клавиши (?)" type="button"><Icon name="keyboard" /></button>
           </div>
         </div>
@@ -1266,7 +1354,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1281,7 +1369,7 @@ function DirectoryTable({
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
       {previewFile ? <PreviewModal
         file={previewFile}
-        siblings={files}
+        siblings={files.filter(canPreviewOwnedFile)}
         latestFiles={contents.files}
         onClose={() => setPreviewFile(null)}
       /> : null}
@@ -1315,13 +1403,14 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
     finally { downloadPending.current = false }
   }
   const favorites = useFavorites()
+  const previewable = canPreviewOwnedFile(file)
   return <tr data-object-key={`file:${file.id}`} className={`directory-row${selected ? ' is-selected' : ''}${highlighted ? ' is-located' : ''}`} draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onContextMenu={onContextMenu} onClick={(event) => { if (!(event.target as HTMLElement).closest('.file-actions, input, label')) onSelect(event) }}>
-    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} name={file.name} mimeType={file.mimeType} /> : <FileFormatIcon name={file.name} mimeType={file.mimeType} />}<ObjectName name={file.name} onOpen={onPreview} /></td>
+    <td className="file-name-cell"><label className="selection-hit"><input aria-label={`Выбрать ${file.name}`} type="checkbox" checked={selected} onChange={() => {}} onClick={(event) => onSelect(event, true)} /></label>{supportsThumbnail(file.mimeType) ? <FileThumbnail key={`${file.id}:${file.updatedAt}`} fileId={file.id} name={file.name} mimeType={file.mimeType} /> : <FileFormatIcon name={file.name} mimeType={file.mimeType} />}<ObjectName name={file.name} onOpen={previewable ? onPreview : undefined} /></td>
     <td className="file-meta"><span className="mobile-label">Тип: </span>{fileTypeLabel(file.mimeType)}</td>
     <td className="file-meta"><span className="mobile-label">Размер: </span>{formatBytes(file.size)}</td>
     <td className="file-meta"><span className="mobile-label">Изменено: </span>{formatDate(file.updatedAt)}</td>
-    <td className="file-actions"><OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /><ActionMenu objectName={file.name} label={`Действия: ${file.name}`} disabled={disabled} items={[
-      { label: 'Просмотр', icon: 'file', onSelect: onPreview },
+    <td className="file-actions">{previewable ? <OpenObjectButton icon="preview" label={`Просмотреть ${file.name}`} onOpen={onPreview} /> : null}<ActionMenu objectName={file.name} label={`Действия: ${file.name}`} disabled={disabled} items={[
+      ...(previewable ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: onPreview }] : []),
       ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },
@@ -1536,11 +1625,14 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
     }} type="button">{activeTreeRecovery.label}</button> : null}
   </div> : null
   if (!items.length && !treeNotice) return null
+  const allCompleted = items.length > 0 && completed === items.length && !treeNotice
+  const transferPhase = allCompleted ? 'completed' : uploading.some(item => !item.maintenanceWaiting) ? 'uploading' : saving ? 'saving' : 'idle'
   return <section
     className="upload-manager liquid-upload-dock"
     aria-label="Загрузки"
     data-collapsed={collapsed ? 'true' : 'false'}
-    data-completed={items.length > 0 && completed === items.length ? 'true' : 'false'}
+    data-completed={allCompleted ? 'true' : 'false'}
+    data-transfer-phase={transferPhase}
   >
     <button
       className="button button--ghost upload-summary"
@@ -1548,10 +1640,13 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       aria-controls="upload-list"
       aria-label="Пульт загрузок"
       aria-describedby="upload-dock-phases upload-dock-metrics"
-      onClick={() => setCollapsed(value => !value)}
+      onClick={(event) => {
+        if (!collapsed) event.currentTarget.focus()
+        setCollapsed(value => !value)
+      }}
       type="button"
     >
-      <span className="upload-dock-mark" aria-hidden="true"><Icon name="upload" /></span>
+      <span className="upload-dock-mark" aria-hidden="true"><Icon name={allCompleted ? 'check' : 'upload'} /></span>
       <span className="upload-dock-heading">
         <strong>Пульт загрузок</strong>
         <span className="upload-dock-subtitle" id="upload-dock-phases">{phases || "Нужно продолжить папку"}</span>
@@ -1567,14 +1662,18 @@ function UploadManager({ queue }: { queue: UploadQueue }) {
       <span className="upload-dock-chevron" aria-hidden="true"><Icon name="chevron" /></span>
     </button>
     <span className="sr-only" role="status">{phases}</span>
-    <div id="upload-list" hidden={collapsed}>
-      {treeNotice}
-      {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="upload-resume-hint muted">Выберите исходный файл или папку для докачки. Принятые части не отправятся повторно.</p> : null}
-      <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
-      {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
-      {completed + cancelled > 0 ? (
-        <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
-      ) : null}
+    <div className="upload-dock-body" aria-hidden={collapsed || undefined} {...(collapsed ? { inert: '' } : {})}>
+      <div className="upload-dock-reveal">
+        <div id="upload-list">
+          {treeNotice}
+          {items.some(item => item.needsFile && !item.canFinishWithoutSource && !item.cancellationPending) ? <p className="upload-resume-hint muted">Выберите исходный файл или папку для докачки. Принятые части не отправятся повторно.</p> : null}
+          <ul className="upload-queue">{items.map((item) => <UploadRow key={item.id} item={item} queue={queue} destination={item.destinationPath ?? (item.parentId === undefined ? 'Мои файлы' : destinations.get(item.parentId) ?? `Папка №${item.parentId}`)} />)}</ul>
+          {retryable > 0 ? <button type="button" className="button button--ghost upload-clear" onClick={() => queue.retryFailed()}>Повторить временные сбои ({retryable})</button> : null}
+          {completed + cancelled > 0 ? (
+            <button type="button" className="button button--ghost upload-clear" onClick={() => queue.dismissCompleted()}>Очистить завершённые</button>
+          ) : null}
+        </div>
+      </div>
     </div>
   </section>
 }
@@ -1632,6 +1731,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
       aria-describedby={`upload-destination-${item.id}`}
       data-upload-state={item.state}
       data-needs-file={item.needsFile ? 'true' : undefined}
+      data-transferring={item.state === 'uploading' && !item.maintenanceWaiting ? 'true' : undefined}
       data-all-accepted={allAccepted ? 'true' : undefined}
     >
     <div className="upload-queue-title">
@@ -1639,7 +1739,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
         aria-hidden="true"
         className="upload-file-mark"
       >
-        <Icon name={completed ? 'check' : item.state === 'error' || item.state === 'unavailable' ? 'warning' : 'file'} />
+        <Icon name={completed ? 'check' : item.state === 'error' || item.state === 'unavailable' ? 'warning' : item.state === 'uploading' && !item.maintenanceWaiting ? 'upload' : 'file'} />
       </span>
 
       <div className="upload-file-copy">

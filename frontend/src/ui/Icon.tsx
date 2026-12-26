@@ -48,6 +48,13 @@ import {
   Keyboard,
   RotateCw,
   Star,
+  Maximize,
+  Minimize,
+  MoveHorizontal,
+  Rows2,
+  Square,
+  Ratio,
+  CornerDownLeft,
 } from 'lucide-react'
 
 type IconName =
@@ -99,9 +106,23 @@ type IconName =
   | 'keyboard'
   | 'refresh'
   | 'star'
+  | 'fullscreen'
+  | 'fullscreen-exit'
+  | 'fit-width'
+  | 'pages-continuous'
+  | 'page-single'
+  | 'actual-size'
+  | 'enter'
 
 const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = {
   star: Star,
+  fullscreen: Maximize,
+  'fullscreen-exit': Minimize,
+  'fit-width': MoveHorizontal,
+  'pages-continuous': Rows2,
+  'page-single': Square,
+  'actual-size': Ratio,
+  enter: CornerDownLeft,
   search: Search,
   preview: Eye,
   'arrow-left': ArrowLeft,

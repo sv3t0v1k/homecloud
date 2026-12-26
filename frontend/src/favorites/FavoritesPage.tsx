@@ -7,11 +7,17 @@ import { ActionMenu } from '../ui/ActionMenu'
 import { useToast } from '../ui/toastContext'
 import { formatBytes } from '../ui/formatBytes'
 import { PreviewModal } from '../files/PreviewModal'
+import { canPreviewOwnedFile } from '../files/previewCapability'
+import { canPreviewLibraryFile } from '../external-libraries/libraryPreviewCapability'
 import { LibraryPreviewDialog } from '../external-libraries/LibraryPreviewDialog'
 import { ObjectName, OpenObjectButton } from '../files/FileOpenControls'
 import { useFavorites } from './FavoritesContext'
 import { type Favorite } from './favoriteTypes'
 import './favorites.css'
+
+function canOpen(item: Favorite) {
+  return item.kind === 'folder' || (item.source === 'owner' ? canPreviewOwnedFile(item) : canPreviewLibraryFile({ name: item.name, bytes: item.size }))
+}
 
 function directory(item: Favorite) {
   if (item.source === 'owner') {
@@ -58,7 +64,7 @@ export function FavoritesPage() {
       // and directory will again enforce their own permission boundaries.
       const current=await favorites.resolve(item.key)
       if (!active.current) return
-      if (current.kind==='folder' || locate) navigate(directory(current),locate && current.source==='owner'?{state:{target:{kind:'file',id:current.fileId}}}:undefined)
+      if (current.kind==='folder' || locate || !canOpen(current)) navigate(directory(current),current.kind==='file' && current.source==='owner'?{state:{target:{kind:'file',id:current.fileId}}}:undefined)
       else {
         if(current.source==='external' && !/^[a-f0-9]{64}$/.test(current.pinVersion??'')) throw new Error('Missing favorite binding')
         setPreviewItem(current)
@@ -69,7 +75,7 @@ export function FavoritesPage() {
   }
   function actions(item: Favorite): ContextMenuItem[] {
     return [
-      {label:item.kind==='folder'?'Открыть':'Просмотр',icon:item.kind==='folder'?'folder':'preview',onSelect:()=>open(item)},
+      ...(canOpen(item) ? [{label:item.kind==='folder'?'Открыть':'Просмотр',icon:item.kind==='folder'?'folder' as const:'preview' as const,onSelect:()=>open(item)}] : []),
       ...(item.kind==='file'?[{label:'Показать в папке',icon:'folder' as const,onSelect:()=>void open(item,true)}]:[]),
       ...(favorites?[favorites.action(item.key)]:[]),
     ]
@@ -84,9 +90,9 @@ export function FavoritesPage() {
     {!opening && favorites?.status === 'ready' && favorites.items.length > 0 ? <ul className="favorites-list" aria-label="Избранные объекты">
       {favorites.items.map(item => <li className="directory-row favorite-row" key={item.key} onContextMenu={event=>showMenu(event,item)} onKeyDown={event=>{ if(event.key==="ContextMenu"||(event.shiftKey&&event.key==="F10")) showMenu(event,item) }}>
         <FileFormatIcon name={item.name} mimeType={item.mimeType} isFolder={item.kind==='folder'} />
-        <div className="favorite-label"><ObjectName name={item.name} onOpen={()=>open(item)} /><small className="muted">{item.source==='external'?'Внешняя библиотека':'Мои файлы'}{item.kind==='file' && item.size!==null ? ' · '+formatBytes(item.size) : ''}</small></div>
+        <div className="favorite-label"><ObjectName name={item.name} onOpen={()=>open(item,!canOpen(item))} /><small className="muted">{item.source==='external'?'Внешняя библиотека':'Мои файлы'}{item.kind==='file' && item.size!==null ? ' · '+formatBytes(item.size) : ''}</small></div>
         <div className="file-actions">
-          <OpenObjectButton icon={item.kind==='folder'?'chevron':'preview'} label={`${item.kind==='folder'?'Открыть':'Просмотреть'} ${item.name}`} onOpen={()=>open(item)} />
+          {canOpen(item) ? <OpenObjectButton icon={item.kind==='folder'?'chevron':'preview'} label={`${item.kind==='folder'?'Открыть':'Просмотреть'} ${item.name}`} onOpen={()=>open(item)} /> : null}
           <ActionMenu objectName={item.name} label={`Действия: ${item.name}`} items={actions(item)} />
         </div>
       </li>)}

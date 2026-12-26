@@ -10,6 +10,7 @@ import { Icon } from '../ui/Icon'
 import { FileFormatIcon } from '../files/FileFormatIcon'
 import { formatBytes } from '../ui/formatBytes'
 import { downloadLibraryFile } from './libraryContent'
+import { canPreviewLibraryFile } from './libraryPreviewCapability'
 import { LibraryFolderDialog } from './LibraryFolderDialog'
 import { LibraryPreviewDialog } from './LibraryPreviewDialog'
 
@@ -160,7 +161,7 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
     setSelected(undefined); setPage(null); setError(false); setOffset(at)
   }
   function open(entry: Entry) {
-    if (entry.kind === 'file') { setDialog({ kind: 'preview', file: entry }); return }
+    if (entry.kind === 'file') { if (canPreviewLibraryFile(entry)) setDialog({ kind: 'preview', file: entry }); return }
     // Record only the path actually traversed in the visible listing.
     saveTrail(entry.id, [...trail, { id: entry.id, name: entry.name }])
     navigate(folderPath(entry.id))
@@ -194,7 +195,7 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
       ...favoriteItems(item.id),
       ...folderActions(item, item.canUpload, item.canPublish, item.canAppend),
     ] : [
-      { label: 'Просмотр', icon: 'preview', onSelect: () => open(item) },
+      ...(canPreviewLibraryFile(item) ? [{ label: 'Просмотр', icon: 'preview' as const, onSelect: () => open(item) }] : []),
       ...favoriteItems(item.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void download(item) },
     ]
@@ -232,16 +233,17 @@ function DirectoryView({ library, parent, getTrail, saveTrail }: {
       <thead><tr className="directory-header"><th scope="col">Имя</th><th scope="col">Размер</th><th scope="col">Действия</th></tr></thead>
       <tbody>{page.directory.entries.map(entry => {
         const isFolder = entry.kind === 'folder'
+        const canOpen = isFolder || canPreviewLibraryFile(entry)
         return <tr className={`directory-row${selected === entry.id ? ' is-selected' : ''}`} key={entry.id}
           onClick={event => { if (!(event.target as HTMLElement).closest('.file-actions')) setSelected(entry.id) }}
           onContextMenu={event => { setSelected(entry.id); openContext(event, entry) }}
           onKeyDown={event => keyboardContext(event, entry)}>
           <td className="file-name-cell"><FileFormatIcon name={entry.name} isFolder={isFolder} />
-            <ObjectName name={entry.name} onOpen={() => open(entry)} />
+            <ObjectName name={entry.name} onOpen={canOpen ? () => open(entry) : undefined} />
           </td>
           <td className={`file-meta${isFolder ? ' file-meta-empty' : ''}`}>{isFolder ? '—' : formatBytes(entry.bytes)}</td>
-          <td className="file-actions"><div className="library-row-actions"><OpenObjectButton icon={isFolder ? 'chevron' : 'preview'}
-            label={isFolder ? `Открыть папку ${entry.name}` : `Просмотреть ${entry.name}`} onOpen={() => open(entry)} />
+          <td className="file-actions"><div className="library-row-actions">{canOpen ? <OpenObjectButton icon={isFolder ? 'chevron' : 'preview'}
+            label={isFolder ? `Открыть папку ${entry.name}` : `Просмотреть ${entry.name}`} onOpen={() => open(entry)} /> : null}
             <ActionMenu objectName={entry.name} label={`Действия: ${entry.name}`} items={actionsFor(entry)} />
           </div></td>
         </tr>

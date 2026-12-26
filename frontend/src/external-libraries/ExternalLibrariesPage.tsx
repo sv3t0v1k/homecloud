@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { getAdminUsers, type AdminUser } from '../account/api'
@@ -7,6 +7,7 @@ import { LibraryDirectory, LibraryMount, type Library } from './LibraryDirectory
 import { NasEnrollment } from './NasEnrollment'
 import { NfsAppendRecoveryShelf } from './NfsAppendRecoveryShelf'
 import './external-libraries.css'
+import './library-admin.css'
 
 const endpoint = '/external-libraries'
 type AdminPanel = {
@@ -20,6 +21,11 @@ type Folder = {
 }
 
 const listError = 'Не удалось получить список библиотек.'
+
+function nfsMode({ readOnly, appendOnly }: { readOnly?: boolean; appendOnly?: boolean }) {
+  if (!readOnly) return null
+  return appendOnly === true ? 'NFS, добавление новых файлов по правам' : 'NFS, только чтение'
+}
 
 function useLibraryList() {
   const [libraries, setLibraries] = useState<Library[] | null>(null)
@@ -79,6 +85,7 @@ export function ExternalLibrariesPage({ libraryId }: { libraryId: string }) {
 }
 
 export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationBusyChange(value: boolean): void; onUpdate?(): void }) {
+  const sectionId = useId()
   const [panel, setPanel] = useState<AdminPanel | null>(null)
   const [key, setKey] = useState('')
   const [name, setName] = useState('')
@@ -92,6 +99,7 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
   const [libraryBusy, setBusy] = useState(false)
   const [nasSending, setNasSending] = useState(false)
   const busy = libraryBusy || nasSending
+  const canEnroll = !busy && Boolean(key && name.trim())
   const preferredSource = useRef<string | null>(null)
   const onNasSending = useCallback((value:boolean) => {
     setNasSending(value); onMutationBusyChange(value)
@@ -138,45 +146,82 @@ export function AdminLibraries({ onMutationBusyChange, onUpdate }: { onMutationB
   }
   function enroll(event: FormEvent) {
     event.preventDefault()
+    if (!canEnroll) return
     void perform(async () => {
       await apiRequest({ method: 'POST', url: endpoint + '/admin', data: { name, sourceKey: key } })
       setName(''); setKey('')
     }, 'Библиотека подключена. Запустите индексацию.')
   }
 
-  return <div className="external-libraries__admin">
-    <h2>Настройки библиотек</h2>
+  return <section className="external-libraries__admin library-admin" aria-labelledby={`${sectionId}-title`}>
+    <h2 id={`${sectionId}-title`}>Настройки библиотек</h2>
     <NasEnrollment blocked={libraryBusy} onSending={onNasSending} onConnected={onNasConnected}/>
     {error ? <p role="alert" className="inline-alert">{error}</p> : null}
     {status ? <p role="status">{status}</p> : null}
-    {panel?.sources.length === 0 ? <p>Нет дисков, подготовленных оператором сервера.</p> : null}
-    {panel && panel.sources.length > 0 ? <form className="external-libraries__form" onSubmit={enroll}>
-      <label>Источник<select value={key} onChange={(event) => setKey(event.currentTarget.value)}>
-        <option value="">Выбрать источник</option>
-        {panel.sources.map((source) => <option key={source.key} value={source.key} disabled={!source.available || source.registered}>{source.key}{source.readOnly ? (source.appendOnly===true ? ' · NFS, добавление новых файлов по правам' : ' · NFS, только чтение') : ''}</option>)}
-      </select></label>
-      <label>Название<input value={name} onChange={(event) => setName(event.currentTarget.value)} maxLength={120} required /></label>
-      <button className="button button--primary" disabled={busy || !key || !name.trim()} type="submit">Подключить</button>
-    </form> : null}
-    {panel?.libraries.map((library) => <div key={library.id} className="external-libraries__admin-row">
-      <strong>{library.name}{library.readOnly ? (library.appendOnly===true ? ' · NFS, добавление новых файлов по правам' : ' · NFS, только чтение') : ''}</strong>
-      <button className="button button--ghost" disabled={busy || library.scanning} type="button" onClick={() => void perform(
-        () => apiRequest({ method: 'POST', url: `${endpoint}/admin/${library.id}/scan` }), 'Индекс обновлён.',
-      )}>{library.indexed ? 'Обновить индекс' : 'Индексировать'}</button>
-      <button className="button button--ghost" disabled={!library.indexed || busy} type="button" onClick={() => { setId(library.id); setFolderOffset(0); setFolders([]); setFolder(null) }}>Права по папкам</button>
-    </div>)}
-    {id ? <>
-      <label>Папка для настройки<select value={folder?.id ?? ''} disabled={busy} onChange={(event) => setFolder(folders.find((item) => item.id === event.currentTarget.value) ?? null)}>
-        <option value="">Выбрать папку</option>
-        {folders.map((item) => <option key={item.id} value={item.id}>{item.path.join(' / ') || 'Корень библиотеки'}{item.replaced ? ' (заменена)' : ''}</option>)}
-      </select></label>
-      {folderOffset > 0 ? <button className="button button--ghost" type="button" onClick={() => { setFolder(null); setFolderOffset(Math.max(0, folderOffset - 100)) }}>Предыдущие папки</button> : null}
-      {folderNext !== null ? <button className="button button--ghost" type="button" onClick={() => { setFolder(null); setFolderOffset(folderNext) }}>Следующие папки</button> : null}
-    </> : null}
-    {folder ? <FolderPolicy key={folder.id + folder.identity} folder={folder} busy={busy} readOnly={panel?.libraries.find(library => library.id === id)?.readOnly === true} save={(data) => void perform(
-      () => apiRequest({ method: 'PUT', url: `${endpoint}/admin/${id}/folders/${folder.id}/policy`, data }), 'Права сохранены.',
-    )} /> : null}
-  </div>
+    {!panel && !error ? <p className="muted" role="status">Загружаем настройки библиотек…</p> : null}
+    {panel ? <section className="library-admin__surface" aria-labelledby={`${sectionId}-enroll`}>
+      <h3 id={`${sectionId}-enroll`}>Подключение библиотеки</h3>
+      {panel.sources.length === 0 ? <p className="muted">Нет дисков, подготовленных оператором сервера.</p> :
+        <form className="external-libraries__form library-admin__enroll" onSubmit={enroll}>
+          <label className="field">
+            Источник
+            <select className="input" value={key} onChange={(event) => setKey(event.currentTarget.value)}>
+              <option value="">Выбрать источник</option>
+              {panel.sources.map((source) => {
+                const mode = nfsMode(source)
+                return <option key={source.key} value={source.key} disabled={!source.available || source.registered}>{source.key}{mode ? ` · ${mode}` : ''}</option>
+              })}
+            </select>
+          </label>
+          <label className="field">
+            Название
+            <input className="input" value={name} onChange={(event) => setName(event.currentTarget.value)} maxLength={120} required />
+          </label>
+          <button className="button button--primary library-admin__connect" disabled={!canEnroll} type="submit">Подключить</button>
+        </form>}
+    </section> : null}
+    {panel ? <section className="library-admin__connected" aria-labelledby={`${sectionId}-connected`}>
+      <h3 id={`${sectionId}-connected`}>Подключённые библиотеки</h3>
+      {panel.libraries.length === 0 ? <p className="muted">Пока нет подключённых библиотек.</p> : null}
+      {panel.libraries.map((library) => {
+        const cardId = `${sectionId}-${library.id}`
+        const selected = id === library.id
+        const indexHint = library.scanning ? 'Идёт индексация…' : !library.indexed ? 'Чтобы настроить права, сначала проиндексируйте библиотеку.' : null
+        return <article key={library.id} className="external-libraries__admin-row library-admin__card" aria-labelledby={`${cardId}-name`}>
+          <header className="library-admin__card-header">
+            <h4 id={`${cardId}-name`}>{library.name}</h4>
+            <span className="library-admin__mode">{nfsMode(library) ?? 'Доступ по правам'}</span>
+          </header>
+          <div className="library-admin__actions">
+            <button className="button button--ghost" disabled={busy || library.scanning} type="button" onClick={() => void perform(
+              () => apiRequest({ method: 'POST', url: `${endpoint}/admin/${library.id}/scan` }), 'Индекс обновлён.',
+            )}>{library.indexed ? 'Обновить индекс' : 'Индексировать'}</button>
+            <button className="button button--ghost" disabled={!library.indexed || busy} type="button"
+              aria-expanded={selected} aria-controls={selected ? `${cardId}-policy` : undefined}
+              aria-describedby={indexHint && !library.indexed ? `${cardId}-index` : undefined}
+              onClick={() => { setId(library.id); setFolderOffset(0); setFolders([]); setFolder(null) }}>Права по папкам</button>
+          </div>
+          {indexHint ? <p id={`${cardId}-index`} className="library-admin__hint">{indexHint}</p> : null}
+          {selected ? <div id={`${cardId}-policy`} className="library-admin__folder">
+            <label className="field">
+              Папка для настройки
+              <select className="input" value={folder?.id ?? ''} disabled={busy} onChange={(event) => setFolder(folders.find((item) => item.id === event.currentTarget.value) ?? null)}>
+                <option value="">Выбрать папку</option>
+                {folders.map((item) => <option key={item.id} value={item.id}>{item.path.join(' / ') || 'Корень библиотеки'}{item.replaced ? ' (заменена)' : ''}</option>)}
+              </select>
+            </label>
+            {folderOffset > 0 || folderNext !== null ? <div className="library-admin__actions">
+              {folderOffset > 0 ? <button className="button button--ghost" type="button" onClick={() => { setFolder(null); setFolderOffset(Math.max(0, folderOffset - 100)) }}>Предыдущие папки</button> : null}
+              {folderNext !== null ? <button className="button button--ghost" type="button" onClick={() => { setFolder(null); setFolderOffset(folderNext) }}>Следующие папки</button> : null}
+            </div> : null}
+            {folder ? <FolderPolicy key={folder.id + folder.identity} folder={folder} busy={busy} readOnly={library.readOnly === true} save={(data) => void perform(
+              () => apiRequest({ method: 'PUT', url: `${endpoint}/admin/${library.id}/folders/${folder.id}/policy`, data }), 'Права сохранены.',
+            )} /> : null}
+          </div> : null}
+        </article>
+      })}
+    </section> : null}
+  </section>
 }
 
 function FolderPolicy({ folder, busy, readOnly, save }: {
@@ -204,7 +249,7 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
     void load().catch(() => { if (!controller.signal.aborted) setLoadError(true) })
     return () => controller.abort()
   }, [])
-  const selectUsers = (value: number[], change: (ids: number[]) => void, label: string) => <label>{label}<select multiple size={5}
+  const selectUsers = (value: number[], change: (ids: number[]) => void, label: string) => <label className="field">{label}<select className="input" multiple size={5}
     value={value.map(String)} onChange={(event) => change(Array.from(event.currentTarget.selectedOptions, (option) => Number(option.value)))}>
     {users.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.email}</option>)}
     {value.filter((userId) => !users.some((item) => item.id === userId)).map((userId) => <option key={userId} value={userId}>Пользователь №{userId}</option>)}
@@ -215,8 +260,8 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
     save({ expectedIdentity: folder.identity, readMode: readMode || null, readUsers: readMode === 'users' ? readUsers : null, uploadUsers: readOnly ? (folder.appendTarget === true ? uploadUsers : null) : uploadUsers, publishUsers: readOnly ? null : publishUsers })
   }}>
     {loadError ? <p role="alert">Список пользователей не удалось загрузить.</p> : null}
-    {folder.replaced ? <label><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.currentTarget.checked)} /> Применить настройки к новой папке</label> : null}
-    <label>Чтение<select value={readMode} onChange={(event) => setReadMode(event.currentTarget.value as typeof readMode)}>
+    {folder.replaced ? <label className="library-admin__confirmation"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.currentTarget.checked)} /> Применить настройки к новой папке</label> : null}
+    <label className="field">Чтение<select className="input" value={readMode} onChange={(event) => setReadMode(event.currentTarget.value as typeof readMode)}>
       <option value="">Наследовать</option><option value="closed">Запретить</option><option value="all">Всем вошедшим</option><option value="users">Выбранным пользователям</option>
     </select></label>
     {readMode === 'users' ? selectUsers(readUsers, setReadUsers, 'Кто может читать') : null}
@@ -225,11 +270,11 @@ function FolderPolicy({ folder, busy, readOnly, save }: {
       {selectUsers(uploadUsers ?? [], setUploadUsers, 'Кто может добавлять файлы')}
       {uploadUsers && uploadUsers.length > 0 ? <button type="button" className="button button--ghost" disabled={busy} onClick={() => setUploadUsers([])}>Отключить добавление</button> : null}
     </> : <p className="muted">NFS доступна только для чтения. Загрузка и гостевые ссылки отключены.</p>) : <>
-    <label>Загрузка<select value={uploadUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setUploadUsers(event.currentTarget.value === 'inherit' ? null : [])}>
+    <label className="field">Загрузка<select className="input" value={uploadUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setUploadUsers(event.currentTarget.value === 'inherit' ? null : [])}>
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>
     {uploadUsers !== null ? selectUsers(uploadUsers, setUploadUsers, 'Кто может загружать') : null}
-    <label>Публикация<select value={publishUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setPublishUsers(event.currentTarget.value === 'inherit' ? null : [])}>
+    <label className="field">Публикация<select className="input" value={publishUsers === null ? 'inherit' : 'explicit'} onChange={(event) => setPublishUsers(event.currentTarget.value === 'inherit' ? null : [])}>
       <option value="inherit">Наследовать</option><option value="explicit">Свой список (пустой запрещает)</option>
     </select></label>
     {publishUsers !== null ? selectUsers(publishUsers, setPublishUsers, 'Кто может публиковать') : null}

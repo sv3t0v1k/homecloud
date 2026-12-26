@@ -23,6 +23,7 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
   let app: any;
   const getThumbnail = jest.fn();
   const getPreview = jest.fn();
+  const getOfficePreview = jest.fn(async () => Buffer.from("%PDF-1.4\n%%EOF\n"));
   const jwtVerify = jest.fn(() => ({ sub: 1, email: "u@t.c" }));
   const jwtValidate = jest.fn(async (): Promise<{
     userId: number;
@@ -46,7 +47,7 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
       imports: [ConfigModule.forRoot({ isGlobal: true, load: [() => CONFIG] })],
       controllers: [PreviewsController],
       providers: [
-        { provide: PreviewsService, useValue: { getThumbnail, getPreview } },
+        { provide: PreviewsService, useValue: { getThumbnail, getPreview, getOfficePreview } },
         { provide: JwtService, useValue: { verify: jwtVerify, sign: jest.fn() } },
         { provide: JwtStrategy, useValue: { validate: jwtValidate } },
       ],
@@ -82,6 +83,19 @@ describe("PreviewsController thumbnail cache boundary (Phase 11.3)", () => {
     expect(getThumbnail).toHaveBeenCalledWith(
       1, 1, expect.any(AbortSignal), "1",
     );
+  });
+
+  it("requires JWT and sends only private PDF bytes on the Office route", async () => {
+    const url = "/api/v1/previews/1/office";
+    expect((await request(app.getHttpServer()).get(url)).status).toBe(401);
+    expect(getOfficePreview).not.toHaveBeenCalled();
+    const res = await request(app.getHttpServer()).get(url).set("Authorization","Bearer header.payload.signature");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toBe("application/pdf");
+    expect(res.headers["cache-control"]).toContain("no-store");
+    expect(res.headers["content-security-policy"]).toContain("sandbox");
+    expect(res.body).toEqual(Buffer.from("%PDF-1.4\n%%EOF\n"));
+    expect(getOfficePreview).toHaveBeenCalledTimes(1);
   });
 
   it.each([

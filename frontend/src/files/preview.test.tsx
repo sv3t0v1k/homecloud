@@ -15,10 +15,12 @@ import { getFilePreview, previewImageBlob, previewVideoBlob } from './preview'
 
 const pdfRuntimeMock = vi.hoisted(() => ({
   create: vi.fn(),
+  buffered: vi.fn(),
 }))
 
 vi.mock('./pdfRuntime', () => ({
   createPdfDocument: pdfRuntimeMock.create,
+  createBufferedPdfDocument: pdfRuntimeMock.buffered,
 }))
 
 describe('file preview API', () => {
@@ -113,6 +115,10 @@ describe('PreviewModal', () => {
           }),
         }
       },
+    )
+
+    pdfRuntimeMock.buffered.mockReset().mockImplementation(
+      (data: Uint8Array, signal: AbortSignal) => pdfRuntimeMock.create(data, signal),
     )
 
     // Конструктор URL должен остаться рабочим: nativeDownloadUrl создаёт new URL().
@@ -799,6 +805,7 @@ describe('PreviewModal', () => {
       render(<PreviewModal file={siblings[0]} siblings={siblings} onClose={() => undefined} />)
       await userEvent.click(await screen.findByRole('button', { name: 'Скачать оригинал' }))
       expect(signal?.aborted).toBe(false)
+      await userEvent.click(screen.getByRole('button', {name:/Показать файлы/}))
       await userEvent.click(screen.getByRole('button', { name: 'Следующий файл' }))
       expect(signal?.aborted).toBe(true)
       release()
@@ -840,6 +847,17 @@ describe('PreviewModal', () => {
 
     expect(await screen.findByText('file 21 body')).toBeInTheDocument()
     expect(screen.getByText('2 из 3')).toBeInTheDocument()
+    expect(screen.getByText('2 из 3')).toHaveClass('preview-counter-numeric')
+    const files = screen.getByRole('button', { name: /Показать файлы/ })
+    expect(files).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('group', {name:'Лента кадров'})).toBeNull()
+    await user.click(files)
+    expect(files).toHaveAttribute('aria-expanded', 'true')
+    files.focus()
+    await user.keyboard('{Escape}')
+    expect(files).toHaveAttribute('aria-expanded', 'false')
+    expect(files).toHaveFocus()
+    await user.click(files)
     expect(screen.getByRole('button', { name: 'Предыдущий файл' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Следующий файл' })).toBeEnabled()
 
@@ -869,6 +887,9 @@ describe('PreviewModal', () => {
     render(<PreviewModal file={siblings[5]} siblings={siblings} onClose={() => undefined} />)
 
     expect(await screen.findByText('Доступный файл')).toBeVisible()
+    expect(screen.queryByRole('group', {name:'Лента кадров'})).toBeNull()
+    const disclose = screen.getByRole('button', {name:/Показать файлы/})
+    await user.click(disclose)
     const rail = screen.getByRole('group', { name: 'Лента кадров' })
     expect(rail.querySelectorAll('button')).toHaveLength(7)
     expect(rail.querySelector('img, video, audio')).toBeNull()
@@ -918,6 +939,7 @@ describe('PreviewModal', () => {
     start()
     end(65, 87)
     expect(await screen.findByRole('img', { name: 'Предпросмотр: second.png' })).toBeVisible()
+    await user.click(screen.getByRole('button', {name:/Показать файлы/}))
     expect(screen.getByRole('button', { name: 'Следующий файл' })).toBeDisabled()
   })
 
@@ -930,6 +952,21 @@ describe('PreviewModal', () => {
     expect(await screen.findByText('solo')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Следующий файл' })).not.toBeInTheDocument()
     expect(screen.queryByText(/из \d+/)).not.toBeInTheDocument()
+  })
+
+  it('opens the read-only Office derivative in the PDF viewer and never retrieves the original', async () => {
+    const urls: string[] = []
+    const bytes = new TextEncoder().encode('%PDF-1.4\n%%EOF\n').buffer
+    apiClient.defaults.adapter = async config => {
+      urls.push(config.url ?? '')
+      return { config, data: bytes, headers: { 'content-type': 'application/pdf', 'content-length': String(bytes.byteLength) }, status: 200, statusText: 'OK' }
+    }
+    render(<PreviewModal file={file(94, 'office.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')} onClose={() => undefined} />)
+    expect(await screen.findByText('Office · только чтение')).toBeInTheDocument()
+    expect(await screen.findByRole('img', { name: 'Страница PDF 1' })).toBeInTheDocument()
+    expect(pdfRuntimeMock.buffered).toHaveBeenCalledOnce()
+    expect(urls).toEqual(['/previews/94/office'])
+    expect(screen.getByRole('button', { name: 'Скачать оригинал' })).toBeEnabled()
   })
 
   it('renders an original PDF larger than the old Blob limit', async () => {
@@ -963,6 +1000,22 @@ describe('PreviewModal', () => {
     const canvas = await screen.findByRole('img', {
       name: 'Страница PDF 1',
     }) as HTMLCanvasElement
+
+    const toolbar = screen.getByRole('group', {name:'Управление PDF'})
+    expect(toolbar).toContainElement(screen.getByRole('group', {name:'Страницы PDF'}))
+    const settings = screen.getByRole('button', {name:/Настройки вида/})
+    expect(settings).toHaveAttribute('aria-expanded','false')
+    fireEvent.click(settings)
+    expect(toolbar).toContainElement(screen.getByRole('group', {name:'Масштаб и вид PDF'}))
+    expect(toolbar).not.toContainElement(screen.getByRole('group', {name:'Действия с PDF'}))
+    expect(screen.getByRole('group', {name:'Действия с PDF'}).closest('header')).not.toBeNull()
+    for (const name of ['Предыдущая страница', 'Следующая страница', 'Уменьшить PDF', 'Увеличить PDF', 'По ширине', '100%', 'Непрерывно', 'На весь экран', 'Скачать оригинал']) {
+      const button = screen.getByRole('button', {name})
+      expect(button).toHaveAttribute('title', name)
+      expect(button.querySelector('svg')).not.toBeNull()
+    }
+    expect(screen.getByRole('group', {name:'Действия с PDF'})).toContainElement(screen.getByRole('button', {name:'На весь экран'}))
+    expect(screen.getByRole('group', {name:'Действия с PDF'})).toContainElement(screen.getByRole('button', {name:'Скачать оригинал'}))
 
     expect(document.querySelector('iframe')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
@@ -1223,6 +1276,7 @@ describe('PreviewModal', () => {
     expect(requests).toEqual(['/viewer/38/prepare'])
     expect(video).toHaveAttribute('src', originalImageUrl(38))
 
+    fireEvent.click(screen.getByRole('button', {name:/Показать файлы/}))
     fireEvent.click(screen.getByRole('button', { name: 'Следующий файл' }))
 
     expect(await screen.findByText('next file')).toBeInTheDocument()

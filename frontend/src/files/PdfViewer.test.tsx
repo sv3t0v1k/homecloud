@@ -123,6 +123,8 @@ describe('PDF page viewer', () => {
     )
 
     expect(screen.getByText('из 12')).toBeInTheDocument()
+    expect(screen.getByRole('spinbutton', {name:'Номер страницы'})).toHaveAttribute('inputmode', 'numeric')
+    expect(screen.getByText('из 12')).toHaveClass('pdf-page-total')
 
     fireEvent.click(screen.getByRole('button', {
       name: 'Следующая страница',
@@ -137,6 +139,44 @@ describe('PDF page viewer', () => {
 
     expect(canvas.width).toBe(0)
     expect(canvas.height).toBe(0)
+  })
+
+  it('keeps secondary PDF tools behind one disclosure and returns keyboard focus on Escape', async () => {
+    const { pdf } = fixture()
+    render(<PdfViewer pdf={pdf} onError={vi.fn()} />)
+    const trigger = screen.getByRole('button', {name: /Настройки вида/})
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', {name: '100%'})).toBeNull()
+    fireEvent.click(trigger)
+    const reset = screen.getByRole('button', {name: '100%'})
+    reset.focus()
+    fireEvent.keyDown(reset, {key:'Escape'})
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', {name: '100%'})).toBeNull()
+    await screen.findByRole('img', {name:'Страница PDF 1'})
+  })
+
+  it('uses the original paper size on wide surfaces and keeps fit-to-width available', async () => {
+    const { pdf } = fixture()
+    const {container} = render(<PdfViewer pdf={pdf} onError={vi.fn()} />)
+    const surface = screen.getByRole('region', {name:'Область страниц PDF'})
+    Object.defineProperty(surface,'clientWidth',{configurable:true,value:1400})
+    fireEvent(window, new Event('resize'))
+    await screen.findByRole('img',{name:'Страница PDF 1'})
+    const canvasWidth = () => parseFloat(container.querySelector('canvas')!.style.width)
+    expect(canvasWidth()).toBe(800)
+    fireEvent.click(screen.getByRole('button',{name:/Настройки вида/}))
+    const widthButton=screen.getByRole('button',{name:'По ширине'})
+    widthButton.focus()
+    fireEvent.click(widthButton)
+    await screen.findByRole('img',{name:'Страница PDF 1'})
+    expect(canvasWidth()).toBe(1376)
+    expect(widthButton).toHaveFocus()
+    expect(widthButton).toHaveAttribute('aria-pressed','true')
+    fireEvent.click(screen.getByRole('button',{name:'Автомасштаб'}))
+    await screen.findByRole('img',{name:'Страница PDF 1'})
+    expect(canvasWidth()).toBe(800)
   })
 
   it('supports direct page navigation and rejects invalid input', async () => {
@@ -189,6 +229,7 @@ describe('PDF page viewer', () => {
       name: 'Страница PDF 1',
     }) as HTMLCanvasElement
 
+    fireEvent.click(screen.getByRole('button', {name:/Настройки вида/}))
     fireEvent.click(screen.getByRole('button', {
       name: 'Увеличить PDF',
     }))
@@ -373,6 +414,7 @@ describe('PDF continuous viewer', () => {
       name: 'Страница PDF 1',
     }) as HTMLCanvasElement
 
+    fireEvent.click(screen.getByRole('button', {name:/Настройки вида/}))
     fireEvent.click(screen.getByRole('button', {
       name: 'Непрерывно',
     }))
@@ -446,6 +488,7 @@ describe('PDF continuous viewer', () => {
       name: 'Страница PDF 1',
     })
 
+    fireEvent.click(screen.getByRole('button', {name:/Настройки вида/}))
     fireEvent.click(screen.getByRole('button', {
       name: 'Непрерывно',
     }))

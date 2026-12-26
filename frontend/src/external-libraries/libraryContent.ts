@@ -1,30 +1,14 @@
 import { apiRequest } from '../api/client'
 import { nativeDownloadUrl } from '../files/download'
+import { fetchOfficePdf, isOfficeCandidate } from '../files/officePreview'
 
-type PreviewKind = 'text' | 'png' | 'jpeg' | 'pdf'
-export type LibraryPreview = { kind: 'unsupported' } | { kind: 'text'; value: string }
+import { libraryPreviewKind } from './libraryPreviewCapability'
+
+export type LibraryPreview = { kind: 'unsupported'; reason?: 'office-limit' } | { kind: 'text'; value: string }
   | { kind: 'image'; value: Blob } | { kind: 'pdf'; value: Uint8Array }
 export type LibraryPreviewNode = { id: string; name: string; bytes: string | null }
 
 const downloadBase = '/external-library-downloads'
-const limits: Record<PreviewKind, number> = {
-  text: 512 * 1024,
-  png: 12 * 1024 ** 2,
-  jpeg: 12 * 1024 ** 2,
-  pdf: 16 * 1024 ** 2,
-}
-
-function kindFor(name: string): PreviewKind | undefined {
-  const dot = name.lastIndexOf('.')
-  if (dot === -1) return
-  switch (name.slice(dot + 1).toLowerCase()) {
-    case 'txt': case 'csv': return 'text'
-    case 'png': return 'png'
-    case 'jpg': case 'jpeg': return 'jpeg'
-    case 'pdf': return 'pdf'
-  }
-}
-
 async function prepare(libraryId: string, fileId: string, signal?: AbortSignal, favoriteVersion?: string): Promise<string> {
   const base = new URL(nativeDownloadUrl(downloadBase))
   if (base.pathname !== '/api/v1' + downloadBase || base.username || base.password || base.search || base.hash) {
@@ -147,12 +131,16 @@ function jpeg(bytes: Uint8Array) {
 }
 
 export async function fetchLibraryPreview(libraryId: string, file: LibraryPreviewNode, signal: AbortSignal, favoriteVersion?: string): Promise<LibraryPreview> {
-  const kind = kindFor(file.name)
-  const size = file.bytes === null ? NaN : Number(file.bytes)
-  if (!kind || file.bytes === null || String(size) !== file.bytes ||
-      !Number.isSafeInteger(size) || size < 0 || size > limits[kind] || (size === 0 && kind !== 'text')) {
-    return { kind: 'unsupported' }
+  const kind = libraryPreviewKind(file)
+  if (!kind) return isOfficeCandidate(file.name) ? { kind: 'unsupported', reason: 'office-limit' } : { kind: 'unsupported' }
+  if (kind === 'office') {
+    for (const id of [libraryId, file.id]) {
+      if (!id || id.length > 128 || /[^a-zA-Z0-9_-]/.test(id)) throw new Error('Invalid library entry')
+    }
+    const value = await fetchOfficePdf(`${downloadBase}/${libraryId}/${file.id}/office`, signal, favoriteVersion)
+    return { kind: 'pdf', value }
   }
+  const size = Number(file.bytes) // already bounded by libraryPreviewKind
   const bytes = await readOriginal(await prepare(libraryId, file.id, signal, favoriteVersion), size, signal)
   signal.throwIfAborted()
   if (kind === 'text') {

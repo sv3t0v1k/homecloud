@@ -1,4 +1,6 @@
 import { BadRequestException, NotFoundException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
+import { hasActiveAuthFamily } from "../auth/auth-family";
+import type { UserInfo } from "../auth/jwt.strategy";
 import { isSessionVersion, sessionVersionMatches } from "../auth/session-token";
 import { randomUUID } from "node:crypto";
 import { Repository } from "typeorm";
@@ -9,7 +11,7 @@ import { INPUT_LIMIT } from "./isolated-preview/contract";
 
 export type PreviewSource = {
   userId: number; fileId: number; generation: string; sha256: string;
-  binding: string; visibility: string; restoreEpoch: string; mimeType: string; data: Buffer;
+  binding: string; visibility: string; restoreEpoch: string; mimeType: string; data: Buffer; name?: string;
 };
 
 const MAX_SOURCE_SUBSCRIBERS = 16;
@@ -171,12 +173,13 @@ export class PreviewSources {
     source: PreviewSource,
     signal: AbortSignal | undefined,
     sessionVersion: string,
+    officeActor?: UserInfo,
   ): Promise<void> {
     if (!isSessionVersion(sessionVersion)) throw new UnauthorizedException();
 
     // Допуск не дедуплицируется: у каждого запроса своя версия сессии.
     await this.withAdmissionSlot(
-      () => this.recheckAdmitted(source, signal, sessionVersion),
+      () => this.recheckAdmitted(source, signal, sessionVersion, officeActor),
       signal,
     );
   }
@@ -185,6 +188,7 @@ export class PreviewSources {
     source: PreviewSource,
     signal: AbortSignal | undefined,
     sessionVersion: string,
+    officeActor?: UserInfo,
   ): Promise<void> {
     const current = await this.capture(source.userId, source.fileId, signal);
 
@@ -195,7 +199,7 @@ export class PreviewSources {
       current.sha256 !== source.sha256 ||
       current.binding !== source.binding ||
       current.visibility !== source.visibility ||
-      current.mimeType !== source.mimeType) {
+      current.mimeType !== source.mimeType || (officeActor && current.name !== source.name)) {
       throw new NotFoundException("Preview unavailable");
     }
 
@@ -224,6 +228,12 @@ export class PreviewSources {
           throw new UnauthorizedException();
         }
 
+        if (officeActor && (officeActor.userId !== source.userId ||
+            (officeActor.authFamilyId ? !await hasActiveAuthFamily(manager, source.userId, officeActor.authFamilyId) :
+            !(await manager.query('SELECT id FROM users WHERE id=$1 AND NOT "legacyAccessRevoked"', [source.userId])).length))) {
+          throw new UnauthorizedException();
+        }
+
         const [file]: FileEntity[] = await manager.query(
           'SELECT * FROM files WHERE id=$1 AND "userId"=$2 AND "isDeleted"=false AND "isFolder"=false FOR SHARE',
           [source.fileId, source.userId],
@@ -234,7 +244,7 @@ export class PreviewSources {
           file.contentSha256 !== source.sha256 ||
           String(file.contentSize) !== String(source.data.length) ||
           file.previewBinding !== source.binding ||
-          (file.mimeType ?? "") !== source.mimeType) {
+          (file.mimeType ?? "") !== source.mimeType || (officeActor && file.name !== source.name)) {
           throw new NotFoundException("Preview unavailable");
         }
 
@@ -382,7 +392,7 @@ export class PreviewSources {
         this.assertActive(signal);
 
         return {
-          userId, fileId, generation, sha256, binding, visibility,
+          userId, fileId, generation, sha256, binding, visibility, name: current.name,
           restoreEpoch: this.restoreEpoch,
           mimeType: current.mimeType ?? "",
           data,

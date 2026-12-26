@@ -16,6 +16,8 @@ import { FavoritesModule } from "./favorites/favorites.module";
 import { CommonModule } from "./common/common.module";
 import { MetricsController } from "./common/observability/metrics.controller";
 import { MetricsService } from "./common/observability/metrics.service";
+import { StorageDiagnosticsController } from "./diagnostics/storage-diagnostics.controller";
+import { StorageDiagnosticsService } from "./diagnostics/storage-diagnostics.service";
 import { HealthController } from "./common/health.controller";
 
 @Module({
@@ -58,7 +60,7 @@ import { HealthController } from "./common/health.controller";
     FavoritesModule,
     CommonModule,
   ],
-  controllers: [HealthController, MetricsController],
-  providers: [MetricsService],
+  controllers: [HealthController, MetricsController, StorageDiagnosticsController],
+  providers: [MetricsService, StorageDiagnosticsService],
 })
 export class AppModule {}

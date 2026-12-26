@@ -102,6 +102,7 @@ export function pdfContinuousLayout(
   sizes: ReadonlyMap<number, PdfPageSize>,
   availableWidth: number,
   zoom: number | null,
+  automatic = false,
 ): PdfContinuousLayout {
   if (
     !Number.isSafeInteger(count) ||
@@ -126,7 +127,7 @@ export function pdfContinuousLayout(
     const geometry = pdfCanvasGeometry(
       size.width,
       size.height,
-      zoom ?? availableWidth / size.width,
+      zoom ?? Math.min(automatic ? 1 : Infinity, availableWidth / size.width),
       1,
       PDF_CONTINUOUS_PAGE_PIXELS,
     )

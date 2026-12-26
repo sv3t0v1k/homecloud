@@ -32,6 +32,65 @@ describe('TrashPage', () => {
     expect(calls).toContain('delete:/files/folders/7/permanent')
   })
 
+  it('uses compact accessible icon actions for individual trash items', async () => {
+    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [] })
+    render(<TrashPage />)
+    const restore = await screen.findByRole('button', { name: 'Восстановить one.txt' })
+    const remove = screen.getByRole('button', { name: 'Удалить one.txt навсегда' })
+    for (const action of [restore, remove]) {
+      expect(action.querySelector('svg')).toBeInTheDocument()
+      expect(action.querySelector('.trash-action-label')).toHaveAttribute('aria-hidden', 'true')
+      expect(action).toHaveAttribute('title')
+    }
+  })
+
+  it('keeps trash selection in the list flow, with actions only after selection', async () => {
+    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [] })
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    const selectAll = await screen.findByRole('checkbox', { name: 'Выбрать всё в корзине' })
+    const list = screen.getByRole('list', { name: 'Удалённые файлы и папки' })
+    const selection = selectAll.closest('.trash-selection')!
+    expect(selection).not.toHaveClass('selection-toolbar')
+    expect(selection.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Действия с выбранными объектами' })).not.toBeInTheDocument()
+    await user.click(selectAll)
+    expect(screen.getByRole('group', { name: 'Действия с выбранными объектами' })).toBeInTheDocument()
+    await user.click(selectAll)
+    expect(screen.queryByRole('group', { name: 'Действия с выбранными объектами' })).not.toBeInTheDocument()
+  })
+
+  it('replaces individual and empty actions with one selected-action group, restoring them on deselection', async () => {
+    const calls: string[] = []
+    apiClient.defaults.adapter = async (config) => {
+      calls.push(`${config.method}:${config.url}`)
+      return ok(config, { files: [file(4, 'one.txt'), file(5, 'two.txt')], folders: [] })
+    }
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    const one = await screen.findByRole('checkbox', { name: 'Выбрать one.txt' })
+    expect(screen.getByRole('button', { name: 'Очистить корзину' })).toBeVisible()
+    await user.click(one)
+    expect(screen.queryByRole('button', { name: 'Очистить корзину' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Восстановить one.txt' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Удалить two.txt навсегда' })).not.toBeInTheDocument()
+    const restoreSelected = screen.getByRole('button', { name: 'Восстановить выбранное' })
+    const deleteSelected = screen.getByRole('button', { name: 'Удалить выбранное' })
+    expect(restoreSelected.querySelector('svg')).toBeInTheDocument()
+    expect(deleteSelected.querySelector('svg')).toBeInTheDocument()
+    await user.click(deleteSelected)
+    const dialog = screen.getByRole('dialog', { name: 'Удалить выбранное навсегда?' })
+    expect(dialog).toHaveTextContent('one.txt')
+    expect(dialog).not.toHaveTextContent('two.txt')
+    await user.click(screen.getByRole('button', { name: 'Отмена' }))
+    expect(deleteSelected).toHaveFocus()
+    expect(calls).toEqual(['get:/files/trash'])
+    await user.click(one)
+    expect(screen.getByRole('button', { name: 'Очистить корзину' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Восстановить one.txt' })).toBeVisible()
+    expect(screen.queryByRole('group', { name: 'Действия с выбранными объектами' })).not.toBeInTheDocument()
+  })
+
   it('restores selected objects in bulk and confirms permanent selected deletion', async () => {
     let files = [file(4, 'one.txt'), file(5, 'two.txt')]
     const calls: string[] = []

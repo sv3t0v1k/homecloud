@@ -14,7 +14,9 @@ import { FileEntity } from "../entities/file.entity";
 import { assertVisibleAncestors } from "../files/file-visibility";
 import { StorageService } from "../storage/storage.service";
 import { PreviewMedia, PREVIEW_IMAGE_MIMES, PREVIEW_VIDEO_MIMES } from "./preview-media";
-import { PreviewSources } from "./preview-sources";
+import { PreviewSources, PreviewSource } from "./preview-sources";
+import { UserInfo } from "../auth/jwt.strategy";
+import { officePreviews } from "./office-preview";
 import { isSessionVersion, sessionVersionMatches } from "../auth/session-token";
 
 
@@ -27,6 +29,7 @@ export class PreviewsService {
   private readonly thumbnailWaiters: Array<() => void> = [];
 
   private readonly media: PreviewMedia;
+  private readonly officeSources: PreviewSources;
 
   private assertThumbnailActive(signal?: AbortSignal): void {
     if (signal?.aborted) {
@@ -118,6 +121,7 @@ export class PreviewsService {
     @Optional() media?: PreviewMedia,
   ) {
     this.media = media ?? new PreviewMedia(new PreviewSources(fileRepository, storageService));
+    this.officeSources = new PreviewSources(fileRepository, storageService);
   }
 
   private async registerThumbnailSqlCancellation(
@@ -176,6 +180,16 @@ export class PreviewsService {
     }
 
     return () => signal.removeEventListener("abort", onAbort);
+  }
+
+  async getOfficePreview(actor: UserInfo, fileId: number, signal?: AbortSignal): Promise<Buffer> {
+    if (!actor.authFamilyId) throw new UnauthorizedException("Office preview requires an active login");
+    let source: PreviewSource;
+    return officePreviews.get(async current => {
+      source = await this.officeSources.capture(actor.userId, fileId, current);
+      return { key: ["personal", source.userId, fileId, source.generation, source.binding, source.visibility, source.restoreEpoch],
+        name: source.name ?? "", data: source.data };
+    }, async (_, current) => this.officeSources.recheck(source, current, actor.sessionVersion, actor), signal);
   }
 
   async getThumbnail(userId: number, fileId: number, signal: AbortSignal | undefined, sessionVersion: string): Promise<Buffer> {

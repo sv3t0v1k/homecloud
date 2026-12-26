@@ -22,6 +22,47 @@ describe('FileBrowserPage', () => {
     apiClient.defaults.adapter = undefined
   })
 
+  it('offers preview only for metadata-backed supported files, including content-sniffed .bin text', async () => {
+    const fixtures = [
+      { ...file(900, 'raw.bin', 4096), mimeType: 'application/octet-stream' },
+      { ...file(901, 'safe-text.bin', 4096), mimeType: 'text/plain' },
+      { ...file(902, 'paper.pdf', 4096), mimeType: 'application/pdf' },
+      { ...file(903, 'photo.png', 4096), mimeType: 'image/png' },
+      { ...file(904, 'clip.mp4', 4096), mimeType: 'video/mp4' },
+      { ...file(905, 'archive.zip', 4096), mimeType: 'application/zip' },
+      { ...file(906, 'book.docx', 4096), mimeType: 'application/zip' },
+      { ...file(907, 'big.docx', 6 * 1024 ** 2), mimeType: 'application/zip' },
+    ]
+    let previewRequests = 0
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/files') return ok(config, fixtures)
+      if (config.url === '/files/folders') return ok(config, [])
+      if ((config.url?.includes('/previews/') && !config.url.endsWith('/thumbnail')) || config.url?.includes('/viewer/')) { previewRequests++; throw Error('Unexpected preview request') }
+      throw Error(`Unexpected request: ${config.url}`)
+    }
+    renderPage('/files')
+    const user = userEvent.setup()
+    const raw = await screen.findByRole('button', { name: 'raw.bin' })
+    for (const n of ['raw.bin', 'archive.zip', 'big.docx']) expect(screen.queryByRole('button', { name: `Просмотреть ${n}` })).toBeNull()
+    for (const n of ['safe-text.bin', 'paper.pdf', 'photo.png', 'clip.mp4', 'book.docx']) expect(screen.getByRole('button', { name: `Просмотреть ${n}` })).toBeInTheDocument()
+    await user.dblClick(raw)
+    raw.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Действия: raw.bin' }))
+    expect(screen.queryByRole('menuitem', { name: 'Просмотр' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Скачать' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    fireEvent.contextMenu(raw.closest('tr')!)
+    expect(screen.queryByRole('menuitem', { name: 'Просмотр' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Скачать' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
+    expect(screen.queryByRole('button', { name: 'Просмотреть raw.bin' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Просмотреть safe-text.bin' })).toHaveAttribute('data-open-kind', 'preview')
+    expect(previewRequests).toBe(0)
+  })
+
   it('uses lazy thumbnails for GIF and supported videos while leaving other formats as icons', async () => {
     const formats = ['image/gif', 'video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'image/svg+xml']
     const observe = vi.fn()
@@ -67,7 +108,7 @@ describe('FileBrowserPage', () => {
       }
     }
     await check()
-    await userEvent.click(screen.getByRole('button', { name: 'Плитка' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Вид плиткой' }))
     await check()
   })
 
@@ -241,7 +282,7 @@ describe('FileBrowserPage', () => {
 
     // Interactive toolbar actions must preserve selection.
     await user.click(screen.getByRole('button', {
-      name: 'Плитка',
+      name: 'Вид плиткой',
     }))
 
     expect(screen.getByText('Выбрано: 1')).toBeInTheDocument()
@@ -745,9 +786,10 @@ describe('FileBrowserPage', () => {
     await chooseAction(user, name, 'Скачать')
     const notice = await screen.findByRole('status', { name: '' })
     expect(notice).toHaveTextContent('Скачивание передано браузеру')
+    expect(notice.querySelector('[data-success-mark]')).toBeNull()
     expect(notice.closest('table')).toBeNull()
     expect(screen.getByRole('button', { name: 'Скачать ZIP' })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Плитка' }))
+    await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
     expect(notice.closest('table')).toBeNull()
     expect(screen.getByText('Выбрано: 2')).toBeInTheDocument()
     expect(click).toHaveBeenCalledOnce()
@@ -802,7 +844,9 @@ describe('FileBrowserPage', () => {
     expect(screen.getByRole('button', { name: 'Подготавливаем ZIP…' })).toBeDisabled()
     expect(prepareCalls).toBe(1)
     finishPrepare()
-    expect(await screen.findByRole('status')).toHaveTextContent('ZIP передан браузеру')
+    const notice = await screen.findByRole('status')
+    expect(notice).toHaveTextContent('ZIP передан браузеру')
+    expect(notice.querySelector('[data-success-mark]')).toBeNull()
     expect(click).toHaveBeenCalledOnce()
   })
 
@@ -870,15 +914,24 @@ describe('FileBrowserPage', () => {
       await waitFor(() => expect(finishChunk).toBeTypeOf('function'))
       const summary = within(dockHost).getByRole('button', { name: 'Пульт загрузок' })
       expect(summary).toHaveTextContent('Загружается: 1')
+      const dock = within(dockHost).getByRole('region', { name: 'Загрузки' })
+      expect(dock).toHaveAttribute('data-transfer-phase', 'uploading')
+      const body = dock.querySelector('.upload-dock-body')!
+      expect(body).not.toHaveAttribute('inert')
       expect(summary).toHaveTextContent('12,5 Мбит/с')
       expect(summary).toHaveAttribute('aria-expanded', 'true')
       summary.focus()
       await user.keyboard('{Enter}')
       expect(summary).toHaveAttribute('aria-expanded', 'false')
+      expect(body).toHaveAttribute('inert')
+      expect(body).toHaveAttribute('aria-hidden', 'true')
+      expect(summary).toHaveFocus()
       expect(screen.queryByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toBeInTheDocument()
       await user.dblClick(screen.getByRole('button', { name: 'Documents' }))
       expect(summary).toHaveAttribute('aria-expanded', 'false')
       await user.click(summary)
+      expect(body).not.toHaveAttribute('inert')
+      expect(body).not.toHaveAttribute('aria-hidden', 'true')
       expect(await screen.findByRole('heading', { name: 'Documents' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Пауза: moving.bin' })).toBeInTheDocument()
       expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('12,5 Мбит/с · осталось ≈ 30 с')
@@ -895,6 +948,8 @@ describe('FileBrowserPage', () => {
       const card = screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })
       expect(card).toHaveTextContent('Сохраняется')
       expect(summary).toHaveTextContent('Сохраняется: 1')
+      expect(dock).toHaveAttribute('data-transfer-phase', 'saving')
+      expect(summary.querySelector('.upload-dock-mark svg')).not.toHaveClass('lucide-check')
       expect(summary).not.toHaveTextContent('Мбит/с')
       expect(summary).toHaveTextContent('Готово: 0 из 1')
       expect(card).toHaveAttribute('data-upload-state','completing')
@@ -905,6 +960,8 @@ describe('FileBrowserPage', () => {
       await waitFor(() => expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).toHaveTextContent('Готово'))
       expect(screen.getByRole('listitem', { name: 'Загрузка: moving.bin' })).not.toHaveTextContent('Мбит/с')
       expect(summary).toHaveTextContent('Готово: 1')
+      expect(dock).toHaveAttribute('data-transfer-phase', 'completed')
+      expect(summary.querySelector('.upload-dock-mark svg')).toHaveClass('lucide-check')
       expect(screen.getByRole('progressbar', { name: 'Прогресс: moving.bin' })).toHaveAttribute('value', '100')
       expect(summary).not.toHaveTextContent('До конца передачи')
       expect(completeCalls).toBe(1)
@@ -1191,8 +1248,8 @@ describe('FileBrowserPage', () => {
     renderPage('/files')
     const user = userEvent.setup()
     await screen.findByText('retained.txt')
-    await user.click(screen.getByRole('button', { name: 'Плитка' }))
-    expect(screen.getByRole('button', { name: 'Плитка' })).toHaveAttribute('aria-pressed', 'true')
+    await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
+    expect(screen.getByRole('button', { name: 'Вид плиткой' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('table')).toHaveClass('directory-grid')
     const row = screen.getByRole('button', { name: 'retained.txt' }).closest('tr')!
     expect(within(row).getByText('Размер:')).toBeInTheDocument()
@@ -1312,14 +1369,128 @@ describe('FileBrowserPage', () => {
     expect(rows()).toEqual(['big.txt', 'mid.txt', 'small.txt'])
     expect(screen.getByRole('button', { name: 'Сортировать: Размер' }).closest('th')).toHaveAttribute('aria-sort', 'descending')
 
-    await user.click(screen.getByRole('button', { name: 'Плитка' }))
-    const criterion = screen.getByRole('combobox', { name: 'Критерий сортировки' })
-    expect(criterion).toHaveValue('size')
+    await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
+    const criterion = screen.getByRole('button', { name: 'Критерий сортировки: Размер' })
+    expect(criterion).toHaveAttribute('aria-haspopup', 'menu')
     await user.click(screen.getByRole('button', { name: /По убыванию/ }))
     expect(rows()).toEqual(['small.txt', 'mid.txt', 'big.txt'])
-    await user.selectOptions(criterion, 'name')
+    await user.click(criterion)
+    expect(screen.getByRole('menuitemradio', { name: 'Размер' })).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('menuitemradio', { name: 'Название' }))
     expect(rows()).toEqual(['big.txt', 'mid.txt', 'small.txt'])
     expect(JSON.parse(sessionStorage.getItem('homecloud.directorySort') ?? '{}')).toEqual({ key: 'name', direction: 'asc' })
+  })
+
+  it('offers one accessible toggle for both view icons and never preselects on hover', async () => {
+    apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'view.txt', '10')] : [])
+    renderPage('/files')
+    const user = userEvent.setup()
+    await screen.findByRole('button', { name: 'view.txt' })
+    const toggle = screen.getByRole('button', { name: 'Вид плиткой' })
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    expect(toggle.querySelectorAll('svg')).toHaveLength(2)
+    expect(toggle.querySelector('button')).toBeNull()
+    const [left, right] = Array.from(toggle.querySelectorAll('svg'))
+    await user.hover(right)
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(left)
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('table')).toHaveClass('directory-grid')
+    fireEvent.click(left)
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(right)
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    toggle.focus()
+    await user.keyboard(' ')
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await user.keyboard('{Enter}')
+    expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    expect(toggle).toHaveFocus()
+  })
+
+  it('chooses a sort criterion in the popover with keyboard, current check and predictable focus', async () => {
+    sessionStorage.setItem('homecloud.directorySort', JSON.stringify({ key: 'name', direction: 'desc' }))
+    apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'alpha.txt', '100'), file(12, 'zeta.txt', '10')] : [])
+    renderPage('/files')
+    const user = userEvent.setup()
+    await screen.findByRole('button', { name: 'alpha.txt' })
+    const trigger = screen.getByRole('button', { name: 'Критерий сортировки: Название' })
+    const rows = () => Array.from(document.querySelectorAll('.directory-row .file-name')).map(button => button.textContent)
+    expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+    trigger.focus()
+    await user.keyboard('{ArrowDown}')
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    const current = screen.getByRole('menuitemradio', { name: 'Название' })
+    expect(current).toHaveFocus()
+    expect(current).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(4)
+    await user.keyboard('{Enter}') // reselecting must not reverse the direction
+    expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    await user.keyboard('{Enter}')
+    await user.keyboard('{End}')
+    expect(screen.getByRole('menuitemradio', { name: 'Изменено' })).toHaveFocus()
+    await user.keyboard('{ArrowUp}')
+    expect(screen.getByRole('menuitemradio', { name: 'Размер' })).toHaveFocus()
+    await user.keyboard(' ')
+    expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+    expect(trigger).toHaveAccessibleName('Критерий сортировки: Размер')
+    expect(trigger).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('menuitemradio', { name: 'Размер' })).toHaveFocus()
+    await user.keyboard('{Home}')
+    expect(screen.getByRole('menuitemradio', { name: 'Название' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    await user.click(trigger)
+    const filter = screen.getByRole('searchbox', { name: 'Фильтр по имени в этой папке' })
+    await user.click(filter)
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(filter).toHaveFocus()
+    await user.click(trigger)
+    await user.keyboard('{Tab}')
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /По возрастанию/ })).toHaveFocus()
+    sessionStorage.clear()
+  })
+
+  it('combines criterion and explicit order into one compact sort menu without disturbing filtering or the view toggle', async () => {
+    const media = { matches: true, media: '(max-width: 700px)', addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    vi.stubGlobal('matchMedia', (query: string) => ({ ...media, matches: query === media.media }))
+    try {
+      sessionStorage.clear()
+      apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'alpha.txt', '100'), file(12, 'zeta.txt', '10')] : [])
+      renderPage('/files')
+      const user = userEvent.setup()
+      await screen.findByRole('button', { name: 'alpha.txt' })
+      const rows = () => Array.from(document.querySelectorAll('.directory-row .file-name')).map(button => button.textContent)
+      const trigger = screen.getByRole('button', { name: 'Сортировка: Название, по возрастанию' })
+      expect(screen.queryByRole('button', { name: /Сменить направление/ })).not.toBeInTheDocument()
+      expect(screen.getByRole('searchbox')).toHaveAttribute('placeholder', 'Фильтр')
+      await user.click(trigger)
+      expect(screen.getAllByRole('menuitemradio')).toHaveLength(6)
+      expect(screen.getByRole('menuitemradio', { name: 'По возрастанию' })).toHaveAttribute('aria-checked', 'true')
+      await user.keyboard('{End}{Enter}')
+      expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+      expect(trigger).toHaveFocus()
+      expect(trigger).toHaveAccessibleName('Сортировка: Название, по убыванию')
+      await user.click(trigger)
+      await user.click(screen.getByRole('menuitemradio', { name: 'По убыванию' }))
+      expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+      await user.click(trigger)
+      await user.click(screen.getByRole('menuitemradio', { name: 'Размер' }))
+      expect(JSON.parse(sessionStorage.getItem('homecloud.directorySort') ?? '{}')).toEqual({ key: 'size', direction: 'asc' })
+      await user.type(screen.getByRole('searchbox'), 'alpha')
+      expect(rows()).toEqual(['alpha.txt'])
+      await user.click(screen.getByRole('button', { name: 'Очистить фильтр' }))
+      expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+      await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
+      expect(screen.getByRole('table')).toHaveClass('directory-grid')
+    } finally { cleanup(); vi.unstubAllGlobals(); sessionStorage.clear() }
   })
 
   it('filters rows by name and restores them on clear', async () => {

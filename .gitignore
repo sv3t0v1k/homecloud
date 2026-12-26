@@ -63,6 +63,8 @@ backups/
 # Native addon is produced inside the Linux Docker build.
 backend/native/*.node
 backend/native/preview-decoder
+backend/native/office-decoder
+backend/native/office-kit
 
 # Python fixture and CI helper outputs
 __pycache__/

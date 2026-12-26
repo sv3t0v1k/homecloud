@@ -1,3 +1,4 @@
+import { storageTelemetry } from "../diagnostics/storage-telemetry";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -244,9 +245,14 @@ postgres(
       expect(await state()).toEqual({ state: "published", fileId: null });
       expect(await snapshot()).toEqual(before);
       access.authorize.mockClear();
+      const observed = jest.spyOn(storageTelemetry, "bytes");
+      try {
       const file = await store.commit(operationId);
       expect(access.authorize).toHaveBeenCalledWith(expect.anything(), 7, true);
       expect(file).toMatchObject({ parentId: 7, uploadId, checksum: digest });
+      expect((await store.commit(operationId)).id).toBe(file.id);
+      expect(observed.mock.calls).toEqual([["durable",6]]);
+      } finally { observed.mockRestore(); }
       await db.query('UPDATE share_links SET "isActive"=false WHERE id=4');
       await owner.finishCleanup(operationId);
       await expect(store.commit(operationId)).rejects.toThrow("Share revoked");

@@ -155,23 +155,69 @@
 
   .ux-v2 .workspace-dock > .toast-stack { grid-column: 1 / -1; order: 1; }
   .workspace-dock > .toast-stack:empty { display: none; }
-  .ux-v2 .workspace-dock > .liquid-upload-dock { grid-column: 1 / -1; order: 2; max-height: none; }
+  .ux-v2 .workspace-dock > .liquid-upload-dock {
+    grid-column: 1 / -1;
+    order: 2;
+    max-height: none;
+    width: min(100%, 440px);
+    justify-self: end;
+  }
+  .ux-v2 .workspace-dock > .liquid-upload-dock[data-collapsed="true"] { width: min(100%, 320px); }
   .workspace-dock .liquid-upload-dock #upload-list { max-height: 18dvh; }
-  .ux-v2 .workspace-dock > .liquid-selection-dock { grid-column: 1; order: 3; }
+  .ux-v2 .workspace-dock > .liquid-selection-dock {
+    grid-column: 1 / -1;
+    order: 3;
+    justify-self: center;
+    width: max-content;
+    max-width: 100%;
+  }
   .ux-v2 .workspace-dock .liquid-selection-dock {
     display: grid;
-    grid-template-columns: auto repeat(3, minmax(44px, 1fr));
+    grid-template-columns: minmax(36px, auto) repeat(3, 44px);
     align-items: center;
-    gap: 2px;
-    padding: 4px;
+    gap: clamp(2px, calc((100vw - 320px) / 8), 8px);
+    padding: 6px 9px;
+    border-radius: 999px;
   }
-  .ux-v2 .workspace-dock .liquid-selection-dock[data-has-archive="true"] { grid-template-columns: auto repeat(4, minmax(44px, 1fr)); }
+  .ux-v2 .workspace-dock .liquid-selection-dock[data-has-archive="true"] { grid-template-columns: minmax(36px, auto) repeat(4, 44px); }
   .ux-v2 .workspace-dock .selection-dock-count { display: contents; }
-  .ux-v2 .workspace-dock .selection-dock-count small { grid-column: 1 / -1; grid-row: 2; text-align: center; }
+  .ux-v2 .workspace-dock .selection-dock-count small { grid-column: 1 / -1; grid-row: 2; text-align: center; overflow-wrap: anywhere; min-width: 0; }
+  .ux-v2 .workspace-dock .liquid-selection-dock:has(.selection-dock-count small) { border-radius: 28px; }
   .ux-v2 .workspace-dock :is(.selection-dock-caption, .selection-dock-divider) { display: none; }
-  .ux-v2 .workspace-dock .selection-dock-number { min-width: 32px; height: 32px; }
-  .ux-v2 .workspace-dock .selection-dock-action { width: 100%; min-width: 44px; padding-inline: 2px; }
-  .ux-v2 .workspace-dock .selection-dock-label { overflow-wrap: anywhere; }
+  .ux-v2 .workspace-dock .selection-dock-number {
+    min-width: 36px;
+    height: 36px;
+    padding-inline: 6px;
+    font-size: 15px;
+    background: var(--accent-soft);
+    border-color: transparent;
+    box-shadow: none;
+  }
+  /* One shared glass surface, not a row of nested glass controls.
+     Keep the full touch and keyboard targets and a semantic pressed state. */
+  .ux-v2 .workspace-dock .liquid-selection-dock .selection-dock-action {
+    justify-self: center;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--text-primary);
+  }
+  .ux-v2 .workspace-dock .liquid-selection-dock .selection-dock-action > svg {
+    width: 21px;
+    height: 21px;
+  }
+  .ux-v2 .workspace-dock .liquid-selection-dock .selection-dock-clear { color: var(--text-secondary); }
+  .ux-v2 .workspace-dock .liquid-selection-dock .selection-dock-action:not(:disabled):active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .ux-v2 .workspace-dock .liquid-selection-dock .selection-dock-trash:not(:disabled):active {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
   .ux-v2 .workspace-dock > .trash-launcher { grid-column: 2; order: 4; width: 46px; height: 46px; }
+  /* The selected-items trash action is distinct from opening Trash.
+     The launcher returns immediately after clearing selection. */
+  .ux-v2 .workspace-dock:has(> .liquid-selection-dock) > .trash-launcher { display: none; }
   .workspace-dock .trash-launcher-tooltip { display: none; }
 }

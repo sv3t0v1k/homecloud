@@ -1,3 +1,4 @@
+import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import { findOwnerAdmissionReceipt, recordOwnerAdmissionReceipt, type OwnerAdmissionOperation } from "./owner-admission-replay";
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
@@ -453,7 +454,8 @@ export class SsdUploadsService {
         }
       }
       capability.filesystem.sync(session.tempPath, true);
-      return await this.db.transaction(async (manager) => {
+      let newCommittedBytes = 0;
+      const result = await this.db.transaction(async (manager) => {
         await this.durable(manager);
         const current = await manager.findOne(UploadSessionEntity, { where: { id: session.id, workspaceId: SSD_UPLOAD_WORKSPACE.id }, lock: { mode: "pessimistic_write" } });
         if (!current) throw new NotFoundException("Upload session not found");
@@ -465,10 +467,13 @@ export class SsdUploadsService {
         if (!previous) {
           await repository.insert({ sessionId: current.id, chunkIndex, byteSize: size, sha256 });
           current.uploadedCount++; current.uploadedSize += size;
+          newCommittedBytes = size;
         }
         current.status = "uploading";
         return manager.save(current);
       });
+      if (newCommittedBytes > 0) recordStorageBytes("intake", newCommittedBytes);
+      return result;
     } finally {
       try {
         try { if (targetFd !== undefined) fs.closeSync(targetFd); }

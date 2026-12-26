@@ -110,6 +110,10 @@
   flex: none;
 }
 
+@media (max-width: 700px), (hover: none) and (pointer: coarse) {
+  .directory-tools .shortcuts-trigger { display: none; }
+}
+
 /* U7: контекстное меню у курсора поверх доков и уведомлений */
 .context-menu-popover {
   z-index: 60;
@@ -199,8 +203,14 @@
 
 .directory-sort { display: none; }
 .directory-sort--grid { display: inline-flex; }
-.directory-sort select {
+.directory-sort-menu { min-width: 0; }
+.directory-sort-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
   min-height: 44px;
+  width: 97px;
   max-width: 110px;
   padding-inline: 6px;
   color: var(--text-primary);
@@ -209,30 +219,39 @@
   border-radius: var(--radius-sm);
   font-size: 13px;
 }
+.directory-sort-trigger > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.directory-sort-trigger > svg { width: 14px; height: 14px; transform: rotate(90deg); }
+.directory-sort-trigger[aria-expanded="true"] > svg { transform: rotate(-90deg); }
+.directory-sort-popover { width: 160px; transition-property: opacity; }
+.directory-sort-option { justify-content: space-between; gap: var(--space-2); }
+.directory-sort-option[aria-checked="true"] { color: var(--accent); background: var(--surface-secondary); }
+.directory-sort-check { width: 18px; height: 18px; display: grid; place-items: center; flex: none; }
+.directory-sort-check svg { width: 16px; height: 16px; }
 .open-object { display: none; }
 
 @media (any-pointer: coarse), (max-width: 700px) {
-  .files-page .open-object { display: inline-flex; }
+  .files-page .open-object[data-open-kind="chevron"] { display: inline-flex; }
   .files-page .file-actions { display: flex; align-items: flex-start; }
   .files-page .directory-header th:last-child { width: 108px; }
 }
 
 @media (max-width: 700px) {
   .files-page .files-page-header { align-items: center; margin-bottom: 12px; }
-  .files-page .directory-controls { margin-bottom: 6px; padding-bottom: 8px; }
+  .files-page .directory-controls { margin-bottom: 6px; padding-bottom: 8px; container: directory-controls / inline-size; }
   .files-page .directory-controls .directory-toolbar { display: grid; gap: 4px; }
   .directory-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px; }
   .directory-filter { grid-column: 1 / -1; order: 0; min-width: 0; }
   .directory-filter-input { min-width: 0; }
   .directory-filter-clear { width: 44px; min-height: 44px; }
   .directory-sort { display: inline-flex; }
-  .directory-sort select { min-width: 0; }
+  .directory-sort-trigger { min-width: 0; }
   .files-page .directory-list:not(.directory-grid) .directory-row {
     display: flex;
     flex-wrap: wrap;
     column-gap: 8px;
     align-items: center;
-    padding: 5px 0 6px;
+    padding: 5px 7px 6px;
+    margin-block: 3px;
   }
   .files-page .directory-list:not(.directory-grid) .file-name-cell {
     display: flex;
@@ -256,6 +275,107 @@
   .files-page .directory-list:not(.directory-grid) .mobile-label,
   .files-page .directory-list .file-meta-empty { display: none; }
   .files-page .directory-list:not(.directory-grid) .file-meta:nth-child(4) { margin-inline-start: auto; }
+}
+
+/* A compact window may still fit the directory tools in one row. The count
+   remains above. Keep the two-row arrangement on narrower windows and
+   preserve the fixed-size sort, direction, view and clear touch targets. */
+@container directory-controls (min-width: 445px) {
+  .files-page .directory-controls .directory-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+    justify-content: stretch;
+  }
+  .directory-tools {
+    grid-template-columns: minmax(0, 1fr) max-content max-content;
+    width: 100%;
+    min-width: 0;
+    gap: 8px;
+  }
+  .directory-filter {
+    grid-column: auto;
+    min-width: 0;
+  }
+  .directory-filter-input {
+    width: 0;
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  .directory-filter > svg,
+  .directory-filter .directory-filter-clear {
+    flex-shrink: 0;
+  }
+}
+
+/* Mobile catalogue: one flexible filter and two fixed touch controls. */
+.directory-sort-popover--compact { width: 220px; padding: 7px; }
+.directory-sort-popover--compact .directory-sort-option { min-height: 44px; }
+.directory-sort-heading { padding: 7px 10px 4px; color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .055em; text-transform: uppercase; }
+.directory-sort-divider { border-top: 1px solid var(--border-subtle); margin: 5px 5px 1px; }
+@media (max-width: 700px) {
+  .files-page .directory-controls .directory-toolbar:has(.directory-tools[data-compact="true"]) { grid-template-columns: minmax(0, 1fr); gap: 8px; justify-content: stretch; }
+  .files-page .directory-tools[data-compact="true"] { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 48px 98px; gap: 7px; align-items: center; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter { grid-column: auto; order: 0; min-width: 0; height: 52px; min-height: 52px; padding: 0 10px; gap: 5px; border-radius: 16px; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter-input { width: 0; min-width: 0; flex: 1; font-size: 16px; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter > svg { width: 20px; flex-shrink: 0; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort { display: flex; width: 48px; min-width: 48px; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-menu { width: 100%; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger { width: 48px; min-width: 48px; height: 52px; padding: 0; display: flex; justify-content: center; align-items: center; border-radius: 16px; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger > svg { width: 23px; height: 23px; transform: none; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger[aria-expanded="true"] > svg { transform: none; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+  .files-page .directory-toolbar .directory-tools[data-compact="true"] .view-switch { box-sizing: border-box; width: 98px; height: 52px; min-height: 52px; grid-template-columns: repeat(2, 44px); justify-content: center; align-items: center; }
+}
+@media (max-width: 360px) {
+  .files-page .directory-tools[data-compact="true"] .directory-filter:has(.directory-filter-clear) { padding-inline-end: 2px; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter:has(.directory-filter-clear) > svg { display: none; }
+}
+
+/* Matte selection surface, independent of the glass controls.
+   The same row spacing is reserved before selection. */
+@media (max-width: 900px) {
+  .ux-v2 .files-page .directory-list:not(.directory-grid) {
+    --selected-row-surface: color-mix(in srgb, var(--accent) 12%, var(--surface-primary));
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected {
+    outline: none;
+    border-radius: 14px;
+    background: var(--selected-row-surface);
+    border-bottom-color: transparent;
+  }
+  .ux-v2 .directory-row.is-selected input[type=checkbox] { accent-color: var(--accent); }
+}
+
+/* Table layout is retained on wider mobile viewports. Rounded cell ends
+   create a single selection surface without depending on collapsed borders. */
+@media (min-width: 701px) and (max-width: 900px) {
+  .ux-v2 .files-page .directory-list:not(.directory-grid) {
+    border-collapse: separate;
+    border-spacing: 0 3px;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row > td {
+    border-bottom: 1px solid var(--divider);
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected {
+    background: transparent;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected > td {
+    background: var(--selected-row-surface);
+    border-bottom-color: transparent;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected > td:first-child {
+    border-start-start-radius: 14px;
+    border-end-start-radius: 14px;
+  }
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected > td:last-child {
+    border-start-end-radius: 14px;
+    border-end-end-radius: 14px;
+  }
+}
+
+@media (max-width: 900px) and (forced-colors: active) {
+  .ux-v2 .files-page .directory-list:not(.directory-grid) .directory-row.is-selected {
+    outline: 1px solid Highlight;
+  }
 }
 
 /* The same object actions as the desktop menu, presented within thumb reach. */
