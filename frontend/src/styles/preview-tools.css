@@ -560,3 +560,98 @@
 @media (forced-colors: active) {
   .ux-v2 .preview-filmstrip-frame[aria-current='true'] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
+
+/* Document title bar: compact Mac-style controls on a shared glass surface.
+   Native titles and accessible names describe icon-only commands. */
+.ux-v2 .preview-dialog > .dialog-header.preview-document-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px;
+}
+.ux-v2 .preview-dialog .preview-document-header .preview-heading {
+  flex: 1 1 120px;
+  min-width: 0;
+  gap: 2px 6px;
+}
+.ux-v2 .preview-dialog .preview-document-header .preview-title {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  flex: 1 1 auto;
+}
+.ux-v2 .preview-dialog .preview-document-header :is(.preview-nav, .preview-document-actions),
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .preview-control-group {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.ux-v2 .preview-dialog .preview-document-header .preview-nav,
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-page-controls {
+  border-inline-end: 1px solid var(--border-subtle);
+  padding-inline-end: 4px;
+}
+.ux-v2 .preview-dialog .preview-document-header .liquid-close-button {
+  flex-shrink: 0;
+  width: 44px;
+  min-height: 44px;
+  gap: 0;
+}
+.ux-v2 .preview-dialog .preview-document-header .liquid-close-button .liquid-close-label { display: none; }
+.ux-v2 .preview-dialog .preview-document-header .liquid-close-button:is(:hover, :focus-visible) {
+  width: 44px;
+  gap: 0;
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar {
+  justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  padding: 2px 4px;
+  background: var(--surface-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .preview-zoom-reset,
+.ux-v2 .preview-dialog .preview-document-header :is(.preview-nav, .preview-document-actions) > .icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .preview-zoom-reset svg,
+.ux-v2 .preview-dialog .preview-document-header .icon-button svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form { gap: 2px; }
+.ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input { width: 48px; }
+@media (max-width: 600px) {
+  .ux-v2 .preview-dialog .preview-document-header .preview-heading {
+    flex-direction: row;
+    align-items: baseline;
+    flex: 1 0 100%;
+    padding: 3px 2px 0;
+  }
+  .ux-v2 .preview-dialog .preview-document-header .preview-title { flex: 1 1 0; }
+  .ux-v2 .preview-dialog .preview-document-header .liquid-close-button { margin-left: auto; }
+  .ux-v2 .preview-dialog .pdf-viewer-toolbar { justify-content: center; }
+  .ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-page-controls {
+    border-inline-end: 0;
+    padding-inline-end: 0;
+  }
+}
+@media (max-width: 360px) {
+  .ux-v2 .preview-dialog .pdf-viewer-toolbar .pdf-viewer-page-form input { width: 44px; }
+}

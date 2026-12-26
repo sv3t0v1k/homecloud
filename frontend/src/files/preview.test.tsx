@@ -988,7 +988,13 @@ describe('PreviewModal', () => {
     const toolbar = screen.getByRole('group', {name:'Управление PDF'})
     expect(toolbar).toContainElement(screen.getByRole('group', {name:'Страницы PDF'}))
     expect(toolbar).toContainElement(screen.getByRole('group', {name:'Масштаб и вид PDF'}))
-    expect(toolbar).toContainElement(screen.getByRole('group', {name:'Действия с PDF'}))
+    expect(toolbar).not.toContainElement(screen.getByRole('group', {name:'Действия с PDF'}))
+    expect(screen.getByRole('group', {name:'Действия с PDF'}).closest('.dialog-header')).not.toBeNull()
+    for (const name of ['Предыдущая страница', 'Следующая страница', 'Перейти', 'Уменьшить PDF', 'Увеличить PDF', 'По ширине', '100%', 'Непрерывно', 'На весь экран', 'Скачать оригинал']) {
+      const button = screen.getByRole('button', {name})
+      expect(button).toHaveAttribute('title', name)
+      expect(button.querySelector('svg')).not.toBeNull()
+    }
     expect(screen.getByRole('group', {name:'Действия с PDF'})).toContainElement(screen.getByRole('button', {name:'На весь экран'}))
     expect(screen.getByRole('group', {name:'Действия с PDF'})).toContainElement(screen.getByRole('button', {name:'Скачать оригинал'}))
 

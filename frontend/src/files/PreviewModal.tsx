@@ -679,7 +679,7 @@ export function PreviewModal({
             : undefined
         }
       >
-        <div className="dialog-header">
+        <div className={`dialog-header${originalPdf || originalMedia ? " preview-document-header" : ""}`}>
           <div className="preview-heading">
             <h3 className="preview-title" id="preview-title" title={current.name}>Просмотр: {current.name}</h3>
             {originalPdf && isOfficeCandidate(current.name) ? <span className="preview-counter">Office · только чтение</span> : null}
@@ -708,6 +708,32 @@ export function PreviewModal({
                 type="button"
               >
                 <Icon name="chevron" />
+              </button>
+            </div>
+          ) : null}
+          {originalPdf || originalMedia ? (
+            <div className="preview-control-group preview-document-actions" role="group" aria-label={originalPdf ? 'Действия с PDF' : 'Действия с медиа'}>
+              {originalPdf || mediaKind === 'video' ? (
+                <button
+                  className="icon-button"
+                  aria-label={expanded ? 'Свернуть' : 'На весь экран'}
+                  title={expanded ? 'Свернуть' : 'На весь экран'}
+                  aria-pressed={expanded}
+                  onClick={() => setExpanded(value => !value)}
+                  type="button"
+                >
+                  <Icon name={expanded ? 'fullscreen-exit' : 'fullscreen'} />
+                </button>
+              ) : null}
+              <button
+                className="icon-button"
+                aria-label={downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+                title={downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
+                disabled={downloadBusy}
+                onClick={() => void download()}
+                type="button"
+              >
+                <Icon name="download" />
               </button>
             </div>
           ) : null}
@@ -878,27 +904,6 @@ export function PreviewModal({
             <PdfViewer
               pdf={state.pdf}
               onError={state.onPdfError}
-              toolbarActions={(
-                <div className="preview-control-group pdf-viewer-actions" role="group" aria-label="Действия с PDF">
-                  <button
-                    className="preview-zoom-reset"
-                    aria-pressed={expanded}
-                    onClick={() => setExpanded(value => !value)}
-                    type="button"
-                  >
-                    {expanded ? 'Свернуть' : 'На весь экран'}
-                  </button>
-
-                  <button
-                    className="preview-zoom-reset"
-                    disabled={downloadBusy}
-                    onClick={() => void download()}
-                    type="button"
-                  >
-                    {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
-                  </button>
-                </div>
-              )}
             />
           </>
         ) : null}
@@ -906,27 +911,6 @@ export function PreviewModal({
           state.preview.type === 'original-media' &&
           state.media ? (
           <>
-            <div className="preview-control-group media-viewer-actions" role="group" aria-label="Действия с медиа">
-              {mediaKind === 'video' ? (
-                <button
-                  className="preview-zoom-reset"
-                  aria-pressed={expanded}
-                  onClick={() => setExpanded(value => !value)}
-                  type="button"
-                >
-                  {expanded ? 'Свернуть' : 'На весь экран'}
-                </button>
-              ) : null}
-              <button
-                className="preview-zoom-reset"
-                disabled={downloadBusy}
-                onClick={() => void download()}
-                type="button"
-              >
-                {downloadBusy ? 'Готовим скачивание…' : 'Скачать оригинал'}
-              </button>
-            </div>
-
             <MediaViewer
               session={state.media.session}
               signal={state.media.signal}

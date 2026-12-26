@@ -246,3 +246,14 @@
     }
   }
 }
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .ux-v2 .preview-dialog .pdf-viewer-toolbar {
+    background: var(--lg-sheen), var(--surface-secondary);
+  }
+  .ux-v2 .preview-dialog .preview-document-header :is(.preview-nav, .preview-document-actions),
+  .ux-v2 .preview-dialog .pdf-viewer-toolbar .preview-control-group {
+    background: none;
+    box-shadow: none;
+  }
+}

@@ -4,8 +4,9 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from 'react'
+
+import { Icon } from '../ui/Icon'
 
 import type {
   PDFDocumentProxy,
@@ -33,7 +34,6 @@ interface PdfViewerProps {
   pdf: PDFDocumentProxy
   onError(error: unknown): void
   /** Optional viewer-specific actions rendered with the existing controls. */
-  toolbarActions?: ReactNode
 }
 
 interface PageProps extends PdfViewerProps {
@@ -223,7 +223,6 @@ function PdfPageCanvas({
 export function PdfViewer({
   pdf,
   onError,
-  toolbarActions,
 }: PdfViewerProps) {
   const [pageNumber, setPageNumber] = useState(1)
   const [pageInput, setPageInput] = useState('1')
@@ -402,9 +401,9 @@ export function PdfViewer({
             type="button"
             disabled={pageNumber === 1}
             onClick={() => goToPage(pageNumber - 1)}
-            aria-label="Предыдущая страница"
+            aria-label="Предыдущая страница" title="Предыдущая страница"
           >
-            ←
+            <Icon name="chevron-left" />
           </button>
 
           <form
@@ -429,8 +428,9 @@ export function PdfViewer({
             <button
               className="preview-zoom-reset"
               type="submit"
+              aria-label="Перейти" title="Перейти"
             >
-              Перейти
+              <Icon name="enter" />
             </button>
           </form>
 
@@ -439,9 +439,9 @@ export function PdfViewer({
             type="button"
             disabled={pageNumber === pdf.numPages}
             onClick={() => goToPage(pageNumber + 1)}
-            aria-label="Следующая страница"
+            aria-label="Следующая страница" title="Следующая страница"
           >
-            →
+            <Icon name="chevron" />
           </button>
         </div>
 
@@ -449,58 +449,61 @@ export function PdfViewer({
           <button
             className="preview-zoom-reset"
             type="button"
-            aria-label="Уменьшить PDF"
+            aria-label="Уменьшить PDF" title="Уменьшить PDF"
             disabled={effectiveZoom <= minZoom}
             onClick={() => setZoom(
               Math.max(minZoom, effectiveZoom / 1.25),
             )}
           >
-            −
+            <Icon name="zoom-out" />
           </button>
 
           <button
             className="preview-zoom-reset"
             type="button"
+            aria-label="По ширине" title="По ширине"
             disabled={zoom === null}
             onClick={() => setZoom(null)}
           >
-            По ширине
+            <Icon name="fit-width" />
           </button>
 
           <button
             className="preview-zoom-reset"
             type="button"
-            aria-label="Увеличить PDF"
+            aria-label="Увеличить PDF" title="Увеличить PDF"
             disabled={effectiveZoom >= MAX_ZOOM}
             onClick={() => setZoom(
               Math.min(MAX_ZOOM, effectiveZoom * 1.25),
             )}
           >
-            +
+            <Icon name="zoom-in" />
           </button>
 
           <button
             className="preview-zoom-reset"
             type="button"
+            aria-label="100%" title="100%"
             disabled={zoom === 1}
             onClick={() => setZoom(1)}
           >
-            100%
+            <Icon name="actual-size" />
           </button>
 
           <button
             className="preview-zoom-reset"
             type="button"
+            aria-label={continuous ? 'Постранично' : 'Непрерывно'}
+            title={continuous ? 'Постранично' : 'Непрерывно'}
             aria-pressed={continuous}
             onClick={() => {
               if (!continuous) pendingJump.current = pageNumber
               setContinuous(value => !value)
             }}
           >
-            {continuous ? 'Постранично' : 'Непрерывно'}
+            <Icon name={continuous ? 'page-single' : 'pages-continuous'} />
           </button>
         </div>
-        {toolbarActions}
       </div>
 
       <div
