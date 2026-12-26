@@ -237,7 +237,7 @@
 
 @media (max-width: 700px) {
   .files-page .files-page-header { align-items: center; margin-bottom: 12px; }
-  .files-page .directory-controls { margin-bottom: 6px; padding-bottom: 8px; }
+  .files-page .directory-controls { margin-bottom: 6px; padding-bottom: 8px; container: directory-controls / inline-size; }
   .files-page .directory-controls .directory-toolbar { display: grid; gap: 4px; }
   .directory-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px; }
   .directory-filter { grid-column: 1 / -1; order: 0; min-width: 0; }
@@ -275,6 +275,35 @@
   .files-page .directory-list:not(.directory-grid) .mobile-label,
   .files-page .directory-list .file-meta-empty { display: none; }
   .files-page .directory-list:not(.directory-grid) .file-meta:nth-child(4) { margin-inline-start: auto; }
+}
+
+/* A compact window may still fit the directory tools in one row. The count
+   remains above. Keep the two-row arrangement on narrower windows and
+   preserve the fixed-size sort, direction, view and clear touch targets. */
+@container directory-controls (min-width: 445px) {
+  .files-page .directory-controls .directory-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+    justify-content: stretch;
+  }
+  .directory-tools {
+    grid-template-columns: minmax(0, 1fr) max-content max-content;
+    width: 100%;
+    min-width: 0;
+    gap: 8px;
+  }
+  .directory-filter {
+    grid-column: auto;
+    min-width: 0;
+  }
+  .directory-filter-input {
+    width: 0;
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  .directory-filter > svg,
+  .directory-filter .directory-filter-clear {
+    flex-shrink: 0;
+  }
 }
 
 /* Matte selection surface, independent of the glass controls.
