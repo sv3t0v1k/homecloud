@@ -1458,6 +1458,41 @@ describe('FileBrowserPage', () => {
     sessionStorage.clear()
   })
 
+  it('combines criterion and explicit order into one compact sort menu without disturbing filtering or the view toggle', async () => {
+    const media = { matches: true, media: '(max-width: 700px)', addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    vi.stubGlobal('matchMedia', (query: string) => ({ ...media, matches: query === media.media }))
+    try {
+      sessionStorage.clear()
+      apiClient.defaults.adapter = async config => ok(config, config.url === '/files' ? [file(11, 'alpha.txt', '100'), file(12, 'zeta.txt', '10')] : [])
+      renderPage('/files')
+      const user = userEvent.setup()
+      await screen.findByRole('button', { name: 'alpha.txt' })
+      const rows = () => Array.from(document.querySelectorAll('.directory-row .file-name')).map(button => button.textContent)
+      const trigger = screen.getByRole('button', { name: 'Сортировка: Название, по возрастанию' })
+      expect(screen.queryByRole('button', { name: /Сменить направление/ })).not.toBeInTheDocument()
+      expect(screen.getByRole('searchbox')).toHaveAttribute('placeholder', 'Фильтр')
+      await user.click(trigger)
+      expect(screen.getAllByRole('menuitemradio')).toHaveLength(6)
+      expect(screen.getByRole('menuitemradio', { name: 'По возрастанию' })).toHaveAttribute('aria-checked', 'true')
+      await user.keyboard('{End}{Enter}')
+      expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+      expect(trigger).toHaveFocus()
+      expect(trigger).toHaveAccessibleName('Сортировка: Название, по убыванию')
+      await user.click(trigger)
+      await user.click(screen.getByRole('menuitemradio', { name: 'По убыванию' }))
+      expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+      await user.click(trigger)
+      await user.click(screen.getByRole('menuitemradio', { name: 'Размер' }))
+      expect(JSON.parse(sessionStorage.getItem('homecloud.directorySort') ?? '{}')).toEqual({ key: 'size', direction: 'asc' })
+      await user.type(screen.getByRole('searchbox'), 'alpha')
+      expect(rows()).toEqual(['alpha.txt'])
+      await user.click(screen.getByRole('button', { name: 'Очистить фильтр' }))
+      expect(rows()).toEqual(['zeta.txt', 'alpha.txt'])
+      await user.click(screen.getByRole('button', { name: 'Вид плиткой' }))
+      expect(screen.getByRole('table')).toHaveClass('directory-grid')
+    } finally { cleanup(); vi.unstubAllGlobals(); sessionStorage.clear() }
+  })
+
   it('filters rows by name and restores them on clear', async () => {
     apiClient.defaults.adapter = async (config) => ok(config, config.url === '/files/folders'
       ? [folder(7, 'Архив', null)]

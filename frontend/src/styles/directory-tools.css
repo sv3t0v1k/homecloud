@@ -306,6 +306,30 @@
   }
 }
 
+/* Mobile catalogue: one flexible filter and two fixed touch controls. */
+.directory-sort-popover--compact { width: 220px; padding: 7px; }
+.directory-sort-popover--compact .directory-sort-option { min-height: 44px; }
+.directory-sort-heading { padding: 7px 10px 4px; color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .055em; text-transform: uppercase; }
+.directory-sort-divider { border-top: 1px solid var(--border-subtle); margin: 5px 5px 1px; }
+@media (max-width: 700px) {
+  .files-page .directory-controls .directory-toolbar:has(.directory-tools[data-compact="true"]) { grid-template-columns: minmax(0, 1fr); gap: 8px; justify-content: stretch; }
+  .files-page .directory-tools[data-compact="true"] { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 48px 98px; gap: 7px; align-items: center; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter { grid-column: auto; order: 0; min-width: 0; height: 52px; min-height: 52px; padding: 0 10px; gap: 5px; border-radius: 16px; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter-input { width: 0; min-width: 0; flex: 1; font-size: 16px; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter > svg { width: 20px; flex-shrink: 0; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort { display: flex; width: 48px; min-width: 48px; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-menu { width: 100%; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger { width: 48px; min-width: 48px; height: 52px; padding: 0; display: flex; justify-content: center; align-items: center; border-radius: 16px; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger > svg { width: 23px; height: 23px; transform: none; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger[aria-expanded="true"] > svg { transform: none; }
+  .files-page .directory-tools[data-compact="true"] .directory-sort-trigger[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+  .files-page .directory-toolbar .directory-tools[data-compact="true"] .view-switch { box-sizing: border-box; width: 98px; height: 52px; min-height: 52px; grid-template-columns: repeat(2, 44px); justify-content: center; align-items: center; }
+}
+@media (max-width: 360px) {
+  .files-page .directory-tools[data-compact="true"] .directory-filter:has(.directory-filter-clear) { padding-inline-end: 2px; }
+  .files-page .directory-tools[data-compact="true"] .directory-filter:has(.directory-filter-clear) > svg { display: none; }
+}
+
 /* Matte selection surface, independent of the glass controls.
    The same row spacing is reserved before selection. */
 @media (max-width: 900px) {
