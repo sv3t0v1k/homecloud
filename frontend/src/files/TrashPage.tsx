@@ -125,12 +125,12 @@ export function TrashPage({
         }) }} type="button"><Icon name="trash" />{pending === 'empty' ? 'Очищаем…' : 'Очистить корзину'}</button>
       </header> : null}
       {items.length > 0 ? (
-        <div className="selection-toolbar">
-          <label>
+        <div className="trash-selection">
+          <label className="trash-select-all">
             <input aria-label="Выбрать всё в корзине" checked={targets.length === items.length} disabled={pending !== null} onChange={(event) => setSelected(event.target.checked ? new Set(items.map(fileTargetKey)) : new Set())} type="checkbox" />
             {' '}Выбрать всё
           </label>
-          {targets.length ? <>
+          {targets.length ? <div className="trash-selection-actions" role="group" aria-label="Действия с выбранными объектами">
             <span>Выбрано: {targets.length}</span>
             <button className="button button--ghost" disabled={pending !== null} onClick={() => void mutateSelected('restore', targets)} type="button">Восстановить выбранное</button>
             <button className="button button--danger" disabled={pending !== null} onClick={(event) => {
@@ -142,7 +142,7 @@ export function TrashPage({
                 run: () => void mutateSelected('delete', targets),
               })
             }} type="button">Удалить выбранное</button>
-          </> : null}
+          </div> : null}
         </div>
       ) : null}
       {batchNotice ? <p className={batchNotice.failed ? 'alert alert--danger' : 'alert alert--success'} role={batchNotice.failed ? 'alert' : 'status'}>{batchNotice.message}</p> : null}

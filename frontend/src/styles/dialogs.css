@@ -206,6 +206,44 @@
     inset 0 1px 1px rgba(255,255,255,.12);
 }
 
+/* Trash selection is in the dialog's normal scroll flow, never a fixed
+   workspace dock over the cards or the destructive confirmation. */
+.trash-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.trash-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+.trash-select-all > input {
+  width: 22px;
+  height: 22px;
+  accent-color: var(--accent);
+  flex: none;
+}
+.trash-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.trash-selection-actions .button { border-radius: 999px; }
+@media (max-width: 600px) {
+  .trash-selection-actions { flex: 1 1 100%; }
+  .trash-selection-actions > span { flex-basis: 100%; }
+  .trash-selection-actions > .button { flex: 1 1 auto; white-space: normal; }
+}
+
 /* Restore and delete actions retain their semantic colors. */
 .ux-v2 .trash-page .trash-actions > .button,
 .ux-v2 .trash-page .page-header > .button {

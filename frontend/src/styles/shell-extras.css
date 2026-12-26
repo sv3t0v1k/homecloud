@@ -160,18 +160,17 @@
   .ux-v2 .workspace-dock > .liquid-selection-dock { grid-column: 1; order: 3; }
   .ux-v2 .workspace-dock .liquid-selection-dock {
     display: grid;
-    grid-template-columns: auto repeat(3, minmax(44px, 1fr));
+    grid-template-columns: minmax(32px, auto) repeat(3, minmax(44px, 1fr));
     align-items: center;
     gap: 2px;
     padding: 4px;
   }
-  .ux-v2 .workspace-dock .liquid-selection-dock[data-has-archive="true"] { grid-template-columns: auto repeat(4, minmax(44px, 1fr)); }
+  .ux-v2 .workspace-dock .liquid-selection-dock[data-has-archive="true"] { grid-template-columns: minmax(32px, auto) repeat(4, minmax(44px, 1fr)); }
   .ux-v2 .workspace-dock .selection-dock-count { display: contents; }
   .ux-v2 .workspace-dock .selection-dock-count small { grid-column: 1 / -1; grid-row: 2; text-align: center; }
   .ux-v2 .workspace-dock :is(.selection-dock-caption, .selection-dock-divider) { display: none; }
   .ux-v2 .workspace-dock .selection-dock-number { min-width: 32px; height: 32px; }
-  .ux-v2 .workspace-dock .selection-dock-action { width: 100%; min-width: 44px; padding-inline: 2px; }
-  .ux-v2 .workspace-dock .selection-dock-label { overflow-wrap: anywhere; }
+  .ux-v2 .workspace-dock .selection-dock-action { justify-self: center; }
   .ux-v2 .workspace-dock > .trash-launcher { grid-column: 2; order: 4; width: 46px; height: 46px; }
   .workspace-dock .trash-launcher-tooltip { display: none; }
 }

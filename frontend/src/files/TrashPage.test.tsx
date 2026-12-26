@@ -32,6 +32,22 @@ describe('TrashPage', () => {
     expect(calls).toContain('delete:/files/folders/7/permanent')
   })
 
+  it('keeps trash selection in the list flow, with actions only after selection', async () => {
+    apiClient.defaults.adapter = async (config) => ok(config, { files: [file(4, 'one.txt')], folders: [] })
+    render(<TrashPage />)
+    const user = userEvent.setup()
+    const selectAll = await screen.findByRole('checkbox', { name: 'Выбрать всё в корзине' })
+    const list = screen.getByRole('list', { name: 'Удалённые файлы и папки' })
+    const selection = selectAll.closest('.trash-selection')!
+    expect(selection).not.toHaveClass('selection-toolbar')
+    expect(selection.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Действия с выбранными объектами' })).not.toBeInTheDocument()
+    await user.click(selectAll)
+    expect(screen.getByRole('group', { name: 'Действия с выбранными объектами' })).toBeInTheDocument()
+    await user.click(selectAll)
+    expect(screen.queryByRole('group', { name: 'Действия с выбранными объектами' })).not.toBeInTheDocument()
+  })
+
   it('restores selected objects in bulk and confirms permanent selected deletion', async () => {
     let files = [file(4, 'one.txt'), file(5, 'two.txt')]
     const calls: string[] = []
