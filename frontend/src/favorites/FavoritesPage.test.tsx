@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { apiRequest } from '../api/client'
@@ -10,7 +10,7 @@ import { FavoritesPage } from './FavoritesPage'
 
 vi.mock('../api/client', () => ({apiRequest: vi.fn()}))
 const req=vi.mocked(apiRequest)
-afterEach(()=>req.mockReset())
+afterEach(()=>{cleanup();req.mockReset()})
 function Add() {
   const favorites=useFavorites()!
   const item=favorites.action('f-101')
@@ -38,6 +38,9 @@ it('adds/removes server-side, restores selection after remount and uses existing
   await waitFor(()=>expect(add).toBeEnabled())
   await user.click(add)
   await screen.findByText('Документы')
+  const notice = (await screen.findByText('Добавлено в избранное.')).closest('[role="status"]')!
+  expect(notice.querySelector('[data-success-mark]')).toHaveAttribute('data-success-mark', 'favorite')
+  expect(notice.querySelector('[data-success-mark]')).toHaveAttribute('aria-hidden', 'true')
   expect(req).toHaveBeenCalledWith(expect.objectContaining({method:'PUT',url:'/favorites/f-101'}))
   first.unmount()
   render(app())
@@ -46,4 +49,20 @@ it('adds/removes server-side, restores selection after remount and uses existing
   await user.click(screen.getByRole('menuitem',{name:'Убрать из избранного'}))
   await screen.findByText('Сохраните нужное под рукой')
   expect(req).toHaveBeenCalledWith(expect.objectContaining({method:'DELETE',url:'/favorites/f-101'}))
+})
+
+it('does not celebrate a pending or failed favorite request', async () => {
+  let reject!: (reason: Error) => void
+  req.mockImplementation(async ({method}) => method === 'PUT' ? await new Promise((_, fail) => { reject = fail }) : [] as never)
+  render(app())
+  const add=screen.getByRole('button',{name:'В избранное'})
+  await waitFor(()=>expect(add).toBeEnabled())
+  await userEvent.click(add)
+  await waitFor(()=>expect(reject).toBeTypeOf('function'))
+  expect(document.querySelector('[data-success-mark]')).toBeNull()
+  expect(add).toBeDisabled()
+  reject(new Error('server rejected'))
+  const error = await screen.findByText('Не удалось изменить избранное. Проверьте доступ и повторите.')
+  expect(error.closest('[role="alert"]')).toBeInTheDocument()
+  expect(document.querySelector('[data-success-mark]')).toBeNull()
 })

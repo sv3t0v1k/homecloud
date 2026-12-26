@@ -12,7 +12,35 @@
   box-shadow: var(--elevation-floating);
 }
 
+/* The collapsed dock occupies less of the workspace; all truthful summary
+   details remain visible. Its disclosure retains its mounted state. */
+.liquid-upload-dock[data-collapsed="true"] {
+  width: min(320px, calc(100vw - 48px));
+  border-radius: var(--radius-xl);
+}
+
 .liquid-upload-dock[data-completed="true"] { border-color: var(--accent-muted); }
+
+.upload-dock-body {
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+  opacity: 1;
+  visibility: visible;
+}
+
+.upload-dock-reveal {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.liquid-upload-dock[data-collapsed="true"] .upload-dock-body {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
 
 .liquid-upload-dock .upload-summary {
   display: grid;
@@ -74,6 +102,7 @@
 .upload-dock-metrics:empty { display: none; }
 .upload-dock-metrics { display: grid; gap: 2px; }
 .upload-dock-total { display: flex; justify-content: space-between; gap: 5px; align-items: baseline; }
+.upload-dock-total > span { min-width: 0; overflow-wrap: anywhere; }
 .upload-dock-total > strong { color: var(--text-primary); flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .upload-dock-rate { color: var(--text-secondary); }
 .upload-resume-hint { font-size: 12px; line-height: 1.4; margin: 3px 4px 8px; overflow-wrap: anywhere; }
@@ -178,6 +207,12 @@
 .liquid-upload-dock .upload-progress-bar::-webkit-progress-value { background: var(--upload-amber); }
 .liquid-upload-dock .upload-progress-bar::-moz-progress-bar { background: var(--upload-amber); }
 
+.liquid-upload-dock [data-transferring="true"] .upload-file-mark {
+  border-color: color-mix(in srgb, var(--upload-amber) 34%, transparent);
+  background: color-mix(in srgb, var(--upload-amber) 12%, transparent);
+  color: var(--upload-amber);
+}
+
 .liquid-upload-dock [data-upload-state="completed"] .upload-file-mark {
   border-color: var(--accent-muted);
   background: var(--accent-soft);
@@ -215,8 +250,48 @@
 .liquid-upload-dock .upload-clear { margin-top: 6px; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .upload-dock-chevron > svg { transition: transform 160ms ease; }
+  .liquid-upload-dock {
+    transition: width var(--motion-modal) cubic-bezier(.22, 1, .36, 1),
+      border-radius var(--motion-modal) ease, border-color var(--motion-normal) ease;
+  }
+  .upload-dock-body {
+    transition: grid-template-rows var(--motion-modal) cubic-bezier(.22, 1, .36, 1),
+      opacity var(--motion-fast) ease, visibility 0s;
+  }
+  .liquid-upload-dock[data-collapsed="true"] .upload-dock-body {
+    transition: grid-template-rows var(--motion-modal) cubic-bezier(.22, 1, .36, 1),
+      opacity var(--motion-fast) ease, visibility 0s var(--motion-modal);
+  }
+  .upload-dock-mark, .upload-file-mark {
+    transition: color var(--motion-normal) ease, background-color var(--motion-normal) ease,
+      border-color var(--motion-normal) ease;
+  }
+  .liquid-upload-dock[data-transfer-phase="uploading"] .upload-dock-mark > svg,
+  .liquid-upload-dock [data-transferring="true"] .upload-file-mark > svg {
+    animation: hc-transfer-lift 1.4s ease-in-out 2;
+  }
+  .liquid-upload-dock[data-transfer-phase="completed"] .upload-dock-mark > svg,
+  .liquid-upload-dock [data-upload-state="completed"] .upload-file-mark > svg {
+    animation: hc-success-settle 320ms cubic-bezier(.22, 1, .36, 1);
+  }
+  .upload-dock-chevron > svg { transition: transform var(--motion-fast) ease; }
   .upload-dock-track > span { transition: width 180ms ease; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .liquid-upload-dock, .upload-dock-body, .upload-dock-mark, .upload-file-mark,
+  .upload-dock-chevron > svg, .upload-dock-track > span { transition-property: none; }
+}
+
+@keyframes hc-transfer-lift {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+
+@keyframes hc-success-settle {
+  0% { transform: scale(.75); opacity: .7; }
+  55% { transform: scale(1.12); }
+  100% { transform: scale(1); opacity: 1; }
 }
 
 @media (max-width: 900px) {
@@ -229,4 +304,5 @@
     bottom: calc(max(12px, env(safe-area-inset-bottom)) + 64px);
     width: min(440px, calc(100vw - 24px));
   }
+  .liquid-upload-dock[data-collapsed="true"] { width: min(320px, calc(100vw - 24px)); }
 }

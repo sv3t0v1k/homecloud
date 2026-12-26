@@ -47,7 +47,7 @@ export function FavoritesProvider({ children }: { children: ReactNode }) {
       if (!alive.current) return
       // Only a freshly authorized server list supplies names and object metadata.
       await refresh()
-      if (alive.current) toast.notify({ kind: 'success', key: 'favorite-change', message: remove ? 'Убрано из избранного.' : 'Добавлено в избранное.' })
+      if (alive.current) toast.notify({ kind: 'success', successMark: remove ? undefined : 'favorite', key: 'favorite-change', message: remove ? 'Убрано из избранного.' : 'Добавлено в избранное.' })
     } catch {
       if (alive.current) toast.notify({ kind: 'error', key: 'favorite-change', message: 'Не удалось изменить избранное. Проверьте доступ и повторите.' })
     } finally { pending.current.delete(key); if (alive.current) setRevision(v => v + 1) }

@@ -3,6 +3,8 @@ import { createContext, useContext } from 'react'
 export interface ToastOptions {
   message: string
   kind?: 'info' | 'success' | 'error'
+  /** Декоративный знак подтверждённого результата; none — передача операции другому приложению. */
+  successMark?: 'favorite' | 'none'
   actionLabel?: string
   onAction?: () => void
   durationMs?: number
@@ -14,6 +16,7 @@ export interface ToastItem {
   id: number
   message: string
   kind: 'info' | 'success' | 'error'
+  successMark?: 'favorite' | 'none'
   actionLabel?: string
   onAction?: () => void
   key?: string

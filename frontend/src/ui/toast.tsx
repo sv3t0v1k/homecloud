@@ -52,6 +52,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       id,
       message: options.message,
       kind: options.kind ?? 'info',
+      successMark: options.successMark,
       actionLabel: options.actionLabel,
       onAction: options.onAction,
       key: options.key,
@@ -75,6 +76,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             key={toast.id}
             role={toast.kind === 'error' ? 'alert' : 'status'}
           >
+            {toast.kind === 'success' && toast.successMark !== 'none' ? (
+              <span className="toast-success-mark" data-success-mark={toast.successMark ?? 'check'} aria-hidden="true">
+                <Icon name={toast.successMark === 'favorite' ? 'star' : 'check'} />
+              </span>
+            ) : null}
             <span className="toast-message">{toast.message}</span>
             {toast.actionLabel ? (
               <button
