@@ -9,17 +9,20 @@ import { SharingService } from "./sharing.service";
 describe("Sharing HTTP validation", () => {
   let app: INestApplication;
   const createShareLink = jest.fn().mockResolvedValue({ token: "created" });
+  const listManagedShares = jest.fn().mockResolvedValue({items:[],nextCursor:null});
 
   beforeAll(async () => {
     const module = await Test.createTestingModule({
       controllers: [SharingController],
       providers: [
-        { provide: SharingService, useValue: { createShareLink } },
+        { provide: SharingService, useValue: { createShareLink, listManagedShares } },
         { provide: StorageService, useValue: {} },
       ],
     }).overrideGuard(JwtGuard).useValue({
       canActivate(context: ExecutionContext) {
-        context.switchToHttp().getRequest().user = { userId: 42 };
+        const req=context.switchToHttp().getRequest();
+        if(req.path==="/sharing/managed"&&!req.headers.authorization)return false;
+        req.user = { userId: 42 };
         return true;
       },
     }).compile();
@@ -32,6 +35,14 @@ describe("Sharing HTTP validation", () => {
 
   beforeEach(() => createShareLink.mockClear());
   afterAll(async () => app.close());
+
+  it("protects the managed inventory route and prevents response storage",async()=>{
+    await request(app.getHttpServer()).get("/sharing/managed").expect(403);
+    expect(listManagedShares).not.toHaveBeenCalled();
+    await request(app.getHttpServer()).get("/sharing/managed?status=revoked&limit=2").set("Authorization","Bearer fixture")
+      .expect("Cache-Control","private, no-store").expect(200);
+    expect(listManagedShares).toHaveBeenCalledWith({userId:42},{status:"revoked",limit:"2"});
+  });
 
   it.each([undefined, null, 1, 3, Number.MAX_SAFE_INTEGER])(
     "accepts and forwards maxDownloads=%s through the HTTP boundary", async (maxDownloads) => {

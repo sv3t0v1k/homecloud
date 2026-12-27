@@ -141,6 +141,43 @@ describePostgres("SharingService — реальный PostgreSQL", () => {
     }
   });
 
+  it("lists owner-only managed links, suppresses unavailable tokens and paginates", async () => {
+    const owner = await dataSource.getRepository(UserEntity).findOneByOrFail({id:testUserId});
+    const actor = {userId:testUserId,email:owner.email,sessionVersion:owner.sessionVersion};
+    const active = await service.createShareLink(testUserId,testFileId,{});
+    const expired = await service.createShareLink(testUserId,testFileId,{});
+    const revoked = await service.createShareLink(testUserId,testFileId,{});
+    const limit = await service.createShareLink(testUserId,testFileId,{maxDownloads:1});
+    await service.revokeShare(testUserId,revoked.id);
+    await dataSource.query(`UPDATE share_links SET "expiresAt"=NOW()-interval '1 day' WHERE id=$1`,[expired.id]);
+    await dataSource.query('UPDATE share_links SET "downloadCount"=1 WHERE id=$1',[limit.id]);
+    const manager = service as unknown as {listManagedShares(a:unknown,q:unknown):Promise<{items:Array<Record<string,unknown>>,nextCursor:number|null}>};
+    const page = await manager.listManagedShares(actor,{limit:"2"});
+    expect(page.items.map(({id,status,token})=>({id,status,token}))).toEqual([
+      {id:limit.id,status:"limit",token:undefined},{id:revoked.id,status:"revoked",token:undefined},
+    ]);
+    const next = await manager.listManagedShares(actor,{limit:"2",cursor:String(page.nextCursor)});
+    expect(next.items.map(({id,status,token})=>({id,status,token}))).toEqual([
+      {id:expired.id,status:"expired",token:undefined},{id:active.id,status:"active",token:active.token},
+    ]);
+    expect(next.nextCursor).toBeNull();
+    expect((await manager.listManagedShares(actor,{status:"active",q:"TEST.PNG"})).items).toHaveLength(1);
+    expect((await manager.listManagedShares(actor,{q:"%"})).items).toHaveLength(0);
+    await dataSource.query('UPDATE files SET "isDeleted"=true WHERE id=$1',[testFileId]);
+    try {
+      expect((await manager.listManagedShares(actor,{status:"unavailable"})).items.find(item=>item.id===active.id)).toMatchObject({status:"unavailable"});
+      expect((await manager.listManagedShares(actor,{status:"unavailable"})).items.find(item=>item.id===active.id)?.token).toBeUndefined();
+    } finally {await dataSource.query('UPDATE files SET "isDeleted"=false WHERE id=$1',[testFileId]);}
+    await dataSource.query('INSERT INTO users (id,email,password,"isActive") VALUES (98765,$1,$2,true)',["isolated@example.test","test-password"]);
+    try{
+      const other = await dataSource.getRepository(UserEntity).findOneByOrFail({id:98765});
+      expect((await manager.listManagedShares({userId:other.id,email:other.email,sessionVersion:other.sessionVersion},{})).items).toEqual([]);
+      await expect(manager.listManagedShares({...actor,sessionVersion:"999"},{})).rejects.toThrow();
+    } finally {await dataSource.query('DELETE FROM users WHERE id=98765');}
+    await expect(manager.listManagedShares({...actor,userId:9999},{})).rejects.toThrow();
+    await expect(manager.listManagedShares(actor,{limit:"500"})).rejects.toThrow();
+  });
+
   it("записывает только создание ссылки и первый успешный отзыв", async () => {
     await dataSource.query("DELETE FROM file_activity");
     const link = await service.createShareLink(testUserId, testFileId, {});

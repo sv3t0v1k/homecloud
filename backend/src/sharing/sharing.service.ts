@@ -1,3 +1,5 @@
+import { readManagedShares } from "./managed-shares";
+import type { UserInfo } from "../auth/jwt.strategy";
 import { recordFileActivity } from "../activity/activity-store";
 import { Writable } from "stream";
 import { finished } from "node:stream/promises";
@@ -994,6 +996,14 @@ export class SharingService {
         await recordFileActivity(manager,userId,share.fileId,"share-revoke",`share:${shareId}`);
       }
       return { message: "Share link revoked successfully" };
+    });
+  }
+
+  async listManagedShares(actor: UserInfo, query: Record<string, unknown>) {
+    return this.shareLinkRepository.manager.transaction(async manager => {
+      await manager.query("SET LOCAL statement_timeout='5000ms'");
+      await manager.query("SET LOCAL lock_timeout='1000ms'");
+      return readManagedShares(manager,actor,query,this.policy);
     });
   }
 

@@ -119,6 +119,27 @@ postgres("external guest links backed by PostgreSQL", () => {
     return { ...link, token: link.path.split("/").at(-1)! };
   }
 
+  it("manages own external links without recovering token or hashes; disabled links fail closed", async () => {
+    await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS "legacyAccessRevoked" boolean NOT NULL DEFAULT false');
+    const link = await create(true,false);
+    const manager = guest as unknown as {managed(a:unknown,q:unknown):Promise<{items:Array<Record<string,unknown>>}>};
+    const result = await manager.managed(actor,{});
+    expect(result.items.find(row=>row.id===link.id)).toMatchObject({kind:"external",status:"active",downloadCount:null});
+    expect(JSON.stringify(result)).not.toContain(link.token);
+    expect(JSON.stringify(result)).not.toContain("token_hash");
+    await db.query("UPDATE external_libraries SET enabled=false WHERE id=$1",[id]);
+    try {
+      expect((await manager.managed(actor,{})).items.find(row=>row.id===link.id)).toMatchObject({status:"unavailable",name:null});
+    } finally {await db.query("UPDATE external_libraries SET enabled=true WHERE id=$1",[id]);}
+    await guest.revoke(actor,link.id);
+    expect((await manager.managed(actor,{})).items.find(row=>row.id===link.id)).toMatchObject({status:"revoked",revocable:false});
+    await db.query(`INSERT INTO users (id,email,"sessionVersion","isActive",role) VALUES (98765,$1,1,true,'ADMIN')`,["admin-isolated@example.test"]);
+    try {
+      expect((await manager.managed({...actor,userId:98765},{})).items).toEqual([]);
+    } finally {await db.query('DELETE FROM users WHERE id=98765');}
+    await expect(manager.managed({...actor,userId:9999},{})).rejects.toThrow();
+  });
+
   it("allows deposit-only discovery without disclosing library or file names", async () => {
     const link = await create(false, true);
     expect(await guest.discover(link.token, undefined)).toEqual({

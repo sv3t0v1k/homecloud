@@ -1,3 +1,4 @@
+import { assertManagedOwner, managedQuery, type ManagedStatus } from "../sharing/managed-shares";
 import {
   createHash,
   createHmac,
@@ -209,6 +210,55 @@ export class ExternalLibraryGuestService {
     );
     if (!current) throw new NotFoundException();
     return active;
+  }
+
+  // This inventory never reconstructs an external guest URL: the registry
+  // stores a one-way digest. Owner-only even for administrators.
+  async managed(actor: UserInfo, raw: Record<string,unknown>) {
+    const query=managedQuery(raw,true);
+    return this.db.transaction(async manager => {
+      await manager.query("SET LOCAL statement_timeout='5000ms'");
+      await manager.query("SET LOCAL lock_timeout='1000ms'");
+      await assertManagedOwner(manager,actor);
+      const rows = await manager.query<(Link & {created_at:Date;expired:boolean;protected:boolean;library_name:string})[]>(`
+        SELECT l.id,l.library_id,encode(l.folder_key,'hex') AS folder,l.folder_identity,l.source_identity,
+          l.created_by,l.token_hash,l.can_read,l.can_deposit,l.deposit_resume_at<=NOW() AS deposit_ready,
+          l.expires_at,l.revoked_at,l.created_at,(l.expires_at<=NOW()) AS expired,
+          (l.password_hash IS NOT NULL) AS protected, lib.name AS library_name
+        FROM external_library_links l JOIN external_libraries lib ON lib.id=l.library_id
+        WHERE l.created_by=$1 AND ($2::uuid IS NULL OR (l.created_at,l.id)<
+          (SELECT a.created_at,a.id FROM external_library_links a WHERE a.id=$2::uuid AND a.created_by=$1))
+        ORDER BY l.created_at DESC,l.id DESC LIMIT $3
+      `,[actor.userId,query.cursor??null,query.limit+1]);
+      const page = rows.slice(0,query.limit);
+      const projected=[];
+      for (const link of page) {
+        let status:ManagedStatus=link.revoked_at?"revoked":link.expired?"expired":"unavailable";
+        let name:string|null=null;
+        if(!link.revoked_at&&!link.expired) {
+          try {
+            const {target,access}=await resolveDeliveryTarget(manager,link.library_id,link.folder,false);
+            if(access.canPublish(link.folder,String(actor.userId))&&
+               target.folderIdentity===link.folder_identity&&target.sourceIdentity===link.source_identity&&
+               !isNfsSourceIdentity(target.sourceIdentity)) {
+              this.libraries.checkSource(target.sourceIdentity);
+              const deposit=link.can_deposit&&link.deposit_ready&&access.canUpload(link.folder,String(actor.userId))&&this.libraries.writerEnabled(target.sourceIdentity);
+              if(await this.registry.isActive(link.token_hash.toString("hex"))&&(link.can_read||deposit)) {
+                status="active";
+                name=target.path.at(-1)??link.library_name;
+              }
+            }
+          } catch { /* fail closed; an unavailable current target must not leak its name */ }
+        }
+        if((query.status==="all"||query.status===status)&&(!query.q|| (name??"").toLocaleLowerCase().includes(query.q.toLocaleLowerCase()))) {
+          projected.push({id:link.id,kind:"external" as const,name,status,isFolder:true,allowUpload:link.can_deposit,
+            protected:link.protected,expiresAt:link.expires_at,createdAt:link.created_at,
+            downloadCount:null,maxDownloads:null,revocable:!link.revoked_at});
+        }
+      }
+      await assertManagedOwner(manager,actor);
+      return {items:projected,nextCursor:rows.length>query.limit?page.at(-1)!.id:null};
+    });
   }
 
   async revoke(actor: UserInfo, id: string) {

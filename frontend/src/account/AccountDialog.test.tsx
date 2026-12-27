@@ -1,11 +1,12 @@
 import { useEffect } from 'react'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { AccountDialog } from './AccountDialog'
 import { changeAdminUserStatus, changePassword, getAdminUsers, getStorageInfo, updateProfile } from './api'
 import { apiClient } from '../api/client'
+import { tokenStorage } from '../auth/tokenStorage'
 const session = vi.hoisted(() => ({ user: { id: 7, name: 'Алексей', email: 'alex@example.invalid', role: 'USER' as 'ADMIN' | 'USER', avatar: null as string | null }, endSession: vi.fn(), updateUser: vi.fn() }))
 const updatesAccess = vi.hoisted(() => ({ admin: false }))
 vi.mock('../auth/SessionContext', () => ({ useSession: () => session }))
@@ -109,6 +110,38 @@ describe('AccountDialog', () => {
     expect(await screen.findByRole('heading', { name: 'Пользователи' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Обновления' })).not.toBeInTheDocument()
     expect(getAdminUsers).toHaveBeenCalledOnce()
+  })
+  it('allows ordinary users to manage their own public links, confirming revocation', async () => {
+    let revoked=false
+    const calls: string[]=[]
+    apiClient.defaults.adapter=async config=>{
+      if(config.method==='delete'){calls.push(String(config.url));revoked=true}
+      const item={id:1,kind:'personal',name:'Проект.pdf',status:revoked?'revoked':'active',isFolder:false,allowUpload:false,protected:false,expiresAt:null,createdAt:'2026-12-27T00:00:00Z',downloadCount:'3',maxDownloads:'5',revocable:!revoked,...(!revoked?{token:'private-test-token'}:{})}
+      return {data:{success:true,data:config.method==='get'?{items:[item],nextCursor:null}:{}},status:200,statusText:'OK',headers:{},config}
+    }
+    render(<AccountDialog onClose={vi.fn()} />)
+    await selectSettingsSection('Мои ссылки')
+    expect(await screen.findByText('Проект.pdf')).toBeVisible()
+    expect(screen.getByText('3 из 5')).toBeVisible()
+    await userEvent.click(screen.getByRole('button',{name:'Закрыть доступ'}))
+    expect(calls).toEqual([])
+    await userEvent.click(screen.getByRole('button',{name:'Подтвердить закрытие'}))
+    await waitFor(()=>expect(calls).toEqual(['/sharing/1']))
+    await waitFor(()=>expect(screen.getByText('Отозвана',{selector:'span'})).toBeVisible())
+    expect(screen.queryByRole('button',{name:'Копировать ссылку'})).not.toBeInTheDocument()
+  })
+  it('does not present URL, QR or download count for external links and clears on owner switch', async () => {
+    apiClient.defaults.adapter=async config=>({data:{success:true,data:{items:config.url==='/external-libraries/managed-links'?[{id:'00000000-0000-0000-0000-000000000001',kind:'external',name:'Архив',status:'active',isFolder:true,allowUpload:true,protected:false,expiresAt:'2099-12-27T00:00:00Z',createdAt:'2026-12-27T00:00:00Z',downloadCount:null,maxDownloads:null,revocable:true}]:[],nextCursor:null}},status:200,statusText:'OK',headers:{},config})
+    render(<AccountDialog onClose={vi.fn()} />)
+    await selectSettingsSection('Мои ссылки')
+    await userEvent.click(screen.getByRole('button',{name:'Внешние библиотеки'}))
+    expect(await screen.findByText('Архив')).toBeVisible()
+    expect(screen.queryByRole('button',{name:'Копировать ссылку'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button',{name:'QR-код'})).not.toBeInTheDocument()
+    expect(screen.queryByText('Допущено скачиваний')).not.toBeInTheDocument()
+    act(()=>tokenStorage.clear())
+    expect(await screen.findByText('Сеанс изменился. Откройте настройки заново.')).toBeVisible()
+    expect(screen.queryByText('Архив')).not.toBeInTheDocument()
   })
   it('shows public link appearance only to administrators', () => {
     const { rerender } = render(<AccountDialog onClose={vi.fn()} />)
@@ -274,6 +307,8 @@ describe('AccountDialog', () => {
     expect(screen.getByRole('button', { name: 'Хранилище' })).toHaveFocus()
     await user.tab()
     expect(screen.getByRole('button', { name: 'Безопасность' })).toHaveFocus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Мои ссылки' })).toHaveFocus()
     await user.tab()
     expect(name).toHaveFocus()
     await user.tab()

@@ -1,3 +1,4 @@
+import type { UserInfo } from "../auth/jwt.strategy";
 import {
   Controller,
   Get,
@@ -79,6 +80,13 @@ export class SharingController {
     const userId = req.user.userId;
     const shares = await this.sharingService.listUserShares(userId);
     return shares.map(toOwnerShareResponse);
+  }
+
+  @Get("managed")
+  @Header("Cache-Control", "private, no-store")
+  @UseGuards(JwtGuard)
+  listManagedShares(@NestRequest() req: ExpressRequest & { user: UserInfo }, @Query() query: Record<string,unknown>) {
+    return this.sharingService.listManagedShares(req.user,query);
   }
 
   @Delete(":id")

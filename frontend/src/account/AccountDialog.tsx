@@ -1,3 +1,4 @@
+import { ManagedLinksSection } from '../sharing/ManagedLinksSection'
 import { ActivitySummarySection } from '../activity/ActivitySummarySection'
 import { ActiveSessionsSection } from './ActiveSessionsSection'
 import { UploadMaintenanceSection } from './UploadMaintenanceSection'
@@ -21,12 +22,13 @@ import { ShareAppearanceSection } from './ShareAppearanceSection'
 
 import { AdminLibraries } from '../external-libraries/ExternalLibrariesPage'
 
-type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance' | 'storage-diagnostics' | 'activity-summary'
+type SettingsSection = 'profile' | 'storage' | 'security' | 'updates' | 'users' | 'share-appearance' | 'libraries' | 'maintenance' | 'storage-diagnostics' | 'activity-summary' | 'managed-links'
 
 const personalSections = [
   { id: 'profile', label: 'Профиль', icon: 'user' },
   { id: 'storage', label: 'Хранилище', icon: 'folder' },
   { id: 'security', label: 'Безопасность', icon: 'lock' },
+  { id: 'managed-links', label: 'Мои ссылки', icon: 'link' },
 ] as const
 
 export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void; onLibrariesChanged?(): void }) {
@@ -233,6 +235,7 @@ export function AccountDialog({ onClose, onLibrariesChanged }: { onClose(): void
         {activeSection === 'libraries' && isAdmin ? <AdminLibraries onMutationBusyChange={setMutationBusy} onUpdate={onLibrariesChanged} /> : null}
         {activeSection === 'share-appearance' && isAdmin ? <ShareAppearanceSection onMutationBusyChange={setMutationBusy} /> : null}
 
+        {activeSection === 'managed-links' ? <ManagedLinksSection key={session.user?.id} onMutationBusyChange={setMutationBusy} /> : null}
         {activeSection === 'security' ? <ActiveSessionsSection busy={busy} onMutationBusyChange={setMutationBusy} /> : null}
         {activeSection === 'security' ? (
         <form className="account-section" aria-labelledby="account-security-title" onSubmit={(event) => void save(event, true)}><h3 id="account-security-title">Безопасность</h3><p className="account-hint">Смена пароля завершит все сеансы аккаунта. Вам потребуется войти заново на каждом устройстве.</p><label className="field">Текущий пароль<input autoComplete="current-password" className="input" disabled={busy} onChange={(event) => setOldPassword(event.target.value)} required type="password" value={oldPassword} /></label><label className="field">Новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setNewPassword(event.target.value)} required type="password" value={newPassword} /></label><label className="field">Повторите новый пароль<input autoComplete="new-password" className="input" disabled={busy} minLength={8} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label><button className="button button--primary" disabled={busy} type="submit">Изменить пароль</button></form>
