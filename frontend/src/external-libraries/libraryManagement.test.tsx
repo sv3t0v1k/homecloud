@@ -88,7 +88,8 @@ it('explicit replacement needs a file, confirmation and verified capability; sen
 it('after interrupted transfer resumes only the same verified file at the durable cursor',async()=>{
   const text=new Uint8Array(8*1024**2+3)
   const chosen=new File([text],'large.bin')
-  let op='',interrupted=true,begin=0,offsets:string[]=[]
+  let op='',interrupted=true,begin=0
+  const offsets:string[]=[]
   mock(cfg=>{
     if(cfg.url===base+'/entries')return dir({replacementAvailable:true})
     if(cfg.url===base+'/manage/captures'){op=cfg.data.operationId;begin++;return {operationId:op,state:'receiving',offset:0}}
