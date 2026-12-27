@@ -14,14 +14,15 @@ import os
 import re
 import ssl
 import stat
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from authority import (Authority, Rejected, below, statx, identity,
-    user_path, valid_uuid, validate, MAX_REPLACEMENT_BYTES)
+    user_path, valid_uuid, validate, MAX_REPLACEMENT_BYTES, REPLACEMENT_CHUNK_BYTES)
 
 MAX_BODY = 64 * 1024
 MAX_BATCH = 128
 SHA = re.compile(r"[0-9a-f]{64}\Z")
-ROUTES = {"/v1/execute", "/v1/bind", "/v1/seal", "/v1/replace", "/v1/replace-commit"}
+ROUTES = {"/v1/execute", "/v1/bind", "/v1/seal", "/v1/replace", "/v1/replace-commit", "/v1/capture-begin", "/v1/capture-chunk", "/v1/capture-status", "/v1/capture-verify", "/v1/capture-cancel", "/v1/capture-commit"}
 
 def local_catalogue(info, kind):
     items=[info.ino,info.btime.sec*1_000_000_000+info.btime.nsec]
@@ -88,8 +89,10 @@ def json_unique(pairs):
         result[key]=value
     return result
 
-class ManagementServer(HTTPServer):
-    # One request at a time; the authority also owns a persistent process lock.
+class ManagementServer(ThreadingHTTPServer):
+    # Capture allocation/readback run independently of unrelated namespace requests.
+    # Bounded concurrent requests; process lock + short authority locks guard journal.
+    daemon_threads=False
     # No public bind address, DNS resolution, or mutable request-time routing.
     allow_reuse_address=False
     def __init__(self,address,authority,binding,context,client_sha256):
@@ -105,6 +108,7 @@ class ManagementServer(HTTPServer):
             raise Rejected("mutual TLS required")
         self.authority=authority
         self.binding=binding
+        self.slots=threading.BoundedSemaphore(12)
         self.context=context
         self.client_sha256=client_sha256
         super().__init__(address,ManagementHandler)
@@ -117,6 +121,14 @@ class ManagementServer(HTTPServer):
         except BaseException:
             raw.close()
             raise
+    def process_request(self,request,address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request);return
+        try: super().process_request(request,address)
+        except BaseException: self.slots.release();raise
+    def process_request_thread(self,request,address):
+        try: super().process_request_thread(request,address)
+        finally: self.slots.release()
     def handle_error(self,request,client_address):
         # Never log payload, paths, certificate contents or exceptions from
         # storage requests. Operator diagnostics should use bounded states.
@@ -168,7 +180,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         except (ValueError,UnicodeError,RecursionError):
             self._reply(400,{"error":"invalid JSON"})
             return None
-    def _read_replacement(self):
+    def _read_replacement(self,chunk=False):
         lengths=self.headers.get_all("Content-Length",[])
         types=self.headers.get_all("Content-Type",[])
         if (self.headers.get("Transfer-Encoding") is not None or len(lengths)!=1 or
@@ -176,7 +188,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
             types[0].lower()!="application/octet-stream"):
             self._reply(400,{"error":"invalid request"}); return None
         length=int(lengths[0])
-        if length>4+MAX_BODY+MAX_REPLACEMENT_BYTES:
+        if length>4+MAX_BODY+(REPLACEMENT_CHUNK_BYTES if chunk else MAX_REPLACEMENT_BYTES):
             self._reply(413,{"error":"request too large"}); return None
         try:
             prefix=self.rfile.read(4)
@@ -187,9 +199,12 @@ class ManagementHandler(BaseHTTPRequestHandler):
             if len(data)!=size: raise ValueError()
             body=json.loads(data.decode("utf-8"),object_pairs_hook=json_unique,
                 parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
-            validate(body)
-            if body["operation"]!="replace" or 4+size+body["contentBytes"]!=length:
-                raise ValueError()
+            if chunk:
+                if set(body)!={"operationId","offset","bytes","sha256"} or not valid_uuid(body["operationId"]) or type(body["offset"]) is not int or not 0<=body["offset"]<=2**53-1 or type(body["bytes"]) is not int or not 1<=body["bytes"]<=REPLACEMENT_CHUNK_BYTES or not isinstance(body["sha256"],str) or not SHA.fullmatch(body["sha256"]) or 4+size+body["bytes"]!=length:
+                    raise ValueError()
+            else:
+                validate(body)
+                if body["operation"]!="replace" or 4+size+body["contentBytes"]!=length: raise ValueError()
             return body
         except (ValueError,Rejected,UnicodeError,RecursionError):
             self._reply(400,{"error":"invalid replacement frame"}); return None
@@ -198,10 +213,27 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if self.path not in ROUTES:
             self._reply(404,{"error":"not found"})
             return
-        body=self._read_replacement() if self.path=="/v1/replace" else self._read_json()
+        body=self._read_replacement(self.path=="/v1/capture-chunk") if self.path in ("/v1/replace","/v1/capture-chunk") else self._read_json()
         if body is None: return
         try:
-            if self.path=="/v1/replace":
+            if self.path.startswith("/v1/capture-"):
+                verify=getattr(self.server.binding,"verify_source",None)
+                if verify is not None: verify()
+                action=self.path[len("/v1/capture-"):]
+                a=self.server.authority
+                if action=="begin": result=a.begin_replacement(body)
+                elif action=="chunk":
+                    data=self.rfile.read(body["bytes"])
+                    result=a.append_replacement(body["operationId"],body["offset"],body["sha256"],data)
+                elif action=="commit":
+                    if set(body)!={"request","stageIdentity"}: self._reply(400,{"error":"invalid commit"});return
+                    result=a.commit_resumable_replacement(body["request"],body["stageIdentity"])
+                elif set(body)!={"operationId"} or not valid_uuid(body["operationId"]):
+                    self._reply(400,{"error":"invalid capture"});return
+                else:
+                    method={"status":a.replacement_status,"verify":a.start_verify_replacement,"cancel":a.cancel_replacement}[action]
+                    result=method(body["operationId"])
+            elif self.path=="/v1/replace":
                 verify=getattr(self.server.binding,"verify_source",None)
                 if verify is not None: verify()
                 result=self.server.authority.stage_replacement(body,self.rfile)
@@ -229,7 +261,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if self.path=="/v1/capabilities":
             if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
                 self._reply(400,{"error":"unexpected body"}); return
-            self._reply(200,{"sourceIdentity":self.server.binding.source_identity,"replacement":"staged-atomic-exchange-v2"}); return
+            self._reply(200,{"sourceIdentity":self.server.binding.source_identity,"replacement":"resumable-atomic-exchange-v3"}); return
         prefix="/v1/operations/"
         if not self.path.startswith(prefix) or not valid_uuid(self.path[len(prefix):]):
             self._reply(404,{"error":"not found"})

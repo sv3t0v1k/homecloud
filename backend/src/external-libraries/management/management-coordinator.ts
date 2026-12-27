@@ -7,6 +7,7 @@ import type { LibrarySnapshot } from "../library-index";
 import {
   ManagementAdmission,
   type AuthorityReceipt,
+  type Capture,
 } from "./management-admission";
 import type { ManagementAuthorityClient } from "./management-client";
 
@@ -17,7 +18,11 @@ type Client = Pick<
   Partial<
     Pick<
       ManagementAuthorityClient,
-      "replacementSupported" | "stageReplacement" | "commitReplacement"
+      | "replacementSupported"
+      | "stageReplacement"
+      | "commitReplacement"
+      | "capture"
+      | "commitCapture"
     >
   >;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -51,6 +56,240 @@ export class ManagementCoordinator {
   }
   private same(sourceIdentity: string, client: Client): boolean {
     return this.find(sourceIdentity)?.fingerprint === client.fingerprint;
+  }
+  private captureClient(capture: Capture) {
+    const client = this.client(capture.source_identity);
+    if (
+      client.fingerprint !== capture.authority_fingerprint ||
+      !client.capture ||
+      !client.commitCapture
+    )
+      throw unavailable();
+    return client;
+  }
+  private commandFor(capture: Capture, generation: string | null) {
+    if (!generation) throw unavailable();
+    return { ...capture.client_input, expectedGeneration: generation };
+  }
+  async beginCapture(actor: UserInfo, id: string, input: unknown) {
+    const preflight = await this.admission.preflight(actor, id, input);
+    const operationId = (input as { operationId: string }).operationId;
+    if (preflight.alreadyReserved) return this.status(actor, id, operationId);
+    const client = this.client(preflight.sourceIdentity);
+    if (
+      !client.capture ||
+      !client.commitCapture ||
+      !client.replacementSupported ||
+      !(await client.replacementSupported(true))
+    )
+      throw unavailable();
+    await this.verifyReader(preflight.sourceIdentity);
+    const proof = await client.bind(preflight);
+    if (!this.same(preflight.sourceIdentity, client)) throw unavailable();
+    const capture = await this.admission.openCapture(
+      actor,
+      id,
+      input,
+      { ...proof, replacementSupported: true },
+      client.fingerprint,
+    );
+    if (capture.phase !== "active")
+      return { operationId, state: capture.phase, offset: 0 };
+    const receipt = await client.capture("begin", operationId, capture.request);
+    if (receipt.state === "cancelled")
+      await this.admission.touchCapture(capture, "cancelled");
+    return {
+      operationId: receipt.operationId,
+      state: receipt.state,
+      offset: receipt.offset,
+    };
+  }
+  async captureAction(
+    actor: UserInfo,
+    id: string,
+    operationId: string,
+    action: "status" | "verify" | "cancel" | "chunk" | "resume",
+    chunk?: {
+      offset: number;
+      bytes: number;
+      sha256: string;
+      body: AsyncIterable<unknown>;
+    },
+  ) {
+    const { capture, enabled, operation, generation } =
+      await this.admission.captureForActor(actor, id, operationId);
+    if (operation) {
+      const status = await this.status(actor, id, operationId);
+      if (status.state === "reconciled" || status.state === "rejected") {
+        try {
+          const client = this.captureClient(capture);
+          const cleanup = await client.capture!("cancel", operationId);
+          if (
+            this.same(capture.source_identity, client) &&
+            ["cancelled", "finished"].includes(cleanup.state)
+          )
+            await this.admission.touchCapture(capture, "finished");
+        } catch {
+          /* Report the verified DB result; reaper retains durable cleanup. */
+        }
+      }
+      return status;
+    }
+    if (capture.phase !== "active")
+      return { operationId, state: capture.phase, offset: 0 };
+    const client = this.captureClient(capture);
+    if (
+      action === "chunk" &&
+      (!chunk ||
+        chunk.offset % (8 * 1024 ** 2) !== 0 ||
+        chunk.bytes !==
+          Math.min(8 * 1024 ** 2, capture.request.contentBytes! - chunk.offset))
+    )
+      throw new BadRequestException("Invalid capture part");
+    if (action !== "cancel" && action !== "status") {
+      if (!enabled) throw unavailable();
+      const preflight = await this.admission.preflight(
+        actor,
+        id,
+        this.commandFor(capture, generation),
+      );
+      if (
+        preflight.alreadyReserved ||
+        preflight.sourceIdentity !== capture.source_identity
+      )
+        throw unavailable();
+      await this.verifyReader(capture.source_identity);
+      const proof = await client.bind(preflight);
+      if (!this.same(capture.source_identity, client)) throw unavailable();
+      // Fresh actor, folder ACL and target identity immediately before each
+      // private write/verification; no lock is held for transfer itself.
+      await this.admission.authorizeCapture(actor, id, capture, proof);
+    } else await this.verifyReader(capture.source_identity);
+    const receipt = await client.capture!(
+      action === "resume" ? "begin" : action,
+      operationId,
+      action === "resume" ? capture.request : undefined,
+      chunk,
+    );
+    if (!this.same(capture.source_identity, client)) throw unavailable();
+    if (receipt.state === "cancelled")
+      await this.admission.touchCapture(capture, "cancelled");
+    else if (
+      action !== "status" &&
+      ["receiving", "captured", "allocating", "verifying"].includes(
+        receipt.state,
+      )
+    )
+      await this.admission.touchCapture(capture);
+    return {
+      operationId: receipt.operationId,
+      state: receipt.state,
+      offset: receipt.offset,
+    };
+  }
+  async finishCapture(actor: UserInfo, id: string, operationId: string) {
+    const { capture, generation, enabled, operation } =
+      await this.admission.captureForActor(actor, id, operationId);
+    if (operation) return this.captureAction(actor, id, operationId, "status");
+    if (!enabled || capture.phase !== "active") throw unavailable();
+    const client = this.captureClient(capture);
+    await this.verifyReader(capture.source_identity);
+    const stage = await client.capture!("status", operationId);
+    if (stage.state !== "captured" || !stage.identity) throw unavailable();
+    const input = this.commandFor(capture, generation);
+    const preflight = await this.admission.preflight(actor, id, input);
+    if (preflight.alreadyReserved) return this.status(actor, id, operationId);
+    if (
+      preflight.sourceIdentity !== capture.source_identity ||
+      !this.same(capture.source_identity, client)
+    )
+      throw unavailable();
+    const proof = await client.bind(preflight);
+    if (!this.same(capture.source_identity, client)) throw unavailable();
+    const { request } = await this.admission.reserve(
+      actor,
+      id,
+      input,
+      { ...proof, replacementSupported: true },
+      capture,
+    );
+    if (!request) return this.status(actor, id, operationId);
+    this.working.add(operationId);
+    try {
+      let receipt: AuthorityReceipt;
+      try {
+        receipt = await this.admission.commitReplacement(
+          actor,
+          id,
+          request,
+          () => {
+            if (!this.same(capture.source_identity, client))
+              throw unavailable();
+            return client.commitCapture!(request, stage.identity!);
+          },
+        );
+      } catch {
+        if (!this.same(capture.source_identity, client))
+          return this.admission.status(actor, id, operationId);
+        receipt = await client.seal(request);
+      }
+      await this.settle(
+        id,
+        capture.source_identity,
+        operationId,
+        receipt,
+        client,
+      );
+    } finally {
+      this.working.delete(operationId);
+    }
+    const status = await this.admission.status(actor, id, operationId);
+    if (status.state === "reconciled" || status.state === "rejected") {
+      if (status.state === "rejected") {
+        try {
+          const discarded = await client.capture!("cancel", operationId);
+          if (
+            !this.same(capture.source_identity, client) ||
+            (discarded.state !== "cancelled" && discarded.state !== "finished")
+          )
+            return status;
+        } catch {
+          return status;
+        }
+      }
+      await this.admission.touchCapture(capture, "finished");
+    }
+    return status;
+  }
+  async expireCaptures() {
+    for (const capture of await this.admission.expiredCaptures()) {
+      try {
+        const client = this.captureClient(capture);
+        const nativeStatus = await client.capture!(
+          "status",
+          capture.operation_id,
+        );
+        // Long, actively progressing native readback is not an idle capture.
+        if (
+          nativeStatus.state === "verifying" &&
+          this.same(capture.source_identity, client)
+        ) {
+          await this.admission.touchCapture(capture);
+          continue;
+        }
+        const receipt = await client.capture!("cancel", capture.operation_id);
+        if (
+          this.same(capture.source_identity, client) &&
+          ["cancelled", "finished"].includes(receipt.state)
+        )
+          await this.admission.touchCapture(
+            capture,
+            receipt.state === "finished" ? "finished" : "cancelled",
+          );
+      } catch {
+        /* Leave the durable binding if source cannot be proved. */
+      }
+    }
   }
   async manage(
     actor: UserInfo,

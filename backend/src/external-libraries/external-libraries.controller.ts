@@ -139,6 +139,107 @@ export class ExternalLibrariesController {
   ) {
     return this.libraries.manage(req.user, id, input);
   }
+  @Post(":id/manage/captures")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  beginReplacementCapture(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Body() input: unknown,
+  ) {
+    return this.libraries.beginReplacementCapture(req.user, id, input);
+  }
+  @Get(":id/manage/captures/:operationId")
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureStatus(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+  ) {
+    return this.libraries.replacementCaptureAction(
+      req.user,
+      id,
+      operationId,
+      "status",
+    );
+  }
+  @Post(":id/manage/captures/:operationId/chunk")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureChunk(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+  ) {
+    if (Object.keys(req.query ?? {}).length !== 0)
+      throw new BadRequestException();
+    const occurrences = (name: string) =>
+      req.rawHeaders.filter((v, i) => i % 2 === 0 && v.toLowerCase() === name)
+        .length;
+    if (
+      [
+        "content-type",
+        "content-length",
+        "x-replacement-offset",
+        "x-replacement-sha256",
+      ].some((n) => occurrences(n) !== 1) ||
+      [
+        "content-encoding",
+        "transfer-encoding",
+        "x-replacement-operation",
+        "x-replacement-generation",
+        "x-replacement-source",
+        "x-upload-request",
+        "x-upload-name",
+        "x-homecloud-nfs-append-action",
+        "x-homecloud-nfs-append-operation",
+        "x-homecloud-nfs-append-revision",
+      ].some((n) => occurrences(n) > 0) ||
+      req.get("content-type") !== "application/octet-stream"
+    )
+      throw new BadRequestException("Invalid capture chunk");
+    const length = req.get("content-length") ?? "",
+      offset = req.get("x-replacement-offset") ?? "",
+      sha256 = req.get("x-replacement-sha256") ?? "";
+    if (
+      !/^[1-9][0-9]{0,7}$/.test(length) ||
+      Number(length) > 8 * 1024 ** 2 ||
+      !/^(?:0|[1-9][0-9]{0,15})$/.test(offset) ||
+      !Number.isSafeInteger(Number(offset)) ||
+      !/^[a-f0-9]{64}$/.test(sha256)
+    )
+      throw new BadRequestException("Invalid capture chunk");
+    return this.libraries.replacementCaptureAction(
+      req.user,
+      id,
+      operationId,
+      "chunk",
+      { offset: Number(offset), bytes: Number(length), sha256, body: req },
+    );
+  }
+  @Post(":id/manage/captures/:operationId/:action")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replacementCaptureAction(
+    @Req() req: AccountRequest,
+    @Param("id") id: string,
+    @Param("operationId") operationId: string,
+    @Param("action") action: string,
+  ) {
+    if (Object.keys(req.query ?? {}).length !== 0)
+      throw new BadRequestException();
+    if (action === "finish")
+      return this.libraries.finishReplacementCapture(req.user, id, operationId);
+    if (action === "cancel" || action === "resume" || action === "verify")
+      return this.libraries.replacementCaptureAction(
+        req.user,
+        id,
+        operationId,
+        action,
+      );
+    throw new NotFoundException();
+  }
+
   @Post(":id/manage/replace")
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")

@@ -36,13 +36,13 @@ describe('LiquidCloseButton', () => {
 
     expect(button).toHaveAttribute('type', 'button')
     expect(button).toHaveAttribute('title', 'Закрыть просмотр')
-    expect(button.children).toHaveLength(2)
+    expect(button.children).toHaveLength(1)
     expect(button.firstElementChild?.tagName.toLowerCase()).toBe('svg')
 
     const label = button.querySelector('.liquid-close-label')
 
-    expect(label).toHaveAttribute('aria-hidden', 'true')
-    expect(label).toHaveTextContent('Закрыть')
+    expect(label).toBeNull()
+    expect(button).toHaveClass('liquid-close-button--compact')
 
     button.focus()
     expect(button).toHaveFocus()

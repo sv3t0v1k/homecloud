@@ -26,13 +26,13 @@ function ManagementDialogShell({title,busy,close,children}:{title:string;busy:bo
   </div></div>
 }
 
-export function LibraryManagementDialog({libraryId,target,generation,revision,busy,current,submit,close,rejected,replacementProgress}:{libraryId:string;target:ManagementDialogTarget;generation:string;revision:string;busy:boolean;current:boolean;submit(command:ManagementCommand):void;close():void;rejected:boolean;replacementProgress?:ReplacementProgress}){
+export function LibraryManagementDialog({libraryId,target,generation,revision,busy,current,submit,close,rejected,replacementProgress,resumable,cancelReplacement}:{libraryId:string;target:ManagementDialogTarget;generation:string;revision:string;busy:boolean;current:boolean;submit(command:ManagementCommand):void;close():void;rejected:boolean;replacementProgress?:ReplacementProgress;resumable?:boolean;cancelReplacement?:()=>void}){
   const {kind}=target
   const [name,setName]=useState(target.kind==='restore'?target.trash.name:'entry' in target?target.entry.name:'')
   const [destination,setDestination]=useState<ManagementFolder|null>(kind==='move'?null:kind==='restore'?{id:target.trash.destinationFolderId,name:target.trash.path.slice(0,-1).join(' / ')}:target.folder)
   const initial='entry' in target?target.entry.name:undefined
   const [picked,setPicked]=useState<File|null>(null),[confirmed,setConfirmed]=useState(false)
-  const permitted=current&&!busy&&(kind==='replace'?Boolean(picked&&picked.size<=1024**3&&confirmed&&target.entry.kind==='file'):kind==='trash'||validManagementName(name)&&Boolean(destination)&&
+  const permitted=current&&!busy&&(kind==='replace'?Boolean(picked&&confirmed&&target.entry.kind==='file'):kind==='trash'||validManagementName(name)&&Boolean(destination)&&
     (kind!=='rename'||name!==initial)&&
     (kind!=='move'||destination?.id!==target.folder.id||name!==initial))
   const send=(event:FormEvent)=>{
@@ -52,8 +52,8 @@ export function LibraryManagementDialog({libraryId,target,generation,revision,bu
       {kind==='replace'?<><p>Новый файл займёт место исходного с прежним именем. Исходный файл переместится в закрытую корзину библиотеки.</p>
         <p className="library-management-warning">Ссылки, привязанные к идентичности исходного файла, могут стать недоступны. История версий не ведётся.</p>
         <label className="field">Новый файл<input type="file" disabled={busy||!current} onChange={event=>{setPicked(event.currentTarget.files?.[0]??null);setConfirmed(false)}}/></label>
-        {picked&&picked.size>1024**3&&<p role="alert" className="inline-alert">Максимальный размер файла: 1 ГиБ.</p>}
-        <label><input type="checkbox" disabled={!picked||busy||!current||picked.size>1024**3} checked={confirmed} onChange={event=>setConfirmed(event.currentTarget.checked)}/> Подтверждаю замену исходного файла</label>
+        {resumable&&<p role="status">Незавершённая передача. Выберите тот же файл, чтобы продолжить с сохранённой части.</p>}
+        <label><input type="checkbox" disabled={!picked||busy||!current} checked={confirmed} onChange={event=>setConfirmed(event.currentTarget.checked)}/> Подтверждаю замену исходного файла</label>
         {busy&&<div role="status"><p>{replacementProgress?.phase==='uploading'?'Передаём файл…':replacementProgress?.phase==='saving'?'Проверяем и сохраняем файл…':'Вычисляем SHA-256…'}{replacementProgress?.percent!==undefined&&` ${replacementProgress.percent}%`}</p>{replacementProgress?.percent!==undefined&&<progress max={100} value={replacementProgress.percent} aria-label="Ход замены файла"/>}</div>}
       </>:kind==='trash'?<><p>Объект будет перемещён в закрытую корзину библиотеки. Восстановление возможно, окончательное удаление недоступно.</p>
         <p className="library-management-warning">Публичные ссылки на объект временно станут недоступны; после восстановления доступ возможен только при подтверждённой идентичности и действующих правах.</p></>:<>
@@ -64,8 +64,8 @@ export function LibraryManagementDialog({libraryId,target,generation,revision,bu
         {(kind==='rename'||kind==='move'||kind==='restore')&&<p className="library-management-warning">Существующие файлы не заменяются. При совпадении имени выберите другое имя.</p>}
       </>}
       {!current&&<p className="inline-alert" role="alert">Права или индекс изменились. Закройте окно и откройте папку заново.</p>}
-      {rejected&&<p className="inline-alert" role="alert">Операция отклонена. Объект не изменён. Проверьте права, состояние диска и наличие имени.</p>}
-      <div className="library-management-actions"><button type="button" className="button button--ghost" disabled={busy} onClick={close}>Отмена</button>
+      {rejected&&<p className="inline-alert" role="alert">{kind==='replace'&&resumable?'Передача не завершена или результат пока неизвестен. Выберите тот же файл, чтобы продолжить, либо отмените передачу.':'Операция отклонена. Объект не изменён. Проверьте права, состояние диска и наличие имени.'}</p>}
+      <div className="library-management-actions">{kind==='replace'&&(busy||resumable)&&<button type="button" className="button button--ghost" onClick={cancelReplacement}>Отменить передачу</button>}<button type="button" className="button button--ghost" disabled={busy} onClick={close}>Отмена</button>
        <button type="submit" className={kind==='trash'||kind==='replace'?'button button--danger':'button button--primary'} disabled={!permitted}>{busy?'Проверяем…':actions[kind]}</button></div>
     </form>
   </ManagementDialogShell>

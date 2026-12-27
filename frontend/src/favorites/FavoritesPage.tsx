@@ -1,3 +1,4 @@
+import { CollectionDialog } from '../ui/CollectionDialog'
 import { useEffect, useRef, useState, type MouseEvent, type KeyboardEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Icon } from '../ui/Icon'
@@ -28,7 +29,7 @@ function directory(item: Favorite) {
   return `/files/libraries/${item.libraryId}${key ? '?folder=' + encodeURIComponent(key) : ''}`
 }
 
-export function FavoritesPage() {
+export function FavoritesPage({onClose}:{onClose?:()=>void} = {}) {
   const favorites = useFavorites()
   const refresh = favorites?.refresh
   const navigate = useNavigate()
@@ -64,7 +65,7 @@ export function FavoritesPage() {
       // and directory will again enforce their own permission boundaries.
       const current=await favorites.resolve(item.key)
       if (!active.current) return
-      if (current.kind==='folder' || locate || !canOpen(current)) navigate(directory(current),current.kind==='file' && current.source==='owner'?{state:{target:{kind:'file',id:current.fileId}}}:undefined)
+      if (current.kind==='folder' || locate || !canOpen(current)) { onClose?.(); navigate(directory(current),current.kind==='file' && current.source==='owner'?{state:{target:{kind:'file',id:current.fileId}}}:undefined) }
       else {
         if(current.source==='external' && !/^[a-f0-9]{64}$/.test(current.pinVersion??'')) throw new Error('Missing favorite binding')
         setPreviewItem(current)
@@ -80,25 +81,25 @@ export function FavoritesPage() {
       ...(favorites?[favorites.action(item.key)]:[]),
     ]
   }
-  return <section className="files-page favorites-page" aria-labelledby="favorites-heading">
-    <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Избранное</span></nav>
-    <header className="files-page-header"><div className="page-heading"><h2 id="favorites-heading">Избранное</h2></div>
-      <button className="button button--ghost" type="button" onClick={()=>void refresh?.()}><Icon name="refresh" />Обновить</button></header>
+  const refreshButton = <button className={onClose ? "icon-button collection-refresh" : "button button--ghost"} aria-label={onClose ? "Обновить избранное" : undefined} title="Обновить избранное" type="button" onClick={()=>void refresh?.()}><Icon name="refresh" />{!onClose && "Обновить"}</button>
+  const content = <section className="files-page favorites-page" aria-labelledby={onClose ? undefined : "favorites-heading"}>
+    {!onClose && <nav className="breadcrumbs" aria-label="Путь"><Link className="text-link" to="/files">Мои файлы</Link><span aria-hidden="true"> / </span><span aria-current="page">Избранное</span></nav>}
+    {!onClose && <header className="files-page-header"><div className="page-heading"><h2 id="favorites-heading">Избранное</h2></div>{refreshButton}</header>}
     {opening || favorites?.status === 'loading' ? <p role="status">Загружаем избранное…</p> : null}
     {favorites?.status === 'error' ? <p className="inline-alert" role="alert">Не удалось загрузить избранное. Проверьте связь и нажмите «Обновить».</p> : null}
-    {!opening && favorites?.status === 'ready' && !favorites.items.length ? <div className="empty-state"><Icon name="star" /><h3>Сохраните нужное под рукой</h3><p>Откройте меню файла или папки и выберите «В избранное».</p><Link className="text-link" to="/files">К моим файлам</Link></div> : null}
+    {!opening && favorites?.status === 'ready' && !favorites.items.length ? <div className="empty-state"><Icon name="star" /><h3>Сохраните нужное под рукой</h3><p>Откройте меню файла или папки и выберите «В избранное».</p><>{onClose ? <button className="text-link" type="button" onClick={onClose}>К моим файлам</button> : <Link className="text-link" to="/files">К моим файлам</Link>}</></div> : null}
     {!opening && favorites?.status === 'ready' && favorites.items.length > 0 ? <ul className="favorites-list" aria-label="Избранные объекты">
       {favorites.items.map(item => <li className="directory-row favorite-row" key={item.key} onContextMenu={event=>showMenu(event,item)} onKeyDown={event=>{ if(event.key==="ContextMenu"||(event.shiftKey&&event.key==="F10")) showMenu(event,item) }}>
         <FileFormatIcon name={item.name} mimeType={item.mimeType} isFolder={item.kind==='folder'} />
         <div className="favorite-label"><ObjectName name={item.name} onOpen={()=>open(item,!canOpen(item))} /><small className="muted">{item.source==='external'?'Внешняя библиотека':'Мои файлы'}{item.kind==='file' && item.size!==null ? ' · '+formatBytes(item.size) : ''}</small></div>
         <div className="file-actions">
           {canOpen(item) ? <OpenObjectButton icon={item.kind==='folder'?'chevron':'preview'} label={`${item.kind==='folder'?'Открыть':'Просмотреть'} ${item.name}`} onOpen={()=>open(item)} /> : null}
-          <ActionMenu objectName={item.name} label={`Действия: ${item.name}`} items={actions(item)} />
+          <ActionMenu objectName={onClose ? undefined : item.name} label={`Действия: ${item.name}`} items={actions(item)} />
         </div>
       </li>)}
     </ul> : null}
-    {menu && menuItem ? <ContextMenu x={menu.x} y={menu.y} objectName={menuItem.name} label={`Действия: ${menuItem.name}`} items={actions(menuItem)} onClose={closeMenu} /> : null}
-    {preview?.source==='owner'  && preview.fileId ? <PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType??null,size:preview.size??0,updatedAt:preview.updatedAt}} onClose={()=>setPreviewItem(null)} /> : null}
-    {preview?.source==='external' && preview.libraryId && preview.nodeId ? <LibraryPreviewDialog libraryId={preview.libraryId} favoriteVersion={preview.pinVersion} node={{id:preview.nodeId,name:preview.name,bytes:preview.size}} onClose={()=>setPreviewItem(null)} /> : null}
+    {menu && menuItem ? <ContextMenu x={menu.x} y={menu.y} objectName={onClose ? undefined : menuItem.name} label={`Действия: ${menuItem.name}`} items={actions(menuItem)} onClose={closeMenu} /> : null}
   </section>
+  const viewer = preview?.source==='owner'  && preview.fileId ? <PreviewModal file={{id:preview.fileId,name:preview.name,mimeType:preview.mimeType??null,size:preview.size??0,updatedAt:preview.updatedAt}} onClose={()=>setPreviewItem(null)} /> : preview?.source==='external' && preview.libraryId && preview.nodeId ? <LibraryPreviewDialog libraryId={preview.libraryId} favoriteVersion={preview.pinVersion} node={{id:preview.nodeId,name:preview.name,bytes:preview.size}} onClose={()=>setPreviewItem(null)} /> : null
+  return onClose ? <CollectionDialog kind="favorites" onClose={onClose} viewer={viewer} headerActions={refreshButton}>{content}</CollectionDialog> : <>{content}{viewer}</>
 }

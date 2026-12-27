@@ -46,3 +46,6 @@
 .library-preview__surface img:not([hidden]) {
   display: block;
 }
+
+.library-preview__controls {display:flex;align-items:center;gap:8px;flex-shrink:0;margin-inline-start:auto;}
+.library-preview__header h2 {min-width:0;}

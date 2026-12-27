@@ -1245,7 +1245,7 @@ function DirectoryTable({
           onClick={selectAllVisible}
           type="button"
         >
-          <Icon name="check" />
+          <Icon name="check-check" />
           <span
             className="selection-dock-label"
             aria-hidden="true"

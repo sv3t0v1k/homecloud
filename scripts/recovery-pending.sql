@@ -105,6 +105,27 @@ BEGIN
   ELSIF to_regclass('public.external_library_management_operations') IS NOT NULL OR to_regclass('public.external_library_management_refusals') IS NOT NULL THEN
     RAISE EXCEPTION 'Missing external management migration inventory';
   END IF;
+  -- A resumable capture is private to the storage authority, not contained
+  -- in the database/storage backup. Active state must be reconciled first.
+  -- Historical schemas are accepted only with no capture table or migration.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $capture_identity$SELECT count(*) FROM public.migrations WHERE timestamp=1792834200000 OR name='ExternalLibraryReplacementCapture1792834200000'$capture_identity$ INTO pending_count;
+    IF to_regclass('public.external_library_replacement_captures') IS NULL THEN
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Missing external replacement capture journal'; END IF;
+    ELSE
+      IF pending_count<>1 THEN RAISE EXCEPTION 'Unqualified external replacement capture journal'; END IF;
+      EXECUTE $capture_exact$SELECT count(*) FROM public.migrations WHERE timestamp=1792834200000 AND name='ExternalLibraryReplacementCapture1792834200000'$capture_exact$ INTO pending_count;
+      IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid external replacement capture migration identity'; END IF;
+      EXECUTE 'SELECT count(*) FROM public.external_library_replacement_captures WHERE phase IS NULL OR phase NOT IN (''cancelled'',''finished'')' INTO pending_count;
+      IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending external replacement captures'; END IF;
+      IF current_setting('homecloud.management_restore',true)='on' THEN
+        EXECUTE 'SELECT count(*) FROM public.external_library_replacement_captures' INTO pending_count;
+        IF pending_count<>0 THEN RAISE EXCEPTION 'External replacement capture requires separately qualified native journal restore'; END IF;
+      END IF;
+    END IF;
+  ELSIF to_regclass('public.external_library_replacement_captures') IS NOT NULL THEN
+    RAISE EXCEPTION 'Missing external replacement capture migration inventory';
+  END IF;
   IF to_regclass('public.upload_workspaces') IS NOT NULL THEN
     EXECUTE 'SELECT count(*) FROM public.upload_sessions WHERE status IN (''pending'',''uploading'') AND ("workspaceId" IS NULL OR "workspaceId" <> ''87798389-88af-4ea5-a3e7-8e69a3c7bb01''::uuid)' INTO pending_count;
     IF pending_count <> 0 THEN

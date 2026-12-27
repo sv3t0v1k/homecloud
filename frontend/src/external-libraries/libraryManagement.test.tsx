@@ -31,7 +31,7 @@ function mock(handler:(cfg:Parameters<typeof apiRequest>[0])=>unknown=()=>undefi
   })
 }
 async function menu(name:string,action:string){fireEvent.click(await screen.findByRole('button',{name:'Действия: '+name}));fireEvent.click(screen.getByRole('menuitem',{name:action}))}
-beforeEach(()=>{vi.clearAllMocks();sessionStorage.clear()})
+beforeEach(()=>{vi.clearAllMocks();sessionStorage.clear();localStorage.clear()})
 afterEach(cleanup)
 
 it.each([{managementAvailable:false},{managementEnabled:false},{canManage:false,entries:[]},{generation:null}])('does not expose management without fresh complete permission %j',async extra=>{
@@ -61,18 +61,53 @@ it('renames in place, does not overwrite on rejection, and permits only explicit
   expect(screen.queryByRole('button',{name:/Заменить|Перезаписать/})).toBeNull()
 })
 it('explicit replacement needs a file, confirmation and verified capability; sends only opaque identity and bytes',async()=>{
-  const replacement=()=>vi.mocked(apiRequest).mock.calls.filter(([cfg])=>cfg.url===base+'/manage/replace')
-  mock(cfg=>cfg.url===base+'/entries'?dir({replacementAvailable:true}):cfg.url===base+'/manage/replace'?{operationId:cfg.headers?.['X-Replacement-Operation'],state:'reconciled'}:undefined)
+  const replacement=()=>vi.mocked(apiRequest).mock.calls.filter(([cfg])=>cfg.url===base+'/manage/captures')
+  let op=''
+  mock(cfg=>{
+    if(cfg.url===base+'/entries')return dir({replacementAvailable:true})
+    if(cfg.url===base+'/manage/captures'){op=cfg.data.operationId;return {operationId:op,state:'receiving',offset:0}}
+    if(cfg.url===base+'/manage/captures/'+op+'/chunk')return {operationId:op,state:'receiving',offset:3}
+    if(cfg.url===base+'/manage/captures/'+op+'/verify')return {operationId:op,state:'captured',offset:3}
+    if(cfg.url===base+'/manage/captures/'+op+'/finish')return {operationId:op,state:'reconciled'}
+  })
   mount();await menu('Документ.pdf','Заменить файл');const dialog=screen.getByRole('dialog',{name:'Заменить файл'})
   expect(within(dialog).getByText(/корзину/)).toBeVisible()
+  expect(within(dialog).getByRole('button',{name:'Закрыть'})).toHaveClass('liquid-close-button--compact')
+  expect(within(dialog).getByRole('button',{name:'Закрыть'})).not.toHaveTextContent('Закрыть')
   const chosen=new File(['new'],'other.pdf',{type:'application/pdf'})
   fireEvent.change(within(dialog).getByLabelText('Новый файл'),{target:{files:[chosen]}})
   expect(within(dialog).getByRole('button',{name:'Заменить файл'})).toBeDisabled()
   fireEvent.click(within(dialog).getByRole('checkbox',{name:/Подтверждаю/}))
   fireEvent.click(within(dialog).getByRole('button',{name:'Заменить файл'}))
   await waitFor(()=>expect(replacement()).toHaveLength(1))
-  expect(replacement()[0][0]).toMatchObject({method:'POST',data:chosen,skipRefresh:true,headers:{'Content-Type':'application/octet-stream','X-Replacement-Operation':expect.any(String),'X-Replacement-Source':file,'X-Replacement-Generation':generation,'X-Replacement-Sha256':'a'.repeat(64)}})
+  expect(replacement()[0][0]).toMatchObject({method:'POST',skipRefresh:true,data:{operationId:expect.any(String),operation:'replace',sourceId:file,expectedGeneration:generation,contentSha256:'a'.repeat(64),contentBytes:3}})
+  expect(await screen.findByText('Операция завершена.')).toBeVisible()
+  expect(vi.mocked(apiRequest).mock.calls.find(([cfg])=>cfg.url?.endsWith('/chunk'))?.[0]).toMatchObject({headers:{'Content-Type':'application/octet-stream','X-Replacement-Offset':'0','X-Replacement-Sha256':'a'.repeat(64)}})
   expect(mutation()).toHaveLength(0)
+})
+it('after interrupted transfer resumes only the same verified file at the durable cursor',async()=>{
+  const text=new Uint8Array(8*1024**2+3)
+  const chosen=new File([text],'large.bin')
+  let op='',interrupted=true,begin=0
+  const offsets:string[]=[]
+  mock(cfg=>{
+    if(cfg.url===base+'/entries')return dir({replacementAvailable:true})
+    if(cfg.url===base+'/manage/captures'){op=cfg.data.operationId;begin++;return {operationId:op,state:'receiving',offset:0}}
+    if(cfg.url===base+'/manage/captures/'+op)return {operationId:op,state:'receiving',offset:8*1024**2}
+    if(cfg.url===base+'/manage/captures/'+op+'/chunk'){
+      const offset=String(cfg.headers?.['X-Replacement-Offset']);offsets.push(offset)
+      if(offset==='0')return {operationId:op,state:'receiving',offset:8*1024**2}
+      if(interrupted)throw Error('network')
+      return {operationId:op,state:'receiving',offset:chosen.size}
+    }
+    if(cfg.url===base+'/manage/captures/'+op+'/verify')return {operationId:op,state:'captured',offset:chosen.size}
+    if(cfg.url===base+'/manage/captures/'+op+'/finish')return {operationId:op,state:'reconciled'}
+  })
+  const select=async()=>{await menu('Документ.pdf','Заменить файл');const dialog=screen.getByRole('dialog',{name:'Заменить файл'});fireEvent.change(within(dialog).getByLabelText('Новый файл'),{target:{files:[chosen]}});fireEvent.click(within(dialog).getByRole('checkbox',{name:/Подтверждаю/}));fireEvent.click(within(dialog).getByRole('button',{name:'Заменить файл'}))}
+  const first=mount();await select();await screen.findByText(/Передача не завершена/)
+  first.unmount();interrupted=false;mount();await select()
+  expect(await screen.findByText('Операция завершена.')).toBeVisible()
+  expect(begin).toBe(1);expect(offsets.filter(x=>x==='0')).toHaveLength(1)
 })
 it('does not expose replacement on older authorities or folders',async()=>{
   mock();mount();fireEvent.click(await screen.findByRole('button',{name:'Действия: Документ.pdf'}));expect(screen.queryByRole('menuitem',{name:'Заменить файл'})).toBeNull()
