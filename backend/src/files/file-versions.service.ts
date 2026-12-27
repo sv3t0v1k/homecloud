@@ -1,12 +1,13 @@
 import { parseDatabaseSize } from "../common/database-size";
 import { ownerAdmissionOperation } from "../uploads/owner-admission-replay";
-import { BadRequestException, ConflictException, Injectable, NotFoundException, HttpException, HttpStatus } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException, HttpException, HttpStatus, UnauthorizedException } from "@nestjs/common";
+import type { UserInfo } from "../auth/jwt.strategy";
 import { DataSource, EntityManager } from "typeorm";
 import { StorageService } from "../storage/storage.service";
 import { LEGACY_STORAGE_ID } from "../storage/storage-placement";
 import { assertVisibleAncestors } from "./file-visibility";
 import { acquireVersionProof, VersionObjectPlacement, VersionProofLease } from "./file-version-proof";
-import { committedRestoreReceipt, enqueueHistoricalDeletion, restoreHistoricalPlacement, type RestoreRequest } from "./file-version-store";
+import { committedRestoreReceipt, enqueueHistoricalDeletion, restoreHistoricalPlacement, requireVersionActor, type RestoreRequest } from "./file-version-store";
 import { FileVersionCleanupService } from "./file-version-cleanup.service";
 
 interface Current extends VersionObjectPlacement {id:number;name:string;parentId:number|null;contentGeneration:string|null;contentSha256:string|null;contentSize:string|null;fileVersionLimit:number}
@@ -39,8 +40,10 @@ export class FileVersionsService {
     if(!hex.test(row.contentSha256??"")||row.contentSize!==row.size) throw new ConflictException({code:"FILE_VERSION_INTEGRITY",message:"Historical file identity is unverified"});
     return row;
   }
-  async list(userId:number,fileId:number) {
+  async list(actor:UserInfo,fileId:number) {
+    const userId=actor.userId;
     return this.db.transaction(async manager=>{
+      await requireVersionActor(manager,userId,actor,false);
       const current=await this.current(manager,userId,fileId);
       const rows:{id:string;size:string;createdAt:Date;contentSha256:string|null;contentSize:string|null}[]=await manager.query(`SELECT id,size,"createdAt","contentSha256","contentSize" FROM file_versions WHERE "fileId"=$1 ORDER BY "createdAt" DESC,id LIMIT 100`,[fileId]);
       const [busy]=await manager.query(`SELECT EXISTS(SELECT 1 FROM file_version_operations WHERE "fileId"=$1 AND state='reserved') OR
@@ -52,9 +55,11 @@ export class FileVersionsService {
   /** Always verify exact existing physical bytes for new replacement admissions.
    * Prior owner admission receipts are resolved in UploadsService itself: no
    * unnecessary read or stale-generation rejection on an exact lost ACK retry. */
-  async prepareReplacement(userId:number,fileId:number,expectedGeneration:string|null,requestKey:string):Promise<VersionProofLease|undefined> {
+  async prepareReplacement(actor:UserInfo,fileId:number,expectedGeneration:string|null,requestKey:string):Promise<VersionProofLease|undefined> {
+    const userId=actor.userId;
     ownerAdmissionOperation(userId,"session",requestKey,[]); // validate expiry before hashing
     const file=await this.db.transaction(async manager=>{
+      await requireVersionActor(manager,userId,actor,false);
       const [prior]=await manager.query(`SELECT 1 FROM owner_admission_receipts WHERE "ownerId"=$1 AND kind='session' AND key=$2`,[userId,requestKey]);
       if(prior) return undefined;
       const row=await this.current(manager,userId,fileId);
@@ -63,7 +68,8 @@ export class FileVersionsService {
     });
     return file ? this.proof(file,hex.test(file.contentSha256??"")&&file.contentSize===file.size?file.contentSha256!:undefined) : undefined;
   }
-  async restore(request:RestoreRequest) {
+  async restore(request:RestoreRequest & {actor:UserInfo}) {
+    if(!request.actor) throw new UnauthorizedException();
     const prepared=await this.db.transaction(async manager=>{
       const prior=await committedRestoreReceipt(manager,request);
       if(prior) return {prior};
@@ -80,17 +86,18 @@ export class FileVersionsService {
       finally{current.close();}
     } finally{historical.close();}
   }
-  async delete(request:RestoreRequest):Promise<{cleanupPending:boolean}> {
+  async delete(request:RestoreRequest & {actor:UserInfo}):Promise<{cleanupPending:boolean}> {
+    if(!request.actor) throw new UnauthorizedException();
     const result=await this.db.transaction(manager=>enqueueHistoricalDeletion(manager,request));
     if(!result.cleanupId) return {cleanupPending:false};
     try{return {cleanupPending:!(await this.cleanup.cleanup(result.cleanupId))};}
     catch{return {cleanupPending:true};}
   }
-  async setLimit(userId:number,limit:number) {
+  async setLimit(actor:UserInfo,limit:number) {
+    const userId=actor.userId;
     if(!Number.isInteger(limit)||limit<1||limit>100) throw new BadRequestException("Version limit must be between 1 and 100");
     await this.db.transaction(async manager=>{
-      const [owner]=await manager.query(`SELECT id FROM users WHERE id=$1 AND "isActive" FOR UPDATE`,[userId]);
-      if(!owner) throw new NotFoundException("User not found");
+      await requireVersionActor(manager,userId,actor);
       const [busy]=await manager.query(`SELECT EXISTS(SELECT 1 FROM file_version_operations WHERE "userId"=$1 AND state='reserved') AS busy`,[userId]);
       if(busy.busy) throw new ConflictException({code:"FILE_VERSION_BUSY",message:"File version operation is already in progress"});
       await manager.query(`UPDATE users SET "fileVersionLimit"=$2 WHERE id=$1`,[userId,limit]);

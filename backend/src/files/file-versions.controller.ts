@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Request as NestRequest, UseGuards } from "@nestjs/common";
 import { IsInt, IsString, Matches, Max, Min, ValidateIf } from "class-validator";
 import type { Request } from "express";
+import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { FileVersionsService } from "./file-versions.service";
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -10,17 +11,17 @@ class VersionMutationDto {
   @ValidateIf((_object,value)=>value!==null) @IsString() @Matches(uuid) expectedGeneration!:string|null;
 }
 class VersionLimitDto { @IsInt() @Min(1) @Max(100) limit!:number }
-type OwnerRequest=Request & {user:{userId:number}};
+type OwnerRequest=Request & {user:UserInfo};
 @Controller("file-versions")
 @UseGuards(JwtGuard)
 export class FileVersionsController {
   constructor(private readonly service:FileVersionsService){}
-  @Get(":fileId") list(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number) {return this.service.list(req.user.userId,fileId);}
+  @Get(":fileId") list(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number) {return this.service.list(req.user,fileId);}
   @Post(":fileId/restore") restore(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number,@Body() dto:VersionMutationDto) {
-    return this.service.restore({...dto,userId:req.user.userId,fileId});
+    return this.service.restore({...dto,userId:req.user.userId,fileId,actor:req.user});
   }
   @Post(":fileId/delete") remove(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number,@Body() dto:VersionMutationDto) {
-    return this.service.delete({...dto,userId:req.user.userId,fileId});
+    return this.service.delete({...dto,userId:req.user.userId,fileId,actor:req.user});
   }
-  @Patch("limit") limit(@NestRequest() req:OwnerRequest,@Body() dto:VersionLimitDto) {return this.service.setLimit(req.user.userId,dto.limit);}
+  @Patch("limit") limit(@NestRequest() req:OwnerRequest,@Body() dto:VersionLimitDto) {return this.service.setLimit(req.user,dto.limit);}
 }

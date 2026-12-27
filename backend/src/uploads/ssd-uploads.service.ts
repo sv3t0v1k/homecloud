@@ -1,4 +1,4 @@
-import { reserveFileReplacement, type ReplacementAdmission } from "../files/file-version-store";
+import { reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
 import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import { findOwnerAdmissionReceipt, recordOwnerAdmissionReceipt, type OwnerAdmissionOperation } from "./owner-admission-replay";
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
@@ -261,6 +261,7 @@ export class SsdUploadsService {
           throw new ForbiddenException("User not found");
         }
 
+        if(replacement?.actor) await requireVersionActor(manager,userId,replacement.actor);
         const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
         if (priorOwnerId !== undefined) {
           if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } })))

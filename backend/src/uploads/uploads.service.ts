@@ -1,5 +1,5 @@
 import { FILE_ACTIVITY_RECORDING, recordFileActivity } from "../activity/activity-store";
-import { FILE_VERSION_PUBLICATION, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, type ReplacementAdmission } from "../files/file-version-store";
+import { FILE_VERSION_PUBLICATION, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
@@ -400,6 +400,7 @@ export class UploadsService {
         throw new ForbiddenException("User not found");
       }
 
+      if(replacement?.actor) await requireVersionActor(manager,userId,replacement.actor);
       const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
       if (priorOwnerId !== undefined) {
         const prior = await manager.findOne(UploadSessionEntity, { where: { id: priorOwnerId, userId, origin: "owner", workspaceId: LEGACY_UPLOAD_WORKSPACE_ID } });

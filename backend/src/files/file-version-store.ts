@@ -1,14 +1,16 @@
 import { recordFileActivity } from "../activity/activity-store";
 import type { VerifiedVersionProof } from "./file-version-proof";
 import { createHash, randomUUID } from "node:crypto";
-import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, NotFoundException, UnauthorizedException } from "@nestjs/common";
+import type { UserInfo } from "../auth/jwt.strategy";
+import { sessionVersionMatches } from "../auth/session-token";
 import type { EntityManager } from "typeorm";
 import { LEGACY_UPLOAD_WORKSPACE_ID, SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { canAddStorageBytes, readStorageCommitments } from "../storage/storage-accounting";
 import { LEGACY_STORAGE_ID, validateObjectKey } from "../storage/storage-placement";
 import { assertVisibleAncestors } from "./file-visibility";
 
-export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null; currentProof?: VerifiedVersionProof }
+export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null; currentProof?: VerifiedVersionProof; actor?: UserInfo }
 export const FILE_VERSION_PUBLICATION = Symbol("FILE_VERSION_PUBLICATION");
 
 export interface VersionRequest {
@@ -16,6 +18,7 @@ export interface VersionRequest {
   userId: number;
   fileId: number;
   expectedGeneration: string | null;
+  actor?: UserInfo;
 }
 interface ReplacementRequest extends VersionRequest { sessionId: number; currentProof?: VerifiedVersionProof }
 export interface RestoreRequest extends VersionRequest { versionId: string }
@@ -61,7 +64,22 @@ function validRequest(manager: EntityManager, request: VersionRequest) {
 function digest(request: VersionRequest, kind: string, target: string | number): string {
   return createHash("sha256").update(JSON.stringify([kind,request.userId,request.fileId,request.expectedGeneration,target])).digest("hex");
 }
+/** Revalidate the captured JWT authority inside the owner-lock transaction.
+ * Login, refresh, logout and account revocation serialize on this same row.
+ * Raw SQL uses the canonical auth-family columns and does not rely on an
+ * entity instance captured before a potentially long native proof. */
+export async function requireVersionActor(manager:EntityManager,userId:number,actor:UserInfo,update=true):Promise<void> {
+  if(!manager.queryRunner?.isTransactionActive || !actor || actor.userId!==userId || !positiveId(userId) ||
+    (actor.authFamilyId!==undefined && !uuid.test(actor.authFamilyId))) throw new UnauthorizedException();
+  const [owner]=await manager.query(`SELECT "isActive","sessionVersion","legacyAccessRevoked" FROM users WHERE id=$1 FOR ${update?'UPDATE':'SHARE'}`,[userId]);
+  if(!owner?.isActive || !sessionVersionMatches(actor.sessionVersion,owner.sessionVersion)) throw new UnauthorizedException();
+  if(actor.authFamilyId) {
+    const [active]=await manager.query(`SELECT EXISTS(SELECT 1 FROM refresh_tokens WHERE user_id=$1 AND "authFamilyId"=$2 AND NOT revoked AND expires_at>clock_timestamp()) AS valid`,[userId,actor.authFamilyId]);
+    if(active?.valid!==true) throw new UnauthorizedException();
+  } else if(owner.legacyAccessRevoked) throw new UnauthorizedException();
+}
 async function lockTarget(manager: EntityManager, request: VersionRequest): Promise<{ file: ManagedFile; limit: number }> {
+  if(request.actor) await requireVersionActor(manager,request.userId,request.actor);
   const [owner] = await manager.query(`SELECT "fileVersionLimit" FROM users WHERE id=$1 AND "isActive" FOR UPDATE`,[request.userId]);
   if (!owner) throw new NotFoundException("File not found");
   const [file]: ManagedFile[] = await manager.query(`SELECT id,"parentId",name,"uploadId","storageLocationId","relativeObjectKey","storagePath","contentGeneration",size,"contentSha256","contentSize" FROM files
