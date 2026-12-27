@@ -1,3 +1,5 @@
+import { findOwnerAdmissionReceipt, ownerAdmissionOperation } from "../uploads/owner-admission-replay";
+import { assertVersionRequestActive } from "./file-version-request";
 import { recordFileActivity } from "../activity/activity-store";
 import type { VerifiedVersionProof } from "./file-version-proof";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,7 +12,7 @@ import { canAddStorageBytes, readStorageCommitments } from "../storage/storage-a
 import { LEGACY_STORAGE_ID, validateObjectKey } from "../storage/storage-placement";
 import { assertVisibleAncestors } from "./file-visibility";
 
-export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null; currentProof?: VerifiedVersionProof; actor?: UserInfo }
+export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null; currentProof?: VerifiedVersionProof; actor?: UserInfo; signal?:AbortSignal }
 export const FILE_VERSION_PUBLICATION = Symbol("FILE_VERSION_PUBLICATION");
 
 export interface VersionRequest {
@@ -18,6 +20,7 @@ export interface VersionRequest {
   userId: number;
   fileId: number;
   expectedGeneration: string | null;
+  signal?:AbortSignal;
   actor?: UserInfo;
 }
 interface ReplacementRequest extends VersionRequest { sessionId: number; currentProof?: VerifiedVersionProof }
@@ -56,6 +59,7 @@ const sha256 = /^[a-f0-9]{64}$/;
 function conflict(code: string, message: string): never { throw new ConflictException({ code, message }); }
 function positiveId(id: number): boolean { return Number.isSafeInteger(id) && id > 0 && id <= 2147483647; }
 function validRequest(manager: EntityManager, request: VersionRequest) {
+  assertVersionRequestActive(request.signal);
   if (!manager.queryRunner?.isTransactionActive) throw new Error("File version mutation requires transaction");
   if (!uuid.test(request.requestId) || !positiveId(request.userId) || !positiveId(request.fileId) ||
     (request.expectedGeneration !== null && !uuid.test(request.expectedGeneration)))
@@ -148,7 +152,9 @@ export async function reserveFileReplacement(manager: EntityManager, request: Re
   // The pending upload already reserves full bytes. No discount for current/history.
   if (!canAddStorageBytes(await readStorageCommitments(manager,request.userId),0n)) conflict("FILE_VERSION_QUOTA","Not enough quota for the new version");
   const expected=await attestCurrentBeforeRetention(manager,file,request.currentProof);
+  assertVersionRequestActive(request.signal);
   await manager.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration","sessionId") VALUES($1,$2,$3,'replace',$4,$5,$6)`,[request.requestId,request.userId,file.id,inputDigest,expected,request.sessionId]);
+  assertVersionRequestActive(request.signal);
   return {id:request.requestId,state:"reserved",resultGeneration:null};
 }
 /** Closed metadata switch, exercising the real preview trigger. SSD assignment
@@ -173,10 +179,12 @@ export async function restoreHistoricalPlacement(manager: EntityManager, request
     historical.contentSha256!==proof.sha256)
     conflict("FILE_VERSION_INTEGRITY","Historical file integrity could not be verified");
   proof.assertCurrent();
+  assertVersionRequestActive(request.signal);
   const [alias] = await manager.query(`SELECT EXISTS(SELECT 1 FROM files WHERE "storageLocationId"=$1 AND "relativeObjectKey"=$2) OR
     EXISTS(SELECT 1 FROM file_version_cleanup WHERE "storageLocationId"=$1 AND "relativeObjectKey"=$2) AS found`,[historical.storageLocationId,historical.relativeObjectKey]);
   if(alias.found) conflict("FILE_VERSION_INTEGRITY","Historical file placement is unavailable");
   const expected=await attestCurrentBeforeRetention(manager,file,currentProof);
+  assertVersionRequestActive(request.signal);
   await manager.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration","sourceVersionId") VALUES($1,$2,$3,'restore',$4,$5,$6)`,[request.requestId,request.userId,file.id,inputDigest,expected,request.versionId]);
   await manager.query(`INSERT INTO file_versions(id,"fileId","storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize")
     SELECT $1,id,"storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize" FROM files WHERE id=$2`,[randomUUID(),file.id]);
@@ -191,6 +199,7 @@ export async function restoreHistoricalPlacement(manager: EntityManager, request
   await manager.query(`DELETE FROM file_versions WHERE id=$1 AND "fileId"=$2`,[request.versionId,file.id]);
   await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[request.requestId,updated.contentGeneration]);
   await recordFileActivity(manager,request.userId,file.id,"restore",`restore:${request.requestId}`);
+  assertVersionRequestActive(request.signal);
   return {id:request.requestId,generation:updated.contentGeneration};
 }
 
@@ -299,4 +308,21 @@ export async function committedRestoreReceipt(manager:EntityManager,request:Rest
   if(!prior) return undefined;
   if(prior.state!=="committed" || !prior.resultGeneration) conflict("FILE_VERSION_BUSY","File version operation is in progress");
   return {id:prior.id,generation:prior.resultGeneration};
+}
+
+export interface ReplacementReceiptLookup { filename:string;totalSize:number;chunkSize:number;parentId?:number;expectedSha256:string;requestKey:string;replacementFileId:number;replacementGeneration:string|null }
+/** Read-only exact receipt resolution under owner lock. No admission, no hash,
+ * no new session on the cancellation path. Unknown never means cancelled. */
+export async function lookupReplacementAdmissionReceipt(manager:EntityManager,actor:UserInfo,input:ReplacementReceiptLookup) {
+  const operation=ownerAdmissionOperation(actor.userId,"session",input.requestKey,[input.filename,input.totalSize,input.chunkSize,input.parentId??null,input.expectedSha256,"replace",input.replacementFileId,input.replacementGeneration]);
+  if(!operation) throw new BadRequestException("Invalid replacement receipt");
+  await requireVersionActor(manager,actor.userId,actor);
+  const id=await findOwnerAdmissionReceipt(manager,operation);
+  if(id===undefined) return {found:false as const};
+  const [session]=await manager.query(`SELECT s."uploadId",s.status,s.filename,s."totalSize",s."chunkSize",s."parentId",s."expectedSha256" FROM upload_sessions s JOIN file_version_operations v ON v."sessionId"=s.id
+    WHERE s.id=$1 AND s."userId"=$2 AND s.origin='owner' AND v."userId"=$2 AND v.kind='replace' AND v.id=$3`,[id,actor.userId,input.requestKey.slice(14)]);
+  if(!session) return {found:false as const};
+  if(session.filename!==input.filename || String(session.totalSize)!==String(input.totalSize) || Number(session.chunkSize)!==input.chunkSize || (session.parentId??null)!==(input.parentId??null) || session.expectedSha256!==input.expectedSha256 || !["pending","uploading","aborted","completed"].includes(session.status))
+    throw new ConflictException("Replacement receipt does not match admission");
+  return {found:true as const,uploadId:session.uploadId,status:session.status};
 }

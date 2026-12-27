@@ -1,6 +1,7 @@
-import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Request as NestRequest, UseGuards } from "@nestjs/common";
+import { versionRequestLifetime } from "./file-version-request";
+import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Request as NestRequest, Res, UseGuards } from "@nestjs/common";
 import { IsInt, IsString, Matches, Max, Min, ValidateIf } from "class-validator";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { JwtGuard } from "../auth/guards/jwt.guard";
 import { FileVersionsService } from "./file-versions.service";
@@ -17,8 +18,10 @@ type OwnerRequest=Request & {user:UserInfo};
 export class FileVersionsController {
   constructor(private readonly service:FileVersionsService){}
   @Get(":fileId") list(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number) {return this.service.list(req.user,fileId);}
-  @Post(":fileId/restore") restore(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number,@Body() dto:VersionMutationDto) {
-    return this.service.restore({...dto,userId:req.user.userId,fileId,actor:req.user});
+  @Post(":fileId/restore") async restore(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number,@Body() dto:VersionMutationDto,@Res({passthrough:true}) res?:Response) {
+    const lifetime=versionRequestLifetime(req,res);
+    try{return await this.service.restore({...dto,userId:req.user.userId,fileId,actor:req.user,signal:lifetime.signal});}
+    finally{lifetime.close();}
   }
   @Post(":fileId/delete") remove(@NestRequest() req:OwnerRequest,@Param("fileId",ParseIntPipe) fileId:number,@Body() dto:VersionMutationDto) {
     return this.service.delete({...dto,userId:req.user.userId,fileId,actor:req.user});

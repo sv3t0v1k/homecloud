@@ -7,7 +7,7 @@ export function getFileVersions(fileId:number,signal?:AbortSignal) {
   return apiRequest<FileVersions>({method:'GET',url:`/file-versions/${fileId}`,signal})
 }
 export function restoreFileVersion(history:FileVersions,versionId:string,requestId:string,ownerGenerationUsed:number) {
-  return apiRequest<{id:string;generation:string}>({method:'POST',url:`/file-versions/${history.fileId}/restore`,data:{versionId,requestId,expectedGeneration:history.generation},ownerGenerationUsed,timeout:600_000}).then(result=>{notifyStorageChanged();return result})
+  return apiRequest<{id:string;generation:string}>({method:'POST',url:`/file-versions/${history.fileId}/restore`,data:{versionId,requestId,expectedGeneration:history.generation},ownerGenerationUsed,timeout:900_000}).then(result=>{notifyStorageChanged();return result})
 }
 export function deleteFileVersion(history:FileVersions,versionId:string,requestId:string,ownerGenerationUsed:number) {
   return apiRequest<{cleanupPending:boolean}>({method:'POST',url:`/file-versions/${history.fileId}/delete`,data:{versionId,requestId,expectedGeneration:history.generation},ownerGenerationUsed,timeout:600_000}).then(result=>{notifyStorageChanged();return result})

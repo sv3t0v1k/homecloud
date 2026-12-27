@@ -1,3 +1,4 @@
+import { assertVersionRequestActive } from "../files/file-version-request";
 import { reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
 import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import { findOwnerAdmissionReceipt, recordOwnerAdmissionReceipt, type OwnerAdmissionOperation } from "./owner-admission-replay";
@@ -262,6 +263,7 @@ export class SsdUploadsService {
         }
 
         if(replacement?.actor) await requireVersionActor(manager,userId,replacement.actor);
+        assertVersionRequestActive(replacement?.signal);
         const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
         if (priorOwnerId !== undefined) {
           if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } })))
@@ -316,6 +318,7 @@ export class SsdUploadsService {
         }
 
         if (parentId && !(await manager.findOne(FolderEntity, { where: { id: parentId, userId, isDeleted: false } }))) throw new ForbiddenException("Target folder unavailable");
+        assertVersionRequestActive(replacement?.signal);
         const saved = await manager.save(manager.create(UploadSessionEntity, {
           origin: access ? "public" : "owner",
           shareLinkId: access?.shareLinkId ?? null,
@@ -326,6 +329,7 @@ export class SsdUploadsService {
         });
         await access?.receipt?.(manager, saved);
         await recordOwnerAdmissionReceipt(manager, operation, saved.id);
+        assertVersionRequestActive(replacement?.signal);
         return saved;
       });
       if (session.status === "completed" || session.status === "aborted") return session;

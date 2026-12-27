@@ -1,10 +1,11 @@
+import { ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "../uploads/owner-admission-replay";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { acquireVersionProof } from "./file-version-proof";
 import { FileVersionsService } from "./file-versions.service";
 import { FileVersionCleanupService } from "./file-version-cleanup.service";
 import type { StorageService } from "../storage/storage.service";
-import { enqueueHistoricalDeletion, lockedReplacementTarget, publishVerifiedReplacement, queueVersionedFilesForDeletion, reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
+import { enqueueHistoricalDeletion, lookupReplacementAdmissionReceipt, lockedReplacementTarget, publishVerifiedReplacement, queueVersionedFilesForDeletion, reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
 import { PostgresSsdFinalizationStore } from "../uploads/ssd-finalization-store";
 import { LEGACY_UPLOAD_WORKSPACE_ID, SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
@@ -363,6 +364,39 @@ postgres("File version persistence boundaries", () => {
     await expect(worker.cleanup(result.cleanupId!)).resolves.toBe(true);
     await expect(worker.cleanup(result.cleanupId!)).resolves.toBe(true);
     expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"12"}]);
+  });
+
+  it("lookup-only cancellation resolves exact owner admission receipt and never creates a session",async()=>{
+    const [owner]=await db.query(`SELECT email,"sessionVersion" FROM users WHERE id=1`);
+    const [foreign]=await db.query(`INSERT INTO users(id,email,password,"storageQuota","storageUsed") VALUES(2,'receipt-foreign@example.test','hash',1000,0) RETURNING email,"sessionVersion"`);
+    const actor={userId:1,...owner},requestId=randomUUID(),requestKey=`${Date.now()}.${requestId}`,uploadId=randomUUID();
+    const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const input={filename:"current.bin",totalSize:8,chunkSize:8,expectedSha256:"a".repeat(64),requestKey,replacementFileId:1,replacementGeneration:current.contentGeneration};
+    expect(await db.transaction(manager=>lookupReplacementAdmissionReceipt(manager,actor,input))).toEqual({found:false});
+    expect(await db.query(`SELECT * FROM upload_sessions`)).toEqual([]);
+    const [session]=await db.query(`INSERT INTO upload_sessions("uploadId",filename,"totalSize","chunkSize","totalChunks","tempPath","workspaceId",status,"userId","expectedSha256") VALUES($1,'current.bin',8,8,1,$2,$3,'pending',1,$4) RETURNING id`,[uploadId,path.join(root,".tmp",uploadId),LEGACY_UPLOAD_WORKSPACE_ID,input.expectedSha256]);
+    await db.transaction(async manager=>{
+      await reserveFileReplacement(manager,{requestId,userId:1,fileId:1,expectedGeneration:current.contentGeneration,sessionId:session.id,actor});
+      await recordOwnerAdmissionReceipt(manager,ownerAdmissionOperation(1,"session",requestKey,[input.filename,input.totalSize,input.chunkSize,null,input.expectedSha256,"replace",input.replacementFileId,input.replacementGeneration]),session.id);
+    });
+    expect(await db.transaction(manager=>lookupReplacementAdmissionReceipt(manager,actor,input))).toEqual({found:true,uploadId,status:"pending"});
+    await expect(db.transaction(manager=>lookupReplacementAdmissionReceipt(manager,actor,{...input,totalSize:9}))).rejects.toMatchObject({status:409});
+    expect(await db.transaction(manager=>lookupReplacementAdmissionReceipt(manager,{userId:2,...foreign},input))).toEqual({found:false});
+    expect(await db.query(`SELECT count(*)::int AS count FROM upload_sessions`)).toEqual([{count:1}]);
+  });
+  it("an aborted proof under the owner lock cannot reserve or restore a file version",async()=>{
+    const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const [owner]=await db.query(`SELECT email,"sessionVersion" FROM users WHERE id=1`);const actor={userId:1,...owner};
+    const uploadId=randomUUID();
+    const [session]=await db.query(`INSERT INTO upload_sessions("uploadId",filename,"totalSize","chunkSize","totalChunks","tempPath","workspaceId",status,"userId","expectedSha256") VALUES($1,'current.bin',8,8,1,$2,$3,'pending',1,$4) RETURNING id`,[uploadId,path.join(root,".tmp",uploadId),LEGACY_UPLOAD_WORKSPACE_ID,"a".repeat(64)]);
+    const stopped=new AbortController();const proof={storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:"1/current",storagePath:path.join(root,"1/current"),size:12n,sha256:"e".repeat(64),assertCurrent:()=>stopped.abort()};
+    await expect(db.transaction(manager=>reserveFileReplacement(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:current.contentGeneration,sessionId:session.id,currentProof:proof,actor,signal:stopped.signal}))).rejects.toMatchObject({response:{code:"FILE_VERSION_REQUEST_ABORTED"}});
+    const selected=await history("1/old",5,"a".repeat(64),5);await db.query(`UPDATE users SET "storageUsed"=17 WHERE id=1`);
+    const stopRestore=new AbortController();
+    await expect(db.transaction(manager=>restoreHistoricalPlacement(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:current.contentGeneration,versionId:selected,actor,signal:stopRestore.signal},{storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:"1/old",storagePath:path.join(root,"1/old"),size:5n,sha256:"a".repeat(64),assertCurrent:()=>stopRestore.abort()}))).rejects.toMatchObject({response:{code:"FILE_VERSION_REQUEST_ABORTED"}});
+    expect(await db.query(`SELECT * FROM file_version_operations`)).toEqual([]);
+    expect(await db.query(`SELECT "contentGeneration",size FROM files WHERE id=1`)).toEqual([{contentGeneration:current.contentGeneration,size:"12"}]);
+    expect(await db.query(`SELECT id FROM file_versions`)).toEqual([{id:selected}]);
   });
 
 });

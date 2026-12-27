@@ -1,3 +1,4 @@
+import { versionRequestLifetime } from "../files/file-version-request";
 import type { UserInfo } from "../auth/jwt.strategy";
 import { FileVersionsService } from "../files/file-versions.service";
 import {
@@ -10,6 +11,7 @@ import {
   Param,
   UseGuards,
   Request as NestRequest,
+  Res,
   HttpCode,
   HttpStatus,
   UploadedFile,
@@ -21,7 +23,7 @@ import { JwtGuard } from "../auth/guards/jwt.guard";
 import { UploadsService } from "./uploads.service";
 import { CreateSessionDto } from "./dtos/create-session.dto";
 import { ChunkDto } from "./dtos/chunk.dto";
-import { Request as ExpressRequest } from "express";
+import { Request as ExpressRequest, Response } from "express";
 import { IngressFileCleanupInterceptor } from "./ingress-file-cleanup.interceptor";
 import { IngressChunkFile } from "./chunk-ingress";
 import {
@@ -52,18 +54,32 @@ export class UploadsController {
   ) {
     const userId = req.user.userId;
     const args = [userId, dto.filename, dto.totalSize, dto.chunkSize, dto.parentId, dto.expectedSha256] as const;
-    if(dto.replacementFileId!==undefined || dto.replacementGeneration!==undefined) {
-      if(!this.versions || !dto.replacementFileId || dto.replacementGeneration===undefined || !dto.requestKey || !dto.expectedSha256) throw new BadRequestException("Invalid explicit file replacement");
-      const proof=await this.versions.prepareReplacement(req.user,dto.replacementFileId,dto.replacementGeneration,dto.requestKey);
-      try {
-        const session=await this.uploadsService.createUploadSession(...args,undefined,dto.requestKey,{fileId:dto.replacementFileId,expectedGeneration:dto.replacementGeneration,currentProof:proof,actor:req.user});
-        return this.uploadsService.toSessionMetadata(session);
-      } finally{proof?.close();}
-    }
+    if(dto.replacementFileId!==undefined || dto.replacementGeneration!==undefined)
+      throw new BadRequestException("Use the explicit version-session endpoint");
     const session = dto.requestKey === undefined
       ? await this.uploadsService.createUploadSession(...args)
       : await this.uploadsService.createUploadSession(...args, undefined, dto.requestKey);
     return this.uploadsService.toSessionMetadata(session);
+  }
+
+  @Post("version-session")
+  @HttpCode(HttpStatus.CREATED)
+  async createVersionSession(@NestRequest() req:ExpressRequest & {user:UserInfo},@Body() dto:CreateSessionDto,@Res({passthrough:true}) res?:Response) {
+    if(!this.versions || !dto.replacementFileId || dto.replacementGeneration===undefined || !dto.requestKey || !dto.expectedSha256) throw new BadRequestException("Invalid explicit file replacement");
+    const lifetime=versionRequestLifetime(req,res);
+    try {
+      const proof=await this.versions.prepareReplacement(req.user,dto.replacementFileId,dto.replacementGeneration,dto.requestKey,lifetime.signal);
+      try {
+        const session=await this.uploadsService.createUploadSession(req.user.userId,dto.filename,dto.totalSize,dto.chunkSize,dto.parentId,dto.expectedSha256,undefined,dto.requestKey,{fileId:dto.replacementFileId,expectedGeneration:dto.replacementGeneration,currentProof:proof,actor:req.user,signal:lifetime.signal});
+        return this.uploadsService.toSessionMetadata(session);
+      } finally{proof?.close();}
+    } finally {lifetime.close();}
+  }
+  @Post("version-session/recover")
+  @HttpCode(HttpStatus.OK)
+  async recoverVersionSession(@NestRequest() req:ExpressRequest & {user:UserInfo},@Body() dto:CreateSessionDto) {
+    if(!dto.replacementFileId || dto.replacementGeneration===undefined || !dto.requestKey || !dto.expectedSha256) throw new BadRequestException("Invalid explicit file replacement receipt");
+    return this.uploadsService.recoverVersionAdmission(req.user,{filename:dto.filename,totalSize:dto.totalSize,chunkSize:dto.chunkSize,parentId:dto.parentId,expectedSha256:dto.expectedSha256,requestKey:dto.requestKey,replacementFileId:dto.replacementFileId,replacementGeneration:dto.replacementGeneration});
   }
 
   @Post("session/:uploadId/chunk")

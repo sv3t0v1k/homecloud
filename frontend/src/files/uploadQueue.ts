@@ -55,6 +55,8 @@ export interface UploadQueueItem {
 
 export interface ReplacementUploadTarget { fileId:number; name:string; generation:string|null; parentId?:number }
 type ReplacementMarker={fileId:number;generation:string|null}
+interface ReplacementAdmissionPayload { filename:string;totalSize:number;chunkSize:number;parentId?:number;expectedSha256:string;requestKey:string;replacementFileId:number;replacementGeneration:string|null }
+interface VersionAdmissionReceipt { found:boolean;uploadId?:string;status?:string }
 
 interface Session {
   uploadId: string
@@ -78,7 +80,7 @@ interface SavedUpload {
   name: string
   size: number
   parentId?: number
-  uploadId: string
+  uploadId?: string
   committedBytes: number
   expectedSha256?: string
   fingerprint?: string
@@ -87,6 +89,9 @@ interface SavedUpload {
   cancellationPending?: boolean
   ownerKey?: string
   replacement?:ReplacementMarker
+  admissionPayload?:ReplacementAdmissionPayload
+  creationUncertain?:boolean
+  storageMode?:UploadLimits['storageMode']
 }
 
 export interface UploadTransport {
@@ -98,6 +103,7 @@ export interface UploadTransport {
 
 interface Job {
   replacement?:ReplacementMarker
+  admissionPayload?:ReplacementAdmissionPayload
   createKey?: string
   ownerKey?: string
   preparedChunkSize?: number
@@ -153,6 +159,7 @@ const LIVE_PROGRESS_INTERVAL_MS = 125
 const MAINTENANCE_POLL_MS = 3000
 const MAX_MAINTENANCE_WAIT_MS = 2 * 60 * 60_000
 const REQUEST_TIMEOUT_MS = 120_000
+const VERSION_ADMISSION_TIMEOUT_MS = 900_000
 const SAMPLE_SIZE = 64 * 1024
 const OWNER_DISCOVERY_LIMIT = 200
 
@@ -549,8 +556,15 @@ export class UploadQueue {
     this.disposed = false
     if (this.discovery) return this.discovery
     this.discovery = this.requests.run(() => this.request<Session[] | { sessions: Session[] }>({ method: 'GET', url: '/uploads/sessions' }))
-      .then((result) => {
+      .then(async (result) => {
         if (this.disposed || !this.currentOwner()) return
+        for(const job of [...this.jobs.values()].filter(item=>!item.view.uploadId&&item.creationUncertain&&item.admissionPayload&&!item.busy&&!item.cancelling).slice(0,4)) {
+          try {
+            await this.lookupReplacementAdmission(job)
+            if(job.view.uploadId&&job.cancellationPending&&!job.cancelling) void this.finishCancellation(job)
+          } catch { /* Missing/uncertain receipt remains explicitly pending. */ }
+          if(this.disposed||!this.currentOwner())return
+        }
         const sessions = Array.isArray(result) ? result : result.sessions
         this.discoveryFailed = false
         this.discoveryMayBeTruncated = sessions.length >= OWNER_DISCOVERY_LIMIT
@@ -720,10 +734,6 @@ export class UploadQueue {
       }
     } catch (error) {
       job.verifyCommitted = Boolean(job.view.uploadId)
-      if (job.creationUncertain && error instanceof ApiError &&
-        (isUploadBusyError(error) || isUploadCapacityError(error) || isUploadMaintenanceError(error) || !['network', 'server'].includes(error.kind))) {
-        job.creationUncertain = false
-      }
       if (job.creationUncertain && !this.transport && !job.ownerKey && !this.disposed) {
         void this.discover().catch(() => { /* Resume offers discovery again without another create. */ })
       }
@@ -920,6 +930,43 @@ export class UploadQueue {
     return true
   }
 
+  private exactReplacementPayload(job:Job,file:File,chunkSize:number):ReplacementAdmissionPayload {
+    if(!job.replacement||!job.ownerKey||!job.expectedSha256)throw new Error('Не удалось подготовить точный запрос замены.')
+    const payload:ReplacementAdmissionPayload={filename:job.view.name,totalSize:file.size,chunkSize,expectedSha256:job.expectedSha256,requestKey:job.ownerKey,replacementFileId:job.replacement.fileId,replacementGeneration:job.replacement.generation,
+      ...(job.view.parentId===undefined?{}:{parentId:job.view.parentId})}
+    if(job.admissionPayload&&JSON.stringify(job.admissionPayload)!==JSON.stringify(payload))throw new Error('Параметры замены изменились. Проверьте прежний запрос, не создавая новую версию.')
+    job.admissionPayload??=payload
+    return job.admissionPayload
+  }
+  private checkpointReplacementAdmission(job:Job,previousUncertainty:boolean) {
+    // Persist BEFORE sending bytes to the server. If persistence is unavailable,
+    // the replacement must not leave an unrecoverable admission on tab close.
+    this.publish()
+    try {
+      const raw=this.storage?.getItem(this.storageKey)
+      const saved:unknown=raw?JSON.parse(raw):undefined
+      if(!Array.isArray(saved)||!saved.some(item=>item.id===job.view.id&&item.creationUncertain===true&&JSON.stringify(item.admissionPayload)===JSON.stringify(job.admissionPayload)))
+        throw new Error('checkpoint unavailable')
+    } catch {
+      job.creationUncertain=previousUncertainty
+      this.publish()
+      throw new Error('Не удалось сохранить данные безопасного повтора замены. Проверьте локальное хранилище браузера.')
+    }
+  }
+  private async lookupReplacementAdmission(job:Job,signal?:AbortSignal):Promise<VersionAdmissionReceipt> {
+    if(!job.admissionPayload||!job.creationUncertain)throw new Error('Результат приёма неизвестен. Повторите проверку, не создавая другую версию.')
+    const receipt=await this.request<VersionAdmissionReceipt>({method:'POST',url:'/uploads/version-session/recover',data:job.admissionPayload,signal,timeout:10_000})
+    if(this.disposed||!this.currentOwner()||signal?.aborted)throw new Error('Проверка сессии остановлена.')
+    if(!receipt.found||typeof receipt.uploadId!=='string'||!receipt.uploadId||!['pending','uploading','aborted','completed'].includes(receipt.status??''))
+      throw new Error('Сервер пока не подтвердил точную сессию замены. Повторите проверку.')
+    job.view.uploadId=receipt.uploadId
+    job.creationUncertain=false
+    job.verifyCommitted=true
+    this.publish()
+    if(!this.transport)notifyStorageChanged()
+    return receipt
+  }
+
   private async transfer(job: Job, file: File, chunkSize?: number) {
     if (!job.view.uploadId) {
       if (this.expireMaintenance(job)) return
@@ -933,20 +980,24 @@ export class UploadQueue {
           job.createDeadline ??= Date.now() + 23 * 60 * 60_000
           if (Date.now() >= job.createDeadline) throw new Error('Срок безопасного повтора создания истёк. Не создавайте дубликат; уточните результат у владельца.')
         }
+        const previousUncertainty=Boolean(job.creationUncertain)
+        const replacementPayload=job.replacement?this.exactReplacementPayload(job,file,chunkSize):undefined
         job.creationUncertain = true
+        if(replacementPayload)this.checkpointReplacementAdmission(job,previousUncertainty)
         try {
-          return await this.request<Session>({ method: 'POST', url: '/uploads/session',
+          return await this.request<Session>({ method: 'POST', url: replacementPayload?'/uploads/version-session':'/uploads/session',
             ...(job.createKey ? { headers: { 'Idempotency-Key': job.createKey } } : {}),
-            data: { filename: job.replacement?job.view.name:file.name, totalSize: file.size, chunkSize,
-              ...(job.replacement?{replacementFileId:job.replacement.fileId,replacementGeneration:job.replacement.generation}:{}),
+            data: replacementPayload??{ filename:file.name, totalSize: file.size, chunkSize,
               ...(job.ownerKey ? { requestKey: job.ownerKey } : {}),
               ...(job.expectedSha256 ? { expectedSha256: job.expectedSha256 } : {}),
-              ...(job.view.parentId === undefined ? {} : { parentId: job.view.parentId }) }, timeout: REQUEST_TIMEOUT_MS })
+              ...(job.view.parentId === undefined ? {} : { parentId: job.view.parentId }) },
+            ...(replacementPayload?{signal:job.control?.signal}:{}),timeout:replacementPayload?VERSION_ADMISSION_TIMEOUT_MS:REQUEST_TIMEOUT_MS })
         } catch (error) {
-          // A rejected attempt did not reserve a session. Interrupting its
-          // subsequent backoff must not be mistaken for a lost create ACK.
-          if (error instanceof ApiError && (isUploadBusyError(error) || isUploadCapacityError(error) || isUploadMaintenanceError(error) ||
+          // A definitive refusal clears only THIS attempt. Once an earlier ACK
+          // was lost, a later 429/503 cannot establish absence of its receipt.
+          if (!previousUncertainty && error instanceof ApiError && (isUploadBusyError(error) || isUploadCapacityError(error) || isUploadMaintenanceError(error) ||
             !['network', 'server'].includes(error.kind))) job.creationUncertain = false
+          this.publish()
           throw error
         }
       }, job.control?.signal), job.control?.signal, 250, job.budget, () => { job.view.state = 'retrying'; this.publish() })
@@ -1209,7 +1260,17 @@ export class UploadQueue {
     if (job.cancelling || terminal(job)) return
     job.cancelling = true
     try {
-      if (job.view.uploadId) {
+      let confirmedAborted=false
+      if(!job.view.uploadId&&job.creationUncertain) {
+        if(!job.admissionPayload) throw new Error('Сервер ещё не подтвердил результат приёма. Проверьте незавершённые загрузки.')
+        const control=new AbortController()
+        let timer:ReturnType<typeof window.setTimeout>|undefined
+        try {
+          const expired=new Promise<never>((_resolve,reject)=>{timer=window.setTimeout(()=>{control.abort();reject(new Error('Сервер не подтвердил точную сессию замены.'))},10_000)})
+          const receipt=await Promise.race([this.lookupReplacementAdmission(job,control.signal),expired]);confirmedAborted=receipt.status==='aborted'
+        } finally {window.clearTimeout(timer);control.abort()}
+      }
+      if (job.view.uploadId && !confirmedAborted) {
         const control = new AbortController()
         let timeout: ReturnType<typeof window.setTimeout> | undefined
         const deadline = Date.now() + 10_000
@@ -1241,6 +1302,7 @@ export class UploadQueue {
       // Finalization may have succeeded before its response was lost. A failed
       // DELETE must not trap an already stored file in cancellation forever.
       try {
+        if(!job.view.uploadId)throw error
         await this.reconcile(job, 5_000)
         if (job.view.state === 'completed') return
       } catch (recheck) {
@@ -1306,10 +1368,10 @@ export class UploadQueue {
       return { ...job.view, liveBytes, measuredBytes: job.measuredBytes ?? 0, canFinishWithoutSource: this.canFinishWithoutSource(job), cancellationPending: job.cancellationPending }
     })
     if (persist) {
-      const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => job.view.uploadId && !terminal(job) && job.view.state !== 'unavailable')
+      const saved: SavedUpload[] = [...this.jobs.values()].filter((job) => (job.view.uploadId || (job.creationUncertain&&job.admissionPayload)) && !terminal(job) && job.view.state !== 'unavailable')
         .map((job) => ({ id: job.view.id, name: job.view.name, size: job.view.size, parentId: job.view.parentId,
-          uploadId: job.view.uploadId!, committedBytes: job.view.committedBytes, fingerprint: job.fingerprint, expectedSha256: job.expectedSha256,
-          lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey,replacement:job.replacement }))
+          uploadId: job.view.uploadId, committedBytes: job.view.committedBytes, fingerprint: job.fingerprint, expectedSha256: job.expectedSha256,
+          lastModified: job.lastModified, notBefore: job.budget.notBefore, cancellationPending: job.cancellationPending, ownerKey: job.ownerKey,replacement:job.replacement,admissionPayload:job.admissionPayload,creationUncertain:job.creationUncertain,storageMode:job.storageMode }))
       try {
         if (saved.length) this.storage?.setItem(this.storageKey, JSON.stringify(saved))
         else this.storage?.removeItem(this.storageKey)
@@ -1333,10 +1395,11 @@ export class UploadQueue {
   }
 
   private restoredJob(saved: SavedUpload): Job {
-    return { ownerKey: validOwnerAdmissionKey(saved.ownerKey) ? saved.ownerKey : undefined, replacement:saved.replacement,view: { id: saved.id, name: saved.name,replacement:saved.replacement?true:undefined, size: saved.size, parentId: saved.parentId,
-      uploadId: saved.uploadId, committedBytes: saved.committedBytes, percent: 0, needsFile: true,
+    return { ownerKey: validOwnerAdmissionKey(saved.ownerKey) ? saved.ownerKey : undefined, replacement:saved.replacement,admissionPayload:saved.admissionPayload,creationUncertain:saved.creationUncertain,
+      preparedChunkSize:saved.admissionPayload?.chunkSize,wholeSha256Required:saved.replacement?true:undefined,storageMode:saved.storageMode,view: { id: saved.id, name: saved.name,replacement:saved.replacement?true:undefined, size: saved.size, parentId: saved.parentId,
+      uploadId: saved.uploadId, committedBytes: saved.committedBytes, percent: 0, needsFile: !saved.cancellationPending,
       state: saved.cancellationPending ? 'error' : 'needs-file',
-      error: saved.cancellationPending ? 'Отмена не подтверждена сервером. Нажмите «Отменить» повторно.' : undefined },
+      error: saved.cancellationPending ? 'Отмена не подтверждена сервером. Нажмите «Отменить» повторно.' : saved.creationUncertain?'Ответ приёма потерян. Выберите исходный файл для безопасного повтора.':undefined },
       fingerprint: saved.fingerprint, expectedSha256: saved.expectedSha256, lastModified: saved.lastModified,
       budget: { remainingWaitMs: WAIT_BUDGET_MS, notBefore: saved.notBefore }, pauseRequested: true,
       cancellationPending: Boolean(saved.cancellationPending), cancelling: false, verifyCommitted: true, busy: false }
@@ -1442,16 +1505,24 @@ function validSession(session: Session): boolean {
 function validSaved(value: unknown): value is SavedUpload {
   if (!value || typeof value !== 'object') return false
   const item = value as SavedUpload
-  return typeof item.id === 'string' && typeof item.name === 'string' && typeof item.uploadId === 'string' &&
+  return typeof item.id === 'string' && typeof item.name === 'string' && (typeof item.uploadId === 'string' || (item.creationUncertain===true && item.committedBytes===0 && validSavedAdmission(item))) &&
     Number.isSafeInteger(item.size) && item.size > 0 && Number.isSafeInteger(item.committedBytes) &&
     item.committedBytes >= 0 && item.committedBytes <= item.size &&
     (item.parentId === undefined || (Number.isSafeInteger(item.parentId) && item.parentId > 0)) &&
     (item.expectedSha256 === undefined || /^[a-f\d]{64}$/.test(item.expectedSha256)) &&
     (item.fingerprint === undefined || /^[a-f\d]{64}$/i.test(item.fingerprint)) &&
     (item.notBefore === undefined || Number.isFinite(item.notBefore)) &&
-    (item.replacement===undefined || validReplacement(item.replacement))
+    (item.replacement===undefined || validReplacement(item.replacement)) &&
+    (item.admissionPayload===undefined || validSavedAdmission(item))
 }
 
+function validSavedAdmission(item:SavedUpload):boolean {
+  const p=item.admissionPayload
+  return !!p&&typeof p==='object'&&validOwnerAdmissionKey(p.requestKey)&&p.requestKey===item.ownerKey&&
+    p.filename===item.name&&p.totalSize===item.size&&Number.isSafeInteger(p.chunkSize)&&p.chunkSize>0&&p.parentId===item.parentId&&
+    validWholeHash(p.expectedSha256)&&p.expectedSha256===item.expectedSha256&&validReplacement(item.replacement)&&
+    item.replacement?.fileId===p.replacementFileId&&item.replacement?.generation===p.replacementGeneration
+}
 function validReplacement(value:unknown):value is ReplacementMarker {
   if(!value||typeof value!=="object")return false
   const marker=value as ReplacementMarker

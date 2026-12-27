@@ -55,4 +55,15 @@ describe("Version object physical evidence",()=>{
     fs.unlinkSync(object);await expect(acquireVersionProof(storage,placement(),digest)).rejects.toThrow();
     fs.symlinkSync(`${object}.other`,object);await expect(acquireVersionProof(storage,placement(),digest)).rejects.toThrow();
   });
+  it("stops before opening, during proof acquisition and before revalidation on abort",async()=>{
+    const before=new AbortController();before.abort();const open=jest.spyOn(storage,"openReadOnlyFileSecure");
+    await expect(acquireVersionProof(storage,placement(),digest,before.signal)).rejects.toMatchObject({response:{code:"FILE_VERSION_REQUEST_ABORTED"}});
+    expect(open).not.toHaveBeenCalled();open.mockRestore();
+    const during=new AbortController();
+    const opening={...storage,openReadOnlyFileSecure:(value:string)=>{const fd=storage.openReadOnlyFileSecure(value);during.abort();return fd;}};
+    await expect(acquireVersionProof(opening,placement(),digest,during.signal)).rejects.toMatchObject({response:{code:"FILE_VERSION_REQUEST_ABORTED"}});
+    const after=new AbortController();const proof=await acquireVersionProof(storage,placement(),digest,after.signal);
+    try{after.abort();expect(()=>proof.assertCurrent()).toThrow();}finally{proof.close();}
+  });
+
 });

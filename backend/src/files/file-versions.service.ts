@@ -1,3 +1,4 @@
+import { assertVersionRequestActive } from "./file-version-request";
 import { parseDatabaseSize } from "../common/database-size";
 import { ownerAdmissionOperation } from "../uploads/owner-admission-replay";
 import { BadRequestException, ConflictException, Injectable, NotFoundException, HttpException, HttpStatus, UnauthorizedException } from "@nestjs/common";
@@ -17,11 +18,11 @@ const hex=/^[0-9a-f]{64}$/;
 export class FileVersionsService {
   private activeProofs=0;
   constructor(private readonly db:DataSource,private readonly storage:StorageService,private readonly cleanup:FileVersionCleanupService) {}
-  private async proof(placement:VersionObjectPlacement,expected?:string):Promise<VersionProofLease> {
+  private async proof(placement:VersionObjectPlacement,expected?:string,signal?:AbortSignal):Promise<VersionProofLease> {
     if(this.activeProofs>=4) throw new HttpException("Version verification is busy",HttpStatus.TOO_MANY_REQUESTS);
     this.activeProofs++;
     try {
-      const lease=await acquireVersionProof(this.storage,placement,expected);
+      const lease=await acquireVersionProof(this.storage,placement,expected,signal);
       let closed=false;
       return {...lease,close:()=>{if(!closed){closed=true;try{lease.close();}finally{this.activeProofs--;}}}};
     } catch(error){this.activeProofs--;throw error;}
@@ -55,7 +56,8 @@ export class FileVersionsService {
   /** Always verify exact existing physical bytes for new replacement admissions.
    * Prior owner admission receipts are resolved in UploadsService itself: no
    * unnecessary read or stale-generation rejection on an exact lost ACK retry. */
-  async prepareReplacement(actor:UserInfo,fileId:number,expectedGeneration:string|null,requestKey:string):Promise<VersionProofLease|undefined> {
+  async prepareReplacement(actor:UserInfo,fileId:number,expectedGeneration:string|null,requestKey:string,signal?:AbortSignal):Promise<VersionProofLease|undefined> {
+    assertVersionRequestActive(signal);
     const userId=actor.userId;
     ownerAdmissionOperation(userId,"session",requestKey,[]); // validate expiry before hashing
     const file=await this.db.transaction(async manager=>{
@@ -66,7 +68,7 @@ export class FileVersionsService {
       if(row.contentGeneration!==expectedGeneration) throw new ConflictException({code:"FILE_VERSION_CHANGED",message:"File content changed; reopen its history"});
       return row;
     });
-    return file ? this.proof(file,hex.test(file.contentSha256??"")&&file.contentSize===file.size?file.contentSha256!:undefined) : undefined;
+    return file ? this.proof(file,hex.test(file.contentSha256??"")&&file.contentSize===file.size?file.contentSha256!:undefined,signal) : undefined;
   }
   async restore(request:RestoreRequest & {actor:UserInfo}) {
     if(!request.actor) throw new UnauthorizedException();
@@ -79,9 +81,9 @@ export class FileVersionsService {
       return {current,historical};
     });
     if(prepared.prior) return prepared.prior;
-    const historical=await this.proof(prepared.historical!,prepared.historical!.contentSha256!);
+    const historical=await this.proof(prepared.historical!,prepared.historical!.contentSha256!,request.signal);
     try {
-      const current=await this.proof(prepared.current!,prepared.current!.contentSha256!);
+      const current=await this.proof(prepared.current!,prepared.current!.contentSha256!,request.signal);
       try{return await this.db.transaction(manager=>restoreHistoricalPlacement(manager,request,historical,current));}
       finally{current.close();}
     } finally{historical.close();}

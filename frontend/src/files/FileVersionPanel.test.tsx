@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileVersionPanel } from './FileVersionPanel'
 import * as api from './fileVersionsApi'
+import { ApiError } from '../api/errors'
 import type { UploadQueue } from './uploadQueue'
 
 vi.mock('./fileVersionsApi',()=>({getFileVersions:vi.fn(),restoreFileVersion:vi.fn(),deleteFileVersion:vi.fn(),setFileVersionLimit:vi.fn()}))
@@ -33,4 +34,15 @@ describe('FileVersionPanel',()=>{
     vi.mocked(api.getFileVersions).mockResolvedValue({...history,versions:[...history.versions,{...history.versions[0],id:'a0000000-0000-4000-8000-000000000003'}]})
     mount();await screen.findByText(/3 из 3/);expect(screen.getByRole('button',{name:'Заменить файл'})).toBeDisabled();expect(screen.getByLabelText('Выбрать новый файл')).toBeDisabled();expect(api.deleteFileVersion).not.toHaveBeenCalled()
   })
+  it('replays identical restore receipt after a lost response and refreshed generation',async()=>{
+    const changed={...history,generation:'b0000000-0000-4000-8000-000000000001',versions:[]}
+    vi.mocked(api.getFileVersions).mockResolvedValueOnce(history).mockResolvedValue(changed)
+    vi.mocked(api.restoreFileVersion).mockRejectedValueOnce(new ApiError('lost response','network')).mockResolvedValue({id:'request',generation:changed.generation})
+    const {onChanged}=mount();fireEvent.click(await screen.findByRole('button',{name:/Восстановить версию/}));await screen.findByRole('alert')
+    const first=vi.mocked(api.restoreFileVersion).mock.calls[0];fireEvent.click(screen.getByRole('button',{name:'Обновить'}));await screen.findByText('Предыдущих версий пока нет.')
+    fireEvent.click(screen.getByRole('button',{name:'Восстановить'}));await waitFor(()=>expect(onChanged).toHaveBeenCalled())
+    expect(vi.mocked(api.restoreFileVersion).mock.calls[1]).toEqual(first)
+    expect(first[0].generation).toBe(history.generation)
+  });
+
 })

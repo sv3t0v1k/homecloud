@@ -46,7 +46,7 @@ function fixture(large = false) {
     calls.push(config)
     if (config.url === '/uploads/limits') return large ? { effectiveMaxFileBytes: 300 * mib, maxChunkBytes: 50 * mib, maxChunks: 1000 } : { effectiveMaxFileBytes: 1000, maxChunkBytes: 3, maxChunks: 1000 }
     if (config.url === '/uploads/sessions') { const captured: unknown = JSON.parse(JSON.stringify([...sessions.values()])); await onDiscovery?.(); return captured }
-    if (config.url === '/uploads/session') {
+    if (config.url === '/uploads/session' || config.url === '/uploads/version-session') {
       const data = config.data as { filename: string; totalSize: number; chunkSize: number; parentId?: number }
       const session: TestSession = { uploadId: `u${++sequence}`, ...data, totalChunks: Math.ceil(data.totalSize / data.chunkSize),
         uploadedSize: 0, status: 'pending', expiresAt: '2030-01-01T00:00:00Z', chunks: [] }
@@ -88,7 +88,7 @@ function fixture(large = false) {
     set onDetail(value: typeof onDetail) { onDetail = value },
     set onDiscovery(value: typeof onDiscovery) { onDiscovery = value },
     chunkIndexes: () => calls.filter((call) => call.url?.endsWith('/chunk')).map((call) => Number((call.data as FormData).get('chunkIndex'))),
-    creates: () => calls.filter((call) => call.url === '/uploads/session').length }
+    creates: () => calls.filter((call) => call.url === '/uploads/session'||call.url==='/uploads/version-session').length }
 }
 function queue(storage: Storage | null = null) { const result = new UploadQueue(42, storage); queues.push(result); return result }
 function file(name = 'artifact.bin', size = 10) { return new File([Uint8Array.from({ length: size }, (_, index) => index)], name, { type: 'application/octet-stream', lastModified: 1234 }) }
@@ -117,10 +117,10 @@ describe('UploadQueue', () => {
     const server=fixture(),original=request.getMockImplementation()!;
     vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
     request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg));
-    const q=queue();
+    const q=queue(window.localStorage);
     const id=q.enqueueReplacement(ssdFile('different-name.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2});
     await vi.waitFor(()=>expect(state(q,id).state).toBe('completed'));
-    const admission=server.calls.find(call=>call.url==='/uploads/session')!.data;
+    const admission=server.calls.find(call=>call.url==='/uploads/version-session')!.data;
     expect(admission).toMatchObject({filename:'original.bin',replacementFileId:7,replacementGeneration:null,parentId:2,requestKey:expect.stringMatching(/^\d{13}\./),expectedSha256:expect.stringMatching(/^[a-f0-9]{64}$/)});
     expect(state(q,id)).toMatchObject({name:'original.bin',replacement:true});
     expect(server.creates()).toBe(1);
@@ -138,6 +138,43 @@ describe('UploadQueue', () => {
     expect(state(q,pending.id)).toMatchObject({replacement:true,needsFile:true,state:'needs-file'})
     expect(server.calls.find(call=>call.url==='/uploads/session')!.data).not.toHaveProperty('replacementFileId')
   })
+
+  it('retains exact uncertain replacement across 429 and reload, cancels only the looked-up receipt',async()=>{
+    const server=fixture(),original=request.getMockImplementation()!;
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
+    let attempts=0,recover=false,exact:unknown,uploadId='';
+    const laterRefusal=deferred();
+    request.mockImplementation(async cfg=>{
+      if(cfg.url==='/uploads/limits')return {effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}
+      if(cfg.url==='/uploads/version-session'){
+        expect(cfg.timeout).toBe(900_000)
+        const stored=JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!)
+        expect(stored[0]).toMatchObject({creationUncertain:true,admissionPayload:cfg.data})
+        if(++attempts===1){exact=cfg.data;const admitted=await original(cfg) as TestSession;uploadId=admitted.uploadId;throw new ApiError('lost ACK','network')}
+        expect(cfg.data).toEqual(exact);laterRefusal.resolve();throw new ApiError('rate limited','rate-limit',429,'60')
+      }
+      if(cfg.url==='/uploads/version-session/recover'){expect(cfg.data).toEqual(exact);return recover?{found:true,uploadId,status:'pending'}:{found:false}}
+      return original(cfg)
+    })
+    const q=queue(window.localStorage);const id=q.enqueueReplacement(ssdFile('different.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2})
+    await laterRefusal.promise;q.cancel(id)
+    await vi.waitFor(()=>expect(state(q,id)).toMatchObject({state:'error',cancellationPending:true}))
+    expect(state(q,id).uploadId).toBeUndefined();expect(server.calls.some(call=>call.method==='DELETE')).toBe(false)
+    const saved=JSON.parse(window.localStorage.getItem('homecloud.uploads.v1.owner.42')!);expect(saved[0]).toMatchObject({creationUncertain:true,cancellationPending:true,admissionPayload:exact})
+    q.dispose();const restored=queue(window.localStorage);expect(state(restored,id)).toMatchObject({state:'error',cancellationPending:true});recover=true;restored.cancel(id)
+    await vi.waitFor(()=>expect(state(restored,id).state).toBe('cancelled'))
+    expect(server.calls.filter(call=>call.method==='DELETE').map(call=>call.url)).toEqual([`/uploads/session/${uploadId}`]);expect(server.creates()).toBe(1)
+    expect(window.localStorage.getItem('homecloud.uploads.v1.owner.42')).toBeNull()
+  });
+
+  it('does not send a replacement without durable pre-admission metadata',async()=>{
+    const server=fixture(),original=request.getMockImplementation()!;
+    vi.stubGlobal('crypto',{...crypto,randomUUID:()=> '12345678-4321-4000-8000-ccccdddd0001'});
+    request.mockImplementation(async cfg=>cfg.url==='/uploads/limits'?{effectiveMaxFileBytes:1000,maxChunkBytes:3,maxChunks:1000,storageMode:'legacy',ownerAdmissionReplay:true}:original(cfg));
+    const q=queue(null),id=q.enqueueReplacement(ssdFile('different.bin',3),{fileId:7,name:'original.bin',generation:null,parentId:2})
+    await vi.waitFor(()=>expect(state(q,id).state).toBe('error'));expect(server.creates()).toBe(0)
+    q.cancel(id);await vi.waitFor(()=>expect(state(q,id).state).toBe('cancelled'));expect(server.calls.some(call=>call.method==='DELETE')).toBe(false)
+  });
 
   async function heldFinalizer(guest: boolean, retryAfter?: string, code = 'SSD_FINALIZATION_BUSY', ttlMs?: number) {
     const server = fixture(), original = request.getMockImplementation()!

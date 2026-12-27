@@ -10,6 +10,7 @@ function versionError(error:unknown):string {
   if(error instanceof ApiError){
     if(error.code==='FILE_VERSION_LIMIT')return 'Лимит версий исчерпан. Удалите предыдущую версию или увеличьте лимит.'
     if(error.code==='FILE_VERSION_CHANGED')return 'Файл уже изменился. Обновите историю.'
+    if(error.code==='FILE_VERSION_REQUEST_ABORTED')return 'Проверка содержимого остановлена по времени. Повторите операцию.'
     if(error.code==='FILE_VERSION_BUSY')return 'С файлом выполняется операция. Дождитесь окончания.'
     if(error.code==='FILE_VERSION_INTEGRITY'||error.code==='FILE_VERSION_UNATTESTED')return 'Не удалось безопасно проверить содержимое. Файл не изменён.'
     if(error.status===404)return 'Файл или версия больше недоступны.'
@@ -27,7 +28,7 @@ export function FileVersionPanel({fileId,mode,queue,destinationPath,onChanged,on
   const [error,setError]=useState<string|null>(null)
   const [notice,setNotice]=useState<string|null>(null)
   const [source,setSource]=useState<File|null>(null)
-  const [confirm,setConfirm]=useState<{kind:'restore'|'delete';version:HistoricalVersion;requestId:string}|null>(null)
+  const [confirm,setConfirm]=useState<{kind:'restore'|'delete';version:HistoricalVersion;requestId:string;target:FileVersions}|null>(null)
   const [revision,setRevision]=useState(0)
   const owner=useRef(tokenStorage.getOwnerGeneration())
   const active=useRef(true)
@@ -42,11 +43,11 @@ export function FileVersionPanel({fileId,mode,queue,destinationPath,onChanged,on
   const blocked=working||loading||!history||history.busy
   const numericLimit=Number(limit)
   async function mutate(intent=confirm){
-    if(!history||!intent||busyRef.current)return
+    if(!intent||busyRef.current)return
     busyRef.current=true;setConfirm(intent);setWorking(true);setError(null);setNotice(null)
     try{
-      if(intent.kind==='restore')await restoreFileVersion(history,intent.version.id,intent.requestId,owner.current)
-      else{const result=await deleteFileVersion(history,intent.version.id,intent.requestId,owner.current);if(active.current)setNotice(result.cleanupPending?'Версия удалена. Место освободится после проверки и очистки.':'Версия удалена.')}
+      if(intent.kind==='restore')await restoreFileVersion(intent.target,intent.version.id,intent.requestId,owner.current)
+      else{const result=await deleteFileVersion(intent.target,intent.version.id,intent.requestId,owner.current);if(active.current)setNotice(result.cleanupPending?'Версия удалена. Место освободится после проверки и очистки.':'Версия удалена.')}
       if(active.current){setConfirm(null);setRevision(value=>value+1);onChanged()}
     }catch(cause){if(active.current)setError(versionError(cause))}
     finally{busyRef.current=false;if(active.current)setWorking(false)}
@@ -73,7 +74,7 @@ export function FileVersionPanel({fileId,mode,queue,destinationPath,onChanged,on
       <p className="muted version-hint">Лимит включает текущую версию и действует на ваш аккаунт. Все версии занимают место; автоматически не удаляются.</p>
       <ul className="version-history-list">
         <li className="version-history-row current"><span><strong>Текущая версия</strong><small>{formatBytes(history.size)}</small></span><Icon name="check" /></li>
-        {history.versions.map(version=><li className="version-history-row" key={version.id}><span><strong>{versionDate(version.createdAt)}</strong><small>{formatBytes(version.size)}{!version.verified?' · не проверена':''}</small></span><div className="version-history-actions"><button className="icon-button" type="button" title="Восстановить" aria-label={`Восстановить версию ${versionDate(version.createdAt)}`} disabled={blocked||!version.verified||!history.generation} onClick={()=>void mutate({kind:'restore',version,requestId:crypto.randomUUID()})}><Icon name="undo" /></button><button className="icon-button" type="button" title="Удалить" aria-label={`Удалить версию ${versionDate(version.createdAt)}`} disabled={blocked||!version.verified||!history.generation} onClick={()=>setConfirm({kind:'delete',version,requestId:crypto.randomUUID()})}><Icon name="trash" /></button></div></li>)}
+        {history.versions.map(version=><li className="version-history-row" key={version.id}><span><strong>{versionDate(version.createdAt)}</strong><small>{formatBytes(version.size)}{!version.verified?' · не проверена':''}</small></span><div className="version-history-actions"><button className="icon-button" type="button" title="Восстановить" aria-label={`Восстановить версию ${versionDate(version.createdAt)}`} disabled={blocked||!version.verified||!history.generation} onClick={()=>void mutate({kind:'restore',version,requestId:crypto.randomUUID(),target:history})}><Icon name="undo" /></button><button className="icon-button" type="button" title="Удалить" aria-label={`Удалить версию ${versionDate(version.createdAt)}`} disabled={blocked||!version.verified||!history.generation} onClick={()=>setConfirm({kind:'delete',version,requestId:crypto.randomUUID(),target:history})}><Icon name="trash" /></button></div></li>)}
       </ul>
       {history.versions.length===0?<p className="muted">Предыдущих версий пока нет.</p>:null}
       {confirm?<div className="version-confirmation"><p>{confirm.kind==='restore'?'Выбранная версия станет текущей. Нынешняя сохранится в истории; квота не изменится.':'Удалить эту предыдущую версию навсегда? Текущий файл останется.'}</p><div className="dialog-actions"><button className="button button--ghost" disabled={working} type="button" onClick={()=>setConfirm(null)}>Отмена</button><button className={`button ${confirm.kind==='delete'?'button--danger':'button--primary'}`} type="button" disabled={working} onClick={()=>void mutate()}>{working?'Проверяем…':confirm.kind==='restore'?'Восстановить':'Удалить навсегда'}</button></div></div>:null}

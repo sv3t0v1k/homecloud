@@ -1,5 +1,6 @@
+import { assertVersionRequestActive } from "../files/file-version-request";
 import { FILE_ACTIVITY_RECORDING, recordFileActivity } from "../activity/activity-store";
-import { FILE_VERSION_PUBLICATION, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
+import { FILE_VERSION_PUBLICATION, lookupReplacementAdmissionReceipt, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
@@ -401,6 +402,7 @@ export class UploadsService {
       }
 
       if(replacement?.actor) await requireVersionActor(manager,userId,replacement.actor);
+      assertVersionRequestActive(replacement?.signal);
       const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
       if (priorOwnerId !== undefined) {
         const prior = await manager.findOne(UploadSessionEntity, { where: { id: priorOwnerId, userId, origin: "owner", workspaceId: LEGACY_UPLOAD_WORKSPACE_ID } });
@@ -467,12 +469,14 @@ export class UploadsService {
         shareRootFolderId: access?.shareRootFolderId ?? null,
       });
 
+      assertVersionRequestActive(replacement?.signal);
       const saved = await manager.save(session);
       if (replacement && operation) await reserveFileReplacement(manager, {
         ...replacement,userId,sessionId:saved.id,requestId:operation.key.slice(14),
       });
       await access?.receipt?.(manager, saved);
       await recordOwnerAdmissionReceipt(manager, operation, saved.id);
+      assertVersionRequestActive(replacement?.signal);
       return saved;
     });
 
@@ -492,6 +496,12 @@ export class UploadsService {
     }
 
     return savedSession!;
+  }
+
+  /** Lookup-only exact owner receipt for a lost replacement admission ACK.
+   * Never creates an upload on a cancellation path, never hashes source bytes. */
+  async recoverVersionAdmission(actor:import("../auth/jwt.strategy").UserInfo, input:{filename:string;totalSize:number;chunkSize:number;parentId?:number;expectedSha256:string;requestKey:string;replacementFileId:number;replacementGeneration:string|null}) {
+    return this.withTransaction(manager=>lookupReplacementAdmissionReceipt(manager,actor,input));
   }
 
   private async isSsdSession(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<boolean> {
