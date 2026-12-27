@@ -40,7 +40,7 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
     await runner.query(`CREATE TABLE file_version_operations (
       id uuid PRIMARY KEY,
       "userId" integer NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-      "fileId" integer NOT NULL,
+      "fileId" integer,
       kind varchar(7) NOT NULL CHECK (kind IN ('replace','restore','delete')),
       "requestDigest" varchar(64) NOT NULL CHECK ("requestDigest" ~ '^[0-9a-f]{64}$'),
       "expectedGeneration" uuid NOT NULL,
@@ -51,7 +51,8 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
       "cancelRequested" boolean NOT NULL DEFAULT false,
       "createdAt" timestamptz NOT NULL DEFAULT now(),
       "updatedAt" timestamptz NOT NULL DEFAULT now(),
-      CONSTRAINT "FK_file_version_operation_owner" FOREIGN KEY ("fileId","userId") REFERENCES files(id,"userId") ON DELETE RESTRICT,
+      CONSTRAINT "FK_file_version_operation_owner" FOREIGN KEY ("fileId","userId") REFERENCES files(id,"userId") ON DELETE SET NULL ("fileId"),
+      CONSTRAINT "CHK_file_version_operation_target" CHECK (state<>'reserved' OR "fileId" IS NOT NULL),
       CONSTRAINT "CHK_file_version_operation_result" CHECK ((state='committed')=("resultGeneration" IS NOT NULL) AND (state<>'committed' OR NOT "cancelRequested")),
       CONSTRAINT "CHK_file_version_operation_source" CHECK ((kind<>'replace')=("sourceVersionId" IS NOT NULL)),
       CONSTRAINT "CHK_file_version_operation_session" CHECK (kind='replace' OR "sessionId" IS NULL)
@@ -64,6 +65,8 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
         IF OLD.state='reserved' AND NEW.state IN ('committed','cancelled')
           AND (to_jsonb(OLD)-ARRAY['state','resultGeneration','updatedAt']) IS NOT DISTINCT FROM
              (to_jsonb(NEW)-ARRAY['state','resultGeneration','updatedAt']) THEN RETURN NEW; END IF;
+        IF OLD.state IN ('committed','cancelled') AND OLD."fileId" IS NOT NULL AND NEW."fileId" IS NULL
+          AND (to_jsonb(OLD)-'fileId') IS NOT DISTINCT FROM (to_jsonb(NEW)-'fileId') THEN RETURN NEW; END IF;
         IF OLD.state IN ('committed','cancelled') AND OLD."sessionId" IS NOT NULL AND NEW."sessionId" IS NULL
           AND (to_jsonb(OLD)-'sessionId') IS NOT DISTINCT FROM (to_jsonb(NEW)-'sessionId') THEN RETURN NEW; END IF;
         RAISE EXCEPTION 'Immutable file version operation';
@@ -80,6 +83,11 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
       "storagePath" varchar(500) NOT NULL,
       size bigint NOT NULL CHECK (size BETWEEN 0 AND 9007199254740991),
       "quotaHeld" boolean NOT NULL,
+      "contentSha256" varchar(64) NOT NULL CHECK ("contentSha256" ~ '^[0-9a-f]{64}$'),
+      "artifactDevice" text,
+      "artifactInode" text,
+      CONSTRAINT "CHK_file_version_cleanup_identity" CHECK (("artifactDevice" IS NULL AND "artifactInode" IS NULL) OR
+        ("artifactDevice" IS NOT NULL AND "artifactInode" IS NOT NULL AND "artifactDevice" ~ '^(0|[1-9][0-9]*)$' AND "artifactInode" ~ '^(0|[1-9][0-9]*)$')),
       "createdAt" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "UQ_file_version_cleanup_placement" UNIQUE ("storageLocationId","relativeObjectKey"),
       CONSTRAINT "CHK_file_version_cleanup_key" CHECK (
@@ -88,6 +96,15 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
         AND left("storagePath",1)='/')
     )`);
     await runner.query(`CREATE INDEX "IDX_file_version_cleanup_order" ON file_version_cleanup("createdAt",id)`);
+    await runner.query(`CREATE FUNCTION guard_file_version_cleanup_update() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF OLD."artifactDevice" IS NULL AND OLD."artifactInode" IS NULL AND NEW."artifactDevice" IS NOT NULL AND NEW."artifactInode" IS NOT NULL
+          AND (to_jsonb(OLD)-ARRAY['artifactDevice','artifactInode']) IS NOT DISTINCT FROM (to_jsonb(NEW)-ARRAY['artifactDevice','artifactInode']) THEN RETURN NEW; END IF;
+        IF OLD."quotaHeld" AND NOT NEW."quotaHeld" AND (to_jsonb(OLD)-'quotaHeld') IS NOT DISTINCT FROM (to_jsonb(NEW)-'quotaHeld') THEN RETURN NEW; END IF;
+        IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NEW; END IF;
+        RAISE EXCEPTION 'Immutable file version cleanup';
+      END $$`);
+    await runner.query(`CREATE TRIGGER file_version_cleanup_immutable BEFORE UPDATE ON file_version_cleanup FOR EACH ROW EXECUTE FUNCTION guard_file_version_cleanup_update()`);
     // The logical object may change ownership between tables in one transaction.
     // All placement writers take the same key lock; a deferred check rejects a
     // committed alias, including a queued cleanup pointing at a live object.
@@ -128,7 +145,7 @@ export class CreateFileVersions1792833700000 implements MigrationInterface {
     await runner.query(`DROP TRIGGER file_version_placement_disjoint ON files`);
     await runner.query(`DROP TRIGGER file_version_placement_lock ON files`);
     await runner.query(`DROP TABLE file_version_cleanup, file_version_operations, file_versions`);
-    await runner.query(`DROP FUNCTION reject_file_version_update(), guard_file_version_operation_update(), lock_file_version_placement(), check_file_version_placement()`);
+    await runner.query(`DROP FUNCTION reject_file_version_update(), guard_file_version_operation_update(), guard_file_version_cleanup_update(), lock_file_version_placement(), check_file_version_placement()`);
     await runner.query(`ALTER TABLE files DROP CONSTRAINT "UQ_files_version_owner"`);
     await runner.query(`ALTER TABLE users DROP COLUMN "fileVersionLimit"`);
   }

@@ -1,5 +1,7 @@
+import { FileVersionsService } from "../files/file-versions.service";
 import {
   Controller,
+  Optional,
   Post,
   Delete,
   Get,
@@ -34,7 +36,7 @@ interface UploadedChunkFile {
 @Controller("uploads")
 @UseGuards(JwtGuard)
 export class UploadsController {
-  constructor(private uploadsService: UploadsService) {}
+  constructor(private uploadsService: UploadsService,@Optional() private readonly versions?:FileVersionsService) {}
 
   @Get("limits")
   getLimits(@NestRequest() req: ExpressRequest & { user: { userId: number } }) {
@@ -49,6 +51,14 @@ export class UploadsController {
   ) {
     const userId = req.user.userId;
     const args = [userId, dto.filename, dto.totalSize, dto.chunkSize, dto.parentId, dto.expectedSha256] as const;
+    if(dto.replacementFileId!==undefined || dto.replacementGeneration!==undefined) {
+      if(!this.versions || !dto.replacementFileId || dto.replacementGeneration===undefined || !dto.requestKey || !dto.expectedSha256) throw new BadRequestException("Invalid explicit file replacement");
+      const proof=await this.versions.prepareReplacement(userId,dto.replacementFileId,dto.replacementGeneration,dto.requestKey);
+      try {
+        const session=await this.uploadsService.createUploadSession(...args,undefined,dto.requestKey,{fileId:dto.replacementFileId,expectedGeneration:dto.replacementGeneration,currentProof:proof});
+        return this.uploadsService.toSessionMetadata(session);
+      } finally{proof?.close();}
+    }
     const session = dto.requestKey === undefined
       ? await this.uploadsService.createUploadSession(...args)
       : await this.uploadsService.createUploadSession(...args, undefined, dto.requestKey);

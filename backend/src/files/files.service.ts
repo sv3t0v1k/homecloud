@@ -1,8 +1,10 @@
 import { recordFileActivity } from "../activity/activity-store";
+import { FILE_VERSION_PUBLICATION, queueVersionedFilesForDeletion } from "./file-version-store";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "../uploads/owner-admission-replay";
 import { parseDatabaseSize } from "../common/database-size";
 import {
   Injectable,
+  Inject,
   Optional,
   NotFoundException,
   ForbiddenException,
@@ -40,6 +42,7 @@ export class FilesService {
     private usersService: UsersService,
     @Optional()
     private readonly fileCopyAdmission?: FileCopyAdmissionService,
+    @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication=false,
   ) {}
 
   private validateDisplayName(name: string): string {
@@ -780,9 +783,10 @@ export class FilesService {
         throw new NotFoundException("File not found");
       }
 
-      fileToDelete = file;
+      const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,[id]) : new Set<number>();
+      fileToDelete=queued.has(id)?null:file;
 
-      await this.usersService.decrementStorageUsed(
+      if (!queued.has(id)) await this.usersService.decrementStorageUsed(
         userId,
         file.size,
         queryRunner.manager,
@@ -792,7 +796,7 @@ export class FilesService {
       await queryRunner.commitTransaction();
 
       // Physical deletion AFTER successful commit — safe from rollback
-      if (fileToDelete.storagePath) {
+      if (fileToDelete?.storagePath) {
         try {
           await this.storageService.deleteFile(
             this.storageService.resolveFilePath(fileToDelete, true),
@@ -888,9 +892,10 @@ export class FilesService {
         throw new NotFoundException("Folder mirror not found");
       }
 
-      physicalFilesToDelete = descendantFiles;
+      const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,descendantFiles.map(f=>f.id)) : new Set<number>();
+      physicalFilesToDelete = descendantFiles.filter(f=>!queued.has(f.id));
       const allFileRecords = [...descendantFiles, ...folderMirrorFiles];
-      const totalSize = this.sumFileSizes(descendantFiles);
+      const totalSize = this.sumFileSizes(physicalFilesToDelete);
 
       // Atomic quota decrement (inside transaction)
       await this.usersService.decrementStorageUsed(
@@ -1019,8 +1024,10 @@ export class FilesService {
       for (const file of [...directlyTrashedFiles, ...folderFiles]) {
         ordinaryFiles.set(file.id, file);
       }
-      physicalFilesToDelete = [...ordinaryFiles.values()];
-      const allFileRecords = [...physicalFilesToDelete, ...folderMirrors];
+      const allOrdinaryFiles=[...ordinaryFiles.values()];
+      const queued=this.versionPublication ? await queueVersionedFilesForDeletion(queryRunner.manager,userId,allOrdinaryFiles.map(f=>f.id)) : new Set<number>();
+      physicalFilesToDelete = allOrdinaryFiles.filter(f=>!queued.has(f.id));
+      const allFileRecords = [...allOrdinaryFiles, ...folderMirrors];
       const totalSize = this.sumFileSizes(physicalFilesToDelete);
 
       // Atomic quota decrement (inside transaction)

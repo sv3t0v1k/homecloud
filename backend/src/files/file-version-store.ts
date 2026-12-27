@@ -1,3 +1,4 @@
+import type { VerifiedVersionProof } from "./file-version-proof";
 import { createHash, randomUUID } from "node:crypto";
 import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
 import type { EntityManager } from "typeorm";
@@ -6,17 +7,17 @@ import { canAddStorageBytes, readStorageCommitments } from "../storage/storage-a
 import { LEGACY_STORAGE_ID, validateObjectKey } from "../storage/storage-placement";
 import { assertVisibleAncestors } from "./file-visibility";
 
-export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null }
+export interface ReplacementAdmission { fileId: number; expectedGeneration: string | null; currentProof?: VerifiedVersionProof }
 export const FILE_VERSION_PUBLICATION = Symbol("FILE_VERSION_PUBLICATION");
 
-interface VersionRequest {
+export interface VersionRequest {
   requestId: string;
   userId: number;
   fileId: number;
   expectedGeneration: string | null;
 }
-interface ReplacementRequest extends VersionRequest { sessionId: number }
-interface RestoreRequest extends VersionRequest { versionId: string }
+interface ReplacementRequest extends VersionRequest { sessionId: number; currentProof?: VerifiedVersionProof }
+export interface RestoreRequest extends VersionRequest { versionId: string }
 interface OperationReceipt { id: string; state: "reserved" | "committed" | "cancelled"; resultGeneration: string | null }
 interface ManagedFile {
   id: number;
@@ -27,6 +28,9 @@ interface ManagedFile {
   relativeObjectKey: string;
   storagePath: string;
   contentGeneration: string | null;
+  size: string;
+  contentSha256: string | null;
+  contentSize: string | null;
 }
 interface HistoricalRow {
   storageLocationId: string;
@@ -42,13 +46,7 @@ interface HistoricalRow {
  * the exact object through a pinned, no-follow storage lease retained until
  * transaction resolution. Never construct this proof from request or old checksum.
  * No routes are registered until the secure filesystem/SSD lifecycle integration. */
-interface VerifiedHistoricalPlacement {
-  storageLocationId: string;
-  relativeObjectKey: string;
-  storagePath: string;
-  size: bigint;
-  sha256: string;
-}
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sha256 = /^[a-f0-9]{64}$/;
 function conflict(code: string, message: string): never { throw new ConflictException({ code, message }); }
@@ -65,7 +63,7 @@ function digest(request: VersionRequest, kind: string, target: string | number):
 async function lockTarget(manager: EntityManager, request: VersionRequest): Promise<{ file: ManagedFile; limit: number }> {
   const [owner] = await manager.query(`SELECT "fileVersionLimit" FROM users WHERE id=$1 AND "isActive" FOR UPDATE`,[request.userId]);
   if (!owner) throw new NotFoundException("File not found");
-  const [file]: ManagedFile[] = await manager.query(`SELECT id,"parentId",name,"uploadId","storageLocationId","relativeObjectKey","storagePath","contentGeneration" FROM files
+  const [file]: ManagedFile[] = await manager.query(`SELECT id,"parentId",name,"uploadId","storageLocationId","relativeObjectKey","storagePath","contentGeneration",size,"contentSha256","contentSize" FROM files
     WHERE id=$1 AND "userId"=$2 AND NOT "isDeleted" AND NOT "isFolder" FOR UPDATE`,[request.fileId,request.userId]);
   if (!file || file.storageLocationId!==LEGACY_STORAGE_ID) throw new NotFoundException("File not found");
   await assertVisibleAncestors(manager,request.userId,file.parentId);
@@ -92,6 +90,25 @@ async function generation(manager: EntityManager,file: ManagedFile): Promise<str
   if (!row?.contentGeneration) conflict("FILE_VERSION_CHANGED","File content changed; reopen its history");
   return row.contentGeneration;
 }
+function hasAttestation(file:ManagedFile):boolean {
+  return file.contentGeneration!==null && sha256.test(file.contentSha256 ?? "") && file.contentSize===file.size;
+}
+async function attestCurrentBeforeRetention(manager:EntityManager,file:ManagedFile,proof?:VerifiedVersionProof):Promise<string> {
+  if(proof) {
+    if(proof.storageLocationId!==file.storageLocationId || proof.relativeObjectKey!==file.relativeObjectKey || proof.storagePath!==file.storagePath ||
+      proof.size!==BigInt(file.size) || !sha256.test(proof.sha256) || (hasAttestation(file) && proof.sha256!==file.contentSha256))
+      conflict("FILE_VERSION_INTEGRITY","Current file integrity could not be verified");
+    proof.assertCurrent();
+  }
+  if(!hasAttestation(file) && !proof) conflict("FILE_VERSION_UNATTESTED","Current file must be verified before retaining a version");
+  const expected=await generation(manager,file);
+  if(!hasAttestation(file)) {
+    const [row]=await manager.query(`WITH changed AS (UPDATE files SET "contentSha256"=$2,"contentSize"=size,"previewBinding"=NULL WHERE id=$1 AND "contentGeneration"=$3 RETURNING "contentGeneration") SELECT * FROM changed`,[file.id,proof!.sha256,expected]);
+    if(row?.contentGeneration!==expected) conflict("FILE_VERSION_CHANGED","File content changed; reopen its history");
+  }
+  return expected;
+}
+
 /** Admission primitive called only inside the transaction that creates the owner
  * ordinary upload session and reserves its entire byte size. Never reserve a foreign session,
  * and never evict history implicitly. Lifecycle hooks must be wired before use. */
@@ -111,13 +128,13 @@ export async function reserveFileReplacement(manager: EntityManager, request: Re
   if (BigInt(history.count)>=BigInt(limit-1)) conflict("FILE_VERSION_LIMIT","File version limit reached; remove a previous version first");
   // The pending upload already reserves full bytes. No discount for current/history.
   if (!canAddStorageBytes(await readStorageCommitments(manager,request.userId),0n)) conflict("FILE_VERSION_QUOTA","Not enough quota for the new version");
-  const expected=await generation(manager,file);
+  const expected=await attestCurrentBeforeRetention(manager,file,request.currentProof);
   await manager.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration","sessionId") VALUES($1,$2,$3,'replace',$4,$5,$6)`,[request.requestId,request.userId,file.id,inputDigest,expected,request.sessionId]);
   return {id:request.requestId,state:"reserved",resultGeneration:null};
 }
 /** Closed metadata switch, exercising the real preview trigger. SSD assignment
  * guard changes and physical proof/cleanup are prerequisites to exposing this. */
-export async function restoreHistoricalPlacement(manager: EntityManager, request: RestoreRequest, proof: VerifiedHistoricalPlacement): Promise<{ id: string; generation: string }> {
+export async function restoreHistoricalPlacement(manager: EntityManager, request: RestoreRequest, proof: VerifiedVersionProof,currentProof?:VerifiedVersionProof): Promise<{ id: string; generation: string }> {
   validRequest(manager,request);
   if (!uuid.test(request.versionId)) throw new BadRequestException("Invalid historical version");
   const {file}=await lockTarget(manager,request);
@@ -131,14 +148,16 @@ export async function restoreHistoricalPlacement(manager: EntityManager, request
   const [historical]:HistoricalRow[]=await manager.query(`SELECT "storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentSha256","contentSize" FROM file_versions WHERE id=$1 AND "fileId"=$2 FOR UPDATE`,[request.versionId,file.id]);
   if (!historical || historical.storageLocationId!==LEGACY_STORAGE_ID) throw new NotFoundException("File version not found");
   validateObjectKey(historical.relativeObjectKey);
-  if (historical.storageLocationId!==proof.storageLocationId || historical.relativeObjectKey!==proof.relativeObjectKey || historical.storagePath!==proof.storagePath ||
+  if (!hasAttestation(file) || !sha256.test(historical.contentSha256 ?? "") || historical.contentSize!==historical.size ||
+    historical.storageLocationId!==proof.storageLocationId || historical.relativeObjectKey!==proof.relativeObjectKey || historical.storagePath!==proof.storagePath ||
     BigInt(historical.size)!==proof.size || !sha256.test(proof.sha256) ||
-    (historical.contentSha256!==null && (historical.contentSha256!==proof.sha256 || historical.contentSize!==historical.size)))
+    historical.contentSha256!==proof.sha256)
     conflict("FILE_VERSION_INTEGRITY","Historical file integrity could not be verified");
+  proof.assertCurrent();
   const [alias] = await manager.query(`SELECT EXISTS(SELECT 1 FROM files WHERE "storageLocationId"=$1 AND "relativeObjectKey"=$2) OR
     EXISTS(SELECT 1 FROM file_version_cleanup WHERE "storageLocationId"=$1 AND "relativeObjectKey"=$2) AS found`,[historical.storageLocationId,historical.relativeObjectKey]);
   if(alias.found) conflict("FILE_VERSION_INTEGRITY","Historical file placement is unavailable");
-  const expected=await generation(manager,file);
+  const expected=await attestCurrentBeforeRetention(manager,file,currentProof);
   await manager.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration","sourceVersionId") VALUES($1,$2,$3,'restore',$4,$5,$6)`,[request.requestId,request.userId,file.id,inputDigest,expected,request.versionId]);
   await manager.query(`INSERT INTO file_versions(id,"fileId","storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize")
     SELECT $1,id,"storageLocationId","relativeObjectKey","storagePath",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize" FROM files WHERE id=$2`,[randomUUID(),file.id]);
@@ -176,7 +195,7 @@ export async function lockedReplacementTarget(manager: EntityManager, session: {
   if (intent.userId!==session.userId || intent.kind!=="replace" || intent.state!=="reserved" || intent.cancelRequested || session.origin!=="owner")
     conflict("FILE_VERSION_CONFLICT","Replacement upload is no longer available");
   const {file}=await lockTarget(manager,{requestId:intent.id,userId:session.userId,fileId:intent.fileId,expectedGeneration:intent.expectedGeneration});
-  if (file.contentGeneration!==intent.expectedGeneration || file.name!==session.filename || file.parentId!==session.parentId)
+  if (!hasAttestation(file) || file.contentGeneration!==intent.expectedGeneration || file.name!==session.filename || file.parentId!==session.parentId)
     conflict("FILE_VERSION_CHANGED","File content changed; reopen its history");
   const [pending]=await manager.query(`SELECT EXISTS(SELECT 1 FROM ssd_finalization_operations WHERE "cleanupState"='pending' AND ("fileId"=$1 OR "uploadId"=$2)) AS busy`,[file.id,file.uploadId]);
   if(pending.busy) conflict("FILE_VERSION_BUSY","Previous file publication cleanup is pending");
@@ -196,4 +215,68 @@ export async function publishVerifiedReplacement(manager: EntityManager,target: 
     throw new Error("Missing verified file version publication");
   await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[target.operationId,file.contentGeneration]);
   return file;
+}
+
+/** Permanently discard an explicitly selected historical version. Logical
+ * removal and cleanup intent are atomic; quota stays charged until verified
+ * native unlink+fsync completes. The request never names a physical path. */
+export async function enqueueHistoricalDeletion(manager:EntityManager,request:RestoreRequest):Promise<{id:string;cleanupId:string|null}> {
+  validRequest(manager,request);
+  if(!uuid.test(request.versionId)) throw new BadRequestException("Invalid historical version");
+  const {file}=await lockTarget(manager,request);
+  const inputDigest=digest(request,"delete",request.versionId);
+  const prior=await priorReceipt(manager,request,"delete",inputDigest);
+  if(prior) {
+    if(prior.state!=="committed") conflict("FILE_VERSION_BUSY","File version operation is in progress");
+    return {id:prior.id,cleanupId:prior.id};
+  }
+  await guardTargetMutation(manager,request,file);
+  const [version]=await manager.query(`SELECT id,size,"contentSha256","contentSize" FROM file_versions WHERE id=$1 AND "fileId"=$2 FOR UPDATE`,[request.versionId,file.id]);
+  if(!version) throw new NotFoundException("File version not found");
+  if(!hasAttestation(file) || !sha256.test(version.contentSha256 ?? "") || version.contentSize!==version.size)
+    conflict("FILE_VERSION_INTEGRITY","Historical file identity is unverified");
+  await manager.query(`INSERT INTO file_version_operations(id,"userId","fileId",kind,"requestDigest","expectedGeneration","sourceVersionId") VALUES($1,$2,$3,'delete',$4,$5,$6)`,[request.requestId,request.userId,file.id,inputDigest,file.contentGeneration,request.versionId]);
+  const cleanupId=request.requestId;
+  await manager.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld","contentSha256")
+    SELECT $1,$2,"storageLocationId","relativeObjectKey","storagePath",size,true,"contentSha256" FROM file_versions WHERE id=$3 AND "fileId"=$4`,[cleanupId,request.userId,request.versionId,file.id]);
+  await manager.query(`DELETE FROM file_versions WHERE id=$1 AND "fileId"=$2`,[request.versionId,file.id]);
+  await manager.query(`UPDATE file_version_operations SET state='committed',"resultGeneration"=$2,"updatedAt"=now() WHERE id=$1`,[request.requestId,file.contentGeneration]);
+  return {id:request.requestId,cleanupId};
+}
+
+/** Permanent file/folder/trash/account purge. Called inside existing owner
+ * locked transaction, before deleting logical rows. Returned IDs must be
+ * excluded from legacy immediate unlink and immediate quota decrement. */
+export async function queueVersionedFilesForDeletion(manager:EntityManager,userId:number,fileIds:number[],quotaHeld=true):Promise<Set<number>> {
+  if(!manager.queryRunner?.isTransactionActive) throw new Error("Version purge requires transaction");
+  if(!fileIds.length) return new Set();
+  const targets: {id:number;size:string;contentSha256:string|null;contentSize:string|null;contentGeneration:string|null}[]=await manager.query(`SELECT f.id,f.size,f."contentSha256",f."contentSize",f."contentGeneration" FROM files f
+    WHERE f.id=ANY($1::integer[]) AND f."userId"=$2 AND NOT f."isFolder" AND
+      (EXISTS(SELECT 1 FROM file_versions h WHERE h."fileId"=f.id) OR EXISTS(SELECT 1 FROM file_version_operations v WHERE v."fileId"=f.id)) FOR UPDATE`,[fileIds,userId]);
+  if(!targets.length) return new Set();
+  const ids=targets.map(f=>f.id);
+  const [busy]=await manager.query(`SELECT EXISTS(SELECT 1 FROM file_version_operations WHERE "fileId"=ANY($1::integer[]) AND state='reserved') OR
+      EXISTS(SELECT 1 FROM ssd_finalization_operations WHERE "fileId"=ANY($1::integer[]) AND "cleanupState"='pending') AS busy`,[ids]);
+  if(busy.busy) conflict("FILE_VERSION_BUSY","File version operation is already in progress");
+  const [unknown]=await manager.query(`SELECT EXISTS(SELECT 1 FROM file_versions WHERE "fileId"=ANY($1::integer[]) AND ("contentSha256" IS NULL OR "contentSize" IS DISTINCT FROM size)) AS unknown`,[ids]);
+  if(unknown.unknown || targets.some(f=>!f.contentGeneration || !sha256.test(f.contentSha256??"") || f.contentSize!==f.size))
+    conflict("FILE_VERSION_INTEGRITY","File version identity is unverified");
+  await manager.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld","contentSha256")
+    SELECT gen_random_uuid(),$2::int,"storageLocationId","relativeObjectKey","storagePath",size,$3::boolean,"contentSha256" FROM files WHERE id=ANY($1::integer[])
+    UNION ALL SELECT gen_random_uuid(),$2::int,"storageLocationId","relativeObjectKey","storagePath",size,$3::boolean,"contentSha256" FROM file_versions WHERE "fileId"=ANY($1::integer[])`,[ids,userId,quotaHeld]);
+  await manager.query(`DELETE FROM file_versions WHERE "fileId"=ANY($1::integer[])`,[ids]);
+  await manager.query(`DELETE FROM file_version_operations v WHERE v."fileId"=ANY($1::integer[]) AND v.state IN ('committed','cancelled')
+    AND NOT EXISTS(SELECT 1 FROM ssd_finalization_operations j WHERE j."sessionId"=v."sessionId")`,[ids]);
+  return new Set(ids);
+}
+
+/** Replay needs no physical read once the exact original request committed. */
+export async function committedRestoreReceipt(manager:EntityManager,request:RestoreRequest):Promise<{id:string;generation:string}|undefined> {
+  validRequest(manager,request);
+  if(!uuid.test(request.versionId)) throw new BadRequestException("Invalid historical version");
+  await lockTarget(manager,request);
+  const prior=await priorReceipt(manager,request,"restore",digest(request,"restore",request.versionId));
+  if(!prior) return undefined;
+  if(prior.state!=="committed" || !prior.resultGeneration) conflict("FILE_VERSION_BUSY","File version operation is in progress");
+  return {id:prior.id,generation:prior.resultGeneration};
 }

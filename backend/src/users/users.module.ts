@@ -1,3 +1,4 @@
+import { FILE_VERSION_PUBLICATION } from "../files/file-version-store";
 import { Module } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { UserEntity } from "../entities/user.entity";
@@ -18,6 +19,7 @@ import { UserDeletionEntity } from "../entities/user-deletion.entity";
     StorageModule,
   ],
   providers: [
+    { provide: FILE_VERSION_PUBLICATION, useValue: true },
     UsersService,
     AdminUsersReadService,
     AdminUsersWriteService,

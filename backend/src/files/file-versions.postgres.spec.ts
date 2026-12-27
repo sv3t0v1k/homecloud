@@ -1,5 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
+import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import { acquireVersionProof } from "./file-version-proof";
+import { FileVersionCleanupService } from "./file-version-cleanup.service";
+import type { StorageService } from "../storage/storage.service";
+import { enqueueHistoricalDeletion, lockedReplacementTarget, publishVerifiedReplacement, queueVersionedFilesForDeletion, reserveFileReplacement, restoreHistoricalPlacement } from "./file-version-store";
 import { PostgresSsdFinalizationStore } from "../uploads/ssd-finalization-store";
 import { LEGACY_UPLOAD_WORKSPACE_ID, SSD_UPLOAD_WORKSPACE_ID } from "../entities/upload-workspace.entity";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
@@ -30,7 +34,7 @@ postgres("File version persistence boundaries", () => {
     db = await new DataSource({ type: "postgres", url, schema, migrations, extra: { options: `-c search_path=${schema}` } }).initialize();
     await db.runMigrations();
     await db.query(`INSERT INTO users (id,email,password,"storageQuota","storageUsed") VALUES (1,'versions@example.test','hash',1000,12)`);
-    await db.query(`INSERT INTO files(id,name,"userId","storagePath","storageLocationId","relativeObjectKey",size,"contentGeneration") VALUES (1,'current.bin',1,$1,$2,'1/current',12,$3)`, [path.join(root,"1/current"),LEGACY_STORAGE_ID,randomUUID()]);
+    await db.query(`INSERT INTO files(id,name,"userId","storagePath","storageLocationId","relativeObjectKey",size,"contentGeneration","contentSha256","contentSize") VALUES (1,'current.bin',1,$1,$2,'1/current',12,$3,$4,12)`, [path.join(root,"1/current"),LEGACY_STORAGE_ID,randomUUID(),"e".repeat(64)]);
   },30000);
   afterEach(async () => {
     if (db?.isInitialized) await db.destroy();
@@ -84,16 +88,16 @@ postgres("File version persistence boundaries", () => {
   });
   it("retains cleanup identity independently of file/account deletion", async () => {
     const id = randomUUID();
-    await db.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld") VALUES($1,1,$2,'1/deleted',$3,5,true)`,[id,LEGACY_STORAGE_ID,path.join(root,"1/deleted")]);
+    await db.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld","contentSha256") VALUES($1,1,$2,'1/deleted',$3,5,true,repeat('a',64))`,[id,LEGACY_STORAGE_ID,path.join(root,"1/deleted")]);
     await db.query(`DELETE FROM users WHERE id=1`);
     expect(await db.query(`SELECT id,"userId",size,"quotaHeld" FROM file_version_cleanup`)).toEqual([{id,userId:1,size:"5",quotaHeld:true}]);
   });
   it("rejects one physical placement referenced as both current and history or queued for deletion", async () => {
     await expect(history("1/current",12)).rejects.toThrow("File version placement alias");
     const id=await history("1/retained");
-    await expect(db.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld") VALUES($1,1,$2,'1/retained',$3,5,true)`,[randomUUID(),LEGACY_STORAGE_ID,path.join(root,"1/retained")])).rejects.toThrow("File version placement alias");
+    await expect(db.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld","contentSha256") VALUES($1,1,$2,'1/retained',$3,5,true,repeat('a',64))`,[randomUUID(),LEGACY_STORAGE_ID,path.join(root,"1/retained")])).rejects.toThrow("File version placement alias");
     await db.transaction(async manager => {
-      await manager.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld") VALUES($1,1,$2,'1/retained',$3,5,true)`,[randomUUID(),LEGACY_STORAGE_ID,path.join(root,"1/retained")]);
+      await manager.query(`INSERT INTO file_version_cleanup(id,"userId","storageLocationId","relativeObjectKey","storagePath",size,"quotaHeld","contentSha256") VALUES($1,1,$2,'1/retained',$3,5,true,repeat('a',64))`,[randomUUID(),LEGACY_STORAGE_ID,path.join(root,"1/retained")]);
       await manager.query(`DELETE FROM file_versions WHERE id=$1`,[id]);
     });
     expect(await db.query(`SELECT "relativeObjectKey" FROM file_version_cleanup`)).toEqual([{relativeObjectKey:"1/retained"}]);
@@ -133,7 +137,7 @@ postgres("File version persistence boundaries", () => {
     const source=await history("1/older",5,digest,5);
     await db.query(`UPDATE users SET "storageUsed"=17,"fileVersionLimit"=2 WHERE id=1`);
     const input={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:before.contentGeneration,versionId:source};
-    const proof={storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:"1/older",storagePath:path.join(root,"1/older"),size:5n,sha256:digest};
+    const proof={storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:"1/older",storagePath:path.join(root,"1/older"),size:5n,sha256:digest,assertCurrent:()=>undefined};
     await expect(db.transaction(manager=>restoreHistoricalPlacement(manager,input,{...proof,sha256:oldDigest}))).rejects.toMatchObject({response:{code:"FILE_VERSION_INTEGRITY"}});
     const result=await db.transaction(manager=>restoreHistoricalPlacement(manager,input,proof));
     expect(result.generation).not.toBe(before.contentGeneration);
@@ -182,7 +186,7 @@ postgres("File version persistence boundaries", () => {
     expect(await db.query(`SELECT state,"cleanupState","fileId" FROM ssd_finalization_operations ORDER BY "createdAt"`)).toEqual([{state:"committed",cleanupState:"cleaned",fileId:1},{state:"committed",cleanupState:"cleaned",fileId:1}]);
     // Restoring an old journal-owned SSD placement cannot resurrect that receipt.
     const [old]=await db.query(`SELECT id FROM file_versions WHERE "relativeObjectKey"=$1`,[first.binding.relativeObjectKey]);
-    const restored=await db.transaction(manager=>restoreHistoricalPlacement(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:second.result.contentGeneration!,versionId:old.id},{storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:first.binding.relativeObjectKey,storagePath:first.binding.storagePath,size:8n,sha256:"a".repeat(64)}));
+    const restored=await db.transaction(manager=>restoreHistoricalPlacement(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:second.result.contentGeneration!,versionId:old.id},{storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:first.binding.relativeObjectKey,storagePath:first.binding.storagePath,size:8n,sha256:"a".repeat(64),assertCurrent:()=>undefined}));
     expect(restored.generation).not.toBe(first.result.contentGeneration);
     expect(await db.query(`SELECT id,name,size,"contentSha256","contentGeneration","uploadId" FROM files`)).toEqual([{id:1,name:"current.bin",size:"8",contentSha256:"a".repeat(64),contentGeneration:restored.generation,uploadId:null}]);
     expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"29"}]);
@@ -251,6 +255,52 @@ postgres("File version persistence boundaries", () => {
     expect(await db.query(`SELECT id,size,"contentGeneration" FROM files`)).toEqual([{id:1,size:"12",contentGeneration:current.contentGeneration}]);
     expect(await db.query(`SELECT * FROM file_versions`)).toEqual([]);
     expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"12"}]);
+  });
+
+  it("attests old legacy content with null generation/hash before admitting replacement", async () => {
+    await db.query(`UPDATE files SET "contentGeneration"=NULL,"contentSha256"=NULL,"contentSize"=NULL WHERE id=1`);
+    fs.mkdirSync(path.join(root,"1"));const payload=Buffer.from("twelve bytes");fs.writeFileSync(path.join(root,"1/current"),payload);
+    const uploadId=randomUUID();
+    const [session]=await db.query(`INSERT INTO upload_sessions("uploadId",filename,"totalSize","chunkSize","totalChunks","tempPath","workspaceId",status,"userId","expectedSha256") VALUES($1,'current.bin',8,8,1,$2,$3,'pending',1,$4) RETURNING id`,[uploadId,path.join(root,".tmp",uploadId),LEGACY_UPLOAD_WORKSPACE_ID,"b".repeat(64)]);
+    const request={requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:null,sessionId:session.id};
+    await expect(db.transaction(manager=>reserveFileReplacement(manager,request))).rejects.toMatchObject({response:{code:"FILE_VERSION_UNATTESTED"}});
+    const storage={resolveFilePath:(value:{storagePath?:string|null})=>value.storagePath!,openReadOnlyFileSecure:(value:string)=>fs.openSync(value,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)};
+    const proof=await acquireVersionProof(storage,{storageLocationId:LEGACY_STORAGE_ID,relativeObjectKey:"1/current",storagePath:path.join(root,"1/current"),size:"12"});
+    try{await db.transaction(manager=>reserveFileReplacement(manager,{...request,currentProof:proof}));}finally{proof.close();}
+    expect(await db.query(`SELECT "contentGeneration","contentSha256","contentSize" FROM files WHERE id=1`)).toEqual([{contentGeneration:expect.stringMatching(/^[0-9a-f-]{36}$/),contentSha256:createHash("sha256").update(payload).digest("hex"),contentSize:"12"}]);
+  });
+  it("does not release quota until exact historical object is durably removed, then retries once", async () => {
+    fs.mkdirSync(path.join(root,"1"));const payload=Buffer.from("older");const key="1/old";const object=path.join(root,key);fs.writeFileSync(object,payload);
+    const digest=createHash("sha256").update(payload).digest("hex"),version=await history(key,5,digest,5);
+    await db.query(`UPDATE users SET "storageUsed"=17 WHERE id=1`);
+    const [current]=await db.query(`SELECT "contentGeneration" FROM files WHERE id=1`);
+    const result=await db.transaction(manager=>enqueueHistoricalDeletion(manager,{requestId:randomUUID(),userId:1,fileId:1,expectedGeneration:current.contentGeneration,versionId:version}));
+    expect(result.cleanupId).not.toBeNull();
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"17"}]);
+    fs.writeFileSync(object,"wrong");
+    const storage={resolveFilePath:(value:{storagePath?:string|null})=>value.storagePath!,openReadOnlyFileSecure:(value:string)=>fs.openSync(value,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),
+      removeVersionOwned:async (value:{storagePath:string},fd:number)=>{expect(fs.fstatSync(fd).ino).toBe(fs.statSync(value.storagePath).ino);fs.unlinkSync(value.storagePath);},
+      confirmCopyDestinationAbsent:(value:string)=>{if(fs.existsSync(value))throw new Error("exists");}} as unknown as StorageService;
+    const worker=new FileVersionCleanupService(db,storage);
+    await expect(worker.cleanup(result.cleanupId!)).rejects.toThrow();
+    expect(fs.readFileSync(object,"utf8")).toBe("wrong");
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"17"}]);
+    fs.writeFileSync(object,payload);
+    expect(await worker.cleanup(result.cleanupId!)).toBe(true);
+    expect(fs.existsSync(object)).toBe(false);
+    expect(await worker.cleanup(result.cleanupId!)).toBe(true);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"12"}]);
+    expect(await db.query(`SELECT * FROM file_version_cleanup`)).toEqual([]);
+  });
+  it("queues all retained placements when deleting a versioned logical file",async()=>{
+    await history("1/older",5,"a".repeat(64),5);
+    await db.query(`UPDATE users SET "storageUsed"=17 WHERE id=1`);
+    await db.transaction(async manager=>{
+      const queued=await queueVersionedFilesForDeletion(manager,1,[1]);expect([...queued]).toEqual([1]);
+      await manager.query(`DELETE FROM files WHERE id=1`);
+    });
+    expect(await db.query(`SELECT "relativeObjectKey",size,"quotaHeld" FROM file_version_cleanup ORDER BY size`)).toEqual([{relativeObjectKey:"1/older",size:"5",quotaHeld:true},{relativeObjectKey:"1/current",size:"12",quotaHeld:true}]);
+    expect(await db.query(`SELECT "storageUsed" FROM users WHERE id=1`)).toEqual([{storageUsed:"17"}]);
   });
 
 });

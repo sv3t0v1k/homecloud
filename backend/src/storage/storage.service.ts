@@ -715,6 +715,18 @@ export class StorageService implements OnModuleDestroy {
     );
   }
 
+  /** Only version cleanup calls this with its verified, journaled descriptor.
+   * Native removal compares its inode atomically against the confined name. */
+  async removeVersionOwned(placement: FilePlacement, fd:number): Promise<void> {
+    const boundary=this.secureReadBoundary;
+    if(!boundary) throw new ServiceUnavailableException("Secure version cleanup requires Linux");
+    this.registry.mounts.assertAccess(LEGACY_STORAGE_ID,true);
+    const target=this.resolveFilePath(placement);
+    boundary.removeOwned(target,fd);
+    await boundary.syncDirectory(path.dirname(target));
+    this.registry.mounts.assertAccess(LEGACY_STORAGE_ID,true);
+  }
+
   async deleteFile(filePath: string): Promise<void> {
     this.registry.assertLegacyAccess(true);
     const safePath = this.ensureWithinStorageRoot(filePath);

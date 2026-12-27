@@ -1,6 +1,9 @@
+import { FILE_VERSION_PUBLICATION, queueVersionedFilesForDeletion } from "../files/file-version-store";
 import {
   ConflictException,
   Injectable,
+  Optional,
+  Inject,
   Logger,
   NotFoundException,
   OnModuleDestroy,
@@ -41,6 +44,7 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly database: DataSource,
     private readonly storage: StorageService,
+    @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication=false,
   ) {
     this.workspaceResolver = new UploadWorkspaceResolver(storage);
   }
@@ -182,8 +186,15 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
 
         // Resolve every physical destination before deleting its metadata.
         // The journal is committed atomically with the account tombstone.
+        const queued=this.versionPublication ? await queueVersionedFilesForDeletion(manager,id,files.map(f=>f.id),false) : new Set<number>();
+        if(this.versionPublication) {
+          // Existing SSD recovery-record guard above remains intact. Legacy
+          // terminal receipts may be removed; queued physical objects survive.
+          await manager.query(`UPDATE file_version_cleanup SET "quotaHeld"=false WHERE "userId"=$1`,[id]);
+          await manager.query(`DELETE FROM file_version_operations WHERE "userId"=$1 AND state IN ('committed','cancelled')`,[id]);
+        }
         const payload: UserDeletionCleanupPayload = {
-          files: files.flatMap((file) => file.storagePath
+          files: files.flatMap((file) => !queued.has(file.id) && file.storagePath
             ? [{ path: this.storage.resolveFilePath(file, true) }]
             : []),
           uploads: sessions.map((session) => ({

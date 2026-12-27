@@ -166,7 +166,7 @@ export class EnableSsdVersionPublication1792833710000 implements MigrationInterf
     // frozen request/old generation, old immutable history and verified journal
     // must all agree. Every unexplained placement remains rejected.
     await runner.query(`CREATE FUNCTION exact_version_old_placement(old_file files) RETURNS boolean LANGUAGE sql STABLE AS $$
-      SELECT EXISTS(SELECT 1 FROM file_versions v WHERE v."fileId"=old_file.id
+      SELECT old_file."contentGeneration" IS NOT NULL AND old_file."contentSha256" ~ '^[0-9a-f]{64}$' AND old_file."contentSize"=old_file.size AND EXISTS(SELECT 1 FROM file_versions v WHERE v."fileId"=old_file.id
         AND (v."storageLocationId",v."relativeObjectKey",v."storagePath",v.size,v."mimeType",v.checksum,v."contentGeneration",v."contentSha256",v."contentSize")
         IS NOT DISTINCT FROM (old_file."storageLocationId",old_file."relativeObjectKey",old_file."storagePath",old_file.size,old_file."mimeType",old_file.checksum,old_file."contentGeneration",old_file."contentSha256",old_file."contentSize")) $$`);
     await runner.query(`CREATE FUNCTION exact_version_same_target(old_file files,new_file files) RETURNS boolean LANGUAGE sql STABLE AS $$
@@ -216,8 +216,15 @@ export class EnableSsdVersionPublication1792833710000 implements MigrationInterf
           IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
         END IF;
         IF TG_OP='UPDATE' THEN
-          IF (to_jsonb(OLD)-ARRAY['isStarred','updatedAt','previewBinding','contentSha256','contentSize']) IS NOT DISTINCT FROM
-             (to_jsonb(NEW)-ARRAY['isStarred','updatedAt','previewBinding','contentSha256','contentSize']) THEN RETURN NEW; END IF;
+          IF (to_jsonb(OLD)-ARRAY['isStarred','updatedAt','previewBinding']) IS NOT DISTINCT FROM
+             (to_jsonb(NEW)-ARRAY['isStarred','updatedAt','previewBinding']) THEN RETURN NEW; END IF;
+          IF (to_jsonb(OLD)-ARRAY['contentSha256','contentSize','previewBinding']) IS NOT DISTINCT FROM
+             (to_jsonb(NEW)-ARRAY['contentSha256','contentSize','previewBinding']) AND EXISTS(
+               SELECT 1 FROM file_version_operations v JOIN file_versions h ON h.id=v."sourceVersionId" AND h."fileId"=v."fileId"
+               WHERE v."fileId"=OLD.id AND v.kind='restore' AND v.state='reserved' AND v."expectedGeneration"<>OLD."contentGeneration"
+                 AND h."storageLocationId"=OLD."storageLocationId" AND h."relativeObjectKey"=OLD."relativeObjectKey"
+                 AND h."contentSha256"=NEW."contentSha256" AND h."contentSize"=NEW."contentSize" AND h.size=NEW.size
+             ) THEN RETURN NEW; END IF;
           IF exact_ssd_version_reassignment(OLD,NEW) OR exact_legacy_version_reassignment(OLD,NEW) OR exact_version_history_restore(OLD,NEW) THEN RETURN NEW; END IF;
         END IF;
         RAISE EXCEPTION 'File version target reserved';
