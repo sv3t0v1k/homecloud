@@ -24,7 +24,10 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+# systemd 255 RestrictSUIDSGID filters openat2 with ENOSYS, which
+# would remove the descriptor-based path confinement. Keep no-new-privs,
+# no capabilities, a fixed UID and deny identity-changing syscalls instead.
+SystemCallFilter=~setuid setgid setreuid setregid setresuid setresgid setfsuid setfsgid setgroups
 LockPersonality=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 ReadWritePaths=/srv/homecloud-managed/%i/data /var/lib/homecloud-library-manager/%i/journal
