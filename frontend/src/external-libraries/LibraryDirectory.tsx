@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { apiRequest } from '../api/client'
 import { ObjectName, OpenObjectButton } from '../files/FileOpenControls'
@@ -79,16 +79,27 @@ export function LibraryMount({ library }: { library: Library }) {
   const { context, closeContext, openContext, keyboardContext } = useLibraryContext()
   const path = libraryPath(library.id)
   const label = `Действия: ${library.name}`
+  const descriptionId=useId()
+  const available=library.available===true
+  // Shelf modes describe the prepared source, not a particular folder's ACL.
+  const append=library.readOnly===true&&library.appendOnly===true
+  const mode=!available?'Диск недоступен':library.readOnly===true?(append?'Добавление по правам':'NFS · По правам'):'Доступ по правам'
+  const modeTone=!available?'offline':library.readOnly===true&&!append?'read':'rights'
+  const content=<>
+    <span className="file-icon library-mount__icon"><Icon name="server" /></span>
+    <span className="library-mount__copy"><span className="library-mount__name">{library.name}</span>
+      <small id={descriptionId} className="library-mount__mode" data-mode={modeTone}>{mode}</small>
+    </span>
+  </>
   const items: ContextMenuItem[] = [{ label: 'Открыть', icon: 'folder', onSelect: () => navigate(path) }]
-  return <li className="directory-row library-mount"
-    onContextMenu={library.available ? event => openContext(event, library) : undefined}
-    onKeyDown={library.available ? event => keyboardContext(event, library) : undefined}>
-    <span className="file-icon file-icon-folder"><Icon name="folder" /></span>
-    {library.available ? <>
-      <Link className="file-name" title={library.name} draggable={false} to={path}><span>{library.name}{library.readOnly ? <small className="library-mount__mode">{library.appendOnly===true ? 'NFS · Добавление файлов по правам' : 'NFS · Только чтение'}</small> : null}</span></Link>
+  return <li className="library-mount" data-available={available}
+    onContextMenu={available ? event => openContext(event, library) : undefined}
+    onKeyDown={available ? event => keyboardContext(event, library) : undefined}>
+    {available ? <>
+      <Link className="file-name library-mount__open" aria-label={library.name} aria-describedby={descriptionId} title={library.name} draggable={false} to={path}>{content}</Link>
       <ActionMenu objectName={library.name} label={label} items={items} />
       {context ? <ContextMenu x={context.x} y={context.y} objectName={library.name} label={label} items={items} onClose={closeContext} /> : null}
-    </> : <><span className="library-mount__name" title={library.name}>{library.name}</span><small>Диск недоступен</small></>}
+    </> : <div className="library-mount__open library-mount__open--offline" title={library.name}>{content}</div>}
   </li>
 }
 

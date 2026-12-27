@@ -68,7 +68,7 @@ function LibraryShelfContent({ownerId}:{ownerId:string}) {
       {listError} <button type="button" className="text-link" onClick={retry}>Повторить загрузку библиотек</button>
     </p> : null}
     {libraries?.length ? <section className="external-library-shelf" aria-labelledby="external-library-shelf-title">
-      <h3 id="external-library-shelf-title">Внешние библиотеки</h3>
+      <h3 id="external-library-shelf-title">Библиотеки</h3>
       <ul className="external-library-shelf__rows">
         {libraries.map(library => <LibraryMount key={library.id} library={library} />)}
       </ul>
