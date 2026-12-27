@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Disposable PostgreSQL gate qualification; no application, NAS, or live database."""
+import json
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -42,6 +44,25 @@ CREATE TABLE public.file_version_cleanup(id uuid,"storageLocationId" uuid,"relat
     def test_pending_cleanup_blocks(self): self.sql(self.ddl+b"INSERT INTO public.file_version_cleanup(id) VALUES(gen_random_uuid());\n",False)
     def test_terminal_operation_accepts(self): self.sql(self.ddl+b"INSERT INTO public.file_version_operations(state,\"resultGeneration\") VALUES('committed',gen_random_uuid()),('cancelled',NULL);\n",True)
     def test_incomplete_receipt_blocks(self): self.sql(self.ddl+b"INSERT INTO public.file_version_operations(state,\"resultGeneration\") VALUES('committed',NULL);\n",False)
+
+    def manifest(self, body):
+        query=subprocess.check_output([sys.executable,'-B',str(ROOT/'scripts/restore_storage.py'),'version-manifest-sql'])
+        result=subprocess.run([str(PG/'psql'),'-X','-qAt','-v','ON_ERROR_STOP=1','-v','archive_root=/storage','-h',str(self.socket),'-p',self.port,'-U','fixture','-d','postgres'],input=b'BEGIN;\n'+body+query+b'ROLLBACK;\n',capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr.decode())
+        return [json.loads(row) for row in result.stdout.splitlines()]
+
+    def test_archive_manifest_historical_and_bound_objects(self):
+        self.assertEqual(self.manifest(b''),[])
+        ddl=b'''CREATE TABLE public.storage_locations(id uuid,"machineKey" text,"mountKey" text);
+CREATE TABLE public.files(id int,"isFolder" bool,"storageLocationId" uuid,"relativeObjectKey" text,"storagePath" text,size bigint,"contentGeneration" uuid,"contentSha256" text,"contentSize" bigint);
+CREATE TABLE public.file_versions("fileId" int,"storageLocationId" uuid,"relativeObjectKey" text,"storagePath" text,size bigint,"contentGeneration" uuid,"contentSha256" text,"contentSize" bigint);
+INSERT INTO public.storage_locations VALUES('f2f5c4b0-8d57-4c49-9f8c-0d095b344601','legacy-storage','legacy-storage');
+INSERT INTO public.files VALUES(1,false,'f2f5c4b0-8d57-4c49-9f8c-0d095b344601','1/current','/storage/1/current',16,gen_random_uuid(),repeat('a',64),16), (2,false,'f2f5c4b0-8d57-4c49-9f8c-0d095b344601','1/unversioned','/storage/1/unversioned',3,NULL,NULL,NULL);
+INSERT INTO public.file_versions VALUES(1,'f2f5c4b0-8d57-4c49-9f8c-0d095b344601','1/history','/storage/1/history',7,gen_random_uuid(),repeat('b',64),7);
+'''
+        self.assertEqual(sorted(self.manifest(ddl),key=lambda row:row['path']),[{'path':'1/current','size':'16','sha256':'a'*64},{'path':'1/history','size':'7','sha256':'b'*64}])
+        self.assertTrue(any(row['path'] is None for row in self.manifest(ddl+b"UPDATE public.file_versions SET \"storagePath\"='/other/1/history';\n")))
+        self.assertTrue(any(row['sha256'] is None for row in self.manifest(ddl+b'UPDATE public.file_versions SET "contentSize"=0;\n')))
 
     def cancel_fixture(self, origin='owner', new_schema=True, receipt=True):
         ddl=self.ddl if new_schema else b'CREATE TABLE public.migrations(timestamp bigint,name text);\n'

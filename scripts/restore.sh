@@ -1258,6 +1258,12 @@ if not isinstance(paths, dict) or not set(paths).issubset(allowed):
   [ "$ready" = 1 ] || die "Isolated validation DB did not become ready"
   gunzip -c "$PG_DUMP_FILE" | validation_psql >/dev/null || die "PostgreSQL dump rejected by isolated validation DB (no production changes)"
   validate_restored_database
+  # Before any target mutation, prove all retained and corresponding current
+  # generations against bytes in the original archive (not sparse fixtures).
+  python3 -B "$SCRIPT_DIR/restore_storage.py" version-manifest-sql \
+    | validation_psql -qAt -v archive_root="${STORAGE_PATH:-/storage}" \
+    | python3 -B "$SCRIPT_DIR/restore_storage.py" verify-version-archive "$STORAGE_ARCHIVE" \
+    || die "Retained generation storage archive mismatch; no target changes performed"
   backend_image_id=$(docker image inspect -f '{{.Id}}' "$BACKEND_IMAGE") \
     || die "Backend image unavailable locally for migration validation"
   [ -n "$backend_image_id" ] || die "Backend image identity is empty"
