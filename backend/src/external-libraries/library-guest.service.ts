@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { assertManagedOwner, managedQuery, type ManagedStatus } from "../sharing/managed-shares";
 import {
   createHash,
@@ -216,6 +217,8 @@ export class ExternalLibraryGuestService {
   // stores a one-way digest. Owner-only even for administrators.
   async managed(actor: UserInfo, raw: Record<string,unknown>) {
     const query=managedQuery(raw,true);
+    const scanLimit=query.q||query.status!=="all"?100:query.limit;
+    const deadline=performance.now()+4000;
     return this.db.transaction(async manager => {
       await manager.query("SET LOCAL statement_timeout='5000ms'");
       await manager.query("SET LOCAL lock_timeout='1000ms'");
@@ -229,12 +232,16 @@ export class ExternalLibraryGuestService {
         WHERE l.created_by=$1 AND ($2::uuid IS NULL OR (l.created_at,l.id)<
           (SELECT a.created_at,a.id FROM external_library_links a WHERE a.id=$2::uuid AND a.created_by=$1))
         ORDER BY l.created_at DESC,l.id DESC LIMIT $3
-      `,[actor.userId,query.cursor??null,query.limit+1]);
-      const page = rows.slice(0,query.limit);
+      `,[actor.userId,query.cursor??null,scanLimit+1]);
+      const page = rows.slice(0,scanLimit);
       const projected=[];
+      let consumed=0;
       for (const link of page) {
+        if(consumed>0&&performance.now()>=deadline) break;
+        consumed++;
         let status:ManagedStatus=link.revoked_at?"revoked":link.expired?"expired":"unavailable";
         let name:string|null=null;
+        let canRead=false,allowUpload=false;
         if(!link.revoked_at&&!link.expired) {
           try {
             const {target,access}=await resolveDeliveryTarget(manager,link.library_id,link.folder,false);
@@ -246,18 +253,23 @@ export class ExternalLibraryGuestService {
               if(await this.registry.isActive(link.token_hash.toString("hex"))&&(link.can_read||deposit)) {
                 status="active";
                 name=target.path.at(-1)??link.library_name;
+                canRead=link.can_read;
+                allowUpload=deposit;
               }
             }
           } catch { /* fail closed; an unavailable current target must not leak its name */ }
         }
-        if((query.status==="all"||query.status===status)&&(!query.q|| (name??"").toLocaleLowerCase().includes(query.q.toLocaleLowerCase()))) {
-          projected.push({id:link.id,kind:"external" as const,name,status,isFolder:true,allowUpload:link.can_deposit,
+        if((query.status==="all"||query.status===status)&&(!query.q|| (name??"").toLocaleLowerCase().includes(query.q.toLocaleLowerCase())||link.id.toLowerCase().includes(query.q.toLowerCase()))) {
+          projected.push({id:link.id,kind:"external" as const,name,status,isFolder:true,allowUpload,canRead,
             protected:link.protected,expiresAt:link.expires_at,createdAt:link.created_at,
             downloadCount:null,maxDownloads:null,revocable:!link.revoked_at});
+          if(projected.length===query.limit) break;
         }
       }
       await assertManagedOwner(manager,actor);
-      return {items:projected,nextCursor:rows.length>query.limit?page.at(-1)!.id:null};
+      // Advance after the last inspected row, including nonmatches; this
+      // preserves results even when a bounded scan returns an empty page.
+      return {items:projected,nextCursor:rows.length>consumed?page[consumed-1]!.id:null};
     });
   }
 

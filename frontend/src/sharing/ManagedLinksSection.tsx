@@ -9,7 +9,7 @@ import './managed-links.css'
 const statuses = { active:'Действует', expired:'Истекла', limit:'Лимит исчерпан', revoked:'Отозвана', unavailable:'Недоступна' } as const
 type LinkStatus = keyof typeof statuses
 type Source='personal'|'external'
-type Item = {id:number|string;kind:Source;name:string|null;status:LinkStatus;isFolder:boolean;allowUpload:boolean;protected:boolean;expiresAt:string|null;createdAt:string;downloadCount:string|null;maxDownloads:string|null;revocable:boolean;token?:string}
+type Item = {id:number|string;kind:Source;name:string|null;status:LinkStatus;isFolder:boolean;allowUpload:boolean;canRead?:boolean;protected:boolean;expiresAt:string|null;createdAt:string;downloadCount:string|null;maxDownloads:string|null;revocable:boolean;token?:string}
 type Page={items:Item[];nextCursor:number|string|null}
 const decimal=(v:unknown)=>typeof v==='string'&&/^[0-9]{1,20}$/.test(v)
 function decode(raw:unknown,source:Source):Page {
@@ -21,7 +21,7 @@ function decode(raw:unknown,source:Source):Page {
        !['isFolder','allowUpload','protected','revocable'].every(key=>typeof item[key as keyof Item]==='boolean')||
        typeof item.createdAt!=='string'||!Number.isFinite(Date.parse(item.createdAt))||
        (item.expiresAt!==null&&(typeof item.expiresAt!=='string'||!Number.isFinite(Date.parse(item.expiresAt))))||
-       (source==='external'?(item.downloadCount!==null||item.maxDownloads!==null||item.token!==undefined):
+       (source==='external'?(typeof item.canRead!=='boolean'||item.downloadCount!==null||item.maxDownloads!==null||item.token!==undefined):
          (!decimal(item.downloadCount)||(item.maxDownloads!==null&&!decimal(item.maxDownloads))||
          (item.status==='active'?(typeof item.token!=='string'||!item.token||item.token.length>255):item.token!==undefined))))throw new Error('Invalid response')
   }
@@ -94,16 +94,16 @@ export function ManagedLinksSection({onMutationBusyChange}:{onMutationBusyChange
         <button type="button" aria-pressed={source==='external'} disabled={busy} onClick={()=>{if(source!=='external'){reset();setSource('external')}}}>Внешние библиотеки</button>
       </div>
       <form className="managed-links-filters" onSubmit={event=>{event.preventDefault();reset();setSearch(draft.trim());setReload(v=>v+1)}}>
-        <label className="field">Поиск по названию<input className="input" type="search" maxLength={200} disabled={busy} value={draft} onChange={event=>setDraft(event.target.value)} placeholder="Название файла"/></label>
+        <label className="field">Поиск по названию<input className="input" type="search" maxLength={200} disabled={busy} value={draft} onChange={event=>setDraft(event.target.value)} placeholder={source==='external'?'Название или ID':'Название файла'}/></label>
         <button className="button button--ghost" disabled={busy} type="submit">Найти</button>
       </form>
       <label className="field">Статус<select className="input" value={status} disabled={busy} onChange={event=>{reset();setStatus(event.target.value as LinkStatus|'all')}}>
         <option value="all">Все ссылки</option>{Object.entries(statuses).map(([key,label])=><option key={key} value={key}>{label}</option>)}
       </select></label>
-      {source==='external'?<p className="account-hint">Ссылки внешних библиотек выдаются один раз; повторное копирование, QR и статистика скачиваний недоступны. Фильтры применяются к текущей странице; можно перейти дальше.</p>:null}
+      {source==='external'?<p className="account-hint">Ссылки внешних библиотек выдаются один раз; повторное копирование, QR и статистика скачиваний недоступны. Поиск проходит по всей доступной истории порциями до 100 ссылок. Если поиск не завершён, нажмите «Дальше».</p>:null}
       {page?<ul className="managed-links-list">{page.items.map(item=><li key={item.id}>
         <div className="managed-link-main"><div className="managed-link-name"><Icon name={item.isFolder?'folder':'link'}/><strong>{item.name??(item.kind==='external'?'Внешняя ссылка · '+String(item.id).slice(-8):'Недоступный объект')}</strong></div><span className="managed-link-status" data-status={item.status}>{live(item)?statuses.active:item.status==='active'?statuses.expired:statuses[item.status]}</span></div>
-        <div className="managed-link-details"><span>Создана {new Date(item.createdAt).toLocaleDateString('ru-RU')}</span><span>{expiration(item.expiresAt)}</span><span>{item.protected?'С паролем':'Без пароля'}</span><span>{item.allowUpload?'Разрешена загрузка':'Просмотр / скачивание'}</span></div>
+        <div className="managed-link-details"><span>Создана {new Date(item.createdAt).toLocaleDateString('ru-RU')}</span><span>{expiration(item.expiresAt)}</span><span>{item.protected?'С паролем':'Без пароля'}</span><span>{item.kind==='external'?(live(item)?(item.canRead?(item.allowUpload?'Просмотр и загрузка':'Просмотр / скачивание'):'Только загрузка'):'Доступ закрыт'):(live(item)?(item.allowUpload?'Разрешена загрузка':'Просмотр / скачивание'):'Доступ закрыт')}</span></div>
         {item.downloadCount!==null?<div className="managed-link-count"><span>Допущено скачиваний</span><strong>{item.downloadCount}{item.maxDownloads===null?'':' из '+item.maxDownloads}</strong></div>:null}
         <div className="managed-link-actions">
           {item.kind==='personal'&&live(item)&&item.token?<><button className="button button--ghost" type="button" disabled={busy} onClick={()=>void copy(item)}>Копировать ссылку</button><button className="button button--ghost" type="button" disabled={busy} aria-expanded={qr?.id===item.id} onClick={()=>setQr(qr?.id===item.id?null:item)}><Icon name="qr"/>QR-код</button></>:null}
@@ -112,7 +112,7 @@ export function ManagedLinksSection({onMutationBusyChange}:{onMutationBusyChange
         {qr?.id===item.id&&item.kind==='personal'&&live(item)&&item.token?<QrCodeImage value={publicShareUrl(item.token)} label="QR-код публичной ссылки"/>:null}
         {confirm?.id===item.id?<div className="managed-link-confirm" role="group" aria-label="Подтверждение отзыва"><p>Получатели потеряют доступ по этой ссылке. Исходный файл или папка останутся на месте.</p><div className="managed-link-actions"><button className="button button--danger" type="button" disabled={busy} onClick={()=>void revoke()}>Подтвердить закрытие</button><button className="button button--ghost" type="button" disabled={busy} onClick={()=>setConfirm(null)}>Отмена</button></div></div>:null}
       </li>)}</ul>:!error?<p role="status">Загружаем ссылки…</p>:null}
-      {page?.items.length===0?<p className="account-hint">{page.nextCursor!==null?'Нет совпадений на этой странице.':'Нет ссылок по выбранным условиям.'}</p>:null}
+      {page?.items.length===0?<p className="account-hint">{page.nextCursor!==null?'В этой порции совпадений нет. Нажмите «Дальше», чтобы продолжить поиск.':'Нет ссылок по выбранным условиям.'}</p>:null}
       {page?<div className="managed-links-pagination" aria-label="Страницы ссылок"><button type="button" className="button button--ghost" disabled={busy||cursors.length===1} onClick={()=>changePage(cursors.slice(0,-1))}>Назад</button><span>Страница {cursors.length}</span><button type="button" className="button button--ghost" disabled={busy||page.nextCursor===null} onClick={()=>changePage([...cursors,page.nextCursor])}>Дальше</button></div>:null}
       {error?<p role="alert">{error}</p>:null}{notice?<p role="status">{notice}</p>:null}
     </>}
