@@ -935,10 +935,11 @@ export class ExternalLibrariesService {
     this.scanning.add(id);
     try {
       const [row] = await this.db.query<LibraryRow[]>(
-        "SELECT id, source_identity, revision, generation FROM external_libraries WHERE id=$1::uuid",
+        "SELECT id, source_identity, revision, generation, management_pending FROM external_libraries WHERE id=$1::uuid",
         [id],
       );
       if (!row) throw new NotFoundException();
+      if (row.management_pending) throw new ConflictException({code:"LIBRARY_BUSY",message:"Management operation pending"});
       const nfs = isNfsSourceIdentity(row.source_identity);
       if (nfs) {
         if (!actor) throw new NotFoundException();
@@ -1324,7 +1325,7 @@ export class ExternalLibrariesService {
           VALUES ($1::uuid,decode($2,'hex'),$3,$4,$5::int[],$6::int[],$7::int[])
           ON CONFLICT(library_id,path_key) DO UPDATE SET folder_identity=excluded.folder_identity,
             read_mode=excluded.read_mode,read_users=excluded.read_users,upload_users=excluded.upload_users,publish_users=excluded.publish_users,
-            manage_users=CASE WHEN external_library_acl.folder_identity=excluded.folder_identity THEN external_library_acl.manage_users ELSE '{}'::integer[] END`,
+            manage_users=CASE WHEN external_library_acl.folder_identity=excluded.folder_identity THEN external_library_acl.manage_users WHEN external_library_acl.manage_users IS NULL THEN NULL ELSE '{}'::integer[] END`,
         [
           id,
           folder,

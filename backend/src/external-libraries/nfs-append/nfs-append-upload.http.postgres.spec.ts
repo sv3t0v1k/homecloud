@@ -182,7 +182,7 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
     nameExists = false;
     legacyAccount.mockClear();
     await db.query(
-      `TRUNCATE nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
+      `TRUNCATE external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users; UPDATE upload_admission_settings SET manual_paused=false; INSERT INTO users VALUES(1,true,1,false,'USER'),(2,true,1,false,'USER')`,
     );
     await db.query(
       "INSERT INTO external_libraries(id,name,source_identity,generation) VALUES($1,'test',$2,$3)",
@@ -208,7 +208,7 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
     if (app) await app.close();
     if (db?.isInitialized) {
       await db.query(
-        "DROP TABLE IF EXISTS nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users,upload_admission_settings",
+        "DROP TABLE IF EXISTS external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users,upload_admission_settings",
       );
       await db.destroy();
     }
