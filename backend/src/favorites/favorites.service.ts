@@ -393,7 +393,7 @@ export class FavoritesService {
       // Serialize this read cut against a disable; re-check the indexed ACL
       // only under the current enabled row. Existing pins remain stored.
       const [enabled] = await manager.query(
-        "SELECT id FROM external_libraries WHERE id=$1::uuid AND enabled FOR SHARE",
+        "SELECT id FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL FOR SHARE",
         [libraryId],
       );
       access.set(

@@ -34,10 +34,11 @@ def source_migrations():
         "1792833710000:EnableSsdVersionPublication1792833710000",
         "1792833800000:StorageAnalyzerIndexes1792833800000",
         "1792833900000:ExternalLibraryEnabled1792833900000",
+        "1792834000000:ExternalLibraryManagement1792834000000",
     ]
-    if len(rows) != 58 or rows[-6:] != expected_release:
+    if len(rows) != 59 or rows[-7:] != expected_release:
         raise AssertionError('Unexpected 1.1.2 migration suffix')
-    rows = rows[:-6]
+    rows = rows[:-7]
     if len(rows) != 52 or rows.pop() != "1792833400000:CreateNfsAppendOperations1792833400000" or rows.pop() != "1792833300000:CreateUserFavorites1792833300000" or rows.pop() != "1792833200000:ActiveSessionManagement1792833200000" or rows.pop() != "1792833100000:NativeDownloadContinuation1792833100000" or rows.pop() != "1792833000000:UploadAdmissionSettings1792833000000" or rows.pop() != "1792832900000:OwnerAdmissionReceipts1792832900000" or rows.pop() != "1792832800000:ExternalLibraryDeliveries1792832800000" or rows.pop() != "1792832700000:CreateExternalLibraries1792832700000" or rows.pop() != "1792832600000:PublicFolderShowcase1792832600000" or rows.pop() != "1792832500000:FinalizeOwnerSsdFilename1792832500000" or rows.pop() != "1792832400000:PublicShareAppearance1792832400000":
         raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
     if rows[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -87,7 +88,8 @@ OWNER_ADMISSION_TABLES = EXTERNAL_DELIVERY_TABLES | {'owner_admission_receipts'}
 NATIVE_TABLES = OWNER_ADMISSION_TABLES | {'upload_admission_settings'}
 FAVORITES_TABLES = NATIVE_TABLES | {'user_favorites'}
 NFS_APPEND_TABLES = FAVORITES_TABLES | {'nfs_append_operations'}
-CURRENT_TABLES = NFS_APPEND_TABLES | {'file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'}
+ENABLED_TABLES = NFS_APPEND_TABLES | {'file_activity','recent_files','file_versions','file_version_operations','file_version_cleanup'}
+CURRENT_TABLES = ENABLED_TABLES | {'external_library_management_operations'}
 COVER_MIGRATIONS = CURRENT_MIGRATIONS + ['1792832400000:PublicShareAppearance1792832400000']
 FINAL_NAME_MIGRATIONS = COVER_MIGRATIONS + ['1792832500000:FinalizeOwnerSsdFilename1792832500000']
 SHOWCASE_MIGRATIONS = FINAL_NAME_MIGRATIONS + ['1792832600000:PublicFolderShowcase1792832600000']
@@ -107,7 +109,9 @@ PREVIOUS_RELEASE_MIGRATIONS = NFS_APPEND_MIGRATIONS + [
     "1792833710000:EnableSsdVersionPublication1792833710000",
     "1792833800000:StorageAnalyzerIndexes1792833800000",
 ]
-RELEASE_MIGRATIONS = PREVIOUS_RELEASE_MIGRATIONS + ["1792833900000:ExternalLibraryEnabled1792833900000"]
+ENABLED_MIGRATIONS = PREVIOUS_RELEASE_MIGRATIONS + ["1792833900000:ExternalLibraryEnabled1792833900000"]
+RELEASE_MIGRATIONS = ENABLED_MIGRATIONS + ["1792834000000:ExternalLibraryManagement1792834000000"]
+EXTERNAL_MANAGEMENT_CATALOG = "fc2d222e20df8aa66905f71b57d7e9274659bb9f6d0507df52145616af49ca5f"
 EXTERNAL_ENABLED_CATALOG = '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888'
 EXTERNAL_DELIVERY_CATALOG = 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a'
 EXTERNAL_CATALOG = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
@@ -124,11 +128,12 @@ class RestoreSchema(unittest.TestCase):
 
     def test_library_enabled_migration_requires_matching_catalog_and_accepts_prior_test_backup(self):
         previous, new = PREVIOUS_RELEASE_MIGRATIONS, RELEASE_MIGRATIONS
-        self.assertEqual(self.gate(CURRENT_TABLES, migrations=previous).returncode, 0)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=previous).returncode, 0)
+        self.assertEqual(self.gate(ENABLED_TABLES, migrations=previous).returncode, 0)
+        self.assertEqual(self.gate(ENABLED_TABLES, migrations=ENABLED_MIGRATIONS).returncode, 0)
+        self.assertNotEqual(self.gate(ENABLED_TABLES, current=True, migrations=ENABLED_MIGRATIONS).returncode, 0)
         self.assertEqual(self.gate(CURRENT_TABLES, current=True, migrations=new).returncode, 0)
         self.assertNotEqual(self.gate(CURRENT_TABLES, current=True, migrations=new, external_catalog_override=EXTERNAL_CATALOG).returncode, 0)
-        self.assertNotEqual(self.gate(CURRENT_TABLES, migrations=previous, external_catalog_override=EXTERNAL_ENABLED_CATALOG).returncode, 0)
+        self.assertNotEqual(self.gate(ENABLED_TABLES, migrations=previous, external_catalog_override=EXTERNAL_ENABLED_CATALOG).returncode, 0)
 
     def test_project_showcase_schema_generation(self):
         new_migrations = SHOWCASE_MIGRATIONS
@@ -212,7 +217,7 @@ class RestoreSchema(unittest.TestCase):
             block = source[start:end] + ('\nvalidate_restored_database current\n' if current else '\nvalidate_restored_database\n')
         if migrations is None:
             migrations = (
-                RELEASE_MIGRATIONS if len(tables) == 35 else NFS_APPEND_MIGRATIONS if len(tables) == 30 else FAVORITES_MIGRATIONS if len(tables) == 29 else ACTIVE_SESSIONS_MIGRATIONS if len(tables) == 28 else OWNER_ADMISSION_MIGRATIONS if len(tables) == 27 else EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
+                RELEASE_MIGRATIONS if len(tables) == 36 else ENABLED_MIGRATIONS if len(tables) == 35 else NFS_APPEND_MIGRATIONS if len(tables) == 30 else FAVORITES_MIGRATIONS if len(tables) == 29 else ACTIVE_SESSIONS_MIGRATIONS if len(tables) == 28 else OWNER_ADMISSION_MIGRATIONS if len(tables) == 27 else EXTERNAL_DELIVERY_MIGRATIONS if len(tables) == 26 else EXTERNAL_MIGRATIONS if len(tables) == 24 else SHOWCASE_MIGRATIONS if len(tables) == 21 else FINAL_NAME_MIGRATIONS if len(tables) == 20 else CURRENT_MIGRATIONS if len(tables) == 19
                 else HISTORICAL_MIGRATIONS
             )
         env = dict(os.environ, TEST_TABLES=' '.join(tables),
@@ -226,7 +231,7 @@ class RestoreSchema(unittest.TestCase):
                    TEST_COVER_CATALOG='t' if cover_catalog else 'f',
                    TEST_SSD_FILENAME_CATALOG='t' if ssd_filename_catalog else 'f',
                    TEST_SHOWCASE_CATALOG='t' if showcase_catalog else 'f',
-                   TEST_EXTERNAL_CATALOG=external_catalog_override or ((EXTERNAL_ENABLED_CATALOG if migrations==RELEASE_MIGRATIONS else EXTERNAL_CATALOG) if external_catalog else 'wrong'),
+                   TEST_EXTERNAL_CATALOG=external_catalog_override or ((EXTERNAL_MANAGEMENT_CATALOG if migrations==RELEASE_MIGRATIONS else EXTERNAL_ENABLED_CATALOG if migrations==ENABLED_MIGRATIONS else EXTERNAL_CATALOG) if external_catalog else 'wrong'),
                    TEST_OWNER_ADMISSION_CATALOG=(
                        '87d4a1982a6ff3a63bdc28191a5b385f8d72b960381dbb4df77cde8f80495f31' if restored_owner_catalog
                        else '1bdfd91f551015019257a4e953cbeb8fca8f7327107d3862661ccb7908c5fc78' if owner_catalog else 'wrong'
@@ -243,11 +248,11 @@ class RestoreSchema(unittest.TestCase):
                    TEST_VIEWER_BOUND='true' if len(migrations) >= 38 else 'false',
                    TEST_VIEWER_CATALOG='t' if viewer_catalog else 'f',
                    TEST_MISSING_COLUMNS=missing_columns, TEST_PENDING='1' if pending else '0',
-                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
+                    TEST_PREVIEW_CATALOG=(RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, ENABLED_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ).replace(
                         catalog_failure + ':', catalog_failure + ':invalid:'
-                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
+                    ) if catalog_failure else (RELEASE_PREVIEW_CATALOG if migrations in (PREVIOUS_RELEASE_MIGRATIONS, ENABLED_MIGRATIONS, RELEASE_MIGRATIONS) else PREVIEW_CATALOG).replace(
                         'triggers:6:', f'triggers:{trigger_count}:'
                     ))
         script = '''set -euo pipefail

@@ -98,6 +98,7 @@ describePostgres("authenticated external library navigation", () => {
 
   it("allows navigation to granted files, but neither a sibling nor a direct request from another user", async () => {
     const allowed = await readNavigation(db, id, "42", privateId);
+    expect(allowed?.folderName).toBe("Private");
     expect(allowed?.entries.find((entry) => entry.kind === "file")).toEqual({
       id: expect.any(String),
       name: "secret.pdf",
@@ -105,6 +106,24 @@ describePostgres("authenticated external library navigation", () => {
       bytes: "5",
     });
     expect(await readNavigation(db, id, "43", privateId)).toBeUndefined();
+  });
+
+  it("exposes a direct folder basename to authenticated users, not guest scope or virtual shelf", async () => {
+    await grantRoot();
+    expect((await readNavigation(db, id, "42", root))?.folderName).toBe(
+      "Library",
+    );
+    expect(await readNavigation(db, id, "42", null)).not.toHaveProperty(
+      "folderName",
+    );
+    expect(
+      await readNavigation(db, id, "42", root, 0, 100, root),
+    ).not.toHaveProperty("folderName");
+    const nested = libraryPathKey(["Private", "Visible grant"]);
+    expect((await readNavigation(db, id, "42", nested))?.folderName).toBe(
+      "Visible grant",
+    );
+    expect(await readNavigation(db, id, "43", nested)).toBeUndefined();
   });
 
   it("only hints opening the sole true root at offset zero on the virtual index", async () => {

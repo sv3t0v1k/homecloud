@@ -138,6 +138,10 @@ export class ExternalLibraryUploadsService {
     try {
       const admission = await this.db.transaction(async (manager) => {
         const owner = await authorize(manager);
+        const [registered] = await manager.query(
+          "SELECT (management_enabled OR EXISTS(SELECT 1 FROM external_library_management_operations WHERE library_id=$1) OR EXISTS(SELECT 1 FROM external_library_acl WHERE library_id=$1 AND manage_users IS NOT NULL)) AS management_enabled FROM external_libraries WHERE id=$1::uuid FOR UPDATE", [owner.target.libraryId]);
+        if (!registered || registered.management_enabled !== false)
+          throw new ServiceUnavailableException("Legacy deposit is unavailable in management mode");
         const ancestry = await uploadDirectoryAncestry(manager, owner.target);
         if (!this.libraries.writerEnabled(owner.target.sourceIdentity))
           throw new ServiceUnavailableException("External upload unavailable");

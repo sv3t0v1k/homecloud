@@ -9649,9 +9649,11 @@ class SSDDrainPostgresSession:
     All SQL here is constant, read-only apart from advisory locks/settings.
     """
 
-    def __init__(self, argv, env, deadline, *, external=False, append=False):
+    def __init__(self, argv, env, deadline, *, external=False, append=False, management=False, management_restore=False):
         self.external = external
         self.append = append
+        self.management = management
+        self.management_restore = management_restore
         require(time.monotonic() < deadline, 'SSD drain connection deadline expired')
         self.process = subprocess.Popen(
             argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -9724,6 +9726,10 @@ class SSDDrainPostgresSession:
                "WHERE state IN ('capturing','prepared','uncertain'))"
                if getattr(self, 'external', False) else "")
             + (" OR EXISTS (SELECT 1 FROM public.nfs_append_operations WHERE phase IS NULL OR phase NOT IN ('done','cancelled'))" if getattr(self,'append',False) else "")
+            + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations WHERE phase IS NULL OR phase NOT IN ('reconciled','rejected')) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_pending IS NOT NULL)"
+               if getattr(self,'management',False) else "")
+            + (" OR EXISTS (SELECT 1 FROM public.external_library_management_operations) OR EXISTS (SELECT 1 FROM public.external_libraries WHERE management_enabled)"
+               if getattr(self,'management_restore',False) else "")
             + " THEN 'busy' ELSE 'idle' END", deadline)
         require(value in (b'busy', b'idle'), 'invalid SSD drain writer state')
         return value.decode('ascii')
@@ -9744,7 +9750,7 @@ class SSDDrainPostgresSession:
             self.process.stdout.close()
 
 
-def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edge=False):
+def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edge=False, management_restore=False):
     """Provide one exact installed PostgreSQL target, not update admission.
 
     Site-edge enrollment explicitly reuses the same shared upload admission lock
@@ -9787,6 +9793,9 @@ def bind_ssd_drain_session(config, deps, installed, project, upload, *, site_edg
         external = qualified_external_compose(config, installed)
         options = {'external': True} if external is not None else {}
         if external_binding_has_append(external):options['append']=True
+        if 'ExternalLibraryManagement1792834000000' in installed.get('schema_migrations', []):
+            options['management']=True
+            if management_restore: options['management_restore']=True
         return SSDDrainPostgresSession(argv, compose_env(config), deadline, **options)
 
     return open_session, confirm_runtime
@@ -15890,7 +15899,7 @@ def run_ordinary_writer_producer(window,deps,*,action,generation):
             and callable(transport.get('open_ssd_drain_channel'))
             and callable(transport.get('run_helper_process')),
             'signed ordinary writer transport unavailable')
-    factory, confirm_runtime = bind_ssd_drain_session(config,deps,installed,project,upload)
+    factory, confirm_runtime = bind_ssd_drain_session(config,deps,installed,project,upload, **({'management_restore':True} if action=='restore' and 'ExternalLibraryManagement1792834000000' in installed.get('schema_migrations',[]) else {}))
     marker = CONFIG_PATH.parent/'maintenance'/'maintenance.inhibit'
     captured_marker = None
 
@@ -17222,7 +17231,8 @@ class SignedExternalReplacement:
         known = self.binding['role_ids']
         database = known['db']
         factory = lambda deadline: SSDDrainPostgresSession(
-            replacement_psql(self.config, database), compose_env(self.config), deadline, external=True)
+            replacement_psql(self.config, database), compose_env(self.config), deadline, external=True,
+            **({'management':True,'management_restore':True} if 'ExternalLibraryManagement1792834000000' in self.lock.get('schema_migrations',[]) else {}))
 
         def prove_drain():
             self.prove_signed()

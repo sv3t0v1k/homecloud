@@ -68,6 +68,8 @@ type LibraryRow = {
   revision: string;
   generation: string | null;
   enabled?: boolean;
+  management_enabled?: boolean;
+  management_pending?: string | null;
 };
 
 export type LocalLibraryDownload = {
@@ -469,7 +471,7 @@ export class ExternalLibrariesService {
     if (!this.allSources.length) return [];
     const identities = this.allSources.map(({ identity }) => identity);
     const rows = await this.db.query<LibraryRow[]>(
-      "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND source_identity = ANY($1::text[]) ORDER BY name,id",
+      "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND management_pending IS NULL AND source_identity = ANY($1::text[]) ORDER BY name,id",
       [identities],
     );
     const result: {
@@ -562,7 +564,7 @@ export class ExternalLibrariesService {
       const current = new Map(
         (
           await manager.query<LibraryRow[]>(
-            "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND id=ANY($1::uuid[])",
+            "SELECT id,name,source_identity,revision,generation FROM external_libraries WHERE enabled AND management_pending IS NULL AND id=ANY($1::uuid[])",
             [[...verified.keys()]],
           )
         ).map((row) => [row.id, row]),
@@ -725,7 +727,7 @@ export class ExternalLibrariesService {
     );
     if (!view) throw new NotFoundException();
     const [library] = await this.db.query<LibraryRow[]>(
-      "SELECT source_identity,revision,generation FROM external_libraries WHERE id = $1::uuid AND enabled",
+      "SELECT source_identity,revision,generation FROM external_libraries WHERE id = $1::uuid AND enabled AND management_pending IS NULL",
       [id],
     );
     if (!library) throw new NotFoundException();
@@ -733,7 +735,7 @@ export class ExternalLibrariesService {
     return this.db.transaction("REPEATABLE READ", async (manager) => {
       await assertNfsActor(manager, actor);
       const [current] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid AND enabled FOR SHARE",
+        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid AND enabled AND management_pending IS NULL FOR SHARE",
         [id],
       );
       if (
@@ -762,7 +764,7 @@ export class ExternalLibrariesService {
   async adminView(actor: UserInfo) {
     await this.requireAdmin(actor);
     let rows = await this.db.query<LibraryRow[]>(
-      "SELECT id, name, source_identity, generation, enabled, revision::text FROM external_libraries ORDER BY name,id",
+      "SELECT id, name, source_identity, generation, enabled, revision::text, management_enabled, management_pending FROM external_libraries ORDER BY name,id",
     );
     const sources: {
       key: string;
@@ -795,16 +797,19 @@ export class ExternalLibrariesService {
     rows = await this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor, true);
       return manager.query<LibraryRow[]>(
-        "SELECT id, name, source_identity, generation, enabled, revision::text FROM external_libraries ORDER BY name,id",
+        "SELECT id, name, source_identity, generation, enabled, revision::text, management_enabled, management_pending FROM external_libraries ORDER BY name,id",
       );
     });
     return {
       sources,
       libraries: rows.map(
-        ({ id, name, generation, source_identity, enabled, revision }) => ({
+        ({ id, name, generation, source_identity, enabled, revision, management_enabled, management_pending }) => ({
           id,
           name,
           enabled: enabled === true,
+          managementEnabled: management_enabled === true,
+          managementAvailable: false,
+          managementPending: management_pending != null,
           available:
             sources.find((source) =>
               this.allSources.some(
@@ -844,10 +849,11 @@ export class ExternalLibrariesService {
     return this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor, true);
       const [row] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,enabled,revision::text FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
+        "SELECT id,source_identity,enabled,revision::text,management_pending FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
         [id],
       );
       if (!row) throw new NotFoundException();
+      if (row.management_pending) throw new ConflictException({code:"LIBRARY_BUSY",message:"Management operation pending"});
       if (row.revision !== data.expectedRevision)
         throw new ConflictException({
           code: "LIBRARY_CHANGED",
@@ -1050,6 +1056,7 @@ export class ExternalLibrariesService {
         readUsers: number[] | null;
         uploadUsers: number[] | null;
         publishUsers: number[] | null;
+        manageUsers: number[] | null;
       }[]
     >(
       `WITH l AS (SELECT * FROM external_libraries WHERE id=$1::uuid AND generation IS NOT NULL),
@@ -1062,7 +1069,7 @@ export class ExternalLibrariesService {
       SELECT encode(d.path_key,'hex') AS id,d.path,d.identity,
              EXISTS(SELECT 1 FROM d child WHERE child.parent_key=d.path_key) AS "hasChildren",
              (a.folder_identity IS NOT NULL AND a.folder_identity <> d.identity) AS replaced,
-             a.read_mode AS "readMode",a.read_users AS "readUsers",a.upload_users AS "uploadUsers",a.publish_users AS "publishUsers"
+             a.read_mode AS "readMode",a.read_users AS "readUsers",a.upload_users AS "uploadUsers",a.publish_users AS "publishUsers",a.manage_users AS "manageUsers"
       FROM d LEFT JOIN external_library_acl a USING(library_id,path_key)
       WHERE ($4::text IS NULL OR ($4='root' AND (d.parent_key=decode($2,'hex') OR d.parent_key IS NULL))
           OR ($4<>'root' AND encode(d.parent_key,'hex')=$4))
@@ -1271,10 +1278,11 @@ export class ExternalLibrariesService {
     await this.db.transaction(async (manager) => {
       await assertNfsActor(manager, actor, true);
       const [library] = await manager.query<LibraryRow[]>(
-        "SELECT id,source_identity,revision,generation FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
+        "SELECT id,source_identity,revision,generation,management_pending FROM external_libraries WHERE id=$1::uuid FOR UPDATE",
         [id],
       );
       if (!library?.generation) throw new NotFoundException();
+      if (library.management_pending) throw new ConflictException({code:"LIBRARY_BUSY",message:"Management operation pending"});
       if (isNfsSourceIdentity(library.source_identity)) {
         if (!nfsBinding || !sameNfsGeneration(library, nfsBinding.library))
           throw new ConflictException("Folder changed; reload its settings");
@@ -1315,7 +1323,8 @@ export class ExternalLibrariesService {
         `INSERT INTO external_library_acl(library_id,path_key,folder_identity,read_mode,read_users,upload_users,publish_users)
           VALUES ($1::uuid,decode($2,'hex'),$3,$4,$5::int[],$6::int[],$7::int[])
           ON CONFLICT(library_id,path_key) DO UPDATE SET folder_identity=excluded.folder_identity,
-            read_mode=excluded.read_mode,read_users=excluded.read_users,upload_users=excluded.upload_users,publish_users=excluded.publish_users`,
+            read_mode=excluded.read_mode,read_users=excluded.read_users,upload_users=excluded.upload_users,publish_users=excluded.publish_users,
+            manage_users=CASE WHEN external_library_acl.folder_identity=excluded.folder_identity THEN external_library_acl.manage_users ELSE '{}'::integer[] END`,
         [
           id,
           folder,
@@ -1508,7 +1517,7 @@ export class ExternalLibrariesService {
           `SELECT l.source_identity, n.node_path, n.identity, encode(n.parent_key,'hex') AS parent_id
             FROM external_libraries l JOIN external_library_nodes n
               ON n.library_id=l.id AND n.generation=l.generation
-            WHERE l.id=$1::uuid AND l.enabled AND n.path_key=decode($2,'hex') AND n.kind='file' FOR SHARE OF l`,
+            WHERE l.id=$1::uuid AND l.enabled AND l.management_pending IS NULL AND n.path_key=decode($2,'hex') AND n.kind='file' FOR SHARE OF l`,
           [id, target],
         );
         if (file && isNfsSourceIdentity(file.source_identity))
