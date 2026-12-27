@@ -7,7 +7,7 @@ import { safeOperationError } from './files/operationErrors'
 import { useDialogFocus } from './accessibility/useDialogFocus'
 import { LoginPage } from './auth/LoginPage'
 import { useSession } from './auth/SessionContext'
-import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider } from './files/FileBrowserPage'
+import { FileBrowserPage, FileWorkspaceProvider, UploadQueueProvider, TransferCenter, TransferLauncher } from './files/FileBrowserPage'
 import { TrashPage } from './files/TrashPage'
 import { ProtectedRoute } from './routing/ProtectedRoute'
 import { Icon } from './ui/Icon'
@@ -111,6 +111,14 @@ function FileBrowserLayout() {
   const backgroundRef = useRef<HTMLDivElement>(null)
   const [dockHost, setDockHost] = useState<HTMLDivElement | null>(null)
   const offline = useOffline()
+  const [compactTransfers, setCompactTransfers] = useState(() => Boolean(window.matchMedia?.('(max-width: 900px)').matches))
+  useEffect(() => {
+    const media = window.matchMedia?.('(max-width: 900px)')
+    if (!media) return
+    const resize = () => setCompactTransfers(media.matches)
+    media.addEventListener?.('change', resize)
+    return () => media.removeEventListener?.('change', resize)
+  }, [])
   useEffect(() => { if (trash) setTrashOpen(true) }, [trash])
   const modalOpen = accountOpen || trashOpen || collection !== null
   useEffect(() => { setCollection(null) }, [location.key])
@@ -128,7 +136,7 @@ function FileBrowserLayout() {
   }, [modalOpen])
 
   const closeTrash = useCallback(() => { setTrashOpen(false); setRevision((value) => value + 1); if (trash) navigate('/files', { replace: true }) }, [navigate, trash])
-  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
+  return <SearchSessionProvider key={session.user?.id ?? 0} ownerId={session.user?.id ?? 0}><WorkspaceDockProvider host={dockHost}><UploadQueueProvider centerMode ownerId={session.user?.id ?? 0}><FileWorkspaceProvider><FavoritesProvider>
     <div className="app-shell ux-v2">
       {offline ? (
         <div className="offline-banner" role="status">
@@ -138,15 +146,17 @@ function FileBrowserLayout() {
       ) : null}
       <div className="app-frame" ref={backgroundRef}>
         <a className="skip-link" href="#workspace">Перейти к содержимому</a>
-        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} />
+        <Navbar onOpenAccount={() => setAccountOpen(true)} onOpenCollection={openCollection} compactTransfers={compactTransfers} />
         <main className="workspace" id="workspace" tabIndex={-1}><Outlet context={{ revision, libraryRevision, openCollection }} /></main>
         <div className="workspace-dock" ref={setDockHost}>
+          {compactTransfers && <TransferLauncher compact onOpen={() => openCollection("transfers")} />}
           <button aria-label="Открыть корзину" className="trash-launcher" onClick={(event) => { event.currentTarget.focus(); setTrashOpen(true) }} type="button"><Icon name="trash" height={25} width={25} /><span aria-hidden="true" className="trash-launcher-tooltip">Корзина</span></button>
         </div>
       </div>
       {trashOpen ? <TrashDialog onClose={closeTrash} /> : null}
       {collection === "activity" ? <ActivityPage onClose={() => setCollection(null)} /> : null}
       {collection === "favorites" ? <FavoritesPage onClose={() => setCollection(null)} /> : null}
+      {collection === "transfers" ? <TransferCenter onClose={() => setCollection(null)} /> : null}
       {accountOpen ? <AccountDialog onClose={() => setAccountOpen(false)} onLibrariesChanged={() => setLibraryRevision(value => value + 1)} /> : null}
       <HolidayDecorAuto />
     </div>
@@ -189,7 +199,7 @@ function TrashDialog({ onClose }: { onClose(): void }) {
   </div></div>
 }
 
-function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void }) {
+function Navbar({ onOpenAccount, onOpenCollection, compactTransfers }: { onOpenAccount(): void; onOpenCollection(kind: CollectionKind): void; compactTransfers: boolean }) {
   const session = useSession()
   const location = useLocation()
   const [loggingOut, setLoggingOut] = useState(false)
@@ -321,6 +331,7 @@ function Navbar({ onOpenAccount, onOpenCollection }: { onOpenAccount(): void; on
       <div className="account-area">
         <button className="button button--ghost favorites-nav liquid-topbar-button liquid-topbar-favorites" aria-label="Избранное" aria-current={location.pathname === "/files/favorites" ? "page" : undefined} type="button" aria-haspopup="dialog" onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("favorites") }}><Icon name="star" /><span className="liquid-topbar-label" aria-hidden="true">Избранное</span></button>
         <button className="button button--ghost liquid-topbar-button liquid-topbar-activity" aria-label="Недавние и история" aria-current={location.pathname === "/files/activity" ? "page" : undefined} type="button" aria-haspopup="dialog" onClick={event => { closeSearch(); event.currentTarget.focus(); onOpenCollection("activity") }}><Icon name="clock"/><span className="liquid-topbar-label" aria-hidden="true">Активность</span></button>
+        {!compactTransfers && <TransferLauncher onOpen={() => { closeSearch(); onOpenCollection("transfers") }} />}
         {session.status === 'authenticated' ? <QuotaBadge key={session.user?.id} /> : null}
         {session.status === 'authenticated' ? (
           <button

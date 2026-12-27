@@ -3,7 +3,7 @@ import { useDialogFocus } from '../accessibility/useDialogFocus'
 import { LiquidCloseButton } from './LiquidCloseButton'
 import './collection-dialog.css'
 
-export type CollectionKind = 'activity' | 'favorites'
+export type CollectionKind = 'activity' | 'favorites' | 'transfers'
 
 /** One shared surface, without remounting the folder behind it. The viewer
  * temporarily owns the only active focus trap while retaining the collection. */
@@ -14,7 +14,7 @@ export function CollectionDialog({ kind, onClose, viewer, children, headerAction
   children: ReactNode
   headerActions?: ReactNode
 }) {
-  const title = kind === 'activity' ? 'Активность' : 'Избранное'
+  const title = kind === 'activity' ? 'Активность' : kind === 'transfers' ? 'Центр передач' : 'Избранное'
   const closeRef = useRef<HTMLButtonElement>(null)
   const showingViewer = Boolean(viewer)
   const closingAnimation = useRef<Animation | null>(null)

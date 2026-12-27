@@ -80,6 +80,12 @@ export class ExternalLibrariesController {
     return this.libraries.list(req.user);
   }
 
+  @Get("managed-links")
+  @Header("Cache-Control", "private, no-store")
+  managedGuestLinks(@Req() req: AccountRequest, @Query() query: Record<string,unknown>) {
+    return this.guest.managed(req.user,query);
+  }
+
   @Get("admin")
   @Header("Cache-Control", "private, no-store")
   admin(@Req() req: AccountRequest) {
