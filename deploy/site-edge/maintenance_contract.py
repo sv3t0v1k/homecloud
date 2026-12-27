@@ -135,13 +135,31 @@ def render_manual_recovery_location(admin_page: bytes):
 
 PRIVATE_INGRESS_SOCKET = '/run/homecloud-site-private/ingress.sock'
 
+# The only additional accepted location: bounded owner version proof in 1.1.2.
+# Keep exact matching so arbitrary fourth upstream routes remain forbidden.
+VERSION_PROOF_LOCATION = '''  location ~ "^/api/v1/(?:uploads/version-session|file-versions/[1-9][0-9]*/restore)$" {
+    client_max_body_size 64k;
+    client_body_timeout 15s;
+    proxy_http_version 1.1;
+    proxy_read_timeout 930s;
+    proxy_send_timeout 30s;
+    proxy_ignore_client_abort off;
+    proxy_pass http://frontend:80;
+    proxy_set_header Host ${PUBLIC_HOST};
+    proxy_set_header X-Forwarded-Host ${PUBLIC_HOST};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+  }
+'''
+
 
 def render_private_transport(legacy_template: str, admin_page: bytes):
     """Derive outer and inner nginx configs from the *verified signed* template.
 
-    This structural transform deliberately accepts only the v1.0.9 listener
-    and upstream contract. The host must bind the input bytes to that signed
-    generation before calling it. It does not enroll either container.
+    This structural transform deliberately accepts the original listener
+    and upstream contract plus the exact 1.1.2 owner proof location.
+    The host must bind the input bytes to that signed generation before calling it. It does not enroll either container.
     """
     if type(legacy_template) is not str or len(legacy_template) > 65536:
         raise ValueError('unsupported legacy ingress template')
@@ -149,8 +167,11 @@ def render_private_transport(legacy_template: str, admin_page: bytes):
     proxies = re.findall(r'\bproxy_pass[ \t]+[^;]+;', legacy_template)
     expected_listens = ['listen 80 default_server;', 'listen 443 ssl default_server;', 'listen 443 ssl;']
     frontend = 'proxy_pass http://frontend:80;'
-    if (listens != expected_listens or proxies != [frontend] * 3
-            or legacy_template.count('    ' + frontend) != 3
+    version_count = legacy_template.count(VERSION_PROOF_LOCATION)
+    expected_proxies = 3 + version_count
+    if (version_count not in (0, 1) or listens != expected_listens
+            or proxies != [frontend] * expected_proxies
+            or legacy_template.count('    ' + frontend) != expected_proxies
             or not legacy_template.rstrip().endswith('}')
             or 'set_real_ip_from' in legacy_template or 'real_ip_header' in legacy_template
             or 'error_page 503' in legacy_template):
