@@ -19,6 +19,7 @@ describe("FilesService - Critical Findings (F-01, F-02, MISS-01, MISS-02, MISS-0
       rollbackTransaction: jest.fn(),
       release: jest.fn(),
       manager: {
+        queryRunner: {isTransactionActive:true},
         findOne: jest.fn(),
         find: jest.fn(),
         delete: jest.fn(),

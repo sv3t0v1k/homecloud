@@ -1,3 +1,6 @@
+import { assertVersionRequestActive } from "../files/file-version-request";
+import { FILE_ACTIVITY_RECORDING, recordFileActivity } from "../activity/activity-store";
+import { FILE_VERSION_PUBLICATION, lookupReplacementAdmissionReceipt, lockedReplacementTarget, publishVerifiedReplacement, reserveFileReplacement, requireVersionActor, type ReplacementAdmission } from "../files/file-version-store";
 import { requireSsdUpdateAdmission } from "./ssd-update-admission";
 import { findOwnerAdmissionReceipt, ownerAdmissionOperation, recordOwnerAdmissionReceipt } from "./owner-admission-replay";
 import { PublicUploadAccess } from "./public-upload-access";
@@ -18,6 +21,7 @@ import {
 } from "../storage/storage-accounting";
 import {
   Injectable,
+  Inject,
   Optional,
   NotFoundException,
   ForbiddenException,
@@ -78,6 +82,8 @@ export class UploadsService {
     private usersService: UsersService,
     private configService: ConfigService,
     @Optional() private readonly ssdUploads?: SsdUploadsService,
+    @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication = false,
+    @Optional() @Inject(FILE_ACTIVITY_RECORDING) private readonly activityRecording = false,
   ) {
     this.workspaceResolver = new UploadWorkspaceResolver(storageService);
     const rawMaxFileSize = configService.get("MAX_FILE_SIZE");
@@ -303,11 +309,16 @@ export class UploadsService {
     expectedSha256?: string,
     access?: PublicUploadAccess,
     ownerRequestKey?: string,
+    replacement?: ReplacementAdmission,
   ): Promise<UploadSessionEntity> {
     if (access && ownerRequestKey !== undefined) throw new BadRequestException("Owner key is not available in a public link");
-    const operation = ownerAdmissionOperation(userId, "session", ownerRequestKey, [filename, totalSize, chunkSize, parentId ?? null, expectedSha256 ?? null]);
+    if (replacement && (!this.versionPublication || access || !ownerRequestKey || !expectedSha256))
+      throw new BadRequestException("Replacement requires owner request identity and SHA256");
+    const operation = ownerAdmissionOperation(userId, "session", ownerRequestKey, [filename, totalSize, chunkSize, parentId ?? null, expectedSha256 ?? null,
+      ...(replacement ? ["replace",replacement.fileId,replacement.expectedGeneration] : [])]);
     if (!access && this.ssdUploads?.enabled) {
       const args = [userId, filename, totalSize, chunkSize, parentId, expectedSha256] as const;
+      if (replacement) return this.ssdUploads.createUploadSession(...args, undefined, operation, replacement);
       return operation
         ? this.ssdUploads.createUploadSession(...args, undefined, operation)
         : this.ssdUploads.createUploadSession(...args);
@@ -390,6 +401,8 @@ export class UploadsService {
         throw new ForbiddenException("User not found");
       }
 
+      if(replacement?.actor) await requireVersionActor(manager,userId,replacement.actor);
+      assertVersionRequestActive(replacement?.signal);
       const priorOwnerId = await findOwnerAdmissionReceipt(manager, operation);
       if (priorOwnerId !== undefined) {
         const prior = await manager.findOne(UploadSessionEntity, { where: { id: priorOwnerId, userId, origin: "owner", workspaceId: LEGACY_UPLOAD_WORKSPACE_ID } });
@@ -456,9 +469,14 @@ export class UploadsService {
         shareRootFolderId: access?.shareRootFolderId ?? null,
       });
 
+      assertVersionRequestActive(replacement?.signal);
       const saved = await manager.save(session);
+      if (replacement && operation) await reserveFileReplacement(manager, {
+        ...replacement,userId,sessionId:saved.id,requestId:operation.key.slice(14),
+      });
       await access?.receipt?.(manager, saved);
       await recordOwnerAdmissionReceipt(manager, operation, saved.id);
+      assertVersionRequestActive(replacement?.signal);
       return saved;
     });
 
@@ -478,6 +496,12 @@ export class UploadsService {
     }
 
     return savedSession!;
+  }
+
+  /** Lookup-only exact owner receipt for a lost replacement admission ACK.
+   * Never creates an upload on a cancellation path, never hashes source bytes. */
+  async recoverVersionAdmission(actor:import("../auth/jwt.strategy").UserInfo, input:{filename:string;totalSize:number;chunkSize:number;parentId?:number;expectedSha256:string;requestKey:string;replacementFileId:number;replacementGeneration:string|null}) {
+    return this.withTransaction(manager=>lookupReplacementAdmissionReceipt(manager,actor,input));
   }
 
   private async isSsdSession(userId: number, uploadId: string, access?: PublicUploadAccess): Promise<boolean> {
@@ -738,7 +762,7 @@ export class UploadsService {
       const attemptFinal = this.storageService.generateFinalPath(
         session.userId, `${session.uploadId}.${match[1]}`, session.filename,
       );
-      if (attemptFinal !== committed?.storagePath) {
+      if (attemptFinal !== committed?.storagePath && !await this.protectedVersionPlacement(manager,attemptFinal)) {
         this.assertUploadPath(attemptFinal);
         await fs.promises.unlink(attemptFinal).catch(error => {
           if (error.code !== "ENOENT") throw error;
@@ -752,11 +776,21 @@ export class UploadsService {
     const finalPath = this.storageService.generateFinalPath(session.userId, session.uploadId, session.filename);
     try {
       this.assertUploadPath(finalPath);
-      await fs.promises.unlink(finalPath);
+      if (!await this.protectedVersionPlacement(manager,finalPath)) await fs.promises.unlink(finalPath);
     } catch (error) {
       if ((error as { code?: string }).code !== "ENOENT") throw error;
     }
     return null;
+  }
+
+  // Legacy uncertain-commit recovery must not unlink a placement that has
+  // since become historical, been restored, or transferred to durable cleanup.
+  private async protectedVersionPlacement(manager: EntityManager, storagePath: string): Promise<boolean> {
+    if (!this.versionPublication) return false;
+    const [row]=await manager.query(`SELECT EXISTS(SELECT 1 FROM files WHERE "storagePath"=$1)
+      OR EXISTS(SELECT 1 FROM file_versions WHERE "storagePath"=$1)
+      OR EXISTS(SELECT 1 FROM file_version_cleanup WHERE "storagePath"=$1) AS protected`,[storagePath]);
+    return row.protected===true;
   }
 
   private assertSameInode(fd: number, target: string): void {
@@ -1017,7 +1051,7 @@ export class UploadsService {
         this.assertUploadPath(tempPath);
         this.assertUploadPath(finalPath);
         const filesystem = this.workspaceResolver.filesystem();
-        const writeStream = fs.createWriteStream(finalPath, { flags: "wx" });
+        const writeStream = fs.createWriteStream(finalPath, { flags: "wx", mode: 0o600 });
         // pipeline can reject before an asynchronous fs.open finishes. A destroy
         // request is not a close: retain the session fence until pending open/I/O
         // and fd close have settled, then remove the unpublished destination.
@@ -1168,20 +1202,26 @@ export class UploadsService {
           const accounting = await readStorageCommitments(publication, userId);
           if (!canAddStorageBytes(accounting, 0n))
             throw new ForbiddenException("Storage quota exceeded");
-          const chosenName = await allocateNamespaceName(publication, userId, current.parentId, current.filename, "file");
+          const replacement = this.versionPublication && !access
+            ? await lockedReplacementTarget(publication,current) : undefined;
+          const chosenName = replacement?.name ?? await allocateNamespaceName(publication, userId, current.parentId, current.filename, "file");
           // Exclusive hard link keeps the attempt discoverable by existing TTL cleanup.
           // Each attempt has a unique object key, including after connection loss.
           this.assertUploadPath(attemptFinalPath!);
           await fs.promises.link(attemptPath!, attemptFinalPath!);
           await this.syncDirectory(path.dirname(attemptFinalPath!));
-          const file = publication.create(FileEntity, {
-            name: chosenName, ...this.storageService.placementForPath(attemptFinalPath!),
+          const placement = this.storageService.placementForPath(attemptFinalPath!);
+          const file = replacement ? Object.assign(new FileEntity(), await publishVerifiedReplacement(publication,replacement, {
+            storageLocationId:placement.storageLocationId,relativeObjectKey:placement.relativeObjectKey,storagePath:placement.storagePath,
+            size:String(actualSize),mimeType,sha256:wholeDigest,uploadId,
+          }),{size:actualSize}) : publication.create(FileEntity, {
+            name: chosenName, ...placement,
             size: actualSize, mimeType, checksum: session.expectedSha256 || access ? wholeDigest : undefined,
             contentGeneration: randomUUID(), contentSha256: wholeDigest, contentSize: String(actualSize),
             isFolder: false, parentId: current.parentId || undefined, userId, uploadId,
           });
           await this.authorizeSession(publication, current, access);
-          await publication.save(file);
+          if (!replacement) await publication.save(file);
           await this.usersService.updateStorageUsed(userId, actualSize, publication);
           current.status = "completed";
           current.uploadedSize = actualSize;
@@ -1190,6 +1230,13 @@ export class UploadsService {
           await publication.getRepository(UploadChunkEntity).delete({ sessionId: current.id });
           await this.authorizeSession(publication, current, access);
           await publication.save(current);
+          if (this.activityRecording) {
+            await recordFileActivity(publication,userId,file.id,
+              replacement ? "replace" : current.origin === "public" ? "public-upload" : "upload",
+              replacement ? `replace:${replacement.operationId}` : `upload:${file.id}`);
+          }
+          // Ledger pruning can wait; recheck guest expiry at the final commit boundary.
+          if (access && this.activityRecording) await this.authorizeSession(publication, current, access);
           // From this point a lost COMMIT acknowledgement must preserve the object.
           commitAttempted = true;
           return { file, session: current };
@@ -1368,8 +1415,12 @@ export class UploadsService {
     }
     // Только список собственных сессий: позволяет сверить исходник после потери локальной записи.
     // Общий ответ toSessionMetadata, включая гостевые ссылки, остаётся без хеша исходного файла.
+    const markers: {sessionId:number;fileId:number;expectedGeneration:string}[]=this.versionPublication && visible.length
+      ? await this.uploadSessionRepository.manager.query(`SELECT "sessionId","fileId","expectedGeneration" FROM file_version_operations WHERE "userId"=$1 AND "sessionId"=ANY($2::integer[]) AND kind='replace' AND state='reserved'`,[userId,visible.map(session=>session.id)]) : [];
+    const bySession=new Map(markers.map(marker=>[marker.sessionId,marker]));
     return visible.map((session) => ({
       ...this.toSessionMetadata(session),
+      ...(bySession.has(session.id)?{replacementFileId:bySession.get(session.id)!.fileId,replacementGeneration:bySession.get(session.id)!.expectedGeneration}:{}),
       ...(session.expectedSha256 && /^[a-f0-9]{64}$/.test(session.expectedSha256) ? { expectedSha256: session.expectedSha256 } : {}),
     }));
   }
@@ -1398,7 +1449,10 @@ export class UploadsService {
         await manager
           .getRepository(UploadChunkEntity)
           .delete({ sessionId: session.id });
-        if (!terminal) await manager.delete(UploadSessionEntity, session.id);
+        if (!terminal) {
+          if (this.versionPublication) await manager.update(UploadSessionEntity,session.id,{status:"aborted"});
+          await manager.delete(UploadSessionEntity, session.id);
+        }
         return terminal ? 0 : 1;
       });
     }

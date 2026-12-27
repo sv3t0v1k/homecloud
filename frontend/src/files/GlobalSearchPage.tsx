@@ -1,9 +1,11 @@
 import { supportsThumbnail } from './previewPng'
 import { canPreviewOwnedFile } from './previewCapability'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/errors'
 import { Icon } from '../ui/Icon'
+import { SlidersHorizontal } from 'lucide-react'
+import { SearchFilterPanel } from './SearchFilterPanel'
 import { ActionMenu } from '../ui/ActionMenu'
 import { formatBytes } from '../ui/formatBytes'
 import { PreviewModal } from './PreviewModal'
@@ -16,9 +18,9 @@ import {
 import { downloadOriginalFile } from './download'
 import { searchOrigin } from './searchNavigation'
 import { resolveSearchPath, type PathCache, type SearchCrumb } from './searchPath'
-import { normalizeSearchQuery, parseSearchLocation, SEARCH_PAGE_SIZE, searchRetryAfter } from './searchApi'
+import { activeSearch, filterCount, filterSummary, hasSearchFilters, normalizeSearchQuery, parseSearchLocation, searchLocationKey, searchParams, SEARCH_PAGE_SIZE, searchRetryAfter } from './searchApi'
 import { useGlobalSearch, useSpotlightSession } from './useGlobalSearch'
-import type { SearchFile, SearchFolder } from './searchTypes'
+import type { SearchFile, SearchFilters, SearchFolder, SearchLocation } from './searchTypes'
 import './global-search.css'
 
 type Result = { kind: 'file'; item: SearchFile } | { kind: 'folder'; item: SearchFolder }
@@ -45,10 +47,7 @@ function SearchPageContent({
 }) {
   const inline = Boolean(onClose)
 
-  const [inlineLocation, updateInlineLocation] = useState<{
-    query: string | null
-    offset: number
-  }>(() => inline
+  const [inlineLocation, updateInlineLocation] = useState<SearchLocation>(() => inline
     ? spotlight.getSpotlightLocation()
     : { query: null, offset: 0 },
   )
@@ -57,7 +56,7 @@ function SearchPageContent({
   const spotlightSurface = useRef<HTMLElement>(null)
 
   const setInlineLocation = useCallback((
-    next: { query: string | null; offset: number },
+    next: SearchLocation,
   ) => {
     inlineRestored.current = false
     spotlight.setSpotlightLocation(next)
@@ -69,6 +68,11 @@ function SearchPageContent({
     ? { ...inlineLocation, error: null }
     : parseSearchLocation(new URLSearchParams(location.search))
   const committed = parsed.query
+  const filterStateKey = JSON.stringify(parsed.filters ?? {})
+  const filters = useMemo(() => JSON.parse(filterStateKey) as SearchFilters, [filterStateKey])
+  const active = !parsed.error && activeSearch(committed, filters)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const filterButton = useRef<HTMLButtonElement>(null)
   const focusSearch = !inline && Boolean(location.state && (location.state as { focusSearch?: boolean }).focusSearch)
   const [draft, setDraft] = useState(committed ?? '')
   const draftOnClose = useRef(draft)
@@ -77,7 +81,7 @@ function SearchPageContent({
     if (!inline) return
 
     return () => {
-      if (!draftOnClose.current.trim()) {
+      if (!draftOnClose.current.trim() && !hasSearchFilters(spotlight.getSpotlightLocation().filters)) {
         spotlight.setSpotlightLocation({
           query: null,
           offset: 0,
@@ -90,7 +94,7 @@ function SearchPageContent({
   const spotlightContent = useRef<HTMLDivElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const resultHeading = useRef<HTMLHeadingElement>(null)
-  const { status, data, error, retry, cooldownUntil } = useGlobalSearch(parsed.error ? null : committed, parsed.offset, inline)
+  const { status, data, error, retry, cooldownUntil } = useGlobalSearch(parsed.error ? null : committed, parsed.offset, inline, parsed.error ? undefined : filters)
   const [now, setNow] = useState(Date.now())
   const [preview, setPreview] = useState<SearchFile | null>(null)
   const [share, setShare] = useState<ShareDialogTarget | null>(null)
@@ -183,7 +187,7 @@ function SearchPageContent({
       if (focusSearch) input.current?.focus({ preventScroll: true })
       else heading.current?.focus({ preventScroll: true })
     }
-  }, [committed, parsed.offset, focusSearch, inline])
+  }, [committed, parsed.offset, filterStateKey, focusSearch, inline])
 
   useEffect(() => {
     if (inline && !inlineRestored.current) {
@@ -192,16 +196,15 @@ function SearchPageContent({
   }, [inline])
 
   // Live search with a pause after typing. Existing server
-  // cooldown and request cancellation remain authoritative.
+  // cooldown and request cancellation remain authoritative. A filter
+  // draft pauses live typing so Apply commits one combined request.
   useEffect(() => {
-    if (!inline) return
+    if (!inline || filterOpen) return
 
     const query = normalizeSearchQuery(draft)
 
-    if (!query) {
-      // Clear the visible results immediately, without
-      // erasing the last completed search during editing.
-      // Closing with an empty draft clears saved context.
+    if (!query && (draft.trim() || !hasSearchFilters(filters))) {
+      // Empty without filters returns to idle. Invalid names never search.
       if (!draft.trim() && committed !== null) {
         inlineRestored.current = false
         updateInlineLocation({ query: null, offset: 0 })
@@ -222,7 +225,7 @@ function SearchPageContent({
         return
       }
 
-      setInlineLocation({ query, offset: 0 })
+      setInlineLocation({ query, offset: 0, filters })
     }
 
     let timer = window.setTimeout(
@@ -231,7 +234,7 @@ function SearchPageContent({
     )
 
     return () => window.clearTimeout(timer)
-  }, [inline, draft, committed, cooldownUntil, setInlineLocation])
+  }, [inline, filterOpen, draft, committed, filters, cooldownUntil, setInlineLocation])
   useEffect(() => {
     const deadline = Math.max(cooldownUntil, path?.retryAt ?? 0)
     const current = Date.now()
@@ -269,7 +272,7 @@ function SearchPageContent({
   useEffect(() => {
     if (
       !inline ||
-      !committed ||
+      !active ||
       awaitingQuery ||
       status !== 'ready' ||
       inlineRestored.current
@@ -278,10 +281,7 @@ function SearchPageContent({
     const surface = spotlightSurface.current
     if (!surface) return
 
-    const currentPage = spotlight.snapshot(JSON.stringify([
-      inlineLocation.query,
-      inlineLocation.offset,
-    ]))
+    const currentPage = spotlight.snapshot(searchLocationKey(inlineLocation))
 
     // Do not consume the saved position on a stale render.
     // Wait for the actual result of the active acquisition.
@@ -316,7 +316,7 @@ function SearchPageContent({
 
     surface.scrollTop = saved.scrollTop
     result?.focus({ preventScroll: true })
-  }, [inline, committed, awaitingQuery, status, data, inlineLocation, spotlight])
+  }, [inline, active, awaitingQuery, status, data, inlineLocation, spotlight])
 
   const pathResult = path?.result
   useEffect(() => {
@@ -331,18 +331,44 @@ function SearchPageContent({
     return () => controller.abort()
   }, [pathResult, pathRevision])
 
+  function validateDraft(candidate: SearchFilters): boolean {
+    if ((!normalizedDraft && !!draft.trim()) || (!normalizedDraft && !hasSearchFilters(candidate))) {
+      setValidation(draft.trim().length < 2 ? 'Введите не меньше двух символов.' : 'Название должно содержать не больше 100 символов без управляющих знаков.')
+      input.current?.focus()
+      return false
+    }
+    setValidation(null)
+    return true
+  }
+
+  function commitLocation(next: SearchLocation) {
+    if (inline) setInlineLocation(next)
+    else {
+      const url = searchParams(next).toString()
+      navigate(`/files/search${url ? '?' + url : ''}`, { state: { returnTo, focusResults: true } })
+    }
+  }
+
+  function applyFilters(candidate: SearchFilters): boolean {
+    if (draft.trim() && !validateDraft(candidate)) return false
+    setValidation(null)
+    const next = { query: normalizedDraft, offset: 0, filters: candidate }
+    if (searchLocationKey(next) !== searchLocationKey(parsed) || parsed.error) commitLocation(next)
+    return true
+  }
+
+  function closeFilters() {
+    setFilterOpen(false)
+    filterButton.current?.focus({ preventScroll: true })
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault()
-    const query = normalizeSearchQuery(draft)
-    if (!query) { setValidation(draft.trim().length < 2 ? 'Введите не меньше двух символов.' : 'Название должно содержать не больше 100 символов без управляющих знаков.'); input.current?.focus(); return }
-    setValidation(null)
+    if (!validateDraft(filters)) return
     if (remaining || busy) return
-    if (query === committed && parsed.offset === 0 && !parsed.error) { retry(); return }
-    if (inline) {
-      setInlineLocation({ query, offset: 0 })
-      return
-    }
-    navigate(`/files/search?${new URLSearchParams({ q: query })}`, { state: { returnTo, focusResults: true } })
+    const next = { query: normalizedDraft, offset: 0, filters }
+    if (searchLocationKey(next) === searchLocationKey(parsed) && !parsed.error) { retry(); return }
+    commitLocation(next)
   }
 
   function retrySearch() {
@@ -354,15 +380,9 @@ function SearchPageContent({
     if (Date.now() < cooldownUntil || busy) return
 
     if (inline) {
-      const query = normalizeSearchQuery(draft)
-
-      if (!query) {
-        input.current?.focus()
-        return
-      }
-
-      if (query !== committed) {
-        setInlineLocation({ query, offset: 0 })
+      if (!validateDraft(filters)) return
+      if (normalizedDraft !== committed) {
+        setInlineLocation({ query: normalizedDraft, offset: 0, filters })
         return
       }
     }
@@ -395,13 +415,13 @@ function SearchPageContent({
     })
   }
   function changePage(offset: number) {
-    if (!committed || busy || remaining || awaitingQuery) return
+    if (!active || busy || remaining || awaitingQuery) return
     if (inline) {
-      setInlineLocation({ query: committed, offset })
+      setInlineLocation({ query: committed, offset, filters })
       resultHeading.current?.focus({ preventScroll: true })
       return
     }
-    navigate(`/files/search?${new URLSearchParams({ q: committed, ...(offset ? { offset: String(offset) } : {}) })}`, { state: { returnTo, focusResults: true, scrollResults: true } })
+    navigate(`/files/search?${searchParams({ query: committed, offset, filters })}`, { state: { returnTo, focusResults: true, scrollResults: true } })
     resultHeading.current?.focus({ preventScroll: true })
   }
   async function download(file: SearchFile) {
@@ -494,8 +514,13 @@ function SearchPageContent({
     } : undefined}
     className={`global-search-page${inline ? ' spotlight-search' : ''}`}
     aria-labelledby="global-search-title"
-    data-spotlight-idle={inline && !committed && !awaitingQuery ? 'true' : undefined}
+    data-spotlight-idle={inline && !active && !awaitingQuery ? 'true' : undefined}
     onKeyDown={event => {
+      if (event.key === 'Escape' && filterOpen && !event.defaultPrevented && !document.querySelector('[aria-modal="true"]')) {
+        event.preventDefault()
+        closeFilters()
+        return
+      }
       if (!inline || event.defaultPrevented ||
           document.querySelector('[aria-modal="true"]')) return
 
@@ -549,15 +574,17 @@ function SearchPageContent({
         draftOnClose.current = value
         setDraft(value)
         setValidation(null)
-      }} onKeyDown={event => { if (!inline && event.key === 'Escape') { setDraft(''); setValidation(null) } }} aria-invalid={Boolean(validation || parsed.error) || undefined} aria-describedby="global-search-help" /></div>{!inline ? <button className="button button--primary search-submit" disabled={busy || remaining > 0} type="submit">{busy ? 'Ищем…' : 'Найти'}<Icon name="chevron" /></button> : null}</div>
+      }} onKeyDown={event => { if (!inline && event.key === 'Escape') { setDraft(''); setValidation(null) } }} aria-invalid={Boolean(validation || parsed.error) || undefined} aria-describedby="global-search-help" /></div><button ref={filterButton} type="button" className="button button--ghost search-filter-toggle" aria-label="Фильтры" aria-expanded={filterOpen} aria-controls={filterOpen ? 'search-filter-panel' : undefined} onClick={() => setFilterOpen(value => !value)}><SlidersHorizontal aria-hidden="true" size={18} /><span className="search-filter-label">Фильтры</span>{filterCount(filters) ? <span className="search-filter-count" aria-label={`Активные фильтры: ${filterCount(filters)}`}>{filterCount(filters)}</span> : null}</button>{!inline ? <button className="button button--primary search-submit" disabled={busy || remaining > 0} type="submit">{busy ? 'Ищем…' : 'Найти'}<Icon name="chevron" /></button> : null}</div>
+      {filterOpen ? <SearchFilterPanel key={filterStateKey} applied={filters} disabled={remaining > 0} onApply={applyFilters} onClose={closeFilters} /> : null}
+      {hasSearchFilters(filters) ? <div className="search-filter-summary" aria-label="Применённые фильтры">{filterSummary(filters).map((label, index) => <span className="search-filter-chip" key={index}>{label}</span>)}<button type="button" className="button button--ghost search-filter-clear" onClick={() => applyFilters({})}>Сбросить фильтры</button></div> : null}
       <p className={validation || parsed.error
       ? 'search-help is-error'
-      : inline ? 'search-help sr-only' : 'search-help'} id="global-search-help" role={validation || parsed.error ? 'alert' : undefined}>{validation || parsed.error || (inline ? 'От 2 символов · Enter для поиска' : 'От 2 до 100 символов. Нажмите Enter, чтобы начать поиск.')}</p>
+      : inline ? 'search-help sr-only' : 'search-help'} id="global-search-help" role={validation || parsed.error ? 'alert' : undefined}>{validation || parsed.error || (inline ? 'От 2 символов или выберите фильтры · Enter для поиска' : 'От 2 до 100 символов или фильтры без названия. Нажмите Enter, чтобы начать поиск.')}</p>
     </form>
     {actionNotice ? <p className="search-notice" role="status">{actionNotice}</p> : null}
     {error && (!awaitingQuery || error.status === 429) ? <div className="search-error" role="alert"><Icon name="search" /><div><h2>{searchErrorTitle(error)}</h2><p>{error.status === 429 ? <><span>Запрос сохранён. </span><span aria-hidden="true">{remaining > 0 ? `Повторить через ${remaining} с.` : 'Можно повторить поиск.'}</span><span className="sr-only">{remaining > 0 ? 'Дождитесь окончания ограничения.' : 'Можно повторить поиск.'}</span></> : searchErrorDetail(error)}</p><button className="button button--ghost" type="button" onClick={retrySearch} disabled={remaining > 0}>{error.status === 400 ? 'Изменить запрос' : 'Повторить'}</button></div></div> : null}
     <div className="search-results" aria-busy={busy} style={busy && data && !inline ? { minHeight: Math.max(300, count * 82) } : undefined}>
-      <div className="search-results-heading"><h2 ref={resultHeading} tabIndex={-1}>{committed ? <>Результаты для «{committed}»</> : 'Найдите нужное в своём облаке'}</h2>{data && count > 0 && !awaitingQuery ? <span className="mono">{parsed.offset + 1}–{parsed.offset + count}</span> : null}</div>
+      <div className="search-results-heading"><h2 ref={resultHeading} tabIndex={-1}>{committed ? <>Результаты для «{committed}»</> : active ? 'Результаты по фильтрам' : 'Найдите нужное в своём облаке'}</h2>{data && count > 0 && !awaitingQuery ? <span className="mono">{parsed.offset + 1}–{parsed.offset + count}</span> : null}</div>
       <p className="sr-only" role="status">{busy ? 'Поиск выполняется' : status === 'ready' ? count ? `На странице результатов: ${count}` : 'Совпадений не найдено' : ''}</p>
       {busy ? <div className="search-skeleton" aria-hidden="true">{[0, 1, 2, 3].map(n => <div className="skeleton-row" key={n}><span className="skeleton-icon" /><span className="skeleton-line" /><span className="skeleton-line skeleton-short" /></div>)}</div> : null}
       {awaitingQuery && !busy ? (
@@ -567,12 +594,12 @@ function SearchPageContent({
             : 'Введите от 2 до 100 символов.'}
         </p>
       ) : null}
-      {!busy && !awaitingQuery && !committed && !parsed.error ? <div className="search-empty"><Icon name="search" />{inline ? <p>Введите название файла или папки</p> : <><h3>Файл рядом. Нужно вспомнить название.</h3><p>Ищите среди файлов и папок на любой глубине.<br />Результаты появятся после отправки запроса.</p></>}</div> : null}
-      {!busy && !awaitingQuery && status === 'ready' && !count ? <div className="search-empty"><Icon name="search" /><h3>Ничего не найдено</h3><p>Попробуйте часть названия или другое написание.<br />Поиск учитывает название, а не содержимое файла.</p></div> : null}
+      {!busy && !awaitingQuery && !active && !parsed.error ? <div className="search-empty"><Icon name="search" />{inline ? <p>Введите название или выберите фильтры</p> : <><h3>Файл рядом. Нужно вспомнить название.</h3><p>Ищите среди файлов и папок на любой глубине.<br />Результаты появятся после отправки запроса.</p></>}</div> : null}
+      {!busy && !awaitingQuery && status === 'ready' && !count ? <div className="search-empty"><Icon name="search" /><h3>Ничего не найдено</h3><p>Попробуйте часть названия, другое написание или измените фильтры.<br />Поиск учитывает метаданные, а не содержимое файла.</p></div> : null}
       {data && !busy && !awaitingQuery ? <>{status === 'error' ? <p className="search-help">Показаны предыдущие результаты. Обновите поиск перед открытием объекта.</p> : null}{rows(data.folders.map(item => ({ kind: 'folder', item })), 'Папки')}{rows(data.files.map(item => ({ kind: 'file', item })), 'Файлы')}</> : null}
     </div>
 
-    {data && !busy && !awaitingQuery && count && (!inline || parsed.offset > 0 || data.hasMore) ? <footer className="search-pagination"><span className="search-pagination-note">Папки идут первыми · по названию</span><nav aria-label="Страницы поиска"><button className="button button--ghost" disabled={parsed.offset === 0 || remaining > 0} onClick={() => changePage(Math.max(0, parsed.offset - SEARCH_PAGE_SIZE))} type="button"><Icon name="arrow-left" />Назад</button><button className="button button--ghost" disabled={!data.hasMore || parsed.offset + SEARCH_PAGE_SIZE > 10000 || remaining > 0} onClick={() => changePage(parsed.offset + SEARCH_PAGE_SIZE)} type="button">Дальше<Icon name="chevron" /></button></nav>{data.hasMore && parsed.offset + SEARCH_PAGE_SIZE > 10000 ? <p>Слишком много совпадений. Уточните название.</p> : null}</footer> : null}
+    {data && !busy && !awaitingQuery && count && (!inline || parsed.offset > 0 || data.hasMore) ? <footer className="search-pagination"><span className="search-pagination-note">Папки идут первыми · по названию</span><nav aria-label="Страницы поиска"><button className="button button--ghost" disabled={parsed.offset === 0 || remaining > 0} onClick={() => changePage(Math.max(0, parsed.offset - SEARCH_PAGE_SIZE))} type="button"><Icon name="arrow-left" />Назад</button><button className="button button--ghost" disabled={!data.hasMore || parsed.offset + SEARCH_PAGE_SIZE > 10000 || remaining > 0} onClick={() => changePage(parsed.offset + SEARCH_PAGE_SIZE)} type="button">Дальше<Icon name="chevron" /></button></nav>{data.hasMore && parsed.offset + SEARCH_PAGE_SIZE > 10000 ? <p>{hasSearchFilters(filters) ? 'Слишком много совпадений. Уточните фильтры или название.' : 'Слишком много совпадений. Уточните название.'}</p> : null}</footer> : null}
     </div>
     {preview ? <PreviewModal
       file={preview}

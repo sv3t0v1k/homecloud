@@ -1092,7 +1092,91 @@ def restore_external_bytes(stage_fd, target_fd, manifest, *, revalidate_stage,
     check()
 
 
+# Read only paths for retained version objects and the corresponding current
+# generation. An ordinary archive can reconstruct only the bound managed root.
+# Emit JSON lines (size as decimal text, not a floating-point JSON number).
+VERSION_ARCHIVE_MANIFEST_SQL = r"""
+SELECT set_config('homecloud.archive_root', :'archive_root', false) AS archive_root \gset
+SELECT CASE WHEN to_regclass('public.file_versions') IS NULL THEN
+  'SELECT NULL::text WHERE false'
+ELSE $version_manifest$
+  WITH retained AS (
+    SELECT "storageLocationId", "relativeObjectKey", "storagePath", size,
+      "contentGeneration", "contentSha256", "contentSize" FROM public.file_versions
+    UNION ALL
+    SELECT f."storageLocationId",f."relativeObjectKey",f."storagePath",f.size,
+      f."contentGeneration",f."contentSha256",f."contentSize"
+    FROM public.files f WHERE NOT f."isFolder" AND
+      EXISTS (SELECT 1 FROM public.file_versions v WHERE v."fileId"=f.id)
+  ) SELECT json_build_object(
+    'path', CASE WHEN l.id='f2f5c4b0-8d57-4c49-9f8c-0d095b344601'::uuid
+      AND l."machineKey"='legacy-storage' AND l."mountKey"='legacy-storage'
+      AND r."storagePath"=rtrim(current_setting('homecloud.archive_root'),'/')||'/'||r."relativeObjectKey"
+      THEN r."relativeObjectKey" ELSE NULL END,
+    'size',r.size::text,
+    'sha256',CASE WHEN r."contentGeneration" IS NOT NULL AND r."contentSize"=r.size
+      THEN r."contentSha256" ELSE NULL END)
+  FROM retained r LEFT JOIN public.storage_locations l ON l.id=r."storageLocationId"
+$version_manifest$ END \gexec
+"""
+
+
+def retained_archive_manifest(lines):
+    expected = {}
+    for line in lines:
+        row = json.loads(line)
+        require(isinstance(row, dict) and set(row) == {'path', 'size', 'sha256'},
+                "Invalid retained generation manifest")
+        path, size, sha = row['path'], row['size'], row['sha256']
+        require(isinstance(path, str) and isinstance(size, str) and re.fullmatch(r'0|[1-9][0-9]{0,15}', size) is not None
+                and int(size) <= 9007199254740991 and isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha) is not None,
+                "Unverified retained generation manifest")
+        parts = archive_parts(tarfile.TarInfo(path))
+        require(parts and '/'.join(parts) == path and parts != (IDENTITY_MARKER,) and parts not in expected,
+                "Ambiguous retained generation placement")
+        expected[parts] = (int(size), sha)
+    return expected
+
+
+def verify_retained_archive(archive_path, expected):
+    # No extra archive pass for installations without retained file versions.
+    if not expected:
+        return 0
+    remaining = set(expected)
+    with tarfile.open(archive_path, 'r|gz') as archive:
+        for member, parts, historical in checked_archive_members(archive):
+            if parts not in expected:
+                continue
+            size, sha = expected[parts]
+            require(member.isfile() and not historical and member.size == size,
+                    "Retained generation size or type mismatch")
+            stream = archive.extractfile(member)
+            require(stream is not None, "Missing retained generation content")
+            h = hashlib.sha256()
+            count = 0
+            with stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    count += len(block)
+                    h.update(block)
+            require(count == size and h.hexdigest() == sha,
+                    "Retained generation checksum mismatch")
+            remaining.remove(parts)
+    require(not remaining, "Retained generation missing from archive")
+    return len(expected)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["version-manifest-sql"]:
+        print(VERSION_ARCHIVE_MANIFEST_SQL)
+        raise SystemExit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == "verify-version-archive":
+        try:
+            count = verify_retained_archive(sys.argv[2], retained_archive_manifest(sys.stdin))
+            print(f"  Retained generation archive verification: OK ({count} objects)")
+        except (ValueError, OSError, tarfile.TarError):
+            print("ERROR: retained generation archive validation failed", file=sys.stderr)
+            raise SystemExit(1)
+        raise SystemExit(0)
     if len(sys.argv) != 3 or sys.argv[1] not in ("scan-archive", "sparse-metadata"):
         raise SystemExit("Use the verified restore maintenance lifecycle")
     try:

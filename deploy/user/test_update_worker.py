@@ -5652,6 +5652,162 @@ class H041ImageTests(WorkerCase):
                         [worker.MIB, worker.MIB],
                     )
 
+    def test_shared_backend_preview_image_is_pulled_once_and_counted_once(self):
+        observed = {'Os': 'linux', 'Architecture': 'amd64', 'Id': self.artifact['config_digest']}
+        def inspect(*_):
+            if not worker.compose.call_count:
+                raise worker.Refusal('missing')
+            return observed
+        with mock.patch.multiple(worker,
+                runtime_qualification=mock.Mock(return_value={'backend': self.artifact}),
+                inspect_candidate_image=mock.Mock(side_effect=inspect),
+                registry_image_bytes=mock.Mock(return_value=worker.MIB),
+                check_pull_capacity=mock.Mock(), compose=mock.Mock()):
+            worker.qualify_staged_images(self.config, self.deps, self.candidate, self.config,
+                                         {'backend': OLD_BACKEND, 'preview-worker': OLD_BACKEND})
+            self.assertEqual(worker.inspect_candidate_image.call_count, 2)
+            worker.registry_image_bytes.assert_called_once_with(self.deps, OLD_BACKEND, self.artifact)
+            worker.check_pull_capacity.assert_called_once_with(self.config, self.deps, [worker.MIB])
+            worker.compose.assert_called_once_with(self.config, self.deps, 'pull', 'backend')
+
+    def test_shared_cached_image_is_inspected_once_without_pull(self):
+        observed = {'Os': 'linux', 'Architecture': 'amd64', 'Id': self.artifact['config_digest']}
+        with mock.patch.multiple(worker,
+                runtime_qualification=mock.Mock(return_value={'backend': self.artifact}),
+                inspect_candidate_image=mock.Mock(return_value=observed),
+                registry_image_bytes=mock.Mock(), check_pull_capacity=mock.Mock(), compose=mock.Mock()):
+            worker.qualify_staged_images(self.config, self.deps, self.candidate, self.config,
+                                         {'backend': OLD_BACKEND, 'preview-worker': OLD_BACKEND})
+            worker.inspect_candidate_image.assert_called_once_with(self.config, self.deps, OLD_BACKEND)
+            worker.registry_image_bytes.assert_not_called()
+            worker.compose.assert_not_called()
+            worker.check_pull_capacity.assert_called_once_with(self.config, self.deps, [])
+
+    def test_shared_reference_with_conflicting_signed_identity_refuses_before_pull(self):
+        other = {**self.artifact, 'config_digest': 'sha256:' + 'f' * 64}
+        with mock.patch.multiple(worker,
+                runtime_qualification=mock.Mock(return_value={'backend': self.artifact, 'frontend': other}),
+                inspect_candidate_image=mock.Mock(side_effect=worker.Refusal('missing')),
+                registry_image_bytes=mock.Mock(return_value=worker.MIB),
+                check_pull_capacity=mock.Mock(), compose=mock.Mock()):
+            with self.assertRaisesRegex(worker.Refusal, 'conflicting signed image qualification'):
+                worker.qualify_staged_images(self.config, self.deps, self.candidate, self.config,
+                                             {'backend': OLD_BACKEND, 'frontend': OLD_BACKEND})
+            worker.compose.assert_not_called()
+
+    def test_timing_has_fixed_labels_monotonic_duration_and_verified_bytes(self):
+        import io
+        from contextlib import redirect_stderr
+        output = io.StringIO()
+        with redirect_stderr(output), mock.patch.object(worker.time, 'monotonic_ns', side_effect=[10_000_000_000, 10_125_000_000]):
+            with worker.timed_update_stage('CHECKPOINT_HASH', bytes_count=321):
+                pass
+        self.assertEqual(output.getvalue(), 'UPDATE_TIMING stage=CHECKPOINT_HASH result=ok elapsed_ms=125 bytes=321\n')
+
+    def test_timing_failure_preserves_error_without_leaking_details_or_bytes(self):
+        import io
+        from contextlib import redirect_stderr
+        output = io.StringIO()
+        error = OSError('/private/backup/file')
+        with redirect_stderr(output), mock.patch.object(worker.time, 'monotonic_ns', side_effect=[1_000_000_000, 2_000_000_000]):
+            with self.assertRaises(OSError) as raised:
+                with worker.timed_update_stage('CHECKPOINT_HASH', bytes_count=321):
+                    raise error
+        self.assertIs(raised.exception, error)
+        self.assertEqual(output.getvalue(), 'UPDATE_TIMING stage=CHECKPOINT_HASH result=failed elapsed_ms=1000\n')
+
+    def test_reporting_never_overwrites_foreign_manual_or_terminal_receipt(self):
+        identity = 'a' * 64
+        path = self.base / 'status' / 'current.json'
+        self.assertFalse(worker.report_update_phase(identity, self.deps, 'START_DATABASE'))
+        self.assertFalse(path.exists())
+        for existing, state, phase in ((identity, 'MANUAL_RECOVERY_REQUIRED', 'RECOVER'),
+                                       (identity, 'INSTALLED', 'COMPLETE'),
+                                       ('b' * 64, 'RUNNING', 'BACKUP')):
+            worker.publish_status(existing, state, phase, self.deps)
+            before = path.read_bytes()
+            self.assertFalse(worker.report_update_phase(identity, self.deps, 'START_DATABASE'))
+            self.assertEqual(path.read_bytes(), before)
+        worker.publish_status(identity, 'RUNNING', 'BACKUP', self.deps)
+        self.assertTrue(worker.report_update_phase(identity, self.deps, 'START_DATABASE'))
+        self.assertEqual(json.loads(path.read_bytes())['phase'], 'START_DATABASE')
+
+    def test_progress_does_not_repair_a_malformed_running_receipt(self):
+        identity = 'a' * 64
+        path = self.base / 'status' / 'current.json'
+        worker.publish_status(identity, 'RUNNING', 'BACKUP', self.deps)
+        state = json.loads(path.read_bytes())
+        state.pop('updatedAt')
+        raw = json.dumps(state).encode()
+        path.write_bytes(raw)
+        self.assertFalse(worker.report_update_phase(identity, self.deps, 'START_DATABASE'))
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_full_archive_hash_is_measured_and_rejects_equal_size_tampering(self):
+        import io
+        from contextlib import redirect_stderr
+        archive = self.base / 'synthetic.bin'
+        content = b'A' * (2 * worker.MIB + 13)
+        archive.write_bytes(content)
+        archive.chmod(0o600)
+        expected = hashlib.sha256(content).hexdigest()
+        output = io.StringIO()
+        with redirect_stderr(output):
+            worker.verify_rollback_artifact(archive, len(content), expected)
+            archive.write_bytes(b'B' + content[1:])
+            with self.assertRaisesRegex(worker.Refusal, 'content integrity mismatch'):
+                worker.verify_rollback_artifact(archive, len(content), expected)
+        lines = output.getvalue().splitlines()
+        self.assertRegex(lines[0], rf'^UPDATE_TIMING stage=CHECKPOINT_HASH result=ok elapsed_ms=\d+ bytes={len(content)}$')
+        self.assertRegex(lines[1], r'^UPDATE_TIMING stage=CHECKPOINT_HASH result=failed elapsed_ms=\d+$')
+
+    def test_installation_qualifies_images_before_capture_and_reports_actual_phase(self):
+        identity = self.candidate['manifest_sha256']
+        installed, _ = worker.read_installed_lock()
+        entry = {'manifestSha256': identity, 'tag': self.candidate['tag']}
+        path = self.base / 'status' / 'current.json'
+        events = []
+        def phase(expected):
+            value = json.loads(path.read_bytes())
+            self.assertEqual(value['status'], 'RUNNING')
+            self.assertEqual(value['manifestSha256'], identity)
+            self.assertEqual(value['phase'], expected)
+            events.append(expected)
+        def stage(*args, **kwargs):
+            phase('STAGE_DEPLOYMENT')
+            return self.candidate, b'', self.project, self.config, self.refs, []
+        def capture(*args, **kwargs):
+            phase('CHECK_COMPATIBILITY')
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                events.clear()
+                def images(*_):
+                    phase('VERIFY_IMAGES')
+                    if refused:
+                        raise worker.Refusal('fixture signed image mismatch')
+                with mock.patch.multiple(worker,
+                        load_public_key=mock.Mock(return_value=b'key'),
+                        verify_local_deployment=mock.Mock(return_value=(installed, b'')),
+                        check_deployment_compatibility=mock.Mock(),
+                        verify_recovery_runtime=mock.Mock(return_value=('fixture', 'a' * 64)),
+                        load_signed_module=mock.Mock(return_value={}),
+                        verify_recovery_services=mock.Mock(), check_applied_history=mock.Mock(),
+                        load_release_catalog=mock.Mock(return_value={}),
+                        highest_release=mock.Mock(return_value=entry), stage_release=mock.Mock(side_effect=stage),
+                        cleanup_failed_retention=mock.Mock(), qualify_staged_images=mock.Mock(side_effect=images),
+                        check_staged_postgres=mock.Mock(side_effect=lambda *a, **k: phase('CHECK_COMPATIBILITY')),
+                        capture_and_activate=mock.Mock(side_effect=capture)):
+                    if refused:
+                        with self.assertRaises(worker.Refusal):
+                            worker.install_signed_bundle(self.config, self.deps, (), identity, installed)
+                        self.assertEqual(events, ['STAGE_DEPLOYMENT', 'VERIFY_IMAGES'])
+                        self.assertEqual(json.loads(path.read_bytes())['phase'], 'PREPARATION')
+                        worker.capture_and_activate.assert_not_called()
+                    else:
+                        worker.install_signed_bundle(self.config, self.deps, (), identity, installed)
+                        self.assertEqual(events, ['STAGE_DEPLOYMENT', 'VERIFY_IMAGES', 'CHECK_COMPATIBILITY', 'CHECK_COMPATIBILITY'])
+                        worker.capture_and_activate.assert_called_once()
+
     def test_pull_preserves_signed_image_identity_check(self):
         observed = {
             'Os': 'linux',

@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { randomUUID } from "node:crypto";
@@ -85,6 +86,7 @@ postgres("S2: обе очередности допуска и штатной м�
     try {
       await new CreateArchiveDownloadCapabilities1792831200000().up(migration);
       await new FileCopyAdmission1792831300000().up(migration);
+      await new CreateFileActivity1792833600000().up(migration);
     } finally {
       await migration.release();
     }

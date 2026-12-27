@@ -28,6 +28,7 @@ describe("FilesService - Authorization Boundary", () => {
     rollbackTransaction: jest.fn(),
     release: jest.fn(),
     manager: {
+        queryRunner: {isTransactionActive:true},
       findOne: jest.fn(),
       find: jest.fn(),
       delete: jest.fn(),

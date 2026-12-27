@@ -1,6 +1,9 @@
+import { FILE_VERSION_PUBLICATION, queueVersionedFilesForDeletion } from "../files/file-version-store";
 import {
   ConflictException,
   Injectable,
+  Optional,
+  Inject,
   Logger,
   NotFoundException,
   OnModuleDestroy,
@@ -41,6 +44,7 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly database: DataSource,
     private readonly storage: StorageService,
+    @Optional() @Inject(FILE_VERSION_PUBLICATION) private readonly versionPublication=false,
   ) {
     this.workspaceResolver = new UploadWorkspaceResolver(storage);
   }
@@ -182,8 +186,15 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
 
         // Resolve every physical destination before deleting its metadata.
         // The journal is committed atomically with the account tombstone.
+        const queued=this.versionPublication ? await queueVersionedFilesForDeletion(manager,id,files.map(f=>f.id),false) : new Set<number>();
+        if(this.versionPublication) {
+          // Existing SSD recovery-record guard above remains intact. Legacy
+          // terminal receipts may be removed; queued physical objects survive.
+          await manager.query(`UPDATE file_version_cleanup SET "quotaHeld"=false WHERE "userId"=$1`,[id]);
+          await manager.query(`DELETE FROM file_version_operations WHERE "userId"=$1 AND state IN ('committed','cancelled')`,[id]);
+        }
         const payload: UserDeletionCleanupPayload = {
-          files: files.flatMap((file) => file.storagePath
+          files: files.flatMap((file) => !queued.has(file.id) && file.storagePath
             ? [{ path: this.storage.resolveFilePath(file, true) }]
             : []),
           uploads: sessions.map((session) => ({
@@ -269,7 +280,28 @@ export class AdminUserDeletionService implements OnModuleInit, OnModuleDestroy {
 
     if (!cleanupPending) {
       try {
-        await this.database.manager.delete(UserDeletionEntity, { userId });
+        cleanupPending = await this.database.transaction(async manager => {
+          if (this.versionPublication) {
+            const [queue] = await manager.query(
+              `SELECT EXISTS(SELECT 1 FROM file_version_cleanup WHERE "userId"=$1) AS pending`,
+              [userId],
+            );
+            if (!queue || typeof queue.pending !== "boolean") {
+              throw new Error("Version cleanup state unavailable");
+            }
+            if (queue.pending) {
+              // Legacy cleanup completed successfully. Retain the tombstone
+              // until the owner's separate version journal has physically
+              // drained, without re-unlinking completed legacy paths on retry.
+              await manager.update(UserDeletionEntity, { userId }, {
+                payload: { files: [], uploads: [] },
+              });
+              return true;
+            }
+          }
+          await manager.delete(UserDeletionEntity, { userId });
+          return false;
+        });
       } catch {
         cleanupPending = true;
         this.logger.error(`Failed to close cleanup journal for removed user ${userId}`);

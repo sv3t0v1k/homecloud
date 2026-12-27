@@ -1,3 +1,7 @@
+import { FileVersionsService } from "./file-versions.service";
+import { FileVersionsController } from "./file-versions.controller";
+import { FILE_VERSION_PUBLICATION } from "./file-version-store";
+import { FileVersionCleanupService } from "./file-version-cleanup.service";
 import { ArchiveDownloadsService } from "./archive-downloads.service";
 import { ArchivePrepareController, NativeArchiveController } from "./archive-downloads.controller";
 import { DownloadCapabilityService } from "./download-capability.service";
@@ -20,8 +24,8 @@ import { AuthModule } from "../auth/auth.module";
     UsersModule,
     AuthModule,
   ],
-  providers: [FilesService, FileCopyAdmissionService, DownloadCapabilityService, ArchiveDownloadsService],
-  controllers: [FilesController, NativeDownloadsController, ArchivePrepareController, NativeArchiveController],
-  exports: [FilesService],
+  providers: [{ provide: FILE_VERSION_PUBLICATION, useValue:true }, FilesService, FileCopyAdmissionService, DownloadCapabilityService, ArchiveDownloadsService, FileVersionCleanupService, FileVersionsService],
+  controllers: [FilesController, NativeDownloadsController, ArchivePrepareController, NativeArchiveController, FileVersionsController],
+  exports: [FilesService, FileVersionsService],
 })
 export class FilesModule {}

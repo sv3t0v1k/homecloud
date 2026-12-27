@@ -48,6 +48,23 @@ describe("GS-1A: HTTP search contract", () => {
     expect(search).toHaveBeenCalledWith(42, "Привет", 20, 0);
   });
 
+  it("accepts filter-only search with exact integer bytes and UTC boundaries", async () => {
+    await request(app.getHttpServer()).get("/api/v1/files/search")
+      .query({ type: "video", ext: "mp4", minBytes: "9007199254740993", modifiedFrom: "2026-11-01T00:00:00.000Z" }).expect(200);
+    expect(search).toHaveBeenCalledWith(42, null, 20, 0, {
+      type: "video", ext: "mp4", minBytes: "9007199254740993", modifiedFrom: "2026-11-01T00:00:00.000Z",
+    });
+  });
+  it.each([
+    "q=ab&ext=mp4&ext=mov", "q=ab&ext=mp%25", "q=ab&type=unknown", "q=ab&minBytes=9223372036854775808",
+    "q=ab&minBytes=2&maxBytes=1", "q=ab&modifiedFrom=2026-02-30T00:00:00.000Z",
+    "modifiedFrom=2026-12-01T00:00:00.000Z&modifiedBefore=2026-12-01T00:00:00.000Z",
+    "type=folder&minBytes=0", "q=ab&userId=1", "q=&type=video", "offset=0",
+  ])("rejects malformed or ambiguous filters %s", async (query) => {
+    await request(app.getHttpServer()).get("/api/v1/files/search?" + query).expect(400);
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("accepts explicit valid pagination", async () => {
     await request(app.getHttpServer())
       .get("/api/v1/files/search")

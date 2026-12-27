@@ -1,3 +1,5 @@
+import { recordFileActivity } from "../activity/activity-store";
+import { lockedReplacementTarget, publishVerifiedReplacement } from "../files/file-version-store";
 import { recordStorageBytes } from "../diagnostics/storage-telemetry";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -50,12 +52,14 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     private readonly db: DataSource,
     private readonly mode: "isolated" | "ssd" = "isolated",
     private readonly access?: PublicUploadAccess,
+    private readonly versionPublication = false,
+    private readonly activityRecording = false,
   ) {}
 
   withPublicAccess(access: PublicUploadAccess): PostgresSsdFinalizationStore {
     if (this.mode !== "ssd" || !access)
       throw new Error("Public finalization requires the SSD store");
-    return new PostgresSsdFinalizationStore(this.db, "ssd", access);
+    return new PostgresSsdFinalizationStore(this.db, "ssd", access, this.versionPublication, this.activityRecording);
   }
 
   private canFinalizeOwnerName(session: { origin?: string; workspaceId?: string }): boolean {
@@ -246,7 +250,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     );
     // Once cleaned, ordinary file lifecycle is released. The retained journal remains the commit receipt.
     if (row.cleanupState === "cleaned") {
-      const file = files.find((value: FileEntity) => value.id === row.fileId);
+      const file = files.find((value: FileEntity) => value.id === row.fileId && value.uploadId === row.uploadId);
       if (this.access) {
         const [session] = await manager.query(
           `SELECT ${this.selectedSessionColumns} FROM upload_sessions WHERE id=$1 FOR SHARE`,
@@ -294,7 +298,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     // Startup recovery has no proof. It can only clean an already committed
     // public operation. Resuming publication requires a fresh scoped request.
     if (cancellation) {
-      if (this.access || this.mode !== "ssd" || session.origin !== "public" || row.state === "committed")
+      if (this.access || this.mode !== "ssd" || (session.origin !== "public" && !(this.versionPublication && session.origin === "owner")) || row.state === "committed")
         throw new Error("Not a pending public SSD operation");
     } else if (this.access || row.state !== "committed")
       await this.authorize(manager, session, false);
@@ -412,6 +416,33 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     });
   }
 
+  get versioningEnabled(): boolean { return this.versionPublication && this.mode==="ssd" && !this.access; }
+
+  /** Explicit owner cancellation, or expiry cleanup, only for the exact pending
+   * replacement journal. The durable flag precedes any filesystem removal. */
+  async requestVersionCancellation(userId:number,sessionId:number,expiredOnly:boolean): Promise<string | undefined> {
+    if (!this.versioningEnabled) return undefined;
+    return this.db.transaction(async manager => {
+      await this.requireDurability(manager);
+      const [journal]=await manager.query(`SELECT id,state FROM ssd_finalization_operations WHERE "sessionId"=$1 AND "userId"=$2 AND "cleanupState"='pending' FOR UPDATE`,[sessionId,userId]);
+      if(!journal || journal.state==="committed") return undefined;
+      const [session]=await manager.query(`SELECT "expiresAt"<=clock_timestamp() AS expired FROM upload_sessions WHERE id=$1 AND "userId"=$2 AND origin='owner' AND status IN ('pending','uploading') FOR UPDATE`,[sessionId,userId]);
+      const [intent]=await manager.query(`SELECT id,"cancelRequested" FROM file_version_operations WHERE "sessionId"=$1 AND "userId"=$2 AND kind='replace' AND state='reserved' FOR UPDATE`,[sessionId,userId]);
+      if(!session || !intent || (expiredOnly && !session.expired)) return undefined;
+      if(!intent.cancelRequested) await manager.query(`UPDATE file_version_operations SET "cancelRequested"=true,"updatedAt"=now() WHERE id=$1`,[intent.id]);
+      return journal.id;
+    });
+  }
+
+  async versionCancellationCandidate(): Promise<string | undefined> {
+    if(!this.versioningEnabled) return undefined;
+    const [row]=await this.db.query(`SELECT j.id FROM ssd_finalization_operations j JOIN upload_sessions s ON s.id=j."sessionId"
+      JOIN file_version_operations v ON v."sessionId"=s.id AND v."userId"=s."userId" JOIN users u ON u.id=s."userId"
+      WHERE j."cleanupState"='pending' AND j.state<>'committed' AND s.origin='owner' AND v.kind='replace' AND v.state='reserved'
+        AND (j.state='cancelling' OR v."cancelRequested" OR s."expiresAt"<=clock_timestamp() OR NOT u."isActive") LIMIT 1`);
+    return row?.id;
+  }
+
   // Maintenance only. The API store cannot convert an authorization failure
   // (for example an expired proof) into permission to erase a pending upload.
   private async cancellationSnapshot(manager: EntityManager, id: string): Promise<RecoveryOperation> {
@@ -425,12 +456,17 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
     if ((row.state === "cancelling") !== (row.cancellationTransaction != null))
       throw new Error("Ambiguous cancellation checkpoint");
     const [session] = await manager.query(
-      `SELECT "shareLinkId", "expiresAt" <= clock_timestamp() AS expired
-       FROM upload_sessions WHERE id=$1 AND origin='public' AND "workspaceId"=$2 FOR UPDATE`,
+      `SELECT origin,"shareLinkId", "expiresAt" <= clock_timestamp() AS expired
+       FROM upload_sessions WHERE id=$1 AND "workspaceId"=$2 FOR UPDATE`,
       [row.sessionId, SSD_UPLOAD_WORKSPACE_ID],
     );
-    if (!session) throw new Error("Public SSD session unavailable");
-    if (row.state !== "cancelling" && !session.expired) {
+    if (!session || (session.origin!=="public" && !this.versionPublication)) throw new Error("Public SSD session unavailable");
+    if (session.origin==="owner") {
+      const [version]=await manager.query(`SELECT v."cancelRequested",u."isActive" FROM file_version_operations v JOIN users u ON u.id=v."userId"
+        WHERE v."sessionId"=$1 AND v."userId"=$2 AND v.kind='replace' AND v.state='reserved' FOR UPDATE OF v,u`,[row.sessionId,row.userId]);
+      if(!version || (row.state!=="cancelling" && !version.cancelRequested && !session.expired && version.isActive))
+        throw new Error("Owner replacement may still resume");
+    } else if (row.state !== "cancelling" && !session.expired) {
       const [share] = await manager.query(
         `SELECT id FROM share_links WHERE id=$1 AND "userId"=$2
          AND (NOT "isActive" OR "expiresAt" <= clock_timestamp()) FOR UPDATE`,
@@ -447,6 +483,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         binding.relativeObjectKey, path.relative(binding.targetRoot, binding.temporaryPath)],
     );
     if (references.length) throw new Error("Cancellation target is referenced");
+    if(this.versionPublication) {
+      const [other]=await manager.query(`SELECT EXISTS(SELECT 1 FROM file_versions WHERE "storageLocationId"=$1 AND "relativeObjectKey" IN ($2,$3))
+        OR EXISTS(SELECT 1 FROM file_version_cleanup WHERE "storageLocationId"=$1 AND "relativeObjectKey" IN ($2,$3)) AS referenced`,[binding.targetStorageId,binding.relativeObjectKey,path.relative(binding.targetRoot,binding.temporaryPath)]);
+      if(other.referenced) throw new Error("Cancellation target is referenced");
+    }
     if (row.state === "cancelling") {
       const bytes = row.cancellationBytes == null ? null : Number(row.cancellationBytes);
       if ((bytes === null) !== (operation.targetIdentity === null) ||
@@ -636,6 +677,8 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         input.userId,
         session,
       );
+      if (this.versionPublication && !this.access)
+        await lockedReplacementTarget(manager, session);
       if (this.access) {
         const name = await allocateNamespaceName(
           manager, input.userId, session.parentId, session.filename, "file",
@@ -806,22 +849,28 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
         ).length
       )
         throw new Error("Upload already has a File");
-      const chosenName = await allocateNamespaceName(
+      const replacement = this.versionPublication && !this.access
+        ? await lockedReplacementTarget(manager, session) : undefined;
+      const chosenName = replacement?.name ?? await allocateNamespaceName(
         manager, row.userId, row.parentId, row.filename, "file",
       );
       if (chosenName !== session.filename && !this.canFinalizeOwnerName(session))
         throw new ConflictException("Upload destination already exists");
-      const [{ id }]: Array<{ id: number }> = await manager.query(
+      const id: number = replacement?.id ?? (await manager.query(
         `SELECT nextval(pg_get_serial_sequence('files','id'))::int AS id`,
-      );
+      ))[0].id;
       await manager.query(
         `UPDATE ssd_finalization_operations SET state='committed',"fileId"=$2,filename=$3,"updatedAt"=now() WHERE id=$1`,
         [operationId, id, chosenName],
       );
-      const [file] = await manager.query(
+      const file = replacement ? await publishVerifiedReplacement(manager, replacement, {
+        storageLocationId: row.binding.targetStorageId, relativeObjectKey: row.binding.relativeObjectKey,
+        storagePath: row.binding.storagePath, size: String(row.totalSize), mimeType: row.mimeType ?? "application/octet-stream",
+        sha256: row.expectedSha256, uploadId: row.uploadId,
+      }) : (await manager.query(
         `INSERT INTO files
-        (id,name,"storagePath","storageLocationId","relativeObjectKey",size,"mimeType",checksum,"parentId","userId","uploadId")
-        VALUES ($1,$2,$3,$4,$5,$6,$11,$7,$8,$9,$10) RETURNING *`,
+        (id,name,"storagePath","storageLocationId","relativeObjectKey",size,"mimeType",checksum,"parentId","userId","uploadId"${this.mode === "ssd" ? ',"contentGeneration","contentSha256","contentSize"' : ""})
+        VALUES ($1,$2,$3,$4,$5,$6,$11,$7,$8,$9,$10${this.mode === "ssd" ? ",gen_random_uuid(),$7::text,$6" : ""}) RETURNING *`,
         [
           id,
           chosenName,
@@ -835,7 +884,7 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
           row.uploadId,
           row.mimeType ?? "application/octet-stream",
         ],
-      );
+      ))[0];
       await manager.query(
         `UPDATE users SET "storageUsed"="storageUsed"+$2::bigint,"updatedAt"=now() WHERE id=$1`,
         [row.userId, row.totalSize],
@@ -846,6 +895,11 @@ export class PostgresSsdFinalizationStore implements RecoveryStore, PublicCancel
       );
       // Locks prevent revocation and moves, but a proof or link can still
       // expire while waiting for namespace allocation or quota updates.
+      if (this.activityRecording) {
+        await recordFileActivity(manager,row.userId,id,
+          replacement ? "replace" : session.origin === "public" ? "public-upload" : "upload",
+          replacement ? `replace:${replacement.operationId}` : `upload:${id}`);
+      }
       if (this.access) await this.authorize(manager, session, false);
       if (this.mode === "ssd") newCommittedBytes = operation.totalSize;
       return Object.assign(new FileEntity(), file, {

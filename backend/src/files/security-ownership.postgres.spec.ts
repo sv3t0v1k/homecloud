@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { UploadWorkspaceEntity, LEGACY_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { StorageLocationEntity, LEGACY_STORAGE_LOCATION } from "../entities/storage-location.entity";
 import { randomUUID } from "node:crypto";
@@ -65,6 +66,8 @@ describeDatabase(
         ],
       });
       await database.initialize();
+      const activityMigration=database.createQueryRunner();
+      try { await new CreateFileActivity1792833600000().up(activityMigration); } finally { await activityMigration.release(); }
     await database.getRepository(StorageLocationEntity).save(LEGACY_STORAGE_LOCATION);
     await database.getRepository(UploadWorkspaceEntity).save(LEGACY_UPLOAD_WORKSPACE);
       const users = new UsersService(database.getRepository(UserEntity));

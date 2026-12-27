@@ -48,6 +48,7 @@ import {
   Keyboard,
   RotateCw,
   Star,
+  Clock,
   Maximize,
   Minimize,
   MoveHorizontal,
@@ -106,6 +107,7 @@ type IconName =
   | 'keyboard'
   | 'refresh'
   | 'star'
+  | 'clock'
   | 'fullscreen'
   | 'fullscreen-exit'
   | 'fit-width'
@@ -116,6 +118,7 @@ type IconName =
 
 const iconMap: Record<IconName, React.ComponentType<SVGProps<SVGSVGElement>>> = {
   star: Star,
+  clock: Clock,
   fullscreen: Maximize,
   'fullscreen-exit': Minimize,
   'fit-width': MoveHorizontal,

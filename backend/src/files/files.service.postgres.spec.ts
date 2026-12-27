@@ -1,3 +1,4 @@
+import { CreateFileActivity1792833600000 } from "../migrations/1792833600000-CreateFileActivity";
 import { UploadWorkspaceEntity, LEGACY_UPLOAD_WORKSPACE } from "../entities/upload-workspace.entity";
 import { StorageLocationEntity, LEGACY_STORAGE_LOCATION } from "../entities/storage-location.entity";
 import { randomUUID } from "node:crypto";
@@ -17,6 +18,7 @@ import { StorageService } from "../storage/storage.service";
 import { UsersService } from "../users/users.service";
 import { FilesService } from "./files.service";
 import { FileCopyAdmissionService } from "./file-copy-admission.service";
+import { SearchMetadataIndexes1792833500000 } from "../migrations/1792833500000-SearchMetadataIndexes";
 import { FileCopyAdmission1792831300000 } from "../migrations/1792831300000-FileCopyAdmission";
 
 const testDatabaseUrl = process.env.HOMECLOUD_TEST_DATABASE_URL;
@@ -68,6 +70,8 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       await migrationRunner.connect();
       await migrationRunner.startTransaction();
       await new FileCopyAdmission1792831300000().up(migrationRunner);
+      await new SearchMetadataIndexes1792833500000().up(migrationRunner);
+      await new CreateFileActivity1792833600000().up(migrationRunner);
       await migrationRunner.commitTransaction();
     } catch (error) {
       if (migrationRunner.isTransactionActive) {
@@ -128,6 +132,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
     userId: number,
     folderId: number,
     name: string,
+    parentId: number | null = null,
   ): Promise<FileEntity> {
     const repository = dataSource.getRepository(FileEntity);
     return repository.save(repository.create({
@@ -136,13 +141,78 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       mimeType: "application/zip",
       isFolder: true,
       isDeleted: false,
-      parentId: null,
+      parentId,
       folderId,
       userId,
     }));
   }
 
   describe("GS-1A: реальный PostgreSQL", () => {
+    it("combines filter-only metadata with exact size/date bounds and ownership", async () => {
+      const owner = await createUser();
+      const foreign = await createUser();
+      const legacy = await dataSource.getRepository(FolderEntity).save({name: "legacy", userId: owner.id});
+      const normal = await dataSource.getRepository(FolderEntity).save({name: "visible.mp4", userId: owner.id});
+      await createMirror(owner.id, normal.id, normal.name);
+      async function add(name: string, size: string, modified: string, userId = owner.id, parentId: number|null = null, isDeleted = false) {
+        const key = randomUUID();
+        await dataSource.query(`INSERT INTO files(name, size, "updatedAt", "userId", "parentId", "isDeleted", "storagePath", "storageLocationId", "relativeObjectKey")
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [name,size,modified,userId,parentId,isDeleted,'/storage/'+key,LEGACY_STORAGE_LOCATION.id,key]);
+      }
+      const lower = "2026-11-01T00:00:00.000";
+      const upper = "2026-12-01T00:00:00.000";
+      await add("A.MP4", "9007199254740993", lower, owner.id, normal.id);
+      await add("B.mp4", "9007199254740994", "2026-11-30T23:59:59.999");
+      await add("C.mp4", "9007199254740992", lower);
+      await add("D.mp4", "9007199254740995", upper);
+      await add("E.mp4.zip", "9007199254740993", lower);
+      await add(".mp4", "9007199254740993", lower);
+      await add("foreign.mp4", "9007199254740993", lower, foreign.id);
+      await add("legacy.mp4", "9007199254740993", lower, owner.id, legacy.id);
+      await add("trash.mp4", "9007199254740993", lower, owner.id, null, true);
+      const criteria = { type: "video" as const, ext: "mp4", minBytes: "9007199254740993", maxBytes: "9007199254740994", modifiedFrom: lower+"Z", modifiedBefore: upper+"Z" };
+      const search = service.search.bind(service);
+      const first = await search(owner.id, null, 1, 0, criteria);
+      expect(first.folders).toEqual([]);
+      expect(first.files.map(f => f.name)).toEqual(["A.MP4"]);
+      expect(first.hasMore).toBe(true);
+      const second = await search(owner.id, null, 1, 1, criteria);
+      expect(second.files.map(f => f.name)).toEqual(["B.mp4"]);
+      expect(second.hasMore).toBe(false);
+      expect((await search(owner.id, "A.", 20, 0, criteria)).files.map(f=>f.name)).toEqual(["A.MP4"]);
+      const folderPage = await search(owner.id, null, 20, 0, {type:"folder"});
+      expect(folderPage.files).toEqual([]);
+      expect(folderPage.folders.map(f=>f.name)).toEqual(["visible.mp4"]);
+      const exact = await search(owner.id, null, 20, 0, {ext:"mp4", maxBytes:"9007199254740993"});
+      expect(exact.files.map(f=>f.name)).toEqual(["A.MP4","C.mp4"]);
+      expect(exact.folders).toEqual([]);
+
+    });
+
+    it("uses partial metadata indexes for selective searches in a populated catalog", async () => {
+      const owner = await createUser();
+      await dataSource.query(`INSERT INTO files(name, size, "updatedAt", "userId", "storagePath", "storageLocationId", "relativeObjectKey")
+        SELECT 'row-'||i||'.txt', i, '2026-01-01'::timestamp, $1, '/synthetic/'||i, $2, 'synthetic-'||i
+        FROM generate_series(1,12000) i`, [owner.id, LEGACY_STORAGE_LOCATION.id]);
+      await dataSource.query(`INSERT INTO files(name, size, "updatedAt", "userId", "storagePath", "storageLocationId", "relativeObjectKey")
+        VALUES ('rare.MP4',1099511627776,'2026-12-01', $1,'/synthetic/rare',$2,'synthetic-rare')`, [owner.id,LEGACY_STORAGE_LOCATION.id]);
+      await dataSource.query('ANALYZE files');
+      const predicates = [
+        ["idx_search_file_extension", "lower(substring(name from '^.+[.]([^.]+)$') COLLATE \"C\") = 'mp4'"],
+        ["idx_search_file_size", "size >= 1099511627776"],
+        ["idx_search_file_modified", `"updatedAt" >= '2026-11-01'::timestamp`],
+      ];
+      for (const [index,predicate] of predicates) {
+        const [plan] = await dataSource.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+          SELECT id FROM files WHERE "userId"=$1 AND NOT "isDeleted" AND NOT "isFolder" AND ${predicate}
+          ORDER BY name,id LIMIT 21`, [owner.id]);
+        const evidence = JSON.stringify(plan);
+        expect(evidence).toContain(index);
+        console.info("Search metadata EXPLAIN", index, plan["QUERY PLAN"][0]["Execution Time"]);
+      }
+      expect((await service.search(owner.id, null, 20, 0, {type:"video", minBytes:"1099511627776"})).files.map(f=>f.name)).toEqual(["rare.MP4"]);
+    });
+
     it("L-01: передаёт актуальное поколение содержимого в каталог и поиск", async () => {
       const owner = await createUser();
       const files = dataSource.getRepository(FileEntity);
@@ -266,7 +336,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
         userId: owner.id,
         parentId: legacy.id,
       });
-      await createMirror(owner.id, nested.id, nested.name);
+      await createMirror(owner.id, nested.id, nested.name, legacy.id);
 
       const broken = await folders.save({
         name: "match-broken",
@@ -280,7 +350,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
         userId: owner.id,
         parentId: broken.id,
       });
-      await createMirror(owner.id, brokenChild.id, brokenChild.name);
+      await createMirror(owner.id, brokenChild.id, brokenChild.name, broken.id);
 
 
       const deleted = await folders.save({
@@ -327,6 +397,73 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
         .rejects.toThrow("Folder mirror not found");
     });
 
+    it("matches canonical visibility for wrong root/child mirror parent and every descendant", async () => {
+      const owner = await createUser();
+      const folders = dataSource.getRepository(FolderEntity);
+      const files = dataSource.getRepository(FileEntity);
+      const goodRoot = await folders.save({name: "edge-good-root", userId: owner.id});
+      await createMirror(owner.id, goodRoot.id, goodRoot.name);
+      const badRoot = await folders.save({name: "edge-bad-root", userId: owner.id});
+      await createMirror(owner.id, badRoot.id, badRoot.name, goodRoot.id);
+      const badChild = await folders.save({name:"edge-bad-child", userId:owner.id,parentId:goodRoot.id});
+      await createMirror(owner.id,badChild.id,badChild.name);
+      const descendant = await folders.save({name:"edge-descendant",userId:owner.id,parentId:badChild.id});
+      await createMirror(owner.id,descendant.id,descendant.name,badChild.id);
+      const goodChild = await folders.save({name:"edge-good-child",userId:owner.id,parentId:goodRoot.id});
+      const goodMirror = await createMirror(owner.id,goodChild.id,goodChild.name,goodRoot.id);
+      async function content(parentId: number|null, name: string) {
+        const key = randomUUID();
+        return files.save(files.create({name,parentId,userId:owner.id,size:1,mimeType:"text/plain",
+          storagePath:"/storage/"+key,storageLocationId:LEGACY_STORAGE_LOCATION.id,relativeObjectKey:key,isFolder:false}));
+      }
+      const hidden = await Promise.all([
+        content(badRoot.id,"edge-bad-root.txt"),content(badChild.id,"edge-bad-child.txt"),content(descendant.id,"edge-descendant.txt"),
+      ]);
+      for (const file of hidden) {
+        await expect(service.withVisibleContentFile(owner.id,file.id,entry=>entry.id)).rejects.toThrow("File not found");
+        expect(await service.findAll(owner.id,file.parentId!,"edge")).toEqual([]);
+      }
+      const good = await content(goodChild.id,"edge-good-child.txt");
+      const top = await content(null,"edge-root-file.txt");
+      await expect(service.withVisibleContentFile(owner.id,good.id,entry=>entry.id)).resolves.toBe(good.id);
+      await expect(service.withVisibleContentFile(owner.id,top.id,entry=>entry.id)).resolves.toBe(top.id);
+      expect((await service.search(owner.id,null,20,0,{ext:"txt"})).files.map(entry=>entry.id)).toEqual([good.id,top.id]);
+      expect((await service.search(owner.id,"edge")).folders.map(entry=>entry.name)).toEqual(["edge-good-child","edge-good-root"]);
+      const selected = await service.search(owner.id,"edge-good-child",20,0,{type:"folder"});
+      expect(selected.folders).toEqual([expect.objectContaining({id:goodChild.id,shareFileId:goodMirror.id})]);
+      expect((await service.findAll(owner.id,goodChild.id,"edge")).map(entry=>entry.id)).toEqual([good.id]);
+    });
+
+    it("matches canonical visibility at depth 256 and hides depth 257 from global and scoped search", async () => {
+      const owner = await createUser();
+      let parent: number | null = null;
+      let boundary = 0;
+      for(let depth=1;depth<=257;depth++) {
+        const name = depth>=256 ? `depth-edge-${depth}` : `level-${depth}`;
+        const rows: Array<{id:number}> = await dataSource.query(
+          'INSERT INTO folders(name,"userId","parentId") VALUES ($1,$2,$3) RETURNING id',[name,owner.id,parent]);
+        const id: number = rows[0].id;
+        await dataSource.query('INSERT INTO files(name,"userId","parentId","folderId","isFolder",size) VALUES ($1,$2,$3,$4,true,0)',[name,owner.id,parent,id]);
+        if(depth===256) boundary=id;
+        parent=id;
+      }
+      const files = dataSource.getRepository(FileEntity);
+      async function add(parentId: number, name: string) {
+        const key=randomUUID();
+        return files.save(files.create({name,parentId,userId:owner.id,size:1,mimeType:"text/plain",isFolder:false,
+          storagePath:"/storage/"+key,storageLocationId:LEGACY_STORAGE_LOCATION.id,relativeObjectKey:key}));
+      }
+      const visible = await add(boundary,"depth-edge-256.txt");
+      const hidden = await add(parent!,"depth-edge-257.txt");
+      await expect(service.withVisibleContentFile(owner.id,visible.id,entry=>entry.id)).resolves.toBe(visible.id);
+      await expect(service.withVisibleContentFile(owner.id,hidden.id,entry=>entry.id)).rejects.toThrow("File not found");
+      const result = await service.search(owner.id,"depth-edge",20,0,{ext:"txt"});
+      expect(result.files.map(file=>file.id)).toEqual([visible.id]);
+      expect((await service.search(owner.id,"depth-edge",20,0,{type:"folder"})).folders.map(folder=>folder.id)).toEqual([boundary]);
+      expect((await service.findAll(owner.id,boundary,"depth-edge")).map(file=>file.id)).toEqual([visible.id]);
+      expect(await service.findAll(owner.id,parent!,"depth-edge")).toEqual([]);
+    },15000);
+
     it("измеряет поиск по широкому и глубокому дереву", async () => {
       const owner = await createUser();
       const folders = dataSource.getRepository(FolderEntity);
@@ -346,8 +483,8 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
 
       await dataSource.query(
         `INSERT INTO files ("name", "userId", "isFolder",
-                            "folderId", "size")
-         SELECT name, $1, true, id, 0
+                            "folderId", "size", "parentId")
+         SELECT name, $1, true, id, 0, "parentId"
          FROM folders
          WHERE "userId" = $1 AND "parentId" = $2`,
         [owner.id, root.id],
@@ -368,7 +505,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
           userId: owner.id,
           parentId: deepParentId,
         });
-        await createMirror(owner.id, nested.id, nested.name);
+        await createMirror(owner.id, nested.id, nested.name, deepParentId);
         deepParentId = nested.id;
       }
 
@@ -535,7 +672,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       const files = dataSource.getRepository(FileEntity);
       const deleted = await folders.save({ name: "hidden-root", userId: owner.id, isDeleted: true });
       const child = await folders.save({ name: "match-child", userId: owner.id, parentId: deleted.id });
-      await createMirror(owner.id, child.id, child.name);
+      await createMirror(owner.id, child.id, child.name, deleted.id);
       const visible = await folders.save({ name: "match-visible", userId: owner.id });
       await createMirror(owner.id, visible.id, visible.name);
       const hiddenKey = randomUUID();
@@ -659,6 +796,20 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
   }
 
 
+
+  it("записывает только реальные перемещения файла и папки, без повторов и переименования", async () => {
+    const {user,source}=await createCopyRegressionSource();
+    const destination=await copyService.createFolder(user.id,"destination");
+    const child=await copyService.createFolder(user.id,"child");
+    await copyService.updateFile(user.id,source.id,{name:"renamed.bin"});
+    await copyService.moveFile(user.id,source.id,destination.folderId!);
+    await copyService.moveFile(user.id,source.id,destination.folderId!);
+    await copyService.moveFile(user.id,child.id,destination.folderId!);
+    await copyService.moveFile(user.id,child.id,destination.folderId!);
+    expect(await dataSource.query("SELECT file_id,kind FROM file_activity WHERE user_id=$1 ORDER BY id",[user.id])).toEqual([
+      {file_id:source.id,kind:"move"},{file_id:child.id,kind:"move"},
+    ]);
+  });
 
   it("B01: quota exhausted before physical copy", async () => {
     const { user, source, sourcePath, files } =

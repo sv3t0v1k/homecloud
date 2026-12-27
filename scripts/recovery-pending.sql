@@ -9,7 +9,57 @@ DECLARE
   has_copy_gate boolean;
   has_copy_journal boolean;
   copy_migration_count bigint := 0;
+  version_migration_count bigint := 0;
+  version_tables integer;
+  has_version_publication boolean := false;
+  terminal_sql text;
 BEGIN
+  -- Historical schemas are supported; a partially restored version journal is
+  -- not an empty journal. Physical cleanup and pending replacement cannot be
+  -- reconstructed from a metadata/legacy-storage archive alone.
+  version_tables := (to_regclass('public.file_versions') IS NOT NULL)::int
+    + (to_regclass('public.file_version_operations') IS NOT NULL)::int
+    + (to_regclass('public.file_version_cleanup') IS NOT NULL)::int;
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $version_identity$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792833700000 OR name='CreateFileVersions1792833700000'
+    $version_identity$ INTO version_migration_count;
+  END IF;
+  IF version_tables=0 THEN
+    IF version_migration_count<>0 THEN RAISE EXCEPTION 'Missing file version journal'; END IF;
+  ELSE
+    IF version_tables<>3 OR version_migration_count<>1 THEN
+      RAISE EXCEPTION 'Unqualified file version journal';
+    END IF;
+    EXECUTE $version_exact$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792833700000 AND name='CreateFileVersions1792833700000'
+    $version_exact$ INTO pending_count;
+    IF pending_count<>1 THEN RAISE EXCEPTION 'Invalid file version migration identity'; END IF;
+    EXECUTE $version_pending$
+      SELECT count(*) FROM public.file_version_operations
+      WHERE ((state='committed' AND "resultGeneration" IS NOT NULL)
+        OR (state='cancelled' AND "resultGeneration" IS NULL)) IS NOT TRUE
+    $version_pending$ INTO pending_count;
+    IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending file version operations'; END IF;
+    EXECUTE 'SELECT count(*) FROM public.file_version_cleanup' INTO pending_count;
+    IF pending_count<>0 THEN RAISE EXCEPTION 'Unsupported pending file version cleanup'; END IF;
+  END IF;
+  -- Only the exact version-publication migration enables owner cancellation.
+  -- Historical public cancellation is evaluated with its original predicate.
+  IF to_regclass('public.migrations') IS NOT NULL THEN
+    EXECUTE $version_publication_inventory$
+      SELECT count(*) FROM public.migrations WHERE timestamp=1792833710000 OR name='EnableSsdVersionPublication1792833710000'
+    $version_publication_inventory$ INTO pending_count;
+    IF pending_count <> 0 THEN
+      IF pending_count <> 1 OR version_tables <> 3 THEN
+        RAISE EXCEPTION 'Invalid file version publication inventory';
+      END IF;
+      EXECUTE $version_publication_exact$
+        SELECT count(*)=1 FROM public.migrations WHERE timestamp=1792833710000 AND name='EnableSsdVersionPublication1792833710000'
+      $version_publication_exact$ INTO has_version_publication;
+      IF NOT has_version_publication THEN RAISE EXCEPTION 'Invalid file version publication identity'; END IF;
+    END IF;
+  END IF;
   -- A reference-only archive cannot recover an uncertain NAS side effect.
   -- Support historical pre-v3 schemas, never accept a v3 migration/table mismatch.
   IF to_regclass('public.migrations') IS NOT NULL THEN
@@ -50,7 +100,7 @@ BEGIN
     IF has_cleanup AND has_cancellation THEN
       -- A cancellation has no File receipt. Its session, quota reservation
       -- and mutable chunk rows must all have reached their terminal state.
-      EXECUTE $terminal$
+      terminal_sql := $terminal$
         SELECT count(*) FROM public.ssd_finalization_operations o
         WHERE (o."cleanupState" = 'cleaned' AND (
           (o.state = 'committed' AND o."cancellationTransaction" IS NULL) OR (
@@ -78,7 +128,29 @@ BEGIN
             )
           )
         )) IS NOT TRUE
-      $terminal$ INTO pending_count;
+      $terminal$;
+      IF has_version_publication THEN
+        terminal_sql := replace(terminal_sql, 's.origin = ''public''', $owner_origin$
+          (s.origin='public' OR (s.origin='owner' AND EXISTS (
+            SELECT 1 FROM public.file_version_operations v
+            WHERE v."sessionId"=o."sessionId" AND v."userId"=o."userId"
+              AND v.kind='replace' AND v.state='cancelled' AND v."resultGeneration" IS NULL
+          )))
+        $owner_origin$);
+        terminal_sql := replace(terminal_sql, ')) IS NOT TRUE', $version_terminal$
+          ) AND (o.state <> 'cancelled' OR (
+            NOT EXISTS (SELECT 1 FROM public.file_versions h
+              WHERE h."storagePath" IN (o.binding->>'storagePath',o.binding->>'temporaryPath') OR
+                (h."storageLocationId"::text=o.binding->>'targetStorageId'
+                AND h."relativeObjectKey" IN (o.binding->>'relativeObjectKey',o."userId"::text || '/.' || o.id::text || '.assembling')))
+            AND NOT EXISTS (SELECT 1 FROM public.file_version_cleanup c
+              WHERE c."storagePath" IN (o.binding->>'storagePath',o.binding->>'temporaryPath') OR
+                (c."storageLocationId"::text=o.binding->>'targetStorageId'
+                AND c."relativeObjectKey" IN (o.binding->>'relativeObjectKey',o."userId"::text || '/.' || o.id::text || '.assembling')))
+          ))) IS NOT TRUE
+        $version_terminal$);
+      END IF;
+      EXECUTE terminal_sql INTO pending_count;
     ELSIF has_cleanup THEN
       EXECUTE 'SELECT count(*) FROM public.ssd_finalization_operations WHERE state IS DISTINCT FROM ''committed'' OR "cleanupState" IS DISTINCT FROM ''cleaned''' INTO pending_count;
     ELSE

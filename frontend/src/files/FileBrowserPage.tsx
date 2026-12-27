@@ -1,3 +1,4 @@
+import { FileVersionPanel } from "./FileVersionPanel"
 import { supportsThumbnail } from './previewPng'
 import { canPreviewOwnedFile } from './previewCapability'
 import { formatBytes } from '../ui/formatBytes'
@@ -416,7 +417,7 @@ function FileBrowserContent({ revision, rootContent }: { revision: number; rootC
         <DirectoryAccessState message="У вас нет доступа к этой папке." />
       ) : null}
       {readyPage ? (
-        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} contents={readyPage.contents} currentPath={readyPage.crumbs} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey} locationKey={location.key} dropLock={dropLock}
+        <>{readyPage.warning ? <div className="inline-alert" role="alert">{readyPage.warning} <button className="text-link" onClick={() => setReloadKey((key) => key + 1)} type="button">Повторить</button></div> : null}<DirectoryTable key={`directory-${folderId}`} queue={queue} destinationPath={directoryPath} contents={readyPage.contents} currentPath={readyPage.crumbs} onChanged={refresh} onOpenFolder={openFolder} locatedKey={locatedKey} locationKey={location.key} dropLock={dropLock}
           motionHistory={motionHistory}
           motionPath={`/${readyPage.crumbs.map(crumb => crumb.id).join('/')}`}
         /></>
@@ -530,10 +531,12 @@ function SortableTh({ column, label, sort, onSort }: { column: SortKey; label: s
 }
 
 function DirectoryTable({
-  contents, currentPath, onChanged, onOpenFolder,
+  contents, currentPath, onChanged, onOpenFolder, queue, destinationPath,
   locatedKey, locationKey, motionHistory, motionPath, dropLock,
 }: {
   contents: FolderContents
+  queue:UploadQueue
+  destinationPath:string
   currentPath: Crumb[]
   onChanged(removed?: FileTarget[]): void
   onOpenFolder(folder: FolderItem): void
@@ -581,6 +584,7 @@ function DirectoryTable({
 
   const [shareTarget, setShareTarget] = useState<ShareDialogTarget | null>(null)
   const [previewFile, setPreviewFile] = useState<FileItem | null>(null)
+  const [versionDialog,setVersionDialog]=useState<{fileId:number;mode:'history'|'replace'}|null>(null)
   const [action, setAction] = useState<ItemAction | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -978,6 +982,8 @@ function DirectoryTable({
       ...(canPreviewOwnedFile(file) ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: () => setPreviewFile(file) }] : []),
       ...favoriteItems(file.id),
       { label: 'Скачать', icon: 'download', onSelect: () => void downloadFromMenu(file) },
+      { label: 'История версий', icon: 'undo', onSelect: () => setVersionDialog({fileId:file.id,mode:'history'}) },
+      { label: 'Заменить файл', icon: 'upload', onSelect: () => setVersionDialog({fileId:file.id,mode:'replace'}) },
       { label: 'Поделиться', icon: 'link', onSelect: () => setShareTarget({ fileId: file.id, name: file.name, isFolder: false, mimeType: file.mimeType, updatedAt: file.updatedAt }) },
       { label: 'Переименовать', icon: 'edit', onSelect: () => openAction({ kind: 'file', item: file, action: 'rename' }) },
       { label: 'Переместить', icon: 'move', onSelect: () => openAction({ kind: 'file', item: file, action: 'move' }) },
@@ -1354,7 +1360,7 @@ function DirectoryTable({
                 { label: 'В корзину', icon: 'trash', danger: true, onSelect: () => openAction({ kind: 'folder', item: folder, action: 'trash' }) },
               ]} /></td>
             </tr>)}
-            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onShare={() => setShareTarget({
+            {files.map((file) => <FileRow highlighted={highlightedKey === `file:${file.id}`} selected={selection.has(`file:${file.id}`)} onSelect={(event, toggle) => select(`file:${file.id}`, event, toggle)} onContextMenu={(event) => contextMenu(event, `file:${file.id}`, file.name)} onDragStart={(event) => rowDragStart(event, `file:${file.id}`)} onDragEnd={rowDragEnd} disabled={pending} file={file} key={`file-${file.id}`} onAction={(operation) => openAction({ kind: 'file', item: file, action: operation })} onDownloadStarted={() => toast.dismissKey('file-download')} onDownloadHandedOff={() => toast.notify({ kind: 'success', successMark: 'none', key: 'file-download', message: 'Скачивание передано браузеру. Состояние смотрите в его загрузках.' })} onPreview={() => setPreviewFile(file)} onVersions={() => setVersionDialog({fileId:file.id,mode:'history'})} onReplace={() => setVersionDialog({fileId:file.id,mode:'replace'})} onShare={() => setShareTarget({
       fileId: file.id,
       name: file.name,
       isFolder: false,
@@ -1366,6 +1372,7 @@ function DirectoryTable({
       )}
       {!action && !bulk && pending ? <p className="muted" role="status">Операция продолжается…</p> : null}
       {!action && error ? <p className="inline-alert" role="alert">{error}</p> : null}
+      {versionDialog?<SmallDialog title={versionDialog.mode==='replace'?'Заменить файл':'История версий'} onClose={()=>setVersionDialog(null)}><FileVersionPanel fileId={versionDialog.fileId} mode={versionDialog.mode} queue={queue} destinationPath={destinationPath} onChanged={()=>onChanged()} onClose={()=>setVersionDialog(null)} /></SmallDialog>:null}
       {shareTarget ? <ShareDialog onClose={() => setShareTarget(null)} target={shareTarget} /> : null}
       {previewFile ? <PreviewModal
         file={previewFile}
@@ -1388,7 +1395,7 @@ function DirectoryTable({
   )
 }
 
-function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onShare(): void }) {
+function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onDownloadHandedOff, onPreview, onVersions, onReplace, onShare, selected, onSelect, onContextMenu, onDragStart, onDragEnd }: { highlighted: boolean; selected: boolean; onSelect(event: React.MouseEvent, toggle?: boolean): void; onContextMenu(event: React.MouseEvent<HTMLTableRowElement>): void; onDragStart(event: React.DragEvent<HTMLTableRowElement>): void; onDragEnd(event: React.DragEvent<HTMLTableRowElement>): void; disabled: boolean; file: FileItem; onAction(action: ItemAction['action']): void; onDownloadStarted(): void; onDownloadHandedOff(): void; onPreview(): void; onVersions():void; onReplace():void; onShare(): void }) {
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'handed-off'>('idle')
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const downloadPending = useRef(false)
@@ -1413,6 +1420,8 @@ function FileRow({ highlighted, disabled, file, onAction, onDownloadStarted, onD
       ...(previewable ? [{ label: 'Просмотр', icon: 'file' as const, onSelect: onPreview }] : []),
       ...(favorites ? [favorites.action(ownFavoriteKey(file.id))] : []),
       { label: downloadState === 'downloading' ? 'Подготавливаем…' : 'Скачать', icon: 'download', disabled: downloadState === 'downloading', onSelect: () => void download() },
+      { label: 'История версий', icon: 'undo', onSelect: onVersions },
+      { label: 'Заменить файл', icon: 'upload', onSelect: onReplace },
       { label: 'Поделиться', icon: 'link', onSelect: onShare },
       { label: 'Переименовать', icon: 'edit', onSelect: () => onAction('rename') },
       { label: 'Переместить', icon: 'move', onSelect: () => onAction('move') },
@@ -1744,7 +1753,7 @@ function UploadRow({ item, queue, destination }: { item: UploadQueueItem; queue:
 
       <div className="upload-file-copy">
         <strong title={item.name}>{item.name}</strong>
-        <small className="muted" id={`upload-destination-${item.id}`} title={destination}>Куда: {destination}</small>
+        <small className="muted" id={`upload-destination-${item.id}`} title={destination}>{item.replacement?'Замена · ':''}Куда: {destination}</small>
         <div className="upload-file-statusline">
           <span className="muted" role="status">
             {item.cancellationPending && item.state === 'error' ? 'Повторите отмену' : stateLabel}

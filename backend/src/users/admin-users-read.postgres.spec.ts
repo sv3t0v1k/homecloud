@@ -9,6 +9,7 @@ import * as bcrypt from "bcryptjs";
 import request from "supertest";
 
 import { UsersModule } from "./users.module";
+import { FILE_VERSION_PUBLICATION } from "../files/file-version-store";
 import { AdminUsersWriteService } from "./admin-users-write.service";
 import { lockAdminTransactions } from "./admin-transaction-lock";
 import { UserEntity, UserRole } from "../entities/user.entity";
@@ -155,6 +156,11 @@ postgres("Admin users real PostgreSQL HTTP contract", () => {
     })
       .overrideProvider(ConfigService)
       .useValue(config)
+      // This synchronize-only fixture covers the pre-version user HTTP
+      // contract. Versioned-account deletion is qualified separately using
+      // the complete production migration chain and real version queue.
+      .overrideProvider(FILE_VERSION_PUBLICATION)
+      .useValue(false)
       .overrideProvider(StorageService)
       .useValue({
         deleteFile: deletePhysicalFile,

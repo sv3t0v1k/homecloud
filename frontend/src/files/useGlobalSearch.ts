@@ -1,8 +1,8 @@
 import { createContext, createElement, type ReactNode, useContext, useEffect, useMemo, useSyncExternalStore } from 'react'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ApiError } from '../api/errors'
-import { normalizeSearchQuery, SEARCH_MAX_OFFSET, searchFiles, searchRetryAfter } from './searchApi'
-import type { SearchPage } from './searchTypes'
+import { activeSearch, searchLocationKey, normalizeSearchFilters, SEARCH_MAX_OFFSET, searchFiles, searchRetryAfter } from './searchApi'
+import type { SearchFilters, SearchLocation, SearchPage } from './searchTypes'
 
 type SearchSnapshot = {
   status: 'idle' | 'loading' | 'ready' | 'error'
@@ -15,10 +15,7 @@ const SearchContext = createContext<SearchSession | null>(null)
 const CACHE_TTL = 60000
 const CACHE_LIMIT = 10
 
-type SpotlightLocation = {
-  query: string | null
-  offset: number
-}
+type SpotlightLocation = SearchLocation
 
 type SpotlightPosition = {
   scrollTop: number
@@ -67,11 +64,10 @@ class SearchSession {
     if (!this.current()) return
 
     if (
-      this.spotlightLocation.query === location.query &&
-      this.spotlightLocation.offset === location.offset
+      searchLocationKey(this.spotlightLocation) === searchLocationKey(location)
     ) return
 
-    this.spotlightLocation = { ...location }
+    this.spotlightLocation = { ...location, ...(location.filters ? { filters: { ...location.filters } } : {}) }
     this.spotlightPosition = emptySpotlightPosition
   }
 
@@ -81,8 +77,7 @@ class SearchSession {
   ) {
     if (
       !this.current() ||
-      this.spotlightLocation.query !== location.query ||
-      this.spotlightLocation.offset !== location.offset
+      searchLocationKey(this.spotlightLocation) !== searchLocationKey(location)
     ) return
 
     this.spotlightPosition = {
@@ -124,8 +119,8 @@ class SearchSession {
     this.changed()
   }
 
-  acquire(query: string, offset: number, retryExpiredRateLimit = false) {
-    const key = JSON.stringify([query, offset])
+  acquire(query: string | null, offset: number, retryExpiredRateLimit = false, filters?: SearchFilters) {
+    const key = searchLocationKey({ query, offset, filters })
     this.leases.set(key, (this.leases.get(key) ?? 0) + 1)
 
     const cached = this.pages.get(key)?.value
@@ -133,7 +128,7 @@ class SearchSession {
       cached?.error?.status === 429 &&
       Date.now() >= this.cooldownUntil
 
-    this.load(query, offset, retryRateLimit)
+    this.load(query, offset, retryRateLimit, filters)
     return () => {
       this.leases.set(key, Math.max(0, (this.leases.get(key) ?? 1) - 1))
       queueMicrotask(() => {
@@ -148,9 +143,9 @@ class SearchSession {
     }
   }
 
-  load(query: string, offset: number, force = false) {
-    if (!this.current() || !normalizeSearchQuery(query) || !Number.isSafeInteger(offset) || offset < 0 || offset > SEARCH_MAX_OFFSET) return
-    const key = JSON.stringify([query, offset])
+  load(query: string | null, offset: number, force = false, filters?: SearchFilters) {
+    if (!this.current() || !activeSearch(query, filters) || !Number.isSafeInteger(offset) || offset < 0 || offset > SEARCH_MAX_OFFSET) return
+    const key = searchLocationKey({ query, offset, filters })
     if (this.pending?.key === key) return
     const cached = this.pages.get(key)
     if (!force && cached && (cached.value.status === 'error' || (cached.value.status === 'ready' && Date.now() - cached.at < CACHE_TTL))) return
@@ -167,7 +162,8 @@ class SearchSession {
     const request = { key, controller: new AbortController() }
     this.pending = request
     this.put(key, { status: 'loading', data: cached?.value.data ?? null, error: null })
-    void searchFiles(query, offset, request.controller.signal).then((data) => {
+    const fetch = filters ? searchFiles(query, offset, request.controller.signal, filters) : searchFiles(query, offset, request.controller.signal)
+    void fetch.then((data) => {
       if (this.pending !== request || request.controller.signal.aborted || !this.current()) return
       this.pending = null
       this.put(key, { status: 'ready', data, error: null })
@@ -204,18 +200,24 @@ export function useGlobalSearch(
   query: string | null,
   offset: number,
   retryExpiredRateLimit = false,
+  filters?: SearchFilters,
 ) {
   const session = useContext(SearchContext)
   if (!session) throw new Error('useGlobalSearch requires SearchSessionProvider')
   useSyncExternalStore(session.subscribe, session.getVersion, session.getVersion)
-  const key = query === null ? null : JSON.stringify([query, offset])
+  const key = activeSearch(query, filters) ? searchLocationKey({ query, offset, filters }) : null
+  const criteria = useMemo(() => {
+    if (key === null) return null
+    const [name, pageOffset, pageFilters] = JSON.parse(key) as [string | null, number, SearchFilters?]
+    return { query: name, offset: pageOffset, filters: pageFilters ? normalizeSearchFilters(pageFilters) ?? undefined : undefined }
+  }, [key])
   useEffect(() => {
-    if (query === null) return
-    return session.acquire(query, offset, retryExpiredRateLimit)
-  }, [session, query, offset, retryExpiredRateLimit])
+    if (!criteria) return
+    return session.acquire(criteria.query, criteria.offset, retryExpiredRateLimit, criteria.filters)
+  }, [session, criteria, retryExpiredRateLimit])
   return {
     ...session.snapshot(key),
     cooldownUntil: session.cooldownUntil,
-    retry: () => { if (query !== null) session.load(query, offset, true) },
+    retry: () => { if (criteria) session.load(criteria.query, criteria.offset, true, criteria.filters) },
   }
 }

@@ -1,3 +1,4 @@
+import { ActivityModule } from "./activity/activity.module";
 import { validateProductionConfig } from "./common/production-config";
 import { Module } from "@nestjs/common";
 import { ConfigModule, ConfigService } from "@nestjs/config";
@@ -18,6 +19,7 @@ import { MetricsController } from "./common/observability/metrics.controller";
 import { MetricsService } from "./common/observability/metrics.service";
 import { StorageDiagnosticsController } from "./diagnostics/storage-diagnostics.controller";
 import { StorageDiagnosticsService } from "./diagnostics/storage-diagnostics.service";
+import { StorageAnalyzerModule } from "./storage-analyzer/storage-analyzer.module";
 import { HealthController } from "./common/health.controller";
 
 @Module({
@@ -58,7 +60,9 @@ import { HealthController } from "./common/health.controller";
     UpdatesModule,
     ExternalLibrariesModule,
     FavoritesModule,
+    ActivityModule,
     CommonModule,
+    StorageAnalyzerModule,
   ],
   controllers: [HealthController, MetricsController, StorageDiagnosticsController],
   providers: [MetricsService, StorageDiagnosticsService],

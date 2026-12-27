@@ -485,6 +485,23 @@ describe('UpdatesSection', () => {
     expect(screen.queryByText(/Поставка несовместима/)).not.toBeInTheDocument()
   })
 
+  it('shows concrete host phases instead of an estimated percentage', async () => {
+    vi.useFakeTimers()
+    const state = mockUpdateLifecycle()
+    state.status = 'RUNNING'
+    state.phase = 'PREPARE_RESOURCES'
+    render(<UpdatesSection />)
+    await advancePolling(0)
+    expect(screen.getByText('Выполняется: Проверка ресурсов сервера.')).toBeInTheDocument()
+    state.phase = 'START_PREVIEW_WORKER'
+    await advancePolling(3000)
+    expect(screen.getByText('Выполняется: Запуск службы предпросмотра.')).toBeInTheDocument()
+    state.phase = 'VERIFY_BACKUP'
+    await advancePolling(3000)
+    expect(screen.getByText('Выполняется: Проверка резервной копии и пробное восстановление.')).toBeInTheDocument()
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+  })
+
   it('reports restoration after installation has been rolled back', async () => {
     const state = mockUpdateLifecycle()
     state.status = 'STOP'

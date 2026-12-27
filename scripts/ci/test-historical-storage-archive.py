@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Historical marker compatibility uses the actual preflight/staging parser."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -94,6 +95,34 @@ class HistoricalArchiveTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/restore_storage.py"),
                                          action, str(path)], text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_retained_generations_require_exact_archive_bytes(self):
+        def manifest(path, data):
+            return json.dumps({'path':path,'size':str(len(data)),'sha256':hashlib.sha256(data).hexdigest()})
+        expected = restore.retained_archive_manifest([manifest('1/history.bin', b'old'), manifest('1/current.bin', b'new')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'versions.tar.gz'
+            path.write_bytes(self.archive([('./1/current.bin', b'new'),('1/other',b'other'),('1/history.bin', b'old')]).getvalue())
+            self.assertEqual(restore.verify_retained_archive(path, expected),2)
+            for entries in [[('1/current.bin', b'new')],
+                            [('1/current.bin',b'new'),('1/history.bin',b'bad')],
+                            [('1/current.bin',b'new'),('1/history.bin',b'longer')],
+                            [('1/current.bin',b'new'),('1/history.bin',b'old'),('./1/history.bin',b'old')]]:
+                path.write_bytes(self.archive(entries).getvalue())
+                with self.assertRaises(restore.storage.StorageError):
+                    restore.verify_retained_archive(path, expected)
+            self.assertEqual(restore.verify_retained_archive(path.parent/'missing', {}),0)
+
+    def test_retained_manifest_rejects_unsafe_unverified_aliases(self):
+        valid = {'path':'1/file','size':'1','sha256':'a'*64}
+        for row in [dict(valid,path=None),dict(valid,path='../bad'),dict(valid,path='./1/file'),
+                    dict(valid,path='.tmp/part'),dict(valid,path=restore.IDENTITY_MARKER),
+                    dict(valid,size='1.0'),dict(valid,size='9007199254740992'),dict(valid,sha256=None),
+                    dict(valid,sha256='A'*64),dict(valid,other=2)]:
+            with self.subTest(row=row), self.assertRaises(restore.storage.StorageError):
+                restore.retained_archive_manifest([json.dumps(row)])
+        with self.assertRaises(restore.storage.StorageError):
+            restore.retained_archive_manifest([json.dumps(valid),json.dumps(valid)])
 
     def test_marker_contract_matches_application_marker_contents(self):
         source = (ROOT / "backend/src/storage/storage-mount-registry.ts").read_text()

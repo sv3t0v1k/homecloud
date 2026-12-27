@@ -228,6 +228,69 @@ def publish_status(identity, status, phase, deps, reason_code=None):
             os.unlink(tmp)
 
 
+# Status remains the existing v1 schema. This closed allowlist is for
+# observational phase updates only, not for granting or recovering admission.
+UPDATE_PROGRESS_PHASES = frozenset({
+    'VERIFY_IMAGES', 'CHECK_COMPATIBILITY', 'PREPARE_RESOURCES', 'DRAIN_UPLOADS',
+    'BACKUP', 'VERIFY_BACKUP', 'APPLY_DEPLOYMENT', 'START_DATABASE', 'START_SERVICES',
+    'START_PREVIEW_WORKER', 'START_BACKEND', 'START_FRONTEND', 'VERIFY_APPLICATION',
+    'START_INGRESS', 'VERIFY_HEALTH', 'COMMIT_STATE',
+})
+UPDATE_TIMING_STAGES = UPDATE_PROGRESS_PHASES | {
+    'FETCH_MANIFEST', 'STAGE_DEPLOYMENT', 'PULL_IMAGE', 'CHECKPOINT_HASH',
+    'PUBLIC_CLOSE', 'PUBLIC_READY', 'FINALIZE', 'RESTORE_PROBE', 'SSD_FORWARD_DATABASE',
+    'SSD_FORWARD_APPLICATION', 'SSD_FORWARD_INGRESS',
+}
+
+
+@contextmanager
+def timed_update_stage(stage, *, bytes_count=None):
+    """Fixed-label monotonic measurements, never recovery or content authority."""
+    require(stage in UPDATE_TIMING_STAGES, 'unknown update timing stage')
+    require(bytes_count is None or (type(bytes_count) is int and bytes_count >= 0),
+            'invalid update timing bytes')
+    started = time.monotonic_ns()
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        elapsed = max(0, (time.monotonic_ns() - started) // 1_000_000)
+        suffix = ' bytes=' + str(bytes_count) if succeeded and bytes_count is not None else ''
+        try:
+            print('UPDATE_TIMING stage={} result={} elapsed_ms={}{}'.format(
+                stage, 'ok' if succeeded else 'failed', elapsed, suffix), file=sys.stderr)
+        except (OSError, ValueError):
+            # Telemetry cannot hide the original error or interrupt recovery.
+            pass
+
+
+def report_update_phase(identity, deps, phase):
+    """Advance only a matching running receipt, not a recovery/terminal state."""
+    require(phase in UPDATE_PROGRESS_PHASES, 'unknown update progress phase')
+    try:
+        current = read_json_root(BASE_DIR / 'status' / 'current.json', 0o640, GID, 4096)
+        if (set(current) != {'format', 'status', 'manifestSha256', 'phase', 'updatedAt'}
+                or current['format'] != STATUS_FORMAT or current['status'] != 'RUNNING'
+                or type(identity) is not str or not HASH.fullmatch(identity)
+                or current['manifestSha256'] != identity
+                or type(current['phase']) is not str or not 0 < len(current['phase']) <= 64
+                or type(current['updatedAt']) is not str or not 0 < len(current['updatedAt']) <= 64
+                or datetime.fromisoformat(current['updatedAt']).utcoffset() is None):
+            return False
+        if current['phase'] != phase:
+            publish_status(identity, 'RUNNING', phase, deps)
+        return True
+    except (OSError, Refusal, ValueError):
+        # Observability must not manufacture a running receipt or turn a
+        # successful service operation into a new mutation/recovery boundary.
+        try:
+            print('UPDATE_PROGRESS_UNAVAILABLE ' + phase, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+        return False
+
+
 def read_json_root(path, mode, gid, limit=65536, links=(1,)):
     descriptor = os.open(
         path,
@@ -4000,69 +4063,58 @@ def qualify_staged_images(config, deps, lock, staged, refs):
     """Installation only: qualify all downloads before first pull."""
 
     runtime = runtime_qualification(lock)
-    pending = []
-
+    # A single digest-qualified image may supply several roles (notably
+    # backend and preview-worker). Group only exact references inside this
+    # synchronous qualification, never cache across operations or manifests.
+    grouped = {}
     for role, reference in refs.items():
         artifact = runtime[
             'postgres' if role == 'db' else 'backend' if role == 'preview-worker' else role
         ]
-
         if lock.get('format') == 'homecloud-test-bundle-v1':
-            require(
-                artifact['reference'] == reference,
-                'TEST runtime reference differs from signed bundle',
-            )
+            require(artifact['reference'] == reference,
+                    'TEST runtime reference differs from signed bundle')
+        aliases = grouped.setdefault(reference, [])
+        require(not aliases or aliases[0][1] == artifact,
+                'conflicting signed image qualification for shared reference')
+        aliases.append((role, artifact))
 
+    pending = []
+    for reference, aliases in grouped.items():
+        role, artifact = aliases[0]
         try:
-            observed = inspect_candidate_image(
-                config, deps, reference,
-            )
+            observed = inspect_candidate_image(config, deps, reference)
         except Refusal:
             try:
-                size = registry_image_bytes(
-                    deps, reference, artifact,
-                )
+                size = registry_image_bytes(deps, reference, artifact)
             except Exception:
                 raise ResourceRefusal(
                     'RESOURCE_CHECK_FAILED',
                     'signed OCI capacity evidence unavailable',
                 ) from None
-
-            pending.append((
-                role, reference, artifact, size,
-            ))
+            pending.append((reference, aliases, size))
         else:
-            check_image_qualification(observed, artifact)
+            for _, expected in aliases:
+                check_image_qualification(observed, expected)
 
-    # Refusal here must precede any pull.
-    check_pull_capacity(
-        config, deps, [item[3] for item in pending],
-    )
-
-    for index, item in enumerate(pending):
-        role, reference, artifact, _ = item
-
+    # Refusal here must precede any pull; a shared image consumes capacity
+    # only once. All roles retain independent signed qualification checks.
+    check_pull_capacity(config, deps, [item[2] for item in pending])
+    for index, (reference, aliases, _) in enumerate(pending):
+        role, _ = aliases[0]
         if index:
             # Account for actual storage consumption by prior pulls.
-            check_pull_capacity(
-                config, deps,
-                [item[3] for item in pending[index:]],
-            )
-
-        if staged.get('external_binding') is None:
-            compose(staged, deps, 'pull', role)
-        else:
-            argv = staged_external_compose_command(config, staged, lock, 'pull', role)
-            result = deps.run(argv, env=compose_env(staged), timeout=900)
-            require(result.returncode == 0, 'compose failed: pull')
-
-        observed = inspect_candidate_image(
-            config, deps, reference,
-        )
-
-        # Preserve the signed digest/configuration verification.
-        check_image_qualification(observed, artifact)
-
+            check_pull_capacity(config, deps, [item[2] for item in pending[index:]])
+        with timed_update_stage('PULL_IMAGE'):
+            if staged.get('external_binding') is None:
+                compose(staged, deps, 'pull', role)
+            else:
+                argv = staged_external_compose_command(config, staged, lock, 'pull', role)
+                result = deps.run(argv, env=compose_env(staged), timeout=900)
+                require(result.returncode == 0, 'compose failed: pull')
+            observed = inspect_candidate_image(config, deps, reference)
+            for _, expected in aliases:
+                check_image_qualification(observed, expected)
 
 
 def check_staged_postgres(config, deps, compatibility, refs, *, upload_receipt=None):
@@ -5676,20 +5728,26 @@ def install_signed_bundle(config, deps, descriptors, identity, installed, *, ssd
 
         reason = 'CATALOG_INVALID'
         publish_status(identity, 'RUNNING', 'FETCH_MANIFEST', deps)
-        entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
+        with timed_update_stage('FETCH_MANIFEST'):
+            entry = highest_release(load_release_catalog(config, deps, key, deployment), installed)
         reason = 'CANDIDATE_CHANGED'
         require(entry is not None and entry['manifestSha256'] == identity, 'requested release is no longer offered')
 
         reason = 'INCOMPATIBLE_DEPLOYMENT'
         publish_status(identity, 'RUNNING', 'STAGE_DEPLOYMENT', deps)
-        candidate, _, _, staged, refs, _ = stage_release(
-            config, deps, key, deployment, installed, entry,
-            **({} if upload is None else {'qualified_ssd_source': upload}))
-        if upload is None:
-            cleanup_failed_retention()
-        qualify_staged_images(config, deps, candidate, staged, refs)
-        check_staged_postgres(config, deps, compatibility, refs,
-                             **({} if upload is None else {'upload_receipt': upload}))
+        with timed_update_stage('STAGE_DEPLOYMENT'):
+            candidate, _, _, staged, refs, _ = stage_release(
+                config, deps, key, deployment, installed, entry,
+                **({} if upload is None else {'qualified_ssd_source': upload}))
+            if upload is None:
+                cleanup_failed_retention()
+        report_update_phase(identity, deps, 'VERIFY_IMAGES')
+        with timed_update_stage('VERIFY_IMAGES'):
+            qualify_staged_images(config, deps, candidate, staged, refs)
+        report_update_phase(identity, deps, 'CHECK_COMPATIBILITY')
+        with timed_update_stage('CHECK_COMPATIBILITY'):
+            check_staged_postgres(config, deps, compatibility, refs,
+                                 **({} if upload is None else {'upload_receipt': upload}))
     except Exception as error:
         if getattr(error, 'code', '') in ('INVALID_MIGRATION_HISTORY', 'MIGRATION_HISTORY_CHANGED'):
             reason = 'INCOMPATIBLE_MIGRATIONS'
@@ -6046,6 +6104,11 @@ def rollback_names(backup_id):
 
 
 def verify_rollback_artifact(path, expected_size, expected_digest):
+    with timed_update_stage('CHECKPOINT_HASH', bytes_count=expected_size):
+        return _verify_rollback_artifact_bytes(path, expected_size, expected_digest)
+
+
+def _verify_rollback_artifact_bytes(path, expected_size, expected_digest):
     deadline = time.monotonic() + resource_duration(
         expected_size, MIB,
     )
@@ -7619,15 +7682,20 @@ def drive_ssd_forward_startup(config, deps, public_der, entry, descriptors, reco
     current = dict(entry)
     for phase in SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(current['step']):]:
         require(current['step'] == phase, 'SSD forward phase changed')
-        proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
         if phase == 'COMPLETE':
+            verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
             return current
-        require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
-                'SSD forward phase not confirmed: ' + phase)
-        require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
-                'SSD forward authority changed during phase: ' + phase)
-        current = advance_ssd_forward_journal(
-            current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
+        report_update_phase(current['candidate'], deps, {
+            'DATABASE': 'START_DATABASE', 'APPLICATION': 'START_SERVICES', 'INGRESS': 'START_INGRESS',
+        }[phase])
+        with timed_update_stage('SSD_FORWARD_' + phase):
+            proof = verify_ssd_forward_startup(config, deps, public_der, current, descriptors)
+            require(reconcile[phase](dict(current), json.loads(canonical(proof))) is True,
+                    'SSD forward phase not confirmed: ' + phase)
+            require(verify_ssd_forward_startup(config, deps, public_der, current, descriptors) == proof,
+                    'SSD forward authority changed during phase: ' + phase)
+            current = advance_ssd_forward_journal(
+                current, SSD_FORWARD_PHASES[SSD_FORWARD_PHASES.index(phase) + 1], descriptors)
     raise Refusal('SSD forward transaction ended without COMPLETE')
 
 
@@ -7843,8 +7911,14 @@ def reconcile_ssd_forward_application(config, deps, public_der, entry, descripto
     authority = qualify_ssd_database_authority(config, deps, public_der, entry, descriptors)
     roles = ssd_candidate_app_roles(config, deps, authority)
     for role in roles:
-        reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
-    return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
+        phase = {'preview-worker': 'START_PREVIEW_WORKER', 'backend': 'START_BACKEND',
+                 'frontend': 'START_FRONTEND'}[role]
+        report_update_phase(entry['candidate'], deps, phase)
+        with timed_update_stage(phase):
+            reconcile_bound_ssd_service(config, deps, public_der, entry, descriptors, role)
+    report_update_phase(entry['candidate'], deps, 'VERIFY_APPLICATION')
+    with timed_update_stage('VERIFY_APPLICATION'):
+        return bool(verify_ssd_application_ready(config, deps, public_der, entry, descriptors))
 
 
 def reconcile_ssd_forward_ingress(config, deps, public_der, entry, descriptors):
@@ -8035,8 +8109,11 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
                 'SSD historical terminal receipt does not match installed generation')
         return True
 
-    binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
-        config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    report_update_phase(entry['candidate'], deps, 'VERIFY_HEALTH')
+    with timed_update_stage('VERIFY_HEALTH'):
+        binding, payload, previous, candidate, old_payload = qualify_ssd_terminal_state(
+            config, deps, public_der, entry, descriptors, retired=retired, published=published)
+    report_update_phase(entry['candidate'], deps, 'COMMIT_STATE')
     marker = CONFIG_PATH.parent / 'maintenance' / 'maintenance.inhibit'
     body = (canonical(binding) + '\n').encode()
     original_result = (previous, old_payload)
@@ -8119,7 +8196,9 @@ def finalize_ssd_candidate(config, deps, public_der, entry, descriptors):
     clear_checkpoint_intent()
     require(not os.path.lexists(checkpoint_intent()), 'SSD terminal checkpoint retirement failed')
     if os.path.lexists(site_edge_active_path()):
-        try: open_active_site_edge(config,deps,descriptors)
+        try:
+            with timed_update_stage('PUBLIC_READY'):
+                open_active_site_edge(config,deps,descriptors)
         except (Refusal,OSError,subprocess.SubprocessError):
             print('SITE_EDGE_READY_RETRY',file=sys.stderr)
     return True
@@ -8148,11 +8227,14 @@ def execute_bound_ssd_forward_transaction(config, deps, public_der, identity, de
             'SSD forward driver refuses foreign or rolling-back transaction')
     if not os.path.lexists(ssd_terminal_receipt_path(entry)):
         if entry['step'] == 'DEPLOY':
-            entry = transition_ssd_pre_database_deployment(
-                config, deps, public_der, entry, descriptors)
-            entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
+            report_update_phase(identity, deps, 'APPLY_DEPLOYMENT')
+            with timed_update_stage('APPLY_DEPLOYMENT'):
+                entry = transition_ssd_pre_database_deployment(
+                    config, deps, public_der, entry, descriptors)
+                entry = publish_ssd_database_boundary(config, deps, public_der, entry, descriptors)
         entry = drive_ssd_candidate_to_completion(config, deps, public_der, entry, descriptors)
-    return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
+    with timed_update_stage('FINALIZE'):
+        return finalize_ssd_candidate(config, deps, public_der, entry, descriptors)
 
 
 def qualify_ssd_rollback_restart(config, deps, public_der, entry, descriptors, *, running=False):
@@ -9510,9 +9592,10 @@ def complete_ssd_checkpoint_transaction(config, deps, descriptors, installed, de
                                        candidate_lock=candidate)
             database_bytes = database_size(config, deps, upload_receipt=upload)
             dump = directory / ('homecloud_db_' + backup['backup_id'] + '.sql.gz')
-            validate_db(docker_prefix(config), refs['db'], dump,
-                        lambda rows: check_history(installed, rows),
-                        database_bytes=database_bytes, restore_timeout=plan['restore_seconds'])
+            with timed_update_stage('RESTORE_PROBE'):
+                validate_db(docker_prefix(config), refs['db'], dump,
+                            lambda rows: check_history(installed, rows),
+                            database_bytes=database_bytes, restore_timeout=plan['restore_seconds'])
             root_fence()
             validated = dict(admission)
 
@@ -9907,9 +9990,9 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
             cleanup_failed_retention()
 
         options = {'upload_receipt': upload} if ssd else {}
-        plan = plan_update_resources(
-            config, deps, identity, staged, **options,
-        )
+        report_update_phase(identity, deps, 'PREPARE_RESOURCES')
+        with timed_update_stage('PREPARE_RESOURCES'):
+            plan = plan_update_resources(config, deps, identity, staged, **options)
 
     except Exception as error:
         reason = (
@@ -9936,10 +10019,13 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
         started = time.monotonic()
 
         if ssd:
-            project, _ = verify_recovery_runtime(config, key, signed_updates=True)
-            factory, confirm_runtime = bind_ssd_drain_session(
-                config, deps, installed, project, upload)
-            with ssd_update_drain(factory, confirm_runtime) as confirm_idle:
+            report_update_phase(identity, deps, 'DRAIN_UPLOADS')
+            with ExitStack() as drain:
+                with timed_update_stage('DRAIN_UPLOADS'):
+                    project, _ = verify_recovery_runtime(config, key, signed_updates=True)
+                    factory, confirm_runtime = bind_ssd_drain_session(
+                        config, deps, installed, project, upload)
+                    confirm_idle = drain.enter_context(ssd_update_drain(factory, confirm_runtime))
                 phases = iter(('before-intent', 'before-stop', 'writers-fenced'))
                 seen = []
 
@@ -9954,22 +10040,26 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
                         retire_qualified_append_generation(config,deps,installed,project,external,confirm_idle)
                     seen.append(phase)
 
-                backup = checkpoint_call(
-                    config, key, deployment, installed,
-                    descriptors, identity, 'capture', plan=plan,
-                    allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
+                with timed_update_stage('BACKUP'):
+                    backup = checkpoint_call(
+                        config, key, deployment, installed,
+                        descriptors, identity, 'capture', plan=plan,
+                        allow_ssd_capture=True, drain_handoff=handoff, expected_external=external)
                 require(seen == ['before-intent', 'before-stop', 'writers-fenced']
                         and os.path.lexists(checkpoint_intent()),
                         'SSD drain checkpoint handoff did not complete')
 
         else:
-            backup = checkpoint_call(config, key, deployment, installed,
-                                     descriptors, identity, 'capture', plan=plan)
+            with timed_update_stage('BACKUP'):
+                backup = checkpoint_call(config, key, deployment, installed,
+                                         descriptors, identity, 'capture', plan=plan)
 
+        report_update_phase(identity, deps, 'VERIFY_BACKUP')
         if ssd:
-            complete_ssd_checkpoint_transaction(
-                config, deps, descriptors, installed, deployment, key,
-                candidate, staged, refs, upload, backup, plan, validate_db, check_history)
+            with timed_update_stage('VERIFY_BACKUP'):
+                complete_ssd_checkpoint_transaction(
+                    config, deps, descriptors, installed, deployment, key,
+                    candidate, staged, refs, upload, backup, plan, validate_db, check_history)
             pending = read_bundle_journal(ssd_recovery=True)
             require(pending is not None and pending['candidate'] == identity,
                     'SSD cutover journal missing')
@@ -10013,12 +10103,13 @@ def capture_and_activate(config, deps, descriptors, installed, deployment, key, 
 
         started = time.monotonic()
 
-        validate_db(
-            docker_prefix(config), refs['db'], dump,
-            lambda rows: check_history(installed, rows),
-            database_bytes=db_bytes,
-            restore_timeout=plan['restore_seconds'],
-        )
+        with timed_update_stage('RESTORE_PROBE'):
+            validate_db(
+                docker_prefix(config), refs['db'], dump,
+                lambda rows: check_history(installed, rows),
+                database_bytes=db_bytes,
+                restore_timeout=plan['restore_seconds'],
+            )
 
         restore_ms = max(
             1, int((time.monotonic() - started) * 1000),
@@ -12071,109 +12162,123 @@ SITE_EDGE_EMBEDDED_B64 = {
         'Ni17c2NyaXB0X2hhc2h9JzsgY29ubmVjdC1zcmMgJ3NlbGYnOyBzdHlsZS1zcmMgJ3Vuc2FmZS1pbmxpbmUnOyBm'
         'cmFtZS1hbmNlc3RvcnMgJ25vbmUnOyBiYXNlLXVyaSAnbm9uZSc7IGZvcm0tYWN0aW9uICdub25lJyIgYWx3YXlz'
         'Owp9fQonJycKCgpQUklWQVRFX0lOR1JFU1NfU09DS0VUID0gJy9ydW4vaG9tZWNsb3VkLXNpdGUtcHJpdmF0ZS9p'
-        'bmdyZXNzLnNvY2snCgoKZGVmIHJlbmRlcl9wcml2YXRlX3RyYW5zcG9ydChsZWdhY3lfdGVtcGxhdGU6IHN0ciwg'
-        'YWRtaW5fcGFnZTogYnl0ZXMpOgogICAgIiIiRGVyaXZlIG91dGVyIGFuZCBpbm5lciBuZ2lueCBjb25maWdzIGZy'
-        'b20gdGhlICp2ZXJpZmllZCBzaWduZWQqIHRlbXBsYXRlLgoKICAgIFRoaXMgc3RydWN0dXJhbCB0cmFuc2Zvcm0g'
-        'ZGVsaWJlcmF0ZWx5IGFjY2VwdHMgb25seSB0aGUgdjEuMC45IGxpc3RlbmVyCiAgICBhbmQgdXBzdHJlYW0gY29u'
-        'dHJhY3QuIFRoZSBob3N0IG11c3QgYmluZCB0aGUgaW5wdXQgYnl0ZXMgdG8gdGhhdCBzaWduZWQKICAgIGdlbmVy'
-        'YXRpb24gYmVmb3JlIGNhbGxpbmcgaXQuIEl0IGRvZXMgbm90IGVucm9sbCBlaXRoZXIgY29udGFpbmVyLgogICAg'
-        'IiIiCiAgICBpZiB0eXBlKGxlZ2FjeV90ZW1wbGF0ZSkgaXMgbm90IHN0ciBvciBsZW4obGVnYWN5X3RlbXBsYXRl'
-        'KSA+IDY1NTM2OgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoJ3Vuc3VwcG9ydGVkIGxlZ2FjeSBpbmdyZXNzIHRl'
-        'bXBsYXRlJykKICAgIGxpc3RlbnMgPSByZS5maW5kYWxsKHInXGJsaXN0ZW5bIFx0XStbXjtdKzsnLCBsZWdhY3lf'
-        'dGVtcGxhdGUpCiAgICBwcm94aWVzID0gcmUuZmluZGFsbChyJ1xicHJveHlfcGFzc1sgXHRdK1teO10rOycsIGxl'
-        'Z2FjeV90ZW1wbGF0ZSkKICAgIGV4cGVjdGVkX2xpc3RlbnMgPSBbJ2xpc3RlbiA4MCBkZWZhdWx0X3NlcnZlcjsn'
-        'LCAnbGlzdGVuIDQ0MyBzc2wgZGVmYXVsdF9zZXJ2ZXI7JywgJ2xpc3RlbiA0NDMgc3NsOyddCiAgICBmcm9udGVu'
-        'ZCA9ICdwcm94eV9wYXNzIGh0dHA6Ly9mcm9udGVuZDo4MDsnCiAgICBpZiAobGlzdGVucyAhPSBleHBlY3RlZF9s'
-        'aXN0ZW5zIG9yIHByb3hpZXMgIT0gW2Zyb250ZW5kXSAqIDMKICAgICAgICAgICAgb3IgbGVnYWN5X3RlbXBsYXRl'
-        'LmNvdW50KCcgICAgJyArIGZyb250ZW5kKSAhPSAzCiAgICAgICAgICAgIG9yIG5vdCBsZWdhY3lfdGVtcGxhdGUu'
-        'cnN0cmlwKCkuZW5kc3dpdGgoJ30nKQogICAgICAgICAgICBvciAnc2V0X3JlYWxfaXBfZnJvbScgaW4gbGVnYWN5'
-        'X3RlbXBsYXRlIG9yICdyZWFsX2lwX2hlYWRlcicgaW4gbGVnYWN5X3RlbXBsYXRlCiAgICAgICAgICAgIG9yICdl'
-        'cnJvcl9wYWdlIDUwMycgaW4gbGVnYWN5X3RlbXBsYXRlKToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCdsZWdh'
-        'Y3kgaW5ncmVzcyBsaXN0ZW5lci91cHN0cmVhbSBjb250cmFjdCBjaGFuZ2VkJykKCiAgICBtYXBzLCBnYXRlLCBs'
-        'b2NhdGlvbnMgPSByZW5kZXJfbmdpbnhfY29udHJhY3QoKQogICAgaW5kZW50ZWRfZ2F0ZSA9ICdcbicuam9pbign'
-        'ICAgICcgKyBsaW5lIGZvciBsaW5lIGluIGdhdGUuc3RyaXAoKS5zcGxpdGxpbmVzKCkpCiAgICBvdXRlciA9IGxl'
-        'Z2FjeV90ZW1wbGF0ZS5yZXBsYWNlKAogICAgICAgICcgICAgJyArIGZyb250ZW5kLAogICAgICAgIGluZGVudGVk'
-        'X2dhdGUgKyAnXG4gICAgcHJveHlfcGFzcyBodHRwOi8vdW5peDonICsgUFJJVkFURV9JTkdSRVNTX1NPQ0tFVCAr'
-        'ICc6OycsCiAgICApCiAgICAjIFRoZSBmaW5hbCBzZXJ2ZXIgaXMgdGhlIHRydXN0ZWQgVExTIGhvc3QgKHRoZSBv'
-        'dGhlciB0d28gYXJlIHRoZSBvcmlnaW5hbAogICAgIyBIVFRQL0FDTUUgYW5kIHVua25vd24taG9zdCBUTFMgYm91'
-        'bmRhcmllcykuIEVycm9yIGFzc2V0cyBhcmUgaW50ZXJuYWwuCiAgICBsb2NhdGlvbnMgKz0gcmVuZGVyX21hbnVh'
-        'bF9yZWNvdmVyeV9sb2NhdGlvbihhZG1pbl9wYWdlKQogICAgb3V0ZXIgPSBvdXRlci5yc3RyaXAoKVs6LTFdICsg'
-        'J1xuJyArICdcbicuam9pbignICAnICsgbGluZSBmb3IgbGluZSBpbiBsb2NhdGlvbnMuc3RyaXAoKS5zcGxpdGxp'
-        'bmVzKCkpICsgJ1xufVxuJwoKICAgICMgVGhlIGlubmVyIGtlZXBzIGl0cyBleGlzdGluZyBsb29wYmFjayBIVFRQ'
-        'UyBoZWFsdGhjaGVjaywgYnV0IGV4cG9zZXMgbm8KICAgICMgbmV0d29yayBsaXN0ZW5lciB0byB0aGUgYXBwIG5l'
-        'dHdvcmsgb3IgaG9zdC4gVGhlIHByaXZhdGUgc29ja2V0IGlzIHNoYXJlZAogICAgIyBvbmx5IGJ5IHRoZSB0d28g'
-        'cXVhbGlmaWVkIGNvbnRhaW5lcnMsIGluIGEgcm9vdC1nb3Zlcm5lZCBkaXJlY3RvcnkuIFRoZQogICAgIyBvdXRl'
-        'ciBvdmVyd3JpdGVzIGZvcndhcmRpbmcgbWV0YWRhdGE7IG9ubHkgdGhhdCBzb2NrZXQgaXMgdHJ1c3RlZCBoZXJl'
-        'LgogICAgaW5uZXIgPSBsZWdhY3lfdGVtcGxhdGUucmVwbGFjZSgnbGlzdGVuIDgwIGRlZmF1bHRfc2VydmVyOycs'
-        'ICdsaXN0ZW4gMTI3LjAuMC4xOjgwIGRlZmF1bHRfc2VydmVyOycpCiAgICBpbm5lciA9IGlubmVyLnJlcGxhY2Uo'
-        'J2xpc3RlbiA0NDMgc3NsIGRlZmF1bHRfc2VydmVyOycsCiAgICAgICAgICAgICAgICAgICAgICAgICAgJ2xpc3Rl'
-        'biAxMjcuMC4wLjE6NDQzIHNzbCBkZWZhdWx0X3NlcnZlcjtcbiAgbGlzdGVuIHVuaXg6JyArIFBSSVZBVEVfSU5H'
-        'UkVTU19TT0NLRVQgKyAnIGRlZmF1bHRfc2VydmVyOycpCiAgICBpbm5lciA9IGlubmVyLnJlcGxhY2UoJ2xpc3Rl'
-        'biA0NDMgc3NsOycsCiAgICAgICAgICAgICAgICAgICAgICAgICAgJ2xpc3RlbiAxMjcuMC4wLjE6NDQzIHNzbDtc'
-        'biAgbGlzdGVuIHVuaXg6JyArIFBSSVZBVEVfSU5HUkVTU19TT0NLRVQgKyAnO1xuJwogICAgICAgICAgICAgICAg'
-        'ICAgICAgICAgICcgIHNldF9yZWFsX2lwX2Zyb20gdW5peDo7XG4gIHJlYWxfaXBfaGVhZGVyIFgtRm9yd2FyZGVk'
-        'LUZvcjtcbiAgcmVhbF9pcF9yZWN1cnNpdmUgb2ZmOycpCiAgICByZXR1cm4gbWFwcywgb3V0ZXIsIGlubmVyCgoK'
-        'ZGVmIHJlbmRlcl9lZGdlX21haW5fY29uZmlnKCk6CiAgICAiIiJFeHBsaWNpdCBtYWluIGNvbmZpZyBhdm9pZHMg'
-        'b3ZlcmxhcHBpbmcgL3Zhci9ydW7ihpIvcnVuIHRtcGZzIG1vdW50cy4iIiIKICAgIHJldHVybiAiIiJ1c2VyIG5n'
-        'aW54Owp3b3JrZXJfcHJvY2Vzc2VzIGF1dG87CmVycm9yX2xvZyBzdGRlcnIgbm90aWNlOwpwaWQgL3J1bi9ob21l'
-        'Y2xvdWQtc2l0ZS1lZGdlL25naW54LnBpZDsKZXZlbnRzIHsgd29ya2VyX2Nvbm5lY3Rpb25zIDEwMjQ7IH0KaHR0'
-        'cCB7CiAgICBpbmNsdWRlIC9ldGMvbmdpbngvbWltZS50eXBlczsKICAgIGRlZmF1bHRfdHlwZSBhcHBsaWNhdGlv'
-        'bi9vY3RldC1zdHJlYW07CiAgICBhY2Nlc3NfbG9nIG9mZjsKICAgIHNlbmRmaWxlIG9uOwogICAga2VlcGFsaXZl'
-        'X3RpbWVvdXQgNjU7CiAgICBpbmNsdWRlIC9ldGMvbmdpbngvY29uZi5kLyouY29uZjsKfQoiIiIKCgpkZWYgcmVu'
-        'ZGVyX2VkZ2VfYm9vdF9zY3JpcHRzKCk6CiAgICAiIiJGaXhlZCByb290LW9ubHkgc2NyaXB0cyBmb3IgdGhlIGV4'
-        'YWN0IHN0YW5kYWxvbmUgZWRnZSBjb250YWluZXIuCgogICAgUkVBRFkgaXMgZGVsaWJlcmF0ZWx5IGVwaGVtZXJh'
-        'bCBpbiByb290LW93bmVkIHRtcGZzLiBFdmVuIHRoZSBzYW1lIERvY2tlcgogICAgY29udGFpbmVyIElEIG5lZWRz'
-        'IGEgZnJlc2ggc3RhcnQgbm9uY2UgYWZ0ZXIgYSByZXN0YXJ0LiBUaGUgaG9zdCBjaGVja3MKICAgIHNpZ25lZCBn'
-        'ZW5lcmF0aW9uLCBleGFjdCBvd25lcnNoaXAsIGFjdHVhbCBoZWFsdGggYW5kIGJvdGggbWFpbnRlbmFuY2UKICAg'
-        'IGNhdXNlcyBiZWZvcmUgY2FsbGluZyB0aGUgZ2F0ZSBzY3JpcHQ7IG5vbmNlIGNoZWNraW5nIGluc2lkZSB0aGUg'
-        'Y29udGFpbmVyCiAgICBjbG9zZXMgdGhlIGhvc3QtY2hlY2svZXhlYyByYWNlLiBUaGlzIGlzIG5vdCBhbiBhcHAv'
-        'YWRtaW4gY29tbWFuZCBpbnRlcmZhY2UuCiAgICAiIiIKICAgIGNvbW1vbiA9IHInJycjIS9iaW4vc2gKc2V0IC1l'
-        'dQpzdGF0ZT0vcnVuL2hvbWVjbG91ZC1zaXRlLWVkZ2UKdGVzdCAiJChpZCAtdSkiID0gMAp0ZXN0IC1kICIkc3Rh'
-        'dGUiICYmIHRlc3QgISAtTCAiJHN0YXRlIgp0ZXN0ICIkKHN0YXQgLWMgJyV1OiVnOiVhJyAiJHN0YXRlIikiID0g'
-        'JzA6MDo3NTUnCnRlc3QgIiQoc3RhdCAtZiAtYyAlVCAiJHN0YXRlIikiID0gdG1wZnMKdmFsaWRfbm9uY2UoKSB7'
-        'CiAgICB0ZXN0ICIkeyMxfSIgPSAzMiB8fCByZXR1cm4gMQogICAgY2FzZSAiJDEiIGluICpbITAtOWEtZl0qKSBy'
-        'ZXR1cm4gMTs7IGVzYWMKfQonJycKICAgIHN0YXJ0dXAgPSBjb21tb24gKyByJycndW1hc2sgMDc3CnJtIC1mIC0t'
-        'ICIkc3RhdGUvUkVBRFkiICIkc3RhdGUvU1RBUlQiCm5vbmNlPSQob2QgLUFuIC1OMTYgLXR4MSAvZGV2L3VyYW5k'
-        'b20gfCB0ciAtZCAnIFxuJykKdmFsaWRfbm9uY2UgIiRub25jZSIKcHJpbnRmICclc1xuJyAiJG5vbmNlIiA+ICIk'
-        'c3RhdGUvU1RBUlQiCmV4ZWMgL3Vzci9zYmluL25naW54IC1nICdkYWVtb24gb2ZmOycKJycnCiAgICBjb250cm9s'
-        'ID0gY29tbW9uICsgcicnJ3Rlc3QgIiQjIiAtZ2UgMgpvcGVyYXRpb249JDEKZXhwZWN0ZWQ9JDIKdmFsaWRfbm9u'
-        'Y2UgIiRleHBlY3RlZCIKdGVzdCAtZiAiJHN0YXRlL1NUQVJUIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9TVEFSVCIK'
-        'dGVzdCAiJChzdGF0IC1jICcldTolZzolYScgIiRzdGF0ZS9TVEFSVCIpIiA9ICcwOjA6NjAwJwp0ZXN0ICIkKGNh'
-        'dCAiJHN0YXRlL1NUQVJUIikiID0gIiRleHBlY3RlZCIKY2FzZSAiJG9wZXJhdGlvbiIgaW4KICAgIGNsb3NlKQog'
-        'ICAgICAgIHRlc3QgIiQjIiA9IDIKICAgICAgICBybSAtZiAtLSAiJHN0YXRlL1JFQURZIgogICAgICAgIHRlc3Qg'
-        'ISAtZSAiJHN0YXRlL1JFQURZIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZS9SRUFEWSIKICAgICAgICA7OwogICAgb3Bl'
-        'bikKICAgICAgICB0ZXN0ICIkIyIgPSAzCiAgICAgICAgZ2VuZXJhdGlvbj0kMwogICAgICAgIHRlc3QgIiR7I2dl'
-        'bmVyYXRpb259IiA9IDY0CiAgICAgICAgY2FzZSAiJGdlbmVyYXRpb24iIGluICpbITAtOWEtZl0qKSBleGl0IDE7'
-        'OyBlc2FjCiAgICAgICAgaWYgdGVzdCAtZSAiJHN0YXRlL1JFQURZIiB8fCB0ZXN0IC1MICIkc3RhdGUvUkVBRFki'
-        'OyB0aGVuCiAgICAgICAgICAgIHRlc3QgLWYgIiRzdGF0ZS9SRUFEWSIgJiYgdGVzdCAhIC1MICIkc3RhdGUvUkVB'
-        'RFkiCiAgICAgICAgICAgIHRlc3QgIiQoc3RhdCAtYyAnJXU6JWc6JWEnICIkc3RhdGUvUkVBRFkiKSIgPSAnMDow'
-        'OjY0NCcKICAgICAgICBmaQogICAgICAgIHVtYXNrIDA3NwogICAgICAgIHRlbXBvcmFyeT0kKG1rdGVtcCAiJHN0'
-        'YXRlLy5SRUFEWS1YWFhYWFgiKQogICAgICAgIHRyYXAgJ3JtIC1mIC0tICIkdGVtcG9yYXJ5IicgRVhJVAogICAg'
-        'ICAgIHByaW50ZiAnJXMgJXNcbicgIiRleHBlY3RlZCIgIiRnZW5lcmF0aW9uIiA+ICIkdGVtcG9yYXJ5IgogICAg'
-        'ICAgIGNobW9kIDY0NCAiJHRlbXBvcmFyeSIKICAgICAgICBtdiAtZiAtLSAiJHRlbXBvcmFyeSIgIiRzdGF0ZS9S'
-        'RUFEWSIKICAgICAgICA7OwogICAgKikgZXhpdCAxOzsKZXNhYwonJycKICAgIHJldHVybiBzdGFydHVwLCBjb250'
-        'cm9sCgoKQGRhdGFjbGFzcyhmcm96ZW49VHJ1ZSkKY2xhc3MgUmVhZGluZXNzUHJvb2Y6CiAgICBtYW5pZmVzdDog'
-        'c3RyCiAgICBlZGdlX2luc3RhbmNlOiBzdHIKICAgIHN0YXJ0OiBzdHIKICAgIHByaXZhdGVfc21va2Vfb2s6IGJv'
-        'b2wKCgpkZWYgb3Blbl9wZXJtaXR0ZWQoKiwgaG9zdF9jbG9zZWQ6IGJvb2wsIG1hbnVhbF9jbG9zZWQ6IGJvb2ws'
-        'CiAgICAgICAgICAgICAgICAgICBhY3RpdmF0aW9uX2NvbXBsZXRlOiBib29sLCBtYW5pZmVzdDogc3RyLCBlZGdl'
-        'X2luc3RhbmNlOiBzdHIsCiAgICAgICAgICAgICAgICAgICBjdXJyZW50X3N0YXJ0OiBzdHIsIHByb29mOiBPcHRp'
-        'b25hbFtSZWFkaW5lc3NQcm9vZl0pIC0+IGJvb2w6CiAgICAiIiJDb25zZXJ2YXRpdmUgcHVyZSBnYXRlIGRlY2lz'
-        'aW9uIHVuZGVyIGFscmVhZHkgdmVyaWZpZWQgaG9zdCBhdXRob3JpdHkuCgogICAgVW5rbm93biwgcGFydGlhbCBv'
-        'ciBzdGFsZSBldmlkZW5jZSBjYW5ub3QgZ3JhbnQgcmVhZGluZXNzLiBBY3R1YWwgbGlmZWN5Y2xlCiAgICBjb2Rl'
-        'IG11c3QgYWNxdWlyZSBleGlzdGluZyBvcGVyYXRpb24gbG9ja3MsIGluZGVwZW5kZW50bHkgYmluZCBzaWduYXR1'
-        'cmUsCiAgICBqb3VybmFsLCBlZGdlIHByb2Nlc3Mvc3RhcnQgbm9uY2UsIHNtb2tlIHByb29mIGFuZCBhdG9taWMg'
-        'Z2F0ZSBtdXRhdGlvbi4gVGhpcwogICAgcHJlZGljYXRlIGlzIG5vdCBpdHNlbGYgYXV0aGVudGljYXRpb24gb3Ig'
-        'YXV0aG9yaXR5IHRvIHdyaXRlIFJFQURZLgogICAgIiIiCiAgICBpZiAoaG9zdF9jbG9zZWQgaXMgbm90IEZhbHNl'
-        'IG9yIG1hbnVhbF9jbG9zZWQgaXMgbm90IEZhbHNlCiAgICAgICAgICAgIG9yIGFjdGl2YXRpb25fY29tcGxldGUg'
-        'aXMgbm90IFRydWUgb3IgdHlwZShwcm9vZikgaXMgbm90IFJlYWRpbmVzc1Byb29mKToKICAgICAgICByZXR1cm4g'
-        'RmFsc2UKICAgIGlmIG5vdCBhbGwodHlwZSh2YWx1ZSkgaXMgc3RyIGFuZCBwYXR0ZXJuLmZ1bGxtYXRjaCh2YWx1'
-        'ZSkgZm9yIHZhbHVlLCBwYXR0ZXJuIGluICgKICAgICAgICAobWFuaWZlc3QsIEhFWDY0KSwgKGVkZ2VfaW5zdGFu'
-        'Y2UsIEhFWDY0KSwgKGN1cnJlbnRfc3RhcnQsIEhFWDMyKSwKICAgICkpOgogICAgICAgIHJldHVybiBGYWxzZQog'
-        'ICAgcmV0dXJuIChwcm9vZi5wcml2YXRlX3Ntb2tlX29rIGlzIFRydWUgYW5kIHR5cGUocHJvb2YubWFuaWZlc3Qp'
-        'IGlzIHN0cgogICAgICAgICAgICBhbmQgdHlwZShwcm9vZi5lZGdlX2luc3RhbmNlKSBpcyBzdHIgYW5kIHR5cGUo'
-        'cHJvb2Yuc3RhcnQpIGlzIHN0cgogICAgICAgICAgICBhbmQgcHJvb2YubWFuaWZlc3QgPT0gbWFuaWZlc3QgYW5k'
-        'IHByb29mLmVkZ2VfaW5zdGFuY2UgPT0gZWRnZV9pbnN0YW5jZQogICAgICAgICAgICBhbmQgcHJvb2Yuc3RhcnQg'
-        'PT0gY3VycmVudF9zdGFydCkK'
+        'bmdyZXNzLnNvY2snCgojIFRoZSBvbmx5IGFkZGl0aW9uYWwgYWNjZXB0ZWQgbG9jYXRpb246IGJvdW5kZWQgb3du'
+        'ZXIgdmVyc2lvbiBwcm9vZiBpbiAxLjEuMi4KIyBLZWVwIGV4YWN0IG1hdGNoaW5nIHNvIGFyYml0cmFyeSBmb3Vy'
+        'dGggdXBzdHJlYW0gcm91dGVzIHJlbWFpbiBmb3JiaWRkZW4uClZFUlNJT05fUFJPT0ZfTE9DQVRJT04gPSAnJycg'
+        'IGxvY2F0aW9uIH4gIl4vYXBpL3YxLyg/OnVwbG9hZHMvdmVyc2lvbi1zZXNzaW9ufGZpbGUtdmVyc2lvbnMvWzEt'
+        'OV1bMC05XSovcmVzdG9yZSkkIiB7CiAgICBjbGllbnRfbWF4X2JvZHlfc2l6ZSA2NGs7CiAgICBjbGllbnRfYm9k'
+        'eV90aW1lb3V0IDE1czsKICAgIHByb3h5X2h0dHBfdmVyc2lvbiAxLjE7CiAgICBwcm94eV9yZWFkX3RpbWVvdXQg'
+        'OTMwczsKICAgIHByb3h5X3NlbmRfdGltZW91dCAzMHM7CiAgICBwcm94eV9pZ25vcmVfY2xpZW50X2Fib3J0IG9m'
+        'ZjsKICAgIHByb3h5X3Bhc3MgaHR0cDovL2Zyb250ZW5kOjgwOwogICAgcHJveHlfc2V0X2hlYWRlciBIb3N0ICR7'
+        'UFVCTElDX0hPU1R9OwogICAgcHJveHlfc2V0X2hlYWRlciBYLUZvcndhcmRlZC1Ib3N0ICR7UFVCTElDX0hPU1R9'
+        'OwogICAgcHJveHlfc2V0X2hlYWRlciBYLUZvcndhcmRlZC1Qcm90byBodHRwczsKICAgIHByb3h5X3NldF9oZWFk'
+        'ZXIgWC1Gb3J3YXJkZWQtRm9yICRyZW1vdGVfYWRkcjsKICAgIHByb3h5X3NldF9oZWFkZXIgWC1SZWFsLUlQICRy'
+        'ZW1vdGVfYWRkcjsKICB9CicnJwoKCmRlZiByZW5kZXJfcHJpdmF0ZV90cmFuc3BvcnQobGVnYWN5X3RlbXBsYXRl'
+        'OiBzdHIsIGFkbWluX3BhZ2U6IGJ5dGVzKToKICAgICIiIkRlcml2ZSBvdXRlciBhbmQgaW5uZXIgbmdpbnggY29u'
+        'ZmlncyBmcm9tIHRoZSAqdmVyaWZpZWQgc2lnbmVkKiB0ZW1wbGF0ZS4KCiAgICBUaGlzIHN0cnVjdHVyYWwgdHJh'
+        'bnNmb3JtIGRlbGliZXJhdGVseSBhY2NlcHRzIHRoZSBvcmlnaW5hbCBsaXN0ZW5lcgogICAgYW5kIHVwc3RyZWFt'
+        'IGNvbnRyYWN0IHBsdXMgdGhlIGV4YWN0IDEuMS4yIG93bmVyIHByb29mIGxvY2F0aW9uLgogICAgVGhlIGhvc3Qg'
+        'bXVzdCBiaW5kIHRoZSBpbnB1dCBieXRlcyB0byB0aGF0IHNpZ25lZCBnZW5lcmF0aW9uIGJlZm9yZSBjYWxsaW5n'
+        'IGl0LiBJdCBkb2VzIG5vdCBlbnJvbGwgZWl0aGVyIGNvbnRhaW5lci4KICAgICIiIgogICAgaWYgdHlwZShsZWdh'
+        'Y3lfdGVtcGxhdGUpIGlzIG5vdCBzdHIgb3IgbGVuKGxlZ2FjeV90ZW1wbGF0ZSkgPiA2NTUzNjoKICAgICAgICBy'
+        'YWlzZSBWYWx1ZUVycm9yKCd1bnN1cHBvcnRlZCBsZWdhY3kgaW5ncmVzcyB0ZW1wbGF0ZScpCiAgICBsaXN0ZW5z'
+        'ID0gcmUuZmluZGFsbChyJ1xibGlzdGVuWyBcdF0rW147XSs7JywgbGVnYWN5X3RlbXBsYXRlKQogICAgcHJveGll'
+        'cyA9IHJlLmZpbmRhbGwocidcYnByb3h5X3Bhc3NbIFx0XStbXjtdKzsnLCBsZWdhY3lfdGVtcGxhdGUpCiAgICBl'
+        'eHBlY3RlZF9saXN0ZW5zID0gWydsaXN0ZW4gODAgZGVmYXVsdF9zZXJ2ZXI7JywgJ2xpc3RlbiA0NDMgc3NsIGRl'
+        'ZmF1bHRfc2VydmVyOycsICdsaXN0ZW4gNDQzIHNzbDsnXQogICAgZnJvbnRlbmQgPSAncHJveHlfcGFzcyBodHRw'
+        'Oi8vZnJvbnRlbmQ6ODA7JwogICAgdmVyc2lvbl9jb3VudCA9IGxlZ2FjeV90ZW1wbGF0ZS5jb3VudChWRVJTSU9O'
+        'X1BST09GX0xPQ0FUSU9OKQogICAgZXhwZWN0ZWRfcHJveGllcyA9IDMgKyB2ZXJzaW9uX2NvdW50CiAgICBpZiAo'
+        'dmVyc2lvbl9jb3VudCBub3QgaW4gKDAsIDEpIG9yIGxpc3RlbnMgIT0gZXhwZWN0ZWRfbGlzdGVucwogICAgICAg'
+        'ICAgICBvciBwcm94aWVzICE9IFtmcm9udGVuZF0gKiBleHBlY3RlZF9wcm94aWVzCiAgICAgICAgICAgIG9yIGxl'
+        'Z2FjeV90ZW1wbGF0ZS5jb3VudCgnICAgICcgKyBmcm9udGVuZCkgIT0gZXhwZWN0ZWRfcHJveGllcwogICAgICAg'
+        'ICAgICBvciBub3QgbGVnYWN5X3RlbXBsYXRlLnJzdHJpcCgpLmVuZHN3aXRoKCd9JykKICAgICAgICAgICAgb3Ig'
+        'J3NldF9yZWFsX2lwX2Zyb20nIGluIGxlZ2FjeV90ZW1wbGF0ZSBvciAncmVhbF9pcF9oZWFkZXInIGluIGxlZ2Fj'
+        'eV90ZW1wbGF0ZQogICAgICAgICAgICBvciAnZXJyb3JfcGFnZSA1MDMnIGluIGxlZ2FjeV90ZW1wbGF0ZSk6CiAg'
+        'ICAgICAgcmFpc2UgVmFsdWVFcnJvcignbGVnYWN5IGluZ3Jlc3MgbGlzdGVuZXIvdXBzdHJlYW0gY29udHJhY3Qg'
+        'Y2hhbmdlZCcpCgogICAgbWFwcywgZ2F0ZSwgbG9jYXRpb25zID0gcmVuZGVyX25naW54X2NvbnRyYWN0KCkKICAg'
+        'IGluZGVudGVkX2dhdGUgPSAnXG4nLmpvaW4oJyAgICAnICsgbGluZSBmb3IgbGluZSBpbiBnYXRlLnN0cmlwKCku'
+        'c3BsaXRsaW5lcygpKQogICAgb3V0ZXIgPSBsZWdhY3lfdGVtcGxhdGUucmVwbGFjZSgKICAgICAgICAnICAgICcg'
+        'KyBmcm9udGVuZCwKICAgICAgICBpbmRlbnRlZF9nYXRlICsgJ1xuICAgIHByb3h5X3Bhc3MgaHR0cDovL3VuaXg6'
+        'JyArIFBSSVZBVEVfSU5HUkVTU19TT0NLRVQgKyAnOjsnLAogICAgKQogICAgIyBUaGUgZmluYWwgc2VydmVyIGlz'
+        'IHRoZSB0cnVzdGVkIFRMUyBob3N0ICh0aGUgb3RoZXIgdHdvIGFyZSB0aGUgb3JpZ2luYWwKICAgICMgSFRUUC9B'
+        'Q01FIGFuZCB1bmtub3duLWhvc3QgVExTIGJvdW5kYXJpZXMpLiBFcnJvciBhc3NldHMgYXJlIGludGVybmFsLgog'
+        'ICAgbG9jYXRpb25zICs9IHJlbmRlcl9tYW51YWxfcmVjb3ZlcnlfbG9jYXRpb24oYWRtaW5fcGFnZSkKICAgIG91'
+        'dGVyID0gb3V0ZXIucnN0cmlwKClbOi0xXSArICdcbicgKyAnXG4nLmpvaW4oJyAgJyArIGxpbmUgZm9yIGxpbmUg'
+        'aW4gbG9jYXRpb25zLnN0cmlwKCkuc3BsaXRsaW5lcygpKSArICdcbn1cbicKCiAgICAjIFRoZSBpbm5lciBrZWVw'
+        'cyBpdHMgZXhpc3RpbmcgbG9vcGJhY2sgSFRUUFMgaGVhbHRoY2hlY2ssIGJ1dCBleHBvc2VzIG5vCiAgICAjIG5l'
+        'dHdvcmsgbGlzdGVuZXIgdG8gdGhlIGFwcCBuZXR3b3JrIG9yIGhvc3QuIFRoZSBwcml2YXRlIHNvY2tldCBpcyBz'
+        'aGFyZWQKICAgICMgb25seSBieSB0aGUgdHdvIHF1YWxpZmllZCBjb250YWluZXJzLCBpbiBhIHJvb3QtZ292ZXJu'
+        'ZWQgZGlyZWN0b3J5LiBUaGUKICAgICMgb3V0ZXIgb3ZlcndyaXRlcyBmb3J3YXJkaW5nIG1ldGFkYXRhOyBvbmx5'
+        'IHRoYXQgc29ja2V0IGlzIHRydXN0ZWQgaGVyZS4KICAgIGlubmVyID0gbGVnYWN5X3RlbXBsYXRlLnJlcGxhY2Uo'
+        'J2xpc3RlbiA4MCBkZWZhdWx0X3NlcnZlcjsnLCAnbGlzdGVuIDEyNy4wLjAuMTo4MCBkZWZhdWx0X3NlcnZlcjsn'
+        'KQogICAgaW5uZXIgPSBpbm5lci5yZXBsYWNlKCdsaXN0ZW4gNDQzIHNzbCBkZWZhdWx0X3NlcnZlcjsnLAogICAg'
+        'ICAgICAgICAgICAgICAgICAgICAgICdsaXN0ZW4gMTI3LjAuMC4xOjQ0MyBzc2wgZGVmYXVsdF9zZXJ2ZXI7XG4g'
+        'IGxpc3RlbiB1bml4OicgKyBQUklWQVRFX0lOR1JFU1NfU09DS0VUICsgJyBkZWZhdWx0X3NlcnZlcjsnKQogICAg'
+        'aW5uZXIgPSBpbm5lci5yZXBsYWNlKCdsaXN0ZW4gNDQzIHNzbDsnLAogICAgICAgICAgICAgICAgICAgICAgICAg'
+        'ICdsaXN0ZW4gMTI3LjAuMC4xOjQ0MyBzc2w7XG4gIGxpc3RlbiB1bml4OicgKyBQUklWQVRFX0lOR1JFU1NfU09D'
+        'S0VUICsgJztcbicKICAgICAgICAgICAgICAgICAgICAgICAgICAnICBzZXRfcmVhbF9pcF9mcm9tIHVuaXg6O1xu'
+        'ICByZWFsX2lwX2hlYWRlciBYLUZvcndhcmRlZC1Gb3I7XG4gIHJlYWxfaXBfcmVjdXJzaXZlIG9mZjsnKQogICAg'
+        'cmV0dXJuIG1hcHMsIG91dGVyLCBpbm5lcgoKCmRlZiByZW5kZXJfZWRnZV9tYWluX2NvbmZpZygpOgogICAgIiIi'
+        'RXhwbGljaXQgbWFpbiBjb25maWcgYXZvaWRzIG92ZXJsYXBwaW5nIC92YXIvcnVu4oaSL3J1biB0bXBmcyBtb3Vu'
+        'dHMuIiIiCiAgICByZXR1cm4gIiIidXNlciBuZ2lueDsKd29ya2VyX3Byb2Nlc3NlcyBhdXRvOwplcnJvcl9sb2cg'
+        'c3RkZXJyIG5vdGljZTsKcGlkIC9ydW4vaG9tZWNsb3VkLXNpdGUtZWRnZS9uZ2lueC5waWQ7CmV2ZW50cyB7IHdv'
+        'cmtlcl9jb25uZWN0aW9ucyAxMDI0OyB9Cmh0dHAgewogICAgaW5jbHVkZSAvZXRjL25naW54L21pbWUudHlwZXM7'
+        'CiAgICBkZWZhdWx0X3R5cGUgYXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtOwogICAgYWNjZXNzX2xvZyBvZmY7CiAg'
+        'ICBzZW5kZmlsZSBvbjsKICAgIGtlZXBhbGl2ZV90aW1lb3V0IDY1OwogICAgaW5jbHVkZSAvZXRjL25naW54L2Nv'
+        'bmYuZC8qLmNvbmY7Cn0KIiIiCgoKZGVmIHJlbmRlcl9lZGdlX2Jvb3Rfc2NyaXB0cygpOgogICAgIiIiRml4ZWQg'
+        'cm9vdC1vbmx5IHNjcmlwdHMgZm9yIHRoZSBleGFjdCBzdGFuZGFsb25lIGVkZ2UgY29udGFpbmVyLgoKICAgIFJF'
+        'QURZIGlzIGRlbGliZXJhdGVseSBlcGhlbWVyYWwgaW4gcm9vdC1vd25lZCB0bXBmcy4gRXZlbiB0aGUgc2FtZSBE'
+        'b2NrZXIKICAgIGNvbnRhaW5lciBJRCBuZWVkcyBhIGZyZXNoIHN0YXJ0IG5vbmNlIGFmdGVyIGEgcmVzdGFydC4g'
+        'VGhlIGhvc3QgY2hlY2tzCiAgICBzaWduZWQgZ2VuZXJhdGlvbiwgZXhhY3Qgb3duZXJzaGlwLCBhY3R1YWwgaGVh'
+        'bHRoIGFuZCBib3RoIG1haW50ZW5hbmNlCiAgICBjYXVzZXMgYmVmb3JlIGNhbGxpbmcgdGhlIGdhdGUgc2NyaXB0'
+        'OyBub25jZSBjaGVja2luZyBpbnNpZGUgdGhlIGNvbnRhaW5lcgogICAgY2xvc2VzIHRoZSBob3N0LWNoZWNrL2V4'
+        'ZWMgcmFjZS4gVGhpcyBpcyBub3QgYW4gYXBwL2FkbWluIGNvbW1hbmQgaW50ZXJmYWNlLgogICAgIiIiCiAgICBj'
+        'b21tb24gPSByJycnIyEvYmluL3NoCnNldCAtZXUKc3RhdGU9L3J1bi9ob21lY2xvdWQtc2l0ZS1lZGdlCnRlc3Qg'
+        'IiQoaWQgLXUpIiA9IDAKdGVzdCAtZCAiJHN0YXRlIiAmJiB0ZXN0ICEgLUwgIiRzdGF0ZSIKdGVzdCAiJChzdGF0'
+        'IC1jICcldTolZzolYScgIiRzdGF0ZSIpIiA9ICcwOjA6NzU1Jwp0ZXN0ICIkKHN0YXQgLWYgLWMgJVQgIiRzdGF0'
+        'ZSIpIiA9IHRtcGZzCnZhbGlkX25vbmNlKCkgewogICAgdGVzdCAiJHsjMX0iID0gMzIgfHwgcmV0dXJuIDEKICAg'
+        'IGNhc2UgIiQxIiBpbiAqWyEwLTlhLWZdKikgcmV0dXJuIDE7OyBlc2FjCn0KJycnCiAgICBzdGFydHVwID0gY29t'
+        'bW9uICsgcicnJ3VtYXNrIDA3NwpybSAtZiAtLSAiJHN0YXRlL1JFQURZIiAiJHN0YXRlL1NUQVJUIgpub25jZT0k'
+        'KG9kIC1BbiAtTjE2IC10eDEgL2Rldi91cmFuZG9tIHwgdHIgLWQgJyBcbicpCnZhbGlkX25vbmNlICIkbm9uY2Ui'
+        'CnByaW50ZiAnJXNcbicgIiRub25jZSIgPiAiJHN0YXRlL1NUQVJUIgpleGVjIC91c3Ivc2Jpbi9uZ2lueCAtZyAn'
+        'ZGFlbW9uIG9mZjsnCicnJwogICAgY29udHJvbCA9IGNvbW1vbiArIHInJyd0ZXN0ICIkIyIgLWdlIDIKb3BlcmF0'
+        'aW9uPSQxCmV4cGVjdGVkPSQyCnZhbGlkX25vbmNlICIkZXhwZWN0ZWQiCnRlc3QgLWYgIiRzdGF0ZS9TVEFSVCIg'
+        'JiYgdGVzdCAhIC1MICIkc3RhdGUvU1RBUlQiCnRlc3QgIiQoc3RhdCAtYyAnJXU6JWc6JWEnICIkc3RhdGUvU1RB'
+        'UlQiKSIgPSAnMDowOjYwMCcKdGVzdCAiJChjYXQgIiRzdGF0ZS9TVEFSVCIpIiA9ICIkZXhwZWN0ZWQiCmNhc2Ug'
+        'IiRvcGVyYXRpb24iIGluCiAgICBjbG9zZSkKICAgICAgICB0ZXN0ICIkIyIgPSAyCiAgICAgICAgcm0gLWYgLS0g'
+        'IiRzdGF0ZS9SRUFEWSIKICAgICAgICB0ZXN0ICEgLWUgIiRzdGF0ZS9SRUFEWSIgJiYgdGVzdCAhIC1MICIkc3Rh'
+        'dGUvUkVBRFkiCiAgICAgICAgOzsKICAgIG9wZW4pCiAgICAgICAgdGVzdCAiJCMiID0gMwogICAgICAgIGdlbmVy'
+        'YXRpb249JDMKICAgICAgICB0ZXN0ICIkeyNnZW5lcmF0aW9ufSIgPSA2NAogICAgICAgIGNhc2UgIiRnZW5lcmF0'
+        'aW9uIiBpbiAqWyEwLTlhLWZdKikgZXhpdCAxOzsgZXNhYwogICAgICAgIGlmIHRlc3QgLWUgIiRzdGF0ZS9SRUFE'
+        'WSIgfHwgdGVzdCAtTCAiJHN0YXRlL1JFQURZIjsgdGhlbgogICAgICAgICAgICB0ZXN0IC1mICIkc3RhdGUvUkVB'
+        'RFkiICYmIHRlc3QgISAtTCAiJHN0YXRlL1JFQURZIgogICAgICAgICAgICB0ZXN0ICIkKHN0YXQgLWMgJyV1OiVn'
+        'OiVhJyAiJHN0YXRlL1JFQURZIikiID0gJzA6MDo2NDQnCiAgICAgICAgZmkKICAgICAgICB1bWFzayAwNzcKICAg'
+        'ICAgICB0ZW1wb3Jhcnk9JChta3RlbXAgIiRzdGF0ZS8uUkVBRFktWFhYWFhYIikKICAgICAgICB0cmFwICdybSAt'
+        'ZiAtLSAiJHRlbXBvcmFyeSInIEVYSVQKICAgICAgICBwcmludGYgJyVzICVzXG4nICIkZXhwZWN0ZWQiICIkZ2Vu'
+        'ZXJhdGlvbiIgPiAiJHRlbXBvcmFyeSIKICAgICAgICBjaG1vZCA2NDQgIiR0ZW1wb3JhcnkiCiAgICAgICAgbXYg'
+        'LWYgLS0gIiR0ZW1wb3JhcnkiICIkc3RhdGUvUkVBRFkiCiAgICAgICAgOzsKICAgICopIGV4aXQgMTs7CmVzYWMK'
+        'JycnCiAgICByZXR1cm4gc3RhcnR1cCwgY29udHJvbAoKCkBkYXRhY2xhc3MoZnJvemVuPVRydWUpCmNsYXNzIFJl'
+        'YWRpbmVzc1Byb29mOgogICAgbWFuaWZlc3Q6IHN0cgogICAgZWRnZV9pbnN0YW5jZTogc3RyCiAgICBzdGFydDog'
+        'c3RyCiAgICBwcml2YXRlX3Ntb2tlX29rOiBib29sCgoKZGVmIG9wZW5fcGVybWl0dGVkKCosIGhvc3RfY2xvc2Vk'
+        'OiBib29sLCBtYW51YWxfY2xvc2VkOiBib29sLAogICAgICAgICAgICAgICAgICAgYWN0aXZhdGlvbl9jb21wbGV0'
+        'ZTogYm9vbCwgbWFuaWZlc3Q6IHN0ciwgZWRnZV9pbnN0YW5jZTogc3RyLAogICAgICAgICAgICAgICAgICAgY3Vy'
+        'cmVudF9zdGFydDogc3RyLCBwcm9vZjogT3B0aW9uYWxbUmVhZGluZXNzUHJvb2ZdKSAtPiBib29sOgogICAgIiIi'
+        'Q29uc2VydmF0aXZlIHB1cmUgZ2F0ZSBkZWNpc2lvbiB1bmRlciBhbHJlYWR5IHZlcmlmaWVkIGhvc3QgYXV0aG9y'
+        'aXR5LgoKICAgIFVua25vd24sIHBhcnRpYWwgb3Igc3RhbGUgZXZpZGVuY2UgY2Fubm90IGdyYW50IHJlYWRpbmVz'
+        'cy4gQWN0dWFsIGxpZmVjeWNsZQogICAgY29kZSBtdXN0IGFjcXVpcmUgZXhpc3Rpbmcgb3BlcmF0aW9uIGxvY2tz'
+        'LCBpbmRlcGVuZGVudGx5IGJpbmQgc2lnbmF0dXJlLAogICAgam91cm5hbCwgZWRnZSBwcm9jZXNzL3N0YXJ0IG5v'
+        'bmNlLCBzbW9rZSBwcm9vZiBhbmQgYXRvbWljIGdhdGUgbXV0YXRpb24uIFRoaXMKICAgIHByZWRpY2F0ZSBpcyBu'
+        'b3QgaXRzZWxmIGF1dGhlbnRpY2F0aW9uIG9yIGF1dGhvcml0eSB0byB3cml0ZSBSRUFEWS4KICAgICIiIgogICAg'
+        'aWYgKGhvc3RfY2xvc2VkIGlzIG5vdCBGYWxzZSBvciBtYW51YWxfY2xvc2VkIGlzIG5vdCBGYWxzZQogICAgICAg'
+        'ICAgICBvciBhY3RpdmF0aW9uX2NvbXBsZXRlIGlzIG5vdCBUcnVlIG9yIHR5cGUocHJvb2YpIGlzIG5vdCBSZWFk'
+        'aW5lc3NQcm9vZik6CiAgICAgICAgcmV0dXJuIEZhbHNlCiAgICBpZiBub3QgYWxsKHR5cGUodmFsdWUpIGlzIHN0'
+        'ciBhbmQgcGF0dGVybi5mdWxsbWF0Y2godmFsdWUpIGZvciB2YWx1ZSwgcGF0dGVybiBpbiAoCiAgICAgICAgKG1h'
+        'bmlmZXN0LCBIRVg2NCksIChlZGdlX2luc3RhbmNlLCBIRVg2NCksIChjdXJyZW50X3N0YXJ0LCBIRVgzMiksCiAg'
+        'ICApKToKICAgICAgICByZXR1cm4gRmFsc2UKICAgIHJldHVybiAocHJvb2YucHJpdmF0ZV9zbW9rZV9vayBpcyBU'
+        'cnVlIGFuZCB0eXBlKHByb29mLm1hbmlmZXN0KSBpcyBzdHIKICAgICAgICAgICAgYW5kIHR5cGUocHJvb2YuZWRn'
+        'ZV9pbnN0YW5jZSkgaXMgc3RyIGFuZCB0eXBlKHByb29mLnN0YXJ0KSBpcyBzdHIKICAgICAgICAgICAgYW5kIHBy'
+        'b29mLm1hbmlmZXN0ID09IG1hbmlmZXN0IGFuZCBwcm9vZi5lZGdlX2luc3RhbmNlID09IGVkZ2VfaW5zdGFuY2UK'
+        'ICAgICAgICAgICAgYW5kIHByb29mLnN0YXJ0ID09IGN1cnJlbnRfc3RhcnQpCg=='
     ),
     'deploy/site-edge/maintenance.html': (
         'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9InJ1Ij4KPGhlYWQ+CiAgPG1ldGEgY2hhcnNldD0idXRmLTgiPgog'
@@ -13943,7 +14048,8 @@ def close_active_site_edge(config,deps,*,lock_fds=None):
     if lock_fds is not None: verify_ssd_rollback_locks(lock_fds)
     handler=SignedSiteEdgeHandoff(config,deps,lock_fds)
     actual=start_active_site_edge(config,deps,edge,handler)
-    handler.close_outer_and_probe(edge['intent'],edge,actual)
+    with timed_update_stage('PUBLIC_CLOSE'):
+        handler.close_outer_and_probe(edge['intent'],edge,actual)
     return True
 
 

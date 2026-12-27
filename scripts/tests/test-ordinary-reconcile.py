@@ -67,7 +67,7 @@ class OrdinaryReconcile(unittest.TestCase):
 
     def test_successful_ordinary_reconciliation_leaves_stdout_for_one_receipt(self):
         self.run.side_effect=[subprocess.CompletedProcess([],0,x,'') for x in
-                              ('synthetic-object|12|99','','0','0','27','1','1')]
+                              ('legacy','synthetic-object|12|99','','0','0','27','1','1')]
         receipt={'format':'homecloud-ordinary-archive-restore-v1','restored':True}
         with (
             patch.object(reconcile,'list_storage_files',return_value={'synthetic-object':12}),
@@ -84,7 +84,7 @@ class OrdinaryReconcile(unittest.TestCase):
 
     def test_reconciliation_redacts_and_detects_critical(self):
         self.run.side_effect=[subprocess.CompletedProcess([],0,x,'') for x in
-                              ('private-name|12|99','','0','0','27','1','1')]
+                              ('legacy','private-name|12|99','','0','0','27','1','1')]
         with (
             patch.object(reconcile,'list_storage_files',return_value={}),
             contextlib.redirect_stdout(io.StringIO()) as output,
@@ -99,7 +99,7 @@ class OrdinaryReconcile(unittest.TestCase):
         self.assertGreaterEqual(self.inhibition.call_count,2)
 
     def test_legacy_reconciliation_keeps_detailed_stdout_and_critical_status(self):
-        rows=iter(('synthetic-object|12|99','','0','0','27','1','1'))
+        rows=iter(('legacy','synthetic-object|12|99','','0','0','27','1','1'))
         with (
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(io.StringIO()) as report,
@@ -111,6 +111,28 @@ class OrdinaryReconcile(unittest.TestCase):
         self.assertIn('DANGLING',output.getvalue())
         self.assertIn('RECONCILE_STATUS: CRITICAL',output.getvalue())
         self.assertEqual(report.getvalue(),'')
+
+    def test_version_reconciliation_requires_retained_objects_and_counts_trash(self):
+        def query(sql,*_):
+            if 'to_regclass' in sql: return 'versions'
+            if 'timestamp=1792833700000' in sql: return '1'
+            if 'SELECT CASE WHEN location' in sql:
+                self.assertIn('file_versions',sql)
+                self.assertNotIn('"isDeleted" = false',sql)
+                return '1/current|12|99\n1/older|5|99\n1/trashed|7|99'
+            if 'actual_usage' in sql:
+                self.assertIn('file_versions',sql)
+                self.assertIn('file_version_cleanup',sql)
+                return '99|24|24'
+            return '0'
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(reconcile.reconcile_snapshot(self.snapshot,'fixture','fixture',self.snapshot['image_id'],query=query,enumerate_files=lambda *_:{'1/current':12,'1/older':5,'1/trashed':7}),0)
+        self.assertNotIn('ORPHAN:',output.getvalue())
+        self.assertNotIn('USAGE_DRIFT:',output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(reconcile.reconcile_snapshot(self.snapshot,'fixture','fixture',self.snapshot['image_id'],query=query,enumerate_files=lambda *_:{'1/current':12,'1/trashed':7}),1)
+        self.assertIn('DANGLING:',output.getvalue())
+
 
 
 

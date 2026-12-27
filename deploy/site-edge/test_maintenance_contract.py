@@ -81,8 +81,8 @@ class MaintenanceContractTest(unittest.TestCase):
         legacy = (ROOT.parent / 'ingress' / 'default.conf.template').read_text(encoding='utf-8')
         maps, outer, inner = self.contract.render_private_transport(legacy,(ROOT/'maintenance-admin.html').read_bytes())
         self.assertIn('map $uri $hc_maintenance_document_route', maps)
-        self.assertEqual(outer.count('proxy_pass http://unix:/run/homecloud-site-private/ingress.sock:;'), 3)
-        self.assertEqual(outer.count('if (!-f /run/homecloud-site-edge/READY) { return 503; }'), 4)
+        self.assertEqual(outer.count('proxy_pass http://unix:/run/homecloud-site-private/ingress.sock:;'), 4)
+        self.assertEqual(outer.count('if (!-f /run/homecloud-site-edge/READY) { return 503; }'), 5)
         for line in ('listen 80 default_server;', 'listen 443 ssl default_server;', 'listen 443 ssl;',
                      'client_max_body_size 1024m;', 'proxy_read_timeout 3600s;',
                      'proxy_set_header Range $http_range;'):
@@ -98,7 +98,20 @@ class MaintenanceContractTest(unittest.TestCase):
         self.assertNotIn('listen 443 ssl;', inner)
         self.assertNotIn('listen 80 default_server;', inner)
         self.assertNotIn('READY', inner)
-        self.assertEqual(inner.count('proxy_pass http://frontend:80;'), 3)
+        self.assertEqual(inner.count('proxy_pass http://frontend:80;'), 4)
+        import re
+        version_route = re.search(r'(?m)^  location ~ "\^/api/v1/\(\?:uploads/version-session\|file-versions/.*?^  }\n', legacy, re.S).group(0)
+        old = legacy.replace(version_route, '')
+        _, old_outer, old_inner = self.contract.render_private_transport(old, (ROOT/'maintenance-admin.html').read_bytes())
+        self.assertEqual(old_outer.count('proxy_pass http://unix:/run/homecloud-site-private/ingress.sock:;'), 3)
+        self.assertEqual(old_inner.count('proxy_pass http://frontend:80;'), 3)
+        for malformed in (legacy.replace(version_route, version_route * 2),
+                          legacy.replace('proxy_read_timeout 930s;', 'proxy_read_timeout 940s;'),
+                          legacy.replace('uploads/version-session|', 'uploads/other|')):
+            with self.assertRaises(ValueError):
+                self.contract.render_private_transport(malformed, (ROOT/'maintenance-admin.html').read_bytes())
+        self.assertIn('proxy_read_timeout 930s;', outer)
+        self.assertIn('proxy_read_timeout 930s;', inner)
         for changed in (legacy.replace('proxy_pass http://frontend:80;', 'proxy_pass http://unexpected:80;', 1),
                         legacy.replace('listen 80 default_server;', 'listen 81 default_server;'),
                         legacy.replace('listen 443 ssl;', 'listen 443 ssl; listen 444 ssl;')):

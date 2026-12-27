@@ -1,0 +1,24 @@
+.storage-analyzer{display:grid;gap:12px;min-width:0}
+.storage-analyzer h4{margin:14px 0 6px;font-size:.86rem}
+.storage-analyzer-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:3px;border:1px solid var(--border-subtle);border-radius:14px;background:var(--surface-primary);min-width:0}
+.storage-analyzer-tabs button{min-width:0;border:0;border-radius:11px;padding:7px 3px;min-height:36px;color:inherit;background:none;font-size:.78rem;line-height:1.2;cursor:pointer}
+.storage-analyzer-tabs button[aria-pressed=true]{background:var(--surface-elevated);box-shadow:0 1px 3px rgba(0,0,0,.09);font-weight:600}
+.storage-analyzer-tabs button:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
+.storage-analyzer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;flex-wrap:wrap}
+.storage-analyzer-head small,.storage-analyzer-list small,.storage-analyzer-files small{display:block;color:var(--text-muted);font-size:.74rem;line-height:1.3}
+.storage-analyzer-head strong{font-variant-numeric:tabular-nums;font-weight:600}
+.storage-analyzer-list{display:grid;gap:0;margin:6px 0}
+.storage-analyzer-list>div,.storage-analyzer-files li{display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0;padding:7px 0;border-bottom:1px solid var(--border-subtle)}
+.storage-analyzer-list dt,.storage-analyzer-files li>span{min-width:0;overflow-wrap:anywhere}
+.storage-analyzer-list dd,.storage-analyzer-files strong,.storage-analyzer-categories strong{font-variant-numeric:tabular-nums;font-weight:500;white-space:nowrap;margin:0;font-size:.82rem}
+.storage-analyzer-categories{display:grid;gap:8px}
+.storage-analyzer-categories>div{display:grid;grid-template-columns:1fr auto;gap:4px;font-size:.78rem}
+.storage-analyzer-progress{width:100%;height:5px;accent-color:var(--accent);border:0;display:block}
+.storage-analyzer-categories progress{grid-column:1/-1}
+.storage-analyzer-files,.storage-analyzer-groups{padding:0;margin:0;list-style:none;min-width:0}
+.storage-analyzer-groups>li{padding:9px 0;border-bottom:1px solid var(--border-subtle)}
+.storage-analyzer .button{min-height:32px;font-size:.78rem;padding:5px 9px;white-space:normal;max-width:100%}
+.storage-analyzer .account-hint{margin:7px 0;overflow-wrap:anywhere}
+
+.storage-analyzer-tabs--server{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (pointer:coarse){.storage-analyzer-tabs button,.storage-analyzer .button{min-height:44px}}
