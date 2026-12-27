@@ -11,6 +11,10 @@ import { request } from "node:https";
 import { checkServerIdentity } from "node:tls";
 import { isIP } from "node:net";
 import { ServiceUnavailableException } from "@nestjs/common";
+import {
+  collectExternalUpload,
+  externalUploadMaxBytes,
+} from "../library-publish-stream";
 import type {
   AuthorityReceipt,
   AuthorityRequest,
@@ -340,14 +344,28 @@ export class ManagementAuthorityClient {
     path: string,
     body: unknown | undefined,
     signal: AbortSignal,
+    stream?: { body: AsyncIterable<unknown>; bytes: number; sha256: string },
   ): Promise<string> {
     try {
       signal.throwIfAborted();
       const data =
         body === undefined ? undefined : Buffer.from(JSON.stringify(body));
       if (data && data.length > wireLimit) throw unavailable();
+      if (
+        stream &&
+        (!data ||
+          path !== "/v1/replace" ||
+          !Number.isSafeInteger(stream.bytes) ||
+          stream.bytes < 0 ||
+          stream.bytes > externalUploadMaxBytes ||
+          !hash.test(stream.sha256))
+      )
+        throw unavailable();
+      const frame = stream ? Buffer.alloc(4) : undefined;
+      if (frame) frame.writeUInt32BE(data!.length);
       return await new Promise<string>((resolve, reject) => {
         const failure = () => reject(unavailable());
+        let transfer = Promise.resolve();
         const req = request(
           {
             protocol: "https:",
@@ -379,8 +397,12 @@ export class ManagementAuthorityClient {
             },
             headers: data
               ? {
-                  "Content-Type": "application/json",
-                  "Content-Length": String(data.length),
+                  "Content-Type": stream
+                    ? "application/octet-stream"
+                    : "application/json",
+                  "Content-Length": String(
+                    data.length + (stream ? 4 + stream.bytes : 0),
+                  ),
                   Connection: "close",
                 }
               : { Connection: "close" },
@@ -422,7 +444,7 @@ export class ManagementAuthorityClient {
                 const text = new TextDecoder("utf-8", { fatal: true }).decode(
                   Buffer.concat(chunks),
                 );
-                resolve(text);
+                void transfer.then(() => resolve(text), failure);
               } catch {
                 failure();
               }
@@ -430,7 +452,28 @@ export class ManagementAuthorityClient {
           },
         );
         req.on("error", failure);
-        req.end(data);
+        if (stream) {
+          const write = (chunk: Buffer) =>
+            new Promise<void>((done, fail) => {
+              req.write(chunk, (error) => (error ? fail(error) : done()));
+            });
+          transfer = (async () => {
+            await write(frame!);
+            await write(data!);
+            const captured = await collectExternalUpload(
+              stream.body,
+              { append: write },
+              stream.bytes,
+              signal,
+            );
+            if (captured.sha256 !== stream.sha256) throw unavailable();
+            req.end();
+          })();
+          void transfer.catch(() => {
+            req.destroy();
+            failure();
+          });
+        } else req.end(data);
       });
     } catch {
       throw unavailable();
@@ -560,8 +603,82 @@ export class ManagementAuthorityClient {
       throw unavailable();
     return value as unknown as AuthorityReceipt;
   }
+  async replacementSupported(): Promise<boolean> {
+    try {
+      const raw = await this.wire(
+        "/v1/capabilities",
+        undefined,
+        AbortSignal.timeout(2_000),
+      );
+      const value: unknown = JSON.parse(raw);
+      return (
+        exact(value, ["sourceIdentity", "replacement"]) &&
+        members(raw) === 2 &&
+        value.sourceIdentity === this.profile.sourceIdentity &&
+        value.replacement === "staged-atomic-exchange-v2"
+      );
+    } catch {
+      return false;
+    }
+  }
+  async stageReplacement(
+    input: AuthorityRequest,
+    body: AsyncIterable<unknown>,
+  ): Promise<
+    | AuthorityReceipt
+    | { operationId: string; state: "staged"; identity: string }
+  > {
+    if (
+      input.operation !== "replace" ||
+      !uuid.test(input.operationId) ||
+      typeof input.contentBytes !== "number" ||
+      typeof input.contentSha256 !== "string"
+    )
+      throw unavailable();
+    const raw = await this.wire(
+      "/v1/replace",
+      input,
+      AbortSignal.timeout(140_000),
+      { body, bytes: input.contentBytes, sha256: input.contentSha256 },
+    );
+    const value: unknown = JSON.parse(raw);
+    if (
+      exact(value, ["operationId", "state", "identity"]) &&
+      members(raw) === 3 &&
+      value.operationId === input.operationId &&
+      value.state === "staged" &&
+      typeof value.identity === "string" &&
+      native.test(value.identity)
+    )
+      return {
+        operationId: input.operationId,
+        state: "staged",
+        identity: value.identity,
+      };
+    return this.receipt(raw, input.operationId);
+  }
+  async commitReplacement(
+    input: AuthorityRequest,
+    stageIdentity: string,
+  ): Promise<AuthorityReceipt> {
+    if (
+      input.operation !== "replace" ||
+      !uuid.test(input.operationId) ||
+      !native.test(stageIdentity)
+    )
+      throw unavailable();
+    return this.receipt(
+      await this.wire(
+        "/v1/replace-commit",
+        { request: input, stageIdentity },
+        AbortSignal.timeout(8_000),
+      ),
+      input.operationId,
+    );
+  }
   async execute(input: AuthorityRequest): Promise<AuthorityReceipt> {
-    if (!uuid.test(input.operationId)) throw unavailable();
+    if (!uuid.test(input.operationId) || input.operation === "replace")
+      throw unavailable();
     return this.receipt(
       await this.wire("/v1/execute", input, AbortSignal.timeout(8_000)),
       input.operationId,

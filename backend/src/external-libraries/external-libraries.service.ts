@@ -261,6 +261,9 @@ export class ExternalLibrariesService {
     return {
       fingerprint: client.fingerprint,
       execute: client.execute.bind(client),
+      replacementSupported: client.replacementSupported.bind(client),
+      stageReplacement: client.stageReplacement.bind(client),
+      commitReplacement: client.commitReplacement.bind(client),
       inspect: client.inspect.bind(client),
       seal: client.seal.bind(client),
       bind: async (context: Parameters<typeof client.bind>[0]) => {
@@ -281,6 +284,14 @@ export class ExternalLibrariesService {
   }
   manage(actor: UserInfo, id: string, input: unknown) {
     return this.management.manage(actor, id, input);
+  }
+  replaceManaged(
+    actor: UserInfo,
+    id: string,
+    input: unknown,
+    body: AsyncIterable<unknown>,
+  ) {
+    return this.management.manage(actor, id, input, body);
   }
   managementStatus(actor: UserInfo, id: string, operationId: string) {
     return this.management.status(actor, id, operationId);
@@ -786,6 +797,8 @@ export class ExternalLibrariesService {
         context.revision !== managementBaseline.revision
       )
         throw new NotFoundException();
+      const replacementAvailable =
+        context.managementEnabled && (await client.replacementSupported());
       const proof = await client.bind(context);
       if (
         this.managementClient(context.sourceIdentity)?.fingerprint !==
@@ -803,6 +816,7 @@ export class ExternalLibrariesService {
       return {
         ...view,
         managementAvailable: true,
+        replacementAvailable,
         managementEnabled: current.managementEnabled,
         generation: current.generation,
         revision: current.revision,

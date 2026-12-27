@@ -29,7 +29,7 @@ for path in sorted((ROOT / 'backend/src/migrations').glob('*.ts')):
     if not match or not match.group(1).endswith(timestamp):
         raise AssertionError('Unexpected migration source: ' + path.name)
     MIGRATIONS.append(timestamp + ':' + match.group(1))
-if len(MIGRATIONS) != 59 or MIGRATIONS[-18:] != [
+if len(MIGRATIONS) != 60 or MIGRATIONS[-19:] != [
     "1792832400000:PublicShareAppearance1792832400000",
     "1792832500000:FinalizeOwnerSsdFilename1792832500000",
     "1792832600000:PublicFolderShowcase1792832600000",
@@ -48,6 +48,7 @@ if len(MIGRATIONS) != 59 or MIGRATIONS[-18:] != [
     "1792833800000:StorageAnalyzerIndexes1792833800000",
     "1792833900000:ExternalLibraryEnabled1792833900000",
     "1792834000000:ExternalLibraryManagement1792834000000",
+    "1792834100000:ExternalLibraryReplacement1792834100000",
 ]:
     raise AssertionError("Expected cover, SSD filename guard and showcase after 41 source migrations")
 if MIGRATIONS[30] != '1792831300000:FileCopyAdmission1792831300000':
@@ -118,7 +119,8 @@ class RestorePreflight(unittest.TestCase):
                                     legacy_session else tables),
                        TEST_MIGRATIONS=inventory((MIGRATIONS[:40] + MIGRATIONS[-1:]) if missing_ssd_migration else MIGRATIONS),
                        TEST_CURRENT=CURRENT,
-                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-1]),
+                       TEST_PRIOR_RELEASE_MIGRATIONS=inventory(MIGRATIONS[:-2]),
+                       TEST_MANAGEMENT_MIGRATIONS=inventory(MIGRATIONS[:-1]),
                        TEST_PREVIEW_CATALOG=PREVIEW_CATALOG,
                        TEST_RELEASE_PREVIEW_CATALOG=RELEASE_PREVIEW_CATALOG, TEST_RELEASE_CATALOG=RELEASE_CATALOG,
                        TEST_PREVIEW_CATALOG_FAIL=str(int(preview_catalog_fail)),
@@ -131,7 +133,7 @@ class RestorePreflight(unittest.TestCase):
                            MIGRATIONS[:35] if legacy_preview else
                            MIGRATIONS[:37] if legacy_viewer else
                            MIGRATIONS[:38] if legacy_bound_viewer else
-                           MIGRATIONS[:-1] if legacy_112 else MIGRATIONS
+                           MIGRATIONS[:-2] if legacy_112 else MIGRATIONS
                        ),
                        TEST_REPLAY_FAIL=str(int(replay_fail)), TEST_PENDING_FAIL=str(int(pending_fail)),
                        TEST_OWNERSHIP_FAIL=str(int(ownership_fail)), TEST_MIGRATION_FAIL=str(int(migration_fail)),
@@ -205,7 +207,8 @@ docker() {
         *"Exact external library delivery catalog"*) printf 'c42e9f3ec3bc8d97128fce83ed5e907fcbc468a9e457defbae18e669f6179b6a\n' ;;
         *"Exact external library catalog"*)
           if [ -f "$TEST_TMP/migrated" ] || [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MIGRATIONS" ]; then
-            printf 'f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951\n'
+            printf '4b8c54543474795200e25f7d9a3e573c3467c04138f358efdc46b4e00fb9b237\n'
+          elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_MANAGEMENT_MIGRATIONS" ]; then printf 'f80f6e717d52f97d541bff8fd892357db430b478c3519da649cb30ce08ffe951\n'
           elif [ "$TEST_INITIAL_MIGRATIONS" = "$TEST_PRIOR_RELEASE_MIGRATIONS" ]; then printf '99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888\n'
           else printf '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895\n'; fi ;;
         *"Exact public folder showcase catalog"*) printf 't\n' ;;

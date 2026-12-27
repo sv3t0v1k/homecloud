@@ -1,5 +1,6 @@
 """Filesystem tests on a disposable Linux ext4/XFS volume, never on a NAS export."""
 import hashlib
+import io
 import os
 import pathlib
 import tempfile
@@ -73,6 +74,126 @@ class AuthorityTest(unittest.TestCase):
         req['destination']=['c']
         self.assertEqual(self.a.seal(req)['state'],'ambiguous')
         self.assertTrue((self.root/'b').exists())
+    def replacement(self, name, data):
+        return op('replace', source=[name], destination=[name],
+                  expectedSource=identity_at(self.root / name),
+                  expectedSourceParent=self.root_id, expectedDestinationParent=self.root_id,
+                  contentBytes=len(data), contentSha256=hashlib.sha256(data).hexdigest())
+    def _replace(self,req,data):
+        staged=self.a.stage_replacement(req,data)
+        return self.a.commit_replacement(req,staged['identity']) if staged['state']=='staged' else staged
+    def test_explicit_replacement_atomic_preserves_original_in_trash(self):
+        original=self.file('a',b'first')
+        data=b'replacement'; req=self.replacement('a',data)
+        result=self._replace(req,io.BytesIO(data))
+        self.assertEqual(result['state'],'done')
+        self.assertEqual((self.root/'a').read_bytes(),data)
+        old=self.root/TRASH/req['operationId']
+        self.assertEqual(identity_at(old),original)
+        self.assertEqual(old.read_bytes(),b'first')
+        self.assertNotEqual(result['identity'],original)
+        self.tear_open()
+        self.assertEqual(self._replace(req,io.BytesIO(b'wrong')),result)
+        restore=op('restore',trashId=req['operationId'],destination=['old'],
+                   expectedSource=original,expectedDestinationParent=self.root_id)
+        self.assertEqual(self.a.execute(restore)['state'],'done')
+        self.assertEqual((self.root/'old').read_bytes(),b'first')
+    def test_replacement_wrong_sha_or_short_body_leaves_original(self):
+        original=self.file('a',b'first')
+        for data in (b'wrong',b'short'):
+            req=self.replacement('a',b'new-value')
+            self.assertEqual(self._replace(req,io.BytesIO(data))['state'],'rejected')
+            self.assertEqual(identity_at(self.root/'a'),original)
+            self.assertEqual((self.root/'a').read_bytes(),b'first')
+    def test_replacement_rejects_changed_target_and_folder(self):
+        self.file('a',b'first'); req=self.replacement('a',b'new')
+        (self.root/'a').rename(self.root/'saved'); self.file('a',b'other')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertEqual((self.root/'a').read_bytes(),b'other')
+        (self.root/'folder').mkdir(); req=self.replacement('folder',b'new')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertTrue((self.root/'folder').is_dir())
+    def test_replacement_seal_prevents_delayed_body(self):
+        self.file('a',b'first'); req=self.replacement('a',b'new')
+        self.assertEqual(self.a.seal(req)['state'],'rejected')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertEqual((self.root/'a').read_bytes(),b'first')
+    def test_replacement_crash_after_exchange_inspects_without_retry(self):
+        original=self.file('a',b'first'); req=self.replacement('a',b'new')
+        settle=self.a._settle
+        def interrupted(*args): raise SystemExit('lost ACK')
+        self.a._settle=interrupted
+        staged=self.a.stage_replacement(req,io.BytesIO(b'new'))
+        with self.assertRaises(SystemExit): self.a.commit_replacement(req,staged['identity'])
+        self.assertEqual((self.root/'a').read_bytes(),b'new')
+        self.assertEqual(identity_at(self.root/TRASH/req['operationId']),original)
+        self.a._settle=settle; self.tear_open()
+        receipt=self.a.inspect(req['operationId'])
+        self.assertEqual(receipt['state'],'done')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new')),receipt)
+    def test_replacement_interruption_during_capture_rejects_without_exchange(self):
+        original=self.file('a',b'first'); req=self.replacement('a',b'new')
+        class Interrupted:
+            def read(self,_): raise SystemExit('lost input')
+        with self.assertRaises(SystemExit): self.a.stage_replacement(req,Interrupted())
+        self.tear_open()
+        self.assertEqual(self.a.inspect(req['operationId'])['state'],'rejected')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        self.assertEqual((self.root/'a').read_bytes(),b'first')
+    def test_replacement_rejects_symlink_and_hardlink(self):
+        original=self.file('a',b'first'); req=self.replacement('a',b'new')
+        os.link(self.root/'a',self.root/'another')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        req=self.replacement('a',b'new'); (self.root/'a').unlink()
+        (self.root/'a').symlink_to(self.root/'another')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertEqual((self.root/'another').read_bytes(),b'first')
+    def test_replacement_does_not_drop_extended_access_metadata(self):
+        original=self.file('a',b'first')
+        os.setxattr(self.root/'a','user.fixture',b'restricted metadata')
+        req=self.replacement('a',b'new')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        self.assertEqual(os.getxattr(self.root/'a','user.fixture'),b'restricted metadata')
+        self.assertEqual((self.root/'a').read_bytes(),b'first')
+    def test_replacement_crash_at_private_stage_creation_resolves_exact_intent(self):
+        from unittest.mock import patch
+        original=self.file('a',b'first'); req=self.replacement('a',b'new')
+        actual=self.a._link_stage
+        def interrupted(*args):
+            actual(*args);raise SystemExit('crashed immediately after stage link')
+        with patch.object(self.a,'_link_stage',side_effect=interrupted):
+            with self.assertRaises(SystemExit): self._replace(req,io.BytesIO(b'new'))
+        self.tear_open()
+        self.assertEqual(self.a.inspect(req['operationId'])['state'],'rejected')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        self.assertFalse((self.root/TRASH/req['operationId']).exists())
+    def test_stage_never_changes_visible_file_and_seal_prevents_commit(self):
+        original=self.file('a',b'first');req=self.replacement('a',b'new')
+        staged=self.a.stage_replacement(req,io.BytesIO(b'new'))
+        self.assertEqual(staged['state'],'staged');self.assertEqual((self.root/'a').read_bytes(),b'first')
+        self.tear_open();self.assertEqual(self.a.inspect(req['operationId'])['state'],'pending')
+        self.assertEqual(self.a.seal(req)['state'],'rejected')
+        self.assertEqual(self.a.commit_replacement(req,staged['identity'])['state'],'rejected')
+        self.assertEqual(identity_at(self.root/'a'),original)
+    def test_stage_commit_checks_source_after_staging(self):
+        original=self.file('a',b'first');req=self.replacement('a',b'new')
+        staged=self.a.stage_replacement(req,io.BytesIO(b'new'))
+        (self.root/'a').write_bytes(b'changed existing bytes')
+        self.assertEqual(self.a.commit_replacement(req,staged['identity'])['state'],'rejected')
+        self.assertEqual((self.root/'a').read_bytes(),b'changed existing bytes')
+        self.assertEqual(identity_at(self.root/'a'),original)
+    def test_replacement_refuses_real_extended_posix_access_acl(self):
+        import struct
+        original=self.file('a',b'first')
+        acl=struct.pack('<I',2)+b''.join(struct.pack('<HHI',tag,perm,user) for tag,perm,user in [(1,6,0xffffffff),(2,4,12345),(4,0,0xffffffff),(16,4,0xffffffff),(32,0,0xffffffff)])
+        os.setxattr(self.root/'a','system.posix_acl_access',acl)
+        req=self.replacement('a',b'new')
+        self.assertEqual(self._replace(req,io.BytesIO(b'new'))['state'],'rejected')
+        self.assertEqual(identity_at(self.root/'a'),original)
+        self.assertEqual(os.getxattr(self.root/'a','system.posix_acl_access'),acl)
+        self.assertEqual((self.root/'a').read_bytes(),b'first')
     def test_move_never_replaces(self):
         original = self.file('a', b'first')
         self.file('b', b'second')

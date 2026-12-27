@@ -139,6 +139,61 @@ export class ExternalLibrariesController {
   ) {
     return this.libraries.manage(req.user, id, input);
   }
+  @Post(":id/manage/replace")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  replaceManaged(@Req() req: AccountRequest, @Param("id") id: string) {
+    const occurrences = (name: string) =>
+      req.rawHeaders.filter(
+        (value, index) => index % 2 === 0 && value.toLowerCase() === name,
+      ).length;
+    const exactHeaders = [
+      "content-type",
+      "content-length",
+      "x-replacement-operation",
+      "x-replacement-generation",
+      "x-replacement-source",
+      "x-replacement-sha256",
+    ];
+    const forbidden = [
+      "transfer-encoding",
+      "content-encoding",
+      "x-upload-request",
+      "x-upload-name",
+      "x-homecloud-nfs-append-action",
+      "x-homecloud-nfs-append-operation",
+      "x-homecloud-nfs-append-revision",
+    ];
+    if (
+      exactHeaders.some((name) => occurrences(name) !== 1) ||
+      forbidden.some(
+        (name) => occurrences(name) > 0 || req.get(name) !== undefined,
+      ) ||
+      Object.keys(req.query ?? {}).length !== 0
+    )
+      throw new BadRequestException("Invalid replacement stream");
+    const length = req.get("content-length") ?? "";
+    if (
+      req.get("content-type") !== "application/octet-stream" ||
+      req.headers["transfer-encoding"] !== undefined ||
+      !/^(?:0|[1-9][0-9]{0,9})$/.test(length) ||
+      Number(length) > 1024 ** 3
+    )
+      throw new BadRequestException("Invalid replacement stream");
+    return this.libraries.replaceManaged(
+      req.user,
+      id,
+      {
+        operation: "replace",
+        operationId: req.get("x-replacement-operation"),
+        expectedGeneration: req.get("x-replacement-generation"),
+        sourceId: req.get("x-replacement-source"),
+        contentBytes: Number(length),
+        contentSha256: req.get("x-replacement-sha256"),
+      },
+      req,
+    );
+  }
   @Get(":id/manage/:operationId")
   @Header("Cache-Control", "private, no-store")
   managementStatus(
@@ -372,6 +427,7 @@ export class ExternalLibraryDownloadsController {
       favoriteVersion,
     );
     const nfsVersion = "nfs" in allowed ? allowed.nfs.version : undefined;
+    const localIdentity = "nfs" in allowed ? undefined : allowed.identity;
     if ("nfs" in allowed) allowed.nfs.close();
     else allowed.lease.close();
     const ticket = this.tickets.issue(
@@ -381,6 +437,7 @@ export class ExternalLibraryDownloadsController {
       Date.now(),
       favoriteVersion,
       nfsVersion,
+      localIdentity,
     );
     res.cookie(downloadCookie, ticket.secret, {
       ...this.cookieOptions(ticket.id),
@@ -416,6 +473,16 @@ export class ExternalLibraryDownloadsController {
       target.favoriteVersion,
       target.nfsVersion,
     );
+    if (
+      "nfs" in prepared
+        ? target.localIdentity !== undefined || target.nfsVersion === undefined
+        : target.nfsVersion !== undefined ||
+          target.localIdentity !== prepared.identity
+    ) {
+      if ("nfs" in prepared) prepared.nfs.close();
+      else prepared.lease.close();
+      throw new NotFoundException();
+    }
     await streamLibraryOriginal(prepared, req, res);
   }
 

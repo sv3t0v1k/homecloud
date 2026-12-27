@@ -61,6 +61,39 @@ class TransportTest(unittest.TestCase):
             response=conn.getresponse(); payload=response.read(65536)
             return response.status,json.loads(payload)
         finally: conn.close()
+    def replacement(self, data=b'new'):
+        (self.root/'target').write_bytes(b'old')
+        return op('replace',source=['target'],destination=['target'],
+            expectedSource=identity_at(self.root/'target'),expectedSourceParent=self.rootid,
+            expectedDestinationParent=self.rootid,contentBytes=len(data),
+            contentSha256=hashlib.sha256(data).hexdigest())
+    def stream(self, req, data, certificate='good'):
+        metadata=json.dumps(req).encode(); frame=len(metadata).to_bytes(4,'big')+metadata+data
+        conn=self.conn(certificate)
+        try:
+            conn.request('POST','/v1/replace',body=frame,headers={'Content-Type':'application/octet-stream'})
+            response=conn.getresponse(); return response.status,json.loads(response.read(65536))
+        finally: conn.close()
+    def test_replacement_stream_only_pinned_client_and_preserves_old(self):
+        req=self.replacement()
+        try: self.assertEqual(self.stream(req,b'new','other')[0],403)
+        except (ssl.SSLError,ConnectionError): pass
+        self.assertEqual((self.root/'target').read_bytes(),b'old')
+        status,stage=self.stream(req,b'new')
+        self.assertEqual(status,200); self.assertEqual(stage['state'],'staged')
+        self.assertEqual((self.root/'target').read_bytes(),b'old')
+        status,receipt=self.call('POST','/v1/replace-commit',dict(request=req,stageIdentity=stage['identity']))
+        self.assertEqual(status,200);self.assertEqual(receipt['state'],'done')
+        self.assertEqual((self.root/'target').read_bytes(),b'new')
+        self.assertEqual((self.root/TRASH/req['operationId']).read_bytes(),b'old')
+    def test_replacement_frame_rejects_length_mismatch(self):
+        req=self.replacement()
+        self.assertEqual(self.stream(req,b'new-extra')[0],400)
+        self.assertEqual((self.root/'target').read_bytes(),b'old')
+    def test_replacement_json_execute_cannot_commit(self):
+        req=self.replacement()
+        self.assertEqual(self.call('POST','/v1/execute',req)[0],400)
+        self.assertEqual((self.root/'target').read_bytes(),b'old')
     def test_pinned_peer_and_operation_receipt(self):
         req=op('mkdir', destination=['test'],expectedDestinationParent=self.rootid)
         status,result=self.call('POST','/v1/execute',req)

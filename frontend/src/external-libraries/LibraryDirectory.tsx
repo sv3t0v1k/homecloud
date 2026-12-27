@@ -12,7 +12,7 @@ import { formatBytes } from '../ui/formatBytes'
 import { downloadLibraryFile } from './libraryContent'
 import { canPreviewLibraryFile } from './libraryPreviewCapability'
 import { LibraryFolderDialog } from './LibraryFolderDialog'
-import { beginManagement, managementEvent, managementUuid, opaqueFolder, readPendingManagement, readyManagement, type ManagementCapability, type ManagementCommand } from './libraryManagement'
+import { beginManagement, managementEvent, managementUuid, opaqueFolder, readPendingManagement, readyManagement, type ManagementCapability, type ManagementCommand, type ReplacementProgress } from './libraryManagement'
 import { LibraryManagementDialog, LibraryTrashDialog, type ManagementDialogTarget } from './LibraryManagementDialogs'
 import { LibraryManagementRecovery } from './LibraryManagementRecovery'
 import { tokenStorage } from '../auth/tokenStorage'
@@ -143,6 +143,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
   const [managementBusy,setManagementBusy]=useState(false)
   const [managementRejected,setManagementRejected]=useState(false)
   const [managementNotice,setManagementNotice]=useState('')
+  const [replacementProgress,setReplacementProgress]=useState<ReplacementProgress>()
   const managementFlight=useRef<AbortController|null>(null)
   useEffect(()=>{
     const refresh=()=>setManagementPending(readPendingManagement(ownerId,library.id))
@@ -223,16 +224,17 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
   const canOpenTrash=Boolean(capability&&!managementPending&&!managementBusy&&(capability.canManage===true||page?.directory.entries.some(entry=>entry.canManage===true)))
   function showManagement(target:ManagementDialogTarget) {
     if(!capability||managementPending||managementBusy)return
-    setManagementRejected(false);setManagementNotice('');setManagementGeneration(capability.generation);setManagementRevision(capability.revision);setManagementDialog(target)
+    setManagementRejected(false);setManagementNotice('');setReplacementProgress(undefined);setManagementGeneration(capability.generation);setManagementRevision(capability.revision);setManagementDialog(target)
   }
   function refreshManagement(){setPage(null);setError(false);setSelected(undefined);setRevision(n=>n+1)}
   async function submitManagement(command:ManagementCommand){
     if(!managementDialog||!capability||capability.generation!==managementGeneration||capability.revision!==managementRevision||managementFlight.current||managementPending)return
     if(managementDialog.kind==='restore'?!canOpenTrash:!canManageHere)return
     if('entry' in managementDialog&&!page?.directory.entries.some(entry=>entry.id===managementDialog.entry.id&&canManageRow(entry)))return
+    if(command.operation==='replace'&&(managementDialog.kind!=='replace'||capability.replacementAvailable!==true))return
     const controller=new AbortController();managementFlight.current=controller;setManagementBusy(true);setManagementRejected(false);setManagementNotice('')
     try{
-      const result=await beginManagement(ownerId,library.id,managementGeneration,command,controller.signal)
+      const result=await beginManagement(ownerId,library.id,managementGeneration,command,controller.signal,setReplacementProgress)
       if(controller.signal.aborted)return
       if(result.state==='reconciled'){
         setManagementDialog(null);setManagementNotice('Операция завершена.');refreshManagement();requestAnimationFrame(()=>heading.current?.focus({preventScroll:true}))
@@ -254,6 +256,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
     return [
       {label:'Переименовать',icon:'edit',onSelect:()=>showManagement({kind:'rename',entry,folder:currentFolder})},
       {label:'Переместить',icon:'move',onSelect:()=>showManagement({kind:'move',entry,folder:currentFolder})},
+      ...(entry.kind==='file'&&capability?.replacementAvailable===true?[{label:'Заменить файл',icon:'upload' as const,onSelect:()=>showManagement({kind:'replace',entry,folder:currentFolder})}]:[]),
       {label:'В корзину',icon:'trash',danger:true,onSelect:()=>showManagement({kind:'trash',entry,folder:currentFolder})},
     ]
   }
@@ -353,7 +356,7 @@ function DirectoryView({ library, ownerId, parent, getTrail, saveTrail }: {
     </nav> : null}
     {context && contextEntry ? <ContextMenu x={context.x} y={context.y} objectName={contextEntry.name} label={`Действия: ${contextEntry.name}`} items={actionsFor(contextEntry)} onClose={closeContext} /> : null}
     {trashOpen&&capability&&!managementDialog?<LibraryTrashDialog key={library.id+':'+capability.generation+':'+capability.revision} libraryId={library.id} generation={capability.generation} revision={capability.revision} busy={managementBusy} close={()=>setTrashOpen(false)} restore={entry=>{setTrashOpen(false);showManagement({kind:'restore',trash:entry})}}/>:null}
-    {managementDialog?<LibraryManagementDialog key={managementDialog.kind} libraryId={library.id} target={managementDialog} generation={managementGeneration} revision={managementRevision} busy={managementBusy} current={Boolean(capability&&capability.generation===managementGeneration&&capability.revision===managementRevision&&(!managementPending||managementBusy)&&(managementDialog.kind==='restore'?canOpenTrash||managementBusy:canManageHere||managementBusy))} rejected={managementRejected} close={()=>setManagementDialog(null)} submit={command=>void submitManagement(command)}/>:null}
+    {managementDialog?<LibraryManagementDialog key={managementDialog.kind} libraryId={library.id} target={managementDialog} generation={managementGeneration} revision={managementRevision} busy={managementBusy} current={Boolean(capability&&capability.generation===managementGeneration&&capability.revision===managementRevision&&(!managementPending||managementBusy)&&(managementDialog.kind==='restore'?canOpenTrash||managementBusy:canManageHere||managementBusy)&&(managementDialog.kind!=='replace'||capability.replacementAvailable===true))} rejected={managementRejected} replacementProgress={replacementProgress} close={()=>setManagementDialog(null)} submit={command=>void submitManagement(command)}/>:null}
     {dialog?.kind === 'preview' ? <LibraryPreviewDialog libraryId={library.id} node={dialog.file} onClose={() => setDialog(null)} /> : null}
     {dialog && dialog.kind !== 'preview' ? <LibraryFolderDialog key={`${dialog.kind}:${dialog.folder.id}`} libraryId={library.id} folder={dialog.folder} kind={dialog.kind}
       onClose={() => setDialog(null)} onUploaded={retry} /> : null}

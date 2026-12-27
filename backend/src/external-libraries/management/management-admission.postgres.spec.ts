@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { DataSource } from "typeorm";
+import { DataSource, type QueryRunner } from "typeorm";
+import { ExternalLibraryReplacement1792834100000 } from "../../migrations/1792834100000-ExternalLibraryReplacement";
 import {
   createLibraryTables,
   libraryPathKey,
@@ -132,6 +133,102 @@ pg("actual PostgreSQL management admission/fence", () => {
     expectedGeneration: generation,
     destinationFolderId: root,
     name: "folder",
+  });
+  it("allows explicit verified file replacement only, fences old links, and exposes the displaced original in trash", async () => {
+    await configure();
+    const base = await cap();
+    const input = {
+      operationId: randomUUID(),
+      operation: "replace",
+      expectedGeneration: base.generation,
+      sourceId: libraryPathKey(["a", "report"]),
+      contentBytes: 7,
+      contentSha256: "a".repeat(64),
+    };
+    await expect(admission.reserve(actor, id, input, base)).rejects.toThrow();
+    const proof = { ...base, replacementSupported: true as const };
+    const reserved = await admission.reserve(actor, id, input, proof);
+    expect(reserved.request).toMatchObject({
+      operation: "replace",
+      source: ["a", "report"],
+      destination: ["a", "report"],
+      expectedSource: nativeOf("file"),
+      contentBytes: 7,
+      contentSha256: "a".repeat(64),
+    });
+    const replacement = {
+      sourceIdentity: identity,
+      entries: snapshot.entries.map((n) =>
+        n.kind === "file" ? { ...n, identity: "new", size: 7 } : n,
+      ),
+    };
+    await expect(
+      admission.reconcile(
+        id,
+        {
+          operationId: input.operationId,
+          state: "done",
+          identity: nativeOf("file"),
+        },
+        replacement,
+        proof,
+      ),
+    ).rejects.toThrow();
+    await admission.reconcile(
+      id,
+      {
+        operationId: input.operationId,
+        state: "done",
+        identity: nativeOf("new"),
+      },
+      replacement,
+      proof,
+    );
+    const latest = await cap();
+    await expect(
+      db.transaction((m) =>
+        new ExternalLibraryReplacement1792834100000().down(
+          m as unknown as QueryRunner,
+        ),
+      ),
+    ).rejects.toThrow("Replacement journal cannot be discarded");
+    expect((await admission.listTrash(actor, id, latest)).entries).toEqual([
+      expect.objectContaining({ trashId: input.operationId, name: "report" }),
+    ]);
+    const restore = {
+      operationId: randomUUID(),
+      operation: "restore",
+      expectedGeneration: latest.generation,
+      trashId: input.operationId,
+      destinationFolderId: libraryPathKey(["a"]),
+      name: "older",
+    };
+    expect(
+      (await admission.reserve(actor, id, restore, latest)).request
+        ?.expectedSource,
+    ).toBe(nativeOf("file"));
+  });
+  it("denies replacement for folders and users without management grants", async () => {
+    await configure();
+    const base = await cap(),
+      proof = { ...base, replacementSupported: true as const };
+    const input = {
+      operationId: randomUUID(),
+      operation: "replace",
+      expectedGeneration: base.generation,
+      sourceId: libraryPathKey(["a"]),
+      contentBytes: 7,
+      contentSha256: "a".repeat(64),
+    };
+    await expect(admission.reserve(actor, id, input, proof)).rejects.toThrow();
+    await expect(
+      admission.reserve(
+        { ...actor, userId: 2 },
+        id,
+        { ...input, sourceId: libraryPathKey(["a", "report"]) },
+        proof,
+      ),
+    ).rejects.toThrow();
   });
   it("upgrade is disabled; admin and old write grants do not grant management", async () => {
     expect(
