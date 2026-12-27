@@ -180,7 +180,7 @@ validation_psql() {
 }
 
 validate_restored_database() {
-  local HC112=false EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
+  local HC112=false HC112_LIBRARY_ENABLED=false EXPECTED_RELEASE_BASE_MIGRATIONS EXPECTED_RELEASE_MIGRATIONS RELEASE_CATALOG
   local TABLE_COUNT EXPECTED_TABLE_NAMES t EXISTS FILES_COLS USERS_COUNT MIGRATIONS MIGRATION_JSON EXPECTED_CURRENT_MIGRATIONS EXPECTED_ADMIN_MIGRATIONS EXPECTED_SESSION_MIGRATIONS EXPECTED_EMAIL_MIGRATIONS EXPECTED_DELETION_MIGRATIONS EXPECTED_PREVIEW_MIGRATIONS EXPECTED_VIEWER_MIGRATIONS EXPECTED_HISTORICAL_MIGRATIONS
   TABLE_COUNT=$(validation_psql -tAc \
     "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" | tr -d '[:space:]')
@@ -379,15 +379,21 @@ except (ValueError, TypeError):
 1792833300000:CreateUserFavorites1792833300000"
         local EXPECTED_NFS_APPEND_MIGRATIONS="$EXPECTED_FAVORITES_MIGRATIONS
 1792833400000:CreateNfsAppendOperations1792833400000"
-        EXPECTED_RELEASE_MIGRATIONS="$EXPECTED_NFS_APPEND_MIGRATIONS
+        EXPECTED_RELEASE_BASE_MIGRATIONS="$EXPECTED_NFS_APPEND_MIGRATIONS
 1792833500000:SearchMetadataIndexes1792833500000
 1792833600000:CreateFileActivity1792833600000
 1792833700000:CreateFileVersions1792833700000
 1792833710000:EnableSsdVersionPublication1792833710000
 1792833800000:StorageAnalyzerIndexes1792833800000"
-        if [ "$TABLE_COUNT" = 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ]; then
-          [ "$TABLE_COUNT" = 35 ] && [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] \
-            || die "Schema migration set differs from confirmed inventory"
+        EXPECTED_RELEASE_MIGRATIONS="$EXPECTED_RELEASE_BASE_MIGRATIONS
+1792833900000:ExternalLibraryEnabled1792833900000"
+        if [ "$TABLE_COUNT" = 35 ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_MIGRATIONS" ] || [ "$MIGRATIONS" = "$EXPECTED_RELEASE_BASE_MIGRATIONS" ]; then
+          [ "$TABLE_COUNT" = 35 ] || die "Schema migration set differs from confirmed inventory"
+          case "$MIGRATIONS" in
+            "$EXPECTED_RELEASE_MIGRATIONS") HC112_LIBRARY_ENABLED=true ;;
+            "$EXPECTED_RELEASE_BASE_MIGRATIONS") ;; # Previous signed TEST backup: migration still required.
+            *) die "Schema migration set differs from confirmed inventory" ;;
+          esac
           HC112=true
           # Exact 1.1.2 inventory is proven before projecting the migration
           # prefix to reviewed 1.1.1 checks below; complete the new catalog
@@ -770,7 +776,13 @@ THEN encode(sha256(convert_to(string_agg(line,E'\n' ORDER BY line COLLATE "C"),'
 ELSE 'incomplete' END FROM evidence;
 EXTERNAL_SCHEMA_SQL
           )") || die "External library catalog check failed"
-          [ "$EXTERNAL_CATALOG" = '2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895' ] \
+          local EXPECTED_EXTERNAL_CATALOG='2affeac02c1006ccd33a9e1db6adce990b070606297535b3ba0509a94dd4e895'
+          if [ "$HC112_LIBRARY_ENABLED" = true ]; then
+            # Trusted PostgreSQL 16 UTF-8 migration and pg_dump replay: exact
+            # enabled boolean NOT NULL DEFAULT true, with all prior constraints.
+            EXPECTED_EXTERNAL_CATALOG='99cc02af58d2c6aa780605f7475f63750133c0050439683b90134ce56d29d888'
+          fi
+          [ "$EXTERNAL_CATALOG" = "$EXPECTED_EXTERNAL_CATALOG" ] \
             || die "External library catalog differs from confirmed schema"
         fi
 
@@ -1172,7 +1184,7 @@ HC112_SCHEMA_SQL
   case "$USERS_COUNT" in ''|*[!0-9]*) die "Database validation failed: invalid users row count" ;; esac
   validation_psql < "$SCRIPT_DIR/recovery-pending.sql" >/dev/null || die "Unsupported pending SSD/copy state or failed recovery check; refusing restore"
   if [ "${1:-historical}" = current ]; then
-    [ "$HC112" = true ] && [ "$TABLE_COUNT" = 35 ] || die "Migration compatibility failed: expected current 35-table schema"
+    [ "$HC112" = true ] && [ "$HC112_LIBRARY_ENABLED" = true ] && [ "$TABLE_COUNT" = 35 ] || die "Migration compatibility failed: expected current 35-table schema"
     # These are the fields consumed by reconciliation and the current recovery
     # gate. This deliberately does not claim complete constraint/type parity.
     validation_psql -tAc 'SELECT id, "storagePath", "storageLocationId", "relativeObjectKey", size, "userId", "isFolder", "isDeleted" FROM public.files WHERE false' >/dev/null \
