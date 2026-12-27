@@ -255,6 +255,44 @@ class EmptyPrecaptureAdmissionTests(unittest.TestCase):
    self.assertTrue(w.recover_checkpoint({},None,(),resume=True));empty.assert_called_once_with({},None,(),entry);full.assert_not_called()
 
 class EmptyPrecaptureTerminalReplayTests(unittest.TestCase):
+ def test_archived_prepared_receipt_republishes_lost_stop_only_after_proof(self):
+  import json,hashlib
+  with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
+   base=Path(td);identity='5'*64;previous='6'*64
+   status=base/'status';status.mkdir();capture=base/'checkpoints'/identity;capture.mkdir(parents=True)
+   upload={'mode':'on'};intent={'candidate':identity,'previous':previous,'upload_contract':upload}
+   intent_raw=w.canonical(intent).encode()
+   archived=status/('nfs-append-empty-aborted-intent-'+identity+'.json');archived.write_bytes(intent_raw)
+   gen={'format':'homecloud-nfs-append-checkpoint-v1','candidate':identity,'generation':RECEIPT}
+   (status/('nfs-append-checkpoint-'+identity+'.json')).write_text(w.canonical(gen)+'\n')
+   receipt={'format':'homecloud-nfs-append-empty-abort-v1','candidate':identity,'previous':previous,
+     'intentSha256':hashlib.sha256(intent_raw).hexdigest(),'generation':RECEIPT,'phase':'prepared'}
+   (status/('nfs-append-empty-abort-'+identity+'.json')).write_text(w.canonical(receipt)+'\n')
+   installed={'manifest_sha256':previous};payload=b'previous signed fixture'
+   binding={'append_writer':{},'ssd':upload,'authority_sha256':AUTH}
+   manual={'format':w.STATUS_FORMAT,'manifestSha256':identity,'status':'MANUAL_RECOVERY_REQUIRED','phase':'RECOVER','reasonCode':'RECOVERY_REQUIRED'}
+   stubs={'BASE_DIR':base,'verify_ssd_rollback_locks':mock.Mock(),'assert_no_foreign_operation':mock.Mock(),
+     'journal_exists':mock.Mock(return_value=False),'read_json_root':mock.Mock(return_value=manual),
+     'read_upload_config_bytes':mock.Mock(side_effect=lambda path,*a,**kw:path.read_bytes()),
+     'verify_deployment_parents':mock.Mock(),'verify_deployment_directory':mock.Mock(),'load_public_key':mock.Mock(),
+     'verify_local_deployment':mock.Mock(return_value=(installed,payload)),
+     'read_installed_lock':mock.Mock(return_value=(installed,payload)),
+     'read_upload_lifecycle_contract':mock.Mock(return_value=upload),
+     'verify_recovery_runtime':mock.Mock(return_value=('project','runtime')),
+     'qualified_external_compose':mock.Mock(return_value=binding),
+     'external_binding_has_append':mock.Mock(return_value=True),
+     'external_authority_sha256':mock.Mock(return_value=AUTH),
+     'append_ledger_directory':mock.Mock(return_value=status),
+     'append_ledger_read':mock.Mock(side_effect=lambda p,n:RECEIPT if n=='active.json' else None),
+     'inspect_qualified_append_writer':mock.Mock(return_value={'receipt':RECEIPT})}
+   for name,value in stubs.items():stack.enter_context(mock.patch.object(w,name,value))
+   publish=stack.enter_context(mock.patch.object(w,'publish_status'))
+   self.assertTrue(w.replay_nfs_append_empty_terminal({},None,(),identity))
+   publish.assert_called_once_with(identity,'STOP','ROLLBACK',None,'BACKUP_FAILED')
+   publish.reset_mock()
+   (capture/'unexpected').touch()
+   with self.assertRaises(w.Refusal):w.replay_nfs_append_empty_terminal({},None,(),identity)
+   publish.assert_not_called()
  def test_trailing_lost_reply_does_not_replace_proven_stop(self):
   with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
    base=Path(td);identity='5'*64;entry={'candidate':identity,'previous':'6'*64,'upload_contract':{'mode':'on'}}

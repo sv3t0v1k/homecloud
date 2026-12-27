@@ -5231,9 +5231,8 @@ def nfs_append_empty_precapture_abort(config,deps,descriptors,entry):
             require(prior_raw is not None and read_upload_config_bytes(receipt_path,0o600,16384)==prior_raw
                     and read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent),
                     'empty abort durable evidence changed')
-            # Terminal receipt precedes atomic intent archival. If interrupted
-            # here, explicit resume can prove the same active writer again.
-            publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
+            # Keep RECOVER visible until the consumed intent is durably
+            # archived. An interrupted STOP publication is exactly replayable.
             structure()
             require(read_checkpoint_intent()==(intent,intent_raw) and not _nfs_profile_present(retired_intent)
                     and append_ledger_read(ledger,'active.json')==old
@@ -5244,6 +5243,7 @@ def nfs_append_empty_precapture_abort(config,deps,descriptors,entry):
             fsync_dir(retired_intent.parent)
             require(read_upload_config_bytes(retired_intent,0o600,4096)==intent_raw
                     and not _nfs_profile_present(checkpoint_intent()),'empty abort intent not archived')
+            publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
 
         drive_nfs_append_empty_abort(base,prior,confirm=confirm,persist=persist,archive=archive)
     return True
@@ -5259,8 +5259,10 @@ def replay_nfs_append_empty_terminal(config,deps,descriptors,identity):
     verify_ssd_rollback_locks(descriptors);assert_no_foreign_operation()
     require(not journal_exists(),'empty abort terminal foreign journal')
     status=read_json_root(BASE_DIR/'status'/'current.json',0o640,GID,4096)
+    state=(status.get('status'),status.get('phase'),status.get('reasonCode'))
     require(status.get('format')==STATUS_FORMAT and status.get('manifestSha256')==identity
-            and (status.get('status'),status.get('phase'),status.get('reasonCode'))==('STOP','ROLLBACK','BACKUP_FAILED'),
+            and state in (('STOP','ROLLBACK','BACKUP_FAILED'),
+                          ('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED')),
             'empty abort terminal status differs')
     intent_raw=read_upload_config_bytes(archived,0o600,4096)
     intent=json.loads(intent_raw,object_pairs_hook=unique_upload_json)
@@ -5302,6 +5304,8 @@ def replay_nfs_append_empty_terminal(config,deps,descriptors,identity):
             and read_upload_config_bytes(receipt_path,0o600,16384)==receipt_raw
             and not _nfs_profile_present(checkpoint_intent()),'empty abort terminal evidence changed')
     fsync_dir(archived.parent)
+    if state==('MANUAL_RECOVERY_REQUIRED','RECOVER','RECOVERY_REQUIRED'):
+        publish_status(identity,'STOP','ROLLBACK',deps,'BACKUP_FAILED')
     return True
 
 
