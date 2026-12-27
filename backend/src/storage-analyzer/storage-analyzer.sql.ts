@@ -1,22 +1,26 @@
-// The same reachable-root, active-mirror owner rule as FilesService.searchPage.
-// UNION rather than UNION ALL prevents pathological cycles from growing a query.
+// Equivalent to assertVisibleAncestors: root-reachable, same owner, active
+// folder and exactly placed active mirror, at most 256 ancestors. A folder
+// has one parent, so a cycle cannot be root-reachable. The depth cap also
+// prevents pathological trees from growing the visible traversal.
 // The NULL scope exists exclusively for the administrator's aggregate query.
 export const visibleFoldersSql = `
-WITH RECURSIVE visible_folders(id, "userId") AS (
-  SELECT root.id,root."userId" FROM folders root
+WITH RECURSIVE visible_folders(id, "userId", depth) AS (
+  SELECT root.id,root."userId",0 FROM folders root
   WHERE ($1::int IS NULL OR root."userId"=$1)
     AND NOT root."isDeleted" AND root."parentId" IS NULL
     AND EXISTS (SELECT 1 FROM files m WHERE m."folderId"=root.id
-      AND m."userId"=root."userId" AND m."isFolder" AND NOT m."isDeleted")
-  UNION
-  SELECT child.id,child."userId" FROM folders child
+      AND m."userId"=root."userId" AND m."isFolder" AND NOT m."isDeleted"
+      AND m."parentId" IS NOT DISTINCT FROM root."parentId")
+  UNION ALL
+  SELECT child.id,child."userId",parent.depth+1 FROM folders child
   JOIN visible_folders parent ON parent.id=child."parentId" AND parent."userId"=child."userId"
-  WHERE NOT child."isDeleted" AND EXISTS (SELECT 1 FROM files m WHERE m."folderId"=child.id
-    AND m."userId"=child."userId" AND m."isFolder" AND NOT m."isDeleted")
+  WHERE parent.depth<255 AND NOT child."isDeleted" AND EXISTS (SELECT 1 FROM files m WHERE m."folderId"=child.id
+    AND m."userId"=child."userId" AND m."isFolder" AND NOT m."isDeleted"
+    AND m."parentId" IS NOT DISTINCT FROM child."parentId")
 )`;
 export const visible = `NOT f."isDeleted" AND NOT f."isFolder" AND f."userId"=$1
-  AND (f."parentId" IS NULL OR EXISTS (SELECT 1 FROM visible_folders v
-    WHERE v.id=f."parentId" AND v."userId"=f."userId"))`;
+  AND (f."parentId" IS NULL OR (f."parentId">0 AND EXISTS (SELECT 1 FROM visible_folders v
+    WHERE v.id=f."parentId" AND v."userId"=f."userId")))`;
 export const verified = `f."contentGeneration" IS NOT NULL AND f."contentSha256" ~ '^[0-9a-f]{64}$'
   AND f."contentSize"=f.size AND f.size>=0`;
 export const fileColumns = `f.id,f.name,f."parentId",(SELECT p.name FROM folders p WHERE p.id=f."parentId" AND p."userId"=f."userId") AS "parentName",f.size::text AS size,f."mimeType",f."updatedAt"`;
@@ -44,8 +48,8 @@ trash_folders(id,"userId") AS (
     f."contentSha256",
     CASE WHEN f."isDeleted" OR EXISTS(SELECT 1 FROM trash_folders t
       WHERE t.id=f."parentId" AND t."userId"=f."userId") THEN 'trash'
-      WHEN f."parentId" IS NULL OR EXISTS (SELECT 1 FROM visible_folders v
-        WHERE v.id=f."parentId" AND v."userId"=f."userId") THEN 'active'
+      WHEN f."parentId" IS NULL OR (f."parentId">0 AND EXISTS (SELECT 1 FROM visible_folders v
+        WHERE v.id=f."parentId" AND v."userId"=f."userId")) THEN 'active'
       ELSE 'unclassified' END AS state
   FROM files f WHERE NOT f."isFolder" AND ($1::int IS NULL OR f."userId"=$1)
 )`;

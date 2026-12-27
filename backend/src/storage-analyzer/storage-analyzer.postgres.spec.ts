@@ -10,6 +10,7 @@ import { RefreshTokenEntity } from '../entities/refresh-token.entity';
 import { SearchMetadataIndexes1792833500000 } from '../migrations/1792833500000-SearchMetadataIndexes';
 import { StorageAnalyzerIndexes1792833800000 } from '../migrations/1792833800000-StorageAnalyzerIndexes';
 import { FileVersionHistoryReader } from './file-version-history.reader';
+import { assertVisibleAncestors } from '../files/file-visibility';
 
 const url=process.env.HOMECLOUD_TEST_DATABASE_URL;
 const pg=url?describe:describe.skip;
@@ -69,6 +70,43 @@ pg('storage analyzer on PostgreSQL',()=>{
     expect((await service.members(actor,1,{limit:'1',afterId:'1'})).items.map(v=>v.id)).toEqual([2]);
     for(const id of [3,4,5,6,7,20,999])await expect(service.members(actor,id,{})).rejects.toMatchObject({status:404});
     expect((await service.duplicates(other,{})).items).toEqual([]);
+  });
+  it('matches canonical ancestor visibility at mismatched mirrors, ownership boundaries and the depth limit',async()=>{
+    await db.query(`INSERT INTO folders (id,name,"userId","isDeleted","parentId") VALUES
+      (14,'root mirror mismatch',1,false,NULL),(15,'child mirror mismatch',1,false,10),
+      (17,'foreign root',2,false,NULL),(16,'foreign parent',1,false,17),(18,'foreign mirror',1,false,NULL)`);
+    await db.query(`INSERT INTO files (id,name,"userId","isFolder","folderId","isDeleted","parentId") VALUES
+      (114,'root mismatched mirror',1,true,14,false,10),(115,'child mismatched mirror',1,true,15,false,NULL),
+      (117,'foreign root mirror',2,true,17,false,NULL),(116,'foreign parent mirror',1,true,16,false,17),
+      (118,'foreign owner mirror',2,true,18,false,NULL)`);
+    await db.query(`INSERT INTO folders (id,name,"userId","isDeleted","parentId")
+      SELECT n,'depth-'||n,1,false,CASE WHEN n=1000 THEN NULL ELSE n-1 END FROM generate_series(1000,1256) n`);
+    await db.query(`INSERT INTO files (id,name,"userId","isFolder","folderId","isDeleted","parentId")
+      SELECT n+5000,'depth mirror-'||n,1,true,n,false,CASE WHEN n=1000 THEN NULL ELSE n-1 END FROM generate_series(1000,1256) n`);
+    const samples=[[50,14],[51,15],[52,16],[53,18],[54,1255],[55,1256]] as const;
+    try{
+      for(const [id,parent] of samples)await db.query(`INSERT INTO files
+        (id,name,"userId",size,"mimeType",checksum,"contentGeneration","contentSha256","contentSize","parentId","isDeleted","storageLocationId","relativeObjectKey","storagePath")
+        VALUES ($1,$2,1,10,'image/png',$3::text,$4,$3::text,10,$5,false,$6,$7,$8)`,
+        [id,'visibility-'+id,sha,gen,parent,LEGACY_STORAGE_LOCATION.id,'k'+id,'/private/'+id]);
+      for(const [id,parent] of samples){
+        const canonical=assertVisibleAncestors(db.manager,actor.userId,parent);
+        if(id===54)await expect(canonical).resolves.toBeUndefined();
+        else await expect(canonical).rejects.toMatchObject({status:404});
+      }
+      const summary=await service.personalSummary(actor);
+      expect(summary).toMatchObject({active:{count:'8',bytes:'60'},trash:{count:'1',bytes:'10'},unclassified:{count:'6',bytes:'60'},verified:{count:'6',bytes:'40'},duplicateExtraBytes:'20'});
+      expect((await service.large(actor,{limit:'50'})).items.map(v=>v.id)).toEqual([54,7,4,3,2,1,9,8]);
+      expect((await service.duplicates(actor,{})).items[0]).toEqual({representativeId:1,size:'10',count:'3',extraBytes:'20'});
+      expect((await service.members(actor,1,{})).items.map(v=>v.id)).toEqual([1,2,54]);
+      for(const hidden of [50,51,52,53,55])await expect(service.members(actor,hidden,{})).rejects.toMatchObject({status:404});
+      const aggregate=await service.adminSummary(other);
+      expect(aggregate).toMatchObject({active:{count:'10',bytes:'80'},unclassified:{count:'6',bytes:'60'}});
+      expect(aggregate.locations.find(v=>v.state==='active')?.bytes).toBe('80');
+    }finally{
+      await db.query('DELETE FROM files WHERE id BETWEEN 50 AND 55 OR id BETWEEN 114 AND 118 OR id BETWEEN 6000 AND 6256');
+      await db.query('DELETE FROM folders WHERE id BETWEEN 14 AND 18 OR id BETWEEN 1000 AND 1256');
+    }
   });
   it('rejects malformed or nonscalar parameters and user/role override',async()=>{
     for(const raw of [{limit:'0'},{limit:'51'},{limit:['1']},{afterId:'1'},{afterSize:'1e2',afterId:'1'},{userId:'2'}])await expect(service.large(actor,raw)).rejects.toMatchObject({status:400});
