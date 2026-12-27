@@ -132,6 +132,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
     userId: number,
     folderId: number,
     name: string,
+    parentId: number | null = null,
   ): Promise<FileEntity> {
     const repository = dataSource.getRepository(FileEntity);
     return repository.save(repository.create({
@@ -140,7 +141,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       mimeType: "application/zip",
       isFolder: true,
       isDeleted: false,
-      parentId: null,
+      parentId,
       folderId,
       userId,
     }));
@@ -335,7 +336,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
         userId: owner.id,
         parentId: legacy.id,
       });
-      await createMirror(owner.id, nested.id, nested.name);
+      await createMirror(owner.id, nested.id, nested.name, legacy.id);
 
       const broken = await folders.save({
         name: "match-broken",
@@ -349,7 +350,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
         userId: owner.id,
         parentId: broken.id,
       });
-      await createMirror(owner.id, brokenChild.id, brokenChild.name);
+      await createMirror(owner.id, brokenChild.id, brokenChild.name, broken.id);
 
 
       const deleted = await folders.save({
@@ -396,6 +397,73 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
         .rejects.toThrow("Folder mirror not found");
     });
 
+    it("matches canonical visibility for wrong root/child mirror parent and every descendant", async () => {
+      const owner = await createUser();
+      const folders = dataSource.getRepository(FolderEntity);
+      const files = dataSource.getRepository(FileEntity);
+      const goodRoot = await folders.save({name: "edge-good-root", userId: owner.id});
+      await createMirror(owner.id, goodRoot.id, goodRoot.name);
+      const badRoot = await folders.save({name: "edge-bad-root", userId: owner.id});
+      await createMirror(owner.id, badRoot.id, badRoot.name, goodRoot.id);
+      const badChild = await folders.save({name:"edge-bad-child", userId:owner.id,parentId:goodRoot.id});
+      await createMirror(owner.id,badChild.id,badChild.name);
+      const descendant = await folders.save({name:"edge-descendant",userId:owner.id,parentId:badChild.id});
+      await createMirror(owner.id,descendant.id,descendant.name,badChild.id);
+      const goodChild = await folders.save({name:"edge-good-child",userId:owner.id,parentId:goodRoot.id});
+      const goodMirror = await createMirror(owner.id,goodChild.id,goodChild.name,goodRoot.id);
+      async function content(parentId: number|null, name: string) {
+        const key = randomUUID();
+        return files.save(files.create({name,parentId,userId:owner.id,size:1,mimeType:"text/plain",
+          storagePath:"/storage/"+key,storageLocationId:LEGACY_STORAGE_LOCATION.id,relativeObjectKey:key,isFolder:false}));
+      }
+      const hidden = await Promise.all([
+        content(badRoot.id,"edge-bad-root.txt"),content(badChild.id,"edge-bad-child.txt"),content(descendant.id,"edge-descendant.txt"),
+      ]);
+      for (const file of hidden) {
+        await expect(service.withVisibleContentFile(owner.id,file.id,entry=>entry.id)).rejects.toThrow("File not found");
+        expect(await service.findAll(owner.id,file.parentId!,"edge")).toEqual([]);
+      }
+      const good = await content(goodChild.id,"edge-good-child.txt");
+      const top = await content(null,"edge-root-file.txt");
+      await expect(service.withVisibleContentFile(owner.id,good.id,entry=>entry.id)).resolves.toBe(good.id);
+      await expect(service.withVisibleContentFile(owner.id,top.id,entry=>entry.id)).resolves.toBe(top.id);
+      expect((await service.search(owner.id,null,20,0,{ext:"txt"})).files.map(entry=>entry.id)).toEqual([good.id,top.id]);
+      expect((await service.search(owner.id,"edge")).folders.map(entry=>entry.name)).toEqual(["edge-good-child","edge-good-root"]);
+      const selected = await service.search(owner.id,"edge-good-child",20,0,{type:"folder"});
+      expect(selected.folders).toEqual([expect.objectContaining({id:goodChild.id,shareFileId:goodMirror.id})]);
+      expect((await service.findAll(owner.id,goodChild.id,"edge")).map(entry=>entry.id)).toEqual([good.id]);
+    });
+
+    it("matches canonical visibility at depth 256 and hides depth 257 from global and scoped search", async () => {
+      const owner = await createUser();
+      let parent: number | null = null;
+      let boundary = 0;
+      for(let depth=1;depth<=257;depth++) {
+        const name = depth>=256 ? `depth-edge-${depth}` : `level-${depth}`;
+        const rows: Array<{id:number}> = await dataSource.query(
+          'INSERT INTO folders(name,"userId","parentId") VALUES ($1,$2,$3) RETURNING id',[name,owner.id,parent]);
+        const id: number = rows[0].id;
+        await dataSource.query('INSERT INTO files(name,"userId","parentId","folderId","isFolder",size) VALUES ($1,$2,$3,$4,true,0)',[name,owner.id,parent,id]);
+        if(depth===256) boundary=id;
+        parent=id;
+      }
+      const files = dataSource.getRepository(FileEntity);
+      async function add(parentId: number, name: string) {
+        const key=randomUUID();
+        return files.save(files.create({name,parentId,userId:owner.id,size:1,mimeType:"text/plain",isFolder:false,
+          storagePath:"/storage/"+key,storageLocationId:LEGACY_STORAGE_LOCATION.id,relativeObjectKey:key}));
+      }
+      const visible = await add(boundary,"depth-edge-256.txt");
+      const hidden = await add(parent!,"depth-edge-257.txt");
+      await expect(service.withVisibleContentFile(owner.id,visible.id,entry=>entry.id)).resolves.toBe(visible.id);
+      await expect(service.withVisibleContentFile(owner.id,hidden.id,entry=>entry.id)).rejects.toThrow("File not found");
+      const result = await service.search(owner.id,"depth-edge",20,0,{ext:"txt"});
+      expect(result.files.map(file=>file.id)).toEqual([visible.id]);
+      expect((await service.search(owner.id,"depth-edge",20,0,{type:"folder"})).folders.map(folder=>folder.id)).toEqual([boundary]);
+      expect((await service.findAll(owner.id,boundary,"depth-edge")).map(file=>file.id)).toEqual([visible.id]);
+      expect(await service.findAll(owner.id,parent!,"depth-edge")).toEqual([]);
+    },15000);
+
     it("измеряет поиск по широкому и глубокому дереву", async () => {
       const owner = await createUser();
       const folders = dataSource.getRepository(FolderEntity);
@@ -415,8 +483,8 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
 
       await dataSource.query(
         `INSERT INTO files ("name", "userId", "isFolder",
-                            "folderId", "size")
-         SELECT name, $1, true, id, 0
+                            "folderId", "size", "parentId")
+         SELECT name, $1, true, id, 0, "parentId"
          FROM folders
          WHERE "userId" = $1 AND "parentId" = $2`,
         [owner.id, root.id],
@@ -437,7 +505,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
           userId: owner.id,
           parentId: deepParentId,
         });
-        await createMirror(owner.id, nested.id, nested.name);
+        await createMirror(owner.id, nested.id, nested.name, deepParentId);
         deepParentId = nested.id;
       }
 
@@ -604,7 +672,7 @@ describePostgres("FilesService Stage B2 — реальный PostgreSQL", () => 
       const files = dataSource.getRepository(FileEntity);
       const deleted = await folders.save({ name: "hidden-root", userId: owner.id, isDeleted: true });
       const child = await folders.save({ name: "match-child", userId: owner.id, parentId: deleted.id });
-      await createMirror(owner.id, child.id, child.name);
+      await createMirror(owner.id, child.id, child.name, deleted.id);
       const visible = await folders.save({ name: "match-visible", userId: owner.id });
       await createMirror(owner.id, visible.id, visible.name);
       const hiddenKey = randomUUID();

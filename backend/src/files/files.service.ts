@@ -1432,8 +1432,10 @@ export class FilesService {
       rows = await this.fileRepository.manager.transaction(async (manager) => {
         await manager.query("SET LOCAL statement_timeout = '2000ms'");
         return manager.query(
+          // Match assertVisibleAncestors: root-reachable, active own mirror
+          // at the actual parent, with at most 256 folders including root.
           `WITH RECURSIVE visible_folders AS (
-         SELECT root.id FROM folders root
+         SELECT root.id, 1 AS depth FROM folders root
          WHERE root."userId" = $1 AND NOT root."isDeleted"
            AND root."parentId" IS NULL
            AND EXISTS (
@@ -1441,16 +1443,19 @@ export class FilesService {
              WHERE mirror."folderId" = root.id
                AND mirror."userId" = $1
                AND mirror."isFolder" AND NOT mirror."isDeleted"
+               AND mirror."parentId" IS NOT DISTINCT FROM root."parentId"
            )
          UNION ALL
-         SELECT child.id FROM folders child
+         SELECT child.id, parent.depth + 1 FROM folders child
          JOIN visible_folders parent ON child."parentId" = parent.id
          WHERE child."userId" = $1 AND NOT child."isDeleted"
+           AND parent.depth < 256
            AND EXISTS (
              SELECT 1 FROM files mirror
              WHERE mirror."folderId" = child.id
                AND mirror."userId" = $1
                AND mirror."isFolder" AND NOT mirror."isDeleted"
+               AND mirror."parentId" IS NOT DISTINCT FROM child."parentId"
            )
        ), matches AS (
          SELECT 'folder' AS kind, folder.id, folder.name,
@@ -1462,10 +1467,11 @@ export class FilesService {
          FROM folders folder
          JOIN visible_folders visible ON visible.id = folder.id
          JOIN LATERAL (
-           SELECT id FROM files
-           WHERE "folderId" = folder.id AND "userId" = $1
-             AND "isFolder" AND NOT "isDeleted"
-           ORDER BY id LIMIT 1
+           SELECT valid_mirror.id FROM files valid_mirror
+           WHERE valid_mirror."folderId" = folder.id AND valid_mirror."userId" = $1
+             AND valid_mirror."isFolder" AND NOT valid_mirror."isDeleted"
+             AND valid_mirror."parentId" IS NOT DISTINCT FROM folder."parentId"
+           ORDER BY valid_mirror.id LIMIT 1
          ) mirror ON true
          WHERE ($2::text IS NULL OR folder.name ILIKE $2 ESCAPE '!')${clauses(folderPredicates)}
          UNION ALL
