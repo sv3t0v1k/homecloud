@@ -1,0 +1,168 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router-dom'
+import { apiRequest } from '../api/client'
+import { AdminLibraries, ExternalLibrariesPage } from './ExternalLibrariesPage'
+
+vi.mock('../api/client',()=>({apiRequest:vi.fn()}))
+vi.mock('../auth/SessionContext',()=>({useSession:()=>({user:{id:42,role:'USER'}})}))
+vi.mock('./LibraryPreviewDialog',()=>({LibraryPreviewDialog:()=>null}))
+
+const lib='10000000-0000-4000-8000-000000000001', generation='10000000-0000-4000-8000-000000000002', root='a'.repeat(64), file='b'.repeat(64), folder='c'.repeat(64), denied='d'.repeat(64), trash='10000000-0000-4000-8000-000000000003'
+const base='/external-libraries/'+lib
+const dir=(extra:object={})=>({managementAvailable:true,managementEnabled:true,generation,revision:'4',canManage:true,canUpload:false,canPublish:false,readOnly:true,folderName:'Incoming',nextOffset:null,entries:[
+  {id:file,name:'Документ.pdf',kind:'file',bytes:'1024',canManage:true},
+  {id:folder,name:'Проекты',kind:'folder',bytes:null,canManage:true},
+  {id:denied,name:'Только чтение',kind:'folder',bytes:null,canManage:false}
+],...extra})
+const library={id:lib,name:'NAS',available:true,readOnly:true}
+function mount(){return render(<MemoryRouter initialEntries={['/files/libraries/'+lib+'?folder='+root]}><ExternalLibrariesPage libraryId={lib}/></MemoryRouter>)}
+const mutation=()=>vi.mocked(apiRequest).mock.calls.filter(([cfg])=>cfg.method==='POST'&&cfg.url===base+'/manage')
+function mock(handler:(cfg:Parameters<typeof apiRequest>[0])=>unknown=()=>undefined) {
+  vi.mocked(apiRequest).mockImplementation(async cfg=>{
+    const v=await handler(cfg);if(v!==undefined)return v as never
+    if(cfg.url==='/external-libraries')return [library] as never
+    if(cfg.url===base+'/entries')return dir() as never
+    if(cfg.url===base+'/trash')return {entries:[{trashId:trash,name:'Архив.pdf',path:['Incoming','Архив.pdf'],destinationFolderId:root,kind:'file',trashedAt:'2026-12-27T00:00:00Z'}],generation,revision:'4'} as never
+    if(cfg.url===base+'/manage')return {operationId:cfg.data.operationId,state:'reconciled'} as never
+    throw new Error('Unexpected request')
+  })
+}
+async function menu(name:string,action:string){fireEvent.click(await screen.findByRole('button',{name:'Действия: '+name}));fireEvent.click(screen.getByRole('menuitem',{name:action}))}
+beforeEach(()=>{vi.clearAllMocks();sessionStorage.clear()})
+afterEach(cleanup)
+
+it.each([{managementAvailable:false},{managementEnabled:false},{canManage:false,entries:[]},{generation:null}])('does not expose management without fresh complete permission %j',async extra=>{
+  mock(cfg=>cfg.url===base+'/entries'?dir(extra):undefined);mount()
+  await screen.findByRole('heading',{name:'Incoming'})
+  expect(screen.queryByRole('button',{name:'Новая папка'})).toBeNull()
+  expect(mutation()).toHaveLength(0)
+})
+it('creates a folder with only opaque destination and fresh generation',async()=>{
+  mock();mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+  const dialog=await screen.findByRole('dialog',{name:'Новая папка'})
+  fireEvent.change(within(dialog).getByRole('textbox',{name:'Название'}),{target:{value:'Новая папка'}})
+  fireEvent.click(within(dialog).getByRole('button',{name:'Создать'}))
+  await waitFor(()=>expect(mutation()).toHaveLength(1))
+  expect(mutation()[0][0].data).toEqual({operationId:expect.any(String),operation:'mkdir',expectedGeneration:generation,destinationFolderId:root,name:'Новая папка'})
+  expect(await screen.findByText('Операция завершена.')).toBeVisible()
+})
+it('renames in place, does not overwrite on rejection, and permits only explicit new attempt',async()=>{
+  mock(cfg=>cfg.url===base+'/manage'?{operationId:cfg.data.operationId,state:'rejected'}:undefined)
+  mount();await menu('Документ.pdf','Переименовать')
+  const dialog=screen.getByRole('dialog',{name:'Переименовать'})
+  fireEvent.change(within(dialog).getByRole('textbox',{name:'Название'}),{target:{value:'Другой.pdf'}})
+  fireEvent.click(within(dialog).getByRole('button',{name:'Переименовать'}))
+  expect(await screen.findByText(/Операция отклонена/)).toBeVisible()
+  expect(mutation()[0][0].data).toEqual({operationId:expect.any(String),operation:'move',expectedGeneration:generation,sourceId:file,destinationFolderId:root,name:'Другой.pdf'})
+  expect(mutation()).toHaveLength(1)
+  expect(screen.queryByRole('button',{name:/Заменить|Перезаписать/})).toBeNull()
+})
+it('only enables move to a freshly authorized destination from same library',async()=>{
+  mock(cfg=>cfg.url===base+'/entries'&&cfg.params?.parent===folder?dir({folderName:'Проекты',entries:[]}):cfg.url===base+'/entries'&&cfg.params?.parent===denied?dir({folderName:'Только чтение',entries:[],canManage:false}):undefined)
+  mount();await menu('Документ.pdf','Переместить')
+  const dialog=screen.getByRole('dialog',{name:'Переместить'})
+  fireEvent.click(await within(dialog).findByRole('button',{name:'Только чтение'}))
+  await within(dialog).findByText('Перемещение в эту папку недоступно.')
+  expect(within(dialog).getByRole('button',{name:'Переместить'})).toBeDisabled()
+  fireEvent.click(within(dialog).getByRole('button',{name:'Назад'}))
+  fireEvent.click(await within(dialog).findByRole('button',{name:'Проекты'}))
+  await waitFor(()=>expect(within(dialog).getByRole('button',{name:'Переместить'})).toBeEnabled())
+  fireEvent.click(within(dialog).getByRole('button',{name:'Переместить'}))
+  await waitFor(()=>expect(mutation()).toHaveLength(1))
+  expect(mutation()[0][0].data).toEqual({operation:'move',operationId:expect.any(String),expectedGeneration:generation,sourceId:file,destinationFolderId:folder,name:'Документ.pdf'})
+})
+it('requires explicit reversible trash confirmation and restores only to original parent',async()=>{
+  mock();mount();await menu('Документ.pdf','В корзину')
+  const dialog=screen.getByRole('dialog',{name:'Переместить в корзину?'})
+  expect(within(dialog).getByText(/Публичные ссылки/)).toBeVisible()
+  expect(mutation()).toHaveLength(0)
+  fireEvent.click(within(dialog).getByRole('button',{name:'В корзину'}))
+  await screen.findByText('Операция завершена.')
+  fireEvent.click(await screen.findByRole('button',{name:'Корзина библиотеки'}))
+  const shelf=await screen.findByRole('dialog',{name:'Корзина библиотеки'})
+  expect(await within(shelf).findByText('Incoming / Архив.pdf')).toBeVisible()
+  expect(within(shelf).queryByRole('button',{name:/Удалить/})).toBeNull()
+  fireEvent.click(within(shelf).getByRole('button',{name:'Восстановить'}))
+  const restore=await screen.findByRole('dialog',{name:'Восстановить'})
+  fireEvent.change(within(restore).getByRole('textbox',{name:'Название'}),{target:{value:'Архив 2.pdf'}})
+  fireEvent.click(within(restore).getByRole('button',{name:'Восстановить'}))
+  await waitFor(()=>expect(mutation()).toHaveLength(2))
+  expect(mutation()[1][0].data).toEqual({operation:'restore',operationId:expect.any(String),expectedGeneration:generation,trashId:trash,destinationFolderId:root,name:'Архив 2.pdf'})
+})
+it('does not replay a lost ACK; checks exact op ID on reload',async()=>{
+  let operationId=''
+  mock(cfg=>{
+    if(cfg.url===base+'/manage'){operationId=cfg.data.operationId;throw new Error('Disconnected')}
+    if(cfg.url===base+'/manage/'+operationId&&operationId)return {operationId,state:'reconciled'}
+  })
+  const mounted=mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+  fireEvent.change(screen.getByRole('textbox',{name:'Название'}),{target:{value:'Тест'}})
+  fireEvent.click(screen.getByRole('button',{name:'Создать'}))
+  expect(await screen.findByText(/Результат операции не подтверждён/)).toBeVisible()
+  mounted.unmount();mount()
+  fireEvent.click(await screen.findByRole('button',{name:'Проверить операцию'}))
+  expect(await screen.findByText('Операция завершена.')).toBeVisible()
+  expect(mutation()).toHaveLength(1)
+  expect(vi.mocked(apiRequest).mock.calls.some(([cfg])=>cfg.url===base+'/manage/'+operationId&&cfg.method!=='POST')).toBe(true)
+})
+it('requires separate opt-in and exact revision/generation for admin management ACL',async()=>{
+ let enabled=false
+ const admin='/external-libraries/admin'
+ vi.mocked(apiRequest).mockImplementation(async cfg=>{
+  if(cfg.url===admin)return {sources:[],libraries:[{...library,indexed:true,enabled:true,scanning:false,managementEnabled:enabled,managementAvailable:true,managementPending:false,generation,revision:enabled?'5':'4'}]} as never
+  if(cfg.url===admin+'/'+lib+'/management'){enabled=true;return {} as never}
+  if(cfg.url===admin+'/'+lib+'/folders')return {entries:[{id:root,path:[],identity:'root-identity',readMode:'all',readUsers:null,uploadUsers:null,publishUsers:null,manageUsers:null,replaced:false}],nextOffset:null} as never
+  if(cfg.url==='/admin/users')return {total:1,items:[{id:42,name:'Пользователь',email:'demo@example.test',isActive:true}]} as never
+  return {} as never
+ })
+ render(<AdminLibraries onMutationBusyChange={()=>{}}/>)
+ fireEvent.click(await screen.findByRole('button',{name:'Включить управление'}))
+ expect(screen.getByRole('dialog',{name:'Включить управление библиотекой?'})).toBeVisible()
+ fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'Включить управление'}))
+ await screen.findByRole('button',{name:'Отключить управление'})
+ expect(apiRequest).toHaveBeenCalledWith({method:'PUT',url:admin+'/'+lib+'/management',data:{enabled:true,expectedGeneration:generation,expectedRevision:'4'}})
+ fireEvent.click(await screen.findByRole('button',{name:'Корень библиотеки'}))
+ const mode=await screen.findByRole('combobox',{name:'Управление файлами'})
+ fireEvent.change(mode,{target:{value:'explicit'}})
+ fireEvent.click(await screen.findByRole('checkbox',{name:/Пользователь/}))
+ fireEvent.click(screen.getByRole('button',{name:'Сохранить права управления'}))
+ await waitFor(()=>expect(apiRequest).toHaveBeenCalledWith({method:'PUT',url:admin+'/'+lib+'/folders/'+root+'/management',data:{expectedIdentity:'root-identity',expectedRevision:'5',expectedGeneration:generation,manageUsers:[42]}}))
+})
+
+it('recovers a pending operation when library is no longer listed, and GET404 never clears the pointer',async()=>{
+ const operationId='10000000-0000-4000-8000-000000000004'
+ sessionStorage.setItem('homecloud.library-management:42:'+lib,operationId)
+ mock(cfg=>{
+  if(cfg.url==='/external-libraries')return []
+  if(cfg.url===base+'/manage/'+operationId)throw new Error('Unconfirmed')
+ })
+ mount()
+ expect(await screen.findByText('Библиотека недоступна или у вас нет доступа.')).toBeVisible()
+ fireEvent.click(screen.getByRole('button',{name:'Проверить операцию'}))
+ await screen.findByText(/Не повторяйте действие/)
+ expect(mutation()).toHaveLength(0)
+ expect(sessionStorage.getItem('homecloud.library-management:42:'+lib)).toBe(operationId)
+})
+it('suppresses legacy writer actions on the management source even if old append flags arrive',async()=>{
+ mock(cfg=>cfg.url===base+'/entries'?dir({canAppend:true,canUpload:true}):undefined);mount()
+ await screen.findByRole('button',{name:'Новая папка'})
+ expect(screen.queryByRole('button',{name:'Добавить файл'})).toBeNull()
+ expect(screen.queryByRole('button',{name:'Загрузить'})).toBeNull()
+})
+it('rejects a stale destination revision without a submission',async()=>{
+ mock(cfg=>cfg.url===base+'/entries'&&cfg.params?.parent===folder?dir({revision:'5',entries:[]}):undefined)
+ mount();await menu('Документ.pdf','Переместить')
+ const dialog=screen.getByRole('dialog',{name:'Переместить'})
+ fireEvent.click(await within(dialog).findByRole('button',{name:'Проекты'}))
+ expect(await within(dialog).findByRole('alert')).toHaveTextContent('Не удалось подтвердить папку назначения')
+ expect(within(dialog).getByRole('button',{name:'Переместить'})).toBeDisabled()
+ expect(mutation()).toHaveLength(0)
+})
+it('never enables an automatic HTTP authentication replay for management POST',async()=>{
+ mock();mount();fireEvent.click(await screen.findByRole('button',{name:'Новая папка'}))
+ fireEvent.change(screen.getByRole('textbox',{name:'Название'}),{target:{value:'Тест'}})
+ fireEvent.click(screen.getByRole('button',{name:'Создать'}))
+ await waitFor(()=>expect(mutation()).toHaveLength(1))
+ expect(mutation()[0][0].skipRefresh).toBe(true)
+})
