@@ -131,7 +131,7 @@ pg("actual product NFS append owner/ACL/admission PG", () => {
   afterAll(async () => {
     if (db?.isInitialized) {
       await db.query(
-        "DROP TABLE IF EXISTS external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users,upload_admission_settings",
+        "DROP TABLE IF EXISTS external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,refresh_tokens,users,upload_admission_settings",
       );
       await db.destroy();
     }

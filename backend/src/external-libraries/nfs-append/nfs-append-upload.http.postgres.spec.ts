@@ -208,7 +208,7 @@ pg("pinned owner append HTTP transport on isolated PG", () => {
     if (app) await app.close();
     if (db?.isInitialized) {
       await db.query(
-        "DROP TABLE IF EXISTS external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users,upload_admission_settings",
+        "DROP TABLE IF EXISTS external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users,upload_admission_settings",
       );
       await db.destroy();
     }

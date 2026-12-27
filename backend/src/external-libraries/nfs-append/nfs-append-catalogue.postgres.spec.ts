@@ -100,7 +100,7 @@ pg(
     afterAll(async () => {
       if (db?.isInitialized) {
         await db.query(
-          "DROP TABLE IF EXISTS external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users",
+          "DROP TABLE IF EXISTS external_library_replacement_captures,external_library_management_refusals,external_library_management_operations,nfs_append_operations,external_library_acl,external_library_nodes,external_libraries,users",
         );
         await db.destroy();
       }
