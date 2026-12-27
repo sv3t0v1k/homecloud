@@ -90,9 +90,9 @@ pg('storage analyzer on PostgreSQL',()=>{
         VALUES ($1,$2,1,10,'image/png',$3::text,$4,$3::text,10,$5,false,$6,$7,$8)`,
         [id,'visibility-'+id,sha,gen,parent,LEGACY_STORAGE_LOCATION.id,'k'+id,'/private/'+id]);
       for(const [id,parent] of samples){
-        const canonical=assertVisibleAncestors(db.manager,actor.userId,parent);
-        if(id===54)await expect(canonical).resolves.toBeUndefined();
-        else await expect(canonical).rejects.toMatchObject({status:404});
+        const status=await assertVisibleAncestors(db.manager,actor.userId,parent)
+          .then(()=>200, (error:{status?:number})=>error.status);
+        expect(status).toBe(id===54?200:404);
       }
       const summary=await service.personalSummary(actor);
       expect(summary).toMatchObject({active:{count:'8',bytes:'60'},trash:{count:'1',bytes:'10'},unclassified:{count:'6',bytes:'60'},verified:{count:'6',bytes:'40'},duplicateExtraBytes:'20'});
