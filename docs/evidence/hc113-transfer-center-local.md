@@ -13,3 +13,16 @@
 - GREEN: 78/78 frontend test files, **1211/1211 tests**. Existing queue, folder/search navigation, resume/ownership, new owner transition, indefinite saving, external guest exclusion exercised. Lint: 0 errors, 1 previously existing hook warning. TypeScript + Vite build PASS (existing bundle size warning).
 - Синтетический production build browser QA: 1360, 620, 390, 320 px PASS, один launcher ≥44 px, modal no horizontal overflow, reduced motion, route/selection/focus preserved, restore requires source where necessary, confirmed bytes not confused with persisted file. Fixture uses isolated localhost only, synthetic API; no actual server data or credentials. Script: `qa/hc113-transfer-center-browser.cjs`. Build frontend first; run with installed Playwright Core (optional `HC_PLAYWRIGHT_MODULE`, `HC_CHROMIUM`, `HC_QA_DIR`).
 - Full Linux/real PostgreSQL, actual signed TEST and release qualification remain integration gates. No push, merge, or deployment in this workstream.
+
+## Follow-up independent review
+
+Two P2 findings reproduced before correction: empty/unsupported zero-byte
+selection could be styled as all parts accepted without any server upload
+identity; external live operations could make an unqualified "0 in progress"
+summary misleading. The guard now requires a positive safe integer byte
+size, an actual upload session ID, and matching committed bytes. The
+summary separately labels personal uploads and live external operations.
+RED output showed both failures; targeted GREEN verified both fixes and
+previous restored-session and indefinite-saving scenarios (4/4).
+
+Final follow-up regression: 78/78 files, 1212/1212 frontend tests PASS; lint 0 errors (one inherited hook warning), TypeScript/Vite build PASS.

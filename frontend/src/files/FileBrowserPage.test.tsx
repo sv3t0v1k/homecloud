@@ -15,6 +15,7 @@ import { WorkspaceDockProvider } from '../ui/WorkspaceDock'
 import { tokenStorage } from '../auth/tokenStorage'
 import { ITEMS_MIME } from './dragItems'
 import { UploadSpeedTracker } from './uploadSpeed'
+import { useExternalTransferStatus } from './externalTransferStatus'
 
 describe('FileBrowserPage', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks() })
@@ -585,6 +586,9 @@ describe('FileBrowserPage', () => {
     expect(screen.getByRole('progressbar', { name: 'Прогресс: artifact.bin' })).toHaveAttribute('value', '100')
     await user.click(screen.getByRole('button', { name: 'Очистить завершённые' }))
     expect(screen.getByRole('listitem', { name: 'Загрузка: empty.bin' })).toBeVisible()
+    const emptyRow = screen.getByRole('listitem', { name: 'Загрузка: empty.bin' })
+    expect(emptyRow).not.toHaveAttribute('data-all-accepted')
+    expect(emptyRow).not.toHaveTextContent('Сохранение ещё не подтверждено')
     expect(screen.queryByRole('listitem', { name: 'Загрузка: artifact.bin' })).not.toBeInTheDocument()
   })
 
@@ -914,6 +918,25 @@ describe('FileBrowserPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Нет доступа к одному из выбранных объектов')
     expect(screen.getByText('Выбрано: 2')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Скачать ZIP' })).toBeEnabled()
+  })
+
+  it('separates personal and external transfer counts in the transfer center summary', async () => {
+    tokenStorage.set({ accessToken: 'owner', refreshToken: 'refresh' })
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/uploads/sessions') return ok(config, [])
+      throw new Error('Unexpected request: ' + config.url)
+    }
+    function ExternalOperation() {
+      useExternalTransferStatus('Операция NAS', true, false)
+      return null
+    }
+    const view = render(<UploadQueueProvider centerMode ownerId={1875}><ExternalOperation/><TransferCenter onClose={() => {}} /></UploadQueueProvider>)
+    try {
+      const dialog = screen.getByRole('dialog', { name: 'Центр передач' })
+      expect(dialog).toHaveTextContent('Личные загрузки в работе: 0')
+      expect(dialog).toHaveTextContent('Внешние операции в работе: 1')
+      expect(within(dialog).getByRole('region', {name:'Внешние операции'})).toHaveTextContent('Операция NAS')
+    } finally { view.unmount(); tokenStorage.clear() }
   })
 
   it('shows confirmed transfer bytes separately from indefinite saving in the transfer center', async () => {
